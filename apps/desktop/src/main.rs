@@ -1576,6 +1576,7 @@ impl eframe::App for Desktop {
         let mut actions = Vec::new();
         self.shortcuts(ctx, &mut deferred);
         self.draw(ctx, &mut actions);
+        self.typing_input(ctx);
         actions.extend(deferred);
         for action in actions {
             self.dispatch(action, ctx);

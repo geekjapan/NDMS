@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Twin state and edit semantics follow Nota ea4778c2, Twin.cpp and TwinPatterns.cs.
+
+use std::ops::Range;
+
+use super::parameters::{
+    COUNT, GLOBALS, Global, LEGACY_COUNT, REGISTRATION, ROUTE_START, ROUTES, SIDE, SIDE_HEAD,
+    from_legacy, layout, part_index, read_state, side_index,
+};
+use super::sequence::{
+    LANES, Lane, MOTION_BYTES, NOTES, PATTERN_BYTES, STEP_BYTES, STEPS, TIE, UNSET,
+};
+use crate::InstrumentError;
+use crate::dsp::steps;
+
+pub use super::automation::twin_automation_parameter_supported;
+
+pub use super::route_names::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES};
+
+pub(crate) fn parameter_values(state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
+    Ok(read_state(state)?.0.to_vec())
+}
+
+const PARAMETERS: &[crate::Parameter] = REGISTRATION.parameters;
+const PATTERNS: usize = 8;
+const PATTERN_HEADER: usize = 4;
+const MOTION_EDGE: f64 = 1e-4;
+const MOTION_OFFSET: usize = 1 + STEPS * STEP_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwinPart {
+    Lower,
+    Upper,
+}
+
+impl TwinPart {
+    fn index(self) -> usize {
+        usize::from(self == Self::Upper)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwinSide {
+    A,
+    B,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwinCopy {
+    FirstToSecond,
+    SecondToFirst,
+    Swap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwinStep {
+    pub notes: Vec<u8>,
+    pub velocity: u8,
+    pub gate: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwinMotion {
+    pub target: usize,
+    pub id: &'static str,
+    pub occupied_steps: usize,
+    pub smooth: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwinPattern {
+    pub steps: Vec<TwinStep>,
+    pub motion: Vec<TwinMotion>,
+    pub sequencer_on: bool,
+    pub arpeggiator: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TwinRoute {
+    pub slot: u8,
+    pub source: u8,
+    pub destination: u8,
+    pub depth_a: f32,
+    pub depth_b: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TwinClipNote {
+    pub pitch: u8,
+    pub start: f64,
+    pub length: f64,
+    pub velocity: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwinClipMotion {
+    pub id: &'static str,
+    pub points: Vec<(f64, f32)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwinClip {
+    pub length: f64,
+    pub notes: Vec<TwinClipNote>,
+    pub motion: Vec<TwinClipMotion>,
+}
+
+pub fn twin_parameter_index(id: &str) -> Option<usize> {
+    PARAMETERS.iter().position(|parameter| parameter.id == id)
+}
+
+/// A native TWN1 program with byte-preserving edits to its known fields.
+pub struct TwinProgram {
+    bytes: Vec<u8>,
+    edited: bool,
+}
+
+impl TwinProgram {
+    pub fn from_instrument(
+        document: &ndms_project::ProjectDocument,
+        instrument: &serde_json::Value,
+    ) -> Result<Self, InstrumentError> {
+        if instrument["kind"].as_i64() != Some(i64::from(REGISTRATION.kind)) {
+            return Err(InstrumentError::Invalid(
+                "track has no top-level Twin instrument",
+            ));
+        }
+        let state = crate::load_state(document, instrument)?;
+        Self::read(state.as_deref())
+    }
+
+    pub fn read(state: Option<&[u8]>) -> Result<Self, InstrumentError> {
+        read_state(state)?;
+        Ok(Self {
+            bytes: state.unwrap_or(b"TWN1\0\0\0\0").to_vec(),
+            edited: false,
+        })
+    }
+
+    pub fn edited_state(&self) -> Option<&[u8]> {
+        self.edited.then_some(self.bytes.as_slice())
+    }
+
+    pub fn parameters(&self) -> Result<Vec<f32>, InstrumentError> {
+        parameter_values(Some(&self.bytes))
+    }
+
+    pub(crate) fn with_parameter_value(
+        mut self,
+        index: usize,
+        value: f32,
+    ) -> Result<Vec<u8>, InstrumentError> {
+        if index >= PARAMETERS.len() {
+            return Err(InstrumentError::Invalid("Twin parameter index"));
+        }
+        self.write_parameters(&[(index, value)])?;
+        Ok(self.bytes)
+    }
+
+    pub fn pattern(&self, pattern: u8) -> Result<TwinPattern, InstrumentError> {
+        let index = pattern_index(pattern)?;
+        let (values, patterns) = read_state(Some(&self.bytes))?;
+        let pattern = &patterns.0[index];
+        Ok(TwinPattern {
+            steps: pattern.steps[..pattern.length]
+                .iter()
+                .map(|step| TwinStep {
+                    notes: step.notes[..step.count].to_vec(),
+                    velocity: (step.velocity * 127.0).round() as u8,
+                    gate: step.gate,
+                })
+                .collect(),
+            motion: pattern
+                .lanes
+                .iter()
+                .filter_map(|lane| {
+                    let target = lane.target?;
+                    Some(TwinMotion {
+                        target,
+                        id: PARAMETERS.get(target)?.id,
+                        occupied_steps: lane.values[..pattern.length]
+                            .iter()
+                            .filter(|&&value| value != UNSET)
+                            .count(),
+                        smooth: lane.smooth,
+                    })
+                })
+                .collect(),
+            sequencer_on: values[Global::GSeqOn as usize] >= 0.5,
+            arpeggiator: values[Global::GSeqKind as usize] >= 0.5,
+        })
+    }
+
+    pub fn replace_pattern(
+        &mut self,
+        pattern: u8,
+        rows: &[TwinStep],
+        play: bool,
+    ) -> Result<(), InstrumentError> {
+        let index = pattern_index(pattern)?;
+        if rows.is_empty() || rows.len() > STEPS {
+            return Err(InstrumentError::Invalid(
+                "Twin pattern requires 1 to 64 steps",
+            ));
+        }
+        for row in rows {
+            if row.notes.len() > NOTES
+                || !(1..=127).contains(&row.velocity)
+                || !(1..=TIE).contains(&row.gate)
+                || row
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &pitch)| pitch > 127 || row.notes[..i].contains(&pitch))
+            {
+                return Err(InstrumentError::Invalid("Twin pattern step"));
+            }
+        }
+        if play {
+            self.write_parameters(&[
+                (Global::GSeqOn as usize, 1.0),
+                (Global::GSeqPattern as usize, f32::from(pattern) / 7.0),
+            ])?;
+        }
+        let range = match layout(&self.bytes)?.patterns {
+            Some(range) => range,
+            None => {
+                let block = default_patterns();
+                let start = self.bytes.len() + 4;
+                self.bytes.extend((block.len() as u32).to_le_bytes());
+                self.bytes.extend(&block);
+                self.edited = true;
+                start..start + block.len()
+            }
+        };
+        let start = range.start + PATTERN_HEADER + index * PATTERN_BYTES;
+        self.replace_bytes(start..start + 1, &[rows.len() as u8]);
+        for (index, row) in rows.iter().enumerate() {
+            let at = start + 1 + index * STEP_BYTES;
+            let mut bytes: [u8; STEP_BYTES] = self.bytes[at..at + STEP_BYTES].try_into().unwrap();
+            bytes[0] = row.notes.len() as u8;
+            bytes[1..1 + row.notes.len()].copy_from_slice(&row.notes);
+            bytes[STEP_BYTES - 2] = row.velocity;
+            bytes[STEP_BYTES - 1] = row.gate;
+            self.replace_bytes(at..at + STEP_BYTES, &bytes);
+        }
+        Ok(())
+    }
+
+    pub fn set_morph_side(
+        &mut self,
+        part: TwinPart,
+        side: TwinSide,
+        values: &[(String, f32)],
+    ) -> Result<(), InstrumentError> {
+        let prefix = match (part, side) {
+            (TwinPart::Lower, TwinSide::A) => "lo.a.",
+            (TwinPart::Lower, TwinSide::B) => "lo.b.",
+            (TwinPart::Upper, TwinSide::A) => "up.a.",
+            (TwinPart::Upper, TwinSide::B) => "up.b.",
+        };
+        let mut writes = Vec::with_capacity(values.len());
+        for (id, value) in values {
+            let index = PARAMETERS
+                .iter()
+                .position(|param| param.id.strip_prefix(prefix) == Some(id.as_str()))
+                .ok_or(InstrumentError::Invalid("unknown Twin side parameter"))?;
+            if !(0.0..=1.0).contains(value) || writes.iter().any(|(seen, _)| *seen == index) {
+                return Err(InstrumentError::Invalid(
+                    "invalid or duplicate Twin side value",
+                ));
+            }
+            writes.push((index, *value));
+        }
+        self.write_parameters(&writes)
+    }
+
+    pub fn copy_side(
+        &mut self,
+        part: TwinPart,
+        operation: TwinCopy,
+    ) -> Result<(), InstrumentError> {
+        self.copy_range(
+            side_index(part.index(), 0),
+            side_index(part.index(), 1),
+            SIDE,
+            operation,
+        )
+    }
+
+    pub fn copy_part(&mut self, operation: TwinCopy) -> Result<(), InstrumentError> {
+        self.copy_range(
+            part_index(0),
+            part_index(1),
+            part_index(1) - GLOBALS,
+            operation,
+        )
+    }
+
+    pub fn routes(&self, part: TwinPart) -> Result<Vec<TwinRoute>, InstrumentError> {
+        let (values, _) = read_state(Some(&self.bytes))?;
+        Ok((1..=ROUTES as u8)
+            .filter_map(|slot| {
+                let [source, destination, a, b] = route_indexes(part, slot);
+                let source = (values[source] * 63.0).round() as u8;
+                let destination = (values[destination] * 255.0).round() as u8;
+                (source > 0 && destination > 0).then_some(TwinRoute {
+                    slot,
+                    source,
+                    destination,
+                    depth_a: (values[a] - 0.5) * 2.0,
+                    depth_b: (values[b] - 0.5) * 2.0,
+                })
+            })
+            .collect())
+    }
+
+    pub fn set_route(
+        &mut self,
+        part: TwinPart,
+        slot: Option<u8>,
+        source: u8,
+        destination: u8,
+        depth_a: f32,
+        depth_b: f32,
+    ) -> Result<u8, InstrumentError> {
+        if source == 0
+            || usize::from(source) >= TWIN_ROUTE_SOURCES.len()
+            || destination == 0
+            || usize::from(destination) >= TWIN_ROUTE_DESTINATIONS.len()
+            || !(-1.0..=1.0).contains(&depth_a)
+            || !(-1.0..=1.0).contains(&depth_b)
+        {
+            return Err(InstrumentError::Invalid("Twin modulation route"));
+        }
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                let routes = self.routes(part)?;
+                (1..=ROUTES as u8)
+                    .find(|slot| !routes.iter().any(|route| route.slot == *slot))
+                    .ok_or(InstrumentError::Invalid("Twin modulation matrix is full"))?
+            }
+        };
+        self.write_route(
+            part,
+            TwinRoute {
+                slot,
+                source,
+                destination,
+                depth_a,
+                depth_b,
+            },
+        )?;
+        Ok(slot)
+    }
+
+    pub fn remove_route(&mut self, part: TwinPart, slot: u8) -> Result<(), InstrumentError> {
+        self.write_route(
+            part,
+            TwinRoute {
+                slot,
+                source: 0,
+                destination: 0,
+                depth_a: 0.0,
+                depth_b: 0.0,
+            },
+        )
+    }
+
+    /// Convert the pattern's notes and playable motion, then turn off the sequencer.
+    pub fn pattern_to_clip(&mut self, index: u8) -> Result<TwinClip, InstrumentError> {
+        let pattern = self.pattern(index)?;
+        let (values, patterns) = read_state(Some(&self.bytes))?;
+        let value = |param: Global| values[param as usize];
+        let mode = steps(value(Global::GMode), 2.0);
+        let target = steps(value(Global::GSeqTarget), 2.0);
+        let split = steps(value(Global::GSplitKey), 127.0) as u8;
+        if (mode == 1 && target != 2)
+            || (mode == 2
+                && (target == 2
+                    || pattern
+                        .steps
+                        .iter()
+                        .flat_map(|step| &step.notes)
+                        .any(|&pitch| (pitch < split) != (target == 0))))
+        {
+            return Err(InstrumentError::Invalid(
+                "Twin clip would play different parts from the sequencer",
+            ));
+        }
+        let beat =
+            [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125][steps(value(Global::GSeqRate), 5.0)];
+        let swing = f64::from(value(Global::GSeqSwing) * 0.5) * beat;
+        let on = |index: usize| index as f64 * beat + if index % 2 == 1 { swing } else { 0.0 };
+        let mut length = pattern.steps.len() as f64 * beat;
+        let mut notes = Vec::new();
+        for (index, step) in pattern.steps.iter().enumerate() {
+            for &pitch in &step.notes {
+                let tied = |index: usize| {
+                    pattern.steps[index].gate == TIE && pattern.steps[index].notes.contains(&pitch)
+                };
+                if index > 0 && tied(index - 1) {
+                    continue;
+                }
+                let mut last = index;
+                while tied(last)
+                    && pattern
+                        .steps
+                        .get(last + 1)
+                        .is_some_and(|next| next.notes.contains(&pitch))
+                {
+                    last += 1;
+                }
+                let gate = pattern.steps[last].gate.min(100);
+                let mut end = on(last) + f64::from(gate) * 0.01 * beat;
+                if let Some(next) = pattern.steps[last + 1..]
+                    .iter()
+                    .position(|step| step.notes.contains(&pitch))
+                {
+                    end = end.min(on(last + 1 + next));
+                }
+                length = length.max(end);
+                notes.push(TwinClipNote {
+                    pitch,
+                    start: on(index),
+                    length: end - on(index),
+                    velocity: f32::from(step.velocity) / 127.0,
+                });
+            }
+        }
+        let mut motion: Vec<TwinClipMotion> = Vec::new();
+        let raw = &patterns.0[usize::from(index)];
+        for lane in &raw.lanes {
+            let Some(target) = lane.target.filter(|&target| target < PARAMETERS.len()) else {
+                continue;
+            };
+            if lane.values[..raw.length]
+                .iter()
+                .all(|&value| value == UNSET)
+            {
+                continue;
+            }
+            if !twin_automation_parameter_supported(target) {
+                return Err(InstrumentError::Unsupported(
+                    "Twin motion parameter is unavailable for playback",
+                ));
+            }
+            let id = PARAMETERS[target].id;
+            let baked = TwinClipMotion {
+                id,
+                points: motion_points(lane, raw.length, beat, on, length, values[target]),
+            };
+            // The native converter replaces the same target each time it occurs.
+            if let Some(previous) = motion.iter_mut().find(|previous| previous.id == id) {
+                *previous = baked;
+            } else {
+                motion.push(baked);
+            }
+        }
+        self.write_parameters(&[(Global::GSeqOn as usize, 0.0)])?;
+        Ok(TwinClip {
+            length,
+            notes,
+            motion,
+        })
+    }
+
+    fn write_route(&mut self, part: TwinPart, route: TwinRoute) -> Result<(), InstrumentError> {
+        if !(1..=ROUTES as u8).contains(&route.slot) {
+            return Err(InstrumentError::Invalid(
+                "Twin modulation slot must be 1 to 64",
+            ));
+        }
+        let indexes = route_indexes(part, route.slot);
+        let values = [
+            f32::from(route.source) / 63.0,
+            f32::from(route.destination) / 255.0,
+            0.5 + route.depth_a * 0.5,
+            0.5 + route.depth_b * 0.5,
+        ];
+        self.write_parameters(&std::array::from_fn::<_, 4, _>(|index| {
+            (indexes[index], values[index])
+        }))
+    }
+
+    fn copy_range(
+        &mut self,
+        a: usize,
+        b: usize,
+        len: usize,
+        op: TwinCopy,
+    ) -> Result<(), InstrumentError> {
+        let (values, _) = read_state(Some(&self.bytes))?;
+        let mut writes = Vec::with_capacity(len * 2);
+        for offset in 0..len {
+            if op != TwinCopy::SecondToFirst {
+                writes.push((b + offset, values[a + offset]));
+            }
+            if op != TwinCopy::FirstToSecond {
+                writes.push((a + offset, values[b + offset]));
+            }
+        }
+        self.write_parameters(&writes)
+    }
+
+    fn write_parameters(&mut self, writes: &[(usize, f32)]) -> Result<(), InstrumentError> {
+        let (values, _) = read_state(Some(&self.bytes))?;
+        let mut writes = writes
+            .iter()
+            .copied()
+            .filter(|(index, value)| values[*index] != *value)
+            .peekable();
+        if writes.peek().is_none() {
+            return Ok(());
+        }
+        let layout = layout(&self.bytes)?;
+        let count = layout.count();
+        if count < COUNT {
+            let legacy = count == LEGACY_COUNT;
+            let mut out = Vec::with_capacity(self.bytes.len() + (COUNT - count) * 4);
+            out.extend(b"TWN1");
+            out.extend((COUNT as u32).to_le_bytes());
+            for param in PARAMETERS {
+                out.extend(param.default.to_le_bytes());
+            }
+            let tail = layout.params.end;
+            for (index, bytes) in self.bytes[layout.params].chunks_exact(4).enumerate() {
+                let index = if legacy { from_legacy(index) } else { index };
+                out[8 + 4 * index..12 + 4 * index].copy_from_slice(bytes);
+            }
+            out.extend(&self.bytes[tail..]);
+            if legacy && layout.patterns.is_some() {
+                let start = 12 + COUNT * 4 + PATTERN_HEADER + MOTION_OFFSET;
+                for pattern in 0..PATTERNS {
+                    for lane in 0..LANES {
+                        let at = start + pattern * PATTERN_BYTES + lane * MOTION_BYTES;
+                        let target = i16::from_le_bytes(out[at..at + 2].try_into().unwrap());
+                        if (0..LEGACY_COUNT as i16).contains(&target) {
+                            let target = from_legacy(target as usize) as i16;
+                            out[at..at + 2].copy_from_slice(&target.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            self.bytes = out;
+        }
+        for (index, value) in writes {
+            self.replace_bytes(8 + 4 * index..12 + 4 * index, &value.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn replace_bytes(&mut self, range: Range<usize>, bytes: &[u8]) {
+        if self.bytes[range.clone()] != *bytes {
+            self.bytes[range].copy_from_slice(bytes);
+            self.edited = true;
+        }
+    }
+}
+
+fn motion_points(
+    lane: &Lane,
+    steps: usize,
+    step_beats: f64,
+    onset: impl Fn(usize) -> f64,
+    length: f64,
+    knob: f32,
+) -> Vec<(f64, f32)> {
+    let mut points = Vec::new();
+    let pattern_end = onset(steps);
+    let decode = |step, unset| match lane.values[step] {
+        UNSET => unset,
+        value => f32::from(value) / 65534.0,
+    };
+    for step in 0..steps {
+        let start = onset(step);
+        let next = if step + 1 < steps {
+            onset(step + 1)
+        } else {
+            pattern_end.min(length)
+        };
+        let hold = start.max(next - MOTION_EDGE);
+        let value = decode(step, knob);
+        points.push((start, value));
+        if lane.values[step] == UNSET || !lane.smooth {
+            points.push((hold, value));
+            continue;
+        }
+        let target = decode((step + 1) % steps, value);
+        let glide_end = start + step_beats;
+        if glide_end < hold {
+            points.push((glide_end, target));
+            points.push((hold, target));
+        } else {
+            points.push((
+                hold,
+                value + (target - value) * ((hold - start) / step_beats) as f32,
+            ));
+        }
+    }
+    if length > pattern_end + MOTION_EDGE {
+        let first = decode(0, knob);
+        points.push((pattern_end, first));
+        points.push((length, first));
+    }
+    points
+}
+
+fn pattern_index(pattern: u8) -> Result<usize, InstrumentError> {
+    let pattern = usize::from(pattern);
+    (pattern < PATTERNS)
+        .then_some(pattern)
+        .ok_or(InstrumentError::Invalid("Twin pattern index"))
+}
+
+fn route_indexes(part: TwinPart, slot: u8) -> [usize; 4] {
+    let part = part.index();
+    let offset = usize::from(slot - 1);
+    let source = part_index(part) + ROUTE_START + offset * 2;
+    [
+        source,
+        source + 1,
+        side_index(part, 0) + SIDE_HEAD + offset,
+        side_index(part, 1) + SIDE_HEAD + offset,
+    ]
+}
+
+fn default_patterns() -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(PATTERN_HEADER + PATTERNS * PATTERN_BYTES);
+    bytes.extend(b"TWP1");
+    for _ in 0..PATTERNS {
+        bytes.push(16);
+        for _ in 0..STEPS {
+            bytes.extend([0, 0, 0, 0, 0, 0, 0, 100, 50]);
+        }
+        for _ in 0..LANES {
+            bytes.extend([255, 255, 0]);
+            for _ in 0..STEPS {
+                bytes.extend(UNSET.to_le_bytes());
+            }
+        }
+    }
+    bytes
+}

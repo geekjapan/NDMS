@@ -321,6 +321,10 @@ impl Runtime {
         !self.nodes.is_empty()
     }
 
+    pub(crate) fn has_approved_hosts(&self) -> bool {
+        self.has_nodes() || self.worker.is_some() || self.rack_instrument.id().is_some()
+    }
+
     pub(crate) fn has_current_nodes(
         &self,
         document: &ProjectDocument,

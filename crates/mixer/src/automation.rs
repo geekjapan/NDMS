@@ -7,6 +7,10 @@ use thiserror::Error;
 
 use crate::Parameter;
 
+const BEAT_TOLERANCE: f64 = 1e-10;
+const AUTOMATION_GRID: u64 = 64;
+const SAMPLE_TOLERANCE: f64 = 1e-7;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Point {
     pub beat: f64,
@@ -64,7 +68,7 @@ impl Automation {
         // The tempo map and its inverse can differ by a few ulps at a jump.
         let next = self
             .points
-            .partition_point(|point| point.beat <= beat + 1e-10);
+            .partition_point(|point| point.beat <= beat + BEAT_TOLERANCE);
         match next {
             0 => self.points.first().map_or(0.0, |point| point.value),
             next if next == self.points.len() => self.points[next - 1].value,
@@ -86,6 +90,38 @@ impl Automation {
                 };
                 (f64::from(left.value) + delta * shaped) as f32
             }
+        }
+    }
+
+    /// Sample on Nota's absolute song grid, splitting at an exact authored breakpoint.
+    pub fn sample_piece(
+        &self,
+        frame: u64,
+        beat: f64,
+        beat_at: impl FnOnce(u64) -> f64,
+        sample_at: impl FnOnce(f64) -> f64,
+        span: &mut usize,
+    ) -> f32 {
+        let next = self
+            .points
+            .partition_point(|point| point.beat <= beat + BEAT_TOLERANCE);
+        let next_point = self.points.get(next);
+        if let Some(point) = next_point {
+            let distance = sample_at(point.beat) - frame as f64 - SAMPLE_TOLERANCE;
+            *span = (*span).min(distance.ceil().max(1.0) as usize);
+        }
+        match (
+            next.checked_sub(1).map(|index| &self.points[index]),
+            next_point,
+        ) {
+            (Some(previous), Some(next)) if previous.value != next.value => {
+                let step = frame % AUTOMATION_GRID;
+                *span = (*span).min((AUTOMATION_GRID - step) as usize);
+                self.value_at(previous.beat.max(beat_at(frame - step)))
+            }
+            (Some(previous), _) => previous.value,
+            (None, Some(next)) => next.value,
+            (None, None) => 0.0,
         }
     }
 

@@ -15,18 +15,34 @@ const MAX_PROMPT_BYTES: usize = 4096;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Explicit opt-in to an already running Ollama-compatible service on numeric loopback.
+/// Explicit opt-in to an already running model service on numeric loopback.
 /// The adapter sends only the supplied prompt. It has no project, tool or credential access.
 #[derive(Clone)]
 pub struct LocalModel {
     address: SocketAddr,
+    protocol: Protocol,
     name: String,
     active: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Ollama,
+    OpenAi,
 }
 
 impl LocalModel {
     /// Configure the adapter. Configuration makes no network request.
     pub fn ollama(address: SocketAddr, name: &str) -> Result<Self, AssistantError> {
+        Self::new(address, name, Protocol::Ollama)
+    }
+
+    /// Configure a local OpenAI-compatible chat endpoint without making a request.
+    pub fn openai_compatible(address: SocketAddr, name: &str) -> Result<Self, AssistantError> {
+        Self::new(address, name, Protocol::OpenAi)
+    }
+
+    fn new(address: SocketAddr, name: &str, protocol: Protocol) -> Result<Self, AssistantError> {
         if !address.ip().is_loopback()
             || address.port() == 0
             || name.is_empty()
@@ -39,9 +55,15 @@ impl LocalModel {
         }
         Ok(Self {
             address,
+            protocol,
             name: name.to_owned(),
             active: Arc::default(),
         })
+    }
+
+    /// Whether a request is still using this connection, including after local cancellation.
+    pub fn is_busy(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     /// Ask the service for text. Run this off the UI thread. Cancellation discards the reply;
@@ -93,10 +115,24 @@ impl LocalModel {
             .timeout_global(Some(Duration::from_secs(20)))
             .build()
             .into();
-        let request = json!({"model": self.name, "messages": [{"role": "user", "content": prompt}],
-            "stream": false, "options": {"num_predict": 1024}});
+        let mut request = json!({
+            "model": self.name,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": false,
+        });
+        let path = match self.protocol {
+            Protocol::Ollama => {
+                request["options"] = json!({"num_predict": 1024});
+                "/api/chat"
+            }
+            Protocol::OpenAi => {
+                request["max_tokens"] = json!(48);
+                request["temperature"] = json!(0);
+                "/v1/chat/completions"
+            }
+        };
         let mut response = agent
-            .post(format!("http://{}/api/chat", self.address))
+            .post(format!("http://{}{path}", self.address))
             .send_json(&request)
             .map_err(|_| AssistantError::ModelUnavailable)?;
         if !response.status().is_success() {
@@ -112,15 +148,28 @@ impl LocalModel {
         if bytes.len() > MAX_RESPONSE_BYTES {
             return Err(AssistantError::Limit("local model response bytes"));
         }
-        let response: Reply =
-            serde_json::from_slice(&bytes).map_err(|_| AssistantError::InvalidModelResponse)?;
-        if response.message.content.len() > MAX_REPLY_BYTES {
+        let content = match self.protocol {
+            Protocol::Ollama => serde_json::from_slice::<Reply>(&bytes)
+                .ok()
+                .map(|reply| reply.message.content),
+            Protocol::OpenAi => serde_json::from_slice::<OpenAiReply>(&bytes)
+                .ok()
+                .and_then(|reply| reply.choices.into_iter().next())
+                .map(|choice| choice.message)
+                .filter(|message| {
+                    message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                        && message.function_call.is_none()
+                })
+                .and_then(|message| message.content),
+        }
+        .ok_or(AssistantError::InvalidModelResponse)?;
+        if content.len() > MAX_REPLY_BYTES {
             return Err(AssistantError::Limit("local model reply bytes"));
         }
-        if response.message.content.trim().is_empty() {
+        if content.trim().is_empty() {
             return Err(AssistantError::InvalidModelResponse);
         }
-        Ok(response.message.content)
+        Ok(content)
     }
 }
 
@@ -140,4 +189,21 @@ struct Reply {
 #[derive(Deserialize)]
 struct Message {
     content: String,
+}
+
+#[derive(Deserialize)]
+struct OpenAiReply {
+    choices: Vec<OpenAiChoice>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChoice {
+    message: OpenAiMessage,
+}
+
+#[derive(Deserialize)]
+struct OpenAiMessage {
+    content: Option<String>,
+    tool_calls: Option<Vec<serde_json::Value>>,
+    function_call: Option<serde_json::Value>,
 }

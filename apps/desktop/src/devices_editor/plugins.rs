@@ -43,6 +43,9 @@ struct ActiveEditor {
     events: Receiver<HostEvent>,
     phase: Phase,
     parameters: Vec<(ParameterInfo, f32)>,
+    claims: Vec<i32>,
+    claim_version: u64,
+    keys: Vec<ndms_plugins::EditorKeyEvent>,
 }
 
 #[derive(Clone)]
@@ -73,6 +76,7 @@ enum NativeWindow {
 }
 
 enum HostCommand {
+    Claims(u64, Vec<i32>),
     Reopen,
     SetParameter { id: u32, value: f32 },
     Save,
@@ -80,6 +84,7 @@ enum HostCommand {
 }
 
 enum HostEvent {
+    Keys(u64, Vec<ndms_plugins::EditorKeyEvent>),
     Window {
         open: bool,
     },
@@ -98,6 +103,40 @@ enum HostEvent {
     },
     Closed,
     Failed(String),
+}
+
+impl super::DeviceEditor {
+    pub(crate) fn editor_input(
+        &mut self,
+        ctx: &Context,
+        layout: Option<&[egui::Key; 17]>,
+    ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
+        let editor = self.plugins.editor.as_mut()?;
+        let visible = matches!(
+            editor.phase,
+            Phase::EditorOpen | Phase::Parameters(NativeWindow::Open)
+        );
+        let active = layout.filter(|_| visible);
+        let claims = active.map(|keys| keys.map(|key| i32::from(key.name().as_bytes()[0])));
+        let requested = claims.as_ref().map_or(&[][..], |keys| keys.as_slice());
+        if visible {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if requested != editor.claims {
+            editor.keys.clear();
+            let next = editor.claim_version.wrapping_add(1);
+            if editor
+                .request
+                .try_send(HostCommand::Claims(next, requested.to_vec()))
+                .is_ok()
+            {
+                editor.claim_version = next;
+                editor.claims = requested.to_vec();
+            }
+            return None;
+        }
+        active.map(|_| std::mem::take(&mut editor.keys))
+    }
 }
 
 impl PluginInspector {
@@ -200,6 +239,13 @@ impl PluginInspector {
 
         let device = editor.target.device;
         match editor.events.try_recv() {
+            Ok(HostEvent::Keys(version, keys)) => {
+                if editor.claim_version == version {
+                    editor.keys = keys;
+                }
+                ctx.request_repaint();
+                None
+            }
             Ok(HostEvent::Window { open }) => {
                 if !open {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -583,7 +629,7 @@ fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, S
     let plugin = target.plugin;
     let binary = target.binary.clone();
     let (request, requests) = mpsc::sync_channel(1);
-    let (event, events) = mpsc::channel();
+    let (event, events) = mpsc::sync_channel(16);
     std::thread::Builder::new()
         .name("ndms-plugin-editor-ui".into())
         .spawn(move || {
@@ -605,6 +651,9 @@ fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, S
         events,
         phase: Phase::Opening,
         parameters: Vec::new(),
+        claims: Vec::new(),
+        claim_version: 0,
+        keys: Vec::new(),
     })
 }
 
@@ -614,7 +663,7 @@ fn run_editor(
     plugin: PluginId,
     binary: Option<&ApprovedBinary>,
     commands: Receiver<HostCommand>,
-    event: &mpsc::Sender<HostEvent>,
+    event: &SyncSender<HostEvent>,
 ) -> Result<(), String> {
     let initial = reference
         .map(|reference| read_hosted_state(doc, plugin, reference))
@@ -663,8 +712,19 @@ fn run_editor(
     if event.send(initial_event).is_err() {
         return host.close().map_err(|error| error.to_string());
     }
+    let mut claimed = Vec::new();
+    let mut version = 0;
     loop {
-        match commands.recv_timeout(POLL) {
+        let delay = if open && !claimed.is_empty() {
+            Duration::from_millis(12)
+        } else {
+            POLL
+        };
+        match commands.recv_timeout(delay) {
+            Ok(HostCommand::Claims(next, tokens)) => {
+                version = next;
+                claimed = tokens;
+            }
             Ok(HostCommand::Reopen) => {
                 let status = match host.open_editor() {
                     Ok(_) => {
@@ -699,10 +759,13 @@ fn run_editor(
             }
             Ok(HostCommand::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) if open => {
-                open = host
-                    .editor_status()
-                    .map_err(|error| error.to_string())?
-                    .is_some();
+                let (window, keys) = host
+                    .service_editor(&claimed)
+                    .map_err(|error| error.to_string())?;
+                open = window.is_some();
+                if !keys.is_empty() && event.send(HostEvent::Keys(version, keys)).is_err() {
+                    break;
+                }
                 if !open && event.send(HostEvent::Window { open }).is_err() {
                     break;
                 }

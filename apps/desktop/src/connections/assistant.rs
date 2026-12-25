@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, ScrollArea, Ui};
-use ndms_assistant::{ActProposal, Cancellation, Decision, ManualHit, propose_act, search_manual};
+use ndms_assistant::{
+    ActProposal, Cancellation, Decision, ManualHit, preview_model_act, propose_act, search_manual,
+};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::theme;
+
+mod local;
+use local::{Context, LocalPanel, Target};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
@@ -29,11 +34,13 @@ pub(crate) struct AssistantPanel {
     draft: Draft,
     proposal: Option<Proposal>,
     status: Option<Status>,
+    local: LocalPanel,
 }
 
 struct Proposal {
     edit: ActProposal,
     summary: Vec<String>,
+    model: bool,
 }
 
 #[derive(Default)]
@@ -52,8 +59,20 @@ struct Status {
 impl AssistantPanel {
     pub(crate) fn reset(&mut self) {
         self.proposal = None;
+        self.local.reset();
         self.draft = Draft::default();
         self.status = None;
+    }
+
+    pub(crate) fn close_model(&mut self) {
+        self.local.cancel();
+        if self
+            .proposal
+            .as_ref()
+            .is_some_and(|proposal| proposal.model)
+        {
+            self.proposal = None;
+        }
     }
 
     pub(crate) fn show(
@@ -74,13 +93,50 @@ impl AssistantPanel {
 
         ui.horizontal(|ui| {
             let previous = self.mode;
-            ui.selectable_value(&mut self.mode, Mode::Ask, "Ask · Manual");
+            ui.selectable_value(&mut self.mode, Mode::Ask, "Ask");
             ui.selectable_value(&mut self.mode, Mode::Act, "Act · Project edits");
             if previous != self.mode {
                 self.proposal = None;
+                self.local.cancel();
                 self.status = None;
             }
         });
+        ui.separator();
+        let context = if self.mode == Mode::Act && self.proposal.is_none() {
+            session.and_then(|session| {
+                let (track, metadata) = self.draft.selected(session)?;
+                Some(Context {
+                    target: Target {
+                        stamp: session.stamp(),
+                        track,
+                    },
+                    bpm: session.document().manifest()["transport"]["bpm"]
+                        .as_f64()
+                        .unwrap_or(120.0),
+                    name: metadata["name"].as_str().unwrap_or("Untitled"),
+                    volume: metadata["volume"].as_f64().unwrap_or(1.0),
+                })
+            })
+        } else {
+            None
+        };
+        if let Some((target, reply)) = self.local.show(ui, self.mode, context, recording)
+            && let Some(session) = session
+        {
+            self.receive_model_proposal(session, target, &reply);
+        }
+        if !self.local.enabled()
+            && self
+                .proposal
+                .as_ref()
+                .is_some_and(|proposal| proposal.model)
+        {
+            self.proposal = None;
+        }
+        if let Some(query) = self.local.take_manual_query() {
+            self.search = query;
+            return Some(AssistantAction::Search);
+        }
         ui.separator();
         let action = match self.mode {
             Mode::Ask => self.show_ask(ui),
@@ -97,6 +153,52 @@ impl AssistantPanel {
             );
         }
         action
+    }
+
+    fn receive_model_proposal(&mut self, session: &ProjectSession, target: Target, reply: &str) {
+        let result = preview_model_act(
+            session,
+            target.stamp,
+            target.track,
+            reply,
+            &Cancellation::default(),
+        );
+        match result {
+            Ok(edit) => {
+                let metadata = session
+                    .track_index(target.track)
+                    .and_then(|index| session.document().manifest()["tracks"].get(index));
+                let old_name = metadata
+                    .and_then(|track| track["name"].as_str())
+                    .unwrap_or("Untitled");
+                let summary = edit
+                    .commands()
+                    .iter()
+                    .filter_map(|command| match command {
+                        Command::SetTempo { bpm } => Some(format!("Tempo → {bpm} BPM")),
+                        Command::SetVolume { value, .. } => {
+                            Some(format!("{old_name:?} volume → {value}"))
+                        }
+                        Command::RenameTrack { name, .. } => {
+                            Some(format!("Track name · {old_name:?} → {name:?}"))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                self.proposal = Some(Proposal {
+                    edit,
+                    summary,
+                    model: true,
+                });
+                self.status = None;
+            }
+            Err(_) => {
+                self.status = Some(Status {
+                    text: "The local model did not return a valid edit. Retry or prepare an edit manually.".into(),
+                    error: true,
+                });
+            }
+        }
     }
 
     fn show_ask(&mut self, ui: &mut Ui) -> Option<AssistantAction> {
@@ -249,7 +351,11 @@ impl AssistantPanel {
                     &cancel,
                 )
                 .map_err(|error| error.to_string())?;
-                self.proposal = Some(Proposal { edit, summary });
+                self.proposal = Some(Proposal {
+                    edit,
+                    summary,
+                    model: false,
+                });
                 Ok(false)
             }
             AssistantAction::Apply(stamp) if self.mode == Mode::Act => {
@@ -496,5 +602,43 @@ mod tests {
         assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.35);
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &before);
+    }
+
+    #[test]
+    fn model_preview_is_discarded_on_close_and_applied_only_at_its_revision() {
+        let doc = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120},
+                "tracks": [{"type": 0, "name": "Calibrator", "volume": 0.5, "pan": 0}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(doc);
+        let mut panel = AssistantPanel {
+            mode: Mode::Act,
+            ..Default::default()
+        };
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let target = Target { stamp, track };
+        let original = session.document().manifest().clone();
+        let output = r#"{"name":"Copper","bpm":126}"#;
+
+        panel.receive_model_proposal(&session, target, output);
+        assert!(panel.proposal.as_ref().unwrap().model);
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+        panel.close_model();
+        assert!(!panel.dispatch(AssistantAction::Apply(stamp), Some(&mut session), false));
+        assert!(!session.can_undo());
+
+        panel.receive_model_proposal(&session, target, output);
+        assert!(panel.dispatch(AssistantAction::Apply(stamp), Some(&mut session), false));
+        assert_eq!(session.document().manifest()["tracks"][0]["name"], "Copper");
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+        panel.receive_model_proposal(&session, target, output);
+        assert!(panel.proposal.is_none());
     }
 }

@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_bool, validate_number};
 use crate::identity::DevicePosition;
-use crate::{Command, DeviceId, DeviceKind, SessionError};
+use crate::{Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError};
 
+pub(crate) mod rhythm;
 mod transfer;
 
 const MIDI_RACK_BASE: i64 = -1000;
@@ -145,6 +146,19 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 edit.validate_audio_routes = true;
             }
         }
+        EditRhythm {
+            track,
+            edit: request,
+        } => rhythm::apply(edit, *track, request)?,
+        SetSampleRoot { track, kind, root } => {
+            let track = edit.track_index(*track)?;
+            edit.clip_track(track, crate::ClipKind::Midi)?;
+            set_sample_root(
+                &mut edit.manifest["tracks"][track]["instrument"],
+                *kind,
+                *root,
+            )?;
+        }
         SetSamplerSample { device, sample } => {
             let position = position(edit, *device)?;
             if position.kind != DeviceKind::Instrument
@@ -168,6 +182,44 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         }
         _ => unreachable!(),
     }
+    Ok(())
+}
+
+fn set_sample_root(
+    instrument: &mut Value,
+    kind: SampleInstrumentKind,
+    root: u8,
+) -> Result<(), SessionError> {
+    let code = match kind {
+        SampleInstrumentKind::Sampler => 1,
+        SampleInstrumentKind::Grain => 10,
+    };
+    if root > 127
+        || instrument["kind"].as_i64() != Some(code)
+        || instrument["pluginId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    {
+        return Err(SessionError::InvalidEdit(
+            "sample root needs a matching native instrument and a MIDI note",
+        ));
+    }
+    let current = &instrument["sampler"];
+    if !current.is_null() && !current.is_object() {
+        return Err(SessionError::MalformedField("sampler"));
+    }
+    if current["rootNote"].as_u64() == Some(u64::from(root))
+        || current["rootNote"].is_null() && root == 60
+    {
+        return Ok(());
+    }
+    let sampler = object(instrument, "instrument")?
+        .entry("sampler")
+        .or_insert_with(|| json!({}));
+    if sampler.is_null() {
+        *sampler = json!({});
+    }
+    object(sampler, "sampler")?.insert("rootNote".into(), json!(root));
     Ok(())
 }
 
@@ -827,9 +879,15 @@ fn read_native_state(
     edit: &Candidate<'_>,
     pos: DevicePosition,
 ) -> Result<Option<Vec<u8>>, SessionError> {
+    read_native_state_from(&edit.document, get(edit, pos))
+}
+
+fn read_native_state_from(
+    document: &ndms_project::ProjectDocument,
+    instrument: &Value,
+) -> Result<Option<Vec<u8>>, SessionError> {
     use std::io::Read;
     const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
-    let instrument = get(edit, pos);
     let Some(reference) = instrument["state"]
         .as_str()
         .filter(|value| !value.is_empty())
@@ -840,7 +898,7 @@ fn read_native_state(
             Err(SessionError::MalformedField("instrument.state"))
         };
     };
-    let path = edit.document.resolve_bundle_file(reference)?;
+    let path = document.resolve_bundle_file(reference)?;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_STATE_BYTES + 1)

@@ -2613,3 +2613,371 @@ fn consolidation_returns_appended_placements_and_rejects_partial_midi_ranges() {
         assert_eq!(overview["tracks"][0]["clips"].as_array().unwrap().len(), 3);
     });
 }
+
+#[test]
+fn rhythm_edits_validate_whole_patterns_and_round_trip_one_undo() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("instruments").unwrap()).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let track = result(&client.tool("add_instrument_track", json!({"kind":12}), None));
+        let args = json!({"trackId":track});
+        let original = client.tool("get_rhythm", args.clone(), None);
+        assert_eq!(result(&original)["voices"].as_array().unwrap().len(), 8);
+        let stamp = recent(&original);
+        let invalid = client.tool(
+            "set_rhythm_pattern",
+            json!({"trackId":track,"rows":{
+                "kick":"x...|x...|x...|x...", "snare":"bad"
+            }}),
+            Some(stamp),
+        );
+        assert_eq!(invalid["result"]["isError"], true);
+        assert_eq!(recent(&invalid), stamp);
+
+        let edited = client.tool(
+            "set_rhythm_pattern",
+            json!({"trackId":track,"rows":{
+                "kick":"x...|o...|X...|....", "snare":"....|x...|....|x..."
+            }}),
+            Some(stamp),
+        );
+        assert!(result(&edited).as_str().unwrap().contains("Kick"));
+        assert_ne!(recent(&edited), stamp);
+        let saved = result(&client.tool("get_rhythm", args.clone(), None));
+        assert_eq!(saved["voices"][0]["pattern"], "x...o...X.......");
+        assert_eq!(saved["voices"][1]["steps"][1]["index"], 12);
+        assert_eq!(saved["voices"][0]["steps"][2]["accent"], true);
+        assert!(saved["playingStep"].is_null());
+
+        let invalid = client.tool(
+            "set_rhythm_row",
+            json!({"trackId":track,"voice":0,"onSteps":[
+                {"index":1,"velocity":0.8,"accent":false}, {"index":1,"velocity":0.4,"accent":true}
+            ]}),
+            None,
+        );
+        assert_eq!(invalid["result"]["isError"], true);
+        assert_eq!(recent(&invalid), recent(&edited));
+        let stale = client.tool(
+            "select_rhythm_bank",
+            json!({"trackId":track,"bank":2}),
+            Some(stamp),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        assert_eq!(recent(&stale), recent(&edited));
+        let undo = client.tool("undo", json!({}), Some(recent(&edited)));
+        assert_eq!(result(&undo), true);
+        assert_eq!(
+            result(&client.tool("get_rhythm", args, None)),
+            result(&original)
+        );
+    });
+}
+
+#[test]
+fn twin_pattern_route_and_clip_use_the_same_atomic_session() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("instruments,arrangement").unwrap())
+            .unwrap();
+    owner(&mut server, &mut session, |client| {
+        let track = result(&client.tool("add_instrument_track", json!({"kind":18}), None));
+        let args = json!({"trackId":track,"pattern":2});
+        let original = client.tool("get_twin_pattern", args.clone(), None);
+        let stamp = recent(&original);
+        let bad = client.tool(
+            "set_twin_pattern",
+            json!({"trackId":track,"pattern":2,"rows":"C3|W9"}),
+            Some(stamp),
+        );
+        assert_eq!(bad["result"]["isError"], true);
+        assert_eq!(recent(&bad), stamp);
+        let pattern = client.tool(
+            "set_twin_pattern",
+            json!({"trackId":track,"pattern":2,
+                "rows":"C3 E3 G3:100:tie | E3 G3:90:50% | . | Db4"
+            }),
+            Some(stamp),
+        );
+        assert_eq!(result(&pattern), "pattern 2: 4 steps");
+        let readback = result(&client.tool("get_twin_pattern", args.clone(), None));
+        assert_eq!(
+            readback["rows"],
+            json!(["C3 E3 G3:100:tie", "E3 G3:90:50%", ".", "C#4:100:50%"])
+        );
+        assert_eq!(readback["sequencerOn"], true);
+        let route = client.tool(
+            "set_twin_route",
+            json!({"trackId":track,"source":"LFO 1","destination":"Morph","depthA":80}),
+            Some(recent(&pattern)),
+        );
+        assert_eq!(result(&route), "slot 7: LFO 1 → Morph (A 80%, B 80%)");
+        let device = json!({"track":track,"chain":"instrument"});
+        let state = result(&client.tool(
+            "get_device_state",
+            json!({"device":device,"options":{"part":"lo"},"raw":true}),
+            None,
+        ));
+        assert_eq!(state["readouts"]["routes"][6]["slot"], 7);
+        assert_eq!(state["readouts"]["routes"][6]["depthAPercent"], 80.);
+        assert!(
+            state["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|parameter| parameter["id"] == "lo.a.ldcut")
+        );
+        let unknown_option = client.tool(
+            "get_device_state",
+            json!({"device":device,"options":{"part":3}}),
+            None,
+        );
+        assert_eq!(unknown_option["result"]["isError"], true);
+
+        let bad_raw = client.tool(
+            "set_device_params",
+            json!({"device":device, "raw":[
+                {"id":"lo.morph","value":0.75},{"id":"lo.a.ldcut","value":1.5}
+            ]}),
+            Some(recent(&route)),
+        );
+        assert_eq!(bad_raw["result"]["isError"], true);
+        assert_eq!(recent(&bad_raw), recent(&route));
+        let updated = client.tool(
+            "set_device_params",
+            json!({"device":device, "raw":[
+                {"id":"lo.morph","value":0.75},{"id":"lo.a.ldcut","value":0.5}
+            ]}),
+            Some(recent(&route)),
+        );
+        assert!(
+            result(&updated)["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|parameter| { parameter["id"] == "lo.morph" && parameter["value"] == 0.75 })
+        );
+        assert_eq!(
+            result(&client.tool("undo", json!({}), Some(recent(&updated)))),
+            true
+        );
+        let route_stamp = client.tool("get_twin_pattern", args.clone(), None);
+        let stale = client.tool(
+            "copy_twin_side",
+            json!({"trackId":track,"edit":"a_to_b"}),
+            Some(recent(&pattern)),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        assert_eq!(recent(&stale), recent(&route_stamp));
+        let invalid_morph = client.tool(
+            "set_twin_morph_side",
+            json!({
+                "trackId":track,"side":"a","values":"ldcut=0.6, missing=1"
+            }),
+            Some(recent(&route_stamp)),
+        );
+        assert_eq!(invalid_morph["result"]["isError"], true);
+        assert_eq!(recent(&invalid_morph), recent(&route_stamp));
+        let morph = client.tool(
+            "set_twin_morph_side",
+            json!({
+                "trackId":track,"side":"a","values":"ldcut=0.6"
+            }),
+            Some(recent(&route_stamp)),
+        );
+        assert!(
+            result(&morph)
+                .as_str()
+                .unwrap()
+                .starts_with("side A: ldcut=")
+        );
+        let clip = client.tool(
+            "twin_pattern_to_clip",
+            json!({"trackId":track,"pattern":2,"startBar":3}),
+            Some(recent(&morph)),
+        );
+        assert_eq!(result(&clip), 0);
+        let notes = result(&client.tool(
+            "get_clip_notes",
+            json!({"trackId":track,"clipIndex":0}),
+            None,
+        ));
+        assert_eq!(notes.as_array().unwrap().len(), 4);
+        assert_eq!(
+            result(&client.tool("get_twin_pattern", args.clone(), None))["sequencerOn"],
+            false
+        );
+        assert_eq!(
+            result(&client.tool("undo", json!({}), Some(recent(&clip)))),
+            true
+        );
+        assert_eq!(
+            result(&client.tool("get_twin_pattern", args, None))["sequencerOn"],
+            true
+        );
+    });
+}
+
+#[test]
+fn sample_root_edits_use_exact_instrument_kind_and_midi_range() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("instruments").unwrap()).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let sampler = result(&client.tool("add_instrument_track", json!({"kind":1}), None));
+        let grain = result(&client.tool("add_instrument_track", json!({"kind":10}), None));
+        let root = client.tool(
+            "set_sampler_root",
+            json!({"trackId":sampler,"rootNote":48}),
+            None,
+        );
+        assert_eq!(result(&root), true);
+        let stamp = recent(&root);
+        let wrong_kind = client.tool(
+            "set_sampler_root",
+            json!({"trackId":grain,"rootNote":52}),
+            Some(stamp),
+        );
+        assert_eq!(wrong_kind["result"]["isError"], true);
+        assert_eq!(recent(&wrong_kind), stamp);
+        let wrong_note = client.tool(
+            "set_grain_root",
+            json!({"trackId":grain,"rootNote":128}),
+            Some(stamp),
+        );
+        assert_eq!(wrong_note["result"]["isError"], true);
+        assert_eq!(recent(&wrong_note), stamp);
+        let grain_root = client.tool(
+            "set_grain_root",
+            json!({"trackId":grain,"rootNote":52}),
+            Some(stamp),
+        );
+        assert_eq!(result(&grain_root), true);
+        assert_eq!(
+            result(&client.tool("undo", json!({}), Some(recent(&grain_root)))),
+            true
+        );
+    });
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[0]["instrument"]["sampler"]["rootNote"], 48);
+    assert!(tracks[1]["instrument"]["sampler"]["rootNote"].is_null());
+    let mut devices_only =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices").unwrap()).unwrap();
+    owner(&mut devices_only, &mut session, |client| {
+        let listing = client.request("tools/list", json!({}));
+        assert!(
+            !listing["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| {
+                    matches!(
+                        tool["name"].as_str(),
+                        Some("set_sampler_root" | "set_twin_pattern" | "get_rhythm")
+                    )
+                })
+        );
+        let rejected = client.tool("set_sampler_root", json!({"trackId":1,"rootNote":48}), None);
+        assert!(rejected["error"].is_object() || rejected["result"]["isError"] == true);
+    });
+}
+
+#[test]
+fn rhythm_effects_use_stock_metadata_and_transactional_history() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("instruments").unwrap()).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let track = result(&client.tool("add_instrument_track", json!({"kind":12}), None));
+        let args = json!({"trackId":track,"voice":"kick"});
+        let current = client.tool("get_rhythm_voice_fx", args.clone(), None);
+        assert!(result(&current).as_array().unwrap().is_empty());
+        let macros = result(&client.tool("get_rhythm_macros", json!({"trackId":track}), None));
+        assert_eq!(macros.as_array().unwrap().len(), 8);
+
+        let inserted = client.tool(
+            "add_rhythm_voice_fx",
+            json!({"trackId":track,"voice":"kick","kind":4}),
+            Some(recent(&current)),
+        );
+        assert_eq!(result(&inserted), 0);
+        let bad = client.tool(
+            "set_rhythm_voice_fx",
+            json!({"trackId":track,"voice":"kick","index":0,"values":{"Gain":9,"Missing":1}}),
+            Some(recent(&inserted)),
+        );
+        assert_eq!(bad["result"]["isError"], true);
+        assert_eq!(recent(&bad), recent(&inserted));
+        let unchanged = result(&client.tool("get_rhythm_voice_fx", args.clone(), None));
+        assert_eq!(unchanged[0]["params"][0]["value"], 0.);
+        let changed = client.tool(
+            "set_rhythm_voice_fx",
+            json!({"trackId":track,"voice":"kick","index":0,"values":{"gain":9},"bypassed":true}),
+            Some(recent(&inserted)),
+        );
+        assert!(result(&changed).as_str().unwrap().starts_with("Utility:"));
+        let stale = client.tool(
+            "remove_rhythm_voice_fx",
+            json!({"trackId":track,"voice":"kick","index":0}),
+            Some(recent(&inserted)),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        let saved = result(&client.tool("get_rhythm_voice_fx", args.clone(), None));
+        assert_eq!(saved[0]["params"][0]["value"], 9.);
+        assert_eq!(saved[0]["bypassed"], true);
+        assert_eq!(
+            result(&client.tool("undo", json!({}), Some(recent(&changed)))),
+            true
+        );
+        assert_eq!(
+            result(&client.tool("get_rhythm_voice_fx", args.clone(), None)),
+            unchanged
+        );
+        let map = client.tool("map_rhythm_macro", json!({
+            "trackId":track,"macro":0,"voice":"kick","param":"Gain","device":0,"rangeMin":0.,"rangeMax":8.
+        }), None);
+        let mapping = result(&map).as_str().unwrap().parse::<u64>().unwrap();
+        let macro_edit = client.tool(
+            "set_rhythm_macro",
+            json!({
+                "trackId":track,"macro":0,"value":0.5,"name":"Punch"
+            }),
+            Some(recent(&map)),
+        );
+        assert_eq!(result(&macro_edit), "Punch");
+        let mapping_view =
+            result(&client.tool("get_rhythm_macros", json!({"trackId":track}), None));
+        assert_eq!(mapping_view[0]["targets"][0]["mapping"], mapping);
+        assert_eq!(mapping_view[0]["targets"][0]["target"], "Utility › Gain");
+        assert_eq!(
+            result(&client.tool("get_rhythm_voice_fx", args.clone(), None))[0]["params"][0]["value"],
+            4.
+        );
+        let linked = client.tool(
+            "remove_rhythm_voice_fx",
+            json!({"trackId":track,"voice":"kick","index":0}),
+            None,
+        );
+        assert_eq!(linked["result"]["isError"], true);
+        assert_eq!(recent(&linked), recent(&macro_edit));
+        let unmapped = client.tool(
+            "unmap_rhythm_macro",
+            json!({"trackId":track,"index":mapping}),
+            None,
+        );
+        assert_eq!(result(&unmapped), 1);
+        let removed = client.tool(
+            "remove_rhythm_voice_fx",
+            json!({"trackId":track,"voice":"kick","index":0}),
+            None,
+        );
+        assert_eq!(result(&removed), true);
+        assert!(
+            result(&client.tool("get_rhythm_voice_fx", args, None))
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    });
+}

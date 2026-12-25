@@ -156,9 +156,20 @@ pub enum AutomationTarget {
     Tempo,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleInstrumentKind {
+    Sampler,
+    Grain,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    EditTwin {
+        track: TrackId,
+        edit: crate::twin::TwinEdit,
+    },
     SetVolume {
         track: TrackId,
         value: f64,
@@ -545,6 +556,15 @@ pub enum Command {
         device: DeviceId,
         source: Option<TrackId>,
         part: Option<u8>,
+    },
+    EditRhythm {
+        track: TrackId,
+        edit: crate::RhythmEdit,
+    },
+    SetSampleRoot {
+        track: TrackId,
+        kind: SampleInstrumentKind,
+        root: u8,
     },
     SetSamplerSample {
         device: DeviceId,

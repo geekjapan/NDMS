@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use ndms_engine::Renderer;
+use ndms_instruments::twin_authoring::twin_parameter_index;
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+
+const STATE: &[u8] = include_bytes!("../../instruments/tests/twin/twin.bin");
+const RATE: u32 = 48_000;
+const BEAT_RATE: f64 = 24_000.0;
+
+struct CountingAllocator;
+
+thread_local! {
+    static HEAP_OPS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn count_heap_op() {
+    let _ = HEAP_OPS.try_with(|ops| {
+        if let Some(n) = ops.get() {
+            ops.set(Some(n + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_heap_op();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count_heap_op();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn fixture(state: &[u8], lanes: Value) -> ProjectDocument {
+    let (doc, state) = ProjectDocument::new().with_plugin_state(state).unwrap();
+    doc.with_manifest(json!({
+        "formatVersion":39, "transport":{"bpm":120},
+        "tracks":[{"type":1,"volume":0.5,"instrument":{"kind":18,"state":state},
+            "automation":lanes,
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                {"pitch":57,"start":17.000001/BEAT_RATE,"length":6895.0/BEAT_RATE,"velocity":102.0_f32/127.0},
+                {"pitch":62,"start":2198.000001/BEAT_RATE,"length":183.0/BEAT_RATE,"velocity":76.0_f32/127.0},
+            ]}]
+        }]
+    })).unwrap()
+}
+
+fn cutoff() -> Value {
+    json!({
+        "target":3,"deviceIndex":-1,"pluginParamId":"lo.a.ldcut","points":[
+            {"beat":0,"value":0.06,"curve":0.22},
+            {"beat":701.000001/BEAT_RATE,"value":0.84,"curve":-0.7},
+            {"beat":1728.0/BEAT_RATE,"value":0.2},
+            {"beat":3981.000001/BEAT_RATE,"value":0.69},
+        ],
+    })
+}
+
+fn render(doc: &ProjectDocument, size: usize) -> Vec<[f32; 2]> {
+    let mut renderer = Renderer::prepare(doc, RATE).unwrap();
+    let mut pcm = vec![[f32::NAN; 2]; 8192];
+    HEAP_OPS.set(Some(0));
+    for block in pcm.chunks_mut(size) {
+        renderer.process(block);
+    }
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(!renderer.faulted());
+    assert_eq!(renderer.position(), 8192);
+    assert!(pcm.iter().flatten().all(|sample| sample.is_finite()));
+    pcm
+}
+
+fn assert_samples(left: &[[f32; 2]], right: &[[f32; 2]]) {
+    for (index, (left, right)) in left
+        .iter()
+        .flatten()
+        .zip(right.iter().flatten())
+        .enumerate()
+    {
+        assert!(
+            (left - right).abs() < 1e-6,
+            "sample {index}: {left} / {right}"
+        );
+    }
+}
+
+#[test]
+fn stable_twin_lane_matches_native_breakpoints_in_real_time_and_keeps_state() {
+    let doc = fixture(STATE, json!([cutoff()]));
+    let pcm = render(&doc, 128);
+    let plain = render(&fixture(STATE, json!([])), 128);
+    assert!(
+        pcm.iter()
+            .flatten()
+            .zip(plain.iter().flatten())
+            .any(|(left, right)| (left - right).abs() > 0.1)
+    );
+
+    // Pinned Nota ea4778c2, C ABI rolling 128-frame callbacks at 48 kHz.
+    for (frame, expected) in [
+        (80, [-0.000_297_177_76, -0.000_182_110_77]),
+        (701, [-0.012_459_327, -0.007_635_087]),
+        (736, [0.001_647_178_8, 0.001_009_392_7]),
+        (1728, [0.048_993_956, 0.030_023_534]),
+        (2250, [-0.008_606_927, -0.001_449_613_8]),
+        (3982, [-0.014_423_666, -0.008_839_482]),
+        (7221, [-0.006_658_245, -0.004_080_179]),
+    ] {
+        assert_samples(&pcm[frame..=frame], &[expected]);
+    }
+    assert_samples(&pcm, &render(&doc, 73));
+    let reference = doc.manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(doc.resolve_bundle_file(reference).unwrap()).unwrap(),
+        STATE
+    );
+}
+
+#[test]
+fn layered_voices_keep_independent_automation_and_empty_or_unknown_lanes_are_inert() {
+    let mut layered = STATE.to_vec();
+    let mode = twin_parameter_index("mode").unwrap();
+    layered[8 + 4 * mode..12 + 4 * mode].copy_from_slice(&0.5_f32.to_le_bytes());
+    let original = render(&fixture(&layered, json!([])), 128);
+    let lower = cutoff();
+    let mut upper = cutoff();
+    upper["pluginParamId"] = json!("up.a.ldcut");
+    let low_only = render(&fixture(&layered, json!([&lower])), 128);
+    let high_only = render(&fixture(&layered, json!([&upper])), 128);
+    let both = render(&fixture(&layered, json!([lower, upper])), 128);
+    assert!(original != low_only);
+    assert!(original != high_only);
+    assert!(both != low_only);
+    assert!(both != high_only);
+
+    let mut suppressed = cutoff();
+    suppressed["suppressRead"] = json!(true);
+    let mut retained = cutoff();
+    retained["pluginParamId"] = json!("no-longer-installed");
+    let mut empty = cutoff();
+    empty["points"] = json!([]);
+    assert_eq!(
+        original,
+        render(
+            &fixture(&layered, json!([suppressed, retained, empty])),
+            128
+        )
+    );
+}
+
+#[test]
+fn configuration_and_numeric_addresses_remain_unsupported() {
+    let mut config = cutoff();
+    config["pluginParamId"] = json!("mode");
+    let mut numeric = cutoff();
+    numeric["target"] = json!(2);
+    numeric["paramIndex"] = json!(twin_parameter_index("lo.a.ldcut").unwrap());
+    let mut wrong_range = cutoff();
+    wrong_range["points"][0]["value"] = json!(1.1);
+    for (lanes, message) in [
+        (
+            json!([config]),
+            "unsupported built-in instrument automation parameter",
+        ),
+        (json!([numeric]), "instrument automation"),
+        (
+            json!([wrong_range]),
+            "invalid normalized instrument automation points",
+        ),
+        (
+            json!([cutoff(), cutoff()]),
+            "duplicate built-in instrument automation parameter",
+        ),
+    ] {
+        let err = Renderer::prepare(&fixture(STATE, lanes), RATE)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}

@@ -1,0 +1,765 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::ops::RangeInclusive;
+
+use eframe::egui::{self, Ui};
+use ndms_racks::{Chain, RackKind, RackState};
+use ndms_session::{Command, DeviceId, DeviceKind, RackEdit, Stamp, TrackId};
+
+use crate::{mixer, theme};
+
+use super::super::{available_devices, device_name};
+use super::ChainDetails;
+
+mod macros;
+use macros::Macros;
+
+pub(super) const CHILD_LIMIT: usize = 1024;
+const CHAIN_LIMIT: usize = 128;
+const MIDI_CHAIN_LIMIT: usize = 16;
+
+pub(super) struct ConfirmRackEdit {
+    stamp: Stamp,
+    track: TrackId,
+    subject: String,
+    verb: &'static str,
+    command: Command,
+}
+
+impl ConfirmRackEdit {
+    pub(super) fn remove(stamp: Stamp, track: TrackId, subject: String, command: Command) -> Self {
+        Self {
+            stamp,
+            track,
+            subject,
+            verb: "Remove",
+            command,
+        }
+    }
+
+    pub(super) fn show(
+        self,
+        context: &egui::Context,
+        stamp: Stamp,
+        track: TrackId,
+        commands: &mut Vec<Command>,
+    ) -> Option<Self> {
+        if self.stamp != stamp || self.track != track {
+            return None;
+        }
+        let dialog = egui::Modal::new(egui::Id::new("confirm-rack-edit")).show(context, |ui| {
+            ui.set_max_width(360.0);
+            ui.heading(format!("{} {}?", self.verb, self.subject));
+            ui.label("Linked settings may be removed. You can undo this edit.");
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel").clicked();
+                let confirm = ui
+                    .button(format!("Confirm {}", self.verb.to_lowercase()))
+                    .clicked();
+                (confirm, cancel)
+            })
+            .inner
+        });
+        let (confirm, cancel) = dialog.inner;
+        if confirm {
+            commands.push(self.command);
+        } else if !cancel && !dialog.should_close() {
+            return Some(self);
+        }
+        None
+    }
+}
+
+pub(super) struct RackEditor<'a> {
+    pub(super) rack: DeviceId,
+    stamp: Stamp,
+    track: TrackId,
+    pub(super) commands: &'a mut Vec<Command>,
+    confirmation: &'a mut Option<ConfirmRackEdit>,
+}
+
+impl<'a> RackEditor<'a> {
+    pub(super) fn new(
+        rack: DeviceId,
+        stamp: Stamp,
+        track: TrackId,
+        commands: &'a mut Vec<Command>,
+        confirmation: &'a mut Option<ConfirmRackEdit>,
+    ) -> Self {
+        Self {
+            rack,
+            stamp,
+            track,
+            commands,
+            confirmation,
+        }
+    }
+
+    pub(super) fn apply(&mut self, edit: RackEdit) {
+        self.commands.push(Command::EditRack {
+            rack: self.rack,
+            edit,
+        });
+    }
+
+    pub(super) fn remove(&mut self, subject: String, edit: RackEdit) {
+        self.confirm("Remove", subject, edit);
+    }
+
+    fn confirm(&mut self, verb: &'static str, subject: String, edit: RackEdit) {
+        *self.confirmation = Some(ConfirmRackEdit {
+            stamp: self.stamp,
+            track: self.track,
+            subject,
+            verb,
+            command: Command::EditRack {
+                rack: self.rack,
+                edit,
+            },
+        });
+    }
+}
+
+pub(super) struct RackControls {
+    pub(super) kind: RackKind,
+    gain: f32,
+    mode: i32,
+    selector: f32,
+    dry_wet: f32,
+    pdc: bool,
+    selector_follow: bool,
+    mono: bool,
+    glide: f32,
+    merge: bool,
+    thru: bool,
+    swing: f32,
+    humanize: f32,
+    macros: Option<Macros>,
+    saved_macros: Vec<(String, f32)>,
+}
+
+impl RackControls {
+    pub(super) fn from_state(state: &RackState, editable: bool) -> Self {
+        Self {
+            kind: state.kind,
+            gain: state.volume,
+            mode: state.mode,
+            selector: state.selector,
+            dry_wet: state.dry_wet,
+            pdc: state.pdc,
+            selector_follow: state.selector_follow,
+            mono: state.mono,
+            glide: state.glide,
+            merge: state.merge,
+            thru: state.thru,
+            swing: state.swing,
+            humanize: state.humanize,
+            macros: editable.then(|| Macros::from_state(state)),
+            saved_macros: if editable {
+                Vec::new()
+            } else {
+                state
+                    .macro_names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, name)| {
+                        let value = state.macro_values[index];
+                        let mapped = state
+                            .mappings
+                            .iter()
+                            .any(|mapping| mapping.macro_index == index as i32);
+                        if name.is_empty() && !mapped && value == 0.0 {
+                            return None;
+                        }
+                        let name = if name.is_empty() {
+                            format!("Macro {}", index + 1)
+                        } else {
+                            name.clone()
+                        };
+                        Some((name, value))
+                    })
+                    .collect()
+            },
+        }
+    }
+
+    pub(super) fn show_readonly(&self, ui: &mut Ui) {
+        if !self.saved_macros.is_empty() {
+            ui.collapsing("Saved macros", |ui| {
+                for (name, value) in &self.saved_macros {
+                    ui.add(
+                        egui::Label::new(theme::secondary(format!("{name} · {value:.3}"))).wrap(),
+                    );
+                }
+            });
+        }
+    }
+
+    pub(super) fn show(&self, ui: &mut Ui, chains: &[ChainDetails], edit: &mut RackEditor<'_>) {
+        let drum = self.kind == RackKind::Drum;
+        let label = if drum { "Add pad" } else { "Add chain" };
+        if ui
+            .add_enabled(
+                chains.len() < chain_limit(self.kind),
+                egui::Button::new(label),
+            )
+            .on_disabled_hover_text("Rack chain capacity reached.")
+            .clicked()
+        {
+            edit.apply(RackEdit::AddChain {
+                instrument_kind: None,
+            });
+            if drum && let Some(note) = next_pad_note(chains) {
+                edit.apply(RackEdit::SetChainTrigger {
+                    chain: chains.len(),
+                    note,
+                });
+            }
+        }
+        ui.collapsing("Rack settings", |ui| {
+            if matches!(self.kind, RackKind::Audio | RackKind::Midi) {
+                let modes = [(0, "Parallel"), (1, "Series"), (2, "Select")];
+                let modes = modes
+                    .into_iter()
+                    .filter(|(mode, _)| self.kind != RackKind::Midi || *mode != 1);
+                mode_picker(ui, self.mode, modes, edit);
+            }
+            if matches!(self.kind, RackKind::Audio | RackKind::Midi) {
+                scalar(ui, "Rack selector", self.selector, 0.0..=1.0, |selector| {
+                    edit.apply(RackEdit::SetSelector { selector });
+                });
+            }
+            if self.kind != RackKind::Midi {
+                scalar(ui, "Rack gain", self.gain, 0.0..=4.0, |volume| {
+                    edit.apply(RackEdit::SetRackGain { volume });
+                });
+            }
+            match self.kind {
+                RackKind::Audio => {
+                    check(ui, "Delay compensation", self.pdc, |enabled| {
+                        edit.apply(RackEdit::SetRackPdc { enabled });
+                    });
+                    scalar(ui, "Dry/Wet", self.dry_wet, 0.0..=1.0, |value| {
+                        edit.apply(RackEdit::SetDryWet { value });
+                    });
+                    check(ui, "Follow selector", self.selector_follow, |follow| {
+                        edit.apply(RackEdit::SetSelectorFollow { follow });
+                    });
+                }
+                RackKind::Midi => {
+                    check(ui, "Merge MIDI chains", self.merge, |merge| {
+                        edit.apply(RackEdit::SetMidiOutput {
+                            merge: Some(merge),
+                            thru: None,
+                        });
+                    });
+                    check(ui, "Pass input through", self.thru, |thru| {
+                        edit.apply(RackEdit::SetMidiOutput {
+                            merge: None,
+                            thru: Some(thru),
+                        });
+                    });
+                }
+                RackKind::Instrument => {
+                    check(ui, "Mono", self.mono, |mono| {
+                        edit.apply(RackEdit::SetInstrumentBehavior {
+                            mono: Some(mono),
+                            glide: None,
+                        });
+                    });
+                    scalar(ui, "Glide", self.glide, 0.0..=1.0, |glide| {
+                        edit.apply(RackEdit::SetInstrumentBehavior {
+                            mono: None,
+                            glide: Some(glide),
+                        });
+                    });
+                }
+                RackKind::Drum => {
+                    scalar(ui, "Swing", self.swing, 0.0..=1.0, |swing| {
+                        edit.apply(RackEdit::SetKitTiming {
+                            swing: Some(swing),
+                            humanize: None,
+                        });
+                    });
+                    scalar(ui, "Humanize", self.humanize, 0.0..=1.0, |humanize| {
+                        edit.apply(RackEdit::SetKitTiming {
+                            swing: None,
+                            humanize: Some(humanize),
+                        });
+                    });
+                }
+            }
+        });
+        if let Some(macros) = &self.macros {
+            macros.show(ui, edit);
+        }
+    }
+}
+
+fn mode_picker(
+    ui: &mut Ui,
+    current: i32,
+    choices: impl Iterator<Item = (u8, &'static str)> + Clone,
+    edit: &mut RackEditor<'_>,
+) {
+    let selected = choices
+        .clone()
+        .find(|(mode, _)| i32::from(*mode) == current)
+        .map_or("Unknown", |(_, label)| label);
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label("Rack mode");
+        egui::ComboBox::from_id_salt("rack-mode")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (mode, title) in choices {
+                    if ui
+                        .selectable_label(i32::from(mode) == current, title)
+                        .clicked()
+                    {
+                        edit.apply(RackEdit::SetRackMode { mode });
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+}
+
+fn next_pad_note(chains: &[ChainDetails]) -> Option<u8> {
+    (36..=127).chain(0..36).find(|note| {
+        !chains
+            .iter()
+            .any(|chain| chain.controls.trigger == i32::from(*note))
+    })
+}
+
+fn chain_limit(kind: RackKind) -> usize {
+    if kind == RackKind::Midi {
+        MIDI_CHAIN_LIMIT
+    } else {
+        CHAIN_LIMIT
+    }
+}
+
+pub(super) struct ChainControls {
+    name: String,
+    gain: f32,
+    pan: f32,
+    mute: bool,
+    solo: bool,
+    trigger: i32,
+    choke: i32,
+    tune: i32,
+    decay: f32,
+    key: [i32; 2],
+    velocity: [i32; 2],
+    select: [i32; 2],
+    transpose: i32,
+    velocity_scale: f32,
+    instrument: i32,
+    has_instrument: bool,
+    audio_count: usize,
+    midi_count: usize,
+}
+
+impl ChainControls {
+    pub(super) fn from_state(chain: &Chain) -> Self {
+        Self {
+            name: chain.name.clone(),
+            gain: chain.gain,
+            pan: chain.pan,
+            mute: chain.mute,
+            solo: chain.solo,
+            trigger: chain.trigger,
+            choke: chain.choke_group,
+            tune: chain.tune,
+            decay: chain.decay,
+            key: chain.key,
+            velocity: chain.velocity,
+            select: chain.select,
+            transpose: chain.transpose,
+            velocity_scale: chain.velocity_scale,
+            instrument: chain.instrument.kind,
+            has_instrument: chain.instrument.kind >= 0 || !chain.instrument.plugin_id.is_empty(),
+            audio_count: chain.effects.len(),
+            midi_count: chain.midi.len(),
+        }
+    }
+
+    pub(super) fn show(
+        &self,
+        ui: &mut Ui,
+        kind: RackKind,
+        display: &str,
+        chain: usize,
+        chains: &[ChainDetails],
+        edit: &mut RackEditor<'_>,
+    ) {
+        self.insertion(ui, kind, display, chain, edit);
+        ui.collapsing("Chain settings", |ui| {
+            if let Some(name) = edit_name(ui, "Chain name", &self.name, edit.stamp) {
+                edit.apply(RackEdit::SetChainName { chain, name });
+            }
+            self.mix(ui, kind, chain, edit);
+            self.zones(ui, kind, chain, edit);
+        });
+        self.actions(ui, kind, display, chain, chains, edit);
+    }
+
+    fn insertion(
+        &self,
+        ui: &mut Ui,
+        kind: RackKind,
+        display: &str,
+        chain: usize,
+        edit: &mut RackEditor<'_>,
+    ) {
+        ui.vertical(|ui| {
+            if matches!(kind, RackKind::Instrument | RackKind::Drum)
+                && let Some(instrument_kind) = device_menu(
+                    ui,
+                    if self.has_instrument {
+                        "Replace chain instrument"
+                    } else {
+                        "Add chain instrument"
+                    },
+                    DeviceKind::Instrument,
+                    true,
+                    |code| code != self.instrument && !matches!(code, 1 | 3 | 4 | 20),
+                )
+            {
+                let set = RackEdit::SetChainInstrument {
+                    chain,
+                    instrument_kind,
+                };
+                if self.has_instrument {
+                    edit.confirm("Replace", format!("{display} instrument"), set);
+                } else {
+                    edit.apply(set);
+                }
+            }
+            if self.has_instrument && ui.button("Remove chain instrument").clicked() {
+                edit.remove(
+                    format!("{display} instrument"),
+                    RackEdit::SetChainInstrument {
+                        chain,
+                        instrument_kind: -1,
+                    },
+                );
+            }
+            if kind == RackKind::Midi || (kind == RackKind::Instrument && chain < 16) {
+                add_effect(ui, edit, chain, DeviceKind::Midi, self.midi_count);
+            }
+            if kind != RackKind::Midi {
+                add_effect(ui, edit, chain, DeviceKind::Audio, self.audio_count);
+            }
+        });
+    }
+
+    fn actions(
+        &self,
+        ui: &mut Ui,
+        kind: RackKind,
+        display: &str,
+        chain: usize,
+        chains: &[ChainDetails],
+        edit: &mut RackEditor<'_>,
+    ) {
+        let count = chains.len();
+        ui.horizontal_wrapped(|ui| {
+            for (label, destination) in [
+                ("Move chain up", chain.checked_sub(1)),
+                ("Move chain down", (chain + 1 < count).then_some(chain + 1)),
+            ] {
+                if ui
+                    .add_enabled(destination.is_some(), egui::Button::new(label))
+                    .clicked()
+                    && let Some(index) = destination
+                {
+                    edit.commands.push(Command::MoveRackChain {
+                        rack: edit.rack,
+                        chain,
+                        index,
+                    });
+                }
+            }
+            let label = if kind == RackKind::Drum {
+                "Duplicate pad"
+            } else {
+                "Duplicate chain"
+            };
+            if ui
+                .add_enabled(count < chain_limit(kind), egui::Button::new(label))
+                .clicked()
+            {
+                edit.commands.push(Command::DuplicateRackChain {
+                    rack: edit.rack,
+                    chain,
+                    index: count,
+                });
+                if kind == RackKind::Drum
+                    && let Some(note) = next_pad_note(chains)
+                {
+                    edit.apply(RackEdit::SetChainTrigger { chain: count, note });
+                }
+            }
+            let label = if kind == RackKind::Drum {
+                "Remove pad"
+            } else {
+                "Remove chain"
+            };
+            if ui
+                .add_enabled(
+                    kind != RackKind::Midi || count > 1,
+                    egui::Button::new(label),
+                )
+                .on_disabled_hover_text("A MIDI Effect Rack needs at least one chain.")
+                .clicked()
+            {
+                edit.remove(display.into(), RackEdit::RemoveChain { chain });
+            }
+        });
+    }
+
+    fn mix(&self, ui: &mut Ui, kind: RackKind, chain: usize, edit: &mut RackEditor<'_>) {
+        let midi = kind == RackKind::Midi;
+        let mut mix = Mix::default();
+        let (label, value, max) = if midi {
+            ("Velocity scale", self.velocity_scale, 2.0)
+        } else {
+            ("Chain gain", self.gain, 4.0)
+        };
+        scalar(ui, label, value, 0.0..=max, |volume| {
+            mix.volume = Some(volume)
+        });
+        if midi {
+            integer(ui, "Transpose", self.transpose, -48..=48, |transpose| {
+                mix.transpose = Some(transpose as i16)
+            });
+        } else {
+            scalar(ui, "Chain pan", self.pan, -1.0..=1.0, |pan| {
+                mix.pan = Some(pan)
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            check(ui, "Mute chain", self.mute, |mute| mix.mute = Some(mute));
+            check(ui, "Solo chain", self.solo, |solo| mix.solo = Some(solo));
+        });
+        if mix != Mix::default() {
+            edit.apply(RackEdit::SetChainMix {
+                chain,
+                volume: mix.volume,
+                pan: mix.pan,
+                mute: mix.mute,
+                solo: mix.solo,
+                transpose: mix.transpose,
+            });
+        }
+    }
+
+    fn zones(&self, ui: &mut Ui, kind: RackKind, chain: usize, edit: &mut RackEditor<'_>) {
+        if kind == RackKind::Drum {
+            integer(ui, "Pad note", self.trigger, 0..=127, |note| {
+                edit.apply(RackEdit::SetChainTrigger {
+                    chain,
+                    note: note as u8,
+                });
+            });
+            integer(ui, "Choke group", self.choke, 0..=8, |choke| {
+                edit.apply(RackEdit::SetChainPad {
+                    chain,
+                    choke: Some(choke as u8),
+                    tune: None,
+                    decay: None,
+                });
+            });
+            integer(ui, "Pad tune", self.tune, -48..=48, |tune| {
+                edit.apply(RackEdit::SetChainPad {
+                    chain,
+                    choke: None,
+                    tune: Some(tune as i16),
+                    decay: None,
+                });
+            });
+            scalar(ui, "Pad decay", self.decay, 0.0..=1.0, |decay| {
+                edit.apply(RackEdit::SetChainPad {
+                    chain,
+                    choke: None,
+                    tune: None,
+                    decay: Some(decay),
+                });
+            });
+            return;
+        }
+        let key = if kind == RackKind::Audio {
+            [None; 2]
+        } else {
+            zone(ui, "Key", self.key)
+        };
+        let velocity = if kind == RackKind::Audio {
+            [None; 2]
+        } else {
+            zone(ui, "Velocity", self.velocity)
+        };
+        let select = match kind {
+            RackKind::Audio => zone(ui, "Select", self.velocity),
+            RackKind::Midi => zone(ui, "Select", self.select),
+            RackKind::Instrument | RackKind::Drum => [None; 2],
+        };
+        if key != [None; 2] || velocity != [None; 2] || select != [None; 2] {
+            edit.apply(RackEdit::SetChainZone {
+                chain,
+                key,
+                velocity,
+                select,
+            });
+        }
+    }
+}
+
+#[derive(Default, PartialEq)]
+struct Mix {
+    volume: Option<f64>,
+    pan: Option<f64>,
+    mute: Option<bool>,
+    solo: Option<bool>,
+    transpose: Option<i16>,
+}
+
+fn add_effect(
+    ui: &mut Ui,
+    edit: &mut RackEditor<'_>,
+    chain: usize,
+    kind: DeviceKind,
+    count: usize,
+) {
+    let label = if kind == DeviceKind::Midi {
+        "Add chain MIDI effect"
+    } else {
+        "Add chain audio effect"
+    };
+    if let Some(builtin_kind) = device_menu(ui, label, kind, count < CHILD_LIMIT, |code| match kind
+    {
+        DeviceKind::Audio => !matches!(code, 5 | 28),
+        DeviceKind::Midi => !matches!(code, 6 | 7),
+        DeviceKind::Instrument => false,
+    }) {
+        edit.apply(RackEdit::AddChild {
+            chain,
+            kind,
+            builtin_kind,
+        });
+    }
+}
+
+fn device_menu(
+    ui: &mut Ui,
+    label: &str,
+    kind: DeviceKind,
+    enabled: bool,
+    accept: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button(label, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for (code, slug) in available_devices(kind) {
+                        if accept(code) && ui.button(device_name(slug)).clicked() {
+                            ui.close();
+                            return Some(code);
+                        }
+                    }
+                    None
+                })
+                .inner
+        })
+        .inner
+        .flatten()
+    })
+    .inner
+}
+
+fn edit_name(ui: &mut Ui, label: &str, original: &str, stamp: Stamp) -> Option<String> {
+    ui.push_id(label, |ui| {
+        let key = ui.id().with("name-draft");
+        let base = (stamp.generation, stamp.revision);
+        let mut value = ui
+            .data(|data| data.get_temp::<((u64, u64), String)>(key))
+            .filter(|(saved, _)| *saved == base)
+            .map_or_else(|| original.to_owned(), |(_, value)| value);
+        let mut commit = false;
+        ui.horizontal_wrapped(|ui| {
+            let heading = ui.label(label);
+            let entry = ui
+                .add(
+                    egui::TextEdit::singleline(&mut value)
+                        .desired_width(140.0)
+                        .char_limit(1024),
+                )
+                .labelled_by(heading.id);
+            commit = (entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                || ui
+                    .add_enabled(value != original, egui::Button::new("Apply name"))
+                    .clicked();
+        });
+        if commit && value != original {
+            ui.data_mut(|data| data.remove::<((u64, u64), String)>(key));
+            return Some(value);
+        }
+        if value != original {
+            ui.data_mut(|data| data.insert_temp(key, (base, value)));
+        }
+        None
+    })
+    .inner
+}
+
+fn scalar(ui: &mut Ui, label: &str, value: f32, range: RangeInclusive<f64>, set: impl FnOnce(f64)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::secondary(label));
+        if let Some(value) = mixer::number(ui, f64::from(value), range, 0.01, 3, label) {
+            set(value);
+        }
+    });
+}
+
+fn integer(
+    ui: &mut Ui,
+    label: &str,
+    value: i32,
+    range: RangeInclusive<i32>,
+    set: impl FnOnce(i32),
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::secondary(label));
+        if let Some(value) = mixer::number(
+            ui,
+            f64::from(value),
+            f64::from(*range.start())..=f64::from(*range.end()),
+            1.0,
+            0,
+            label,
+        ) {
+            set(value as i32);
+        }
+    });
+}
+
+fn zone(ui: &mut Ui, label: &str, bounds: [i32; 2]) -> [Option<u8>; 2] {
+    let mut changed = [None; 2];
+    let [low, high] = bounds;
+    integer(ui, &format!("{label} low"), low, 0..=high, |low| {
+        changed[0] = Some(low as u8)
+    });
+    integer(ui, &format!("{label} high"), high, low..=127, |high| {
+        changed[1] = Some(high as u8)
+    });
+    changed
+}
+
+fn check(ui: &mut Ui, label: &str, mut value: bool, set: impl FnOnce(bool)) {
+    if ui.checkbox(&mut value, label).changed() {
+        set(value);
+    }
+}

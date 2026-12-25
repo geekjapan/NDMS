@@ -22,11 +22,17 @@ mod session_scenes;
 mod session_slots;
 mod studio;
 mod track_authoring;
+pub mod twin;
 
 pub use clipboard::ClipSnapshot;
+pub use command::SampleInstrumentKind;
 pub use command::{
     AutomationPoint, AutomationTarget, ClipKind, ClipLoop, ClipWarp, Command, DeviceKind,
     ExpressionDimension, RecordInput, SessionNote, TrackKind, TrackOutput, WarpMarker,
+};
+pub use device::rhythm::{
+    RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
+    RhythmState, RhythmStep,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId};
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
@@ -154,6 +160,41 @@ pub struct EditPreview {
 }
 
 impl EditPreview {
+    pub fn rhythm_voice_fx(
+        &self,
+        track: TrackId,
+        voice: u8,
+    ) -> Result<Vec<RhythmFx>, SessionError> {
+        let track = self
+            .snapshot
+            .ids
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        device::rhythm::read_fx(
+            self.document(),
+            rhythm_instrument(self.document(), track)?,
+            voice,
+        )
+    }
+
+    pub fn rhythm_macros(&self, track: TrackId) -> Result<Vec<RhythmMacro>, SessionError> {
+        let track = self
+            .snapshot
+            .ids
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        device::rhythm::read_macros(self.document(), rhythm_instrument(self.document(), track)?)
+    }
+
+    pub fn rhythm_state(&self, track: TrackId) -> Result<RhythmState, SessionError> {
+        let track = self
+            .snapshot
+            .ids
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        read_rhythm(self.document(), track)
+    }
+
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
         rack_edit::read(self.document(), &self.snapshot.ids, rack)
     }
@@ -218,6 +259,35 @@ impl ProjectSession {
     pub fn device_id(&self, track: TrackId, kind: DeviceKind, index: usize) -> Option<DeviceId> {
         let track = self.track_index(track)?;
         self.current.ids.0[track].devices(kind).get(index).copied()
+    }
+
+    pub fn rhythm_voice_fx(
+        &self,
+        track: TrackId,
+        voice: u8,
+    ) -> Result<Vec<RhythmFx>, SessionError> {
+        let track = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        device::rhythm::read_fx(
+            self.document(),
+            rhythm_instrument(self.document(), track)?,
+            voice,
+        )
+    }
+
+    pub fn rhythm_macros(&self, track: TrackId) -> Result<Vec<RhythmMacro>, SessionError> {
+        let track = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        device::rhythm::read_macros(self.document(), rhythm_instrument(self.document(), track)?)
+    }
+
+    pub fn rhythm_state(&self, track: TrackId) -> Result<RhythmState, SessionError> {
+        let track = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        read_rhythm(self.document(), track)
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
@@ -656,4 +726,19 @@ impl ProjectSession {
             .checked_add(1)
             .ok_or(SessionError::RevisionExhausted)
     }
+}
+
+fn rhythm_instrument(
+    document: &ProjectDocument,
+    track: usize,
+) -> Result<&serde_json::Value, SessionError> {
+    let track = &document.manifest()["tracks"][track];
+    if track["type"].as_u64() != Some(1) {
+        return Err(SessionError::InvalidEdit("expected an instrument track"));
+    }
+    Ok(&track["instrument"])
+}
+
+fn read_rhythm(document: &ProjectDocument, track: usize) -> Result<RhythmState, SessionError> {
+    device::rhythm::read(document, rhythm_instrument(document, track)?)
 }

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde_json::Value;
 
-use crate::{ProjectDocument, ProjectError, projection};
+use crate::{MidiNoteGeometry, ProjectDocument, ProjectError, projection};
 
 /// The exact previous representation, including a missing field or an explicit null.
 #[derive(Clone, Debug)]
@@ -23,6 +23,13 @@ pub struct NoteStarts {
     clip: usize,
     values: Vec<(usize, NoteStartValue)>,
     warnings: Option<WarningExchange>,
+    manifests: Option<ManifestExchange>,
+}
+
+#[derive(Clone, Debug)]
+struct ManifestExchange {
+    expected: Weak<Value>,
+    saved: Weak<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +45,7 @@ impl NoteStarts {
             clip,
             values,
             warnings: None,
+            manifests: None,
         }
     }
 
@@ -75,16 +83,9 @@ impl ProjectDocument {
 
     /// Exchange a previously captured inverse with the current note starts.
     pub fn exchange_note_starts(&mut self, patch: &mut NoteStarts) -> Result<(), ProjectError> {
-        let notes = self
-            .manifest
-            .get_mut("tracks")
-            .and_then(Value::as_array_mut)
-            .and_then(|tracks| tracks.get_mut(patch.track))
-            .and_then(|track| track.get_mut("midiClips"))
-            .and_then(Value::as_array_mut)
-            .and_then(|clips| clips.get_mut(patch.clip))
-            .and_then(|clip| clip.get_mut("notes"))
-            .and_then(Value::as_array_mut)
+        let (track, clip) = patch.clip_position();
+        let notes = self.manifest["tracks"][track]["midiClips"][clip]["notes"]
+            .as_array()
             .ok_or_else(invalid)?;
         if !patch.values.windows(2).all(|pair| pair[0].0 < pair[1].0)
             || !patch
@@ -94,29 +95,50 @@ impl ProjectDocument {
         {
             return Err(invalid());
         }
-
-        swap(notes, &mut patch.values);
-        let previous_warnings = if let Some(warnings) = &patch.warnings
-            && Arc::ptr_eq(&self.warnings, &warnings.expected)
+        let warnings = if let Some(exchange) = &patch.warnings
+            && Arc::ptr_eq(&self.warnings, &exchange.expected)
         {
-            std::mem::replace(&mut self.warnings, warnings.saved.clone())
+            exchange.saved.clone()
         } else {
-            match projection::inspect(self) {
-                Ok(warnings) => {
-                    let mut next = self.import_warnings.clone();
-                    next.extend(warnings);
-                    std::mem::replace(&mut self.warnings, next.into())
-                }
-                Err(error) => {
-                    let notes =
-                        self.manifest["tracks"][patch.track]["midiClips"][patch.clip]["notes"]
-                            .as_array_mut()
-                            .expect("the note edit cannot change the clip shape");
-                    swap(notes, &mut patch.values);
-                    return Err(error);
-                }
-            }
+            // Arrangement note starts are outside the diagnostic schema.
+            // Check all actual referenced files before changing the raw document.
+            let mut warnings = self.import_warnings.clone();
+            warnings.extend(projection::inspect(self)?);
+            warnings.into()
         };
+
+        if let Some(geometry) = self.midi_geometry.cached_mut(track, clip) {
+            for (index, value) in &patch.values {
+                geometry[*index].start = MidiNoteGeometry::start(value.0.as_ref());
+            }
+        }
+
+        let retained = patch.manifests.as_ref().and_then(|exchange| {
+            std::ptr::eq(exchange.expected.as_ptr(), Arc::as_ptr(&self.manifest))
+                .then(|| exchange.saved.upgrade())
+                .flatten()
+        });
+        let previous =
+            (Arc::strong_count(&self.manifest) > 1).then(|| Arc::downgrade(&self.manifest));
+        if let Some(retained) = retained {
+            // The inverse already exists in another live snapshot. Keep the
+            // exact current values for Redo without copying either whole tree.
+            for (index, value) in &mut patch.values {
+                value.0 = notes[*index].get("start").cloned();
+            }
+            self.manifest = retained;
+        } else {
+            let manifest = Arc::make_mut(&mut self.manifest);
+            let notes = manifest["tracks"][track]["midiClips"][clip]["notes"]
+                .as_array_mut()
+                .expect("the note edit preserves the clip shape");
+            swap(notes, &mut patch.values);
+        }
+        patch.manifests = previous.map(|saved| ManifestExchange {
+            expected: Arc::downgrade(&self.manifest),
+            saved,
+        });
+        let previous_warnings = std::mem::replace(&mut self.warnings, warnings);
         patch.warnings = Some(WarningExchange {
             expected: self.warnings.clone(),
             saved: previous_warnings,

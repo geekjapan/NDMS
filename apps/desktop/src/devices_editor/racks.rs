@@ -6,7 +6,7 @@ use std::time::Duration;
 use eframe::egui::{self, Ui};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackKind, RackState};
-use ndms_session::{Command, DeviceId, DeviceKind, Stamp};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::json;
 
 use super::{
@@ -16,12 +16,16 @@ use super::{
 };
 use crate::theme;
 
+mod authoring;
+use authoring::{ChainControls, ConfirmRackEdit, RackControls, RackEditor};
+
 type LoadResult = Result<RackDetails, String>;
 
 #[derive(Default)]
 pub(super) struct RackInspector {
     pending: Option<(CacheKey, Receiver<LoadResult>)>,
     loaded: Option<(CacheKey, LoadResult)>,
+    confirmation: Option<ConfirmRackEdit>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,9 +84,10 @@ impl RackInspector {
     }
 
     pub(super) fn show(
-        &self,
+        &mut self,
         ui: &mut Ui,
         stamp: Stamp,
+        track: TrackId,
         card: Card<'_>,
         commands: &mut Vec<Command>,
     ) {
@@ -92,7 +97,9 @@ impl RackInspector {
         };
         match self.loaded.as_ref().filter(|(cached, _)| *cached == key) {
             Some((_, Ok(details))) => {
-                details.show(ui, Some((card.id, commands)));
+                let mut edit =
+                    RackEditor::new(card.id, stamp, track, commands, &mut self.confirmation);
+                details.show(ui, Some(&mut edit));
             }
             Some((_, Err(error))) => {
                 ui.label(egui::RichText::new(error).color(theme::WARNING));
@@ -102,6 +109,32 @@ impl RackInspector {
                 ui.label(theme::secondary("Reading saved rack…"));
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
+        }
+    }
+
+    pub(super) fn request_removal(
+        &mut self,
+        stamp: Stamp,
+        track: TrackId,
+        name: String,
+        command: Command,
+    ) {
+        self.confirmation = Some(ConfirmRackEdit::remove(stamp, track, name, command));
+    }
+
+    pub(super) fn cancel_confirmation(&mut self) {
+        self.confirmation = None;
+    }
+
+    pub(super) fn show_confirmation(
+        &mut self,
+        ctx: &egui::Context,
+        session: &ProjectSession,
+        track: TrackId,
+        commands: &mut Vec<Command>,
+    ) {
+        if let Some(confirmation) = self.confirmation.take() {
+            self.confirmation = confirmation.show(ctx, session.stamp(), track, commands);
         }
     }
 }
@@ -118,13 +151,14 @@ pub(super) fn rack_kind(card: Card<'_>) -> Option<RackKind> {
 
 struct RackDetails {
     chains: Vec<ChainDetails>,
-    macros: Vec<String>,
+    controls: RackControls,
 }
 
 struct ChainDetails {
     name: String,
     settings: Vec<String>,
     devices: Vec<ChildDetails>,
+    controls: ChainControls,
 }
 
 struct ChildDetails {
@@ -132,6 +166,8 @@ struct ChildDetails {
     rack: Option<RackDetails>,
     address: Option<ChildAddress>,
     parameters: Result<Vec<Parameter>, String>,
+    bypassed: bool,
+    may_activate: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -188,97 +224,60 @@ impl RackDetails {
                     name,
                     settings,
                     devices,
+                    controls: ChainControls::from_state(chain),
                 }
             })
             .collect();
-        let macros = rack
-            .macro_names
-            .iter()
-            .enumerate()
-            .filter_map(|(index, name)| {
-                let value = rack.macro_values[index];
-                let mapped = rack
-                    .mappings
-                    .iter()
-                    .any(|mapping| mapping.macro_index == index as i32);
-                if name.is_empty() && !mapped && value == 0.0 {
-                    return None;
-                }
-                let name = if name.is_empty() {
-                    format!("Macro {}", index + 1)
-                } else {
-                    name.clone()
-                };
-                Some(format!("{name} · {value:.3}"))
-            })
-            .collect();
-        Self { chains, macros }
+        Self {
+            chains,
+            controls: RackControls::from_state(rack, editable),
+        }
     }
 
-    fn show(&self, ui: &mut Ui, mut edit: Option<(DeviceId, &mut Vec<Command>)>) {
-        if self.chains.is_empty() {
-            ui.label(theme::secondary("No saved chains."));
+    fn show(&self, ui: &mut Ui, mut edit: Option<&mut RackEditor<'_>>) {
+        if let Some(edit) = edit.as_deref_mut() {
+            self.controls.show(ui, &self.chains, edit);
+        } else {
+            ui.label(theme::secondary("Nested rack · read-only"));
+            self.controls.show_readonly(ui);
         }
-        if !self.macros.is_empty() {
-            ui.collapsing("Macros", |ui| {
-                for item in &self.macros {
-                    ui.add(egui::Label::new(theme::secondary(item)).wrap());
-                }
-            });
+        if self.chains.is_empty() {
+            ui.label(theme::secondary("No chains."));
         }
         for (index, chain) in self.chains.iter().enumerate() {
-            egui::CollapsingHeader::new(&chain.name)
+            egui::CollapsingHeader::new(collapse_title(ui, &chain.name))
                 .id_salt(index)
                 .show(ui, |ui| {
-                    if let Some((rack, commands)) = edit.as_mut() {
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, target) in [
-                                ("Move chain up", index.checked_sub(1)),
-                                (
-                                    "Move chain down",
-                                    (index + 1 < self.chains.len()).then_some(index + 1),
-                                ),
-                            ] {
-                                if ui
-                                    .add_enabled(target.is_some(), egui::Button::new(label))
-                                    .clicked()
-                                    && let Some(destination) = target
-                                {
-                                    commands.push(Command::MoveRackChain {
-                                        rack: *rack,
-                                        chain: index,
-                                        index: destination,
-                                    });
-                                }
-                            }
-                            if ui.button("Duplicate chain").clicked() {
-                                commands.push(Command::DuplicateRackChain {
-                                    rack: *rack,
-                                    chain: index,
-                                    index: self.chains.len(),
-                                });
-                            }
-                        });
-                    }
-                    for item in &chain.settings {
-                        ui.label(theme::secondary(item));
+                    if let Some(edit) = edit.as_deref_mut() {
+                        chain.controls.show(
+                            ui,
+                            self.controls.kind,
+                            &chain.name,
+                            index,
+                            &self.chains,
+                            edit,
+                        );
+                    } else {
+                        for item in &chain.settings {
+                            ui.label(theme::secondary(item));
+                        }
                     }
                     for (slot, child) in chain.devices.iter().enumerate() {
                         ui.push_id(slot, |ui| {
                             if edit.is_some() && child.address.is_some() {
-                                ui.collapsing(&child.name, |ui| {
-                                    if let (Some((rack, commands)), Some(address)) =
-                                        (edit.as_mut(), child.address)
+                                ui.collapsing(collapse_title(ui, &child.name), |ui| {
+                                    if let (Some(edit), Some(address)) =
+                                        (edit.as_deref_mut(), child.address)
                                     {
                                         if address.kind != DeviceKind::Instrument {
-                                            child_actions(ui, *rack, index, address, commands);
+                                            child_actions(ui, index, address, child, edit);
                                         }
                                         match &child.parameters {
-                                            Ok(params) => {
+                                            Ok(params) if !params.is_empty() => {
                                                 parameter_groups(ui, params, |parameter, value| {
-                                                    commands.push(
+                                                    edit.commands.push(
                                                         Command::SetRackDeviceParameter {
-                                                            rack: *rack,
+                                                            rack: edit.rack,
                                                             chain: index,
                                                             kind: address.kind,
                                                             slot: address.slot,
@@ -286,8 +285,9 @@ impl RackDetails {
                                                             value,
                                                         },
                                                     );
-                                                })
+                                                });
                                             }
+                                            Ok(_) => {}
                                             Err(error) => {
                                                 ui.label(
                                                     egui::RichText::new(error)
@@ -301,7 +301,9 @@ impl RackDetails {
                                     }
                                 });
                             } else if let Some(nested) = &child.rack {
-                                ui.collapsing(&child.name, |ui| nested.show(ui, None));
+                                ui.collapsing(collapse_title(ui, &child.name), |ui| {
+                                    nested.show(ui, None)
+                                });
                             } else {
                                 ui.add(egui::Label::new(theme::secondary(&child.name)).wrap());
                             }
@@ -315,43 +317,82 @@ impl RackDetails {
     }
 }
 
+fn collapse_title(ui: &Ui, title: &str) -> egui::WidgetText {
+    let spacing = ui.spacing();
+    let width = (ui.available_width() - spacing.indent - spacing.button_padding.x).max(0.0);
+    egui::WidgetText::from(title)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            width,
+            egui::TextStyle::Button,
+        )
+        .into()
+}
+
 fn child_actions(
     ui: &mut Ui,
-    rack: DeviceId,
     chain: usize,
-    child: ChildAddress,
-    commands: &mut Vec<Command>,
+    address: ChildAddress,
+    child: &ChildDetails,
+    edit: &mut RackEditor<'_>,
 ) {
+    let ChildAddress { kind, slot, count } = address;
     ui.horizontal_wrapped(|ui| {
+        let mut bypassed = child.bypassed;
+        if ui
+            .add_enabled(
+                !bypassed || child.may_activate,
+                egui::Checkbox::new(&mut bypassed, "Bypass device"),
+            )
+            .on_disabled_hover_text("This device cannot be activated from the rack inspector.")
+            .changed()
+        {
+            edit.apply(RackEdit::SetChildBypass {
+                chain,
+                kind,
+                slot,
+                bypassed,
+            });
+        }
         for (label, target) in [
-            ("Move up", child.slot.checked_sub(1)),
-            (
-                "Move down",
-                (child.slot + 1 < child.count).then_some(child.slot + 1),
-            ),
+            ("Move up", slot.checked_sub(1)),
+            ("Move down", (slot + 1 < count).then_some(slot + 1)),
         ] {
             if ui
                 .add_enabled(target.is_some(), egui::Button::new(label))
                 .clicked()
                 && let Some(index) = target
             {
-                commands.push(Command::MoveRackChild {
-                    rack,
+                edit.commands.push(Command::MoveRackChild {
+                    rack: edit.rack,
                     chain,
-                    kind: child.kind,
-                    slot: child.slot,
+                    kind,
+                    slot,
                     index,
                 });
             }
         }
-        if ui.button("Duplicate device").clicked() {
-            commands.push(Command::DuplicateRackChild {
-                rack,
+        if ui
+            .add_enabled(
+                count < authoring::CHILD_LIMIT,
+                egui::Button::new("Duplicate device"),
+            )
+            .clicked()
+        {
+            edit.commands.push(Command::DuplicateRackChild {
+                rack: edit.rack,
                 chain,
-                kind: child.kind,
-                slot: child.slot,
-                index: child.count,
+                kind,
+                slot,
+                index: count,
             });
+        }
+        if ui.button("Remove device").clicked() {
+            edit.remove(
+                child.name.clone(),
+                RackEdit::RemoveChild { chain, kind, slot },
+            );
         }
     });
 }
@@ -405,8 +446,15 @@ fn child_device(child: &Child, stage: DeviceKind, address: Option<ChildAddress>)
                 .as_ref()
                 .is_ok_and(|parameters| !parameters.is_empty())
     });
+    let may_activate = child.plugin_id.is_empty()
+        && rack.is_none()
+        && parameters
+            .as_ref()
+            .is_ok_and(|parameters| !parameters.is_empty());
     ChildDetails {
         name,
+        bypassed: child.bypassed,
+        may_activate,
         rack: rack.map(|rack| RackDetails::from_state(rack, false)),
         address,
         parameters,
@@ -578,3 +626,6 @@ mod tests {
         assert_eq!(changed.chains[1].effects[0], changed.chains[0].effects[0]);
     }
 }
+
+#[cfg(test)]
+mod interaction_tests;

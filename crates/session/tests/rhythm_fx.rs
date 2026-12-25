@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, DeviceKind, ProjectSession, RhythmEdit, RhythmMacroDestination};
+use serde_json::json;
+
+const OPAQUE: &[u8] = &[0x98, 0x37, 0x85, 0xc1, 0x06, 0x89];
+
+fn fixture(with_fx: bool) -> (ProjectSession, Vec<u8>) {
+    let mut doc = ProjectDocument::new();
+    let mut raw = doc.manifest().clone();
+    let mut bytes = Vec::new();
+    if with_fx {
+        bytes.extend(b"RTH4");
+        let rhythm = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|reg| reg.kind == 12)
+            .unwrap();
+        bytes.extend(
+            rhythm
+                .parameters
+                .iter()
+                .flat_map(|param| param.default.to_le_bytes()),
+        );
+        bytes.extend([0, 0, 0x1a, 0xbc]);
+        bytes.resize(bytes.len() + 4 * 8 * 16 * 3 + 8, 0);
+        bytes.extend(b"RFX1");
+        bytes.push(2);
+        for (bypassed, gain) in [(false, 1.5_f32), (true, 9.)] {
+            bytes.extend(4_u32.to_le_bytes());
+            bytes.push(u8::from(bypassed));
+            bytes.extend(1_u32.to_le_bytes());
+            bytes.extend(gain.to_le_bytes());
+        }
+        bytes.extend([0; 7]);
+        bytes.extend(4_u32.to_le_bytes());
+        bytes.extend(b"Kit!");
+        bytes.extend(b"RMC1");
+        bytes.extend(1_u32.to_le_bytes());
+        for word in [0, 0, 1, 0, (-4.0_f32).to_bits(), 4.0_f32.to_bits(), 0] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(5_u32.to_le_bytes());
+        bytes.extend(b"Drive");
+        bytes.extend([0; 28]);
+        bytes.extend(b"RDS1");
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend((OPAQUE.len() as u32).to_le_bytes());
+        bytes.extend(OPAQUE);
+        let (staged, state) = doc.with_plugin_state(&bytes).unwrap();
+        doc = staged;
+        raw["tracks"] = json!([{"type":1,"instrument":{"kind":12,"state":state,"opaque":"keep","rhythmDeviceIds":[[71,72]]}}]);
+    } else {
+        raw["tracks"] = json!([{"type":1,"instrument":{"kind":12}}]);
+    }
+    (ProjectSession::new(doc.with_manifest(raw).unwrap()), bytes)
+}
+
+fn read_blob(session: &ProjectSession) -> Vec<u8> {
+    let doc = session.document();
+    let state = doc.manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap();
+    std::fs::read(doc.resolve_bundle_file(state).unwrap()).unwrap()
+}
+
+#[test]
+fn removing_an_unmapped_insert_reindexes_remaining_macros_and_preserves_opaque_device_bytes() {
+    let (mut session, bytes) = fixture(true);
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let fx = session.rhythm_voice_fx(track, 0).unwrap();
+    assert_eq!(
+        (fx[0].kind, fx[0].bypassed, fx[0].parameters[0]),
+        (4, false, 1.5)
+    );
+    assert_eq!(
+        (fx[1].kind, fx[1].bypassed, fx[1].parameters[0]),
+        (4, true, 9.)
+    );
+    let macros = session.rhythm_macros(track).unwrap();
+    assert_eq!(macros[0].name, "Drive");
+    assert_eq!(macros[0].targets[0].device, 1);
+    assert_eq!(macros[0].targets[0].minimum, -4.);
+    let edit = |edit| Command::EditRhythm { track, edit };
+    let stamp = session.stamp();
+    for operation in [
+        RhythmEdit::SetVoiceFx {
+            voice: 0,
+            index: 1,
+            values: vec![(0, 1.)],
+            bypassed: None,
+        },
+        RhythmEdit::RemoveVoiceFx { voice: 0, index: 1 },
+    ] {
+        assert!(session.apply(stamp, &[edit(operation)]).is_err());
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(read_blob(&session), bytes);
+    }
+    let cue = session
+        .preview(
+            stamp,
+            &[edit(RhythmEdit::RemoveVoiceFx { voice: 0, index: 0 })],
+        )
+        .unwrap();
+    assert_eq!(cue.rhythm_macros(track).unwrap()[0].targets[0].device, 0);
+    assert_eq!(cue.rhythm_voice_fx(track, 0).unwrap(), fx[1..]);
+    session.commit_preview(cue).unwrap();
+    let after = read_blob(&session);
+    assert!(after.ends_with(OPAQUE));
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["instrument"]["rhythmDeviceIds"],
+        json!([[72]])
+    );
+    assert_eq!(
+        session.device_id(track, DeviceKind::Instrument, 0),
+        Some(id)
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["instrument"]["opaque"],
+        "keep"
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(read_blob(&session), bytes);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(read_blob(&session), after);
+
+    let temp = tempfile::tempdir().unwrap();
+    let saved =
+        ndms_storage::save_as(session.document(), &temp.path().join("rhythm.nota")).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    assert_eq!(read_blob(&session), after);
+    assert_eq!(
+        session.rhythm_macros(track).unwrap()[0].targets[0].device,
+        0
+    );
+}
+
+#[test]
+fn bounded_utility_and_eq_edits_validate_parameters_and_leave_other_voices_alone() {
+    let (mut session, _) = fixture(false);
+    let track = session.track_id(0).unwrap();
+    let edit = |edit| Command::EditRhythm { track, edit };
+    let stamp = session.stamp();
+    session
+        .apply(
+            stamp,
+            &[
+                edit(RhythmEdit::AddVoiceFx { voice: 0, kind: 4 }),
+                edit(RhythmEdit::SetVoiceFx {
+                    voice: 0,
+                    index: 0,
+                    values: vec![(0, 6.)],
+                    bypassed: None,
+                }),
+                edit(RhythmEdit::AddVoiceFx { voice: 1, kind: 0 }),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        session.rhythm_voice_fx(track, 0).unwrap()[0].parameters[0],
+        6.
+    );
+    assert_eq!(session.rhythm_voice_fx(track, 1).unwrap()[0].kind, 0);
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    assert_eq!(
+        session
+            .apply(
+                stamp,
+                &[edit(RhythmEdit::SetVoiceFx {
+                    voice: 0,
+                    index: 0,
+                    values: vec![(0, 6.)],
+                    bypassed: None
+                })]
+            )
+            .unwrap(),
+        stamp
+    );
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[
+                    edit(RhythmEdit::SetVoiceFx {
+                        voice: 0,
+                        index: 0,
+                        values: vec![(0, 12.)],
+                        bypassed: None
+                    }),
+                    edit(RhythmEdit::SetVoiceFx {
+                        voice: 0,
+                        index: 0,
+                        values: vec![(0, 25.)],
+                        bypassed: None
+                    }),
+                ]
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    session
+        .apply(
+            stamp,
+            &[edit(RhythmEdit::SetVoiceFx {
+                voice: 0,
+                index: 0,
+                values: Vec::new(),
+                bypassed: Some(true),
+            })],
+        )
+        .unwrap();
+    assert!(session.rhythm_voice_fx(track, 0).unwrap()[0].bypassed);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.rhythm_voice_fx(track, 0).unwrap()[0].bypassed);
+}
+
+#[test]
+fn macro_map_rename_and_turn_apply_values_to_every_target_in_one_revision() {
+    let (mut session, _) = fixture(false);
+    let track = session.track_id(0).unwrap();
+    let edit = |edit| Command::EditRhythm { track, edit };
+    assert_eq!(session.rhythm_macros(track).unwrap()[0].name, "Macro 1");
+    let stamp = session.stamp();
+    session
+        .apply(
+            stamp,
+            &[
+                edit(RhythmEdit::AddVoiceFx { voice: 0, kind: 4 }),
+                edit(RhythmEdit::MapMacro {
+                    index: 0,
+                    target: RhythmMacroDestination::Parameter { index: 0 },
+                    minimum: 0.2,
+                    maximum: 0.8,
+                }),
+                edit(RhythmEdit::MapMacro {
+                    index: 0,
+                    target: RhythmMacroDestination::VoiceEffect {
+                        voice: 0,
+                        device: 0,
+                        parameter: 0,
+                    },
+                    minimum: -8.,
+                    maximum: 8.,
+                }),
+                edit(RhythmEdit::SetMacro {
+                    index: 0,
+                    name: Some("Pulse".into()),
+                    value: Some(0.75),
+                }),
+            ],
+        )
+        .unwrap();
+    let changed = session.document().manifest().clone();
+    assert!((session.rhythm_state(track).unwrap().parameters[0] - 0.65).abs() < 1e-6);
+    assert_eq!(
+        session.rhythm_voice_fx(track, 0).unwrap()[0].parameters[0],
+        4.
+    );
+    let macros = session.rhythm_macros(track).unwrap();
+    assert_eq!(macros[0].targets.len(), 2);
+    assert_eq!(macros[0].name, "Pulse");
+    assert_eq!(macros[0].value, 0.75);
+    assert_eq!(macros[0].targets[0].voice, 0);
+    assert_eq!(macros[0].targets[0].device, -1);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rhythm_macros(track).unwrap()[0].name, "Macro 1");
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &changed);
+    assert_eq!(session.rhythm_macros(track).unwrap(), macros);
+
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RhythmEdit::UnmapMacro { mapping: 0 }),
+                edit(RhythmEdit::SetMacro {
+                    index: 0,
+                    name: None,
+                    value: Some(0.25),
+                }),
+            ],
+        )
+        .unwrap();
+    assert!((session.rhythm_state(track).unwrap().parameters[0] - 0.65).abs() < 1e-6);
+    assert_eq!(
+        session.rhythm_voice_fx(track, 0).unwrap()[0].parameters[0],
+        -4.
+    );
+    assert_eq!(
+        session.rhythm_macros(track).unwrap()[0].targets[0].mapping,
+        0
+    );
+    session
+        .apply(
+            session.stamp(),
+            &[edit(RhythmEdit::ClearMacroMappings { index: 0 })],
+        )
+        .unwrap();
+    assert!(session.rhythm_macros(track).unwrap()[0].targets.is_empty());
+    assert_eq!(
+        session.rhythm_voice_fx(track, 0).unwrap()[0].parameters[0],
+        -4.
+    );
+}

@@ -186,6 +186,7 @@ impl DeviceEditor {
         let Some((track, index)) =
             selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
         else {
+            self.racks.cancel_confirmation();
             ui.label(theme::secondary("Select a track to edit its devices."));
             return;
         };
@@ -259,6 +260,8 @@ impl DeviceEditor {
                     ui.add_space(5.0);
                 }
             });
+        self.racks
+            .show_confirmation(ui.ctx(), session, track, commands);
     }
 
     fn card(&mut self, ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
@@ -333,7 +336,17 @@ impl DeviceEditor {
                         }
                     }
                     if ui.button("Remove").clicked() {
-                        commands.push(Command::RemoveDevice { device: card.id });
+                        let command = Command::RemoveDevice { device: card.id };
+                        if rack_kind(card).is_some() {
+                            self.racks.request_removal(
+                                chain.session.stamp(),
+                                chain.track,
+                                name.clone(),
+                                command,
+                            );
+                        } else {
+                            commands.push(command);
+                        }
                     }
                 });
 
@@ -358,7 +371,8 @@ impl DeviceEditor {
                     return;
                 }
                 if rack_kind(card).is_some() {
-                    self.racks.show(ui, chain.session.stamp(), card, commands);
+                    self.racks
+                        .show(ui, chain.session.stamp(), chain.track, card, commands);
                     return;
                 }
                 if let Some(reason) = unsupported(card) {
@@ -590,6 +604,12 @@ fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
             .map(|kind| (*kind as i32, kind.slug()))
             .collect(),
     };
+    let racks: &[(i32, &'static str)] = match stage {
+        DeviceKind::Audio => &[(5, "audio-effect-rack")],
+        DeviceKind::Instrument => &[(3, "instrument-rack"), (4, "drum-rack")],
+        DeviceKind::Midi => &[(6, "midi-effect-rack")],
+    };
+    available.splice(..0, racks.iter().copied());
     available.push(match stage {
         DeviceKind::Audio => (28, "custom-audio-effect"),
         DeviceKind::Midi => (7, "custom-midi-effect"),

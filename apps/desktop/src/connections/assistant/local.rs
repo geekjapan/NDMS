@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::net::SocketAddr;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use eframe::egui::{self, Ui};
+use ndms_assistant::{AssistantError, Cancellation, LocalModel, act_prompt};
+use ndms_session::{Stamp, TrackId};
+
+use super::Mode;
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Target {
+    pub stamp: Stamp,
+    pub track: TrackId,
+}
+
+pub(super) struct Context<'a> {
+    pub target: Target,
+    pub bpm: f64,
+    pub name: &'a str,
+    pub volume: f64,
+}
+
+#[derive(Default)]
+pub(super) struct LocalPanel {
+    address: String,
+    name: String,
+    question: String,
+    enabled: bool,
+    model: Option<LocalModel>,
+    pending: Option<Pending>,
+    answer: Option<String>,
+    status: Option<&'static str>,
+    manual_query: Option<String>,
+}
+
+struct Pending {
+    target: Option<Target>,
+    cancellation: Cancellation,
+    response: Receiver<Result<String, AssistantError>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
+}
+
+impl LocalPanel {
+    pub fn cancel(&mut self) {
+        self.pending = None;
+        self.answer = None;
+        self.status = None;
+        self.manual_query = None;
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn take_manual_query(&mut self) -> Option<String> {
+        self.manual_query.take()
+    }
+
+    pub fn reset(&mut self) {
+        self.cancel();
+        self.enabled = false;
+        self.question.clear();
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        mode: Mode,
+        context: Option<Context<'_>>,
+        recording: bool,
+    ) -> Option<(Target, String)> {
+        let target = context.as_ref().map(|context| context.target);
+        if let Some(pending) = &self.pending
+            && pending.target.is_some()
+            && (pending.target != target || mode != Mode::Act || recording)
+        {
+            self.cancel();
+            self.status = Some("The edit context changed. Send a fresh request.");
+        }
+        egui::CollapsingHeader::new("Local model")
+            .default_open(false)
+            .show(ui, |ui| {
+                if !self.enabled {
+                    ui.label(theme::secondary(
+                        "Use an OpenAI-compatible server you started on this computer.",
+                    ));
+                    self.settings(ui);
+                    if ui.add(theme::quiet_button("Enable local model")).clicked() {
+                        self.enable();
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} at {}", self.name, self.address));
+                        if ui.add(theme::quiet_button("Disconnect")).clicked() {
+                            self.cancel();
+                            self.enabled = false;
+                        }
+                    });
+                    if self.enabled {
+                        self.request_ui(ui, mode, context, recording);
+                    }
+                }
+                if mode == Mode::Ask
+                    && !self.question.trim().is_empty()
+                    && ui
+                        .add(theme::quiet_button("Search manual with this request"))
+                        .clicked()
+                {
+                    self.manual_query = Some(self.question.chars().take(256).collect());
+                }
+                if let Some(status) = self.status {
+                    ui.label(theme::secondary(status));
+                }
+                if let Some(answer) = &self.answer {
+                    egui::ScrollArea::vertical()
+                        .id_salt("local-answer")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            ui.label(answer);
+                        });
+                }
+            });
+        self.poll()
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        let busy = self.model.as_ref().is_some_and(LocalModel::is_busy);
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.label("Loopback socket");
+            theme::text_edit(
+                ui,
+                egui::TextEdit::singleline(&mut self.address)
+                    .hint_text("127.0.0.1:8080")
+                    .char_limit(96),
+            );
+            ui.label("Model name");
+            theme::text_edit(
+                ui,
+                egui::TextEdit::singleline(&mut self.name).char_limit(128),
+            );
+        });
+        if busy {
+            ui.label(theme::secondary(
+                "Waiting for the cancelled model request to end.",
+            ));
+        }
+    }
+
+    fn enable(&mut self) {
+        if self.model.as_ref().is_some_and(LocalModel::is_busy) {
+            return;
+        }
+        let connection = self
+            .address
+            .trim()
+            .parse::<SocketAddr>()
+            .ok()
+            .and_then(|address| LocalModel::openai_compatible(address, self.name.trim()).ok());
+        match connection {
+            Some(model) => {
+                self.model = Some(model);
+                self.enabled = true;
+                self.status = None;
+            }
+            None => self.status = Some("Enter a numeric loopback socket and model name."),
+        }
+    }
+
+    fn request_ui(
+        &mut self,
+        ui: &mut Ui,
+        mode: Mode,
+        context: Option<Context<'_>>,
+        recording: bool,
+    ) {
+        if self.pending.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Waiting for the local model");
+                if ui.add(theme::quiet_button("Cancel request")).clicked() {
+                    self.cancel();
+                    self.status = Some("Request cancelled.");
+                }
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+        theme::text_edit(
+            ui,
+            egui::TextEdit::multiline(&mut self.question)
+                .hint_text("Your request")
+                .desired_rows(2)
+                .char_limit(1_024),
+        );
+        let target_ready = match mode {
+            Mode::Ask => {
+                ui.label(theme::secondary("Sends your text to the loopback server."));
+                true
+            }
+            Mode::Act => {
+                if let Some(context) = &context {
+                    ui.label(theme::secondary(format!(
+                        "Sends your request, the current tempo ({} BPM), and selected track name ({:?}) and volume ({}).",
+                        context.bpm, context.name, context.volume,
+                    )));
+                } else {
+                    ui.label(theme::secondary("Select the target track below."));
+                }
+                context.is_some() && !recording
+            }
+        };
+        let busy = self.model.as_ref().is_some_and(LocalModel::is_busy);
+        if busy {
+            ui.label(theme::secondary(
+                "Waiting for the cancelled model request to end.",
+            ));
+        }
+        if ui
+            .add_enabled(
+                !busy && target_ready && !self.question.trim().is_empty(),
+                theme::primary_button("Send to local model"),
+            )
+            .clicked()
+        {
+            self.send(context);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn send(&mut self, context: Option<Context<'_>>) {
+        let Some(model) = self.model.clone() else {
+            return;
+        };
+        let (target, prompt) = if let Some(context) = context {
+            (
+                Some(context.target),
+                act_prompt(
+                    self.question.trim(),
+                    context.bpm,
+                    context.name,
+                    context.volume,
+                ),
+            )
+        } else {
+            (None, self.question.trim().to_owned())
+        };
+        let (send, response) = mpsc::channel();
+        let cancellation = Cancellation::default();
+        let request = cancellation.clone();
+        self.answer = None;
+        self.status = None;
+        if std::thread::Builder::new()
+            .name("ndms-assistant-request".into())
+            .spawn(move || {
+                let _ = send.send(model.reply(&prompt, &request));
+            })
+            .is_ok()
+        {
+            self.pending = Some(Pending {
+                target,
+                response,
+                cancellation,
+            });
+        } else {
+            self.status = Some("Could not start the model request. Try again.");
+        }
+    }
+
+    fn poll(&mut self) -> Option<(Target, String)> {
+        let pending = self.pending.as_ref()?;
+        let result = match pending.response.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(AssistantError::ModelUnavailable),
+        };
+        let target = pending.target;
+        self.pending = None;
+        match result {
+            Ok(response) => match target {
+                Some(target) => Some((target, response)),
+                None => {
+                    self.answer = Some(response);
+                    None
+                }
+            },
+            Err(AssistantError::Cancelled) => None,
+            Err(_) => {
+                self.status = Some("The local model could not answer. Retry or use the manual.");
+                None
+            }
+        }
+    }
+}

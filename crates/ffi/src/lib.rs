@@ -39,6 +39,7 @@ mod timeline_selftests;
 mod track_clip;
 mod track_instrument;
 mod track_io;
+mod track_reads;
 mod tracks;
 mod transport;
 mod warp_auto;
@@ -82,6 +83,7 @@ pub struct NotaEngine {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct NotaTrackInfo {
     id: i32,
     r#type: i32,
@@ -132,7 +134,10 @@ thread_local! {
 }
 
 pub(crate) fn guarded<T>(fallback: T, invoke: impl FnOnce() -> T) -> T {
-    catch_unwind(AssertUnwindSafe(invoke)).unwrap_or(fallback)
+    catch_unwind(AssertUnwindSafe(invoke)).unwrap_or_else(|_| {
+        track_reads::invalidate();
+        fallback
+    })
 }
 
 fn access<T>(
@@ -154,7 +159,12 @@ where
         let Ok(mut engine) = engine.lock() else {
             return failed;
         };
-        invoke(&mut engine)
+        let revision = engine.revision();
+        let result = invoke(&mut engine);
+        if revision != engine.revision() {
+            track_reads::invalidate();
+        }
+        result
     })
 }
 
@@ -205,6 +215,9 @@ pub extern "C" fn nota_engine_destroy(handle: *mut NotaEngine) {
             .lock()
             .ok()
             .and_then(|mut registry| registry.remove(&handle.addr()));
+        if engine.is_some() {
+            track_reads::invalidate();
+        }
         drop(engine);
     });
 }
@@ -294,13 +307,11 @@ pub unsafe extern "C" fn nota_engine_get_track_info(
     if out.is_null() || !out.is_aligned() || index < 0 {
         return 0;
     }
-    access(handle, 0, 0, |engine| {
-        let Some(info) = engine.track_info(index as usize) else {
-            return 0;
-        };
-        unsafe { out.write(info) };
-        1
-    })
+    let Some(info) = track_reads::read(handle, index as usize) else {
+        return 0;
+    };
+    unsafe { out.write(info) };
+    1
 }
 
 /// # Safety

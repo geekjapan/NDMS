@@ -275,3 +275,31 @@ fn curved_tempo_repitch_matches_fixed_nota_pcm() {
         }
     }
 }
+
+#[test]
+fn unpitched_blocks_match_faded_edges_and_trimmed_sample_coordinates() {
+    let tempo = TempoMap::constant(60.).unwrap();
+    let audio = source(1000, (0..65).map(|i| [i as f32, -(i as f32)]).collect());
+    let clip = Clip::prepare(
+        &json!({"sourceOffsetFrames":5, "lengthFrames":37, "gain":0.5}),
+        audio,
+        1000,
+        &tempo,
+        true,
+    )
+    .unwrap();
+    let mut whole = [[0.125; 2]; 42];
+    clip.mix(&mut whole, 0..42);
+    let mut split = [[0.125; 2]; 42];
+    for range in [3..34, 0..3, 34..42] {
+        clip.mix(
+            &mut split[range.clone()],
+            range.start as u64..range.end as u64,
+        );
+    }
+    assert_eq!(whole, split);
+    assert_eq!(split[0], [0.125; 2]);
+    assert_eq!(split[3], [4.125, -3.875]);
+    assert_eq!(split[34], [19.625, -19.375]);
+    assert_eq!(split[37..], [[0.125; 2]; 5]);
+}

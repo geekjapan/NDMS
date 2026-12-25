@@ -648,6 +648,9 @@ impl RecordingState {
         }
 
         ui.separator();
+        if midi_armed {
+            ui.label(secondary("With audio connected, play armed MIDI tracks from the computer keyboard before recording. See Settings for the note keys."));
+        }
         if audio_armed {
             ui.collapsing("Physical latency correction", |ui| {
                 ui.horizontal_wrapped(|ui| {

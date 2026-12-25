@@ -2,8 +2,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, Twin and TwinMod.
 
+pub mod authoring;
+mod automation;
 mod effects;
 mod parameters;
+mod route_names;
 mod sequence;
 mod voice;
 
@@ -1009,6 +1012,10 @@ pub(super) fn mod_fx_preview(
 }
 
 impl VoiceEngine for Twin {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        self.apply_automation(index, value);
+    }
+
     fn supports_lfo_preview(&self) -> bool {
         true
     }

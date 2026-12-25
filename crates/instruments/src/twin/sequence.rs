@@ -8,18 +8,23 @@ use crate::pentad::dsp::hash32;
 
 use super::parameters::{Global, Values, from_legacy};
 
-const STEPS: usize = 64;
-const NOTES: usize = 6;
-const LANES: usize = 4;
-const UNSET: u16 = u16::MAX;
-const TIE: u8 = 101;
+pub(super) const STEPS: usize = 64;
+pub(super) const NOTES: usize = 6;
+pub(super) const LANES: usize = 4;
+pub(super) const UNSET: u16 = u16::MAX;
+pub(super) const TIE: u8 = 101;
+
+pub(super) const STEP_BYTES: usize = 1 + NOTES + 2;
+pub(super) const MOTION_BYTES: usize = 3 + 2 * STEPS;
+pub(super) const PATTERN_BYTES: usize = 1 + STEPS * STEP_BYTES + LANES * MOTION_BYTES;
+const PATTERN_SET_BYTES: usize = 4 + 8 * PATTERN_BYTES;
 
 #[derive(Clone, Copy)]
-struct Step {
-    notes: [u8; NOTES],
-    count: usize,
-    velocity: f32,
-    gate: u8,
+pub(super) struct Step {
+    pub(super) notes: [u8; NOTES],
+    pub(super) count: usize,
+    pub(super) velocity: f32,
+    pub(super) gate: u8,
 }
 
 impl Default for Step {
@@ -33,10 +38,10 @@ impl Default for Step {
     }
 }
 
-struct Lane {
-    target: Option<usize>,
-    smooth: bool,
-    values: [u16; STEPS],
+pub(super) struct Lane {
+    pub(super) target: Option<usize>,
+    pub(super) smooth: bool,
+    pub(super) values: [u16; STEPS],
 }
 
 impl Default for Lane {
@@ -49,10 +54,10 @@ impl Default for Lane {
     }
 }
 
-struct Pattern {
-    length: usize,
-    steps: [Step; STEPS],
-    lanes: [Lane; LANES],
+pub(super) struct Pattern {
+    pub(super) length: usize,
+    pub(super) steps: [Step; STEPS],
+    pub(super) lanes: [Lane; LANES],
 }
 
 impl Default for Pattern {
@@ -65,7 +70,7 @@ impl Default for Pattern {
     }
 }
 
-pub(super) struct Patterns([Pattern; 8]);
+pub(super) struct Patterns(pub(super) [Pattern; 8]);
 
 impl Patterns {
     pub(super) fn read(bytes: Option<&[u8]>, legacy: bool) -> Result<Self, InstrumentError> {
@@ -73,9 +78,7 @@ impl Patterns {
         let Some(bytes) = bytes else {
             return Ok(patterns);
         };
-        if bytes.len() != 4 + 8 * (1 + STEPS * 9 + LANES * (3 + 2 * STEPS))
-            || !bytes.starts_with(b"TWP1")
-        {
+        if bytes.len() < PATTERN_SET_BYTES || !bytes.starts_with(b"TWP1") {
             return Err(InstrumentError::Invalid("Twin pattern state"));
         }
         let mut bytes = &bytes[4..];
@@ -141,6 +144,7 @@ pub(super) struct Sequence {
     arp: bool,
     latch: bool,
     transpose: bool,
+    selected_pattern: usize,
     active_pattern: usize,
     pub(super) target: usize,
     step_beats: f64,
@@ -178,7 +182,9 @@ impl Sequence {
                 Global::GSeqLatch
             }) >= 0.5,
             transpose: read(Global::GSeqTranspose) >= 0.5,
-            active_pattern: steps(read(Global::GSeqPattern), 7.0),
+            selected_pattern: steps(read(Global::GSeqPattern), 7.0),
+            // Nota uses pattern 0 for key transposition until the sequencer first runs.
+            active_pattern: 0,
             target: steps(read(Global::GSeqTarget), 2.0),
             step_beats: [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125]
                 [steps(read(Global::GSeqRate), 5.0)],
@@ -363,6 +369,9 @@ impl Sequence {
             self.next_step = (now / tempo / self.step_beats - 1e-9).ceil() as i64;
             if self.onset(self.next_step, tempo) < now {
                 self.next_step = self.next_step.saturating_add(1);
+            }
+            if !self.running {
+                self.active_pattern = self.selected_pattern;
             }
             self.resync = false;
             self.running = true;

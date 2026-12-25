@@ -3248,6 +3248,7 @@ dependencies = [
 name = "ndms-project"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "ndms-media",
  "serde",
  "serde_json",

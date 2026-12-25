@@ -139,6 +139,11 @@ pub(crate) fn renderer(
             };
             #[cfg(not(unix))]
             let instrument = prepare_instrument()?;
+            let automation = crate::instrument_automation::InstrumentAutomation::prepare(
+                track,
+                &instrument,
+                &location,
+            )?;
             let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
             has_instruments = true;
             has_midi_effects |= !chain.is_empty();
@@ -149,6 +154,7 @@ pub(crate) fn renderer(
                 instrument,
                 chain,
                 dynamic_clock,
+                automation,
             ))));
             continue;
         }
@@ -247,6 +253,8 @@ pub(crate) fn renderer(
     let mixer_doc = hosted_mixer_doc.as_ref().unwrap_or(routed_doc);
     #[cfg(not(unix))]
     let mixer_doc = routed_doc;
+    let instrument_mixer_doc = crate::instrument_automation::mixer_document(mixer_doc, &prepared)?;
+    let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(mixer_doc);
     let mixer_input = modulation
         .as_ref()
         .is_some_and(Modulation::has_links)

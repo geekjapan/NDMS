@@ -10,6 +10,7 @@ use ndms_transport::TempoMap;
 
 use crate::{
     Frame, LIVE_MIDI_CAPACITY, MIX_FRAMES, RenderError,
+    instrument_automation::{AutomationClock, InstrumentAutomation},
     live_midi::LiveMidi,
     rack::{TrackInstrument, TrackMidi},
     session_playback::{SceneError, SessionTransition, scene_error},
@@ -36,6 +37,7 @@ pub(crate) struct PlayedInstrument {
     pub instrument: TrackInstrument,
     pub chain: TrackMidi,
     pub dynamic_clock: bool,
+    pub(crate) automation: InstrumentAutomation,
     rack_parts: Vec<RackPartTap>,
     part_frames: usize,
 }
@@ -46,11 +48,17 @@ struct RackPartTap {
 }
 
 impl PlayedInstrument {
-    pub(crate) fn new(instrument: TrackInstrument, chain: TrackMidi, dynamic_clock: bool) -> Self {
+    pub(crate) fn new(
+        instrument: TrackInstrument,
+        chain: TrackMidi,
+        dynamic_clock: bool,
+        automation: InstrumentAutomation,
+    ) -> Self {
         Self {
             instrument,
             chain,
             dynamic_clock,
+            automation,
             rack_parts: Vec::new(),
             part_frames: 0,
         }
@@ -122,6 +130,50 @@ impl PlayedInstrument {
         self.instrument.reset();
     }
 
+    fn render_automated(
+        &mut self,
+        clock: AutomationClock<'_>,
+        rate: u32,
+        start: u64,
+        (frames, key): (&mut [Frame], Option<&[Frame]>),
+        mut events: &mut [MidiEvent],
+    ) {
+        let mut offset = 0;
+        while offset < frames.len() {
+            let frame = start.saturating_add(offset as u64);
+            let beat = clock.beat(frame);
+            let mut span = if self.dynamic_clock {
+                1
+            } else {
+                frames.len() - offset
+            };
+            self.automation
+                .apply(&mut self.instrument, clock, frame, beat, &mut span);
+            let end = offset + span;
+            let count = events.partition_point(|event| (event.frame_offset as usize) < end);
+            let (current, remaining) = events.split_at_mut(count);
+            for event in current.iter_mut() {
+                event.frame_offset -= offset as u32;
+            }
+            self.process_range(
+                (
+                    &mut frames[offset..end],
+                    key.map(|key| key.get(offset..end).unwrap_or_default()),
+                ),
+                current,
+                rate,
+                frame,
+                beat,
+                clock.bpm(beat),
+            );
+            for event in current {
+                event.frame_offset += offset as u32;
+            }
+            events = remaining;
+            offset = end;
+        }
+    }
+
     fn render(
         &mut self,
         tempo: &TempoMap,
@@ -130,6 +182,16 @@ impl PlayedInstrument {
         (frames, key): (&mut [Frame], Option<&[Frame]>),
         events: &mut [MidiEvent],
     ) {
+        if self.automation.active() {
+            self.render_automated(
+                AutomationClock::Song { tempo, rate },
+                rate,
+                start,
+                (frames, key),
+                events,
+            );
+            return;
+        }
         let clock = |frame| {
             let beat = tempo.frame_to_beat(frame, rate);
             (beat, tempo.bpm_at(beat))
@@ -727,17 +789,22 @@ fn render_session(
         for event in current.iter_mut() {
             event.frame_offset -= clock.offset as u32;
         }
-        instrument.process_range(
-            (
-                &mut frames[clock.offset..end],
-                key.map(|input| input.get(clock.offset..end).unwrap_or_default()),
-            ),
-            current,
-            rate,
-            start.saturating_add(clock.offset as u64),
-            clock.beat,
-            clock.bpm,
+        let origin = start.saturating_add(clock.offset as u64);
+        let range = (
+            &mut frames[clock.offset..end],
+            key.map(|input| input.get(clock.offset..end).unwrap_or_default()),
         );
+        if instrument.automation.active() {
+            let clock = AutomationClock::Session {
+                start: origin,
+                beat: clock.beat,
+                bpm: clock.bpm,
+                rate,
+            };
+            instrument.render_automated(clock, rate, origin, range, current);
+        } else {
+            instrument.process_range(range, current, rate, origin, clock.beat, clock.bpm);
+        }
         events = remaining;
     }
 }

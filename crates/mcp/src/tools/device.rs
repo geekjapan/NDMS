@@ -13,7 +13,7 @@ use ndms_session::{
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
-use super::{index, items, session_error, track_at};
+use super::{index, items, session_error, track_at, twin};
 
 const AUDIO_NAMES: [&str; 31] = [
     "EQ-8",
@@ -238,6 +238,19 @@ impl Resolved<'_> {
         })
     }
 
+    fn instrument_program(&self, session: &ProjectSession) -> Result<Option<Vec<f32>>, String> {
+        if self.address.chain != DeviceKind::Instrument || self.address.rack.is_some() {
+            return Ok(None);
+        }
+        let track = self.address.track;
+        let values = match self.kind {
+            12 => session.rhythm_state(track).map(|state| state.parameters),
+            18 => session.twin_parameters(track),
+            _ => return Ok(None),
+        };
+        values.map(Some).map_err(session_error)
+    }
+
     fn state(&self, raw: bool, live: bool, document: &ProjectDocument) -> Result<Value, String> {
         let parameters = raw.then(|| self.parameters(document)).transpose()?;
         Ok(state(self.identity(), parameters, live))
@@ -261,6 +274,12 @@ fn state(identity: Value, parameters: Option<Vec<Value>>, live: bool) -> Value {
     json!({
         "identity":identity,"readouts":null,"live":live,"summary":"","reading":"",
         "texts":null,"parameters":parameters
+    })
+}
+
+fn instrument_raw(kind: i32, values: &[f32]) -> Result<Vec<Value>, String> {
+    raw_parameters(DeviceKind::Instrument, kind, |index, default| {
+        f64::from(values.get(index).copied().unwrap_or(default))
     })
 }
 
@@ -602,11 +621,11 @@ pub(super) fn query(
                     ["Rack child raw parameters"],
                 )
             } else {
-                (
-                    resolved.identity(),
-                    resolved.parameters(session.document())?,
-                    ["Raw built-in parameters"],
-                )
+                let parameters = match resolved.instrument_program(session)? {
+                    Some(values) => instrument_raw(resolved.kind, &values)?,
+                    None => resolved.parameters(session.document())?,
+                };
+                (resolved.identity(), parameters, ["Raw built-in parameters"])
             };
             let count = parameters.len();
             let offset = args
@@ -631,15 +650,48 @@ pub(super) fn query(
             )
         }
         "get_device_state" => {
-            if !items(&args["text"]).is_empty()
-                || args["options"]
-                    .as_object()
-                    .is_some_and(|options| !options.is_empty())
-            {
-                return Err("Device text and profile options are unavailable".into());
+            if !items(&args["text"]).is_empty() {
+                return Err("Device text is unavailable".into());
             }
             let raw = args["raw"] == true;
             let resolved = resolve(from_args(args, session)?, session)?;
+            if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
+                if resolved.kind == 18 {
+                    let track = resolved.address.track;
+                    let part = twin::profile_part(&args["options"])?;
+                    let values = session.twin_parameters(track).map_err(session_error)?;
+                    let routes = session.twin_routes(track, part).map_err(session_error)?;
+                    let parameters = raw
+                        .then(|| instrument_raw(resolved.kind, &values))
+                        .transpose()?;
+                    let mut view = state(resolved.identity(), parameters, transport.playing);
+                    view["readouts"] = twin::readouts(part, &values, &routes)?;
+                    return Ok(view);
+                }
+                if resolved.kind == 12
+                    && raw
+                    && args["options"]
+                        .as_object()
+                        .is_none_or(|options| options.is_empty())
+                {
+                    let values = session
+                        .rhythm_state(resolved.address.track)
+                        .map_err(session_error)?
+                        .parameters;
+                    let parameters = instrument_raw(resolved.kind, &values)?;
+                    return Ok(state(
+                        resolved.identity(),
+                        Some(parameters),
+                        transport.playing,
+                    ));
+                }
+            }
+            if args["options"]
+                .as_object()
+                .is_some_and(|options| !options.is_empty())
+            {
+                return Err("Device profile options are unavailable".into());
+            }
             if let Some(address) = resolved.address.rack {
                 let rack = session.rack_state(resolved.id).map_err(session_error)?;
                 let child = rack_child(&rack, address)?;

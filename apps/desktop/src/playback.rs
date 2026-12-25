@@ -3,6 +3,7 @@
 mod mcp;
 mod recording;
 mod remote;
+mod typing;
 
 use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
@@ -115,6 +116,7 @@ struct HostedWorker;
 
 #[derive(Default)]
 pub struct Playback {
+    typing: typing::Typing,
     output: Option<Output>,
     streaming: StreamingPolicy,
     disk_observer: Option<StreamingObserver>,

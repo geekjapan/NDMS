@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Persisted parameter order and defaults from Nota ea4778c2d0b1048340542d955fdaec28642636e7, TwinParams.cpp.
 
+use std::ops::Range;
+
 use crate::{InstrumentError, Parameter, Registration};
 
 use super::sequence::Patterns;
@@ -16,7 +18,7 @@ pub(super) const SIDE_V1: usize = SIDE_HEAD + ROUTES;
 pub(super) const SIDE: usize = SIDE_V1 + 9;
 const PART: usize = PART_HEAD + 2 * SIDE;
 const PART_V1: usize = PART_HEAD + 2 * SIDE_V1;
-const COUNT: usize = GLOBALS + 2 * PART;
+pub(super) const COUNT: usize = GLOBALS + 2 * PART;
 pub(super) const LEGACY_COUNT: usize = GLOBALS + 2 * PART_V1;
 pub(super) type Values = [f32; COUNT];
 
@@ -413,48 +415,60 @@ pub(crate) const REGISTRATION: Registration = Registration {
     parameters: &PARAMETERS,
 };
 
+pub(super) struct StateLayout {
+    pub params: Range<usize>,
+    pub patterns: Option<Range<usize>>,
+}
+
+impl StateLayout {
+    pub fn count(&self) -> usize {
+        self.params.len() / 4
+    }
+}
+
+pub(super) fn layout(bytes: &[u8]) -> Result<StateLayout, InstrumentError> {
+    if !bytes.starts_with(b"TWN1") {
+        return Err(InstrumentError::Invalid("Twin state tag"));
+    }
+    let read_size = |offset: usize| -> Option<usize> {
+        let bytes = bytes.get(offset..offset.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
+    };
+    let end = read_size(4)
+        .and_then(|count| count.checked_mul(4))
+        .and_then(|size| size.checked_add(8))
+        .filter(|&end| end <= bytes.len())
+        .ok_or(InstrumentError::Invalid("Twin parameter state"))?;
+    let patterns = if end == bytes.len() {
+        None
+    } else {
+        let start = end + 4;
+        let end = read_size(end)
+            .and_then(|length| start.checked_add(length))
+            .filter(|&end| end <= bytes.len())
+            .ok_or(InstrumentError::Invalid("Twin pattern state"))?;
+        Some(start..end)
+    };
+    Ok(StateLayout {
+        params: 8..end,
+        patterns,
+    })
+}
+
 pub(super) fn read_state(state: Option<&[u8]>) -> Result<(Values, Patterns), InstrumentError> {
     let mut values = PARAMETERS.map(|parameter| parameter.default);
     let Some(bytes) = state else {
         return Ok((values, Patterns::read(None, false)?));
     };
-    if !bytes.starts_with(b"TWN1") {
-        return Err(InstrumentError::Invalid("Twin state tag"));
-    }
-    let count = bytes
-        .get(4..8)
-        .and_then(|count| count.try_into().ok())
-        .map(u32::from_le_bytes)
-        .ok_or(InstrumentError::Invalid("Twin parameter count"))? as usize;
-    if count > COUNT {
-        return Err(InstrumentError::Unsupported("newer Twin parameter layout"));
-    }
-    let end = 8 + count * 4;
-    let params = bytes
-        .get(8..end)
-        .ok_or(InstrumentError::Invalid("Twin parameter state"))?;
-    for (index, slot) in params.chunks_exact(4).enumerate() {
+    let layout = layout(bytes)?;
+    let legacy = layout.count() == LEGACY_COUNT;
+    for (index, slot) in bytes[layout.params].chunks_exact(4).take(COUNT).enumerate() {
         let value = f32::from_le_bytes(slot.try_into().unwrap());
         if value.is_finite() {
-            let target = if count == LEGACY_COUNT {
-                from_legacy(index)
-            } else {
-                index
-            };
+            let target = if legacy { from_legacy(index) } else { index };
             values[target] = value.clamp(0.0, 1.0);
         }
     }
-    let patterns = if end < bytes.len() {
-        let tail = &bytes[end..];
-        let Some((length, patterns)) = tail.split_first_chunk::<4>() else {
-            return Err(InstrumentError::Invalid("Twin pattern length"));
-        };
-        if patterns.len() != u32::from_le_bytes(*length) as usize {
-            return Err(InstrumentError::Invalid("Twin pattern state"));
-        }
-        Patterns::read(Some(patterns), count == LEGACY_COUNT)?
-    } else {
-        Patterns::read(None, false)?
-    };
+    let patterns = Patterns::read(layout.patterns.map(|range| &bytes[range]), legacy)?;
     Ok((values, patterns))
 }

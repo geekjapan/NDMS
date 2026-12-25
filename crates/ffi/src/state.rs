@@ -1909,6 +1909,9 @@ impl Engine {
 
     #[cfg(unix)]
     pub(crate) fn hosted_nodes_active(&self) -> bool {
+        if !self.hosted.has_approved_hosts() {
+            return false;
+        }
         let tracks = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         self.hosted
             .has_current_nodes(&self.document, &self.routing_identities, &tracks)

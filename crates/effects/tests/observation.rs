@@ -355,15 +355,18 @@ fn dynamic_eq_preserves_legacy_and_extended_analyzer_reads() {
     assert_eq!(scope[22], 96.0);
     assert_eq!(scope[18], 0.0);
     render(&mut effect, 50, 440.0, 0.9, 0);
-    assert_eq!(observer.read_scope(&mut scope[..128]), 128);
-    assert!((scope[0] + 20.0).abs() < 0.001);
-    assert_eq!(scope[18], 1.0);
-    assert!(scope[32..128].iter().any(|&point| point > -30.0));
+    // The analyzer decays a stationary cursor on wall time. Check the fresh peak first.
     assert_eq!(observer.read_scope(&mut scope), 1056);
     assert_eq!(scope[22], 256.0);
     assert!(scope[32..288].iter().any(|&point| point > -3.0));
     assert!(scope[288..544].iter().any(|&point| point > -30.0));
     assert_eq!(&scope[800..], &[-150.0; 256]);
+    render(&mut effect, 1, 440.0, 0.9, 50 * 256);
+    assert_eq!(observer.read_scope(&mut scope[..128]), 128);
+    assert!((scope[0] + 20.0).abs() < 0.001);
+    assert_eq!(scope[18], 1.0);
+    assert_eq!(scope[22], 96.0);
+    assert!(scope[32..128].iter().any(|&point| point > -30.0));
     assert_eq!(observer.read_layer_wave(0, &mut scope), 0);
 }
 

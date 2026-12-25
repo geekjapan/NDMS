@@ -25,6 +25,22 @@ impl Samples {
         }
     }
 
+    fn clamp_and_add(&mut self, samples: &mut [[f32; 2]]) {
+        self.frames += samples.len();
+        for frame in samples {
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                let value = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                *sample = value;
+                self.peaks[channel] = self.peaks[channel].max(value.abs());
+                self.squares[channel] += f64::from(value).powi(2);
+            }
+        }
+    }
+
     fn meter(self) -> NotaMeter {
         let count = self.frames.max(1) as f64;
         NotaMeter {
@@ -109,10 +125,8 @@ impl Meters {
             return Err(NotaResult::Unknown);
         }
         tap(NodeId::Master, main);
-        clamp_output(main);
-        clamp_output(cue);
-        self.master.add(main);
-        self.cue.add(cue);
+        self.master.clamp_and_add(main);
+        self.cue.clamp_and_add(cue);
         Ok(())
     }
 
@@ -128,15 +142,5 @@ impl Meters {
 
     pub(super) fn cue(&self) -> NotaMeter {
         self.cue.meter()
-    }
-}
-
-fn clamp_output(output: &mut [[f32; 2]]) {
-    for sample in output.iter_mut().flatten() {
-        *sample = if sample.is_finite() {
-            sample.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
     }
 }

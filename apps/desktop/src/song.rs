@@ -141,28 +141,43 @@ impl Song {
                         },
                     }
                 });
-                let midi = array(&track["midiClips"]).iter().map(|clip| {
-                    let start = number(&clip["startBeat"], 0.0);
-                    let end = start + number(&clip["lengthBeats"], 0.0).max(0.0);
-                    let notes = array(&clip["notes"])
+                let midi =
+                    array(&track["midiClips"])
                         .iter()
-                        .map(|note| {
-                            let start = number(&note["start"], 0.0);
-                            Note {
+                        .enumerate()
+                        .map(|(clip_index, clip)| {
+                            let start = number(&clip["startBeat"], 0.0);
+                            let end = start + number(&clip["lengthBeats"], 0.0).max(0.0);
+                            let notes = document
+                                .arrangement_midi_notes(index, clip_index)
+                                .into_iter()
+                                .flatten()
+                                .map(|note| {
+                                    let start =
+                                        note.start.filter(|value| value.is_finite()).unwrap_or(0.0);
+                                    let length = note
+                                        .length
+                                        .filter(|value| value.is_finite())
+                                        .unwrap_or(0.0);
+                                    let pitch = note
+                                        .pitch
+                                        .filter(|value| value.is_finite())
+                                        .unwrap_or(60.0);
+                                    Note {
+                                        start,
+                                        end: start + length.max(0.0),
+                                        pitch: pitch.clamp(0.0, 127.0) as f32,
+                                    }
+                                })
+                                .collect();
+                            Clip {
+                                title: name(&clip["name"]).unwrap_or("MIDI clip").into(),
                                 start,
-                                end: start + number(&note["length"], 0.0).max(0.0),
-                                pitch: number(&note["pitch"], 60.0).clamp(0.0, 127.0) as f32,
+                                end,
+                                active: clip["active"].as_bool().unwrap_or(true),
+                                content: ClipContent::Midi(notes),
                             }
-                        })
-                        .collect();
-                    Clip {
-                        title: name(&clip["name"]).unwrap_or("MIDI clip").into(),
-                        start,
-                        end,
-                        active: clip["active"].as_bool().unwrap_or(true),
-                        content: ClipContent::Midi(notes),
-                    }
-                });
+                        });
                 let clips: Vec<_> = audio.chain(midi).collect();
                 for clip in &clips {
                     end_beat = end_beat.max(clip.end);
@@ -338,11 +353,7 @@ impl Assets {
     }
 
     pub fn refresh(&mut self, document: &ProjectDocument, ctx: &Context) {
-        let references: BTreeSet<_> = array(&document.manifest()["tracks"])
-            .iter()
-            .flat_map(|track| array(&track["audioClips"]))
-            .map(|clip| clip["sample"].as_str().unwrap_or_default())
-            .collect();
+        let references: BTreeSet<_> = document.arrangement_sample_references().collect();
         self.waveforms
             .retain(|name, waveform| references.contains(name.as_str()) && waveform.is_ok());
         let references: Vec<_> = references

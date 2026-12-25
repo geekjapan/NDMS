@@ -120,6 +120,7 @@ pub(crate) fn plan(
         return None;
     }
     let notes = items(&clip["notes"]);
+    let geometry = document.cached_arrangement_midi_notes(track, clip_index);
     let ids = &ids.clip(position).notes;
     let mut changes = Vec::with_capacity(commands.len());
     let mut ascending = true;
@@ -141,13 +142,20 @@ pub(crate) fn plan(
             previous = index;
         }
         // Defer errors to the general path if the batch might contain other command kinds.
-        let note = notes.get(index)?.as_object()?;
-        let length = note.get("length")?.as_f64()?;
+        let (before, length) = if let Some(geometry) = geometry {
+            let row = geometry.get(index)?;
+            (row.start, row.length?)
+        } else {
+            let note = notes.get(index)?.as_object()?;
+            (
+                note.get("start").map_or(Some(0.), Value::as_f64),
+                note.get("length")?.as_f64()?,
+            )
+        };
         if validate_span(*start, length).is_err() {
             return None;
         }
-        let before = note.get("start");
-        let next = if before.map_or(Some(0.), Value::as_f64) == Some(*start) {
+        let next = if before == Some(*start) {
             None
         } else {
             Some(*start)

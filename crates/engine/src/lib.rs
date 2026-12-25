@@ -10,6 +10,7 @@ mod external_midi;
 #[cfg(unix)]
 mod hosted;
 mod instrument;
+mod instrument_automation;
 pub use external_midi::ExternalMidiOutput;
 mod live_midi;
 pub use live_midi::{

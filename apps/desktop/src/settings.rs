@@ -20,9 +20,52 @@ pub enum Shortcut {
     Play,
     ZoomOut,
     ZoomIn,
+    PianoC,
+    PianoCs,
+    PianoD,
+    PianoDs,
+    PianoE,
+    PianoF,
+    PianoFs,
+    PianoG,
+    PianoGs,
+    PianoA,
+    PianoAs,
+    PianoB,
+    PianoHighC,
+    OctaveDown,
+    OctaveUp,
+    VelocityDown,
+    VelocityUp,
 }
 
 use Shortcut::*;
+
+const PIANO: [(Shortcut, &str, Key); 17] = [
+    (PianoC, "Note C4", Key::A),
+    (PianoCs, "Note C♯4", Key::W),
+    (PianoD, "Note D4", Key::S),
+    (PianoDs, "Note D♯4", Key::E),
+    (PianoE, "Note E4", Key::D),
+    (PianoF, "Note F4", Key::F),
+    (PianoFs, "Note F♯4", Key::T),
+    (PianoG, "Note G4", Key::G),
+    (PianoGs, "Note G♯4", Key::Y),
+    (PianoA, "Note A4", Key::H),
+    (PianoAs, "Note A♯4", Key::U),
+    (PianoB, "Note B4", Key::J),
+    (PianoHighC, "Note C5", Key::K),
+    (OctaveDown, "Octave down", Key::Z),
+    (OctaveUp, "Octave up", Key::X),
+    (VelocityDown, "Velocity down", Key::C),
+    (VelocityUp, "Velocity up", Key::V),
+];
+
+fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)> {
+    COMMANDS.into_iter().chain(
+        PIANO.map(|(id, label, key)| (id, label, KeyboardShortcut::new(Modifiers::NONE, key))),
+    )
+}
 
 const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 12] = [
     (
@@ -158,6 +201,10 @@ impl Language {
             "Stop" => "停止",
             "Zoom out" => "縮小",
             "Zoom in" => "拡大",
+            "Octave down" => "オクターブを下げる",
+            "Octave up" => "オクターブを上げる",
+            "Velocity down" => "ベロシティを下げる",
+            "Velocity up" => "ベロシティを上げる",
             "Arrangement" => "アレンジ",
             "Session" => "セッション",
             "Modular" => "モジュラー",
@@ -195,12 +242,15 @@ impl Preferences {
 
     fn binding(&self, command: Shortcut) -> KeyboardShortcut {
         self.shortcuts.get(&command).copied().unwrap_or_else(|| {
-            COMMANDS
-                .iter()
+            commands()
                 .find(|(id, ..)| *id == command)
                 .expect("registered shortcut")
                 .2
         })
+    }
+
+    pub fn piano_keys(&self) -> [Key; 17] {
+        PIANO.map(|(id, _, key)| self.shortcuts.get(&id).map_or(key, |b| b.logical_key))
     }
 
     pub fn label(&self, ctx: &Context, command: Shortcut) -> String {
@@ -220,13 +270,13 @@ impl Preferences {
     }
 
     fn conflict(&self) -> Option<&'static str> {
-        for (index, &(id, _, default)) in COMMANDS.iter().enumerate() {
+        for (index, (id, _, default)) in commands().enumerate() {
             let binding = self.binding(id);
-            if binding != default && (id == Quit || !valid_replacement(binding)) {
+            if binding != default && (id == Quit || !valid_replacement(id, binding)) {
                 return Some("Reserved shortcut");
             }
-            if let Some((_, label, _)) = COMMANDS[..index]
-                .iter()
+            if let Some((_, label, _)) = commands()
+                .take(index)
                 .find(|(previous, ..)| self.binding(*previous) == binding)
             {
                 return Some(label);
@@ -236,7 +286,13 @@ impl Preferences {
     }
 }
 
-fn valid_replacement(binding: KeyboardShortcut) -> bool {
+fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
+    if PIANO.iter().any(|(id, ..)| *id == command) {
+        let key = binding.logical_key.name();
+        return binding.modifiers == Modifiers::NONE
+            && key.len() == 1
+            && key.as_bytes()[0].is_ascii_alphabetic();
+    }
     let m = binding.modifiers;
     let key = binding.logical_key;
     if m.ctrl
@@ -331,15 +387,12 @@ impl Settings {
             key,
         );
         let text = |s: &'static str| draft.language.text(s);
-        if let Some((_, name, _)) = COMMANDS
-            .iter()
-            .find(|(id, ..)| *id != command && draft.binding(*id) == binding)
+        if let Some((_, name, _)) =
+            commands().find(|(id, ..)| *id != command && draft.binding(*id) == binding)
         {
             self.error = Some(format!("{} · {}", text("Already assigned to"), text(name)));
-        } else if (!valid_replacement(binding)
-            && !COMMANDS
-                .iter()
-                .any(|(id, _, b)| *id == command && *b == binding))
+        } else if (!valid_replacement(command, binding)
+            && !commands().any(|(id, _, b)| id == command && b == binding))
             || (cfg!(target_os = "macos") && modifiers.ctrl)
         {
             self.error = Some(text("Reserved shortcut").to_owned());
@@ -384,7 +437,7 @@ impl Settings {
                     egui::Grid::new("shortcuts")
                         .min_col_width(165.0)
                         .show(ui, |ui| {
-                            for (id, name, _) in COMMANDS {
+                            for (id, name, _) in commands() {
                                 let label = ui.label(tr(name));
                                 let caption = if self.listening == Some(id) {
                                     tr("Press keys…").to_owned()
@@ -441,6 +494,30 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_bindings_are_bare_unique_letters_and_round_trip() {
+        let bare = |key| KeyboardShortcut::new(Modifiers::NONE, key);
+        let mut prefs = Preferences::default();
+        assert_eq!(
+            prefs.piano_keys().map(|key| key.name()).concat(),
+            "AWSEDFTGYHUJKZXCV"
+        );
+        assert!(prefs.conflict().is_none());
+        prefs.shortcuts.insert(PianoC, bare(Key::X));
+        assert!(prefs.conflict().is_some());
+        prefs.shortcuts.insert(PianoC, bare(Key::Space));
+        assert!(prefs.conflict().is_some());
+        prefs
+            .shortcuts
+            .insert(PianoC, KeyboardShortcut::new(Modifiers::COMMAND, Key::R));
+        assert!(prefs.conflict().is_some());
+        prefs.shortcuts.insert(PianoC, bare(Key::R));
+        assert!(prefs.conflict().is_none());
+        let decoded: Preferences =
+            serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
+        assert_eq!(decoded.piano_keys()[0], Key::R);
+    }
 
     #[test]
     fn binding_conflict_cancellation_and_persistence() {

@@ -20,6 +20,7 @@ mod sampler;
 mod sampler_program;
 mod synth;
 mod twin;
+pub use twin::authoring as twin_authoring;
 
 mod volt;
 
@@ -89,6 +90,8 @@ impl Default for LfoPlayback {
 }
 
 pub(crate) trait VoiceEngine: Send {
+    fn set_automated_parameter(&mut self, _: usize, _: f32) {}
+
     fn event(&mut self, event: &MidiEvent);
     fn render(&mut self, output: &mut [[f32; 2]]);
     fn render_with_key(&mut self, output: &mut [[f32; 2]], _: Option<&[[f32; 2]]>) {
@@ -378,6 +381,15 @@ impl Instrument {
         }
     }
 
+    /// Update a control that was validated for built-in instrument automation.
+    pub fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        if value.is_finite()
+            && let Some(device) = &mut self.device
+        {
+            device.set_automated_parameter(index, value.clamp(0.0, 1.0));
+        }
+    }
+
     pub fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
         if let Some(device) = &mut self.device {
             device.set_samples_per_beat(samples_per_beat);
@@ -523,6 +535,9 @@ pub fn sampler_parameter_values(sampler: &Value) -> Result<Vec<f32>, InstrumentE
 
 /// Reads the normalized controls of a supported native float-state instrument.
 pub fn parameter_values(kind: i32, state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
+    if kind == twin::REGISTRATION.kind {
+        return twin::authoring::parameter_values(state);
+    }
     let registration = float_state_registration(kind)?;
     let mut values = registration
         .parameters
@@ -593,7 +608,9 @@ pub fn read_parameter_values(
 ) -> Result<Vec<f32>, InstrumentError> {
     let kind = read_kind(instrument)?;
     let kind = i32::try_from(kind).map_err(|_| InstrumentError::UnsupportedKind(kind))?;
-    float_state_registration(kind)?;
+    if kind != twin::REGISTRATION.kind {
+        float_state_registration(kind)?;
+    }
     let state = load_state(doc, instrument)?;
     parameter_values(kind, state.as_deref())
 }
@@ -608,6 +625,9 @@ pub fn with_parameter_value(
 ) -> Result<Vec<u8>, InstrumentError> {
     if !(0.0..=1.0).contains(&value) {
         return Err(InstrumentError::Invalid("parameter out of range"));
+    }
+    if kind == twin::REGISTRATION.kind {
+        return twin::authoring::TwinProgram::read(state)?.with_parameter_value(index, value);
     }
     let values = parameter_values(kind, state)?;
     if index >= values.len() {

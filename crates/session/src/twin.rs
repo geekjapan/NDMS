@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use ndms_instruments::twin_authoring::{self as native, TwinProgram};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::edit::{Candidate, object, validate_span};
+use crate::{ClipKind, EditPreview, ProjectSession, SessionError, TrackId};
+
+pub use native::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinRoute};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwinPart {
+    Lower,
+    Upper,
+}
+
+impl TwinPart {
+    fn native(self) -> native::TwinPart {
+        match self {
+            Self::Lower => native::TwinPart::Lower,
+            Self::Upper => native::TwinPart::Upper,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwinSide {
+    A,
+    B,
+}
+
+impl TwinSide {
+    fn native(self) -> native::TwinSide {
+        match self {
+            Self::A => native::TwinSide::A,
+            Self::B => native::TwinSide::B,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwinCopy {
+    FirstToSecond,
+    SecondToFirst,
+    Swap,
+}
+
+impl TwinCopy {
+    fn native(self) -> native::TwinCopy {
+        match self {
+            Self::FirstToSecond => native::TwinCopy::FirstToSecond,
+            Self::SecondToFirst => native::TwinCopy::SecondToFirst,
+            Self::Swap => native::TwinCopy::Swap,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwinStep {
+    pub notes: Vec<u8>,
+    pub velocity: u8,
+    pub gate: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TwinMotion {
+    pub target: usize,
+    pub id: &'static str,
+    pub occupied_steps: usize,
+    pub smooth: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TwinPattern {
+    pub steps: Vec<TwinStep>,
+    pub motion: Vec<TwinMotion>,
+    pub sequencer_on: bool,
+    pub arpeggiator: bool,
+}
+
+impl From<native::TwinPattern> for TwinPattern {
+    fn from(pattern: native::TwinPattern) -> Self {
+        Self {
+            steps: pattern
+                .steps
+                .into_iter()
+                .map(|step| TwinStep {
+                    notes: step.notes,
+                    velocity: step.velocity,
+                    gate: step.gate,
+                })
+                .collect(),
+            motion: pattern
+                .motion
+                .into_iter()
+                .map(|lane| TwinMotion {
+                    target: lane.target,
+                    id: lane.id,
+                    occupied_steps: lane.occupied_steps,
+                    smooth: lane.smooth,
+                })
+                .collect(),
+            sequencer_on: pattern.sequencer_on,
+            arpeggiator: pattern.arpeggiator,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TwinEdit {
+    ReplacePattern {
+        pattern: u8,
+        steps: Vec<TwinStep>,
+        play: bool,
+    },
+    SetMorphSide {
+        part: TwinPart,
+        side: TwinSide,
+        values: Vec<(String, f32)>,
+    },
+    CopySide {
+        part: TwinPart,
+        operation: TwinCopy,
+    },
+    CopyPart {
+        operation: TwinCopy,
+    },
+    SetRoute {
+        part: TwinPart,
+        slot: Option<u8>,
+        source: u8,
+        destination: u8,
+        depth_a: f32,
+        depth_b: f32,
+    },
+    RemoveRoute {
+        part: TwinPart,
+        slot: u8,
+    },
+    PatternToClip {
+        pattern: u8,
+        start_beat: f64,
+    },
+}
+
+impl ProjectSession {
+    pub fn twin_parameters(&self, track: TrackId) -> Result<Vec<f32>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        Ok(program(self.document(), index)?.parameters()?)
+    }
+
+    pub fn twin_pattern(&self, track: TrackId, pattern: u8) -> Result<TwinPattern, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        Ok(program(self.document(), index)?.pattern(pattern)?.into())
+    }
+
+    pub fn twin_routes(
+        &self,
+        track: TrackId,
+        part: TwinPart,
+    ) -> Result<Vec<TwinRoute>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        Ok(program(self.document(), index)?.routes(part.native())?)
+    }
+}
+
+impl EditPreview {
+    pub fn twin_pattern(&self, track: TrackId, pattern: u8) -> Result<TwinPattern, SessionError> {
+        let index = self
+            .snapshot
+            .ids
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        Ok(program(self.document(), index)?.pattern(pattern)?.into())
+    }
+
+    pub fn twin_routes(
+        &self,
+        track: TrackId,
+        part: TwinPart,
+    ) -> Result<Vec<TwinRoute>, SessionError> {
+        let index = self
+            .snapshot
+            .ids
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        Ok(program(self.document(), index)?.routes(part.native())?)
+    }
+}
+
+fn program(
+    document: &ndms_project::ProjectDocument,
+    index: usize,
+) -> Result<TwinProgram, SessionError> {
+    read_program(document, &document.manifest()["tracks"][index])
+}
+
+fn read_program(
+    document: &ndms_project::ProjectDocument,
+    track: &serde_json::Value,
+) -> Result<TwinProgram, SessionError> {
+    if track["type"].as_i64() != Some(1) {
+        return Err(SessionError::InvalidEdit(
+            "Twin requires an instrument track",
+        ));
+    }
+    Ok(TwinProgram::from_instrument(
+        document,
+        &track["instrument"],
+    )?)
+}
+
+pub(crate) fn apply(
+    candidate: &mut Candidate<'_>,
+    track: TrackId,
+    edit: &TwinEdit,
+) -> Result<(), SessionError> {
+    let index = candidate.track_index(track)?;
+    let mut program = read_program(&candidate.document, &candidate.manifest["tracks"][index])?;
+    match edit {
+        TwinEdit::ReplacePattern {
+            pattern,
+            steps,
+            play,
+        } => {
+            let steps = steps
+                .iter()
+                .map(|step| native::TwinStep {
+                    notes: step.notes.clone(),
+                    velocity: step.velocity,
+                    gate: step.gate,
+                })
+                .collect::<Vec<_>>();
+            program.replace_pattern(*pattern, &steps, *play)?;
+        }
+        TwinEdit::SetMorphSide { part, side, values } => {
+            program.set_morph_side(part.native(), side.native(), values)?
+        }
+        TwinEdit::CopySide { part, operation } => {
+            program.copy_side(part.native(), operation.native())?
+        }
+        TwinEdit::CopyPart { operation } => program.copy_part(operation.native())?,
+        TwinEdit::SetRoute {
+            part,
+            slot,
+            source,
+            destination,
+            depth_a,
+            depth_b,
+        } => {
+            program.set_route(
+                part.native(),
+                *slot,
+                *source,
+                *destination,
+                *depth_a,
+                *depth_b,
+            )?;
+        }
+        TwinEdit::RemoveRoute { part, slot } => program.remove_route(part.native(), *slot)?,
+        TwinEdit::PatternToClip {
+            pattern,
+            start_beat,
+        } => {
+            let clip = program.pattern_to_clip(*pattern)?;
+            validate_span(*start_beat, clip.length)?;
+            for lane in &clip.motion {
+                crate::curves::replace_instrument_automation_span(
+                    candidate,
+                    index,
+                    lane.id,
+                    *start_beat,
+                    clip.length,
+                    &lane.points,
+                )?;
+            }
+            let notes = clip.notes.iter().map(|note| json!({
+                "pitch": note.pitch, "start": note.start, "length": note.length, "velocity": note.velocity,
+            })).collect::<Vec<_>>();
+            candidate.insert_clip(index, ClipKind::Midi, json!({
+                "startBeat": start_beat, "lengthBeats": clip.length, "active": true, "notes": notes,
+            }))?;
+        }
+    }
+    if let Some(bytes) = program.edited_state() {
+        let (document, reference) = candidate.document.with_plugin_state(bytes)?;
+        candidate.document = std::borrow::Cow::Owned(document);
+        object(
+            &mut candidate.manifest["tracks"][index]["instrument"],
+            "instrument",
+        )?
+        .insert("state".into(), json!(reference));
+    }
+    Ok(())
+}

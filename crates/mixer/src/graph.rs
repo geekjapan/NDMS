@@ -81,8 +81,8 @@ impl Fader {
             let volume = self.volume.at(0.0);
             if self.kind == Kind::Master {
                 if pan == 0.0 && volume == 1.0 {
-                    for frame in frames {
-                        *frame = frame.map(limit);
+                    for sample in frames.as_flattened_mut() {
+                        *sample = limit(*sample);
                     }
                 } else {
                     self.coefficients(pan, volume, false, law)

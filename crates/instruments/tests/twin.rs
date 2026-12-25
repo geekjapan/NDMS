@@ -239,3 +239,34 @@ fn saved_single_step_and_motion_lane_match_native() {
     );
     assert!(new(Some(&INIT[..123]), 48000).is_err());
 }
+
+#[test]
+fn first_key_transposes_from_pattern_zero_until_the_selected_pattern_starts() {
+    use ndms_instruments::twin_authoring::{TwinProgram, TwinStep};
+
+    let mut program = TwinProgram::read(Some(INIT)).unwrap();
+    let row = |pitch| TwinStep {
+        notes: vec![pitch],
+        velocity: 97,
+        gate: 50,
+    };
+    program.replace_pattern(0, &[row(60)], false).unwrap();
+    program
+        .replace_pattern(7, &[row(57), row(64)], true)
+        .unwrap();
+    let state = program.edited_state();
+    let render = |input_block| {
+        let mut synth = new(state, 48_000).unwrap();
+        let mut pcm = vec![[0.0; 2]; 8192];
+        for (block, buffer) in pcm.chunks_exact_mut(128).enumerate() {
+            let event = (input_block == Some(block)).then(|| on(0, 60));
+            synth.set_transport((128 * block) as f64 / 24_000.0, 24_000.0, true);
+            synth.process(buffer, event.as_slice());
+        }
+        pcm
+    };
+    let base = render(None);
+    assert!(base.iter().flatten().any(|sample| sample.abs() > 1e-4));
+    assert_eq!(render(Some(0)), base);
+    assert_ne!(render(Some(1)), base);
+}

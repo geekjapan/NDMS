@@ -168,6 +168,68 @@ pub(crate) fn automation(
     update_points(lane, "points", beat, value)
 }
 
+pub(crate) fn replace_instrument_automation_span(
+    edit: &mut Candidate<'_>,
+    track: usize,
+    id: &str,
+    start: f64,
+    length: f64,
+    points: &[(f64, f32)],
+) -> Result<(), SessionError> {
+    let owner = &mut edit.manifest["tracks"][track];
+    let matches = |lane: &Value| {
+        lane["target"].as_i64() == Some(3)
+            && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1
+            && lane["chain"].is_null()
+            && lane["slot"].is_null()
+            && lane["pluginParamId"].as_str() == Some(id)
+    };
+    let mut matching = items(&owner["automation"])
+        .iter()
+        .enumerate()
+        .filter(|(_, lane)| matches(lane));
+    let found = matching.next().map(|(index, _)| index);
+    if matching.next().is_some() {
+        return Err(SessionError::InvalidEdit(
+            "automation target resolves to more than one lane",
+        ));
+    }
+    let lane = if let Some(index) = found {
+        &mut list(owner, "automation")?[index]
+    } else {
+        insert_lane(
+            owner,
+            json!({"target":3,"deviceIndex":-1,"paramIndex":-1,
+            "pluginParamId":id,"points":[]}),
+        )?
+    };
+    if lane["suppressRead"].as_bool() == Some(true) {
+        return Err(SessionError::InvalidEdit(
+            "Twin motion cannot replace suppressed parameter automation",
+        ));
+    }
+    let rows = list(lane, "points")?;
+    let end = start + length;
+    let beats = |point: &Value| point["beat"].as_f64().unwrap();
+    locate(rows.iter().map(|point| &point["beat"]), start)?;
+    let first = rows.partition_point(|point| beats(point) < start);
+    let after = rows.partition_point(|point| beats(point) <= end);
+    let mut replacement = Vec::with_capacity(points.len());
+    let mut previous = None;
+    for &(beat, value) in points {
+        let beat = start + beat;
+        if previous.is_some_and(|previous| previous >= beat) {
+            return Err(SessionError::InvalidEdit(
+                "Twin motion points cannot be represented at this clip position",
+            ));
+        }
+        replacement.push(json!({"beat":beat,"value":value,"curve":0.0}));
+        previous = Some(beat);
+    }
+    rows.splice(first..after, replacement);
+    Ok(())
+}
+
 pub(crate) fn add_automation(
     edit: &mut Candidate<'_>,
     target: AutomationTarget,

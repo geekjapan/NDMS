@@ -21,8 +21,6 @@ use crate::{
 #[cfg(unix)]
 use crate::{HostedTelemetry, hosted::HostedProcessor};
 
-const AUTOMATION_GRID: u64 = 64;
-const BEAT_TOLERANCE: f64 = 1e-10;
 const SAMPLE_TOLERANCE: f64 = 1e-7;
 const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -455,28 +453,18 @@ impl Effects {
             let meter = next_meter
                 .checked_sub(1)
                 .and_then(|index| self.clock.session_meters[index].1);
-            let grid = frame - frame % AUTOMATION_GRID;
-            let mut grid_beat = None;
             for (parameter, lane) in automation.lanes() {
-                let points = lane.points();
-                let next = points.partition_point(|point| point.beat <= beat + BEAT_TOLERANCE);
-                if let Some(point) = points.get(next) {
-                    span = span.min(self.clock.frames_to_beat(frame, point.beat));
-                }
-                let lane_beat = match (next.checked_sub(1).map(|i| &points[i]), points.get(next)) {
-                    (Some(previous), Some(next)) if previous.value != next.value => {
-                        span = span.min((AUTOMATION_GRID - (frame - grid)) as usize);
-                        let grid_beat = *grid_beat.get_or_insert_with(|| {
-                            self.clock.tempo.frame_to_beat(grid, self.clock.sample_rate)
-                        });
-                        previous.beat.max(grid_beat)
-                    }
-                    _ => beat,
-                };
                 let Parameter::Builtin(index) = parameter else {
                     unreachable!("validated built-in automation")
                 };
-                effect.set_parameter(index as u32, lane.value_at(lane_beat));
+                let value = lane.sample_piece(
+                    frame,
+                    beat,
+                    |grid| self.clock.tempo.frame_to_beat(grid, self.clock.sample_rate),
+                    |beat| self.clock.tempo.sample_at(beat, self.clock.sample_rate),
+                    &mut span,
+                );
+                effect.set_parameter(index as u32, value);
             }
             for route in midi_cc.iter().filter(|route| route.slot == slot) {
                 match (route.value.get(), route.child, &mut *effect) {
@@ -545,11 +533,6 @@ impl EffectClock {
                 .is_some_and(|markers| !markers.is_empty()),
             session_meters: Vec::with_capacity(MIX_FRAMES),
         })
-    }
-
-    fn frames_to_beat(&self, frame: u64, beat: f64) -> usize {
-        let sample = self.tempo.sample_at(beat, self.sample_rate);
-        (sample - frame as f64 - SAMPLE_TOLERANCE).ceil().max(1.0) as usize
     }
 
     fn limit_span(&self, frame: u64, remaining: usize) -> usize {

@@ -1,0 +1,727 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// RhythmMachine state and actions follow Nota ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use ndms_project::ProjectDocument;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::edit::{Candidate, object};
+use crate::{SessionError, TrackId};
+
+mod tail;
+use tail::Tail;
+pub use tail::{RhythmFx, RhythmMacro, RhythmMacroTarget};
+
+const VOICES: usize = 8;
+const BANKS: usize = 4;
+const STEPS: usize = 16;
+const BANK_BYTES: usize = VOICES * STEPS * 3;
+const MACRO_START: usize = 85;
+const BANK_PARAM: usize = 93;
+const PARAM_COUNT: usize = 95;
+const MASK_TAGS: [&[u8]; 2] = [b"RFX1", b"RMC1"];
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RhythmStep {
+    pub on: bool,
+    pub velocity: f32,
+    pub accent: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RhythmRow {
+    pub voice: u8,
+    pub steps: [RhythmStep; STEPS],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RhythmEdit {
+    SelectBank {
+        bank: u8,
+    },
+    SelectVoice {
+        voice: u8,
+    },
+    ClearBank {
+        bank: u8,
+    },
+    ClearVoice {
+        voice: u8,
+    },
+    CopyBank {
+        from: u8,
+        to: u8,
+    },
+    SetStep {
+        voice: u8,
+        index: u8,
+        step: RhythmStep,
+    },
+    ReplacePattern {
+        rows: Vec<RhythmRow>,
+    },
+    SetParameters {
+        values: Vec<(usize, f32)>,
+    },
+    SetVoiceSource {
+        voice: u8,
+        sample: bool,
+    },
+    AddVoiceFx {
+        voice: u8,
+        kind: u32,
+    },
+    RemoveVoiceFx {
+        voice: u8,
+        index: u8,
+    },
+    SetVoiceFx {
+        voice: u8,
+        index: u8,
+        values: Vec<(usize, f32)>,
+        bypassed: Option<bool>,
+    },
+    SetMacro {
+        index: u8,
+        value: Option<f32>,
+        name: Option<String>,
+    },
+    MapMacro {
+        index: u8,
+        target: RhythmMacroDestination,
+        minimum: f32,
+        maximum: f32,
+    },
+    UnmapMacro {
+        mapping: usize,
+    },
+    ClearMacroMappings {
+        index: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RhythmMacroDestination {
+    Parameter {
+        index: usize,
+    },
+    VoiceEffect {
+        voice: u8,
+        device: u8,
+        parameter: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RhythmState {
+    pub current_bank: u8,
+    pub selected_voice: u8,
+    pub parameters: Vec<f32>,
+    pub banks: [[[RhythmStep; STEPS]; VOICES]; BANKS],
+    pub sample_sources: [bool; VOICES],
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    param_count: usize,
+    selection: usize,
+    pattern: usize,
+    sources: usize,
+    source_len: usize,
+}
+
+impl Layout {
+    fn parse(bytes: &[u8]) -> Result<Self, SessionError> {
+        let param_count = match bytes.get(..4) {
+            Some(b"RTH1") => 60,
+            Some(b"RTH2") => MACRO_START,
+            Some(b"RTH3") => BANK_PARAM,
+            Some(b"RTH4") => PARAM_COUNT,
+            _ => return Err(invalid_state()),
+        };
+        let selection = 4 + param_count * 4;
+        let pattern = selection + 4;
+        let sources = pattern + BANKS * BANK_BYTES;
+        let mut suffix = bytes.get(sources..).ok_or_else(invalid_state)?;
+        let mut source_len = 0;
+        while source_len < VOICES
+            && !suffix.is_empty()
+            && !MASK_TAGS.iter().any(|tag| suffix.starts_with(tag))
+        {
+            suffix = &suffix[1..];
+            source_len += 1;
+        }
+        Tail::read(suffix)?;
+        Ok(Self {
+            param_count,
+            selection,
+            pattern,
+            sources,
+            source_len,
+        })
+    }
+
+    fn bank(&self, bank: usize) -> Range<usize> {
+        let start = self.pattern + bank * BANK_BYTES;
+        start..start + BANK_BYTES
+    }
+
+    fn row(&self, bank: usize, voice: usize) -> Range<usize> {
+        let start = self.bank(bank).start + voice * STEPS * 3;
+        start..start + STEPS * 3
+    }
+}
+
+fn defaults() -> impl Iterator<Item = f32> {
+    ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|device| device.kind == 12)
+        .expect("Rhythm registration")
+        .parameters
+        .iter()
+        .map(|parameter| parameter.default)
+}
+
+fn initial_bytes() -> Vec<u8> {
+    let mut bytes = b"RTH4".to_vec();
+    bytes.extend(defaults().flat_map(f32::to_le_bytes));
+    let pattern = bytes.len() + 4;
+    bytes.resize(pattern + BANKS * BANK_BYTES + VOICES, 0);
+    for step in (0..16).step_by(4) {
+        let kick = pattern + step * 3;
+        let hat = pattern + (4 * STEPS + step + 2) * 3;
+        bytes[kick..][..3].copy_from_slice(&[1, 200, 0]);
+        bytes[hat..][..3].copy_from_slice(&[1, 150, 0]);
+    }
+    bytes
+}
+
+fn invalid_state() -> SessionError {
+    SessionError::InvalidEdit("unsupported or invalid Rhythm state")
+}
+
+fn read_bytes(document: &ProjectDocument, instrument: &Value) -> Result<Vec<u8>, SessionError> {
+    if let Some(reference) = instrument["state"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        && !reference.replace('\\', "/").starts_with("plugin-states/")
+    {
+        return Err(invalid_state());
+    }
+    Ok(super::read_native_state_from(document, instrument)?.unwrap_or_else(initial_bytes))
+}
+
+fn check_instrument(instrument: &Value) -> Result<(), SessionError> {
+    if instrument["kind"].as_i64() == Some(12)
+        && instrument["pluginId"].as_str().is_none_or(str::is_empty)
+    {
+        return Ok(());
+    }
+    Err(SessionError::InvalidEdit(
+        "expected a native Rhythm instrument",
+    ))
+}
+
+fn params(bytes: &[u8], layout: Layout) -> Vec<f32> {
+    let mut values: Vec<_> = defaults().collect();
+    for (value, stored) in values
+        .iter_mut()
+        .zip(bytes[4..layout.selection].chunks_exact(4))
+    {
+        let stored = f32::from_le_bytes(stored.try_into().expect("fixed length"));
+        if stored.is_finite() {
+            *value = stored.clamp(0., 1.);
+        }
+    }
+    if layout.param_count < PARAM_COUNT {
+        values[BANK_PARAM] = f32::from(bytes[layout.selection].min(3)) / 3.;
+    }
+    values
+}
+
+fn bank(parameter: f32) -> usize {
+    (parameter * 3.).round() as usize
+}
+
+#[derive(Clone, Copy)]
+struct VoiceSample<'a> {
+    row: usize,
+    reference: &'a str,
+    synth: bool,
+}
+
+fn voice_samples(instrument: &Value) -> Result<[Option<VoiceSample<'_>>; VOICES], SessionError> {
+    let Some(value) = instrument
+        .get("voiceSamples")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok([None; VOICES]);
+    };
+    let mut result = [None; VOICES];
+    for (index, row) in value
+        .as_array()
+        .ok_or(SessionError::MalformedField("voiceSamples"))?
+        .iter()
+        .enumerate()
+    {
+        let voice = row["voice"]
+            .as_u64()
+            .and_then(|voice| usize::try_from(voice).ok())
+            .and_then(|voice| result.get_mut(voice))
+            .ok_or(SessionError::MalformedField("voiceSamples.voice"))?;
+        if voice.is_some() {
+            return Err(SessionError::InvalidEdit("duplicate Rhythm voice sample"));
+        }
+        let reference = row["sample"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(SessionError::MalformedField("voiceSamples.sample"))?;
+        let synth = row["synth"]
+            .is_null()
+            .then_some(false)
+            .or_else(|| row["synth"].as_bool())
+            .ok_or(SessionError::MalformedField("voiceSamples.synth"))?;
+        *voice = Some(VoiceSample {
+            row: index,
+            reference,
+            synth,
+        });
+    }
+    Ok(result)
+}
+
+fn source_at(bytes: &[u8], layout: Layout, voice: usize, sample: Option<VoiceSample<'_>>) -> bool {
+    sample.map_or_else(
+        || voice < layout.source_len && bytes[layout.sources + voice] == 1,
+        |sample| !sample.synth,
+    )
+}
+
+pub(crate) fn read_fx(
+    document: &ProjectDocument,
+    instrument: &Value,
+    voice: u8,
+) -> Result<Vec<RhythmFx>, SessionError> {
+    check_instrument(instrument)?;
+    let voice = checked(voice, VOICES)?;
+    let bytes = read_bytes(document, instrument)?;
+    let layout = Layout::parse(&bytes)?;
+    Ok(Tail::read(&bytes[layout.sources + layout.source_len..])?.voice(voice))
+}
+
+pub(crate) fn read_macros(
+    document: &ProjectDocument,
+    instrument: &Value,
+) -> Result<Vec<RhythmMacro>, SessionError> {
+    check_instrument(instrument)?;
+    let bytes = read_bytes(document, instrument)?;
+    let layout = Layout::parse(&bytes)?;
+    Tail::read(&bytes[layout.sources + layout.source_len..])?.macros(&params(&bytes, layout))
+}
+
+pub(crate) fn read(
+    document: &ProjectDocument,
+    instrument: &Value,
+) -> Result<RhythmState, SessionError> {
+    check_instrument(instrument)?;
+    let bytes = read_bytes(document, instrument)?;
+    let layout = Layout::parse(&bytes)?;
+    let parameters = params(&bytes, layout);
+    let samples = voice_samples(instrument)?;
+    Ok(RhythmState {
+        current_bank: bank(parameters[BANK_PARAM]) as u8,
+        selected_voice: bytes[layout.selection + 1].min(7),
+        parameters,
+        banks: std::array::from_fn(|bank| {
+            std::array::from_fn(|voice| {
+                let row = &bytes[layout.row(bank, voice)];
+                std::array::from_fn(|index| {
+                    let start = index * 3;
+                    RhythmStep {
+                        on: row[start] != 0,
+                        velocity: f32::from(row[start + 1]) / 255.,
+                        accent: row[start + 2] != 0,
+                    }
+                })
+            })
+        }),
+        sample_sources: std::array::from_fn(|voice| {
+            source_at(&bytes, layout, voice, samples[voice])
+        }),
+    })
+}
+
+pub(super) fn apply(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    request: &RhythmEdit,
+) -> Result<(), SessionError> {
+    let track = edit.track_index(track)?;
+    edit.clip_track(track, crate::ClipKind::Midi)?;
+    let instrument = &edit.manifest["tracks"][track]["instrument"];
+    check_instrument(instrument)?;
+    let original = read_bytes(&edit.document, instrument)?;
+    let mut next = original.clone();
+    let layout = Layout::parse(&next)?;
+    let values = params(&next, layout);
+    let current = bank(values[BANK_PARAM]);
+    let mut source_row = None;
+    let mut ids_edit = None;
+    match request {
+        RhythmEdit::SelectBank { bank } => {
+            let selection = checked(*bank, BANKS)?;
+            if layout.param_count < PARAM_COUNT {
+                if current != selection {
+                    next[layout.selection] = *bank;
+                }
+            } else {
+                set_params(
+                    &mut next,
+                    layout,
+                    &values,
+                    &[(BANK_PARAM, f32::from(*bank) / 3.)],
+                )?;
+            }
+        }
+        RhythmEdit::SelectVoice { voice } => {
+            checked(*voice, VOICES)?;
+            if next[layout.selection + 1].min(7) != *voice {
+                next[layout.selection + 1] = *voice;
+            }
+        }
+        RhythmEdit::ClearBank { bank } => clear(&mut next[layout.bank(checked(*bank, BANKS)?)]),
+        RhythmEdit::ClearVoice { voice } => {
+            clear(&mut next[layout.row(current, checked(*voice, VOICES)?)])
+        }
+        RhythmEdit::CopyBank { from, to } => {
+            let from = checked(*from, BANKS)?;
+            let to = checked(*to, BANKS)?;
+            if from == to {
+                return Err(SessionError::InvalidEdit("choose different Rhythm banks"));
+            }
+            next.copy_within(layout.bank(from), layout.bank(to).start);
+        }
+        RhythmEdit::SetStep { voice, index, step } => {
+            let row = &mut next[layout.row(current, checked(*voice, VOICES)?)];
+            write_step(&mut row[checked(*index, STEPS)? * 3..][..3], *step)?;
+        }
+        RhythmEdit::ReplacePattern { rows } => {
+            let mut seen = [false; VOICES];
+            for row in rows {
+                let voice = checked(row.voice, VOICES)?;
+                if std::mem::replace(&mut seen[voice], true) {
+                    return Err(SessionError::InvalidEdit("duplicate Rhythm voice row"));
+                }
+                for (old, next) in next[layout.row(current, voice)]
+                    .chunks_exact_mut(3)
+                    .zip(row.steps)
+                {
+                    write_step(old, next)?;
+                }
+            }
+        }
+        RhythmEdit::SetParameters { values: requested } => {
+            set_params(&mut next, layout, &values, requested)?
+        }
+        RhythmEdit::SetVoiceSource { voice, sample } => {
+            let voice = checked(*voice, VOICES)?;
+            let recorded = voice_samples(instrument)?[voice];
+            if source_at(&next, layout, voice, recorded) == *sample {
+                return Ok(());
+            }
+            if *sample {
+                let reference = recorded
+                    .ok_or(SessionError::InvalidEdit("Rhythm voice has no sample"))?
+                    .reference;
+                edit.document.resolve_sample(reference)?;
+            }
+            if voice >= layout.source_len {
+                next.splice(
+                    layout.sources + layout.source_len..layout.sources + layout.source_len,
+                    std::iter::repeat_n(0, voice + 1 - layout.source_len),
+                );
+            }
+            next[layout.sources + voice] = u8::from(*sample);
+            source_row = recorded.map(|recorded| (recorded.row, *sample));
+        }
+        RhythmEdit::AddVoiceFx { voice, kind } => {
+            let voice = checked(*voice, VOICES)?;
+            edit_tail(&mut next, layout, |tail| {
+                ids_edit = Some(FxIdentityEdit::Append(voice, tail.slot_count(voice)));
+                tail.add(voice, *kind)
+            })?;
+        }
+        RhythmEdit::RemoveVoiceFx { voice, index } => {
+            let voice = checked(*voice, VOICES)?;
+            edit_tail(&mut next, layout, |tail| {
+                ids_edit = Some(FxIdentityEdit::Remove(
+                    voice,
+                    usize::from(*index),
+                    tail.slot_count(voice),
+                ));
+                tail.remove(voice, usize::from(*index))
+            })?;
+        }
+        RhythmEdit::SetVoiceFx {
+            voice,
+            index,
+            values,
+            bypassed,
+        } => {
+            edit_tail(&mut next, layout, |tail| {
+                tail.set(
+                    checked(*voice, VOICES)?,
+                    usize::from(*index),
+                    values,
+                    *bypassed,
+                )
+            })?;
+        }
+        RhythmEdit::SetMacro { index, value, name } => {
+            let index = checked(*index, VOICES)?;
+            if let Some(value) = value
+                && !(0. ..=1.).contains(value)
+            {
+                return Err(SessionError::InvalidEdit(
+                    "Rhythm macro value must be between zero and one",
+                ));
+            }
+            edit_macro(&mut next, layout, &values, |tail, parameters| {
+                if let Some(name) = name {
+                    tail.rename_macro(index, name)?;
+                }
+                if let Some(value) = value {
+                    parameters.insert(MACRO_START + index, *value);
+                    tail.apply_macro(index, *value, parameters)?;
+                }
+                Ok(())
+            })?;
+        }
+        RhythmEdit::MapMacro {
+            index,
+            target,
+            minimum,
+            maximum,
+        } => {
+            let index = checked(*index, VOICES)?;
+            edit_macro(&mut next, layout, &values, |tail, parameters| {
+                tail.map_macro(index, *target, *minimum, *maximum)?;
+                tail.apply_macro(index, values[MACRO_START + index], parameters)
+            })?;
+        }
+        RhythmEdit::UnmapMacro { mapping } => {
+            edit_tail(&mut next, layout, |tail| tail.unmap_macro(*mapping))?;
+        }
+        RhythmEdit::ClearMacroMappings { index } => {
+            let index = checked(*index, VOICES)?;
+            edit_tail(&mut next, layout, |tail| {
+                tail.clear_mappings(index);
+                Ok(())
+            })?;
+        }
+    }
+    if let Some(change) = ids_edit {
+        update_fx_ids(&mut edit.manifest, track, change)?;
+    }
+    if next != original {
+        let (document, reference) = edit.document.with_plugin_state(&next)?;
+        edit.document = Cow::Owned(document);
+        edit.manifest["tracks"][track]["instrument"]["state"] = json!(reference);
+    }
+    if let Some((row, sample)) = source_row {
+        object(
+            &mut edit.manifest["tracks"][track]["instrument"]["voiceSamples"][row],
+            "voiceSamples",
+        )?
+        .insert("synth".into(), json!(!sample));
+    }
+    Ok(())
+}
+
+enum FxIdentityEdit {
+    Append(usize, usize),
+    Remove(usize, usize, usize),
+}
+
+fn update_fx_ids(
+    manifest: &mut Value,
+    track: usize,
+    edit: FxIdentityEdit,
+) -> Result<(), SessionError> {
+    let (voice, count) = match edit {
+        FxIdentityEdit::Append(voice, count) | FxIdentityEdit::Remove(voice, _, count) => {
+            (voice, count)
+        }
+    };
+    let field = &manifest["tracks"][track]["instrument"]["rhythmDeviceIds"];
+    if field.is_null() {
+        return Ok(());
+    }
+    let rows = field
+        .as_array()
+        .ok_or(SessionError::MalformedField("rhythmDeviceIds"))?;
+    let Some(row) = rows.get(voice).filter(|row| !row.is_null()) else {
+        return Ok(());
+    };
+    let ids = row
+        .as_array()
+        .ok_or(SessionError::MalformedField("rhythmDeviceIds"))?;
+    if ids.len() > count
+        || ids
+            .iter()
+            .any(|id| !id.is_null() && id.as_u64().filter(|id| *id > 0).is_none())
+    {
+        return Err(SessionError::MalformedField("rhythmDeviceIds"));
+    }
+    let unused_id = if matches!(edit, FxIdentityEdit::Append(..)) && ids.len() == count {
+        let existing = crate::identity::items(&manifest["tracks"])
+            .iter()
+            .flat_map(|track| crate::identity::items(&track["instrument"]["rhythmDeviceIds"]))
+            .flat_map(crate::identity::items)
+            .filter_map(Value::as_u64)
+            .collect::<BTreeSet<_>>();
+        Some(
+            std::iter::repeat_with(crate::identity::next_id)
+                .find(|id| !existing.contains(id))
+                .expect("available effect ID"),
+        )
+    } else {
+        None
+    };
+    let ids = manifest["tracks"][track]["instrument"]["rhythmDeviceIds"][voice]
+        .as_array_mut()
+        .expect("identity array was validated");
+    match edit {
+        FxIdentityEdit::Remove(_, index, _) if index < ids.len() => {
+            ids.remove(index);
+        }
+        FxIdentityEdit::Append(..) if unused_id.is_some() => ids.push(json!(unused_id)),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn edit_macro(
+    bytes: &mut Vec<u8>,
+    layout: Layout,
+    values: &[f32],
+    edit: impl FnOnce(&mut Tail<'_>, &mut BTreeMap<usize, f32>) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
+    let mut parameters = BTreeMap::new();
+    edit_tail(bytes, layout, |tail| edit(tail, &mut parameters))?;
+    write_parameters(
+        bytes,
+        layout,
+        values,
+        parameters
+            .into_iter()
+            .filter(|&(index, value)| values[index] != value)
+            .collect(),
+    );
+    Ok(())
+}
+
+fn edit_tail(
+    bytes: &mut Vec<u8>,
+    layout: Layout,
+    edit: impl FnOnce(&mut Tail<'_>) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
+    let offset = layout.sources + layout.source_len;
+    let mut tail = Tail::read(&bytes[offset..])?;
+    edit(&mut tail)?;
+    let tail = tail.encode();
+    bytes.truncate(offset);
+    bytes.extend(tail);
+    Ok(())
+}
+
+fn checked(value: u8, limit: usize) -> Result<usize, SessionError> {
+    let value = usize::from(value);
+    if value < limit {
+        Ok(value)
+    } else {
+        Err(SessionError::InvalidEdit("Rhythm address out of bounds"))
+    }
+}
+
+fn clear(bytes: &mut [u8]) {
+    for step in bytes.chunks_exact_mut(3) {
+        step[0] = 0;
+        step[2] = 0;
+    }
+}
+
+fn write_step(bytes: &mut [u8], step: RhythmStep) -> Result<(), SessionError> {
+    if !(0. ..=1.).contains(&step.velocity) {
+        return Err(SessionError::InvalidEdit(
+            "Rhythm step velocity must be between zero and one",
+        ));
+    }
+    if step.on {
+        if bytes[0] == 0 {
+            bytes[0] = 1;
+        }
+        bytes[1] = (step.velocity * 255.).round() as u8;
+        if (bytes[2] != 0) != step.accent {
+            bytes[2] = u8::from(step.accent);
+        }
+    } else {
+        bytes[0] = 0;
+        bytes[2] = 0;
+    }
+    Ok(())
+}
+
+fn set_params(
+    bytes: &mut Vec<u8>,
+    layout: Layout,
+    values: &[f32],
+    requested: &[(usize, f32)],
+) -> Result<(), SessionError> {
+    let mut seen = BTreeSet::new();
+    let mut next = Vec::new();
+    for &(index, value) in requested {
+        if !seen.insert(index) || !(0. ..=1.).contains(&value) || index >= PARAM_COUNT {
+            return Err(SessionError::InvalidEdit("invalid Rhythm parameter edit"));
+        }
+        if (MACRO_START..BANK_PARAM).contains(&index) {
+            return Err(SessionError::InvalidEdit(
+                "Rhythm macros require a mapping-aware edit",
+            ));
+        }
+        if values[index] != value {
+            next.push((index, value));
+        }
+    }
+    write_parameters(bytes, layout, values, next);
+    Ok(())
+}
+
+fn write_parameters(bytes: &mut Vec<u8>, layout: Layout, values: &[f32], next: Vec<(usize, f32)>) {
+    if next.iter().any(|(index, _)| *index >= layout.param_count) {
+        bytes[..4].copy_from_slice(b"RTH4");
+        bytes.splice(
+            layout.selection..layout.selection,
+            values[layout.param_count..]
+                .iter()
+                .flat_map(|value| value.to_le_bytes()),
+        );
+    }
+    for (index, value) in next {
+        let offset = 4 + index * 4;
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        if index == BANK_PARAM {
+            bytes[4 + PARAM_COUNT * 4] = bank(value) as u8;
+        }
+    }
+}

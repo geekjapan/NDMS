@@ -3,6 +3,7 @@
 mod act;
 mod manual;
 mod model;
+mod model_act;
 
 use std::sync::{
     Arc,
@@ -12,6 +13,7 @@ use std::sync::{
 pub use act::{ActProposal, Decision, Mode, propose_act};
 pub use manual::{ManualHit, search_manual};
 pub use model::LocalModel;
+pub use model_act::{act_prompt, preview_model_act};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssistantError {
@@ -21,7 +23,7 @@ pub enum AssistantError {
     Limit(&'static str),
     #[error("assistant request is empty")]
     Empty,
-    #[error("Ask mode allows manual search only")]
+    #[error("Ask mode cannot edit the project")]
     ReadOnly,
     #[error("operation is outside the assistant editing scope")]
     DisallowedEdit,

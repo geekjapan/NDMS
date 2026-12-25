@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod json;
+mod midi_geometry;
+pub use midi_geometry::MidiNoteGeometry;
 mod note_starts;
 mod paths;
 mod prepared_audio;
@@ -84,7 +86,8 @@ pub struct ProjectDocument {
     staged_states: BTreeMap<String, StagedState>,
     staged_scripts: BTreeMap<String, StagedState>,
     removed_script_items: BTreeSet<String>,
-    manifest: Value,
+    manifest: Arc<Value>,
+    midi_geometry: midi_geometry::MidiGeometry,
     rack_grain_sources: Arc<BTreeMap<RackGrainAddress, RackGrainSource>>,
     original_version: u32,
     import_warnings: Vec<String>,
@@ -124,6 +127,7 @@ impl ProjectDocument {
             }
         }
         root.insert("formatVersion".into(), json!(CURRENT_VERSION));
+        projection::add_defaults(root);
         let sample_roots = search_roots(roots)?;
         let mut document = Self {
             bundle: Some(bundle),
@@ -133,11 +137,12 @@ impl ProjectDocument {
             staged_states: BTreeMap::new(),
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
-            manifest,
+            manifest: Arc::new(manifest),
             original_version,
             import_warnings,
             rack_grain_sources: Arc::default(),
             warnings: Arc::default(),
+            midi_geometry: midi_geometry::MidiGeometry::default(),
         };
         document.validate()?;
         Ok(document)
@@ -250,6 +255,16 @@ impl ProjectDocument {
         &self.warnings
     }
 
+    /// Arrangement audio sample references in track and clip order.
+    pub fn arrangement_sample_references(&self) -> impl Iterator<Item = &str> {
+        self.manifest()["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|track| track["audioClips"].as_array().into_iter().flatten())
+            .map(|clip| clip["sample"].as_str().unwrap_or_default())
+    }
+
     /// Resolves a relative reference against the bundle and then the approved sample roots.
     /// Absolute references must match an exact grant or be beneath an approved sample root.
     pub fn resolve_sample(&self, reference: &str) -> Result<PathBuf, ProjectError> {
@@ -296,11 +311,13 @@ impl ProjectDocument {
 
     /// Validates a v39 replacement in the same bundle and sample directories.
     pub fn with_manifest(&self, mut manifest: Value) -> Result<Self, ProjectError> {
-        if version(manifest_object(&mut manifest)?)? != CURRENT_VERSION {
+        let root = manifest_object(&mut manifest)?;
+        if version(root)? != CURRENT_VERSION {
             return Err(ProjectError::InvalidManifest(
                 "edits must use project format v39".into(),
             ));
         }
+        projection::add_defaults(root);
         let mut document = Self {
             bundle: self.bundle.clone(),
             sample_roots: self.sample_roots.clone(),
@@ -309,11 +326,12 @@ impl ProjectDocument {
             staged_states: self.staged_states.clone(),
             staged_scripts: self.staged_scripts.clone(),
             removed_script_items: self.removed_script_items.clone(),
-            manifest,
+            manifest: Arc::new(manifest),
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
             rack_grain_sources: self.rack_grain_sources.clone(),
             warnings: Arc::default(),
+            midi_geometry: midi_geometry::MidiGeometry::default(),
         };
         document.validate()?;
         Ok(document)
@@ -328,7 +346,7 @@ impl ProjectDocument {
             staged_states: BTreeMap::new(),
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
-            manifest: json!({
+            manifest: Arc::new(json!({
                 "formatVersion": CURRENT_VERSION,
                 "app": "Nota",
                 "transport": transport_defaults(),
@@ -337,16 +355,16 @@ impl ProjectDocument {
                 "masterVolumeAutomation": [],
                 "mixer": { "panLaw": "balance", "panLawLegacy": false },
                 "sections": []
-            }),
+            })),
             original_version: CURRENT_VERSION,
             import_warnings: Vec::new(),
             rack_grain_sources: Arc::default(),
             warnings: Arc::default(),
+            midi_geometry: midi_geometry::MidiGeometry::default(),
         }
     }
 
     fn validate(&mut self) -> Result<(), ProjectError> {
-        projection::add_defaults(manifest_object(&mut self.manifest)?);
         let mut warnings = self.import_warnings.clone();
         warnings.extend(projection::inspect(self)?);
         self.warnings = warnings.into();

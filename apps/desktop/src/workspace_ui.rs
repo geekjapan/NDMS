@@ -1033,9 +1033,11 @@ impl Desktop {
                             self.playback.hosted_graph_ready(&workspace.session)
                         })
                     {
-                        ("Playing with approved Audio Units".into(), GREEN)
+                        ("Playing with approved plug-ins".into(), GREEN)
                     } else if let Some(n) = &self.notice {
                         (n.message.clone(), INK)
+                    } else if let Some(playing) = self.playback.keyboard_status() {
+                        (playing, INK)
                     } else if let Some(ws) = &self.workspace {
                         match &ws.assets.validation {
                             None => ("Checking project media…".into(), MUTED),
@@ -1198,6 +1200,9 @@ impl Desktop {
                         actions.push(Action::Assistant(action));
                     }
                 });
+            if !self.assistant_visible {
+                self.assistant.close_model();
+            }
         }
     }
 

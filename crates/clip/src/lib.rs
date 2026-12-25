@@ -514,6 +514,30 @@ impl Clip {
         else {
             unreachable!("prepared varispeed clip")
         };
+        // An aligned source between the two fades needs neither a second sample nor a per-frame clock.
+        let elapsed = first as f64 - start;
+        if ratio == 1.0
+            && reverse_from.is_none()
+            && self.shape.is_none()
+            && start.fract() == 0.0
+            && source_offset.fract() == 0.0
+            && edge_gain(elapsed, length, edge, joined_edges) == 1.0
+            && edge_gain(
+                elapsed + (output.len() - 1) as f64,
+                length,
+                edge,
+                joined_edges,
+            ) == 1.0
+            && let ClipAudio::Memory(audio) = &self.audio
+            && let Some(source) = audio.frames.get((source_offset + elapsed) as usize..)
+            && let Some(samples) = source.get(..output.len())
+        {
+            for (out, sample) in output.iter_mut().zip(samples) {
+                out[0] += sample[0] * self.gain;
+                out[1] += sample[1] * self.gain;
+            }
+            return;
+        }
         for (i, output) in output.iter_mut().enumerate() {
             let frame = first + i as u64;
             let elapsed = frame as f64 - start;

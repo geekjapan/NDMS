@@ -170,10 +170,14 @@ fn act_rejects_disallowed_unbounded_cancelled_and_stale_proposals() {
 }
 
 fn read_request(stream: &mut TcpStream) -> Value {
+    read_request_at(stream, "/api/chat")
+}
+
+fn read_request_at(stream: &mut TcpStream, path: &str) -> Value {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "POST /api/chat HTTP/1.1");
+    assert_eq!(line.trim(), format!("POST {path} HTTP/1.1"));
     let mut length = 0;
     loop {
         line.clear();
@@ -286,4 +290,122 @@ fn rejects_redirect_to_another_loopback_listener() {
         receiver.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn model_edits_are_bounded_to_the_selected_track_and_require_confirmation() {
+    use ndms_assistant::{act_prompt, preview_model_act};
+
+    let mut session = fixture();
+    let original = session.document().manifest().clone();
+    let first = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let cancel = Cancellation::default();
+    let prompt = act_prompt("Rename selected track.", 120.0, "Impulse", 0.5);
+    assert!(prompt.contains(r#"{"bpm":120.0,"name":"Impulse","volume":0.5}"#));
+    for invalid in [
+        r#"{"name":"Replaced","track":44}"#,
+        r#"{"code":"return false;"}"#,
+        r#"{"path":"/do/not/read"}"#,
+        r#"{"name":"one","name":"another"}"#,
+        r#"{"name":"unterminated}"#,
+    ] {
+        assert!(matches!(
+            preview_model_act(&session, first, track, invalid, &cancel),
+            Err(AssistantError::InvalidModelResponse)
+        ));
+    }
+    assert!(!session.can_undo());
+    let output = "```json\n{\"name\":\"Copper\",\"bpm\":126}\n```";
+    let preview = preview_model_act(&session, first, track, output, &cancel).unwrap();
+    assert_eq!(preview.commands().len(), 2);
+    assert_eq!(
+        preview
+            .resolve(&mut session, Decision::Cancel, &cancel)
+            .unwrap(),
+        None
+    );
+    assert_eq!(session.document().manifest(), &original);
+    assert_eq!(session.stamp(), first);
+    assert!(!session.can_undo());
+    let preview = preview_model_act(&session, first, track, output, &cancel).unwrap();
+    let after = preview
+        .resolve(&mut session, Decision::Confirm, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.revision, first.revision + 1);
+    assert_eq!(session.document().manifest()["tracks"][0]["name"], "Copper");
+    session.undo(after).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn openai_compatible_only_sends_text_to_the_approved_loopback_address() {
+    assert!(matches!(
+        LocalModel::openai_compatible("192.0.2.1:1".parse().unwrap(), "fixture"),
+        Err(AssistantError::InvalidModel)
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let route = LocalModel::openai_compatible(address, "fixture").unwrap();
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert!(matches!(
+        route.reply("Synthetic text", &cancelled),
+        Err(AssistantError::Cancelled)
+    ));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request_at(&mut stream, "/v1/chat/completions");
+        assert_eq!(
+            request,
+            json!({
+                "model":"fixture","messages":[{"role":"user","content":"Synthetic text"}],
+                "max_tokens":48,"temperature":0,"stream":false
+            })
+        );
+        write_model_reply(
+            &mut stream,
+            r#"{"choices":[{"message":{"content":"Synthetic reply"}}]}"#,
+        );
+        for reply in [
+            r#"{"choices":[{"message":{"content":"Synthetic reply","tool_calls":[{"name":"delete_track"}]}}]}"#,
+            r#"{"choices":[{"message":{"content":"Synthetic reply","function_call":{"name":"delete_track"}}}]}"#,
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request_at(&mut stream, "/v1/chat/completions");
+            write_model_reply(&mut stream, reply);
+        }
+    });
+    assert_eq!(
+        route
+            .reply("Synthetic text", &Cancellation::default())
+            .unwrap(),
+        "Synthetic reply"
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            route.reply("Synthetic text", &Cancellation::default()),
+            Err(AssistantError::InvalidModelResponse)
+        ));
+    }
+    server.join().unwrap();
+}
+
+fn write_model_reply(stream: &mut TcpStream, reply: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        reply.len(),
+        reply
+    )
+    .unwrap();
 }

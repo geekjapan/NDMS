@@ -227,6 +227,55 @@ async def run(endpoint, playback, approved_data):
             assert len(await call("delete_section_with_content", {"index": 1})) == 2
             assert await call("undo") is True
 
+            rhythm = await call("add_instrument_track", {"kind": 12})
+            rhythm_args = {"trackId": rhythm}
+            original = await client.call_tool("get_rhythm", rhythm_args)
+            stamp = original.meta["ndms.dev/projectStamp"]
+            expected = {"ndms.dev/expectedStamp": stamp}
+            bad = await client.call_tool("set_rhythm_pattern", {**rhythm_args, "rows": {
+                "kick": "x...|x...|x...|x...", "snare": "invalid",
+            }}, meta=expected)
+            assert bad.isError and bad.meta["ndms.dev/projectStamp"] == stamp
+            await call("set_rhythm_pattern", {**rhythm_args, "rows": {"kick": "x...|o...|X...|...."}})
+            readback = await call("get_rhythm", rhythm_args)
+            assert readback["voices"][0]["pattern"] == "x...o...X......."
+            assert readback["playingStep"] == -1
+            stale = await client.call_tool("select_rhythm_bank", {**rhythm_args, "bank": 1}, meta=expected)
+            assert stale.isError
+            assert await call("undo") is True
+            assert await call("get_rhythm", rhythm_args) == tool_result(original)
+
+            rhythm_fx = {**rhythm_args, "voice": "kick"}
+            assert await call("add_rhythm_voice_fx", {**rhythm_fx, "kind": 4}) == 0
+            mapping = await call("map_rhythm_macro", {
+                **rhythm_fx, "macro": 0, "device": 0, "param": "Gain", "rangeMin": 0, "rangeMax": 8,
+            })
+            assert await call("set_rhythm_macro", {**rhythm_args, "macro": 0, "name": "Punch", "value": 0.5}) == "Punch"
+            macros = await call("get_rhythm_macros", rhythm_args)
+            assert macros[0]["targets"][0]["target"] == "Utility › Gain"
+            assert (await call("get_rhythm_voice_fx", rhythm_fx))[0]["params"][0]["value"] == 4
+            assert (await client.call_tool("remove_rhythm_voice_fx", {**rhythm_fx, "index": 0})).isError
+            assert await call("unmap_rhythm_macro", {**rhythm_args, "index": int(mapping)}) == 1
+
+            twin = await call("add_instrument_track", {"kind": 18})
+            twin_args = {"trackId": twin, "pattern": 2}
+            assert await call("set_twin_pattern", {**twin_args, "rows": "C3:100:tie | C3:90:50% | ."}) == "pattern 2: 3 steps"
+            assert (await call("get_twin_pattern", twin_args))["rows"] == ["C3:100:tie", "C3:90:50%", "."]
+            twin_device = {"track": twin, "chain": "instrument"}
+            await call("set_device_params", {"device": twin_device, "raw": [{"id": "lo.morph", "value": 0.25}]})
+            twin_state = await call("get_device_state", {"device": twin_device, "options": {"part": "lo"}})
+            assert twin_state["readouts"]["morphPercent"] == 25
+            assert await call("twin_pattern_to_clip", {**twin_args, "startBar": 2}) == 0
+            assert len(await call("get_clip_notes", {"trackId": twin, "clipIndex": 0})) == 1
+            assert await call("undo") is True
+            assert (await call("get_twin_pattern", twin_args))["sequencerOn"] is True
+
+            sampler = await call("add_instrument_track", {"kind": 1})
+            grain = await call("add_instrument_track", {"kind": 10})
+            assert await call("set_sampler_root", {"trackId": sampler, "rootNote": 48}) is True
+            assert await call("set_grain_root", {"trackId": grain, "rootNote": 52}) is True
+            assert (await client.call_tool("set_sampler_root", {"trackId": grain, "rootNote": 52})).isError
+
             return {
                 "mcp_sdk": version("mcp"),
                 "protocol": protocol,
@@ -242,7 +291,7 @@ async def run(endpoint, playback, approved_data):
                 },
                 "tools_list": stats(list_samples),
                 "set_device_params": stats(edit_samples),
-                "validation": "all measured calls succeeded, invalid batch unchanged, rack sibling isolated, grouping, scene and section edits, stable instrument automation, Flux key, device transfer, MIDI consolidation, rack mapping, undo confirmed",
+                "validation": "all measured calls succeeded, invalid batch unchanged, rack sibling isolated, grouping, scene and section edits, stable instrument automation, Flux key, device transfer, MIDI consolidation, rack mapping, Rhythm patterns, insert effects and macros, Twin patterns, Sampler and Grain roots, undo confirmed",
             }
 
 

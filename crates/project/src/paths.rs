@@ -43,6 +43,17 @@ impl SearchRoot {
 
     pub(crate) fn resolve(&self, relative: &Path) -> Result<PathBuf, ProjectError> {
         let requested = self.canonical.join(relative);
+        #[cfg(target_os = "macos")]
+        if relative
+            .components()
+            .any(|part| matches!(part, Component::Normal(_)))
+            && relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+            && is_exact_regular_file_without_symlinks(&requested)
+        {
+            return Ok(requested);
+        }
         let mut pending = VecDeque::new();
         for component in relative.components() {
             match component {
@@ -111,6 +122,65 @@ impl SearchRoot {
         }
         Err(ProjectError::NotFile(current))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn is_exact_regular_file_without_symlinks(path: &Path) -> bool {
+    use std::ffi::{CStr, CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    // Darwin packs the requested common attributes in ascending bitmap order,
+    // with the returned bitmap first and variable-sized data after the header.
+    #[repr(C)]
+    struct Attributes {
+        length: u32,
+        returned: libc::attribute_set_t,
+        object_type: u32,
+        name: libc::attrreference_t,
+        name_data: [u8; libc::PATH_MAX as usize],
+    }
+
+    let bytes = path.as_os_str().as_bytes();
+    let Ok(path) = CString::new(bytes) else {
+        return false;
+    };
+    let mut attributes = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+            | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_FULLPATH,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // Zero is valid for all integer and byte fields. The OS writes into this
+    // bounded buffer and its header is checked before accepting the path.
+    let mut output: Attributes = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&mut attributes as *mut libc::attrlist).cast::<c_void>(),
+            (&mut output as *mut Attributes).cast::<c_void>(),
+            std::mem::size_of::<Attributes>(),
+            libc::FSOPT_NOFOLLOW_ANY | libc::FSOPT_REPORT_FULLSIZE,
+        )
+    };
+    // The Darwin vnode type for a regular file is VREG (1).
+    result == 0
+        && output.length as usize <= std::mem::size_of::<Attributes>()
+        && std::mem::offset_of!(Attributes, name_data)
+            .checked_add(output.name.attr_length as usize)
+            .is_some_and(|end| end <= output.length as usize)
+        && output.returned.commonattr & attributes.commonattr == attributes.commonattr
+        && output.object_type == 1
+        && output.name.attr_dataoffset as usize == std::mem::size_of::<libc::attrreference_t>()
+        && output
+            .name_data
+            .get(..output.name.attr_length as usize)
+            .and_then(|name| CStr::from_bytes_with_nul(name).ok())
+            .is_some_and(|name| name.to_bytes() == bytes)
 }
 
 pub(crate) fn reference_path(reference: &str) -> Result<PathBuf, ProjectError> {

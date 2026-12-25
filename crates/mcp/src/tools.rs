@@ -24,6 +24,8 @@ pub use launcher::{SessionRuntimeView, SessionSlotState, SessionSlotView};
 pub use mixer::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
 mod project_settings;
 mod rack;
+mod rhythm;
+mod twin;
 
 const GROUPS: &[&str] = &[
     "core",
@@ -113,6 +115,17 @@ pub(crate) struct Tool {
 
 fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
     match kind.trim_end_matches('?') {
+        "rhythm_steps" => {
+            json!({"type":"array","maxItems":16,"items":{"type":"object","properties":{
+            "index":{"type":"integer","minimum":0,"maximum":15},"velocity":{"type":"number"},"accent":{"type":"boolean"}
+        },"required":["index","velocity","accent"],"additionalProperties":false}})
+        }
+        "rhythm_values" => {
+            json!({"type":"object","maxProperties":64,"additionalProperties":{"type":"number"}})
+        }
+        "rhythm_rows" => {
+            json!({"type":"object","maxProperties":8,"additionalProperties":{"type":"string","maxLength":64}})
+        }
         "download_ids" => {
             json!({"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":96},"uniqueItems":true})
         }
@@ -206,6 +219,9 @@ impl Tool {
                 "boolean" => value.is_boolean(),
                 "string" => value.is_string(),
                 "object" | "device" => value.is_object(),
+                "rhythm_rows" => value.as_object().is_some_and(|rows| rows.len() <= 8),
+                "rhythm_values" => value.as_object().is_some_and(|values| values.len() <= 64),
+                "rhythm_steps" => value.as_array().is_some_and(|steps| steps.len() <= 16),
                 "array" | "raw" | "points" | "controller_points" | "sections" | "notes"
                 | "edits" | "track_ids" | "download_ids" => value
                     .as_array()
@@ -456,6 +472,35 @@ static TOOLS: &[Tool] = &[
     tool!("add_midi_fx", ["devices"], Change, "Add a MIDI effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_midi_fx", ["devices"], Destroy, "Remove a MIDI effect.", "trackId":"integer", "index":"integer"),
     tool!("set_midi_fx_bypass", ["devices"], Change, "Bypass or enable a MIDI effect.", "trackId":"integer", "index":"integer", "bypassed":"boolean"),
+    tool!("get_rhythm", ["instruments"], Read, "Read the saved Rhythm kit, groove and eight pattern rows for a bank.", "trackId":"integer","bank":"integer?"),
+    tool!("select_rhythm_bank", ["instruments"], Change, "Select a Rhythm bank (0–3).", "trackId":"integer","bank":"integer"),
+    tool!("select_rhythm_voice", ["instruments"], Change, "Select a Rhythm voice (0–7).", "trackId":"integer","voice":"integer"),
+    tool!("clear_rhythm_bank", ["instruments"], Destroy, "Clear all steps in a Rhythm bank (0–3).", "trackId":"integer","bank":"integer"),
+    tool!("copy_rhythm_bank", ["instruments"], Change, "Copy all eight Rhythm voice rows between banks (0–3).", "trackId":"integer","from":"integer","to":"integer"),
+    tool!("clear_rhythm_voice", ["instruments"], Destroy, "Clear one Rhythm voice in the selected bank.", "trackId":"integer","voice":"integer"),
+    tool!("set_rhythm_step", ["instruments"], Change, "Edit a step in the selected Rhythm bank.", "trackId":"integer","voice":"integer","step":"integer","on":"boolean","velocity":"number?","accent":"boolean?"),
+    tool!("set_rhythm_row", ["instruments"], Change, "Replace a complete Rhythm voice row with indexed steps.", "trackId":"integer","voice":"integer","onSteps":"rhythm_steps"),
+    tool!("set_rhythm_pattern", ["instruments"], Change, "Set named voice rows of 16 steps in the selected Rhythm bank. Use x, X, o or a rest character.", "trackId":"integer","rows":"rhythm_rows"),
+    tool!("set_rhythm_voice", ["instruments"], Change, "Set multiple sound controls for one Rhythm voice in a single undo step.", "trackId":"integer","voice":"string","tune":"number?","decay":"number?","punch":"number?","tone":"number?","drive":"number?","level":"number?","pan":"number?","semitones":"number?","start":"number?","length":"number?","reverse":"boolean?"),
+    tool!("set_rhythm_perform", ["instruments"], Change, "Set the Rhythm kit's groove, accent, glue, volume or bank-switch mode.", "trackId":"integer","swing":"number?","humanize":"number?","accent":"number?","glue":"number?","volume":"number?","bankSwitch":"string?"),
+    tool!("set_rhythm_voice_source", ["instruments"], Change, "Switch a Rhythm voice between its synth and saved sample assignment.", "trackId":"integer","voice":"integer","source":"string"),
+    tool!("get_rhythm_macros", ["instruments"], Read, "Read the saved Rhythm macro names, values and mappings.", "trackId":"integer"),
+    tool!("get_rhythm_voice_fx", ["instruments"], Read, "Read saved insert effects and parameter values on one Rhythm voice.", "trackId":"integer","voice":"string"),
+    tool!("add_rhythm_voice_fx", ["instruments"], Change, "Append a supported stock, zero-latency insert effect to a Rhythm voice.", "trackId":"integer","voice":"string","kind":"integer"),
+    tool!("remove_rhythm_voice_fx", ["instruments"], Destroy, "Remove a Rhythm voice insert effect. A macro-mapped effect must be unmapped first.", "trackId":"integer","voice":"string","index":"integer"),
+    tool!("set_rhythm_voice_fx", ["instruments"], Change, "Set named Rhythm voice effect parameters in their native units or change bypass.", "trackId":"integer","voice":"string","index":"integer","values":"rhythm_values?","bypassed":"boolean?"),
+    tool!("set_rhythm_macro", ["instruments"], Change, "Rename a Rhythm macro or set its normalized value and mapped targets.", "trackId":"integer","macro":"integer","value":"number?","name":"string?"),
+    tool!("map_rhythm_macro", ["instruments"], Change, "Add a mapping from a Rhythm macro to a voice, kit or insert effect parameter.", "trackId":"integer","macro":"integer","voice":"string","param":"string","device":"integer?","rangeMin":"number?","rangeMax":"number?"),
+    tool!("unmap_rhythm_macro", ["instruments"], Change, "Remove a Rhythm macro mapping by index or clear all mappings of one macro.", "trackId":"integer","index":"integer?","macro":"integer?"),
+    tool!("set_sampler_root", ["instruments"], Change, "Set the MIDI root note of a Sampler instrument.", "trackId":"integer","rootNote":"integer"),
+    tool!("set_grain_root", ["instruments"], Change, "Set the MIDI root note of a Grain instrument.", "trackId":"integer","rootNote":"integer"),
+    tool!("get_twin_pattern", ["instruments"], Read, "Read a Twin pattern (1–8), including text rows and saved motion lanes.", "trackId":"integer","pattern":"integer?"),
+    tool!("set_twin_pattern", ["instruments"], Change, "Replace a Twin sequencer pattern with 1–64 text rows in one undo step.", "trackId":"integer","rows":"string","pattern":"integer?","play":"boolean?"),
+    tool!("twin_pattern_to_clip", ["instruments"], Change, "Convert a supported Twin sequencer pattern into a MIDI clip at the selected bar and switch off the sequencer.", "trackId":"integer","pattern":"integer?","startBar":"integer?"),
+    tool!("set_twin_morph_side", ["instruments"], Change, "Set normalized sound controls on one Twin morph side in one undo step.", "trackId":"integer","side":"string","values":"string","part":"string?"),
+    tool!("copy_twin_side", ["instruments"], Change, "Copy or swap the two Twin morph sides of one part, including route depths.", "trackId":"integer","edit":"string","part":"string?"),
+    tool!("copy_twin_part", ["instruments"], Change, "Copy or swap the Twin Lower and Upper parts.", "trackId":"integer","edit":"string"),
+    tool!("set_twin_route", ["instruments"], Change, "Set or remove a Twin modulation route by source and destination name.", "trackId":"integer","source":"string?","destination":"string?","depthA":"number?","depthB":"number?","slot":"integer?","remove":"boolean?","part":"string?"),
     tool!(
         "list_instrument_kinds",
         ["instruments"],
@@ -624,6 +669,9 @@ pub(crate) fn query(
             .map_err(|_| "Project tempo map is invalid".to_string())
     };
     match name {
+        "get_rhythm" => rhythm::query(args, session, state),
+        "get_rhythm_macros" | "get_rhythm_voice_fx" => rhythm::effects::query(name, args, session),
+        "get_twin_pattern" => twin::query(args, session),
         "get_transport" => Ok(json!({
             "playing": state.playing, "positionBeats": state.position_beats, "bpm": bpm()?,
             "loopEnabled": prerecorded["loopOn"].as_bool().unwrap_or(false),
@@ -741,6 +789,44 @@ pub(crate) fn edit(
         session.apply(expected, commands).map_err(session_error)
     };
     match name {
+        "select_rhythm_bank"
+        | "select_rhythm_voice"
+        | "clear_rhythm_bank"
+        | "copy_rhythm_bank"
+        | "clear_rhythm_voice"
+        | "set_rhythm_step"
+        | "set_rhythm_row"
+        | "set_rhythm_pattern"
+        | "set_rhythm_voice"
+        | "set_rhythm_perform"
+        | "set_rhythm_voice_source" => rhythm::edit(name, args, session, expected),
+        "add_rhythm_voice_fx" | "remove_rhythm_voice_fx" | "set_rhythm_voice_fx" => {
+            rhythm::effects::edit(name, args, session, expected)
+        }
+        "set_rhythm_macro" | "map_rhythm_macro" | "unmap_rhythm_macro" => {
+            rhythm::effects::edit_macro(name, args, session, expected)
+        }
+        "set_twin_pattern"
+        | "twin_pattern_to_clip"
+        | "set_twin_morph_side"
+        | "copy_twin_side"
+        | "copy_twin_part"
+        | "set_twin_route" => twin::edit(name, args, session, expected),
+        "set_sampler_root" | "set_grain_root" => {
+            let (track, _) = track_at(session, args)?;
+            let root = args["rootNote"]
+                .as_i64()
+                .and_then(|value| u8::try_from(value).ok())
+                .filter(|value| *value <= 127)
+                .ok_or("rootNote must be a MIDI note (0..127)")?;
+            let kind = if name == "set_sampler_root" {
+                ndms_session::SampleInstrumentKind::Sampler
+            } else {
+                ndms_session::SampleInstrumentKind::Grain
+            };
+            apply(session, &[Command::SetSampleRoot { track, kind, root }])?;
+            Ok(json!(true))
+        }
         "undo" | "redo" => {
             let result = if name == "undo" {
                 session.undo(expected)

@@ -135,6 +135,7 @@ impl<'a> Candidate<'a> {
     fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
         use Command::*;
         match command {
+            EditTwin { track, edit } => crate::twin::apply(self, *track, edit)?,
             SetVolume { track, value } => {
                 validate_number(*value, 0., 1.5, "volume must be between 0 and 1.5")?;
                 set_number(self.track_mut(*track)?, "volume", *value, 1.)?;
@@ -412,6 +413,8 @@ impl<'a> Candidate<'a> {
             | SetDeviceBypass { .. }
             | SetDeviceSidechain { .. }
             | SetInstrumentSidechain { .. }
+            | EditRhythm { .. }
+            | SetSampleRoot { .. }
             | SetSamplerSample { .. } => crate::device::apply(self, command)?,
             SetCustomDeviceSource { .. }
             | SetCustomDeviceParameter { .. }
