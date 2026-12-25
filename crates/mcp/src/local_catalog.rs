@@ -85,7 +85,7 @@ impl ApprovedSampleCatalog {
         })
     }
 
-    fn lookup(&self, reference: &Value) -> Result<&ApprovedSample, String> {
+    pub(crate) fn lookup(&self, reference: &Value) -> Result<&ApprovedSample, String> {
         reference
             .as_str()
             .and_then(|reference| reference.strip_prefix(SAMPLE_PREFIX))

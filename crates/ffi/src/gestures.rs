@@ -2,9 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use ndms_project::ProjectDocument;
+use serde_json::json;
 
-use crate::{NotaEngine, access, state::MASTER_TRACK_ID};
+use crate::{
+    NotaEngine, NotaResult, access,
+    devices::{self, Node},
+    plugin_host::device,
+    state::{Engine, MASTER_TRACK_ID},
+    tracks::identity::RoutingIdentities,
+};
 
 #[repr(C)]
 pub struct NotaMixTarget {
@@ -29,21 +36,146 @@ pub(crate) enum Key {
     TrackPan(i32),
     MasterVolume,
     MasterPan,
+    Parameter(ParameterKey),
+}
+
+#[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq)]
+enum ParameterKind {
+    Instrument = 0,
+    Audio = 1,
+    Midi = 2,
+}
+
+#[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq)]
+pub(crate) struct ParameterKey {
+    track: i32,
+    kind: ParameterKind,
+    identity: u64,
+    param: i32,
+}
+
+impl ParameterKey {
+    fn resolve(
+        self,
+        document: &ProjectDocument,
+        ids: &RoutingIdentities,
+        index_of: impl Fn(i32) -> Option<usize>,
+    ) -> Option<(Node, i32)> {
+        let node = if self.track == MASTER_TRACK_ID {
+            Node::Master
+        } else {
+            Node::Track(index_of(self.track)?)
+        };
+        let row = node.read(document.manifest());
+        let matches =
+            |slot| ids.query(self.track, -1, -1, self.kind as i32, slot) == Some(self.identity);
+        let index = match self.kind {
+            ParameterKind::Instrument if matches(-1) => -1,
+            ParameterKind::Instrument => return None,
+            ParameterKind::Audio | ParameterKind::Midi => {
+                let list = if self.kind == ParameterKind::Audio {
+                    "devices"
+                } else {
+                    "midiEffects"
+                };
+                (0..i32::try_from(row[list].as_array()?.len()).ok()?).find(|slot| matches(*slot))?
+            }
+        };
+        Some((node, index))
+    }
+
+    fn read(self, document: &ProjectDocument, node: Node, slot: i32) -> Option<f32> {
+        let row = node.read(document.manifest());
+        match self.kind {
+            ParameterKind::Audio => devices::audio_parameter_from(row, slot, self.param),
+            ParameterKind::Midi => {
+                devices::midi::parameter_from(&row["midiEffects"][slot as usize], self.param)
+            }
+            ParameterKind::Instrument => {
+                let Node::Track(index) = node else {
+                    return None;
+                };
+                device::instrument_parameter(document, index, self.track, self.param as usize)
+            }
+        }
+    }
+
+    fn write(
+        self,
+        document: &ProjectDocument,
+        node: Node,
+        slot: i32,
+        value: f32,
+    ) -> Result<ProjectDocument, NotaResult> {
+        if self.kind == ParameterKind::Instrument {
+            let Node::Track(index) = node else {
+                return Err(NotaResult::InvalidArg);
+            };
+            return device::put_instrument_parameter(
+                document,
+                index,
+                self.track,
+                self.param as usize,
+                value,
+            );
+        }
+        let mut manifest = document.manifest().clone();
+        let row = node.get_mut(&mut manifest);
+        match self.kind {
+            ParameterKind::Audio => devices::put_audio_parameter(row, slot, self.param, value)?,
+            ParameterKind::Midi => devices::midi::put_parameter(
+                &mut row["midiEffects"][slot as usize],
+                self.param,
+                value,
+            )?,
+            ParameterKind::Instrument => unreachable!(),
+        }
+        document
+            .with_manifest(manifest)
+            .map_err(|_| NotaResult::InvalidArg)
+    }
 }
 
 impl NotaMixTarget {
-    fn key(&self) -> Option<Key> {
+    fn key(&self, engine: &Engine) -> Option<Key> {
         match (self.kind, self.track_id) {
             (0 | 2, MASTER_TRACK_ID) | (2, _) => Some(Key::MasterVolume),
             (1, MASTER_TRACK_ID) => Some(Key::MasterPan),
             (0, id) => Some(Key::TrackVolume(id)),
             (1, id) => Some(Key::TrackPan(id)),
+            (3..=5, id) => {
+                Key::parameter(engine, self.kind, id, self.device_index, self.param_index)
+            }
             _ => None,
         }
     }
 }
 
 impl Key {
+    pub(crate) fn parameter(
+        engine: &Engine,
+        kind: i32,
+        track: i32,
+        slot: i32,
+        param: i32,
+    ) -> Option<Self> {
+        let kind = match (kind, slot) {
+            (3, 0..) => ParameterKind::Audio,
+            (4, 0..) => ParameterKind::Midi,
+            (5, -1) => ParameterKind::Instrument,
+            _ => return None,
+        };
+        let identity = engine
+            .routing_identities
+            .query(track, -1, -1, kind as i32, slot)?;
+        Some(Self::Parameter(ParameterKey {
+            track,
+            kind,
+            identity,
+            param,
+        }))
+    }
+
     fn field(
         self,
         index_of: impl Fn(i32) -> Option<usize>,
@@ -53,14 +185,21 @@ impl Key {
             Self::TrackPan(id) => Some((Some(index_of(id)?), "tracks", "pan", 0.0)),
             Self::MasterVolume => Some((None, "transport", "masterVolume", 1.0)),
             Self::MasterPan => Some((None, "master", "pan", 0.0)),
+            Self::Parameter(_) => None,
         }
     }
 
     pub(crate) fn read(
         self,
-        manifest: &Value,
+        document: &ProjectDocument,
+        identities: &RoutingIdentities,
         index_of: impl Fn(i32) -> Option<usize>,
     ) -> Option<f64> {
+        if let Self::Parameter(key) = self {
+            let (node, slot) = key.resolve(document, identities, index_of)?;
+            return key.read(document, node, slot).map(f64::from);
+        }
+        let manifest = document.manifest();
         let (index, section, field, default) = self.field(index_of)?;
         let section = &manifest[section];
         let value = index.map_or(section, |index| &section[index]);
@@ -69,17 +208,29 @@ impl Key {
 
     pub(crate) fn write(
         self,
-        manifest: &mut Value,
+        document: &ProjectDocument,
+        identities: &RoutingIdentities,
         index_of: impl Fn(i32) -> Option<usize>,
         value: f64,
-    ) {
-        if let Some((index, section, field, _)) = self.field(index_of) {
-            if let Some(index) = index {
-                manifest[section][index][field] = json!(value);
-            } else {
-                manifest[section][field] = json!(value);
+    ) -> Result<ProjectDocument, NotaResult> {
+        if let Self::Parameter(key) = self {
+            if let Some((node, slot)) = key.resolve(document, identities, index_of) {
+                return key.write(document, node, slot, value as f32);
             }
+            return Ok(document.clone());
         }
+        let Some((index, section, field, _)) = self.field(index_of) else {
+            return Ok(document.clone());
+        };
+        let mut manifest = document.manifest().clone();
+        if let Some(index) = index {
+            manifest[section][index][field] = json!(value);
+        } else {
+            manifest[section][field] = json!(value);
+        }
+        document
+            .with_manifest(manifest)
+            .map_err(|_| NotaResult::InvalidArg)
     }
 }
 
@@ -98,9 +249,11 @@ pub unsafe extern "C" fn nota_mix_gesture_begin(
     }
     access(handle, 0, 0, |engine| {
         let targets = unsafe { std::slice::from_raw_parts(targets, count as usize) };
-        engine
-            .begin_mix(targets.iter().filter_map(NotaMixTarget::key))
-            .unwrap_or(0)
+        let keys = targets
+            .iter()
+            .filter_map(|target| target.key(engine))
+            .collect::<Vec<_>>();
+        engine.begin_mix(keys.into_iter()).unwrap_or(0)
     })
 }
 

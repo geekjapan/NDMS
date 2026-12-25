@@ -21,7 +21,11 @@ TOOLS = re.compile(
 GROUPS = re.compile(r'\["([^"]+)"\]\s*=\s*\[([^\]]+)\]')
 OVERRIDES = re.compile(r'((?:"[^"]+"\s*(?:or\s*)?)+)\s*=>\s*([^,]+),')
 RESOURCE = re.compile(r'McpServerResource\(UriTemplate\s*=\s*"([^"]+)",\s*Name\s*=\s*"([^"]+)",\s*MimeType\s*=\s*"([^"]+)"\)')
-SUBSETS = ("mixer,arrangement", "devices,instruments,plugins", "settings,scripting", "library,ai", "CoRe,MiXeR")
+SUBSETS = ("mixer,arrangement", "devices,instruments,plugins", "settings,scripting", "library,ai", "library,instruments", "CoRe,MiXeR")
+
+SAMPLE_LOAD_TOOLS = {
+    "add_sampler_track", "load_sampler_sample", "add_grain_track", "load_grain_sample", "load_chain_sample",
+}
 
 
 def pinned_catalog(nota):
@@ -162,12 +166,14 @@ def compare(groups, pinned, resources, binary):
             found = set(tools) & pinned.keys()
             extra = sorted(found - wanted)
             matched_in_all = set(observed[mode].get("all", {}).get("matching", found))
-            hidden = sorted((matched_in_all & wanted) - found)
+            needs_library = (wanted & SAMPLE_LOAD_TOOLS) if "library" not in groups_now else set()
+            hidden = sorted((matched_in_all & wanted) - found - needs_library)
+            invalid_approval = sorted(found & needs_library)
             annotations = sorted(
                 name for name in found if pinned[name]["annotations"] != tools[name]
             )
             dynamic_expected = mode == "approved" and "scripting" in groups_now
-            if extra or hidden or annotations or resources != templates or not all(files.values()) or dynamic != dynamic_expected:
+            if extra or hidden or invalid_approval or annotations or resources != templates or not all(files.values()) or dynamic != dynamic_expected:
                 issues.append({"mode": mode, "toolsets": selection})
             observed[mode][selection] = {
                 "selected_pinned_count": len(wanted),
@@ -175,6 +181,8 @@ def compare(groups, pinned, resources, binary):
                 "absent": sorted(wanted - found),
                 "wrong_toolset": extra,
                 "known_but_hidden": hidden,
+                "unavailable_without_sample_catalog": sorted(needs_library),
+                "invalid_approval_scope": invalid_approval,
                 "annotation_mismatches": annotations,
                 "ndms_extensions": sorted(set(tools) - pinned.keys()),
                 "resource_templates_match": resources == templates,

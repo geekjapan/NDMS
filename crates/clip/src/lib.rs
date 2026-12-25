@@ -266,13 +266,16 @@ impl Clip {
             };
             let (warp, range, length_beats) = WarpPlayback::prepare(
                 clip,
-                retained.as_ref().map_or((tempo, anchor, None), |timing| {
-                    (
-                        &timing.clock,
-                        timing.original_start,
-                        (!looped).then(|| timing.seconds.clone()),
-                    )
-                }),
+                retained
+                    .as_ref()
+                    .map_or((tempo, anchor, None, None), |timing| {
+                        (
+                            &timing.clock,
+                            timing.original_start,
+                            (!looped).then(|| timing.seconds.clone()),
+                            (!looped).then_some(timing.warp_source).flatten(),
+                        )
+                    }),
                 sample_rate,
                 source_offset..source_offset + source_length as f64,
                 (audio.memory(), channels),

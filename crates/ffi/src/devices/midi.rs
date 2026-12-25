@@ -264,6 +264,30 @@ midi_info!(nota_midi_effect_param_min, f32, 0.0, |p| p.min);
 midi_info!(nota_midi_effect_param_max, f32, 1.0, |p| p.max);
 midi_info!(nota_midi_effect_param_default, f32, 0.0, |p| p.default);
 
+pub(crate) fn parameter_from(row: &Value, parameter: i32) -> Option<f32> {
+    let code = kind(row)?;
+    if code == 6 {
+        return None;
+    }
+    let info = param(code, parameter)?;
+    Some(
+        row["params"][parameter as usize]
+            .as_f64()
+            .map_or(info.default, |v| v as f32),
+    )
+}
+
+pub(crate) fn put_parameter(row: &mut Value, parameter: i32, value: f32) -> Result<(), NotaResult> {
+    let code = kind(row).ok_or(NotaResult::InvalidArg)?;
+    let params = row_list(row, "params")?;
+    params.extend(
+        (params.len()..parameter_count(code))
+            .filter_map(|index| builtin(code)?.param(index).map(|p| json!(p.default))),
+    );
+    params[parameter as usize] = json!(value);
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_effect_get_param(
     handle: *const NotaEngine,
@@ -280,11 +304,7 @@ pub extern "C" fn nota_midi_effect_get_param(
             return crate::midi_rack::rack_macro_get(engine, track, index, parameter)
                 .unwrap_or(0.0);
         }
-        param(code, parameter).map_or(0.0, |p| {
-            row["params"][parameter as usize]
-                .as_f64()
-                .map_or(p.default, |v| v as f32)
-        })
+        parameter_from(row, parameter).unwrap_or(0.0)
     })
 }
 
@@ -316,13 +336,7 @@ pub extern "C" fn nota_midi_effect_set_param(
             );
         }
         edit_row(engine, track, index, |row| {
-            let params = row_list(row, "params")?;
-            params.extend(
-                (params.len()..parameter_count(code))
-                    .filter_map(|index| builtin(code)?.param(index).map(|p| json!(p.default))),
-            );
-            params[parameter as usize] = json!(value);
-            Ok(())
+            put_parameter(row, parameter, value)
         })
     })
 }

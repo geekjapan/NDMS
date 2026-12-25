@@ -7,8 +7,11 @@ use ndms_plugins::{
     PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSView;
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSSize;
 use plughost_core::{
     AudioDirection, AutomationEvent, BlockContext, Event, EventData, Events, HostIdentity, Layout,
@@ -16,9 +19,12 @@ use plughost_core::{
     render::Process,
 };
 use plughost_formats::{
-    EditorView, HostedPlugin,
+    HostedPlugin,
     vst3::{Module, Plugin},
 };
+
+#[cfg(target_os = "macos")]
+use plughost_formats::EditorView;
 
 use crate::backend::PluginBackend;
 
@@ -323,6 +329,7 @@ impl PluginBackend for Vst3Unit {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     fn attach_editor(&mut self, view: &Retained<NSView>) -> Result<(u32, u32), PluginError> {
         if MainThreadMarker::new().is_none() || view.window().is_none() {
             return Err(PluginError::Protocol(
@@ -359,11 +366,13 @@ impl PluginBackend for Vst3Unit {
         ))
     }
 
+    #[cfg(target_os = "macos")]
     fn detach_editor(&mut self) {
         self.plugin.close_editor();
     }
 
     fn close(mut self: Box<Self>) -> Result<(), PluginError> {
+        #[cfg(target_os = "macos")]
         self.detach_editor();
         self.plugin.unprepare();
         Ok(())

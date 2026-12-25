@@ -489,7 +489,9 @@ pub extern "C" fn nota_transport_play(handle: *mut NotaEngine) -> NotaResult {
 pub extern "C" fn nota_transport_stop(handle: *mut NotaEngine) -> NotaResult {
     change(handle, |engine| {
         let write_result = automation::write::finish(engine);
-        engine.set_playing(false);
+        recording::session::clear_landing(engine);
+        recording::session::cancel_count_in(engine);
+        engine.stop_transport();
         write_result
     })
 }

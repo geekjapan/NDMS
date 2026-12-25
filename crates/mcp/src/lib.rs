@@ -5,6 +5,7 @@
 mod host_request;
 mod local_catalog;
 mod protocol;
+mod sample_load;
 mod server;
 mod tools;
 mod user_tool;
@@ -18,6 +19,7 @@ pub use local_catalog::{
     ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
     TempoSource, Timbre,
 };
+pub use sample_load::{PreparedSampleLoad, SampleDestination, SampleLoadRequest, SampleLoadWork};
 pub use server::McpServer;
 pub use tools::{
     ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,

@@ -195,6 +195,64 @@ fn slice_midi_events(result: &mut Value, clip: &Value, from: f64, to: f64) {
     }
 }
 
+struct RetainedSlice {
+    local_start: f64,
+    local_end: f64,
+    seconds_start: f64,
+    seconds_end: f64,
+    original_start: f64,
+}
+
+fn retained_slice(
+    engine: &Engine,
+    timing: &Value,
+    start: f64,
+    end: f64,
+) -> Result<RetainedSlice, NotaResult> {
+    let original_start = timing["originalStartBeat"].as_f64().ok_or(INVALID)?;
+    let original_seconds = timing["startSeconds"].as_f64().ok_or(INVALID)?;
+    let original_end = timing["endSeconds"].as_f64().ok_or(INVALID)?;
+    if original_end <= original_seconds {
+        return Err(INVALID);
+    }
+    let seconds_start = engine
+        .seconds_at_beat(start)
+        .clamp(original_seconds, original_end);
+    let seconds_end = engine
+        .seconds_at_beat(end)
+        .clamp(original_seconds, original_end);
+    if seconds_end <= seconds_start {
+        return Err(INVALID);
+    }
+    let flat_bpm = timing["flatBpm"].as_f64().ok_or(INVALID)?;
+    let points = items(&timing["tempoPoints"]);
+    let (local_start, local_end) = if points.is_empty() {
+        let local = |seconds| (seconds - original_seconds) * flat_bpm / 60.0;
+        (local(seconds_start), local(seconds_end))
+    } else {
+        let points = points
+            .iter()
+            .map(|point| {
+                Ok(ndms_transport::TempoPoint {
+                    beat: point["beat"].as_f64().ok_or(INVALID)?,
+                    bpm: point["value"].as_f64().ok_or(INVALID)?,
+                    curve: field(point, "curve", 0.0),
+                })
+            })
+            .collect::<Result<Vec<_>, NotaResult>>()?;
+        let tempo = ndms_transport::TempoMap::from_points(&points).map_err(|_| INVALID)?;
+        let local = |seconds| tempo.beat_at_seconds(seconds) - original_start;
+        (local(seconds_start), local(seconds_end))
+    };
+    Ok(RetainedSlice {
+        local_start,
+        local_end,
+        seconds_start,
+        seconds_end,
+        original_start: original_start + local_start,
+    })
+}
+
 pub(crate) fn slice_clip(
     engine: &Engine,
     kind: &str,
@@ -207,9 +265,12 @@ pub(crate) fn slice_clip(
     if end <= start || start < original_start - EPS || end > original_end + EPS {
         return Err(INVALID);
     }
-    let from = start - original_start;
-    let to = end - original_start;
+    let mut from = start - original_start;
+    let mut to = end - original_start;
     let mut result = clip.clone();
+    if kind == AUDIO && start == original_start && end == original_end {
+        return Ok(result);
+    }
     result["startBeat"] = json!(start);
     if !clip["loop"].is_null() {
         result["loop"]["offset"] = json!(field(&clip["loop"], "offset", 0.0) + from);
@@ -231,8 +292,16 @@ pub(crate) fn slice_clip(
             .ok_or(INVALID)?
             .remove("clipSourceId");
     } else {
-        if !clip["retainedTiming"].is_null() {
-            return Err(INVALID);
+        let retained = (!clip["retainedTiming"].is_null())
+            .then(|| retained_slice(engine, &clip["retainedTiming"], start, end))
+            .transpose()?;
+        if let Some(slice) = &retained {
+            from = slice.local_start;
+            to = slice.local_end;
+            let timing = &mut result["retainedTiming"];
+            timing["originalStartBeat"] = json!(slice.original_start);
+            timing["startSeconds"] = json!(slice.seconds_start);
+            timing["endSeconds"] = json!(slice.seconds_end);
         }
         let reverse = clip["reversed"].as_bool().unwrap_or(false);
         if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 && items(&clip["warpMarkers"]).len() >= 2
@@ -242,25 +311,44 @@ pub(crate) fn slice_clip(
                 .as_f64()
                 .filter(|v| *v > first)
                 .unwrap_or(field(clip, "warpBeats", 0.0));
+            if retained.is_some() && result["retainedTiming"]["warpSource"].is_null() {
+                result["retainedTiming"]["warpSource"] = json!({
+                    "startSeconds": clip["retainedTiming"]["startSeconds"],
+                    "originalStartBeat": clip["retainedTiming"]["originalStartBeat"],
+                    "playStart": first,
+                    "playEnd": last,
+                });
+            }
             let (a, b) = if reverse {
                 (last - to, last - from)
             } else {
                 (first + from, first + to)
             };
-            result["warpPlayStart"] = json!(a);
-            result["warpPlayEnd"] = json!(b);
+            result["warpPlayStart"] = json!(a.max(first));
+            result["warpPlayEnd"] = json!(b.min(last));
         } else {
             let sample = source_sample(engine, clip).ok_or(INVALID)?;
             let (offset, length) = region(clip, sample).ok_or(INVALID)?;
             let rate = source_rate(clip, f64::from(sample.sample_rate()));
-            let seconds = engine.seconds_at_beat(original_start);
-            let frame = |beat| {
-                ((engine.seconds_at_beat(beat) - seconds) * rate)
-                    .round()
-                    .clamp(0.0, length)
-            };
-            let a = frame(start);
-            let b = frame(end);
+            let (first_second, last_second, origin_second) = retained.map_or_else(
+                || {
+                    (
+                        engine.seconds_at_beat(start),
+                        engine.seconds_at_beat(end),
+                        engine.seconds_at_beat(original_start),
+                    )
+                },
+                |slice| {
+                    (
+                        slice.seconds_start,
+                        slice.seconds_end,
+                        field(&clip["retainedTiming"], "startSeconds", 0.0),
+                    )
+                },
+            );
+            let frame = |second: f64| ((second - origin_second) * rate).round().clamp(0.0, length);
+            let a = frame(first_second);
+            let b = frame(last_second);
             if b - a < 1.0 {
                 return Err(INVALID);
             }
@@ -335,7 +423,7 @@ fn automation_locked(engine: &Engine) -> bool {
         .unwrap_or(false)
 }
 
-fn place_clip(clip: &mut Value, start: f64) {
+pub(super) fn place_clip(clip: &mut Value, start: f64) {
     if field(clip, "startBeat", 0.0) != start
         && let Some(fields) = clip.as_object_mut()
     {
@@ -365,9 +453,6 @@ fn move_placement(
     let destination = &manifest["tracks"][dest];
     let mut source_clips = items(&source[a.kind]).to_vec();
     let mut moved = source_clips.remove(a.index);
-    if a.track != dest && !moved["takeId"].is_null() {
-        return Err(INVALID);
-    }
     let old_start = field(&moved, "startBeat", 0.0);
     let old_end = clip_end(e, a.kind, &moved).ok_or(INVALID)?;
     place_clip(&mut moved, start);
@@ -462,11 +547,7 @@ pub(super) fn move_automation(
             .filter(|p| in_range(p, old_start, old_end))
             .cloned()
             .map(|mut p| {
-                p["beat"] = json!(
-                    start
-                        + (field(&p, "beat", 0.0) - old_start) * (end - start)
-                            / (old_end - old_start)
-                );
+                p["beat"] = json!(start + (field(&p, "beat", 0.0) - old_start));
                 p
             })
             .collect();

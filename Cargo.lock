@@ -3161,6 +3161,7 @@ dependencies = [
  "ndms-engine",
  "ndms-export",
  "ndms-instruments",
+ "ndms-media",
  "ndms-midi-effects",
  "ndms-project",
  "ndms-racks",
@@ -3228,12 +3229,14 @@ dependencies = [
  "plughost-formats",
  "serde_json",
  "vst",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ndms-plugins"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
  "libc",
  "rtrb",
  "rustix 1.1.7",
@@ -3242,6 +3245,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.24",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3325,6 +3329,7 @@ dependencies = [
 name = "ndms-script-host"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "ndms-project",
  "ndms-scripts",
  "ndms-session",
@@ -3353,6 +3358,7 @@ version = "0.1.0"
 dependencies = [
  "ndms-custom",
  "ndms-effects",
+ "ndms-engine",
  "ndms-instruments",
  "ndms-media",
  "ndms-midi-effects",

@@ -9,16 +9,19 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
 mod approval;
-#[cfg(unix)]
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "approval/windows.rs"]
+mod approval;
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub use approval::{ApprovedBinary, StagedBinary};
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod client;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod playback;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub use client::{PluginHost, probe, probe_binary, scan, scan_binary};
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub use playback::{
     PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
     start_binary_playback_for_callback, start_playback, start_playback_for_callback,
@@ -27,10 +30,12 @@ pub use playback::{
 #[doc(hidden)]
 mod editor_keys;
 pub use editor_keys::{EditorKeyEvent, EditorKeyRouter, MAX_EDITOR_KEYS, editor_key_token};
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod processing_observer;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub use processing_observer::ProcessingObserver;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod windows_support;
 pub mod wire;
 
 pub const BLOCK_FRAMES: usize = 64;

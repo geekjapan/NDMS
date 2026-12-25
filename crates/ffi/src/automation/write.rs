@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::{Owner, Target, aligned_or_null, list, list_mut};
 use crate::{
     NotaEngine, NotaResult, access,
+    gestures::Key,
     state::{Engine, MASTER_TRACK_ID},
     transport::tempo,
 };
@@ -29,12 +30,41 @@ struct Write {
     latch: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TouchTarget {
+    track: i32,
+    kind: i32,
+    device: i32,
+    parameter: i32,
+    parameter_id: String,
+}
+
+impl TouchTarget {
+    fn parameter_key(&self, engine: &Engine) -> Option<Key> {
+        let (kind, param) = match self.kind {
+            2 => (3, self.parameter),
+            4 => (4, self.parameter),
+            3 if self.device == -1 => (
+                5,
+                crate::plugin_host::device::instrument_parameter_index(
+                    engine.document(),
+                    engine.track_index(self.track)?,
+                    &self.parameter_id,
+                )?,
+            ),
+            _ => return None,
+        };
+        Key::parameter(engine, kind, self.track, self.device, param)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WriteState {
     recording: bool,
     active: Vec<Write>,
     overrides: Vec<Lane>,
     held_tempo: Option<f64>,
+    touches: Vec<(TouchTarget, i32)>,
 }
 
 impl WriteState {
@@ -102,6 +132,113 @@ impl WriteState {
                     .map_err(|_| NotaResult::InvalidArg)
             })
             .transpose()
+    }
+}
+
+pub(crate) struct TakeAutomation {
+    lane: Lane,
+    identity: Option<u64>,
+    before: Option<Value>,
+    empty_field: Option<Value>,
+}
+
+impl TakeAutomation {
+    fn capture(engine: &Engine, lane: Lane) -> Self {
+        let before = lane.resolve(engine).map(|(owner, index)| {
+            owner.view(engine.document().manifest())["automation"][index].clone()
+        });
+        let identity = (lane.target.kind == 2 && lane.target.device >= 0)
+            .then(|| {
+                engine
+                    .routing_identities
+                    .query(lane.track, -1, -1, 1, lane.target.device)
+            })
+            .flatten();
+        let empty_field = Owner::resolve(engine, lane.track)
+            .and_then(|owner| owner.view(engine.document().manifest()).get("automation"))
+            .filter(|rows| rows.is_null() || rows.as_array().is_some_and(Vec::is_empty))
+            .cloned();
+        Self {
+            lane,
+            identity,
+            before,
+            empty_field,
+        }
+    }
+
+    pub(crate) fn same_lane(&self, other: &Self) -> bool {
+        self.lane.track == other.lane.track
+            && self.lane.target.kind == other.lane.target.kind
+            && self.lane.target.parameter == other.lane.target.parameter
+            && match self.identity {
+                Some(identity) => Some(identity) == other.identity,
+                None => {
+                    self.lane.target.device == other.lane.target.device && other.identity.is_none()
+                }
+            }
+    }
+
+    pub(crate) fn restore(
+        &self,
+        manifest: &mut Value,
+        ids: &[i32],
+        routes: &crate::tracks::identity::RoutingIdentities,
+    ) {
+        let mut target = self.lane.target;
+        if let Some(identity) = self.identity {
+            let (capacity, _) = routes.activity_slots(self.lane.track);
+            let Some(slot) = (0..capacity as i32)
+                .find(|&slot| routes.query(self.lane.track, -1, -1, 1, slot) == Some(identity))
+            else {
+                return;
+            };
+            target.device = slot;
+        }
+        let owner = if self.lane.track == MASTER_TRACK_ID {
+            Owner::Master
+        } else if let Some(index) = ids.iter().position(|&id| id == self.lane.track) {
+            Owner::Track(index)
+        } else {
+            return;
+        };
+        let row = owner.edit(manifest);
+        if !row.is_object() {
+            return;
+        }
+        if self.before.is_none()
+            && !list(&row["automation"])
+                .iter()
+                .any(|lane| target.matches(lane))
+        {
+            return;
+        }
+        let Ok(lanes) = list_mut(&mut row["automation"]) else {
+            return;
+        };
+        let current = lanes.iter().position(|lane| target.matches(lane));
+        match (&self.before, current) {
+            (Some(before), Some(index)) => {
+                lanes[index] = before.clone();
+                lanes[index]["deviceIndex"] = json!(target.device);
+            }
+            (Some(before), None) => {
+                let mut before = before.clone();
+                before["deviceIndex"] = json!(target.device);
+                lanes.push(before);
+            }
+            (None, Some(index)) => {
+                lanes.remove(index);
+                if lanes.is_empty() && self.empty_field.as_ref().is_none_or(Value::is_null) {
+                    let object = row.as_object_mut().expect("owner is an object");
+                    if let Some(empty) = &self.empty_field {
+                        object.insert("automation".into(), empty.clone());
+                    } else {
+                        object.remove("automation");
+                    }
+                }
+            }
+            (None, None) => {}
+        }
     }
 }
 
@@ -200,12 +337,19 @@ fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult>
     };
     let owner = Owner::resolve(engine, lane.track).ok_or(NotaResult::InvalidArg)?;
     let existing = lane.resolve(engine).is_some();
-    let record = engine.automation_write.active.is_empty();
+    let before_take = TakeAutomation::capture(engine, lane);
+    let in_take = crate::recording::remember_automation(engine, before_take);
+    let record = engine.automation_write.active.is_empty() && !in_take;
     if !existing {
-        engine.edit_manifest(|manifest| {
+        let edit = |manifest: &mut Value| {
             list_mut(&mut owner.edit(manifest)["automation"])?.push(lane.target.manifest_row());
             Ok(())
-        })?;
+        };
+        if in_take {
+            engine.edit_live_manifest(edit)?;
+        } else {
+            engine.edit_manifest(edit)?;
+        }
     }
     let last_beat = engine.position();
     change_view(engine, |state| {
@@ -357,13 +501,18 @@ pub(crate) fn resume_tempo_override(engine: &mut Engine) -> Result<(), NotaResul
     Ok(())
 }
 
+pub(crate) fn set_recording(engine: &mut Engine, enabled: bool) -> Result<(), NotaResult> {
+    if !enabled {
+        finish(engine)?;
+    }
+    engine.automation_write.recording = enabled;
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_set_automation_record(handle: *mut NotaEngine, record: i32) {
     access(handle, (), (), |engine| {
-        if record == 0 && finish(engine).is_err() {
-            return;
-        }
-        engine.automation_write.recording = record != 0;
+        let _ = set_recording(engine, record != 0);
     });
 }
 
@@ -374,8 +523,29 @@ pub extern "C" fn nota_engine_automation_record(handle: *const NotaEngine) -> i3
     })
 }
 
-fn valid_id(id: *const c_char) -> bool {
-    id.is_null() || unsafe { CStr::from_ptr(id) }.to_str().is_ok()
+unsafe fn touch_target(
+    track: i32,
+    kind: i32,
+    device: i32,
+    param: i32,
+    id: *const c_char,
+) -> Option<TouchTarget> {
+    let id = if id.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(id) }.to_str().ok()?
+    };
+    Some(TouchTarget {
+        track,
+        kind,
+        device,
+        parameter: if kind == 3 { -1 } else { param },
+        parameter_id: if kind == 3 {
+            id.to_owned()
+        } else {
+            String::new()
+        },
+    })
 }
 
 /// # Safety
@@ -390,10 +560,22 @@ pub unsafe extern "C" fn nota_track_begin_automation_write(
     parameter_id: *const c_char,
     latch: i32,
 ) {
-    if !valid_id(parameter_id) {
+    let Some(touch) = (unsafe { touch_target(track, kind, device, param, parameter_id) }) else {
         return;
-    }
+    };
     access(handle, (), (), |engine| {
+        if latch == 0
+            && !engine
+                .automation_write
+                .touches
+                .iter()
+                .any(|(target, _)| *target == touch)
+            && let Some(key) = touch.parameter_key(engine)
+            && !engine.has_mix_target(key)
+            && let Some(gesture) = engine.begin_mix(std::iter::once(key))
+        {
+            engine.automation_write.touches.push((touch, gesture));
+        }
         if let Some(lane) = Lane::decode(engine, track, kind, device, param) {
             let _ = begin(engine, lane, latch != 0);
         }
@@ -411,12 +593,21 @@ pub unsafe extern "C" fn nota_track_end_automation_write(
     param: i32,
     parameter_id: *const c_char,
 ) {
-    if !valid_id(parameter_id) {
+    let Some(touch) = (unsafe { touch_target(track, kind, device, param, parameter_id) }) else {
         return;
-    }
+    };
     access(handle, (), (), |engine| {
         if let Some(lane) = Lane::decode(engine, track, kind, device, param) {
             let _ = end(engine, lane);
+        }
+        if let Some(index) = engine
+            .automation_write
+            .touches
+            .iter()
+            .position(|(target, _)| *target == touch)
+        {
+            let (_, gesture) = engine.automation_write.touches.remove(index);
+            engine.end_mix(gesture);
         }
     });
 }

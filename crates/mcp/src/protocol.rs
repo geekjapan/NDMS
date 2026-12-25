@@ -106,9 +106,10 @@ pub(crate) fn dispatch(
                 .diagnostics
                 .is_some_and(|view| view.cpu_load.is_some()),
             Access::MonitorControl => catalogs.monitor_control,
-            Access::HostChange | Access::HostDestroy | Access::DownloadCatalog => {
-                catalogs.host.enabled(tool.name)
-            }
+            Access::HostChange
+            | Access::HostDestroy
+            | Access::DownloadCatalog
+            | Access::SampleInstrumentInfo => catalogs.host.enabled(tool.name),
             _ => true,
         })
     };
@@ -284,6 +285,10 @@ impl Call {
             Access::Meters | Access::AudioInputs | Access::Diagnostics | Access::CpuLoad => {
                 tools::mixer::query(tool.name, &self.arguments, session, published)
             }
+            Access::SampleInstrumentInfo if published.host.enabled(tool.name) => {
+                crate::sample_load::info(tool.name, &self.arguments, session, &published.host)
+            }
+            Access::SampleInstrumentInfo => Err("Sample instrument metadata is not shared".into()),
             Access::DspSource => {
                 tools::dsp_source::read(&self.arguments, session, &published.dsp_sources)
             }

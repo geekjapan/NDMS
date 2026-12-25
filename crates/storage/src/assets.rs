@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use ndms_media::Audio;
-use ndms_project::ProjectDocument;
+use ndms_project::{PreparedAudioInfo, ProjectDocument};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -73,34 +73,24 @@ impl Asset {
             return Err(SaveError::Reference(path.display().to_string()));
         }
         if self == Self::Sample {
-            hash.update(b"nota-sample-v1");
-            hash.update(i32::from(channels).to_le_bytes());
-            hash.update(audio.sample_rate.to_le_bytes());
-            hash.update((audio.frames.len() as u64).to_le_bytes());
-        }
-        #[cfg(target_endian = "little")]
-        if channels == 2 {
-            hash.update(audio.stereo_pcm_le());
+            let info = PreparedAudioInfo::from_pcm(&audio, channels)
+                .ok_or_else(|| SaveError::Reference(path.display().to_string()))?;
             return Ok(Content {
-                digest: hash.finalize().into(),
+                digest: info.digest,
                 wav: Some((audio, channels)),
             });
         }
-        let channels = usize::from(channels);
+        // Wavetable names use only mono PCM, without the sample metadata header.
         let mut bytes = [0_u8; 8192];
-        for frames in audio.frames.chunks(bytes.len() / (4 * channels)) {
-            for (value, destination) in frames
-                .iter()
-                .flat_map(|frame| &frame[..channels])
-                .zip(bytes.chunks_exact_mut(4))
-            {
-                destination.copy_from_slice(&value.to_le_bytes());
+        for frames in audio.frames.chunks(bytes.len() / 4) {
+            for (frame, destination) in frames.iter().zip(bytes.chunks_exact_mut(4)) {
+                destination.copy_from_slice(&frame[0].to_le_bytes());
             }
-            hash.update(&bytes[..frames.len() * channels * 4]);
+            hash.update(&bytes[..frames.len() * 4]);
         }
         Ok(Content {
             digest: hash.finalize().into(),
-            wav: (self == Self::Sample).then_some((audio, channels as u16)),
+            wav: None,
         })
     }
 }
@@ -295,6 +285,12 @@ impl Assets<'_, '_> {
         } else {
             kind.read(from)?
         };
+        if kind == Asset::Sample
+            && let Some(asset) = self.document.prepared_audio(Path::new(reference))
+            && content.digest != asset.info().digest
+        {
+            return Err(SaveError::InputChanged(asset.path().to_owned()));
+        }
         let name = if kind == Asset::Sample
             && matches!(input, InputFile::Bundle(_))
             && original_sample_name(&normalized)

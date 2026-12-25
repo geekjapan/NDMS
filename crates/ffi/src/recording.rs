@@ -6,6 +6,7 @@ mod commit;
 mod controller;
 pub(crate) mod monitor;
 mod performance;
+pub(crate) mod retry;
 mod self_test;
 pub(crate) mod session;
 
@@ -25,10 +26,13 @@ const MAX_LANES: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct RecordingState {
+    presses: Vec<Press>,
     take: Option<Take>,
     skipped: Vec<(i32, i32)>,
     start_status: i32,
     last_audio_start: f64,
+    landed_slots: Vec<(i32, i32)>,
+    landing_wait: Option<session::LandingWait>,
     pub(crate) monitor: monitor::Monitor,
 }
 
@@ -66,6 +70,12 @@ struct MidiLane {
     controllers: Vec<controller::Captured>,
 }
 
+struct Press {
+    track: i32,
+    note: NotaRecordHeldNote,
+    rolling_beat: Option<f64>,
+}
+
 struct TimedNote {
     on: NotaRecordHeldNote,
     end: f64,
@@ -76,6 +86,8 @@ struct Take {
     start: f64,
     return_to: f64,
     started_transport: bool,
+    counted_in: bool,
+    attempt: Option<retry::Attempt>,
     rate: u32,
     tempo: TempoMap,
     loop_window: Option<LoopWindow>,
@@ -85,6 +97,8 @@ struct Take {
     blocks: VecDeque<Block>,
     pending_frames: usize,
     slots: Vec<session::SlotTake>,
+    published_midi: Vec<commit::PublishedMidi>,
+    midi_dirty: bool,
     pass: usize,
     pass_replace: bool,
     replace_triggered: bool,
@@ -201,6 +215,8 @@ fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
         start,
         return_to: start,
         started_transport: !engine.playing(),
+        counted_in: false,
+        attempt: None,
         rate,
         tempo,
         loop_window,
@@ -210,6 +226,8 @@ fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
         blocks: VecDeque::new(),
         pending_frames: 0,
         slots: Vec::new(),
+        published_midi: Vec::new(),
+        midi_dirty: false,
         pass: 0,
         pass_replace: engine.transport_runtime.loop_record_replace(),
         replace_triggered: false,
@@ -351,10 +369,17 @@ fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
                 slot_warped(engine, index, scene),
             );
         }
+        let counting = crate::transport::start_count_in(engine)?;
+        take.counted_in = counting;
+        take.attempt = Some(retry::Attempt::begin(engine, &take));
+        seed_held_notes(engine, &mut take);
         engine.recording.take = Some(take);
+        if !counting {
+            engine.set_playing(true);
+        }
     }
     engine.recording.skipped = skipped;
-    if armed_audio || engine.recording.take.is_some() {
+    if armed_audio && engine.recording.take.is_none() {
         engine.set_playing(true);
     }
     Ok(())
@@ -373,10 +398,15 @@ fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
     let Some(mut take) = engine.recording.take.take() else {
         return Ok(());
     };
-    let end = engine.position();
+    if let Err(error) = commit::unpublish_midi(engine, &mut take) {
+        engine.recording.take = Some(take);
+        return Err(error);
+    }
+    let end = crate::transport::record_position(engine);
+    crate::transport::cancel_count_in(engine);
     for midi in &mut take.midi {
         for on in midi.held.drain(..) {
-            if end > on.start_beat {
+            if on.source > 0 && end > on.start_beat {
                 midi.notes.push(TimedNote {
                     on,
                     end,
@@ -387,7 +417,10 @@ fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
     }
     performance::close_all(&mut take.spans, end);
     let rollback = take.started_transport.then_some(take.return_to);
-    if let Err(error) = commit::place(engine, &take, true, None) {
+    if let Err(error) = engine.checkpoint_recording_commit(take.attempt.as_ref(), |engine| {
+        commit::place(engine, &take, true, None)
+    }) {
+        take.midi_dirty = true;
         engine.recording.take = Some(take);
         return Err(error);
     }
@@ -398,11 +431,28 @@ fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
     Ok(())
 }
 
+pub(crate) fn remember_automation(
+    engine: &mut Engine,
+    base: crate::automation::write::TakeAutomation,
+) -> bool {
+    let Some(attempt) = engine
+        .recording
+        .take
+        .as_mut()
+        .and_then(|take| take.attempt.as_mut())
+    else {
+        return false;
+    };
+    attempt.remember_automation(base);
+    true
+}
+
 pub(crate) fn queue_input(
     engine: &mut Engine,
     input: &[f32],
     channels: usize,
 ) -> Result<(), NotaResult> {
+    let capture_prefix = crate::transport::count_in_frames(engine);
     let Some(take) = &mut engine.recording.take else {
         return Ok(());
     };
@@ -417,7 +467,15 @@ pub(crate) fn queue_input(
         return Err(NotaResult::InvalidArg);
     }
     let frames = input.len() / channels;
-    if frames == 0 || take.pending_frames.saturating_add(frames) > MAX_INPUT_FRAMES {
+    if frames == 0 {
+        return Err(NotaResult::InvalidArg);
+    }
+    if capture_prefix >= frames {
+        return Ok(());
+    }
+    let input = &input[capture_prefix * channels..];
+    let frames = frames - capture_prefix;
+    if take.pending_frames.saturating_add(frames) > MAX_INPUT_FRAMES {
         return Err(NotaResult::InvalidArg);
     }
     let mut samples = Vec::new();
@@ -435,7 +493,19 @@ pub(crate) fn queue_input(
 
 pub(crate) fn drain_input(engine: &mut Engine) -> Result<(), NotaResult> {
     drain_queued(engine)?;
-    session::poll(engine)
+    session::poll(engine)?;
+    let Some(mut take) = engine.recording.take.take() else {
+        return Ok(());
+    };
+    let result = if take.midi_dirty {
+        let result = commit::publish_midi(engine, &mut take);
+        take.midi_dirty = result.is_err();
+        result
+    } else {
+        Ok(())
+    };
+    engine.recording.take = Some(take);
+    result
 }
 
 fn drain_queued(engine: &mut Engine) -> Result<(), NotaResult> {
@@ -537,12 +607,22 @@ pub(crate) fn disarm_track(engine: &mut Engine, track: i32) -> Result<(), NotaRe
     let Some(mut take) = engine.recording.take.take() else {
         return Ok(());
     };
-    if take.audio.iter().any(|lane| lane.track == track) {
-        if let Err(error) = commit::place(engine, &take, false, Some(track)) {
+    let midi = take.midi.iter().any(|lane| lane.track == track);
+    let audio = take.audio.iter().any(|lane| lane.track == track);
+    if midi || audio {
+        if let Err(error) = commit::unpublish_midi(engine, &mut take)
+            .and_then(|()| commit::place(engine, &take, midi, Some(track)))
+        {
+            take.midi_dirty = true;
             engine.recording.take = Some(take);
             return Err(error);
         }
         take.audio.retain(|lane| lane.track != track);
+        take.midi.retain(|lane| lane.track != track);
+        take.midi_dirty = true;
+        if let Some(attempt) = &mut take.attempt {
+            attempt.keep_track(track);
+        }
     }
     if !take.audio.is_empty() || !take.midi.is_empty() || !take.spans.is_empty() {
         engine.recording.take = Some(take);
@@ -573,31 +653,104 @@ pub extern "C" fn nota_engine_push_midi_for_test(
     });
 }
 
+fn recording_source(engine: &Engine, from: i32, destination: i32, original: i32) -> Option<i32> {
+    let index = engine.track_index(destination)?;
+    let track = &engine.document().manifest()["tracks"][index];
+    let scalar = track["midiFrom"].as_u64();
+    let list = track["midiFromTracks"].as_array();
+    let source = engine.track_index(from)? as u64;
+    match list {
+        Some(routes) if !routes.is_empty() => routes
+            .iter()
+            .any(|route| route.as_u64() == Some(source))
+            .then_some(from),
+        None if scalar.is_some() => (scalar == Some(source)).then_some(from),
+        _ => (from == destination).then_some(original),
+    }
+}
+
+fn seed_held_notes(engine: &Engine, take: &mut Take) {
+    let now = crate::transport::record_position(engine);
+    for lane in &mut take.midi {
+        for press in &engine.recording.presses {
+            if let Some(source) =
+                recording_source(engine, press.track, lane.track, press.note.source)
+            {
+                lane.held.push(NotaRecordHeldNote {
+                    source,
+                    start_beat: press.rolling_beat.unwrap_or(now).min(now),
+                    ..press.note
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn record_midi(
     engine: &mut Engine,
     track: i32,
     pitch: u8,
-    velocity: u8,
+    velocity: f32,
     down: bool,
     source: i32,
 ) {
-    let beat = engine.position();
-    let frame = engine.frame();
+    let beat = crate::transport::record_position(engine);
+    let note = NotaRecordHeldNote {
+        pitch: i32::from(pitch),
+        source,
+        start_beat: beat,
+        velocity,
+    };
+    let rolling_beat = engine.playing().then_some(beat);
+    let presses = &mut engine.recording.presses;
+    presses.retain(|press| {
+        press.track != track || press.note.pitch != note.pitch || press.note.source != source
+    });
+    if down && velocity > 0.0 {
+        presses.push(Press {
+            track,
+            note,
+            rolling_beat,
+        });
+    }
+
+    let Some(take) = &engine.recording.take else {
+        return;
+    };
+    let mut routed = [(0, 0); MAX_LANES];
+    let mut count = 0;
+    for (index, lane) in take.midi.iter().enumerate() {
+        if let Some(source) = recording_source(engine, track, lane.track, source) {
+            routed[count] = (index, source);
+            count += 1;
+        }
+    }
     let Some(take) = &mut engine.recording.take else {
         return;
     };
-    let Some(index) = take.midi.iter().position(|lane| lane.track == track) else {
-        return;
-    };
-    if take
-        .slots
-        .iter()
-        .any(|slot| slot.track == track && frame < slot.start_frame)
-    {
-        return;
+    for &(index, source) in &routed[..count] {
+        let slot = take
+            .slots
+            .iter()
+            .find(|slot| slot.track == take.midi[index].track);
+        let beat = slot.map_or(beat, |slot| beat.max(slot.start_beat));
+        record_midi_lane(
+            take,
+            index,
+            NotaRecordHeldNote {
+                source,
+                start_beat: beat,
+                ..note
+            },
+            down,
+        );
     }
-    if down
-        && velocity > 0
+}
+
+fn record_midi_lane(take: &mut Take, index: usize, note: NotaRecordHeldNote, down: bool) {
+    let beat = note.start_beat;
+    let writing_note = down && note.velocity > 0.0;
+    if writing_note
         && take.slots.is_empty()
         && take.pass_replace
         && take.pass > 0
@@ -608,15 +761,17 @@ pub(crate) fn record_midi(
             lane.controllers.retain(|point| point.pass >= take.pass);
         }
         take.replace_triggered = true;
+        take.midi_dirty = true;
     }
     let lane = &mut take.midi[index];
     if let Some(index) = lane
         .held
         .iter()
-        .position(|note| note.pitch == i32::from(pitch) && note.source == source)
+        .position(|on| on.pitch == note.pitch && on.source == note.source)
     {
         let on = lane.held.remove(index);
-        if beat > on.start_beat {
+        if beat > on.start_beat && beat > 0.0 {
+            take.midi_dirty = true;
             lane.notes.push(TimedNote {
                 on,
                 end: beat,
@@ -624,13 +779,8 @@ pub(crate) fn record_midi(
             });
         }
     }
-    if down && velocity > 0 {
-        lane.held.push(NotaRecordHeldNote {
-            pitch: i32::from(pitch),
-            source,
-            start_beat: beat,
-            velocity: f32::from(velocity) / 127.0,
-        });
+    if writing_note {
+        lane.held.push(note);
     }
 }
 
@@ -670,6 +820,7 @@ pub(crate) fn advance_arrangement(
         for lane in &mut take.midi {
             for note in &mut lane.held {
                 if loop_end - note.start_beat >= 1.0 / 64.0 {
+                    take.midi_dirty = true;
                     lane.notes.push(TimedNote {
                         on: *note,
                         end: loop_end,
@@ -874,6 +1025,7 @@ unsafe fn input<'a>(samples: *const f32, frames: i32, channels: i32) -> Option<(
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_set_recording(engine: *mut NotaEngine, enabled: i32) -> NotaResult {
     change(engine, |engine| {
+        crate::automation::write::set_recording(engine, enabled != 0)?;
         if enabled == 0 {
             stop_take(engine)
         } else {
@@ -894,12 +1046,13 @@ pub extern "C" fn nota_engine_retry_take(engine: *mut NotaEngine) -> i32 {
             return 0;
         };
         if !old.slots.is_empty() {
+            if session::retry(engine, &old).unwrap_or(false) {
+                return 2;
+            }
             engine.recording.take = Some(old);
             return -1;
         }
-        let restart = old.return_to;
-        if engine
-            .seek(restart)
+        if retry::arrangement(engine, &old)
             .and_then(|()| start_take(engine))
             .is_err()
         {
@@ -1246,7 +1399,10 @@ pub unsafe extern "C" fn nota_engine_record_held_notes(
                 scene = slot.scene;
                 slot.start_beat
             });
-        now = (engine.position() - origin).max(0.0);
+        now = crate::transport::record_position(engine) - origin;
+        if scene >= 0 {
+            now = now.max(0.0);
+        }
         if !out.is_null() && out.is_aligned() {
             for (index, mut note) in lane
                 .held

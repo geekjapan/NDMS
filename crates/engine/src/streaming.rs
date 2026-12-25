@@ -157,7 +157,7 @@ impl<'a> AudioLoader<'a> {
         reference: &str,
         location: &str,
         arrangement: bool,
-        prepared: Option<&ndms_project::PreparedAudio>,
+        prepared: Option<(&Arc<Audio>, u16)>,
     ) -> Result<AudioStorage, RenderError> {
         let decode = |source| RenderError::SampleDecode {
             reference: reference.into(),
@@ -169,8 +169,8 @@ impl<'a> AudioLoader<'a> {
                 .overrides
                 .and_then(|overrides| overrides.get(&path).copied())
                 .unwrap_or(self.config.default);
-            let storage = if let Some(prepared) = prepared {
-                self.cached_memory(Arc::clone(prepared.audio()), prepared.channels())
+            let storage = if let Some((audio, channels)) = prepared {
+                self.cached_memory(Arc::clone(audio), channels)
             } else if policy == StreamingPolicy::Memory {
                 let (audio, channels) = Audio::read_with_channels(&path).map_err(decode)?;
                 self.cached_memory(Arc::new(audio), channels)

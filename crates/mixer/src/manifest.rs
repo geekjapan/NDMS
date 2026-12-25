@@ -242,9 +242,18 @@ impl Strip {
                 1 => self.pan.curve = curve,
                 5 => {}
                 6 if self.kind == Kind::Master => {}
-                7 if self.kind == Kind::Instrument => {}
+                4 | 7 if self.kind == Kind::Instrument => {}
                 target @ (2 | 3) => {
                     let slot = setting(lane, "deviceIndex", -1)?;
+                    if target == 3
+                        && slot == -1
+                        && lane["paramIndex"].as_i64() == Some(-1)
+                        && (lane["pluginParamId"].is_null()
+                            || lane["pluginParamId"].as_str() == Some(""))
+                    {
+                        // The legacy indexed API retains an unbound lane for authoring.
+                        continue;
+                    }
                     if target == 3
                         && slot == -1
                         && self.kind == Kind::Instrument

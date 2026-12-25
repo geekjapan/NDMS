@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::Arc;
+
+use ndms_media::Audio;
+use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+use ndms_session::{DeviceKind, PreparedSampleTarget, ProjectSession, SampleInstrumentKind};
+use serde_json::json;
+
+fn audio() -> PreparedAudio {
+    PreparedAudio::stage(
+        Arc::new(Audio {
+            sample_rate: 44_100,
+            frames: (0..2400)
+                .map(|index| [((index % 64) as f32 - 32.) / 128.; 2])
+                .collect(),
+        }),
+        1,
+    )
+    .unwrap()
+}
+
+#[test]
+fn redo_plays_only_approved_pcm_and_save_rejects_a_replaced_wave() {
+    for (kind, code) in [
+        (SampleInstrumentKind::Sampler, 1),
+        (SampleInstrumentKind::Grain, 10),
+    ] {
+        let source = audio();
+        let doc = ProjectDocument::new();
+        let mut raw = doc.manifest().clone();
+        raw["tracks"] = json!([{"type":1,"instrument":{"kind":code},"midiClips":[{
+            "startBeat":0,"lengthBeats":2,"notes":[{"pitch":60,"start":0,"length":1.5,"velocity":0.9}]
+        }]}]);
+        let mut session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+        let target = PreparedSampleTarget::Instrument {
+            track: session.track_id(0).unwrap(),
+            kind,
+        };
+        let (preview, _) = session
+            .preview_assign_prepared_sample(session.stamp(), target, source.clone(), 60, "Sample 1")
+            .unwrap();
+        session.commit_preview(preview).unwrap();
+        let render = |doc: &ProjectDocument| {
+            ndms_engine::Renderer::prepare(doc, 48_000)
+                .unwrap()
+                .render(16_384, 128)
+                .unwrap()
+                .frames
+        };
+        let approved = render(session.document());
+        assert!(approved.iter().flatten().any(|v| v.abs() > 0.001));
+        session.undo(session.stamp()).unwrap();
+        std::fs::remove_file(source.path()).unwrap();
+        Audio {
+            sample_rate: source.audio().sample_rate,
+            frames: vec![[0.; 2]; source.audio().frames.len()],
+        }
+        .write_wav_with_channels(source.path(), 1)
+        .unwrap();
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(render(session.document()), approved);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("copy.nota");
+        assert!(matches!(ndms_storage::save_as(session.document(), &path),
+            Err(ndms_storage::SaveError::InputChanged(changed)) if changed == source.path()));
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn new_sampler_preserves_identity_and_receipt_through_save_and_history() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let source = audio();
+    let (preview, track) = session
+        .preview_assign_prepared_sample(
+            session.stamp(),
+            PreparedSampleTarget::NewTrack {
+                kind: SampleInstrumentKind::Sampler,
+                name: "My Sampler".into(),
+            },
+            source.clone(),
+            37,
+            "Sample 1",
+        )
+        .unwrap();
+    assert!(session.track_id(0).is_none());
+    let expected = preview
+        .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+        .unwrap()
+        .unwrap();
+    assert_eq!(expected.name, "Sample 1");
+    assert_eq!(expected.root, 37);
+    assert_eq!(
+        (expected.channels, expected.frames, expected.sample_rate),
+        (1, 2400, 44_100)
+    );
+
+    session.commit_preview(preview).unwrap();
+    assert_eq!(session.track_id(0), Some(track));
+    assert_eq!(session.document().sample_files().count(), 1);
+    let output = tempfile::tempdir().unwrap();
+    let bundle = output.path().join("Sample.nota");
+    let saved = ndms_storage::save_as(session.document(), &bundle).unwrap();
+    session.mark_saved_as(saved).unwrap();
+
+    let document = ProjectDocument::open(&bundle).unwrap();
+    let reference = document.manifest()["tracks"][0]["instrument"]["sampler"]["sample"]
+        .as_str()
+        .unwrap();
+    assert!(reference.starts_with("samples/"));
+    let (saved_audio, channels) =
+        Audio::read_with_channels(&document.resolve_sample(reference).unwrap()).unwrap();
+    assert_eq!(channels, source.channels());
+    assert_eq!(saved_audio.frames, source.audio().frames);
+    let reopened = ProjectSession::new(document);
+    assert_eq!(
+        reopened
+            .sample_instrument_info(reopened.track_id(0).unwrap(), SampleInstrumentKind::Sampler)
+            .unwrap(),
+        Some(expected.clone()),
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(session.track_id(0).is_none());
+    assert_eq!(session.document().sample_files().count(), 0);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.track_id(0), Some(track));
+    assert_eq!(
+        session
+            .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+            .unwrap(),
+        Some(expected),
+    );
+}
+
+#[test]
+fn revoked_or_stale_previews_cannot_change_history() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let target = PreparedSampleTarget::NewTrack {
+        kind: SampleInstrumentKind::Grain,
+        name: "Grain".into(),
+    };
+    let prior = session.stamp();
+    let source = audio();
+    let (preview, _) = session
+        .preview_assign_prepared_sample(prior, target.clone(), source.clone(), 60, "Sample 2")
+        .unwrap();
+    std::fs::remove_file(source.path()).unwrap();
+    assert!(session.commit_preview(preview).is_err());
+    assert_eq!(session.stamp(), prior);
+    assert!(!session.can_undo());
+    assert!(session.track_id(0).is_none());
+
+    let source = audio();
+    let work = session
+        .prepare_sample_assignment(prior, target.clone(), 60, "Sample 2")
+        .unwrap();
+    let copy = source.clone();
+    let (preview, _) = std::thread::spawn(move || work.prepare(copy))
+        .join()
+        .unwrap()
+        .unwrap();
+    let mut opposite = source.audio().as_ref().clone();
+    opposite.frames[7][0] = 0.9;
+    std::fs::remove_file(source.path()).unwrap();
+    opposite.write_wav_with_channels(source.path(), 1).unwrap();
+    assert!(session.commit_preview(preview).is_err());
+    assert_eq!(session.stamp(), prior);
+    assert!(!session.can_undo());
+
+    for (root, name) in [
+        (128, "Sample 1"),
+        (60, "private file.wav"),
+        (60, "Sample +1"),
+    ] {
+        assert!(
+            session
+                .assign_prepared_sample(prior, target.clone(), audio(), root, name)
+                .is_err()
+        );
+        assert_eq!(session.stamp(), prior);
+    }
+    let (stale, _) = session
+        .preview_assign_prepared_sample(prior, target.clone(), audio(), 60, "Sample 3")
+        .unwrap();
+    session
+        .assign_prepared_sample(prior, target, audio(), 60, "Sample 4")
+        .unwrap();
+    assert!(session.commit_preview(stale).is_err());
+    let track = session.track_id(0).unwrap();
+    assert_eq!(
+        session
+            .sample_instrument_info(track, SampleInstrumentKind::Grain)
+            .unwrap()
+            .unwrap()
+            .name,
+        "Sample 4"
+    );
+}
+
+fn slc2() -> Vec<u8> {
+    let mut bytes = vec![0; 48];
+    bytes[..4].copy_from_slice(b"SLC2");
+    bytes[8..12].copy_from_slice(&36_u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[16..24].copy_from_slice(&120_f64.to_le_bytes());
+    bytes[28..32].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[32..36].copy_from_slice(&0.01_f32.to_le_bytes());
+    bytes.extend(60_u64.to_le_bytes());
+    bytes.extend(0_u64.to_le_bytes());
+    bytes.extend(0_f64.to_le_bytes());
+    bytes.extend(0.25_f32.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn existing_sampler_keeps_program_and_json_outside_sample_timing() {
+    let original = slc2();
+    let base = ProjectDocument::new();
+    let (base, reference) = base.with_plugin_state(&original).unwrap();
+    let mut manifest = base.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1,"instrument":{"kind":1,"state":reference,
+            "sampler":{"loop":true,"future":{"keep":22}},"future":[5,8]}
+    }]);
+    let base = base.with_manifest(manifest).unwrap();
+    let mut session = ProjectSession::new(base);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let target = PreparedSampleTarget::Instrument {
+        track,
+        kind: SampleInstrumentKind::Sampler,
+    };
+    let source = audio();
+    session
+        .assign_prepared_sample(session.stamp(), target, source, 54, "Sample 5")
+        .unwrap();
+
+    let document = session.document();
+    let instrument = &document.manifest()["tracks"][0]["instrument"];
+    assert_eq!(instrument["sampler"]["future"]["keep"], 22);
+    assert_eq!(instrument["future"], json!([5, 8]));
+    assert_eq!(instrument["sampler"]["loop"], true);
+    assert_eq!(
+        session.device_id(track, DeviceKind::Instrument, 0),
+        Some(device)
+    );
+    let current = std::fs::read(
+        document
+            .resolve_bundle_file(instrument["state"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let mut intended = original.clone();
+    intended[12..24].fill(0);
+    intended[28..32].fill(0);
+    intended.drain(48..72);
+    assert_eq!(current, intended);
+    session.undo(session.stamp()).unwrap();
+    let document = session.document();
+    let bytes = std::fs::read(document.resolve_bundle_file(&reference).unwrap()).unwrap();
+    assert_eq!(bytes, original);
+    assert_eq!(
+        session
+            .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn sampler_chain_keeps_independent_rack_state_and_embedded_pcm() {
+    let mut program = slc2();
+    program.extend([0; 6 * 4]);
+    program.extend(0.5_f32.to_le_bytes());
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        name: "Selected chain".into(),
+        instrument: Child {
+            kind: 1,
+            payload: Payload::Bytes(program.clone()),
+            ..Default::default()
+        },
+        effects: vec![Child {
+            kind: 4,
+            preview: vec![7, 8, 9],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    rack.chains.push(Chain {
+        name: "Other chain".into(),
+        ..Default::default()
+    });
+    let base = ProjectDocument::new();
+    let (base, state) = base.with_plugin_state(&rack.encode().unwrap()).unwrap();
+    let mut manifest = base.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":state,"future":42}}]);
+    let mut session = ProjectSession::new(base.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let original = session.rack_state(device).unwrap();
+    let source = audio();
+    session
+        .assign_prepared_sample(
+            session.stamp(),
+            PreparedSampleTarget::RackChain {
+                rack: device,
+                chain: 0,
+            },
+            source.clone(),
+            73,
+            "Sample 6",
+        )
+        .unwrap();
+
+    let updated = session.rack_state(device).unwrap();
+    assert_eq!(updated.chains[1], rack.chains[1]);
+    assert_eq!(updated.chains[0].effects, rack.chains[0].effects);
+    let mut expected_program = program;
+    expected_program[12..24].fill(0);
+    expected_program[28..32].fill(0);
+    expected_program.drain(48..72);
+    expected_program[48 + 7 * 4..48 + 8 * 4].fill(0);
+    assert_eq!(
+        updated.chains[0].instrument.payload,
+        Payload::Bytes(expected_program)
+    );
+    let sample = updated.chains[0].sampler.as_ref().unwrap();
+    assert!(!sample.loop_enabled);
+    assert_eq!(
+        (
+            sample.channels,
+            sample.frames,
+            sample.sample_rate,
+            sample.root
+        ),
+        (1, 2400, 44_100., 73)
+    );
+    assert!(
+        sample
+            .samples
+            .iter()
+            .copied()
+            .eq(source.audio().frames.iter().map(|f| f[0]))
+    );
+    assert_eq!(session.document().sample_files().count(), 0);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), updated);
+    let output = tempfile::tempdir().unwrap();
+    let bundle = output.path().join("Rack.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let track = reopened.track_id(0).unwrap();
+    let device = reopened
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(device).unwrap(), updated);
+}
+
+#[test]
+fn rebasing_after_replacement_retains_the_older_approved_asset() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let first = audio();
+    let first_path = first.path().to_owned();
+    let (_, track) = session
+        .assign_prepared_sample(
+            session.stamp(),
+            PreparedSampleTarget::NewTrack {
+                kind: SampleInstrumentKind::Sampler,
+                name: "Sampler".into(),
+            },
+            first,
+            45,
+            "Sample 7",
+        )
+        .unwrap();
+    let source = PreparedAudio::stage(
+        Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.04, 0.25]; 1500],
+        }),
+        2,
+    )
+    .unwrap();
+    let replacement = PreparedSampleTarget::Instrument {
+        track,
+        kind: SampleInstrumentKind::Sampler,
+    };
+    session
+        .assign_prepared_sample(session.stamp(), replacement, source, 74, "Sample 8")
+        .unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let bundle = output.path().join("Replacement.nota");
+    session
+        .mark_saved_as(ndms_storage::save_as(session.document(), &bundle).unwrap())
+        .unwrap();
+
+    session.undo(session.stamp()).unwrap();
+    let first = session
+        .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+        .unwrap()
+        .unwrap();
+    assert_eq!((first.name.as_str(), first.root), ("Sample 7", 45));
+    let document = session.document();
+    assert!(document.prepared_audio(&first_path).is_some());
+    assert_eq!(
+        document
+            .resolve_sample(first_path.to_str().unwrap())
+            .unwrap(),
+        first_path
+    );
+    session.redo(session.stamp()).unwrap();
+    let second = session
+        .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+        .unwrap()
+        .unwrap();
+    assert_eq!((second.name.as_str(), second.root), ("Sample 8", 74));
+    assert_ne!(first.sample_id, second.sample_id);
+}

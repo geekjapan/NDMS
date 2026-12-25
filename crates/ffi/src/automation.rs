@@ -135,6 +135,33 @@ impl Target {
                     parameter,
                 }
             }
+            4 if !master && row["type"].as_i64() == Some(1) => {
+                let effect = list(&row["midiEffects"]).get(usize::try_from(device).ok()?)?;
+                let parameter_index = usize::try_from(parameter).ok()?;
+                let effect_kind = usize::try_from(effect["kind"].as_u64()?).ok()?;
+                if effect_kind == 6 {
+                    if parameter_index >= 8 {
+                        return None;
+                    }
+                } else {
+                    let kind = ndms_midi_effects::MidiEffectKind::ALL.get(effect_kind)?;
+                    if !kind.automation_parameter_supported(parameter_index) {
+                        return None;
+                    }
+                }
+                Self {
+                    kind,
+                    device,
+                    parameter,
+                }
+            }
+            // The indexed legacy entrypoint creates an unbound direct plugin lane.
+            // The string-ID entrypoint binds a particular instrument or insert parameter.
+            3 => Self {
+                kind,
+                device: -1,
+                parameter: -1,
+            },
             6 if master => Self {
                 kind,
                 device: -1,
@@ -160,8 +187,9 @@ impl Target {
         row["chain"].is_null()
             && row["slot"].is_null()
             && signed(&row["target"], 0) == self.kind
-            && signed(&row["deviceIndex"], -1) == self.device
-            && signed(&row["paramIndex"], -1) == self.parameter
+            && (self.kind == 3
+                || (signed(&row["deviceIndex"], -1) == self.device
+                    && signed(&row["paramIndex"], -1) == self.parameter))
     }
 
     fn manifest_row(self) -> Value {
@@ -602,3 +630,81 @@ point_setter!(
 );
 point_setter!(nota_engine_master_volume_automation_set, false, None);
 point_setter!(nota_engine_master_volume_automation_set_live, true, None);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        devices::{
+            nota_track_add_builtin_device, nota_track_clear_instrument,
+            nota_track_set_builtin_instrument,
+        },
+        history::{
+            nota_engine_can_undo, nota_engine_clear_undo_history, nota_engine_redo,
+            nota_engine_undo,
+        },
+        nota_engine_create, nota_engine_destroy,
+        track_instrument::nota_engine_add_empty_instrument_track,
+    };
+
+    #[test]
+    fn unbound_plugin_points_do_not_drive_an_instrument_parameter() {
+        let engine = nota_engine_create();
+        let track = nota_engine_add_empty_instrument_track(engine);
+        let point = NotaAutomationPoint {
+            beat: 0.0,
+            value: 0.4,
+            curve: 0.0,
+        };
+        for kind in [-2, 18] {
+            if kind == 18 {
+                assert_eq!(
+                    nota_track_set_builtin_instrument(engine, track, kind),
+                    NotaResult::Ok
+                );
+            }
+            let lane = nota_track_add_automation_lane(engine, track, 3, -1, 0);
+            assert_eq!(lane, 0);
+            assert_eq!(
+                unsafe { nota_track_automation_set_points(engine, track, lane, &point, 1) },
+                NotaResult::Ok
+            );
+            assert_eq!(crate::nota_transport_play(engine), NotaResult::Ok);
+            let mut output = [1.0; 256];
+            assert_eq!(
+                unsafe {
+                    crate::nota_engine_render_offline_at(engine, output.as_mut_ptr(), 128, 48_000.0)
+                },
+                NotaResult::Ok
+            );
+            assert_eq!(output, [0.0; 256]);
+            assert_eq!(crate::nota_transport_stop(engine), NotaResult::Ok);
+        }
+        nota_engine_destroy(engine);
+    }
+
+    #[test]
+    fn clearing_instrument_roundtrips_the_unbound_plugin_lane() {
+        let engine = nota_engine_create();
+        let track = nota_engine_add_empty_instrument_track(engine);
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, track, 0),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_add_builtin_device(engine, track, 0), 0);
+        assert_eq!(nota_track_add_automation_lane(engine, track, 0, -1, -1), 0);
+        assert_eq!(nota_track_add_automation_lane(engine, track, 2, 0, 0), 1);
+        assert_eq!(nota_track_add_automation_lane(engine, track, 3, -1, 0), 2);
+        nota_engine_clear_undo_history(engine);
+
+        assert_eq!(nota_track_add_automation_lane(engine, track, 3, 1, 2), 2);
+        assert_eq!(nota_engine_can_undo(engine), 0);
+        assert_eq!(nota_track_clear_instrument(engine, track), NotaResult::Ok);
+        assert_eq!(nota_track_automation_lane_count(engine, track), 2);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert_eq!(nota_track_automation_lane_count(engine, track), 3);
+        assert_eq!(nota_engine_redo(engine), NotaResult::Ok);
+        assert_eq!(nota_track_automation_lane_count(engine, track), 2);
+        nota_engine_destroy(engine);
+    }
+}

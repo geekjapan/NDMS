@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::{
     HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource, WarpCacheProvider, WarpClipId,
     custom::{CustomDevice, CustomPrograms},
-    instrument::{MidiRender, PlayedInstrument, SessionClip},
+    instrument::{MAX_MIDI_SOURCES, MidiRender, PlayedInstrument, SessionClip},
     metronome::Metronome,
     modulation::{Modulation, without_cv_links},
     rack::{TrackInstrument, TrackMidi},
@@ -92,11 +92,6 @@ pub(crate) fn renderer(
                         .as_str()
                         .is_some_and(|state| !state.is_empty()),
                     "frozen audio",
-                ),
-                (
-                    setting(track, "midiFrom", -1)? >= 0
-                        || !list(track, "midiFromTracks")?.is_empty(),
-                    "internal MIDI routing",
                 ),
                 (
                     !list(track, "nestedCcRoutes")?.is_empty() && track_type != 1,
@@ -265,7 +260,7 @@ pub(crate) fn renderer(
             .as_array()
             .is_some_and(|slots| slots.iter().any(|slot| !slot["audio"].is_null()))
     });
-    let allow_audio_session = has_audio_slots && !tempo.has_tempo_lane() && loop_window.is_none();
+    let allow_audio_session = has_audio_slots && loop_window.is_none();
     let scene_tempo = !tempo.has_tempo_lane()
         && list(&manifest["session"], "scenes")?
             .iter()
@@ -300,6 +295,7 @@ pub(crate) fn renderer(
             || has_audio_slots
             || modulation.is_some()
             || !effects.is_empty());
+    let midi_sources = midi_sources(tracks, &prepared)?;
     let mut session_audio = None;
     let midi = if has_instruments || allow_audio_session || scene_meter {
         let timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
@@ -345,12 +341,23 @@ pub(crate) fn renderer(
         let timeline_end = timeline.duration_frames();
         let max_note_beats = tempo.frame_to_beat(timeline_end, sample_rate);
         let mut tail = 0;
-        for track in &prepared {
-            if let TrackSource::Instrument(source) = track {
-                let midi_tail = source
+        let note_tails = prepared
+            .iter()
+            .map(|track| match track {
+                TrackSource::Instrument(source) => source
                     .chain
                     .tail_frames(max_note_beats)
-                    .ok_or_else(|| unsupported("Instrument", "unbounded MIDI effect tail"))?;
+                    .ok_or_else(|| unsupported("Instrument", "unbounded MIDI effect tail")),
+                _ => Ok(0),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (track, source) in prepared.iter().enumerate() {
+            if let TrackSource::Instrument(source) = source {
+                let midi_tail = midi_sources[track]
+                    .iter()
+                    .fold(note_tails[track], |tail, &source| {
+                        tail.max(note_tails[source])
+                    });
                 tail = tail.max(
                     midi_tail
                         .checked_add(source.instrument.tail_frames(max_note_beats).ok_or_else(
@@ -375,6 +382,7 @@ pub(crate) fn renderer(
             staged_midi,
             allow_audio_session,
             tracks.len(),
+            midi_sources,
         )?)
     } else {
         None
@@ -605,9 +613,9 @@ fn prepare_clip(
         .ok_or_else(|| {
             RenderError::InvalidSetting(format!("{location} has no sample reference"))
         })?;
-    let prepared = doc.prepared_audio(std::path::Path::new(reference));
+    let prepared = doc.resident_sample(std::path::Path::new(reference));
     let path = match prepared {
-        Some(asset) => asset.path().to_path_buf(),
+        Some(_) => std::path::PathBuf::from(reference),
         None => doc
             .resolve_sample(reference)
             .map_err(|source| RenderError::SampleReference {
@@ -643,6 +651,45 @@ fn clip_error(location: &str, error: ClipError) -> RenderError {
         }
         ClipError::Unsupported(feature) => unsupported(location, feature),
     }
+}
+
+fn midi_sources(
+    tracks: &[Value],
+    prepared: &[TrackSource],
+) -> Result<Vec<Vec<usize>>, RenderError> {
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            if !matches!(prepared[index], TrackSource::Instrument(_)) {
+                return Ok(Vec::new());
+            }
+            let indices = if track["midiFromTracks"].is_null() {
+                vec![setting(track, "midiFrom", -1_i32)?]
+            } else {
+                setting::<Vec<i32>>(track, "midiFromTracks", Vec::new())?
+            };
+            let mut sources: Vec<_> = indices
+                .into_iter()
+                .filter_map(|index| usize::try_from(index).ok())
+                .filter(|index| *index < tracks.len())
+                .collect();
+            sources.sort_unstable();
+            sources.dedup();
+
+            // Nota's loader omits missing sources, but the native setter rejects the
+            // whole list if it contains a self-link, a non-instrument or too many sends.
+            if sources.len() > MAX_MIDI_SOURCES
+                || sources
+                    .iter()
+                    .any(|&source| source == index || tracks[source]["type"].as_i64() != Some(1))
+            {
+                sources.clear();
+            }
+            sources.retain(|&source| matches!(prepared[source], TrackSource::Instrument(_)));
+            Ok(sources)
+        })
+        .collect()
 }
 
 fn setting<T: DeserializeOwned>(object: &Value, field: &str, default: T) -> Result<T, RenderError> {

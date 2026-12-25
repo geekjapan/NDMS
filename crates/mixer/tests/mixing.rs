@@ -224,6 +224,36 @@ fn compensation_is_sample_exact_across_partitions_and_reset() {
 }
 
 #[test]
+fn muted_and_solo_excluded_paths_still_set_the_main_arrival() {
+    for tracks in [json!([{"mute":true}, {}]), json!([{}, {"solo":true}])] {
+        for latency in [4, 0] {
+            let mut mixer = Mixer::prepare(
+                &document(tracks.clone()),
+                &TempoMap::constant(120.0).unwrap(),
+                48_000,
+                8,
+                |id| {
+                    if id == NodeId::Track(0) { latency } else { 0 }
+                },
+            )
+            .unwrap();
+            assert_eq!(mixer.main_latency(), latency);
+            let mut main = [[0.0; 2]; 8];
+            mixer.process(
+                0,
+                &mut main,
+                None,
+                |track, _, frames| frames[0] = if track == 0 { [0.8; 2] } else { [0.5; 2] },
+                |_, _, _, _| {},
+            );
+            let mut expected = [[0.0; 2]; 8];
+            expected[latency] = [0.5 * std::f32::consts::FRAC_1_SQRT_2; 2];
+            assert_eq!(main, expected);
+        }
+    }
+}
+
+#[test]
 fn insert_keys_remain_distinct_and_compensated_at_each_insert() {
     let doc = document(json!([
         {"mainOutput":-1, "volume":0.0},

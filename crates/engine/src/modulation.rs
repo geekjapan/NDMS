@@ -603,7 +603,7 @@ impl PortResolver<'_> {
                     .map(|n| n as f32);
                 (
                     audio_port(kind, parameter, authored)?,
-                    lane(node, slot, parameter)?,
+                    lane(node, 2, slot, parameter)?,
                     Vec::new(),
                 )
             }
@@ -691,7 +691,7 @@ impl PortResolver<'_> {
                     })?[parameter];
                     (info, value.clamp(info.min, info.max))
                 };
-                (value, None, Vec::new())
+                (value, lane(track, 4, device, parameter as u32)?, Vec::new())
             }
             Endpoint::InstrumentParameter { track, outer }
                 if outer.is_none()
@@ -846,12 +846,18 @@ fn midi_range(kind: usize, index: usize) -> Result<Parameter, RenderError> {
     })
 }
 
-fn lane(node: &Value, slot: usize, parameter: u32) -> Result<Option<Automation>, RenderError> {
+fn lane(
+    node: &Value,
+    target: i64,
+    slot: usize,
+    parameter: u32,
+) -> Result<Option<Automation>, RenderError> {
     rows(node, "automation")?
         .iter()
         .rev()
         .find(|lane| {
-            lane["target"].as_i64() == Some(2)
+            lane["target"].as_i64() == Some(target)
+                && (target != 4 || lane["suppressRead"].as_bool() != Some(true))
                 && lane["deviceIndex"].as_u64() == Some(slot as u64)
                 && lane["paramIndex"].as_u64() == Some(u64::from(parameter))
                 && lane["points"]

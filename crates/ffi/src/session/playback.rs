@@ -54,6 +54,7 @@ pub extern "C" fn nota_session_launch_scene(engine: *mut NotaEngine, scene: i32)
             .session_renderer()?
             .queue_scene_with_arrangement(scene as usize, arrangement)
             .map_err(|_| INVALID)?;
+        crate::recording::session::clear_waiting_landing(engine);
         engine.set_playing(true);
         Ok(())
     })
@@ -67,6 +68,9 @@ pub extern "C" fn nota_session_cancel_slot_launch(
 ) -> NotaResult {
     change(engine, |engine| {
         let index = locate(engine, track, scene)?;
+        if crate::recording::session::cancel_launch(engine, track, scene) {
+            return Ok(());
+        }
         if engine
             .cached_renderer()
             .is_none_or(|renderer| renderer.pending_slot(index) != Some(scene as usize))
@@ -177,10 +181,12 @@ pub extern "C" fn nota_session_back_to_arrangement(engine: *mut NotaEngine) -> N
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_session_playing_slot(engine: *const NotaEngine, track: i32) -> i32 {
     access(engine, -1, -1, |engine| {
-        engine
-            .track_index(track)
-            .and_then(|index| engine.cached_renderer()?.active_slot(index))
-            .map_or(-1, |scene| scene as i32)
+        crate::recording::session::playing_scene(engine, track).unwrap_or_else(|| {
+            engine
+                .track_index(track)
+                .and_then(|index| engine.cached_renderer()?.active_slot(index))
+                .map_or(-1, |scene| scene as i32)
+        })
     })
 }
 
@@ -233,7 +239,7 @@ pub extern "C" fn nota_session_slot_state(
         if let Some(target) = crate::recording::session::slot_recording(engine, track)
             && target.scene == scene
         {
-            return if engine.frame() >= target.start_frame {
+            return if !target.awaiting_count_in && engine.frame() >= target.start_frame {
                 4
             } else {
                 5
@@ -261,6 +267,7 @@ pub extern "C" fn nota_arrangement_active(engine: *const NotaEngine) -> i32 {
 pub extern "C" fn nota_session_stop_all(engine: *mut NotaEngine) -> NotaResult {
     change(engine, |engine| {
         crate::recording::session::stop(engine, None, false)?;
+        crate::recording::session::clear_landing(engine);
         if engine.cached_renderer().is_some() {
             engine
                 .session_renderer()?

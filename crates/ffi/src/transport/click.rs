@@ -229,10 +229,8 @@ impl Runtime {
             let nominal = ((count.beats - count.position) * frames_per_beat).round() as usize;
             leading = nominal.min(output.len());
             let prefix = &mut output[..leading];
-            prefix.fill([0.0; 2]);
-            if let Some(cue) = cue.as_deref_mut() {
-                cue[..leading].fill([0.0; 2]);
-            }
+            engine
+                .render_stopped_preview(prefix, cue.as_deref_mut().map(|cue| &mut cue[..leading]));
             for (index, frame) in prefix.iter_mut().enumerate() {
                 let position = count.position + index as f64 / frames_per_beat;
                 let pulse = position * f64::from(count.marker.pulses_per_bar())
@@ -247,6 +245,7 @@ impl Runtime {
             count.position += leading as f64 / frames_per_beat;
             if leading == nominal {
                 engine.set_playing(true);
+                crate::recording::session::finish_count_in(engine)?;
                 self.last_pulse = None;
             } else {
                 self.count = Some(count);
@@ -436,28 +435,61 @@ pub extern "C" fn nota_transport_set_count_in(handle: *mut NotaEngine, bars: i32
     })
 }
 
+pub(crate) fn count_in_frames(engine: &Engine) -> usize {
+    engine.transport_runtime.count.as_ref().map_or(0, |count| {
+        let frames_per_beat = 240.0 * f64::from(engine.sample_rate())
+            / (engine.bpm() * f64::from(count.marker.denominator));
+        ((count.beats - count.position).max(0.0) * frames_per_beat).round() as usize
+    })
+}
+
+pub(crate) fn record_position(engine: &Engine) -> f64 {
+    let remaining = engine
+        .transport_runtime
+        .count
+        .as_ref()
+        .map_or(0.0, |count| {
+            (count.beats - count.position).max(0.0) * 4.0 / f64::from(count.marker.denominator)
+        });
+    engine.position() - remaining
+}
+
+pub(crate) fn start_count_in(engine: &mut Engine) -> Result<bool, NotaResult> {
+    if engine.transport_runtime.count.is_some() {
+        return Ok(true);
+    }
+    let count_bars = engine.transport_runtime.count_bars;
+    if count_bars == 0 || engine.playing() {
+        return Ok(false);
+    }
+    let meter = MeterMap::from_manifest(engine.document().manifest())
+        .map_err(|_| NotaResult::InvalidArg)?;
+    let marker = meter.at_beat(engine.position()).marker;
+    let runtime = &mut engine.transport_runtime;
+    runtime.playing_changed();
+    runtime.count = Some(CountIn {
+        marker,
+        position: 0.0,
+        beats: f64::from(count_bars) * f64::from(marker.numerator),
+        last_pulse: None,
+    });
+    Ok(true)
+}
+
+pub(crate) fn cancel_count_in(engine: &mut Engine) -> bool {
+    if engine.transport_runtime.count.is_none() {
+        return false;
+    }
+    engine.transport_runtime.playing_changed();
+    true
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_transport_play_count_in(handle: *mut NotaEngine) -> NotaResult {
     change(handle, |engine| {
-        if engine.transport_runtime.count.is_some() {
-            return Ok(());
-        }
-        let count_bars = engine.transport_runtime.count_bars;
-        if count_bars == 0 || engine.playing() {
+        if !start_count_in(engine)? {
             engine.set_playing(true);
-            return Ok(());
         }
-        let meter = MeterMap::from_manifest(engine.document().manifest())
-            .map_err(|_| NotaResult::InvalidArg)?;
-        let marker = meter.at_beat(engine.position()).marker;
-        let runtime = &mut engine.transport_runtime;
-        runtime.playing_changed();
-        runtime.count = Some(CountIn {
-            marker,
-            position: 0.0,
-            beats: f64::from(count_bars) * f64::from(marker.numerator),
-            last_pulse: None,
-        });
         Ok(())
     })
 }

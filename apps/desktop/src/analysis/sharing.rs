@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    collections::BTreeMap,
     hash::{BuildHasher, RandomState},
     io,
+    sync::Arc,
 };
 
 use eframe::egui::{self, Ui};
@@ -11,6 +13,7 @@ use ndms_mcp::{
     ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, McpServer, SampleKind,
     TempoSource,
 };
+use ndms_media::Audio;
 
 use super::{AnalysisPanel, jobs::SampleProfile};
 
@@ -34,14 +37,74 @@ impl Grant {
 pub(super) struct Sharing {
     models: Grant,
     samples: Grant,
+    sample_metadata: bool,
+    sample_requests: bool,
+    candidates: BTreeMap<String, Arc<SampleCandidate>>,
     error: Option<String>,
+}
+
+pub(crate) struct SampleCandidate {
+    pub(crate) audio: Arc<Audio>,
+    pub(crate) channels: u16,
+    pub(crate) name: String,
+    pub(crate) detected_root: Option<u8>,
+}
+
+pub(super) fn detect_root(file_name: &str) -> Option<u8> {
+    let name = std::path::Path::new(file_name).file_stem()?.to_str()?;
+    let mut result = None;
+    let mut previous = None;
+    for (position, letter) in name.char_indices() {
+        let may_start = previous.is_none_or(|previous: char| !previous.is_ascii_alphanumeric());
+        previous = Some(letter);
+        if !may_start {
+            continue;
+        }
+        let pitch = match letter.to_ascii_uppercase() {
+            'C' => 0,
+            'D' => 2,
+            'E' => 4,
+            'F' => 5,
+            'G' => 7,
+            'A' => 9,
+            'B' => 11,
+            _ => continue,
+        };
+        let mut ending = name[position + letter.len_utf8()..].chars().peekable();
+        let accidental = match ending.peek() {
+            Some('#' | '♯') => {
+                ending.next();
+                1
+            }
+            Some('b' | '♭') => {
+                ending.next();
+                -1
+            }
+            _ => 0,
+        };
+        let sign = if ending.peek() == Some(&'-') {
+            ending.next();
+            -1
+        } else {
+            1
+        };
+        if let Some(octave) = ending.next().and_then(|octave| octave.to_digit(10))
+            && ending.peek().is_none_or(|next| !next.is_ascii_digit())
+            && let Ok(note) = u8::try_from((sign * octave as i32 + 1) * 12 + pitch + accidental)
+            && note <= 127
+        {
+            result = Some(note);
+        }
+    }
+    result
 }
 
 impl AnalysisPanel {
     pub(crate) fn mcp_sharing(&mut self, ui: &mut Ui, server: &mut McpServer) {
         let models = server.has_toolset("ai") && ONNX_ENABLED && runtime_pin().is_some();
         let samples = server.has_toolset("library");
-        if !models && !samples {
+        let instruments = server.has_toolset("instruments");
+        if !models && !samples && !instruments {
             return;
         }
         ui.separator();
@@ -102,6 +165,18 @@ impl AnalysisPanel {
                 }
             });
         }
+        if instruments {
+            ui.checkbox(
+                &mut self.sharing.sample_metadata,
+                "Share metadata for approved instrument samples",
+            );
+            if self.sharing.samples == Grant::Published && !self.sharing.candidates.is_empty() {
+                ui.checkbox(
+                    &mut self.sharing.sample_requests,
+                    "Review instrument sample loading requests",
+                );
+            }
+        }
         if let Err(error) = self.sync_mcp(server) {
             self.sharing.error = Some(error.to_string());
         }
@@ -128,6 +203,21 @@ impl AnalysisPanel {
         Ok(())
     }
 
+    pub(crate) fn sync_sample_loads(
+        &self,
+        server: &mut McpServer,
+        stamp: ndms_session::Stamp,
+    ) -> io::Result<()> {
+        let references = if self.sharing.sample_requests && self.sharing.samples == Grant::Published
+        {
+            self.sharing.candidates.keys().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        server.set_sample_load_publication(stamp, self.sharing.sample_metadata, &references)?;
+        Ok(())
+    }
+
     pub(super) fn invalidate_model_sharing(&mut self) {
         self.assets = None;
         self.revoke_model_sharing();
@@ -145,6 +235,8 @@ impl AnalysisPanel {
 
     pub(super) fn revoke_sample_sharing(&mut self) {
         self.sharing.samples.withdraw();
+        self.sharing.sample_requests = false;
+        self.sharing.candidates.clear();
         self.sharing.error = None;
     }
 
@@ -173,32 +265,67 @@ impl AnalysisPanel {
             .latest_samples
             .as_deref()
             .ok_or_else(|| io::Error::other("Compare local samples first"))?;
-        server.set_sample_catalog(Some(sample_catalog(profiles)?))?;
+        let (catalog, candidates) = sample_catalog(profiles)?;
+        server.set_sample_catalog(Some(catalog))?;
+        self.sharing.candidates = candidates;
         self.sharing.samples = Grant::Published;
         Ok(())
     }
 }
 
-fn sample_catalog(profiles: &[SampleProfile]) -> io::Result<ApprovedSampleCatalog> {
-    // Each grant has new opaque references, including when re-sharing the same candidates.
+impl AnalysisPanel {
+    pub(crate) fn mcp_sample_candidate(&self, reference: &str) -> Option<Arc<SampleCandidate>> {
+        if self.sharing.samples != Grant::Published || !self.sharing.sample_requests {
+            return None;
+        }
+        self.sharing.candidates.get(reference).cloned()
+    }
+}
+
+fn sample_catalog(
+    profiles: &[SampleProfile],
+) -> io::Result<(
+    ApprovedSampleCatalog,
+    BTreeMap<String, Arc<SampleCandidate>>,
+)> {
     let nonce = RandomState::new().hash_one(());
+    let mut candidates = BTreeMap::new();
     let samples = profiles
         .iter()
         .enumerate()
-        .map(|(index, profile)| ApprovedSample {
-            id: format!("{nonce:016x}-{index}"),
-            name: shared_name(index),
-            kind: SampleKind::Unknown,
-            bpm: 0.0,
-            key: None,
-            duration_sec: profile.duration_sec,
-            bpm_source: TempoSource::Unknown,
-            timbre: Some(profile.timbre),
+        .map(|(index, profile)| {
+            let id = format!("{nonce:016x}-{index}");
+            if let Some(audio) = &profile.audio {
+                candidates.insert(format!("ndms-sample:{id}"), audio.clone());
+            }
+            ApprovedSample {
+                id,
+                name: shared_name(index),
+                kind: SampleKind::Unknown,
+                bpm: 0.0,
+                key: None,
+                duration_sec: profile.duration_sec,
+                bpm_source: TempoSource::Unknown,
+                timbre: Some(profile.timbre),
+            }
         })
         .collect();
-    ApprovedSampleCatalog::new(samples, 0)
+    Ok((ApprovedSampleCatalog::new(samples, 0)?, candidates))
 }
 
 fn shared_name(index: usize) -> String {
     format!("Sample {}", index + 1)
+}
+
+#[cfg(test)]
+mod root_note_tests {
+    use super::detect_root;
+
+    #[test]
+    fn file_note_detection_uses_the_last_valid_note_at_a_token_boundary() {
+        assert_eq!(detect_root("Pulse-C♯4.wav"), Some(61));
+        assert_eq!(detect_root("C4 A-1.flac"), Some(9));
+        assert_eq!(detect_root("cycleF3 G12.wav"), None);
+        assert_eq!(detect_root("C4 G9.wav"), Some(127));
+    }
 }

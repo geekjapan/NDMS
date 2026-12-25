@@ -2,17 +2,22 @@
 
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use ndms_engine::Renderer;
 use ndms_export::{ExportOptions, export_mix, export_stems};
 use ndms_mcp::{
-    DownloadCatalog, DownloadEntry, DownloadSource, ExportDepth, ExportFormat, ExportKind,
-    ExportRequest, HostAction, HostOutcome, HostRequestError, McpServer, SessionAction,
-    SessionActionKind, SessionRuntimeView, SessionSlotState, SessionSlotView, TransportView,
+    ApprovedSample, ApprovedSampleCatalog, DownloadCatalog, DownloadEntry, DownloadSource,
+    ExportDepth, ExportFormat, ExportKind, ExportRequest, HostAction, HostOutcome,
+    HostRequestError, McpServer, SessionAction, SessionActionKind, SessionRuntimeView,
+    SessionSlotState, SessionSlotView, TransportView,
 };
-use ndms_project::ProjectDocument;
+use ndms_media::Audio;
+use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_session::ProjectSession;
 use ndms_transport::TempoMap;
 use serde_json::json;
@@ -51,6 +56,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SessionActionKind::BackToArrangement,
     ]);
     server.set_export_requests_enabled(true);
+    let samples = [
+        ("sample-allowed", "Sample 1"),
+        ("sample-ungranted", "Sample 2"),
+    ];
+    server.set_sample_catalog(Some(ApprovedSampleCatalog::new(
+        samples
+            .into_iter()
+            .map(|(id, name)| ApprovedSample {
+                id: id.into(),
+                name: name.into(),
+                kind: ndms_mcp::SampleKind::Unknown,
+                bpm: 0.,
+                key: None,
+                duration_sec: 256. / f64::from(RATE),
+                bpm_source: ndms_mcp::TempoSource::Unknown,
+                timbre: None,
+            })
+            .collect(),
+        0,
+    )?))?;
+    server.set_sample_load_publication(
+        session.stamp(),
+        true,
+        &["ndms-sample:sample-allowed".into()],
+    )?;
+    let sample = PreparedAudio::stage(
+        Arc::new(Audio {
+            sample_rate: RATE,
+            frames: vec![[0.25; 2]; 256],
+        }),
+        1,
+    )?;
     server.set_download_catalog(Some(DownloadCatalog::new(
         vec![DownloadEntry {
             source: DownloadSource::Skills,
@@ -110,10 +147,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 invocation.finish(Err("No approved script".into()), session.stamp())
             },
             |session, request| {
+                if let HostAction::SampleLoad(action) = request.action() {
+                    if action.root == 61 {
+                        request.finish(Err(HostRequestError::Denied), session.stamp());
+                    } else {
+                        let _ = request.commit_sample_load(session, sample.clone(), None);
+                    }
+                    return;
+                }
                 let outcome = match request.action() {
                     HostAction::Session(action) => playback(&mut renderer, *action, session),
                     HostAction::Export(request) => export(session, request, output.path()),
-                    HostAction::Downloads(_) => Err(HostRequestError::Denied),
+                    HostAction::Downloads(_) | HostAction::SampleLoad(_) => {
+                        Err(HostRequestError::Denied)
+                    }
                 };
                 request.finish(outcome, session.stamp());
             },

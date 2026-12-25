@@ -20,6 +20,7 @@ pub(super) const MAX_CANDIDATES: usize = 32;
 pub(super) const MAX_SECONDS: u64 = 30;
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const READ_BLOCK: usize = 32_768;
+const MAX_RETAINED_AUDIO: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Operation {
@@ -78,6 +79,7 @@ pub(super) struct SampleProfile {
     pub(super) name: String,
     pub(super) duration_sec: f64,
     pub(super) timbre: Timbre,
+    pub(super) audio: Option<Arc<super::sharing::SampleCandidate>>,
 }
 
 pub(super) struct Similar {
@@ -126,6 +128,7 @@ fn pinned_file(folder: &Path, pin: Pin<'_>) -> Result<PathBuf, AnalysisError> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn run(
     operation: Operation,
     source: &Path,
@@ -133,9 +136,20 @@ pub(super) fn run(
     folder: Option<&Path>,
     job: &mut Job<'_>,
 ) -> Result<Output, AnalysisError> {
-    let (source, audio) = read_audio(source, job)?;
+    run_with_samples(operation, source, candidates, folder, false, job)
+}
+
+pub(super) fn run_with_samples(
+    operation: Operation,
+    source: &Path,
+    candidates: &[PathBuf],
+    folder: Option<&Path>,
+    retain_audio: bool,
+    job: &mut Job<'_>,
+) -> Result<Output, AnalysisError> {
+    let (source, audio, _) = read_audio(source, job)?;
     let Some(model) = operation.model() else {
-        return find_similar(&source, &audio, candidates, job);
+        return find_similar(&source, &audio, candidates, retain_audio, job);
     };
     let folder = folder.ok_or(AnalysisError::Asset(AssetStatus::Missing))?;
     let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
@@ -147,7 +161,7 @@ pub(super) fn run(
     }
 }
 
-fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio), AnalysisError> {
+fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio, u16), AnalysisError> {
     job.cancellation.check()?;
     if !path
         .extension()
@@ -228,6 +242,7 @@ fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio), Analys
             sample_rate: metadata.sample_rate,
             frames,
         },
+        metadata.channels.min(2),
     ))
 }
 
@@ -235,6 +250,7 @@ fn find_similar(
     source: &Path,
     audio: &Audio,
     chosen: &[PathBuf],
+    retain_audio: bool,
     job: &mut Job<'_>,
 ) -> Result<Output, AnalysisError> {
     if chosen.is_empty() || chosen.len() > MAX_CANDIDATES {
@@ -250,17 +266,38 @@ fn find_similar(
     let mut paths = BTreeSet::from([source.to_path_buf()]);
     let mut identifiers = Vec::new();
     let mut profiles = Vec::new();
+    let mut retained = 0;
     let mut skipped = 0;
     for path in chosen {
         job.cancellation.check()?;
         if let Ok(resolved) = path.canonicalize()
             && paths.insert(resolved)
         {
-            let profile = read_audio(path, job).and_then(|(_, audio)| {
+            let profile = read_audio(path, job).and_then(|(_, audio, channels)| {
+                let duration_sec = audio.frames.len() as f64 / f64::from(audio.sample_rate);
+                let timbre = timbre(&audio, job)?;
+                let name = file_label(path);
+                let bytes = audio
+                    .frames
+                    .capacity()
+                    .saturating_mul(size_of::<[f32; 2]>());
+                let audio = (retain_audio && retained + bytes <= MAX_RETAINED_AUDIO).then(|| {
+                    retained += bytes;
+                    Arc::new(super::sharing::SampleCandidate {
+                        audio: Arc::new(audio),
+                        channels,
+                        name: name.clone(),
+                        detected_root: path
+                            .file_name()
+                            .and_then(|file| file.to_str())
+                            .and_then(super::sharing::detect_root),
+                    })
+                });
                 Ok(SampleProfile {
-                    name: file_label(path),
-                    duration_sec: audio.frames.len() as f64 / f64::from(audio.sample_rate),
-                    timbre: timbre(&audio, job)?,
+                    name,
+                    duration_sec,
+                    timbre,
+                    audio,
                 })
             });
             match profile {

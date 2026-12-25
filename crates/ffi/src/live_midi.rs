@@ -32,7 +32,7 @@ enum Target {
 enum Event {
     Note {
         pitch: u8,
-        velocity: u8,
+        velocity: f32,
         down: bool,
     },
     Expression {
@@ -95,7 +95,7 @@ fn submit(
             } => MidiEventKind::NoteOn {
                 note_id: note_id(pitch),
                 pitch,
-                velocity,
+                velocity: midi_velocity(velocity),
             },
             Event::Note {
                 pitch,
@@ -104,7 +104,7 @@ fn submit(
             } => MidiEventKind::NoteOff {
                 note_id: note_id(pitch),
                 pitch,
-                velocity,
+                velocity: midi_velocity(velocity),
             },
             Event::Expression {
                 pitch,
@@ -148,13 +148,14 @@ fn submit(
     {
         let word = &mut engine.live_midi.held[usize::from(pitch / 64)];
         let mask = 1u64 << u32::from(pitch % 64);
+        let down = down && velocity > 0.0;
         if down {
             *word |= mask;
         } else {
             *word &= !mask;
         }
         for id in selected {
-            crate::recording::record_midi(engine, id, pitch, velocity, down && velocity != 0, -1);
+            crate::recording::record_midi(engine, id, pitch, velocity, down, -1);
         }
     }
     Ok(())
@@ -179,8 +180,8 @@ fn note(
             target,
             Event::Note {
                 pitch: pitch as u8,
-                velocity: midi_velocity(velocity),
-                down,
+                velocity: velocity.clamp(0.0, 1.0),
+                down: down && velocity > 0.0,
             },
             0,
         )

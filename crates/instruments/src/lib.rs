@@ -254,7 +254,8 @@ impl Instrument {
             }
         }
         let manifest = serde_json::json!({"rootNote": root, "loop": loop_enabled});
-        let sampler = sampler::Sampler::with_sample(&manifest, Some(audio), state, sample_rate)?;
+        let sampler =
+            sampler::Sampler::with_sample(&manifest, Some(Arc::new(audio)), state, sample_rate)?;
         Ok(Self {
             device: Some(Box::new(sampler)),
             actions: None,
@@ -686,6 +687,13 @@ fn read_state(doc: &ProjectDocument, reference: &str) -> Result<Vec<u8>, Instrum
         ));
     }
     Ok(bytes)
+}
+
+fn sample_audio(doc: &ProjectDocument, reference: &str) -> Result<Arc<Audio>, InstrumentError> {
+    if let Some((audio, _)) = doc.resident_sample(std::path::Path::new(reference)) {
+        return Ok(Arc::clone(audio));
+    }
+    Ok(Arc::new(Audio::read(&doc.resolve_sample(reference)?)?))
 }
 
 fn optional<'a, T>(

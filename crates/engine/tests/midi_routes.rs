@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
+use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent, Renderer};
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+
+struct CallbackAllocator;
+
+thread_local! {
+    static HEAP_OPS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[global_allocator]
+static ALLOCATOR: CallbackAllocator = CallbackAllocator;
+
+fn count_heap_op() {
+    let _ = HEAP_OPS.try_with(|ops| {
+        if let Some(count) = ops.get() {
+            ops.set(Some(count + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for CallbackAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_heap_op();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count_heap_op();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn renderer(tracks: Value) -> Renderer {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120}, "tracks":tracks
+        }))
+        .unwrap();
+    Renderer::prepare(&document, 48_000).unwrap()
+}
+
+fn instrument() -> Value {
+    json!({"type":1,"instrument":{"kind":0}})
+}
+
+fn notes(pitch: u8) -> Value {
+    json!([{"startBeat":0,"lengthBeats":1,"notes":[
+        {"pitch":pitch,"start":0.005,"length":0.01,"velocity":0.8}
+    ]}])
+}
+
+fn pcm(mut renderer: Renderer, block: usize) -> Vec<[f32; 2]> {
+    let mut output = vec![[0.0; 2]; 1024];
+    HEAP_OPS.set(Some(0));
+    for frames in output.chunks_mut(block) {
+        renderer.process(frames);
+    }
+    let heap_ops = HEAP_OPS.replace(None);
+    assert_eq!(heap_ops, Some(0));
+    assert!(!renderer.faulted());
+    output
+}
+
+fn audible(frames: &[[f32; 2]]) -> bool {
+    frames.iter().flatten().any(|x| x.abs() > 1e-4)
+}
+
+#[test]
+fn later_source_arrangement_stream_matches_direct_pcm_across_blocks() {
+    let source_midi = notes(69);
+    let expected = pcm(
+        renderer(json!([{
+            "type":1,"instrument":{"kind":0},"midiClips":source_midi,
+        }])),
+        128,
+    );
+    assert!(!audible(&expected[..120]));
+    assert!(audible(&expected[120..360]));
+
+    for (primary, sources) in [(1, Value::Null), (-1, json!([2, 1, -2, 500, 1]))] {
+        let mut receiver = instrument();
+        receiver["midiFrom"] = json!(primary);
+        receiver["midiFromTracks"] = sources;
+        let mut source = instrument();
+        source["midiClips"] = source_midi.clone();
+        source["volume"] = json!(0.0);
+        let mut empty = instrument();
+        empty["volume"] = json!(0.0);
+        for block in [23, 128, 256] {
+            let routed = pcm(renderer(json!([receiver, source, empty])), block);
+            for (actual, expected) in routed.iter().flatten().zip(expected.iter().flatten()) {
+                assert!((actual - expected).abs() <= 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_explicit_empty_list_overrides_legacy_and_invalid_links_are_omitted() {
+    let mut source = instrument();
+    source["midiClips"] = notes(69);
+    source["volume"] = json!(0.0);
+    for sources in [json!([]), json!([1, 0]), json!([1, 2]), json!([-7, 40])] {
+        let mut receiver = instrument();
+        receiver["midiFrom"] = json!(1);
+        receiver["midiFromTracks"] = sources;
+        let sound = pcm(renderer(json!([receiver, source, {"type":0}])), 128);
+        assert!(!audible(&sound));
+    }
+}
+
+fn key(track: usize, pitch: u8, down: bool) -> LiveMidiEvent {
+    let note_id = (1 << 63) | u64::from(pitch);
+    let kind = if down {
+        LiveMidiKind::NoteOn {
+            note_id,
+            pitch,
+            velocity: 99,
+        }
+    } else {
+        LiveMidiKind::NoteOff {
+            note_id,
+            pitch,
+            velocity: 0,
+        }
+    };
+    LiveMidiEvent::new(MidiWireEvent {
+        frame_offset: 0,
+        track,
+        channel: 0,
+        role: 0,
+        kind,
+    })
+}
+
+#[test]
+fn mutual_links_are_one_hop_and_overlapping_keys_release_with_the_last_owner() {
+    let mut dst = instrument();
+    dst["midiFromTracks"] = json!([1, 2]);
+    let mut src = instrument();
+    src["midiFromTracks"] = json!([0]);
+    src["volume"] = json!(0.0);
+    let mut third = instrument();
+    third["volume"] = json!(0.0);
+    let mut renderer = renderer(json!([dst, src, third]));
+    let receipt = renderer.observe_instruments().unwrap().unwrap();
+    let mut frames = [[0.0; 2]; 256];
+    renderer.queue_live_midi(&[key(2, 69, true)]).unwrap();
+    renderer.process_live_preview(&mut frames, None);
+    assert!(audible(&frames));
+    let pitch = 1 << (69 - 64);
+    assert_eq!(receipt.sounding_notes(0), Some([0, pitch]));
+    assert_eq!(receipt.sounding_notes(1), Some([0, 0]));
+
+    renderer
+        .queue_live_midi(&[key(1, 69, true), key(2, 69, false)])
+        .unwrap();
+    renderer.process_live_preview(&mut frames, None);
+    assert_eq!(receipt.sounding_notes(0), Some([0, pitch]));
+    assert_eq!(receipt.sounding_notes(1), Some([0, pitch]));
+
+    renderer.queue_live_midi(&[key(2, 69, true)]).unwrap();
+    renderer.process_live_preview(&mut frames, None);
+    renderer.queue_live_midi(&[key(1, 69, false)]).unwrap();
+    renderer.process_live_preview(&mut frames, None);
+    assert_eq!(receipt.sounding_notes(0), Some([0, pitch]));
+
+    renderer.queue_live_midi(&[key(2, 69, false)]).unwrap();
+    renderer.process_live_preview(&mut frames, None);
+    assert_eq!(receipt.sounding_notes(0), Some([0, 0]));
+    assert_eq!(renderer.position(), 0);
+}
+
+#[test]
+fn a_routed_note_passes_the_source_effect_only() {
+    let scale = |semitones: f32| json!([{"kind":2,"params":[0,0,semitones]}]);
+    let mut receiver = instrument();
+    receiver["midiFromTracks"] = json!([1]);
+    receiver["midiEffects"] = scale(-12.0);
+    let mut source = instrument();
+    source["midiClips"] = notes(57);
+    source["midiEffects"] = scale(12.0);
+    source["volume"] = json!(0.0);
+    let mut renderer = renderer(json!([receiver, source]));
+    let receipt = renderer.observe_instruments().unwrap().unwrap();
+    let mut output = [[0.0; 2]; 256];
+    renderer.process(&mut output);
+    assert!(audible(&output));
+    let transposed = [0, 1 << (69 - 64)];
+    assert_eq!(receipt.sounding_notes(0), Some(transposed));
+    assert_eq!(receipt.sounding_notes(1), Some(transposed));
+}

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![cfg(target_os = "macos")]
+#![cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 
 use std::{
     path::Path,
@@ -70,6 +76,14 @@ fn exercise(
     let mut original = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
     let input = [[1.0, -0.5]; BLOCK_FRAMES];
     assert_eq!(original.parameter(0).unwrap(), 0.5);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(matches!(
+            original.open_editor(),
+            Err(ndms_plugins::PluginError::Rejected(_))
+        ));
+        assert!(original.editor_status().unwrap().is_none());
+    }
     assert_eq!(
         original.process(&input, &[]).unwrap(),
         [[0.5, -0.25]; BLOCK_FRAMES]
@@ -234,6 +248,7 @@ fn vst3_instrument_receives_timed_notes_and_automation() {
     assert_eq!(audio.take_previous_block(), second);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "opens the explicitly approved self-built NDMS VST3 Cocoa editor"]
 fn vst3_native_cocoa_editor_resizes_keeps_typing_local_and_closes() {

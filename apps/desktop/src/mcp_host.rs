@@ -12,6 +12,8 @@ use ndms_session::ProjectSession;
 
 use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
 
+mod samples;
+
 const SESSION_ACTIONS: &[SessionActionKind] = &[
     SessionActionKind::LaunchScene,
     SessionActionKind::LaunchSlot,
@@ -31,6 +33,7 @@ pub(super) struct Grants {
     launch: bool,
     diagnostics: bool,
     allow_export: bool,
+    samples: samples::Reviews,
     pending: Option<HostRequest>,
     writing: Option<HostRequest>,
     exports: u64,
@@ -152,6 +155,7 @@ impl Desktop {
         };
         let session = &workspace.session;
         self.analysis.sync_mcp(server)?;
+        self.analysis.sync_sample_loads(server, session.stamp())?;
         self.downloads.sync_mcp(server, session.stamp())?;
         self.mcp.host.sync(server, &self.playback, session)?;
         if let Some(request) = &self.mcp.host.writing
@@ -175,6 +179,12 @@ impl Desktop {
         match request.action() {
             HostAction::Downloads(_) => self.downloads.submit_mcp(request, stamp, ctx),
             HostAction::Session(_) => self.playback.submit_session(&workspace.session, request),
+            HostAction::SampleLoad(_) => {
+                self.mcp
+                    .host
+                    .samples
+                    .submit(request, &self.analysis, &workspace.session)
+            }
             HostAction::Export(_) if self.mcp.host.pending.is_none() && self.export.is_none() => {
                 self.mcp.host.pending = Some(request);
             }
@@ -185,13 +195,25 @@ impl Desktop {
     pub(super) fn mcp_reviews(&mut self, ctx: &Context) {
         let Some(workspace) = self
             .workspace
-            .as_ref()
+            .as_mut()
             .filter(|_| self.mcp.server.is_some())
         else {
             return;
         };
         let stamp = workspace.session.stamp();
         if self.downloads.show_mcp_confirmation(ctx, stamp) {
+            return;
+        }
+        let (showed, changed) = self.mcp.host.samples.show(
+            ctx,
+            &self.analysis,
+            &mut workspace.session,
+            self.recording.busy(),
+        );
+        if showed {
+            if changed {
+                self.revision_changed(ctx);
+            }
             return;
         }
         let Some(request) = self.mcp.host.pending.take() else {

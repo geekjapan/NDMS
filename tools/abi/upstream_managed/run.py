@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Run selected, audited offline test methods from the pinned Nota C# source."""
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import contract  # noqa: E402
+import smoke  # noqa: E402
+
+TESTS = "tests/Nota.SmokeTest/"
+HISTORY_GRAPH = "src/managed/Nota.Presentation/ViewModels/HistoryGraph.cs"
+LIBRARY = "libnota_engine.dylib"
+DEPENDENCIES = (
+    "Nota.Engine.dll",
+    "Nota.Application.dll",
+    "Nota.Infrastructure.dll",
+    "Microsoft.ML.OnnxRuntime.dll",
+    "System.Numerics.Tensors.dll",
+)
+SUITES = {
+    "save": (
+        "BundleContentTests.Run",
+        "LoopPersistenceTests.Run",
+        "ProjectTemplateTests.Run",
+    ),
+    "history": (
+        "HistoryTests.Run",
+        "HistoryTests.RunGraph",
+        "HistoryTests.RunSummary",
+        "HistoryTests.RunCleanup",
+        "DeviceRemoveUndoTests.Run",
+        "MixUndoTests.NotEdits",
+        "MixUndoTests.OneHistory",
+        "MixUndoTests.Gestures",
+        "ParamSectionUndoTests.Gestures",
+        "ParamSectionUndoTests.Touches",
+        "ParamSectionUndoTests.OneHistory",
+        "ParamSectionUndoTests.NotEdits",
+        "ParamSectionUndoTests.Sections",
+        "ParamSectionUndoTests.SectionFiles",
+    ),
+    "tempo": (
+        "TempoMapTests.Run",
+        "TempoMigrationTests.Run",
+        "TempoMapCorrectnessTests.Run",
+        "TempoMapRenderingTests.Run",
+        "TempoMapMoveTests.Run",
+        "TempoMapCopyTakeTests.Run",
+        "TempoBlockAutomationTests.Run",
+        "TempoAudioTimeTests.Run",
+        "TempoMappingTests.Run",
+        "TapTempoTests.Run",
+        "TempoHandOverrideTests.RunSwapTogether",
+    ),
+    "recording": (
+        "TrackInputRecordTests.Run",
+        "LoopRecordModeTests.Run",
+        "TakeLaneTests.Run",
+        "SlotTakeLengthTests.Run",
+        "TakeLandedFollowTests.Run",
+        "RetryTakeTests.Run",
+        "MultiInputSessionTests.Run",
+        "LiveRecordTests.Snapshot",
+        "LiveRecordTests.Release",
+        "LiveRecordTests.CountIn",
+        "LiveRecordTests.HeldAcrossRecord",
+        "LiveRecordTests.Routed",
+        "LiveRecordTests.SessionSlot",
+        "LiveRecordTests.RoutedHeldAcrossRecord",
+        "LiveRecordTests.SessionCountIn",
+    ),
+}
+NOT_RUN = {
+    "MixUndoTests.Mcp and McpTrackOperations": "requires the unavailable offline MCP dependency",
+    "ParamSectionUndoTests.Sources": "requires the unavailable offline MCP dependency",
+    "MasterTempoLaneTests.Run": "requires the unavailable offline MCP dependency",
+    "MasterAutomationTests.Run": "requires the unavailable offline MCP dependency",
+    "HistoryTests.RunMcp": "requires the unavailable offline MCP dependency",
+    "LiveRecordTests.SessionAudioTake": "starts a capture without a synthetic or internal input route",
+    "MultiInputRecordTests.Run": "enumerates installed devices and queries the system default input",
+    "MeterMapTests.Run": "full file depends on the unavailable offline Presentation build",
+    "TempoFollowTests.Run": "full file depends on the unavailable offline Presentation build",
+    "TempoHandOverrideTests.Run": "full file depends on the unavailable offline Presentation build",
+    "Nota.SmokeTest.Program": "full entry point also requires uncached packages and contains cases outside the offline allowlist",
+}
+
+
+def load_json(path):
+    return json.loads(
+        path.read_text(encoding="utf-8"), object_pairs_hook=contract.json_object
+    )
+
+
+def isolated_env(root):
+    directories = {
+        key: root / name
+        for key, name in {
+            "HOME": "home",
+            "DOTNET_CLI_HOME": "dotnet",
+            "NUGET_PACKAGES": "packages",
+            "TMPDIR": "temp",
+            "TMP": "temp",
+            "TEMP": "temp",
+            "XDG_CACHE_HOME": "cache",
+            "XDG_CONFIG_HOME": "config",
+            "XDG_DATA_HOME": "data",
+        }.items()
+    }
+    for directory in set(directories.values()):
+        directory.mkdir()
+    return {key: str(value) for key, value in directories.items()} | {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+        "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
+        "DOTNET_NOLOGO": "1",
+        "MSBUILDDISABLENODEREUSE": "1",
+    }
+
+
+def pinned_text(source, path):
+    return subprocess.check_output(
+        ["git", "-C", source, "show", f"{contract.PIN}:{path}"]
+    ).decode("utf-8")
+
+
+def project_source(name, text):
+    for first, last in {
+        "HistoryTests.cs": [
+            (
+                "    /// <summary>The MCP version tools",
+                "    public static IEnumerable<(bool Ok, string Label)> Run()",
+            )
+        ],
+        "McpTestSupport.cs": [
+            (
+                "internal sealed class SyncDispatch",
+                "internal static class PersistenceTestExtensions",
+            )
+        ],
+        "TempoHandOverrideTests.cs": [
+            (
+                "    public static IEnumerable<(bool, string)> Run()",
+                "    // #1450: warped clips stay in sync",
+            )
+        ],
+        "MixUndoTests.cs": [
+            (
+                "    public static IEnumerable<(bool ok, string label)> Run()",
+                "    private static IEnumerable<(bool, string)> NotEdits()",
+            )
+        ],
+        "ParamSectionUndoTests.cs": [
+            (
+                "    public static IEnumerable<(bool ok, string label)> Run()",
+                "    private const int Eq8",
+            ),
+            (
+                "    private static IEnumerable<(bool, string)> Sources()",
+                "    private static void Gesture(",
+            ),
+        ],
+    }.get(name, ()):
+        start = text.index(first)
+        stop = text.index(last, start)
+        text = text[:start] + text[stop:]
+    return text
+
+
+def build(source, managed, output):
+    build_dir = output / "build"
+    originals = build_dir / "original"
+    used = build_dir / "tests"
+    dependencies = build_dir / "dependencies"
+    for path in (originals, used, dependencies):
+        path.mkdir(parents=True, exist_ok=False)
+    for name in DEPENDENCIES:
+        shutil.copyfile(managed / name, dependencies / name)
+    for name in ("Runner.csproj", "Dispatch.cs"):
+        shutil.copyfile(HERE / name, build_dir / name)
+    # Preserve the original bytes separately. Projected units omit complete methods
+    # with unavailable dependencies and their aggregators. Selected bodies are unchanged.
+    files = {case.split(".")[0] + ".cs" for cases in SUITES.values() for case in cases}
+    texts = {
+        name: pinned_text(source, TESTS + name)
+        for name in files | {"WavWriter.cs", "TempoLane.cs", "LegacyTempoReference.cs"}
+    }
+    texts["HistoryGraph.cs"] = pinned_text(source, HISTORY_GRAPH)
+    texts["VersionSummary.cs"] = pinned_text(
+        source, HISTORY_GRAPH.replace("HistoryGraph", "VersionSummary")
+    )
+    texts["McpTestSupport.cs"] = pinned_text(source, TESTS + "McpTestSupport.cs")
+    for name, text in texts.items():
+        (originals / name).write_text(text, encoding="utf-8")
+        (used / name).write_text(project_source(name, text), encoding="utf-8")
+    project = build_dir / "Runner.csproj"
+    config = build_dir / "NuGet.Config"
+    config.write_text(
+        "<configuration><packageSources><clear /></packageSources></configuration>\n",
+        encoding="utf-8",
+    )
+    build_env = output / "build-env"
+    build_env.mkdir()
+    restore_env = isolated_env(build_env)
+    commands = {
+        "restore": [
+            "dotnet",
+            "restore",
+            project,
+            "--configfile",
+            config,
+            "--disable-parallel",
+            "-m:1",
+        ],
+        "build": ["dotnet", "build", project, "-c", "Release", "--no-restore", "-m:1"],
+    }
+    for name, command in commands.items():
+        path = output / f"{name}.log"
+        with path.open("wb") as log:
+            status = subprocess.run(
+                command,
+                cwd=build_dir,
+                env=restore_env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=90,
+            ).returncode
+        if status:
+            raise ValueError(f"{name} failed, see {path}")
+    artifacts = build_dir / "bin/Release/net10.0"
+    return artifacts, {
+        name: {
+            "pinned_sha256": contract.sha256(originals / name),
+            "compiled_sha256": contract.sha256(used / name),
+        }
+        for name in sorted(texts)
+    }
+
+
+def client_files(root, artifacts, library, native):
+    client = root / "client"
+    shutil.copytree(artifacts, client)
+    if list(client.glob("libnota*.dylib")):
+        raise ValueError("managed build unexpectedly output a native Nota library")
+    (client / LIBRARY).symlink_to(library)
+    if native:
+        for sibling in sorted(library.parent.glob("libnota_*.dylib")):
+            if sibling.name != LIBRARY:
+                (client / sibling.name).symlink_to(sibling.resolve(strict=True))
+    return client
+
+
+def check_loader(log, expected, native):
+    loaded = smoke.verify_loader(log, expected)
+    sibling_paths = {
+        Path(line.partition("> ")[2]).resolve()
+        for line in log.read_text(errors="replace").splitlines()
+        if line.startswith("dyld[") and "libnota_" in line
+    }
+    allowed = {expected}
+    if native:
+        allowed |= {path.resolve() for path in expected.parent.glob("libnota_*.dylib")}
+    if not sibling_paths <= allowed:
+        raise ValueError("a foreign Nota library or original sibling was loaded")
+    return loaded, sorted(map(str, sibling_paths))
+
+
+def run_case(case, client, host, library, native, root):
+    root.mkdir()
+    env = isolated_env(root)
+    env.update(DYLD_PRINT_LIBRARIES="1", NOTA_DATA_DIR=str(root / "engine"))
+    (root / "engine").mkdir()
+    stdout, stderr = root / "stdout.log", root / "stderr.log"
+    status = None
+    error = None
+    try:
+        with stdout.open("wb") as out, stderr.open("wb") as err:
+            status = subprocess.run(
+                [host, client / "Nota.SmokeTest.dll", case, root / "engine"],
+                cwd=root,
+                env=env,
+                stdout=out,
+                stderr=err,
+                timeout=45,
+                check=False,
+            ).returncode
+    except subprocess.TimeoutExpired:
+        error = "timed out after 45 seconds"
+
+    rows = []
+    terminal = None
+    for line in stdout.read_text(errors="replace").splitlines():
+        if line.startswith("result "):
+            value = json.loads(line.removeprefix("result "))
+            skipped = bool(
+                re.search(r"\b(?:skip|skipped)\b", value["label"], re.IGNORECASE)
+            )
+            rows.append(
+                {
+                    "index": value["index"],
+                    "label": value["label"],
+                    "status": "not_run"
+                    if skipped
+                    else ("pass" if value["ok"] else "fail"),
+                }
+            )
+        if line.startswith("done "):
+            terminal = int(line.removeprefix("done "))
+
+    loaded, siblings = [], []
+    try:
+        loaded, siblings = check_loader(stderr, library, native)
+    except (OSError, ValueError) as failure:
+        error = str(failure)
+    normal_exit = (
+        status == int(any(row["status"] == "fail" for row in rows))
+        and terminal == len(rows)
+        and len(rows) > 0
+        and [row["index"] for row in rows] == list(range(1, len(rows) + 1))
+    )
+    if error is None and not normal_exit:
+        error = f"incomplete or abnormal run, exit code {status}; see {stderr.name}"
+    if not loaded:
+        for row in rows:
+            row["status"] = "unverified"
+    return {
+        "case": case,
+        "exit_code": status,
+        "error": error,
+        "events": rows,
+        "engine_paths": loaded,
+        "nota_libraries": siblings,
+    }
+
+
+def run(source, capture, rust, abi, tested, managed, output):
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise ValueError("this runner requires macOS arm64")
+    if not output.is_dir() or any(output.iterdir()):
+        raise ValueError("output must be an existing empty scratch directory")
+    baseline = load_json(capture)
+    audit = load_json(abi)
+    evidence = load_json(tested)
+    native = Path(baseline["library"]["path"]).resolve(strict=True)
+    original_sha, rust_sha = contract.sha256(native), contract.sha256(rust)
+    if (
+        baseline["original_commit"] != contract.PIN
+        or baseline["library"]["sha256"] != original_sha
+    ):
+        raise ValueError("original library does not match the pinned capture")
+    triple = contract.run("clang", "-dumpmachine").strip()
+    if (
+        audit["pinned_revision"] != contract.PIN
+        or audit["target"] != triple
+        or audit["library_sha256"] != rust_sha
+        or evidence["library_sha256"] != rust_sha
+        or evidence["target"] != triple
+        or evidence["original_commit"] != contract.PIN
+    ):
+        raise ValueError(
+            "Rust library, pinned ABI audit, and client evidence do not match"
+        )
+    if (
+        contract.sha256(managed / "Nota.Engine.dll")
+        != evidence["original_managed_sha256"]
+    ):
+        raise ValueError("original managed assembly differs from the ABI evidence")
+
+    artifacts, sources = build(source, managed, output)
+    core_hashes = {name: contract.sha256(managed / name) for name in DEPENDENCIES}
+    if any(
+        contract.sha256(artifacts / name) != digest
+        for name, digest in core_hashes.items()
+    ):
+        raise ValueError("managed build changed a pinned dependency")
+    dotnet_env = output / "dotnet-env"
+    dotnet_env.mkdir()
+    host = smoke.dotnet_host(isolated_env(dotnet_env))
+    results = {}
+    for side, library in (("original", native), ("rust", rust)):
+        root = output / side
+        root.mkdir()
+        client = client_files(root, artifacts, library, side == "original")
+        results[side] = {
+            suite: [
+                run_case(case, client, host, library, side == "original", root / case)
+                for case in cases
+            ]
+            for suite, cases in SUITES.items()
+        }
+        if contract.sha256(library) != (
+            original_sha if side == "original" else rust_sha
+        ):
+            raise ValueError(f"{side} library changed during the run")
+    summary = {}
+    for suite in SUITES:
+        summary[suite] = {}
+        for side in results:
+            cases = results[side][suite]
+            counts = Counter(row["status"] for case in cases for row in case["events"])
+            summary[suite][side] = {
+                "methods": len(cases),
+                "errors": sum(case["error"] is not None for case in cases),
+                **dict(sorted(counts.items())),
+            }
+        native_cases = results["original"][suite]
+        for case, reference in zip(results["rust"][suite], native_cases, strict=True):
+            case["assertions_not_reached"] = max(
+                0, len(reference["events"]) - len(case["events"])
+            )
+        summary[suite]["rust"]["assertions_not_reached"] = sum(
+            case["assertions_not_reached"] for case in results["rust"][suite]
+        )
+    report = {
+        "pinned_revision": contract.PIN,
+        "target": triple,
+        "libraries": {"original": original_sha, "rust": rust_sha},
+        "dependencies": core_hashes,
+        "sources": sources,
+        "explicitly_not_run": NOT_RUN,
+        "summary": summary,
+        "results": results,
+        "complete": not NOT_RUN
+        and all(
+            case["error"] is None
+            and not case.get("assertions_not_reached")
+            and all(event["status"] == "pass" for event in case["events"])
+            for suites in results.values()
+            for cases in suites.values()
+            for case in cases
+        ),
+    }
+    (output / "report.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    print(output / "report.json")
+    return int(not report["complete"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("source", "capture", "rust", "abi", "tested", "managed", "output"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        return run(
+            *(
+                getattr(args, name).resolve()
+                for name in (
+                    "source",
+                    "capture",
+                    "rust",
+                    "abi",
+                    "tested",
+                    "managed",
+                    "output",
+                )
+            )
+        )
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"Upstream managed tests: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

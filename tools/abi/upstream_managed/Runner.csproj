@@ -1,0 +1,21 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Nota.SmokeTest</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UseSharedCompilation>false</UseSharedCompilation>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="original/**/*.cs" />
+    <Using Include="Nota.Application" />
+    <Reference Include="Nota.Engine" HintPath="dependencies/Nota.Engine.dll" />
+    <Reference Include="Nota.Application" HintPath="dependencies/Nota.Application.dll" />
+    <Reference Include="Nota.Infrastructure" HintPath="dependencies/Nota.Infrastructure.dll" />
+    <Reference Include="Microsoft.ML.OnnxRuntime" HintPath="dependencies/Microsoft.ML.OnnxRuntime.dll" />
+    <Reference Include="System.Numerics.Tensors" HintPath="dependencies/System.Numerics.Tensors.dll" />
+  </ItemGroup>
+</Project>

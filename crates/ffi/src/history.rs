@@ -18,6 +18,7 @@ pub(crate) struct History<T> {
     group: Option<Group<T>>,
     suspended: usize,
     edits: u64,
+    evicted: usize,
 }
 
 impl<T> Default for History<T> {
@@ -28,6 +29,7 @@ impl<T> Default for History<T> {
             group: None,
             suspended: 0,
             edits: 0,
+            evicted: 0,
         }
     }
 }
@@ -37,11 +39,22 @@ impl<T: Clone> History<T> {
         self.suspended == 0
     }
 
-    pub(crate) fn record(&mut self, previous: T) {
+    pub(crate) fn suspend(&mut self) {
+        self.suspended = self.suspended.saturating_add(1);
+    }
+
+    pub(crate) fn resume(&mut self) {
+        self.suspended = self.suspended.saturating_sub(1);
+    }
+
+    pub(crate) fn record(&mut self, previous: T, merge: impl FnOnce(&mut T, T)) {
         self.edits = self.edits.saturating_add(1);
         self.redo.clear();
         if let Some(group) = self.group.as_mut() {
             if group.recorded {
+                if let Some(current) = self.undo.back_mut() {
+                    merge(current, previous);
+                }
                 return;
             }
             group.recorded = true;
@@ -52,14 +65,27 @@ impl<T: Clone> History<T> {
     pub(crate) fn record_mix(
         &mut self,
         previous: T,
-        merge: impl FnOnce(&mut T, T),
-        recent_edit: bool,
+        mut merge: impl FnMut(&mut T, T),
+        gesture_start: Option<usize>,
     ) {
         if !self.is_recording() {
             return;
         }
         self.redo.clear();
-        if (self.group.as_ref().is_some_and(|group| group.recorded) || recent_edit)
+        if !self.undo.is_empty()
+            && let Some(start) = gesture_start
+        {
+            let base = start.saturating_sub(self.evicted).min(self.undo.len() - 1);
+            let newer = self.undo.split_off(base + 1);
+            if let Some(first) = self.undo.back_mut() {
+                for entry in newer {
+                    merge(first, entry);
+                }
+                merge(first, previous);
+                return;
+            }
+        }
+        if self.group.as_ref().is_some_and(|group| group.recorded)
             && let Some(current) = self.undo.back_mut()
         {
             merge(current, previous);
@@ -75,9 +101,31 @@ impl<T: Clone> History<T> {
         self.edits
     }
 
+    pub(crate) fn undo_boundary(&self) -> usize {
+        self.evicted.saturating_add(self.undo.len())
+    }
+
+    pub(crate) fn map_undo_since<E>(
+        &self,
+        boundary: usize,
+        rewrite: impl FnMut(&T) -> Result<T, E>,
+    ) -> Result<Vec<T>, E> {
+        self.undo
+            .iter()
+            .skip(boundary.saturating_sub(self.evicted))
+            .map(rewrite)
+            .collect()
+    }
+
+    pub(crate) fn replace_undo_since(&mut self, boundary: usize, replacement: Vec<T>) {
+        self.undo.truncate(boundary.saturating_sub(self.evicted));
+        self.undo.extend(replacement);
+    }
+
     fn push_undo(&mut self, previous: T) {
         if self.undo.len() == LIMIT {
             self.undo.pop_front();
+            self.evicted = self.evicted.saturating_add(1);
         }
         self.undo.push_back(previous);
     }
@@ -192,14 +240,14 @@ pub extern "C" fn nota_engine_edit_count(handle: *const NotaEngine) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_history_suspend(handle: *mut NotaEngine) {
     access(handle, (), (), |engine| {
-        engine.history.suspended = engine.history.suspended.saturating_add(1);
+        engine.history.suspend();
     });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_history_resume(handle: *mut NotaEngine) {
     access(handle, (), (), |engine| {
-        engine.history.suspended = engine.history.suspended.saturating_sub(1);
+        engine.history.resume();
     });
 }
 

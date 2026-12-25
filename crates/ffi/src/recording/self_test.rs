@@ -195,3 +195,92 @@ pub extern "C" fn nota_audio_record_selftest(engine: *mut NotaEngine) -> i32 {
         )
     })
 }
+
+#[test]
+fn arrangement_publishes_releases_and_undoes_the_take_once() {
+    let mut engine = Engine::new();
+    let track = engine
+        .add_track_row(json!({
+            "type":1, "armed":true, "instrument":{"kind":0}, "midiClips":[]
+        }))
+        .unwrap();
+    engine.set_playing(true);
+    engine.seek(3.0).unwrap();
+    super::record_midi(&mut engine, track, 60, 0.8, true, -1);
+    engine.seek(4.0).unwrap();
+    super::start_take(&mut engine).unwrap();
+    engine.seek(5.0).unwrap();
+    super::record_midi(&mut engine, track, 60, 0.0, false, -1);
+    super::drain_input(&mut engine).unwrap();
+    super::drain_input(&mut engine).unwrap();
+    let clip = &row(&engine, track).unwrap()["midiClips"][0];
+    assert_eq!(clip["startBeat"], 3.0);
+    assert_eq!(clip["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(clip["notes"][0]["length"], 2.0);
+    assert_eq!(clip["notes"][0]["velocity"].as_f64().unwrap() as f32, 0.8);
+    super::record_midi(&mut engine, track, 64, 0.7, true, -1);
+    engine.seek(6.0).unwrap();
+    stop_take(&mut engine).unwrap();
+    assert_eq!(
+        row(&engine, track).unwrap()["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    engine.undo().unwrap();
+    assert_eq!(row(&engine, track).unwrap()["midiClips"], json!([]));
+    engine.redo().unwrap();
+    assert_eq!(
+        row(&engine, track).unwrap()["midiClips"][0]["notes"][0]["pitch"],
+        60
+    );
+}
+
+#[test]
+fn retry_drops_recorded_automation_and_kept_automation_has_one_undo() {
+    use crate::automation::write::{
+        nota_engine_automation_record, nota_track_begin_automation_write,
+        nota_track_end_automation_write,
+    };
+    use std::ptr::null;
+
+    let engine = crate::nota_engine_create();
+    assert!(!engine.is_null());
+    let track = crate::access(engine, 0, 0, |engine| {
+        let track = engine
+            .add_track_row(json!({
+                "type":1, "armed":true, "instrument":{"kind":0}, "midiClips":[]
+            }))
+            .unwrap();
+        engine.history.clear();
+        track
+    });
+    let lane_count = || {
+        crate::access(engine, 0, 0, |engine| {
+            row(engine, track).unwrap()["automation"]
+                .as_array()
+                .map_or(0, Vec::len)
+        })
+    };
+    let write = || {
+        unsafe { nota_track_begin_automation_write(engine, track, 1, -1, -1, null(), 0) };
+        assert_eq!(crate::nota_transport_seek(engine, 1.0), NotaResult::Ok);
+        assert_eq!(crate::nota_engine_poll(engine), NotaResult::Ok);
+        unsafe { nota_track_end_automation_write(engine, track, 1, -1, -1, null()) };
+        assert_eq!(lane_count(), 1);
+    };
+    assert_eq!(super::nota_engine_set_recording(engine, 1), NotaResult::Ok);
+    write();
+    assert_eq!(super::nota_engine_retry_take(engine), 1);
+    assert_eq!(lane_count(), 0);
+    assert_eq!(nota_engine_automation_record(engine), 1);
+    assert_eq!(crate::history::nota_engine_can_undo(engine), 0);
+    write();
+    assert_eq!(super::nota_engine_set_recording(engine, 0), NotaResult::Ok);
+    assert_eq!(lane_count(), 1);
+    assert_eq!(crate::history::nota_engine_undo(engine), NotaResult::Ok);
+    assert_eq!(lane_count(), 0);
+    assert_eq!(crate::history::nota_engine_can_undo(engine), 0);
+    crate::nota_engine_destroy(engine);
+}

@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, path::Path};
 use ndms_media::Audio;
 use serde_json::{Value, json};
 
-use super::{AudioLane, LoopWindow, Take};
+use super::{AudioLane, LoopWindow, MidiLane, Take};
 use crate::{NotaResult, state::Engine};
 
 struct FilePlacement {
@@ -192,6 +192,7 @@ pub(super) fn place(
     let midi_targets = if include_events {
         take.midi
             .iter()
+            .filter(|lane| only_track.is_none_or(|track| lane.track == track))
             .filter_map(|lane| Some((engine.track_index(lane.track)?, lane)))
             .filter(|(_, lane)| !lane.notes.is_empty() || !lane.controllers.is_empty())
             .collect::<Vec<_>>()
@@ -201,6 +202,7 @@ pub(super) fn place(
     let spans = if include_events {
         take.spans
             .iter()
+            .filter(|span| only_track.is_none_or(|track| span.wire.track_id == track))
             .filter_map(|span| Some((engine.track_index(span.wire.track_id)?, *span)))
             .filter(|(_, span)| span.wire.end_beat > span.wire.start_beat)
             .collect::<Vec<_>>()
@@ -226,65 +228,11 @@ pub(super) fn place(
     }
 
     let stop_beat = engine.position();
-    let loop_end = take
-        .loop_window
-        .map(|window| take.beat_after_frames(window.beat, window.frames));
     let mut timeline_edits = BTreeMap::new();
     let mut expressions = Vec::new();
     for (track, lane) in midi_targets {
         let clips = track_clips(engine, &mut timeline_edits, track, "midiClips");
-        let first = lane
-            .notes
-            .iter()
-            .map(|note| note.on.start_beat)
-            .chain(lane.controllers.iter().map(|control| control.beat))
-            .fold(take.start, f64::min);
-        let existing = clips.iter().position(|clip| {
-            let start = clip["startBeat"].as_f64().unwrap_or(0.0);
-            let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
-            start <= first && first < end
-        });
-        let index = existing.unwrap_or(clips.len());
-        if index == clips.len() {
-            clips.push(json!({"startBeat":first,"lengthBeats":4.0,"active":true,"notes":[]}));
-        }
-        let clip = &mut clips[index];
-        let begin = clip["startBeat"].as_f64().unwrap_or(take.start);
-        let control_end = |pass| {
-            if pass < take.pass {
-                loop_end.unwrap_or(stop_beat)
-            } else {
-                stop_beat
-            }
-        };
-        let end = lane
-            .notes
-            .iter()
-            .map(|note| note.end)
-            .chain(
-                lane.controllers
-                    .iter()
-                    .map(|control| control_end(control.pass)),
-            )
-            .fold(begin, f64::max);
-        clip["lengthBeats"] = json!(clip["lengthBeats"].as_f64().unwrap_or(0.0).max(end - begin));
-        let notes = array(&mut clip["notes"])?;
-        for note in &lane.notes {
-            if note.end > note.on.start_beat {
-                notes.push(
-                    json!({"pitch":note.on.pitch,"start":note.on.start_beat-begin,
-                    "length":note.end-note.on.start_beat,"velocity":note.on.velocity}),
-                );
-            }
-        }
-        super::controller::fold(
-            clip,
-            lane.controllers.iter().copied().map(|mut control| {
-                control.beat -= begin;
-                control
-            }),
-            |pass| control_end(pass) - begin,
-        )?;
+        place_midi_lane(clips, take, lane, stop_beat)?;
     }
     for (track, span) in spans {
         if rows
@@ -342,6 +290,172 @@ pub(super) fn place(
         engine.edit_with_generated_audios(&audio, write)?;
     }
     engine.note_expressions.extend(expressions);
+    Ok(())
+}
+
+pub(super) struct PublishedMidi {
+    track: i32,
+    clip: usize,
+    before: Option<Value>,
+    after: Value,
+}
+
+fn place_midi_lane(
+    clips: &mut Vec<Value>,
+    take: &Take,
+    lane: &MidiLane,
+    stop_beat: f64,
+) -> Result<PublishedMidi, NotaResult> {
+    let first = lane
+        .notes
+        .iter()
+        .map(|note| note.on.start_beat)
+        .chain(lane.controllers.iter().map(|control| control.beat))
+        .fold(take.start, f64::min)
+        .max(0.0);
+    let existing = clips.iter().position(|clip| {
+        let start = clip["startBeat"].as_f64().unwrap_or(0.0);
+        let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
+        start <= take.start && take.start < end
+    });
+    let index = existing.unwrap_or(clips.len());
+    let original = clips.get(index).cloned();
+    if index == clips.len() {
+        clips.push(json!({"startBeat":take.start,"lengthBeats":4.0,"active":true,"notes":[]}));
+    }
+    let clip = &mut clips[index];
+    let old_begin = clip["startBeat"].as_f64().unwrap_or(take.start);
+    let begin = old_begin.min(first);
+    let lead = old_begin - begin;
+    if lead > 0.0 {
+        for note in array(&mut clip["notes"])? {
+            let start = note["start"].as_f64().ok_or(NotaResult::InvalidArg)?;
+            note["start"] = json!(start + lead);
+        }
+        clip["startBeat"] = json!(begin);
+    }
+    let loop_end = take
+        .loop_window
+        .map(|window| take.beat_after_frames(window.beat, window.frames));
+    let control_end = |pass| {
+        if pass < take.pass {
+            loop_end.unwrap_or(stop_beat)
+        } else {
+            stop_beat
+        }
+    };
+    let end = lane
+        .notes
+        .iter()
+        .map(|note| note.end)
+        .chain(
+            lane.controllers
+                .iter()
+                .map(|control| control_end(control.pass)),
+        )
+        .fold(begin, f64::max);
+    let authored_length = clip["lengthBeats"].as_f64().unwrap_or(0.0) + lead;
+    clip["lengthBeats"] = json!(authored_length.max(end - begin));
+    let notes = array(&mut clip["notes"])?;
+    for note in &lane.notes {
+        if note.end > note.on.start_beat {
+            notes.push(
+                json!({"pitch":note.on.pitch,"start":note.on.start_beat-begin,
+                "length":note.end-note.on.start_beat,"velocity":note.on.velocity}),
+            );
+        }
+    }
+    super::controller::fold(
+        clip,
+        lane.controllers.iter().copied().map(|mut control| {
+            control.beat -= begin;
+            control
+        }),
+        |pass| control_end(pass) - begin,
+    )?;
+    Ok(PublishedMidi {
+        track: lane.track,
+        clip: index,
+        before: original,
+        after: clip.clone(),
+    })
+}
+
+fn remove_preview(
+    manifest: &mut Value,
+    track: usize,
+    published: &PublishedMidi,
+) -> Result<(), NotaResult> {
+    let clips = array(&mut manifest["tracks"][track]["midiClips"])?;
+    let index = if clips.get(published.clip) == Some(&published.after) {
+        published.clip
+    } else {
+        let mut matches = clips
+            .iter()
+            .enumerate()
+            .filter(|(_, clip)| **clip == published.after);
+        let (index, _) = matches.next().ok_or(NotaResult::InvalidArg)?;
+        if matches.next().is_some() {
+            return Err(NotaResult::InvalidArg);
+        }
+        index
+    };
+    if let Some(before) = &published.before {
+        clips[index] = before.clone();
+    } else {
+        clips.remove(index);
+    }
+    Ok(())
+}
+
+pub(super) fn unpublish_midi(engine: &mut Engine, take: &mut Take) -> Result<(), NotaResult> {
+    if take.published_midi.is_empty() {
+        return Ok(());
+    }
+    let present = take
+        .published_midi
+        .iter()
+        .filter_map(|published| Some((engine.track_index(published.track)?, published)))
+        .collect::<Vec<_>>();
+    engine.edit_live_manifest(|manifest| {
+        for (index, published) in present {
+            remove_preview(manifest, index, published)?;
+        }
+        Ok(())
+    })?;
+    take.published_midi.clear();
+    Ok(())
+}
+
+pub(super) fn publish_midi(engine: &mut Engine, take: &mut Take) -> Result<(), NotaResult> {
+    if !take.slots.is_empty() || !take.midi.iter().any(|lane| !lane.notes.is_empty()) {
+        return unpublish_midi(engine, take);
+    }
+    let present = take
+        .published_midi
+        .iter()
+        .filter_map(|published| Some((engine.track_index(published.track)?, published)))
+        .collect::<Vec<_>>();
+    let lanes = take
+        .midi
+        .iter()
+        .filter(|lane| !lane.notes.is_empty())
+        .filter_map(|lane| Some((engine.track_index(lane.track)?, lane)))
+        .collect::<Vec<_>>();
+    let stop_beat = crate::transport::record_position(engine);
+    let previews = engine.edit_live_manifest(|manifest| {
+        for (index, published) in present {
+            remove_preview(manifest, index, published)?;
+        }
+        lanes
+            .into_iter()
+            .map(|(index, lane)| {
+                let clips = array(&mut manifest["tracks"][index]["midiClips"])?;
+                place_midi_lane(clips, take, lane, stop_beat)
+            })
+            .collect()
+    })?;
+    take.published_midi = previews;
     Ok(())
 }
 

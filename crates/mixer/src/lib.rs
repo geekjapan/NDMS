@@ -77,6 +77,7 @@ pub struct Mixer {
     master_law: PanLaw,
     master_block: Option<(usize, usize)>,
     last_beat: f64,
+    has_processed: bool,
 }
 
 /// Post-fader track audio or the address of a prepared instrument part tap.
@@ -173,6 +174,7 @@ impl Mixer {
             master_block: None,
 
             last_beat: 0.0,
+            has_processed: false,
             graph,
             fade: None,
             inserts,
@@ -437,6 +439,7 @@ impl Mixer {
                 self.master_block = Some((elapsed + main_len, callback_len));
             }
             self.last_beat = self.beats[(main_len - 1) % max_block];
+            self.has_processed = true;
         }
     }
 
@@ -445,6 +448,43 @@ impl Mixer {
             graph::Operation::Fader(fader) => fader.controls_at(self.last_beat),
             _ => unreachable!("prepared master fader"),
         }
+    }
+
+    pub fn has_automation(&self) -> bool {
+        self.graph.automated
+    }
+
+    pub fn track_controls(&self, track: usize) -> Option<[f32; 2]> {
+        if !self.has_processed || !self.graph.automated {
+            return None;
+        }
+        self.graph
+            .stages
+            .iter()
+            .find_map(|stage| match &stage.operation {
+                graph::Operation::Fader(fader) if fader.id == Some(NodeId::Track(track)) => {
+                    Some(fader.controls_at(self.last_beat))
+                }
+                _ => None,
+            })
+    }
+
+    pub fn automated_effect_parameter(&self, effect: EffectId, param: usize) -> Option<f32> {
+        if !self.has_processed || !self.graph.automated {
+            return None;
+        }
+        self.graph
+            .stages
+            .iter()
+            .rev()
+            .find_map(|stage| match &stage.operation {
+                graph::Operation::Effect { id, lanes } if *id == effect => lanes
+                    .iter()
+                    .rev()
+                    .find(|lane| lane.parameter() == Parameter::Builtin(param))
+                    .map(|lane| lane.curve.value_at(self.last_beat)),
+                _ => None,
+            })
     }
 
     pub fn pan_law(&self) -> PanLaw {

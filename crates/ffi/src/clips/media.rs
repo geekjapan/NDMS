@@ -152,7 +152,7 @@ pub unsafe extern "C" fn nota_track_get_audio_clip_info(
             source_offset_frames: field(clip, "sourceOffsetFrames", 0.0),
             length_frames: clip["lengthFrames"].as_i64().unwrap_or(0),
             gain: field(clip, "gain", 1.0) as f32,
-            sample_id: sample.id,
+            sample_id: e.clip_sample_id(clip, sample),
             pitch_semitones: field(clip, "pitchSemitones", 0.0) as f32,
             warp_enabled: (clip["warpEnabled"].as_i64().unwrap_or(0) != 0) as i32,
             warp_mode: clip["warpMode"].as_i64().unwrap_or(3) as i32,
@@ -307,3 +307,41 @@ const _: () = {
         assert!(offset_of!(SampleInfo, sample_rate) == 16);
     }
 };
+
+#[cfg(test)]
+#[test]
+fn clip_sample_instances_are_unique_and_survive_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.wav");
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.125, -0.25]; 256],
+    }
+    .write_wav(&path)
+    .unwrap();
+
+    let sample = |engine: &Engine, index: usize| {
+        let clip = &engine.document().manifest()["tracks"][0][AUDIO][index];
+        let source = source_sample(engine, clip).unwrap();
+        engine.clip_sample_id(clip, source)
+    };
+    let mut first = Engine::new();
+    let track = first.add_track().unwrap();
+    assert_eq!(first.add_audio(track, &path, 0.0), Some(0));
+    assert_eq!(first.add_audio(track, &path, 1.0), Some(1));
+    let (original, alias) = (sample(&first, 0), sample(&first, 1));
+    assert_ne!(original, alias);
+    assert_eq!(
+        first.sample(original).unwrap().pcm(0..256).unwrap(),
+        first.sample(alias).unwrap().pcm(0..256).unwrap()
+    );
+    first.undo().unwrap();
+    first.redo().unwrap();
+    assert_eq!(sample(&first, 1), alias);
+
+    let mut second = Engine::new();
+    let track = second.add_track().unwrap();
+    assert_eq!(second.add_audio(track, &path, 0.0), Some(0));
+    assert!(![original, alias].contains(&sample(&second, 0)));
+    assert!(second.sample(alias).is_none());
+}

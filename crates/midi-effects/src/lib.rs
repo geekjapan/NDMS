@@ -315,22 +315,6 @@ impl MidiChain {
                 devices.push(Device::new(Settings::manifest(effect)?));
             }
         }
-        if let Some(lanes) = track.get("automation") {
-            for lane in lanes
-                .as_array()
-                .ok_or(MidiEffectError::Field("automation"))?
-            {
-                if lane["target"].as_i64() == Some(4)
-                    && lane["points"]
-                        .as_array()
-                        .is_some_and(|points| !points.is_empty())
-                {
-                    return Err(MidiEffectError::Unsupported(
-                        "MIDI effect parameter automation",
-                    ));
-                }
-            }
-        }
         Self::new(devices, sample_rate, tempo)
     }
 
@@ -391,7 +375,16 @@ impl MidiChain {
 
     /// Conservative post-roll after the last input note-off. Pass an upper bound on
     /// authored note duration in beats. Arp Hold can keep playing until transport stops.
-    pub fn tail_frames(&self, mut max_note_beats: f64) -> Option<u64> {
+    pub fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
+        self.tail_frames_with_arp_rate(max_note_beats, None)
+    }
+
+    /// Include the slowest authored rate on an automated Arp.
+    pub fn tail_frames_with_arp_rate(
+        &self,
+        mut max_note_beats: f64,
+        minimum_rate: Option<f32>,
+    ) -> Option<u64> {
         if !max_note_beats.is_finite() || max_note_beats < 0.0 {
             return None;
         }
@@ -405,7 +398,15 @@ impl MidiChain {
             let p = &device.settings.params;
             let extra = match device.settings.kind {
                 MidiEffectKind::Arpeggiator => {
-                    let (tail, length) = arp::tail_beats(p, sample_rate, spb)?;
+                    let mut adjusted = [0.0; 127];
+                    let arp = if let Some(rate) = minimum_rate {
+                        adjusted.copy_from_slice(p);
+                        adjusted[0] = rate.min(p[0]);
+                        &adjusted[..]
+                    } else {
+                        p
+                    };
+                    let (tail, length) = arp::tail_beats(arp, sample_rate, spb)?;
                     max_note_beats = length;
                     tail * spb
                 }

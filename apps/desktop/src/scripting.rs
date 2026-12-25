@@ -162,6 +162,8 @@ impl Review {
             return Err(error.clone());
         }
         let host = ScriptHost::new(executable).map_err(|error| error.to_string())?;
+        #[cfg(target_os = "linux")]
+        host.verify_sandbox().map_err(|error| error.to_string())?;
         self.revoke();
         host.approve(self.bundle.fingerprint());
         self.approval = Some(host);

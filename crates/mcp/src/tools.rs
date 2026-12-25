@@ -100,6 +100,7 @@ pub(crate) enum Access {
     HostChange,
     HostDestroy,
     DownloadCatalog,
+    SampleInstrumentInfo,
     Transport,
     Change,
     Destroy,
@@ -189,7 +190,7 @@ impl Tool {
             "name": self.name, "description": self.description,
             "inputSchema": {"type": "object", "properties": fields.collect::<serde_json::Map<_, _>>(),
                 "required": required, "additionalProperties": false},
-            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog),
+            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog | Access::SampleInstrumentInfo),
                 "destructiveHint": matches!(self.access, Access::Destroy | Access::HostDestroy)}
         })
     }
@@ -416,6 +417,12 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("get_track_input", ["mixer"], AudioInputs, "Read a track's saved hardware input and its availability.", "trackId":"integer"),
     tool!(
+        "get_theme_catalogue",
+        ["settings"],
+        Reference,
+        "Read the theme colour tokens, radius steps, allowed ranges and format versions."
+    ),
+    tool!(
         "get_engine_info",
         ["settings"],
         Diagnostics,
@@ -492,6 +499,13 @@ static TOOLS: &[Tool] = &[
     tool!("set_rhythm_macro", ["instruments"], Change, "Rename a Rhythm macro or set its normalized value and mapped targets.", "trackId":"integer","macro":"integer","value":"number?","name":"string?"),
     tool!("map_rhythm_macro", ["instruments"], Change, "Add a mapping from a Rhythm macro to a voice, kit or insert effect parameter.", "trackId":"integer","macro":"integer","voice":"string","param":"string","device":"integer?","rangeMin":"number?","rangeMax":"number?"),
     tool!("unmap_rhythm_macro", ["instruments"], Change, "Remove a Rhythm macro mapping by index or clear all mappings of one macro.", "trackId":"integer","index":"integer?","macro":"integer?"),
+    tool!("get_sampler_info", ["instruments"], SampleInstrumentInfo, "Read saved Sampler sample metadata explicitly shared by the project owner.", "trackId":"integer"),
+    tool!("get_grain_info", ["instruments"], SampleInstrumentInfo, "Read saved Grain sample metadata explicitly shared by the project owner.", "trackId":"integer"),
+    tool!("add_sampler_track", ["instruments"], HostChange, "Request owner approval to add a Sampler using an approved sample reference from search_samples.", "path":"string","rootNote":"integer?","detectRoot":"boolean?"),
+    tool!("load_sampler_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Sampler track.", "trackId":"integer","path":"string","rootNote":"integer?","detectRoot":"boolean?"),
+    tool!("add_grain_track", ["instruments"], HostChange, "Request owner approval to add a Grain instrument using an approved sample reference from search_samples.", "path":"string","rootNote":"integer?","detectRoot":"boolean?"),
+    tool!("load_grain_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Grain track.", "trackId":"integer","path":"string","rootNote":"integer?","detectRoot":"boolean?"),
+    tool!("load_chain_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Sampler in a rack chain.", "trackId":"integer","chain":"integer","path":"string","rootNote":"integer?"),
     tool!("set_sampler_root", ["instruments"], Change, "Set the MIDI root note of a Sampler instrument.", "trackId":"integer","rootNote":"integer"),
     tool!("set_grain_root", ["instruments"], Change, "Set the MIDI root note of a Grain instrument.", "trackId":"integer","rootNote":"integer"),
     tool!("get_twin_pattern", ["instruments"], Read, "Read a Twin pattern (1–8), including text rows and saved motion lanes.", "trackId":"integer","pattern":"integer?"),
@@ -1190,7 +1204,7 @@ struct EditInput {
     arguments: Value,
 }
 
-fn session_error(error: SessionError) -> String {
+pub(crate) fn session_error(error: SessionError) -> String {
     match error {
         SessionError::Project(_) => "Project validation rejected the edit".into(),
         _ => error.to_string(),
@@ -1220,6 +1234,11 @@ pub(crate) fn read_resource(uri: &str) -> Option<Value> {
 }
 
 pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
+    if name == "get_theme_catalogue" {
+        // Nota DAW ea4778c2, ThemeAccess.Catalogue. Copyright 2026 Nota DAW contributors, AGPL-3.0-only.
+        return serde_json::from_str(include_str!("../resources/theme-catalogue.json"))
+            .map_err(|_| "The bundled theme catalogue is invalid".into());
+    }
     if name == "list_dsp_library" {
         return Ok(json!(ndms_custom::intrinsics::all().iter().filter(|intrinsic| intrinsic.is_supported()).map(|intrinsic| {
             let args = intrinsic.args.iter().map(|arg| match arg.default {

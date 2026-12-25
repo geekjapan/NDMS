@@ -88,6 +88,36 @@ fn owner<R: Send>(
 }
 
 #[test]
+fn static_theme_catalogue_requires_only_the_settings_toolset() {
+    let settings = McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
+    let client = Client(settings.local_addr());
+    let catalogue = result(&client.tool("get_theme_catalogue", json!({}), None));
+    let tokens = catalogue["tokens"].as_array().unwrap();
+    assert_eq!(tokens.len(), 122);
+    assert_eq!(tokens[0]["name"], "SurfaceAbyss");
+    assert_eq!(tokens[121]["name"], "ShadowModal");
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|token| token["translucent"] == true)
+            .count(),
+        8
+    );
+    assert_eq!(
+        catalogue["ranges"],
+        json!({"scale":[0,2],"step":[0,24],"fontFamilyLength":[1,100]})
+    );
+    assert_eq!(
+        catalogue["radiusSteps"][4],
+        json!({"name":"valueBar","design":4})
+    );
+    assert_eq!(catalogue["formatVersions"], json!([1, 2, 3]));
+    let core = McpServer::start_with_toolsets(0, Toolsets::parse("core").unwrap()).unwrap();
+    let rejected = Client(core.local_addr()).tool("get_theme_catalogue", json!({}), None);
+    assert!(rejected["error"].is_object());
+}
+
+#[test]
 fn client_edits_atomically_and_refuses_old_revisions() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     session
@@ -2980,4 +3010,251 @@ fn rhythm_effects_use_stock_metadata_and_transactional_history() {
                 .is_empty()
         );
     });
+}
+
+#[test]
+fn sample_token_requests_refuse_unpublished_sources_and_revoked_commits() {
+    use std::sync::Arc;
+
+    use ndms_mcp::{
+        ApprovedSample, ApprovedSampleCatalog, HostAction, HostRequestError, SampleKind,
+        TempoSource,
+    };
+    use ndms_project::PreparedAudio;
+    use ndms_session::{PreparedSampleTarget, SampleInstrumentKind, TrackId};
+
+    let assert_denied = |reply: &Value| {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["content"][0]["text"],
+            "Sample instrument metadata is not approved for this target"
+        );
+    };
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("instruments,library").unwrap()).unwrap();
+    let mut offers = Vec::new();
+    let reference = "ndms-sample:fixture";
+    let approved = ["ndms-sample:fixture".to_string()];
+    let catalog = || {
+        ApprovedSampleCatalog::new(
+            vec![ApprovedSample {
+                id: "fixture".into(),
+                name: "Sample 1".into(),
+                kind: SampleKind::Unknown,
+                bpm: 0.,
+                key: None,
+                duration_sec: 0.01,
+                bpm_source: TempoSource::Unknown,
+                timbre: None,
+            }],
+            0,
+        )
+        .unwrap()
+    };
+    let asset = PreparedAudio::stage(
+        Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.1; 2]; 480],
+        }),
+        1,
+    )
+    .unwrap();
+    session
+        .assign_prepared_sample(
+            session.stamp(),
+            PreparedSampleTarget::NewTrack {
+                kind: SampleInstrumentKind::Sampler,
+                name: "Unreviewed source".into(),
+            },
+            asset.clone(),
+            60,
+            "Sample 1",
+        )
+        .unwrap();
+    let mut manifest = session.document().manifest().clone();
+    let mut forged = manifest["tracks"][0].clone();
+    forged["name"] = json!("Copied receipt");
+    manifest["tracks"].as_array_mut().unwrap().push(forged);
+    session.replace(session.document().with_manifest(manifest).unwrap());
+    let source = session.track_id(0).unwrap();
+    let duplicate = session.track_id(1).unwrap();
+
+    server.set_sample_catalog(Some(catalog())).unwrap();
+    assert!(
+        server
+            .set_sample_load_publication(
+                session.stamp(),
+                true,
+                &["ndms-sample:unauthorized".into()],
+            )
+            .is_err()
+    );
+    server
+        .set_sample_load_publication(session.stamp(), true, &approved)
+        .unwrap();
+    server.poll(&mut session);
+    let client = Client(server.local_addr());
+    let before = session.stamp();
+    thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            let denied = client.tool(
+                "add_sampler_track",
+                json!({"path":"/private/sample.wav"}),
+                None,
+            );
+            assert_eq!(denied["result"]["isError"], true);
+            let revoked = client.tool("add_sampler_track", json!({"path":reference}), None);
+            assert_eq!(revoked["result"]["isError"], true);
+        });
+        let limit = Instant::now() + TIMEOUT;
+        while offers.is_empty() && Instant::now() < limit {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, request| offers.push(request),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(offers.len(), 1);
+        let request = offers.pop().unwrap();
+        assert!(
+            matches!(request.action(), HostAction::SampleLoad(load) if load.reference == reference)
+        );
+        let prepared = request
+            .prepare_sample_load(&session, None)
+            .unwrap()
+            .prepare(asset.clone())
+            .unwrap();
+        server.set_sample_catalog(None).unwrap();
+        assert_eq!(
+            prepared.commit(&mut session),
+            Err(HostRequestError::Disconnected)
+        );
+        call.join().unwrap();
+    });
+    assert_eq!(session.stamp(), before);
+
+    server.set_sample_catalog(Some(catalog())).unwrap();
+    server
+        .set_sample_load_publication(session.stamp(), true, &approved)
+        .unwrap();
+    let track = thread::scope(|scope| {
+        let call = scope
+            .spawn(|| result(&client.tool("add_sampler_track", json!({"path":reference}), None)));
+        let limit = Instant::now() + TIMEOUT;
+        while !call.is_finished() && Instant::now() < limit {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    request
+                        .commit_sample_load(session, asset.clone(), None)
+                        .unwrap();
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        call.join().unwrap()
+    });
+    owner(&mut server, &mut session, |client| {
+        let info = result(&client.tool("get_sampler_info", json!({"trackId":track}), None));
+        assert_eq!(info["frames"], 480);
+        assert_eq!(info["name"], "Sample 1");
+        for unauthorized in [json!(source), json!(duplicate), json!(0)] {
+            assert_denied(&client.tool("get_sampler_info", json!({"trackId":unauthorized}), None));
+        }
+        assert_denied(&client.tool("get_grain_info", json!({"trackId":track}), None));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_denied(&client.tool("get_sampler_info", json!({"trackId":track}), None));
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        assert_eq!(
+            result(&client.tool("get_sampler_info", json!({"trackId":track}), None)),
+            info
+        );
+    });
+    let track_id: TrackId = serde_json::from_value(track.clone()).unwrap();
+    let same_audio_other_backing = PreparedAudio::stage(
+        Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.1; 2]; 480],
+        }),
+        1,
+    )
+    .unwrap();
+    session
+        .assign_prepared_sample(
+            session.stamp(),
+            PreparedSampleTarget::Instrument {
+                track: track_id,
+                kind: SampleInstrumentKind::Sampler,
+            },
+            same_audio_other_backing,
+            60,
+            "Sample 1",
+        )
+        .unwrap();
+    owner(&mut server, &mut session, |client| {
+        assert_denied(&client.tool("get_sampler_info", json!({"trackId":track}), None));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(
+            result(&client.tool("get_sampler_info", json!({"trackId":track}), None))["frames"],
+            480
+        );
+    });
+    let mut replacement = ProjectSession::new(session.document().clone());
+    let replacement_track = replacement.track_id(2).unwrap();
+    assert_ne!(replacement.stamp().generation, session.stamp().generation);
+    server
+        .set_sample_load_publication(replacement.stamp(), true, &approved)
+        .unwrap();
+    owner(&mut server, &mut replacement, |client| {
+        assert_denied(&client.tool(
+            "get_sampler_info",
+            json!({"trackId":replacement_track}),
+            None,
+        ));
+    });
+    session = replacement;
+
+    server
+        .set_sample_load_publication(session.stamp(), true, &[])
+        .unwrap();
+    owner(&mut server, &mut session, |client| {
+        let revoked = client.tool(
+            "get_sampler_info",
+            json!({"trackId":replacement_track}),
+            None,
+        );
+        assert_eq!(revoked["result"]["isError"], true);
+    });
+    server
+        .set_sample_load_publication(session.stamp(), true, &approved)
+        .unwrap();
+    session.replace(ProjectDocument::new());
+    server.poll(&mut session);
+    let listing = client.request("tools/list", json!({}));
+    assert!(
+        !listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| {
+                matches!(
+                    tool["name"].as_str(),
+                    Some("add_sampler_track" | "get_sampler_info")
+                )
+            })
+    );
+    assert!(
+        session.document().manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }

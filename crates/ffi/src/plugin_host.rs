@@ -12,7 +12,7 @@ use std::sync::{LazyLock, Mutex};
 use crate::guarded;
 
 mod catalog;
-mod device;
+pub(crate) mod device;
 mod parameter;
 #[cfg(unix)]
 pub(crate) mod rack_editor;

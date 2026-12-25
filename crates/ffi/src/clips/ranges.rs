@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
-use super::arrangement::{clip_end, move_automation, overwrite, slice_clip};
+use super::arrangement::{clip_end, overwrite, place_clip, slice_clip};
 use super::{AUDIO, ClipAddress, INVALID, field, items, kind, valid_slice};
 
 const EPS: f64 = 1e-6;
@@ -252,12 +252,12 @@ pub unsafe extern "C" fn nota_clips_duplicate_range(
         let result = (|| {
             let ids = unsafe { slice::from_raw_parts(ids, count as usize) };
             let mut updates = Vec::new();
-            let mut automation = Vec::new();
             for track in selected_tracks(e, ids) {
                 let row = &e.document().manifest()["tracks"][track];
                 let Ok(kind) = kind(row) else { continue };
                 let clips = items(&row[kind]);
                 let mut slices = Vec::new();
+                let mut span_changed = false;
                 for clip in clips {
                     let from = field(clip, "startBeat", 0.0).max(start);
                     let to = clip_end(e, kind, clip).ok_or(INVALID)?.min(end);
@@ -266,15 +266,25 @@ pub unsafe extern "C" fn nota_clips_duplicate_range(
                     }
                     let mut piece = slice_clip(e, kind, clip, from, to)?;
                     let destination = from + duration;
-                    piece["startBeat"] = json!(destination);
+                    let source_end = clip_end(e, kind, &piece).ok_or(INVALID)?;
+                    let source_span = source_end - field(&piece, "startBeat", 0.0);
+                    place_clip(&mut piece, destination);
                     piece.as_object_mut().ok_or(INVALID)?.remove("clipSourceId");
                     let destination_end = clip_end(e, kind, &piece).ok_or(INVALID)?;
-                    slices.push(piece);
-                    automation.push((track, from, to, destination, destination_end));
+                    span_changed |= (destination_end - destination - source_span).abs() > EPS;
+                    slices.push((piece, destination, destination_end));
                 }
                 if !slices.is_empty() {
-                    let mut next = overwrite(e, kind, clips, end, next_end)?;
-                    next.extend(slices);
+                    let mut next = if span_changed {
+                        let mut landing = clips.to_vec();
+                        for &(_, start, end) in &slices {
+                            landing = overwrite(e, kind, &landing, start, end)?;
+                        }
+                        landing
+                    } else {
+                        overwrite(e, kind, clips, end, next_end)?
+                    };
+                    next.extend(slices.into_iter().map(|(clip, _, _)| clip));
                     updates.push((track, kind, next));
                 }
             }
@@ -284,9 +294,6 @@ pub unsafe extern "C" fn nota_clips_duplicate_range(
             e.edit_manifest(|m| {
                 for (track, kind, next) in updates {
                     m["tracks"][track][kind] = Value::Array(next);
-                }
-                for (track, from, to, start, end) in automation {
-                    move_automation(m, track, track, from, to, start, end, true)?;
                 }
                 Ok(duration)
             })

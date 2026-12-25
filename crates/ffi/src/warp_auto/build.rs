@@ -461,21 +461,28 @@ fn schedule_clip(
     id: WarpClipId,
     provider: &mut Provider,
 ) -> Result<(), NotaResult> {
-    if metadata["warpEnabled"].as_i64().unwrap_or(0) == 0 {
+    if !crate::transport::placement::warped(metadata) {
         return Ok(());
     }
-    let path = engine
-        .document()
-        .resolve_sample(metadata["sample"].as_str().ok_or(NotaResult::InvalidArg)?)
-        .map_err(|_| NotaResult::InvalidArg)?;
-    let sample = engine.sample_by_path(&path).ok_or(NotaResult::InvalidArg)?;
-    let SampleStorage::Memory(audio) = &sample.storage else {
-        return Err(NotaResult::InvalidArg);
-    };
+    let reference = metadata["sample"].as_str().ok_or(NotaResult::InvalidArg)?;
+    let doc = engine.document();
+    let (path, audio, channels) =
+        if let Some((pcm, channels)) = doc.resident_sample(Path::new(reference)) {
+            (PathBuf::from(reference), pcm, channels)
+        } else {
+            let path = doc
+                .resolve_sample(reference)
+                .map_err(|_| NotaResult::InvalidArg)?;
+            let sample = engine.sample_by_path(&path).ok_or(NotaResult::InvalidArg)?;
+            let SampleStorage::Memory(audio) = &sample.storage else {
+                return Err(NotaResult::InvalidArg);
+            };
+            (path, audio, sample.channels)
+        };
     Clip::prepare_with_warp(
         metadata,
         Arc::clone(audio),
-        sample.channels,
+        channels,
         rate,
         clock,
         true,
@@ -483,6 +490,42 @@ fn schedule_clip(
     )
     .map(|_| ())
     .map_err(|_| NotaResult::InvalidArg)
+}
+
+#[test]
+fn deferred_build_can_finish_after_the_resident_source_was_unlinked() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tone.wav");
+    ndms_media::Audio {
+        frames: vec![[0.25, 0.25]; 22_050],
+        sample_rate: 44_100,
+    }
+    .write_wav(&path)
+    .unwrap();
+    let mut engine = Engine::new();
+    let track = engine.add_track().unwrap();
+    assert_eq!(engine.add_audio(track, &path, 0.), Some(0));
+    engine
+        .edit_manifest(|doc| {
+            let clip = &mut doc["tracks"][0]["audioClips"][0];
+            clip["warpEnabled"] = Value::from(1);
+            clip["warpBeats"] = Value::from(2.0);
+            clip["warpMode"] = Value::from(0);
+            clip["warpMarkers"] = serde_json::json!([{"src":0,"beat":0},{"src":22050,"beat":2}]);
+            Ok(())
+        })
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    engine.warp_build.set_deferred(true);
+    let rate = schedule(&engine).unwrap();
+    let mut remaining = engine.warp_build.remaining(rate);
+    assert!(remaining > 0);
+    while remaining > 0 {
+        schedule(&engine).unwrap();
+        let next = engine.warp_build.step(rate, CHUNK as i32).unwrap();
+        assert!(next < remaining);
+        remaining = next;
+    }
 }
 
 #[unsafe(no_mangle)]

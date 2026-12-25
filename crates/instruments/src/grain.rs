@@ -222,10 +222,10 @@ impl Grain {
             .clamp(0, 127) as i32;
         let audio =
             match optional(sampler, "sample", Value::as_str)?.filter(|path| !path.is_empty()) {
-                Some(path) => Audio::read(&doc.resolve_sample(path)?)?,
-                None => default_sample(sample_rate)?,
+                Some(path) => crate::sample_audio(doc, path)?,
+                None => Arc::new(default_sample(sample_rate)?),
             };
-        Self::from_audio(params, sample_rate, Arc::new(audio), root)
+        Self::from_audio(params, sample_rate, audio, root)
     }
 
     pub(crate) fn prepare_sample(

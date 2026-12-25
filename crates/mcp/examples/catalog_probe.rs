@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ndms_mcp::{
-    ApprovedDeviceSource, ApprovedModelInventory, ApprovedSampleCatalog, AssetStatus,
-    AudioInputView, CpuLoad, CustomDeviceStatus, DownloadCatalog, DownloadEntry, DownloadSource,
-    EngineDiagnosticsView, HostRequestError, McpServer, MeterLevels, MeterView, SessionActionKind,
-    SessionRuntimeView, Toolsets, TransportView, UserTool,
+    ApprovedDeviceSource, ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog,
+    AssetStatus, AudioInputView, CpuLoad, CustomDeviceStatus, DownloadCatalog, DownloadEntry,
+    DownloadSource, EngineDiagnosticsView, HostRequestError, McpServer, MeterLevels, MeterView,
+    SessionActionKind, SessionRuntimeView, Toolsets, TransportView, UserTool,
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{DeviceKind, ProjectSession};
@@ -133,7 +133,27 @@ fn publish(
         }])?;
     }
     if server.has_toolset("library") {
-        server.set_sample_catalog(Some(ApprovedSampleCatalog::new(vec![], 0)?))?;
+        server.set_sample_catalog(Some(ApprovedSampleCatalog::new(
+            vec![ApprovedSample {
+                id: "inventory-audio".into(),
+                name: "Sample 1".into(),
+                kind: ndms_mcp::SampleKind::Unknown,
+                bpm: 0.,
+                key: None,
+                duration_sec: 1.,
+                bpm_source: ndms_mcp::TempoSource::Unknown,
+                timbre: None,
+            }],
+            0,
+        )?))?;
+    }
+    if server.has_toolset("instruments") {
+        let references = if server.has_toolset("library") {
+            vec!["ndms-sample:inventory-audio".into()]
+        } else {
+            Vec::new()
+        };
+        server.set_sample_load_publication(session.stamp(), true, &references)?;
     }
     if cfg!(feature = "local-models") && server.has_toolset("ai") {
         match server.set_model_inventory(Some(ApprovedModelInventory {

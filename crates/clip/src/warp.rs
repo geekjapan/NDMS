@@ -15,7 +15,9 @@ use ndms_media::Audio;
 use serde_json::Value;
 
 use crate::{
-    ClipError, ClipTempo, finite, interpolate, invalid, list, sample_value, setting,
+    ClipError, ClipTempo, finite, interpolate, invalid, list,
+    retained::RetainedWarpSource,
+    sample_value, setting,
     stretch::{self, Mode},
     validate_frame,
 };
@@ -297,7 +299,12 @@ impl WarpCache {
 impl WarpPlayback {
     pub(crate) fn prepare(
         clip: &Value,
-        timing: (&ClipTempo, f64, Option<Range<f64>>),
+        timing: (
+            &ClipTempo,
+            f64,
+            Option<Range<f64>>,
+            Option<RetainedWarpSource>,
+        ),
         sample_rate: u32,
         source_region: Range<f64>,
         source: (&Arc<Audio>, u16),
@@ -305,7 +312,7 @@ impl WarpPlayback {
         deferred: Option<&mut dyn FnMut(WarpRequest) -> Result<Option<WarpCache>, ClipError>>,
     ) -> Result<(Self, Range<u64>, f64), ClipError> {
         let (audio, channels) = source;
-        let (tempo, start_beat, retained) = timing;
+        let (tempo, start_beat, retained, retained_source) = timing;
         let mode = match setting::<i32>(clip, "warpMode", 0)? {
             0 => Some(Mode::Beats),
             1 => Some(Mode::Tones),
@@ -331,24 +338,40 @@ impl WarpPlayback {
         };
         let length_beats = to - from;
         let rate = f64::from(sample_rate);
-        let origin = tempo.seconds_at(start_beat);
-        let end_seconds = tempo.seconds_at(start_beat + length_beats);
-        let (start_seconds, timeline_end) =
-            retained.map_or((origin, end_seconds), |range| (range.start, range.end));
+        // A retained slice reads a subrange of the original cache, including its frame phase.
+        let retained_source = retained_source
+            .filter(|source| source.from <= from && source.to >= to && source.to <= total);
+        let source = retained_source.unwrap_or_else(|| RetainedWarpSource {
+            beat: start_beat,
+            seconds: tempo.seconds_at(start_beat),
+            from,
+            to,
+        });
+        let source_end = tempo.seconds_at(source.beat + source.to - source.from);
+        let (start_seconds, timeline_end) = retained
+            .map_or((source.seconds, source_end), |range| {
+                (range.start, range.end)
+            });
         let start = (start_seconds * rate).round();
         let end = (timeline_end * rate).round();
+        let cache_origin = retained_source.map_or(start_seconds, |source| source.seconds);
+        let source_start = (cache_origin * rate).round();
         validate_frame(start)?;
         validate_frame(end)?;
+        validate_frame(source_start)?;
+        if source_start > start {
+            return Err(invalid("retained warp starts before its source"));
+        }
         let samples_per_beat = tempo.flat_bpm().map(|bpm| rate * 60.0 / bpm);
         let cache_length = match samples_per_beat {
-            Some(spb) => (length_beats * spb).round(),
-            None => ((end_seconds - origin) * rate).round(),
+            Some(spb) => ((source.to - source.from) * spb).round(),
+            None => ((source_end - tempo.seconds_at(source.beat)) * rate).round(),
         };
         validate_frame(cache_length)?;
-        let end = (start + cache_length).min(end);
+        let end = (source_start + cache_length).min(end);
         let clock = if let Some(samples_per_beat) = samples_per_beat {
             WarpClock::Flat {
-                offset_frames: from * samples_per_beat,
+                offset_frames: source.from * samples_per_beat,
                 samples_per_beat,
                 reversed,
             }
@@ -356,14 +379,14 @@ impl WarpPlayback {
             WarpClock::Mapped {
                 tempo: tempo.clone(),
                 sample_rate: rate,
-                origin,
-                start_beat,
-                window: from..to,
+                origin: tempo.seconds_at(source.beat),
+                start_beat: source.beat,
+                window: source.from..source.to,
                 reversed,
             }
         };
         let plan = WarpPlan {
-            start_frame: start as i64,
+            start_frame: source_start as i64,
             cache_frames: cache_length as u64,
             clock,
             anchors: markers,

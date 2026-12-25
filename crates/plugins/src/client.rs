@@ -1,16 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    io::{self, Read, Write},
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(unix)]
+use std::{
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::{Child, Stdio},
 };
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Process as Child;
 
 use crate::{
     ApprovedBinary, AudioBlock, EditorInfo, EditorKeyEvent, MAX_EDITOR_KEYS, MidiEvent,
@@ -393,7 +403,12 @@ impl PluginHost {
 }
 
 struct Worker {
+    #[cfg(unix)]
     socket: UnixStream,
+    #[cfg(windows)]
+    socket: windows::Pipe,
+    #[cfg(windows)]
+    artifact_lock: Option<crate::approval::LaunchLock>,
     child: Child,
     timeout: Duration,
     _approval: Option<ApprovedBinary>,
@@ -411,8 +426,15 @@ impl Worker {
         timeout: Duration,
     ) -> Result<(Self, PathBuf), PluginError> {
         let executable = executable.canonicalize()?;
+        #[cfg(unix)]
         let path = approval.validate_for_launch()?.to_owned();
+        #[cfg(windows)]
+        let (path, artifact_lock) = approval.lock_for_launch()?;
         let mut worker = Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), timeout)?;
+        #[cfg(windows)]
+        {
+            worker.artifact_lock = Some(artifact_lock);
+        }
         worker._approval = Some(approval.clone());
         Ok((worker, path))
     }
@@ -421,23 +443,16 @@ impl Worker {
         if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
             return Err(PluginError::InvalidRequest("invalid worker timeout"));
         }
-        let (socket, worker_socket) = UnixStream::pair()?;
-        socket.set_nonblocking(true)?;
-        let stdin = Stdio::from(OwnedFd::from(worker_socket.try_clone()?));
-        let stdout = Stdio::from(OwnedFd::from(worker_socket));
-        let child = command
-            .env_clear()
-            .current_dir("/")
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(Stdio::null())
-            .spawn()?;
-        // Command retains owned descriptors for future spawns.
-        command.stdin(Stdio::null()).stdout(Stdio::null());
+        #[cfg(unix)]
+        let (socket, child) = launch_unix(command)?;
+        #[cfg(windows)]
+        let (socket, child) = windows::Pipe::launch(command)?;
         Ok(Self {
             socket,
             child,
             timeout,
+            #[cfg(windows)]
+            artifact_lock: None,
             _approval: None,
         })
     }
@@ -451,10 +466,14 @@ impl Worker {
         request: &Request,
         timeout: Duration,
     ) -> Result<Reply, PluginError> {
+        let deadline = Instant::now() + timeout.min(self.timeout);
+        #[cfg(unix)]
         let mut socket = DeadlineSocket {
             io: &mut self.socket,
-            deadline: Instant::now() + timeout.min(self.timeout),
+            deadline,
         };
+        #[cfg(windows)]
+        let mut socket = self.socket.deadline(deadline);
         let result = wire::write(&mut socket, request).and_then(|()| wire::read(&mut socket));
         match result {
             Ok(Some(Reply::Error(message))) => {
@@ -512,6 +531,8 @@ impl Worker {
     }
 
     fn terminate(&mut self) {
+        #[cfg(windows)]
+        self.socket.terminate();
         if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -525,11 +546,31 @@ impl Drop for Worker {
     }
 }
 
+#[cfg(unix)]
+fn launch_unix(command: &mut Command) -> io::Result<(UnixStream, Child)> {
+    let (socket, worker_socket) = UnixStream::pair()?;
+    socket.set_nonblocking(true)?;
+    let stdin = Stdio::from(OwnedFd::from(worker_socket.try_clone()?));
+    let stdout = Stdio::from(OwnedFd::from(worker_socket));
+    let child = command
+        .env_clear()
+        .current_dir("/")
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Command retains owned descriptors for future spawns.
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    Ok((socket, child))
+}
+
+#[cfg(unix)]
 struct DeadlineSocket<'a> {
     io: &'a mut UnixStream,
     deadline: Instant,
 }
 
+#[cfg(unix)]
 impl DeadlineSocket<'_> {
     fn remaining(&self) -> io::Result<Duration> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
@@ -563,6 +604,7 @@ impl DeadlineSocket<'_> {
     }
 }
 
+#[cfg(unix)]
 impl Read for DeadlineSocket<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         loop {
@@ -575,6 +617,7 @@ impl Read for DeadlineSocket<'_> {
     }
 }
 
+#[cfg(unix)]
 impl Write for DeadlineSocket<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         loop {
@@ -591,7 +634,7 @@ impl Write for DeadlineSocket<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

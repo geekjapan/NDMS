@@ -178,7 +178,11 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let sampler = object(instrument, "instrument")?
                 .entry("sampler")
                 .or_insert_with(|| json!({}));
-            object(sampler, "sampler")?.insert("sample".into(), json!(sample));
+            let sampler = object(sampler, "sampler")?;
+            if sampler.get("sample").and_then(Value::as_str) != Some(sample) {
+                sampler.remove("ndmsPreparedSample");
+                sampler.insert("sample".into(), json!(sample));
+            }
         }
         _ => unreachable!(),
     }
@@ -882,7 +886,7 @@ fn read_native_state(
     read_native_state_from(&edit.document, get(edit, pos))
 }
 
-fn read_native_state_from(
+pub(crate) fn read_native_state_from(
     document: &ndms_project::ProjectDocument,
     instrument: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {

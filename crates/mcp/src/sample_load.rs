@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+};
+
+use ndms_media::Audio;
+use ndms_project::PreparedAudio;
+use ndms_session::{
+    DeviceId, DeviceKind, EditPreview, PreparedSampleAssignment, PreparedSampleTarget,
+    ProjectSession, SampleInstrumentKind, Stamp, TrackId,
+};
+use serde_json::{Value, json};
+
+use crate::{HostAction, HostRequest, HostRequestError, protocol, tools};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleDestination {
+    NewTrack(SampleInstrumentKind),
+    Instrument {
+        track: TrackId,
+        kind: SampleInstrumentKind,
+    },
+    RackChain {
+        track: TrackId,
+        chain: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SampleLoadRequest {
+    pub reference: String,
+    pub display_name: String,
+    pub destination: SampleDestination,
+    pub root: u8,
+    pub detect_root: bool,
+}
+
+pub(crate) fn load_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "add_sampler_track"
+            | "load_sampler_sample"
+            | "add_grain_track"
+            | "load_grain_sample"
+            | "load_chain_sample"
+    )
+}
+
+pub(crate) fn parse(
+    name: &str,
+    args: &Value,
+    approved: &std::collections::BTreeMap<String, String>,
+) -> Result<SampleLoadRequest, String> {
+    let reference = args["path"]
+        .as_str()
+        .ok_or("Specify an approved sample reference")?;
+    let display_name = approved
+        .get(reference)
+        .ok_or("Unknown approved sample reference")?;
+    let kind = if matches!(name, "add_grain_track" | "load_grain_sample") {
+        SampleInstrumentKind::Grain
+    } else {
+        SampleInstrumentKind::Sampler
+    };
+    let destination = match name {
+        "add_sampler_track" | "add_grain_track" => SampleDestination::NewTrack(kind),
+        "load_sampler_sample" | "load_grain_sample" => SampleDestination::Instrument {
+            track: tools::track_id(args)?,
+            kind,
+        },
+        "load_chain_sample" => SampleDestination::RackChain {
+            track: tools::track_id(args)?,
+            chain: tools::index(args, "chain")?,
+        },
+        _ => return Err("Unknown sample assignment operation".into()),
+    };
+    let root = if args["rootNote"].is_null() {
+        60
+    } else {
+        args["rootNote"]
+            .as_u64()
+            .and_then(|note| u8::try_from(note).ok())
+            .filter(|note| *note <= 127)
+            .ok_or("rootNote must be a MIDI note (0..127)")?
+    };
+    Ok(SampleLoadRequest {
+        reference: reference.to_owned(),
+        display_name: display_name.clone(),
+        destination,
+        root,
+        detect_root: args["detectRoot"].as_bool().unwrap_or(false),
+    })
+}
+
+impl SampleLoadRequest {
+    fn target(&self, session: &ProjectSession) -> Result<PreparedSampleTarget, String> {
+        Ok(match self.destination {
+            SampleDestination::NewTrack(kind) => {
+                let name = match kind {
+                    SampleInstrumentKind::Sampler => "Sampler",
+                    SampleInstrumentKind::Grain => "Grain",
+                };
+                PreparedSampleTarget::NewTrack {
+                    kind,
+                    name: name.to_owned(),
+                }
+            }
+            SampleDestination::Instrument { track, kind } => {
+                PreparedSampleTarget::Instrument { track, kind }
+            }
+            SampleDestination::RackChain { track, chain } => PreparedSampleTarget::RackChain {
+                rack: session
+                    .device_id(track, DeviceKind::Instrument, 0)
+                    .ok_or("Unknown instrument rack")?,
+                chain,
+            },
+        })
+    }
+}
+
+/// Sealed work for the exact request whose sample the owner approved.
+pub struct SampleLoadWork {
+    work: PreparedSampleAssignment,
+    request: HostRequest,
+}
+
+/// A prepared edit that still needs the original request and project authorization to commit.
+pub struct PreparedSampleLoad {
+    preview: EditPreview,
+    track: TrackId,
+    request: HostRequest,
+    backing: SampleBacking,
+}
+
+#[derive(Clone)]
+struct SampleBacking {
+    path: PathBuf,
+    audio: Weak<Audio>,
+}
+
+impl SampleBacking {
+    fn from_asset(asset: &PreparedAudio) -> Self {
+        Self {
+            path: asset.path().to_path_buf(),
+            audio: Arc::downgrade(asset.audio()),
+        }
+    }
+
+    fn matches(&self, document: &ndms_project::ProjectDocument, path: &Path) -> bool {
+        self.path == path
+            && document
+                .prepared_audio(path)
+                .zip(self.audio.upgrade())
+                .is_some_and(|(asset, approved)| Arc::ptr_eq(asset.audio(), &approved))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SampleMetadataGrant {
+    pub(crate) reference: String,
+    kind: SampleInstrumentKind,
+    instrument: DeviceId,
+    backing: SampleBacking,
+}
+
+const METADATA_DENIED: &str = "Sample instrument metadata is not approved for this target";
+
+impl HostRequest {
+    pub fn prepare_sample_load(
+        self,
+        session: &ProjectSession,
+        detected_root: Option<u8>,
+    ) -> Result<SampleLoadWork, HostRequestError> {
+        let stamp = session.stamp();
+        let HostAction::SampleLoad(action) = &self.action else {
+            self.finish(Err(HostRequestError::Unavailable), stamp);
+            return Err(HostRequestError::Unavailable);
+        };
+        if stamp != self.stamp || self.is_cancelled() {
+            self.finish(Err(HostRequestError::Disconnected), stamp);
+            return Err(HostRequestError::Disconnected);
+        }
+        let target = action.target(session);
+        let root = detected_root
+            .filter(|note| *note < 128 && action.detect_root)
+            .unwrap_or(action.root);
+        let work = target.and_then(|target| {
+            session
+                .prepare_sample_assignment(stamp, target, root, &action.display_name)
+                .map_err(tools::session_error)
+        });
+        match work {
+            Ok(work) => Ok(SampleLoadWork {
+                work,
+                request: self,
+            }),
+            Err(error) => {
+                let _ = self.reply.send(protocol::tool_response(
+                    self.rpc_id,
+                    Err(error),
+                    Some(stamp),
+                ));
+                Err(HostRequestError::Failed)
+            }
+        }
+    }
+
+    /// Synchronous convenience for an owner without a UI loop.
+    pub fn commit_sample_load(
+        self,
+        session: &mut ProjectSession,
+        prepared: PreparedAudio,
+        detected_root: Option<u8>,
+    ) -> Result<Stamp, HostRequestError> {
+        self.prepare_sample_load(session, detected_root)?
+            .prepare(prepared)?
+            .commit(session)
+    }
+}
+
+impl SampleLoadWork {
+    pub fn is_cancelled(&self) -> bool {
+        self.request.is_cancelled()
+    }
+
+    pub fn reject(self, error: HostRequestError) {
+        let stamp = self.request.stamp;
+        self.request.finish(Err(error), stamp);
+    }
+
+    /// Build the isolated edit on the host worker using its private audio capability.
+    pub fn prepare(self, asset: PreparedAudio) -> Result<PreparedSampleLoad, HostRequestError> {
+        if self.is_cancelled() {
+            self.reject(HostRequestError::Disconnected);
+            return Err(HostRequestError::Disconnected);
+        }
+        let request = self.request;
+        let backing = SampleBacking::from_asset(&asset);
+        match self.work.prepare(asset) {
+            Ok((preview, track)) => Ok(PreparedSampleLoad {
+                preview,
+                track,
+                request,
+                backing,
+            }),
+            Err(error) => {
+                let _ = request.reply.send(protocol::tool_response(
+                    request.rpc_id,
+                    Err(tools::session_error(error)),
+                    Some(request.stamp),
+                ));
+                Err(HostRequestError::Failed)
+            }
+        }
+    }
+}
+
+impl PreparedSampleLoad {
+    pub fn reject(self, error: HostRequestError) {
+        let stamp = self.request.stamp;
+        self.request.finish(Err(error), stamp);
+    }
+
+    pub fn commit(self, session: &mut ProjectSession) -> Result<Stamp, HostRequestError> {
+        let request = self.request;
+        let HostAction::SampleLoad(action) = &request.action else {
+            unreachable!("only sample load requests can be prepared");
+        };
+        let stamp = session.stamp();
+        let mut published = request.publications.lock().expect("MCP catalog lock");
+        let mut owner_stamp = request.owner_stamp.lock().expect("MCP stamp lock");
+        if stamp != request.stamp
+            || request.reply.is_closed()
+            || published.host.version != request.version
+            || published.host.sample_generation != Some(stamp.generation)
+            || !published.host.enabled(request.tool)
+            || *owner_stamp != Some(stamp)
+        {
+            let _ = request.reply.send(protocol::tool_response(
+                request.rpc_id,
+                Err("The request is no longer active".into()),
+                Some(stamp),
+            ));
+            return Err(HostRequestError::Disconnected);
+        }
+        let metadata_kind = match action.destination {
+            SampleDestination::NewTrack(kind) | SampleDestination::Instrument { kind, .. } => {
+                Some(kind)
+            }
+            SampleDestination::RackChain { .. } => None,
+        };
+        if let Some(kind) = metadata_kind
+            && (!self
+                .backing
+                .matches(self.preview.document(), &self.backing.path)
+                || self
+                    .preview
+                    .sample_instrument_info(self.track, kind)
+                    .ok()
+                    .flatten()
+                    .is_none())
+        {
+            let _ = request.reply.send(protocol::tool_response(
+                request.rpc_id,
+                Err("The prepared sample did not produce a valid receipt".into()),
+                Some(stamp),
+            ));
+            return Err(HostRequestError::Failed);
+        }
+        let committed = session
+            .commit_preview(self.preview)
+            .map_err(tools::session_error);
+        let outcome = committed
+            .as_ref()
+            .map(|_| match action.destination {
+                SampleDestination::NewTrack(_) => json!(self.track),
+                _ => json!(true),
+            })
+            .map_err(Clone::clone);
+        if committed.is_ok()
+            && let Some(kind) = metadata_kind
+            && let Some(instrument) = session.device_id(self.track, DeviceKind::Instrument, 0)
+        {
+            let grants = Arc::make_mut(&mut published.host.sample_receipts)
+                .entry(self.track)
+                .or_default();
+            grants.retain(|grant| {
+                grant.backing.audio.strong_count() > 0
+                    && (grant.instrument != instrument || grant.backing.path != self.backing.path)
+            });
+            grants.push(SampleMetadataGrant {
+                reference: action.reference.clone(),
+                kind,
+                instrument,
+                backing: self.backing,
+            });
+        }
+        let new_stamp = session.stamp();
+        let _ = request.reply.send(protocol::tool_response(
+            request.rpc_id,
+            outcome,
+            Some(new_stamp),
+        ));
+        *owner_stamp = Some(new_stamp);
+        committed.map_err(|_| HostRequestError::Failed)
+    }
+}
+
+pub(crate) fn info(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+    published: &crate::host_request::HostPublications,
+) -> Result<Value, String> {
+    let denied = || METADATA_DENIED.to_owned();
+    if published.sample_generation != Some(session.stamp().generation) {
+        return Err(denied());
+    }
+    let track = tools::track_id(args).map_err(|_| denied())?;
+    let kind = if name == "get_sampler_info" {
+        SampleInstrumentKind::Sampler
+    } else {
+        SampleInstrumentKind::Grain
+    };
+    let grants = published.sample_receipts.get(&track).ok_or_else(denied)?;
+    if !grants
+        .iter()
+        .any(|grant| grant.kind == kind && published.sample_loads.contains_key(&grant.reference))
+    {
+        return Err(denied());
+    }
+
+    let instrument = session
+        .device_id(track, DeviceKind::Instrument, 0)
+        .ok_or_else(denied)?;
+    let index = session.track_index(track).ok_or_else(denied)?;
+    let document = session.document();
+    let reference = document.manifest()["tracks"][index]["instrument"]["sampler"]["sample"]
+        .as_str()
+        .map(Path::new)
+        .ok_or_else(denied)?;
+    let approved_name = grants
+        .iter()
+        .find_map(|grant| {
+            (grant.kind == kind
+                && grant.instrument == instrument
+                && grant.backing.matches(document, reference))
+            .then(|| published.sample_loads.get(&grant.reference))
+            .flatten()
+        })
+        .ok_or_else(denied)?;
+    let sample = session
+        .sample_instrument_info(track, kind)
+        .ok()
+        .flatten()
+        .filter(|sample| &sample.name == approved_name)
+        .ok_or_else(denied)?;
+    Ok(
+        json!({"hasSample":true,"sampleId":sample.sample_id,"rootNote":sample.root,
+        "loop":sample.loop_enabled,"channels":sample.channels,"frames":sample.frames,
+        "sampleRate":sample.sample_rate,"name":if name == "get_sampler_info" {sample.name} else {String::new()}}),
+    )
+}

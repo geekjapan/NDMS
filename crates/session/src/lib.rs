@@ -10,6 +10,8 @@ mod edit;
 mod hosted;
 mod identity;
 mod note_journal;
+mod prepared_sample;
+pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
 mod program_authoring;
 mod properties;
 mod rack_edit;
@@ -46,7 +48,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use identity::{Identities, next_id};
-use ndms_project::{NoteStarts, ProjectDocument, ProjectError};
+use ndms_project::{NoteStarts, PreparedAudio, ProjectDocument, ProjectError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -157,6 +159,43 @@ pub struct EditPreview {
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
+    prepared_sample: Option<PreparedAudio>,
+}
+
+/// An immutable sample assignment request to prepare on the import worker.
+#[derive(Debug)]
+pub struct PreparedSampleAssignment {
+    expected: Stamp,
+    snapshot: Snapshot,
+    target: PreparedSampleTarget,
+    root: u8,
+    published_name: String,
+}
+
+impl PreparedSampleAssignment {
+    /// Validate the staged WAV and build the complete, stamp-bound candidate.
+    pub fn prepare(self, asset: PreparedAudio) -> Result<(EditPreview, TrackId), SessionError> {
+        let mut track = None;
+        let mut preview = self.snapshot.build_preview(
+            self.expected,
+            |candidate| {
+                track = Some(prepared_sample::assign(
+                    candidate,
+                    self.target,
+                    asset.clone(),
+                    self.root,
+                    &self.published_name,
+                )?);
+                Ok(())
+            },
+            false,
+        )?;
+        preview.prepared_sample = Some(asset);
+        Ok((
+            preview,
+            track.expect("successful assignment has a destination track"),
+        ))
+    }
 }
 
 impl EditPreview {
@@ -193,6 +232,21 @@ impl EditPreview {
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
         read_rhythm(self.document(), track)
+    }
+
+    /// Returns the validated authoring receipt without opening audio files.
+    /// When reopened, format and content key are checked against the stored receipt.
+    pub fn sample_instrument_info(
+        &self,
+        track: TrackId,
+        kind: SampleInstrumentKind,
+    ) -> Result<Option<PreparedSampleInfo>, SessionError> {
+        let index = self
+            .snapshot
+            .ids
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        prepared_sample::info(self.document(), index, kind)
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
@@ -288,6 +342,63 @@ impl ProjectSession {
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
         read_rhythm(self.document(), track)
+    }
+
+    /// Returns the validated authoring receipt without opening audio files.
+    /// When reopened, format and content key are checked against the stored receipt.
+    pub fn sample_instrument_info(
+        &self,
+        track: TrackId,
+        kind: SampleInstrumentKind,
+    ) -> Result<Option<PreparedSampleInfo>, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        prepared_sample::info(self.document(), index, kind)
+    }
+
+    /// Capture the current revision for an off-thread sample assignment.
+    pub fn prepare_sample_assignment(
+        &self,
+        expected: Stamp,
+        target: PreparedSampleTarget,
+        root: u8,
+        published_name: &str,
+    ) -> Result<PreparedSampleAssignment, SessionError> {
+        self.check_stamp(expected)?;
+        Ok(PreparedSampleAssignment {
+            expected,
+            snapshot: self.current.clone(),
+            target,
+            root,
+            published_name: published_name.to_owned(),
+        })
+    }
+
+    /// Build a sample assignment synchronously. Use the worker request in UI callers.
+    pub fn preview_assign_prepared_sample(
+        &self,
+        expected: Stamp,
+        target: PreparedSampleTarget,
+        asset: PreparedAudio,
+        root: u8,
+        published_name: &str,
+    ) -> Result<(EditPreview, TrackId), SessionError> {
+        self.prepare_sample_assignment(expected, target, root, published_name)?
+            .prepare(asset)
+    }
+
+    pub fn assign_prepared_sample(
+        &mut self,
+        expected: Stamp,
+        target: PreparedSampleTarget,
+        asset: PreparedAudio,
+        root: u8,
+        published_name: &str,
+    ) -> Result<(Stamp, TrackId), SessionError> {
+        let (preview, track) =
+            self.preview_assign_prepared_sample(expected, target, asset, root, published_name)?;
+        Ok((self.commit_preview(preview)?, track))
     }
 
     pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
@@ -427,31 +538,7 @@ impl ProjectSession {
         change: impl FnOnce(&mut edit::Candidate<'_>) -> Result<(), SessionError>,
         empty: bool,
     ) -> Result<EditPreview, SessionError> {
-        let snapshot = if empty {
-            self.current.clone()
-        } else {
-            let mut candidate =
-                edit::Candidate::new(self.document(), &self.current.ids, expected.generation);
-            change(&mut candidate)?;
-            let (base, manifest, ids) = candidate.finish()?;
-            if &manifest == self.document().manifest()
-                && (Arc::ptr_eq(&ids, &self.current.ids) || ids == self.current.ids)
-                && self.document().same_script_edits(&base)
-            {
-                self.current.clone()
-            } else {
-                Snapshot {
-                    document: Arc::new(base.with_manifest(manifest)?),
-                    ids,
-                }
-            }
-        };
-        Ok(EditPreview {
-            stamp: expected,
-            snapshot,
-            piano_folds: HashMap::new(),
-            record_history: true,
-        })
+        self.current.build_preview(expected, change, empty)
     }
 
     pub fn import_audio(
@@ -558,6 +645,9 @@ impl ProjectSession {
 
     pub fn commit_preview(&mut self, preview: EditPreview) -> Result<Stamp, SessionError> {
         self.check_stamp(preview.stamp)?;
+        if let Some(asset) = &preview.prepared_sample {
+            asset.check_backing()?;
+        }
         if Arc::ptr_eq(&preview.snapshot.document, &self.current.document) {
             return Ok(self.stamp);
         }
@@ -725,6 +815,42 @@ impl ProjectSession {
             .revision
             .checked_add(1)
             .ok_or(SessionError::RevisionExhausted)
+    }
+}
+
+impl Snapshot {
+    fn build_preview(
+        &self,
+        expected: Stamp,
+        change: impl FnOnce(&mut edit::Candidate<'_>) -> Result<(), SessionError>,
+        empty: bool,
+    ) -> Result<EditPreview, SessionError> {
+        let snapshot = if empty {
+            self.clone()
+        } else {
+            let mut candidate =
+                edit::Candidate::new(&self.document, &self.ids, expected.generation);
+            change(&mut candidate)?;
+            let (base, manifest, ids) = candidate.finish()?;
+            if &manifest == self.document.manifest()
+                && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
+                && self.document.same_script_edits(&base)
+            {
+                self.clone()
+            } else {
+                Snapshot {
+                    document: Arc::new(base.with_manifest(manifest)?),
+                    ids,
+                }
+            }
+        };
+        Ok(EditPreview {
+            stamp: expected,
+            snapshot,
+            piano_folds: HashMap::new(),
+            record_history: true,
+            prepared_sample: None,
+        })
     }
 }
 

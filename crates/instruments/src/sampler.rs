@@ -3,6 +3,7 @@
 
 use std::f64::consts::{FRAC_PI_4, TAU};
 use std::ops::Range;
+use std::sync::Arc;
 
 use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
@@ -178,7 +179,7 @@ impl Voice {
 }
 
 pub struct Sampler {
-    sample: Option<Audio>,
+    sample: Option<Arc<Audio>>,
     pending_audition: Option<u8>,
     root: f64,
     sample_rate: f64,
@@ -242,16 +243,14 @@ impl Sampler {
 
         let sample = optional(sampler, "sample", Value::as_str)?
             .filter(|sample| !sample.is_empty())
-            .map(|sample| -> Result<_, InstrumentError> {
-                Ok(Audio::read(&doc.resolve_sample(sample)?)?)
-            })
+            .map(|sample| crate::sample_audio(doc, sample))
             .transpose()?;
         Self::with_sample(sampler, sample, state, sample_rate)
     }
 
     pub(super) fn with_sample(
         sampler: &Value,
-        sample: Option<Audio>,
+        sample: Option<Arc<Audio>>,
         state: Option<&[u8]>,
         sample_rate: u32,
     ) -> Result<Self, InstrumentError> {

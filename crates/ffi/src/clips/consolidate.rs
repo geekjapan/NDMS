@@ -266,7 +266,11 @@ fn bounce(
     manifest["transport"]["loopOn"] = json!(false);
     manifest["transport"]["metronomeOn"] = json!(false);
     manifest["tracks"] = json!([{"type": 0, "audioClips": sources, "takes": items(&row["takes"])}]);
-    manifest.as_object_mut().ok_or(INVALID)?.remove("master");
+    let tempo_lane = items(&manifest["master"]["automation"])
+        .iter()
+        .find(|lane| lane["target"].as_i64() == Some(i64::from(crate::transport::tempo::TARGET)))
+        .cloned();
+    manifest["master"] = json!({"automation": tempo_lane.into_iter().collect::<Vec<_>>()});
     let projection = doc.with_manifest(manifest).map_err(|_| INVALID)?;
     let mut renderer = Renderer::prepare(&projection, rate).map_err(|_| INVALID)?;
     renderer.seek(tempo.beat_to_frame(selected.start, rate));
@@ -423,6 +427,49 @@ mod tests {
     }
 
     #[test]
+    fn bounced_warp_uses_the_project_tempo_past_a_rate_change() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("tail.wav");
+        let rate = 48_000;
+        let mut frames = vec![[0.0; 2]; 28_800];
+        frames[19_200..].fill([0.4; 2]);
+        Audio {
+            sample_rate: rate,
+            frames,
+        }
+        .write_wav(&path)
+        .unwrap();
+
+        let mut engine = Engine::new();
+        engine.set_mode(true, Some(rate)).unwrap();
+        engine
+            .add_track_with_sample(&path, |asset| {
+                Ok(json!({"type":0,"audioClips":[
+                    {"sample":asset.path,"lengthFrames":28_800,"startBeat":0.0,
+                     "warpEnabled":1,"warpMode":5,"warpBeats":0.8}
+                ]}))
+            })
+            .unwrap();
+        engine
+            .edit_live_manifest(|manifest| {
+                manifest["master"]["automation"] = json!([{
+                    "target":crate::transport::tempo::TARGET,
+                    "points":[{"beat":0.0,"value":120},{"beat":0.4,"value":60}]
+                }]);
+                Ok(())
+            })
+            .unwrap();
+        let row = &engine.document().manifest()["tracks"][0];
+        let (_, pcm) = bounce(&engine, row, &[&row["audioClips"][0]], &(0.0..0.8), "Tail").unwrap();
+        assert!(pcm.frames.len() > 27_000);
+        assert!(
+            pcm.frames[24_000..26_000]
+                .iter()
+                .any(|frame| frame[0] > 0.2)
+        );
+    }
+
+    #[test]
     fn prepared_clip_uses_memory_when_backing_file_is_unavailable_and_saves_portably() {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("source.wav");
@@ -449,6 +496,8 @@ mod tests {
         fs::rename(&backing, &moved).unwrap();
 
         let mut engine = Engine::new();
+        // The bit-exact reference and both source clips are rendered at 48 kHz.
+        engine.set_mode(true, Some(48_000)).unwrap();
         let track = engine.add_track().unwrap();
         assert_eq!(
             engine.add_prepared_audio_clip(track, prepared.clone(), 0.125),

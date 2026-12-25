@@ -46,6 +46,21 @@ impl MidiEffectKind {
             .find(|item| category == Self::CATEGORY && *item as i64 == kind && item.slug() == slug)
     }
 
+    /// Authoring lanes preserve a bounded MIDI event tail and avoid editor commands.
+    pub fn automation_parameter_supported(self, index: usize) -> bool {
+        let Some(parameter) = self.param(index) else {
+            return false;
+        };
+        !matches!(parameter.name.as_ref(), "View" | "Learn")
+            && match self {
+                Self::Arpeggiator => matches!(index, 0 | 4..=7 | 9 | 10 | 12 | 13 | 111..=126),
+                Self::Chord => index != 6,
+                Self::NoteLength => false,
+                Self::Random => !matches!(index, 0 | 3),
+                Self::Scale | Self::Velocity => true,
+            }
+    }
+
     pub fn param_count(self) -> usize {
         match self {
             Self::Arpeggiator => 127,

@@ -68,7 +68,7 @@ impl From<io::Error> for MediaError {
 }
 
 impl Audio {
-    fn validate(&self) -> Result<(), MediaError> {
+    pub fn validate(&self) -> Result<(), MediaError> {
         if self.sample_rate == 0 {
             return Err(MediaError::InvalidSampleRate(self.sample_rate));
         }

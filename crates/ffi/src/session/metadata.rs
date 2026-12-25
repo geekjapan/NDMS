@@ -128,6 +128,8 @@ fn remap_scene_rows(
 }
 
 fn insert_row(engine: &mut Engine, at: i32, content: RowContent<'_>) -> Result<i32> {
+    let map = |old| Some(old + i32::from(old >= at));
+    let waiting = crate::recording::session::has_waiting_landing(engine);
     engine.edit_manifest(|doc| {
         let count = scene_count(doc);
         if !(0..=count).contains(&at)
@@ -136,10 +138,12 @@ fn insert_row(engine: &mut Engine, at: i32, content: RowContent<'_>) -> Result<i
         {
             return Err(INVALID);
         }
-        remap_scene_rows(doc, |old| Some(old + i32::from(old >= at)), at, content)?;
+        remap_scene_rows(doc, map, at, content)?;
         doc["sceneCount"] = json!(count + 1);
         Ok(at)
-    })
+    })?;
+    crate::recording::session::remap_scenes(engine, map, waiting)?;
+    Ok(at)
 }
 
 #[unsafe(no_mangle)]
@@ -185,20 +189,18 @@ pub extern "C" fn nota_session_capture_scene(engine: *mut NotaEngine, at: i32) -
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_session_remove_scene(engine: *mut NotaEngine, scene: i32) -> NotaResult {
     change(engine, |engine| {
+        let map = |old| (old != scene).then_some(old - i32::from(old > scene));
+        let waiting = crate::recording::session::has_waiting_landing(engine);
         engine.edit_manifest(|doc| {
             let count = scene_count(doc);
             if count <= 1 || !in_scene(doc, scene) {
                 return Err(INVALID);
             }
-            remap_scene_rows(
-                doc,
-                |old| (old != scene).then_some(old - i32::from(old > scene)),
-                0,
-                RowContent::Empty,
-            )?;
+            remap_scene_rows(doc, map, 0, RowContent::Empty)?;
             doc["sceneCount"] = json!(count - 1);
             Ok(())
-        })
+        })?;
+        crate::recording::session::remap_scenes(engine, map, waiting)
     })
 }
 
@@ -216,25 +218,20 @@ pub extern "C" fn nota_session_move_scene(
         if from == to {
             return Ok(());
         }
-        engine.edit_manifest(|doc| {
-            remap_scene_rows(
-                doc,
-                |old| {
-                    let next = if old == from {
-                        to
-                    } else if from < old && old <= to {
-                        old - 1
-                    } else if to <= old && old < from {
-                        old + 1
-                    } else {
-                        old
-                    };
-                    Some(next)
-                },
-                0,
-                RowContent::Empty,
-            )
-        })
+        let map = |old| {
+            Some(if old == from {
+                to
+            } else if from < old && old <= to {
+                old - 1
+            } else if to <= old && old < from {
+                old + 1
+            } else {
+                old
+            })
+        };
+        let waiting = crate::recording::session::has_waiting_landing(engine);
+        engine.edit_manifest(|doc| remap_scene_rows(doc, map, 0, RowContent::Empty))?;
+        crate::recording::session::remap_scenes(engine, map, waiting)
     })
 }
 
@@ -315,7 +312,8 @@ pub extern "C" fn nota_session_slot_take_beats(
         match length.mode {
             1 => 0.0,
             2 => ndms_transport::MeterMap::from_manifest(doc).map_or(0.0, |meter| {
-                f64::from(length.bars) * meter.at_beat(engine.position()).marker.beats_per_bar()
+                f64::from(length.bars)
+                    * f64::from(meter.at_beat(engine.position()).marker.numerator)
                     + f64::from(length.beats)
             }),
             _ => number(&doc["session"], "recordLength", 0.0),

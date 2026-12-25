@@ -252,7 +252,16 @@ impl Clip {
                     clip["loop"]["offset"] = json!(field(old, "offset", 0.0) + from);
                 }
             }
-            Timing::Retained => return Err(NotaResult::InvalidArg),
+            Timing::Retained => {
+                return crate::clips::slice_arrangement(
+                    engine,
+                    "audioClips",
+                    source,
+                    beats.start,
+                    beats.end,
+                )
+                .map(Some);
+            }
         }
         if clip["adsr"].is_object() && !matches!(self.timing, Timing::Loop) {
             if head_changed {

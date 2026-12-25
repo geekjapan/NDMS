@@ -13,6 +13,8 @@ use crate::{
     Frame, MIX_FRAMES, RenderError,
     custom::{CustomDevice, CustomPrograms},
     instrument::push_bounded,
+    instrument_automation::AutomationClock,
+    midi_automation::MidiAutomation,
     prepare::custom_device,
 };
 
@@ -330,6 +332,7 @@ enum MidiStage {
 
 pub(crate) struct TrackMidi {
     stages: Vec<MidiStage>,
+    automation: Vec<MidiAutomation>,
 }
 
 impl TrackMidi {
@@ -404,6 +407,8 @@ impl TrackMidi {
         let devices = track["midiEffects"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
+        let automation = MidiAutomation::prepare(track, devices, location)?;
+        let automated = automation.iter().any(MidiAutomation::active);
         let prepare_leaf = |track: &Value, first| {
             MidiChain::prepare(track, rate, tempo)
                 .map(|chain| MidiStage::Leaf(first, chain))
@@ -412,25 +417,35 @@ impl TrackMidi {
                     source,
                 })
         };
-        if !devices
-            .iter()
-            .any(|device| matches!(device["kind"].as_i64(), Some(6 | 7)))
+        if !automated
+            && !devices
+                .iter()
+                .any(|device| matches!(device["kind"].as_i64(), Some(6 | 7)))
         {
             let leaf = prepare_leaf(track, 0)?;
             if matches!(&leaf, MidiStage::Leaf(_, chain) if chain.is_empty()) {
-                return Ok(Self { stages: Vec::new() });
+                return Ok(Self {
+                    stages: Vec::new(),
+                    automation,
+                });
             }
-            return Ok(Self { stages: vec![leaf] });
+            return Ok(Self {
+                stages: vec![leaf],
+                automation,
+            });
         }
-        // Validate track-wide MIDI automation even when all devices are racks.
         let mut leaf_track = track.clone();
-        leaf_track["midiEffects"] = Value::Array(Vec::new());
-        prepare_leaf(&leaf_track, 0)?;
         let mut stages = Vec::new();
         let mut first = 0;
         for (index, device) in devices.iter().enumerate() {
             let kind = match device["kind"].as_i64() {
                 Some(kind @ (6 | 7)) => kind,
+                _ if automated => {
+                    leaf_track["midiEffects"] = Value::Array(vec![device.clone()]);
+                    stages.push(prepare_leaf(&leaf_track, index)?);
+                    first = index + 1;
+                    continue;
+                }
                 _ => continue,
             };
             if first < index {
@@ -453,6 +468,38 @@ impl TrackMidi {
                 }
                 None | Some(Value::Null | Value::Bool(false)) => {
                     let state = load(doc, device, RackKind::Midi, &rack_location)?;
+                    for mapping in &state.mappings {
+                        let Some(macro_index) = usize::try_from(mapping.macro_index).ok() else {
+                            continue;
+                        };
+                        if mapping.device > -1000 || !automation[index].controls(macro_index) {
+                            continue;
+                        }
+                        let Some(child) = usize::try_from(mapping.chain)
+                            .ok()
+                            .and_then(|chain| state.chains.get(chain))
+                            .and_then(|chain| {
+                                chain.midi.get((-1000 - i64::from(mapping.device)) as usize)
+                            })
+                        else {
+                            continue;
+                        };
+                        let Some(kind) =
+                            ndms_midi_effects::MidiEffectKind::ALL.get(child.kind as usize)
+                        else {
+                            continue;
+                        };
+                        let parameter = mapping.parameter as usize;
+                        if !kind.automation_parameter_supported(parameter)
+                            || (*kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
+                                && parameter == 0)
+                        {
+                            return Err(RenderError::Unsupported {
+                                location: rack_location,
+                                feature: "MIDI rack macro automation changes a child with an unsupported event tail or editor setting".into(),
+                            });
+                        }
+                    }
                     let rack = MidiRack::prepare(&state, rate, tempo)
                         .map_err(|source| error(&rack_location, source))?;
                     stages.push(MidiStage::Rack(index, Box::new(rack)));
@@ -470,10 +517,13 @@ impl TrackMidi {
             leaf_track["midiEffects"] = Value::Array(devices[first..].to_vec());
             stages.push(prepare_leaf(&leaf_track, first)?);
         }
-        Ok(Self { stages })
+        Ok(Self { stages, automation })
     }
 
     pub(crate) fn set_cv(&mut self, device: usize, parameter: usize, value: f32) {
+        if let Some(automation) = self.automation.get_mut(device) {
+            automation.driven_by_cv(parameter);
+        }
         for stage in &mut self.stages {
             match stage {
                 MidiStage::Leaf(first, chain) => {
@@ -504,7 +554,10 @@ impl TrackMidi {
         let mut sum = 0_u64;
         for stage in &self.stages {
             let tail = match stage {
-                MidiStage::Leaf(_, chain) => chain.tail_frames(max_note_beats),
+                MidiStage::Leaf(index, chain) => chain.tail_frames_with_arp_rate(
+                    max_note_beats,
+                    self.automation.get(*index).and_then(|lane| lane.minimum(0)),
+                ),
                 MidiStage::Custom(custom) => Some(custom.tail_frames()),
                 MidiStage::Rack(_, rack) => rack.tail_frames(max_note_beats),
             }?;
@@ -532,68 +585,75 @@ impl TrackMidi {
     pub(crate) fn process(
         &mut self,
         timeline: &MidiTimeline,
-        (start, beat, bpm): (u64, f64, f64),
-        (frames, track, activity): (
+        clock: AutomationClock<'_>,
+        start: u64,
+        (frames, track, activity, rolling): (
             u32,
             usize,
             Option<crate::routing_activity::ActivityBlock<'_>>,
+            bool,
         ),
-        input: &[MidiEvent],
-        output: &mut Vec<MidiEvent>,
-        intermediate: &mut Vec<MidiEvent>,
+        input: &mut [MidiEvent],
+        (output, intermediate): (&mut Vec<MidiEvent>, &mut Vec<MidiEvent>),
     ) -> bool {
         for (index, stage) in self.stages.iter_mut().enumerate() {
-            let mut overflow = false;
             if index != 0 {
                 std::mem::swap(output, intermediate);
             }
-            let source = if index == 0 {
-                input
+            let mut source = if index == 0 {
+                &mut *input
             } else {
-                intermediate.as_slice()
+                intermediate.as_mut_slice()
             };
             output.clear();
-            let duration = |note| timeline.arrangement_note_length_beats(note);
-            let emit = |event| overflow |= !push_bounded(output, event);
-            let valid = match stage {
-                MidiStage::Leaf(first, chain) => chain.process_limited_observed(
-                    start,
-                    frames,
-                    source,
-                    MAX_BLOCK_NOTES,
-                    duration,
-                    emit,
-                    |slot| {
-                        if let Some(activity) = activity {
-                            activity.midi_effect(track, *first + slot);
-                        }
-                    },
-                ),
-                MidiStage::Custom(custom) => {
-                    let _ = custom.process_midi(
-                        frames as usize,
-                        source,
-                        ndms_custom::ProcessContext {
-                            start_frame: start,
-                            beat,
-                            bpm,
-                            playing: true,
-                        },
-                        emit,
-                    );
-                    true
+            let automation = rolling
+                .then(|| stage.slot())
+                .flatten()
+                .and_then(|slot| self.automation.get(slot))
+                .filter(|automation| automation.active());
+            let mut offset = 0;
+            let mut note_limit = MAX_BLOCK_NOTES;
+            while offset < frames {
+                let frame = start.saturating_add(u64::from(offset));
+                let beat = clock.beat(frame);
+                let mut span = (frames - offset) as usize;
+                if let Some(automation) = automation {
+                    automation.apply(clock, frame, beat, &mut span, |parameter, value| {
+                        stage.set_automated(parameter, value);
+                    });
                 }
-                MidiStage::Rack(_, rack) => rack.process_limited_checked(
-                    start,
-                    frames,
-                    source,
-                    MAX_BLOCK_NOTES,
-                    duration,
-                    emit,
-                ),
-            };
-            if !valid || overflow {
-                return false;
+                let span = span as u32;
+                let count = source.partition_point(|event| event.frame_offset < offset + span);
+                let (piece, remaining) = source.split_at_mut(count);
+                for event in piece.iter_mut() {
+                    event.frame_offset -= offset;
+                }
+                let mut overflow = false;
+                let valid = stage.process(
+                    (frame, beat, clock.bpm(beat)),
+                    (span, track, activity),
+                    (piece, note_limit),
+                    |note| timeline.arrangement_note_length_beats(note),
+                    |mut event| {
+                        event.frame_offset += offset;
+                        if matches!(
+                            event.kind,
+                            ndms_midi::MidiEventKind::NoteOn { .. }
+                                | ndms_midi::MidiEventKind::NoteOff { .. }
+                        ) {
+                            note_limit = note_limit.saturating_sub(1);
+                        }
+                        overflow |= !push_bounded(output, event);
+                    },
+                );
+                for event in piece {
+                    event.frame_offset += offset;
+                }
+                if !valid || overflow {
+                    return false;
+                }
+                source = remaining;
+                offset += span;
             }
             if let (Some(activity), MidiStage::Rack(slot, _)) = (activity, stage)
                 && output.iter().any(crate::instrument::is_activity_event)
@@ -602,6 +662,73 @@ impl TrackMidi {
             }
         }
         true
+    }
+}
+
+impl MidiStage {
+    fn slot(&self) -> Option<usize> {
+        match self {
+            Self::Leaf(slot, _) | Self::Rack(slot, _) => Some(*slot),
+            Self::Custom(_) => None,
+        }
+    }
+
+    fn set_automated(&mut self, parameter: usize, value: f32) {
+        match self {
+            Self::Leaf(_, chain) => {
+                chain.set_parameter(0, parameter, value);
+            }
+            Self::Rack(_, rack) => {
+                rack.set_macro(parameter, value);
+            }
+            Self::Custom(_) => {}
+        }
+    }
+
+    fn process(
+        &mut self,
+        (start, beat, bpm): (u64, f64, f64),
+        (frames, track, activity): (
+            u32,
+            usize,
+            Option<crate::routing_activity::ActivityBlock<'_>>,
+        ),
+        (input, note_limit): (&[MidiEvent], usize),
+        duration: impl Fn(u64) -> Option<f64>,
+        emit: impl FnMut(MidiEvent),
+    ) -> bool {
+        match self {
+            Self::Leaf(first, chain) => chain.process_limited_observed(
+                start,
+                frames,
+                input,
+                note_limit,
+                duration,
+                emit,
+                |slot| {
+                    if let Some(activity) = activity {
+                        activity.midi_effect(track, *first + slot);
+                    }
+                },
+            ),
+            Self::Custom(custom) => {
+                let _ = custom.process_midi(
+                    frames as usize,
+                    input,
+                    ndms_custom::ProcessContext {
+                        start_frame: start,
+                        beat,
+                        bpm,
+                        playing: true,
+                    },
+                    emit,
+                );
+                true
+            }
+            Self::Rack(_, rack) => {
+                rack.process_limited_checked(start, frames, input, note_limit, duration, emit)
+            }
+        }
     }
 }
 

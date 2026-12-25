@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod lfo_preview;
-mod midi;
+pub(crate) mod midi;
 mod mono_clip;
 mod sidechain;
 mod spectrum;
@@ -251,13 +251,39 @@ pub(crate) fn audio_parameter(
     index: i32,
     parameter: i32,
 ) -> Option<f32> {
-    let row = device(
+    audio_parameter_from(
         node_index(engine, track)?.read(engine.document().manifest()),
         index,
-    )?;
+        parameter,
+    )
+}
+
+pub(crate) fn audio_parameter_from(node: &Value, index: i32, parameter: i32) -> Option<f32> {
+    let row = device(node, index)?;
     let info = metadata(row, parameter)?;
     let raw = row["params"][parameter as usize].as_f64();
     Some(raw.map_or(info.default, |value| value as f32))
+}
+
+pub(crate) fn put_audio_parameter(
+    node: &mut Value,
+    index: i32,
+    parameter: i32,
+    value: f32,
+) -> Result<(), NotaResult> {
+    let Some(row) = device_mut(node, index) else {
+        return Ok(());
+    };
+    let Some(info) = metadata(row, parameter) else {
+        return Ok(());
+    };
+    let Some(defaults) = audio_code(row).and_then(ndms_effects::builtin_parameters) else {
+        return Ok(());
+    };
+    let params = row_list(row, "params")?;
+    params.extend(defaults.iter().skip(params.len()).map(|p| json!(p.default)));
+    params[parameter as usize] = json!(value.clamp(info.minimum, info.maximum));
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -418,7 +444,22 @@ pub extern "C" fn nota_device_get_param(
     parameter: i32,
 ) -> f32 {
     access(handle, 0.0, 0.0, |engine| {
-        audio_parameter(engine, track, index, parameter).unwrap_or(0.0)
+        let automated = || {
+            let node = match node_index(engine, track)? {
+                Node::Track(index) => ndms_engine::NodeId::Track(index),
+                Node::Master => ndms_engine::NodeId::Master,
+            };
+            let id = ndms_engine::EffectId {
+                node,
+                slot: Some(usize::try_from(index).ok()?),
+            };
+            engine
+                .cached_renderer()?
+                .automated_effect_parameter(id, usize::try_from(parameter).ok()?)
+        };
+        automated()
+            .or_else(|| audio_parameter(engine, track, index, parameter))
+            .unwrap_or(0.0)
     })
 }
 
@@ -438,19 +479,7 @@ pub extern "C" fn nota_device_set_param(
             return Ok(());
         }
         engine.edit_live_manifest(|manifest| {
-            let Some(row) = device_mut(node.get_mut(manifest), index) else {
-                return Ok(());
-            };
-            let Some(info) = metadata(row, parameter) else {
-                return Ok(());
-            };
-            let Some(defaults) = audio_code(row).and_then(ndms_effects::builtin_parameters) else {
-                return Ok(());
-            };
-            let params = row_list(row, "params")?;
-            params.extend(defaults.iter().skip(params.len()).map(|p| json!(p.default)));
-            params[parameter as usize] = json!(value.clamp(info.minimum, info.maximum));
-            Ok(())
+            put_audio_parameter(node.get_mut(manifest), index, parameter, value)
         })
     })
 }

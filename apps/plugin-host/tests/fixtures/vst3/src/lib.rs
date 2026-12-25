@@ -131,7 +131,7 @@ impl IComponentTrait for Gain {
         info.direction = direction;
         info.channelCount = if kind == EVENT { 16 } else { 2 };
         info.busType = BusTypes_::kMain as i32;
-        info.flags = BusInfo_::BusFlags_::kDefaultActive;
+        info.flags = BusInfo_::BusFlags_::kDefaultActive as _;
         utf16(
             &mut info.name,
             if kind == EVENT { "MIDI" } else { "Stereo" },
@@ -302,11 +302,13 @@ impl IAudioProcessorTrait for Gain {
                         break;
                     }
                     next += 1;
-                    match u32::from(event.r#type) {
-                        Event_::EventTypes_::kNoteOnEvent => {
+                    const NOTE_ON: u16 = Event_::EventTypes_::kNoteOnEvent as u16;
+                    const NOTE_OFF: u16 = Event_::EventTypes_::kNoteOffEvent as u16;
+                    match event.r#type {
+                        NOTE_ON => {
                             key = unsafe { event.__field0.noteOn.noteId };
                         }
-                        Event_::EventTypes_::kNoteOffEvent
+                        NOTE_OFF
                             if key == unsafe { event.__field0.noteOff.noteId } =>
                         {
                             key = -1;
@@ -496,6 +498,18 @@ pub extern "C" fn bundleEntry(_: *mut c_void) -> bool {
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn bundleExit() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ModuleEntry(handle: *mut c_void) -> bool {
+    !handle.is_null()
+}
+
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ModuleExit() -> bool {
     true
 }
 

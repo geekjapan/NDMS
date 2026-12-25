@@ -7,11 +7,42 @@ use std::ops::Range;
 
 use crate::{ClipError, ClipTempo, finite, invalid, list, sample_value};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetainedWarpSource {
+    pub(crate) beat: f64,
+    pub(crate) seconds: f64,
+    pub(crate) from: f64,
+    pub(crate) to: f64,
+}
+
+impl RetainedWarpSource {
+    fn prepare(value: &Value, slice_start: f64) -> Result<Option<Self>, ClipError> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let source = Self {
+            beat: finite(value, "originalStartBeat", -1.0)?,
+            seconds: finite(value, "startSeconds", -1.0)?,
+            from: finite(value, "playStart", -1.0)?,
+            to: finite(value, "playEnd", -1.0)?,
+        };
+        if !(0.0..=1e8).contains(&source.beat)
+            || !(0.0..=slice_start + 1e-6).contains(&source.seconds)
+            || source.from < 0.0
+            || source.to <= source.from
+        {
+            return Err(invalid("invalid retained warp source"));
+        }
+        Ok(Some(source))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Retained {
     pub(crate) original_start: f64,
     pub(crate) seconds: Range<f64>,
     pub(crate) clock: ClipTempo,
+    pub(crate) warp_source: Option<RetainedWarpSource>,
 }
 
 impl Retained {
@@ -67,6 +98,7 @@ impl Retained {
             original_start,
             seconds: start..end,
             clock: ClipTempo::prepare(&tempo)?,
+            warp_source: RetainedWarpSource::prepare(&value["warpSource"], start)?,
         }))
     }
 

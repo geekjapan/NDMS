@@ -35,6 +35,7 @@ pub(crate) struct AnalysisPanel {
     worker: Option<Worker>,
     error: Option<String>,
     latest_samples: Option<Arc<[SampleProfile]>>,
+    retain_sample_audio: bool,
     sharing: Sharing,
 }
 
@@ -200,6 +201,10 @@ impl AnalysisPanel {
                 }
                 ui.label(format!("{} selected", self.candidates.len()));
             });
+            ui.checkbox(
+                &mut self.retain_sample_audio,
+                "Keep candidate audio for reviewed MCP loading",
+            );
         }
         let ready = self.source.is_some()
             && match self.operation.model() {
@@ -224,17 +229,21 @@ impl AnalysisPanel {
             let folder = self.assets.as_ref().map(|assets| assets.folder.clone());
             let candidates = self.candidates.clone();
             let operation = self.operation;
+            let retain_samples = self.retain_sample_audio;
             if operation == Operation::Similarity {
                 self.invalidate_sample_sharing();
             }
-            self.start(ctx, Task::Analyze, move |job| {
-                match jobs::run(operation, &source, &candidates, folder.as_deref(), job) {
-                    Ok(result) => Ok(Completed::Analysis(result)),
-                    Err(error @ AnalysisError::Asset(_)) => {
-                        Ok(Completed::InvalidModelAssets(error))
-                    }
-                    Err(error) => Err(error.to_string()),
-                }
+            self.start(ctx, Task::Analyze, move |job| match jobs::run_with_samples(
+                operation,
+                &source,
+                &candidates,
+                folder.as_deref(),
+                retain_samples,
+                job,
+            ) {
+                Ok(result) => Ok(Completed::Analysis(result)),
+                Err(error @ AnalysisError::Asset(_)) => Ok(Completed::InvalidModelAssets(error)),
+                Err(error) => Err(error.to_string()),
             });
         }
     }

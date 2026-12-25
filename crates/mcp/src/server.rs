@@ -17,7 +17,7 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ndms_session::{ProjectSession, Stamp};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
@@ -154,7 +154,68 @@ impl McpServer {
                 "The library toolset is disabled",
             ));
         }
-        self.catalogs.lock().expect("MCP catalog lock").samples = catalog.map(Arc::new);
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        catalogs.samples = catalog.map(Arc::new);
+        catalogs.host.update(|host| {
+            host.sample_receipts = Arc::default();
+            !std::mem::take(&mut host.sample_loads).is_empty()
+        });
+        Ok(())
+    }
+
+    /// Publish only the tokens whose audio the owner can resolve without reading an external path.
+    pub fn set_sample_load_publication(
+        &mut self,
+        stamp: Stamp,
+        allow_info: bool,
+        references: &[String],
+    ) -> io::Result<()> {
+        if (allow_info || !references.is_empty()) && !self.toolsets.includes("instruments") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The instruments toolset is disabled",
+            ));
+        }
+        if references.len() > 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Too many sample load references",
+            ));
+        }
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        let mut approved = std::collections::BTreeMap::new();
+        for reference in references {
+            let name = catalogs
+                .samples
+                .as_ref()
+                .and_then(|catalog| catalog.lookup(&json!(reference)).ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Unknown approved sample reference",
+                    )
+                })?
+                .name
+                .clone();
+            approved.insert(reference.clone(), name);
+        }
+        catalogs.host.update(|host| {
+            let generation = (allow_info || !approved.is_empty()).then_some(stamp.generation);
+            let changed = (host.sample_generation, host.sample_info, &host.sample_loads)
+                != (generation, allow_info, &approved);
+            if host.sample_generation != generation {
+                host.sample_receipts = Arc::default();
+            } else {
+                Arc::make_mut(&mut host.sample_receipts).retain(|_, grants| {
+                    grants.retain(|grant| approved.contains_key(&grant.reference));
+                    !grants.is_empty()
+                });
+            }
+            host.sample_generation = generation;
+            host.sample_info = allow_info;
+            host.sample_loads = approved;
+            changed
+        });
         Ok(())
     }
 
@@ -371,6 +432,23 @@ impl McpServer {
         mut host: impl FnMut(&mut ProjectSession, HostRequest),
     ) -> bool {
         let before = session.stamp();
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| {
+                if host
+                    .sample_generation
+                    .is_none_or(|generation| generation == before.generation)
+                {
+                    return false;
+                }
+                host.sample_generation = None;
+                host.sample_info = false;
+                host.sample_loads.clear();
+                host.sample_receipts = Arc::default();
+                true
+            });
         *self.stamp.lock().expect("MCP stamp lock") = Some(before);
         for _ in 0..QUEUE_CAPACITY {
             let Ok(pending) = self.queue.try_recv() else {
@@ -673,7 +751,10 @@ async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Va
         } => Some((
             tool.name,
             *version,
-            matches!(action, HostAction::Export(_) | HostAction::Downloads(_)),
+            matches!(
+                action,
+                HostAction::Export(_) | HostAction::Downloads(_) | HostAction::SampleLoad(_)
+            ),
         )),
         _ => None,
     };
@@ -744,6 +825,9 @@ async fn wait_for_host(
                 let current = *state.stamp.lock().expect("MCP stamp lock");
                 let catalogs = state.catalogs.lock().expect("MCP catalog lock");
                 if catalogs.host.version != version || !catalogs.host.enabled(tool) || current != observed {
+                    if let Ok(value) = response.try_recv() {
+                        return value;
+                    }
                     return protocol::tool_response(id, Err("The request is no longer active".into()),current);
                 }
             }

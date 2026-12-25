@@ -31,11 +31,7 @@ impl Bindings {
         routing: &RoutingIdentities,
         tracks: &[i32],
         rate: u32,
-        mut next: i64,
-    ) -> Result<(Self, i64), NotaResult> {
-        if let Some(last) = self.leaves.values().map(|binding| binding.asset.id).max() {
-            next = next.max(last.checked_add(1).ok_or(NotaResult::Unknown)?);
-        }
+    ) -> Result<Self, NotaResult> {
         let mut leaves = HashMap::new();
         let mut default_audio = None;
         for (_, leaf) in routing.grain_leaves(tracks) {
@@ -53,8 +49,7 @@ impl Bindings {
                         audio
                     }
                 };
-                let id = next;
-                next = id.checked_add(1).ok_or(NotaResult::Unknown)?;
+                let id = crate::state::allocate_sample_id()?;
                 Binding {
                     asset: Arc::new(SampleAsset {
                         id,
@@ -67,7 +62,7 @@ impl Bindings {
             };
             leaves.insert(leaf, binding);
         }
-        Ok((Self { leaves }, next))
+        Ok(Self { leaves })
     }
 
     pub(crate) fn replace(

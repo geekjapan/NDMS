@@ -236,6 +236,25 @@ impl Edit {
             return Ok(());
         };
         let retained = retained_tracks(engine, &candidate.map, self.flat_bpm, &self.source)?;
+        let frozen = if engine.freeze.has_frozen() {
+            let manifest = engine.document().manifest();
+            let tracks = manifest["tracks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, track)| track["type"].as_i64().unwrap_or_default() == 0)
+                .filter_map(|(index, _)| engine.track_id(index))
+                .collect::<Vec<_>>();
+            let playback = crate::freeze::FrozenPlayback::from_manifest(
+                manifest,
+                engine.sample_rate(),
+                self.flat_bpm,
+            )?;
+            Some((tracks, playback))
+        } else {
+            None
+        };
         engine.edit_manifest(move |manifest| {
             if manifest["master"].is_null() {
                 manifest["master"] = json!({});
@@ -264,7 +283,11 @@ impl Edit {
                 }
             }
             Ok(())
-        })
+        })?;
+        if let Some((tracks, playback)) = frozen {
+            engine.freeze.retain_mapped_audio_timing(&tracks, playback);
+        }
+        Ok(())
     }
 }
 
@@ -322,9 +345,6 @@ fn retained_tracks(
     flat_bpm: f64,
     points: &[NotaAutomationPoint],
 ) -> Result<Vec<RetainedTrack>, NotaResult> {
-    if engine.freeze.has_frozen() {
-        return Err(INVALID);
-    }
     let manifest = engine.document().manifest();
     let points: Vec<_> = if engine.tempo_automated() {
         points.iter().map(point_json).collect()

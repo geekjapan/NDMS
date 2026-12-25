@@ -145,7 +145,14 @@ pub(super) fn submit(
         engine.route_live_midi(&events)?;
     }
     for (track, pitch, velocity, down) in notes {
-        crate::recording::record_midi(engine, track, pitch, velocity, down, -2 - source);
+        crate::recording::record_midi(
+            engine,
+            track,
+            pitch,
+            f32::from(velocity) / 127.0,
+            down,
+            -2 - source,
+        );
     }
     for (track, event) in controls {
         crate::recording::record_control(engine, track, channel, event)?;

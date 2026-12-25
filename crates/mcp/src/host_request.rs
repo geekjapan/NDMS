@@ -250,6 +250,7 @@ pub enum HostAction {
     Session(SessionAction),
     Export(ExportRequest),
     Downloads(DownloadRequest),
+    SampleLoad(crate::SampleLoadRequest),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,6 +286,11 @@ pub(crate) struct HostPublications {
     pub version: u64,
     pub session: BTreeSet<SessionActionKind>,
     pub export: bool,
+    pub sample_generation: Option<u64>,
+    pub sample_info: bool,
+    pub sample_loads: std::collections::BTreeMap<String, String>,
+    pub sample_receipts:
+        Arc<std::collections::BTreeMap<TrackId, Vec<crate::sample_load::SampleMetadataGrant>>>,
     pub download_install: bool,
     pub download_remove: bool,
     pub catalog: Option<Arc<DownloadCatalog>>,
@@ -295,7 +301,11 @@ impl HostPublications {
         if let Some(kind) = SessionActionKind::from_tool(name) {
             return self.session.contains(&kind);
         }
+        if crate::sample_load::load_tool(name) {
+            return !self.sample_loads.is_empty();
+        }
         match name {
+            "get_sampler_info" | "get_grain_info" => self.sample_info,
             "export_master" | "export_stems" => self.export,
             "install_downloads" => self.download_install && self.catalog.is_some(),
             "remove_downloads" => self.download_remove && self.catalog.is_some(),
@@ -393,6 +403,10 @@ pub(crate) fn parse(
     }
     if matches!(name, "export_master" | "export_stems") {
         return export_action(name, args).map(HostAction::Export);
+    }
+    if crate::sample_load::load_tool(name) {
+        return crate::sample_load::parse(name, args, &published.sample_loads)
+            .map(HostAction::SampleLoad);
     }
     let source = DownloadSource::parse(args)?;
     if !toolsets.includes(source.group()) {

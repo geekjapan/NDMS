@@ -59,11 +59,13 @@ pub unsafe extern "C" fn nota_session_get_notes(
         {
             return 0;
         }
-        let Some(slot) = slot(engine, track, scene) else {
-            return 0;
-        };
+        let authored = slot(engine, track, scene).map_or(&Value::Null, |slot| &slot["notes"]);
+        let recorded = Value::Array(crate::recording::session::live_notes(engine, track, scene));
         let mut count = 0;
-        for note in encode_notes(&slot["notes"]).take(capacity as usize) {
+        for note in encode_notes(authored)
+            .chain(encode_notes(&recorded))
+            .take(capacity as usize)
+        {
             // SAFETY: Iterator bounded by output capacity; uninitialized output is supported.
             unsafe { output.add(count).write(note) };
             count += 1;
@@ -79,8 +81,8 @@ pub extern "C" fn nota_session_note_count(
     scene: i32,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
-        slot(engine, track, scene).map_or(0, |slot| {
-            i32::try_from(rows(slot, "notes").len()).unwrap_or(i32::MAX)
-        })
+        let authored = slot(engine, track, scene).map_or(0, |slot| rows(slot, "notes").len());
+        let recorded = crate::recording::session::live_notes(engine, track, scene).len();
+        i32::try_from(authored.saturating_add(recorded)).unwrap_or(i32::MAX)
     })
 }

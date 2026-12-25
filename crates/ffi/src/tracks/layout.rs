@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::{NotaResult, state::Engine};
+use crate::{NotaResult, state::Engine, transport::placement::place_audio_track};
 
 use super::{RETURN_BUSES, kind, return_count, return_index, tracks, validate_routes};
 
@@ -15,7 +15,7 @@ pub(crate) struct TrackClipboard {
     rows: Vec<Value>,
     ids: Vec<i32>,
     selected: Vec<usize>,
-    bpm: f64,
+    flat_bpm: Option<f64>,
     mute_before_solo: Vec<bool>,
 }
 
@@ -38,7 +38,7 @@ impl TrackClipboard {
                 .filter_map(|index| engine.track_id(index))
                 .collect(),
             selected,
-            bpm: engine.bpm(),
+            flat_bpm: engine.flat_layout_bpm(),
             mute_before_solo: (0..rows.len())
                 .map(|index| {
                     engine
@@ -323,20 +323,10 @@ pub(super) fn paste(
     if selected.is_empty() {
         return Err(NotaResult::InvalidArg);
     }
-    if clipboard.bpm != engine.bpm()
-        && selected.iter().any(|&index| {
-            clipboard.rows[index]["audioClips"]
-                .as_array()
-                .is_some_and(|clips| {
-                    clips.iter().any(|clip| {
-                        clip["warpEnabled"].as_i64().unwrap_or(0) != 0
-                            || !clip["retainedTiming"].is_null()
-                    })
-                })
-        })
-    {
-        return Err(NotaResult::InvalidArg);
-    }
+    let placement = clipboard
+        .flat_bpm
+        .zip(engine.flat_layout_bpm())
+        .filter(|(from, to)| from != to);
 
     let anchor = engine
         .track_index(anchor)
@@ -419,6 +409,9 @@ pub(super) fn paste(
             remap_sends(&mut row, &returned)?;
         }
         independent_clips(&mut row)?;
+        if let Some((from, to)) = placement {
+            place_audio_track(&mut row, from, to, false);
+        }
         *layout.row(insertion + index) = row;
     }
     let ids = layout.commit(engine)?;
@@ -614,4 +607,62 @@ fn array<'a>(row: &'a mut Value, key: &str) -> Result<&'a mut [Value], NotaResul
         Some(Value::Array(array)) => Ok(array.as_mut_slice()),
         _ => Err(NotaResult::InvalidArg),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn track_paste_uses_destination_flat_tempo_in_one_history_step() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.wav");
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.3, -0.15]; 2_400],
+    }
+    .write_wav(&path)
+    .unwrap();
+    let mut engine = Engine::new();
+    let source_track = engine.add_track().unwrap();
+    assert_eq!(engine.add_audio(source_track, &path, 8.0), Some(0));
+    assert_eq!(engine.add_audio(source_track, &path, 12.0), Some(1));
+    engine
+        .edit_manifest(|manifest| {
+            let clips = &mut manifest["tracks"][0]["audioClips"];
+            clips[0]["lengthFrames"] = json!(2_000);
+            clips[0]["volumeEnvelope"] =
+                json!([{"beat": 0.02, "value": 0.3}, {"beat": 0.06, "value": 0.75}]);
+            clips[1]["retainedTiming"] = json!({
+                "originalStartBeat": 12, "flatBpm": 120,
+                "startSeconds": 6, "endSeconds": 6.05
+            });
+            Ok(())
+        })
+        .unwrap();
+    let copy = TrackClipboard::copy(&engine, &[source_track]).unwrap();
+
+    engine.set_bpm(150.0).unwrap();
+    let [new_track] = paste(&mut engine, &copy, source_track, false).unwrap()[..] else {
+        panic!("expected one pasted track");
+    };
+    let pasted = engine.document().manifest()["tracks"][1]["audioClips"].clone();
+    assert_eq!(
+        pasted,
+        engine.document().manifest()["tracks"][0]["audioClips"]
+    );
+    assert_eq!(pasted[0]["startBeat"], 10.0);
+    assert_eq!(pasted[0]["lengthFrames"], 2_000);
+    assert_eq!(pasted[0]["volumeEnvelope"][1]["beat"], 0.075);
+    assert_eq!(pasted[1]["startBeat"], 15.0);
+    assert_eq!(
+        (engine.seconds_at_beat(pasted[1]["startBeat"].as_f64().unwrap()) * 48_000.0).round(),
+        288_000.0
+    );
+
+    engine.undo().unwrap();
+    assert!(engine.track_index(new_track).is_none());
+    engine.redo().unwrap();
+    assert_eq!(engine.track_index(new_track), Some(1));
+    assert_eq!(
+        engine.document().manifest()["tracks"][1]["audioClips"],
+        pasted
+    );
 }

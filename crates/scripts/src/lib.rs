@@ -118,6 +118,12 @@ impl ScriptHost {
         })
     }
 
+    /// Verify the trusted installed worker can complete an isolated job before
+    /// offering execution. The probe carries no project data or script approval.
+    pub fn verify_sandbox(&self) -> Result<(), ScriptError> {
+        process::probe_sandbox(&self.executable)
+    }
+
     /// Call only from a local control surface after the user reviews these exact bytes.
     pub fn approve(&self, fingerprint: Fingerprint) {
         self.approvals

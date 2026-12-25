@@ -49,10 +49,14 @@ impl InstrumentAutomation {
             if suppress || points.is_empty() {
                 continue;
             }
-            let id = lane["pluginParamId"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| error("invalid instrument automation parameter ID"))?;
+            let id = match &lane["pluginParamId"] {
+                Value::String(id) if !id.is_empty() => id,
+                Value::Null if lane["paramIndex"].as_i64() == Some(-1) => continue,
+                Value::String(id) if id.is_empty() && lane["paramIndex"].as_i64() == Some(-1) => {
+                    continue;
+                }
+                _ => return Err(error("invalid instrument automation parameter ID")),
+            };
             let Some(index) = twin_parameter_index(id) else {
                 // A lane for a replaced instrument or unavailable firmware remains authored.
                 continue;
@@ -171,7 +175,7 @@ impl AutomationClock<'_> {
         }
     }
 
-    fn sample(self, point: f64) -> f64 {
+    pub(crate) fn sample(self, point: f64) -> f64 {
         match self {
             Self::Song { tempo, rate } => tempo.sample_at(point, rate),
             Self::Session {

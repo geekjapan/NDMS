@@ -6,7 +6,7 @@ pub use midi_geometry::MidiNoteGeometry;
 mod note_starts;
 mod paths;
 mod prepared_audio;
-pub use prepared_audio::PreparedAudio;
+pub use prepared_audio::{PreparedAudio, PreparedAudioInfo};
 mod projection;
 mod scripting;
 mod staged_state;
@@ -78,10 +78,17 @@ pub struct RackGrainSource {
 }
 
 #[derive(Debug, Clone)]
+struct SampleFile {
+    root: SearchRoot,
+    path: PathBuf,
+    decoded: Option<(Arc<Audio>, u16)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ProjectDocument {
     bundle: Option<SearchRoot>,
     sample_roots: Vec<SearchRoot>,
-    sample_files: Vec<(SearchRoot, PathBuf)>,
+    sample_files: Vec<SampleFile>,
     prepared_audio: BTreeMap<PathBuf, PreparedAudio>,
     staged_states: BTreeMap<String, StagedState>,
     staged_scripts: BTreeMap<String, StagedState>,
@@ -176,17 +183,58 @@ impl ProjectDocument {
             root.resolve(file)?
         };
         let mut document = self.clone();
-        document.sample_files.retain(|(_, path)| path != &file);
-        document.sample_files.push((root, file));
+        document.sample_files.retain(|entry| entry.path != file);
+        document.sample_files.push(SampleFile {
+            root,
+            path: file,
+            decoded: None,
+        });
         document.validate()?;
         Ok(document)
+    }
+
+    /// Retain a host's decoded sample for playback even if the source is later unlinked.
+    pub fn with_resident_sample_file(
+        &self,
+        root: &Path,
+        file: &Path,
+        audio: Arc<Audio>,
+        channels: u16,
+    ) -> Result<Self, ProjectError> {
+        if !(1..=2).contains(&channels) || audio.frames.is_empty() || audio.validate().is_err() {
+            return Err(ProjectError::InvalidManifest(
+                "invalid resident audio".into(),
+            ));
+        }
+        let mut document = self.with_sample_file(root, file)?;
+        document
+            .sample_files
+            .last_mut()
+            .expect("just granted")
+            .decoded = Some((audio, channels));
+        Ok(document)
+    }
+
+    /// Playback retains PCM. File operations still validate the exact path independently.
+    pub fn resident_sample(&self, path: &Path) -> Option<(&Arc<Audio>, u16)> {
+        if let Some(staged) = self.prepared_audio(path) {
+            return Some((staged.audio(), staged.channels()));
+        }
+        let grant = self
+            .sample_files
+            .iter()
+            .find(|entry| entry.path.as_os_str() == path.as_os_str())?;
+        grant
+            .decoded
+            .as_ref()
+            .map(|(pcm, channels)| (pcm, *channels))
     }
 
     /// Lists each approved root and the exact canonical sample path it grants.
     pub fn sample_files(&self) -> impl Iterator<Item = (&Path, &Path)> {
         self.sample_files
             .iter()
-            .map(|(root, file)| (root.path(), file.as_path()))
+            .map(|entry| (entry.root.path(), entry.path.as_path()))
     }
 
     /// Copies plugin state into private storage and returns its bundle-relative content name.
@@ -205,6 +253,15 @@ impl ProjectDocument {
         }
         document.validate()?;
         Ok((document, reference))
+    }
+
+    /// Keeps the staged state of live instruments preserved when restoring a snapshot.
+    pub fn inherit_staged_plugin_state(&mut self, source: &Self, reference: &str) {
+        if let Some(state) = source.staged_states.get(reference) {
+            self.staged_states
+                .entry(reference.to_owned())
+                .or_insert_with(|| state.clone());
+        }
     }
 
     /// Returns the private path only for an exact staged state reference.
@@ -227,6 +284,7 @@ impl ProjectDocument {
         }
         let mut document = self.clone();
         document.sample_files.clone_from(&source.sample_files);
+        document.prepared_audio.clone_from(&source.prepared_audio);
         document.staged_states.clone_from(&source.staged_states);
         document.rebase_script_sidecars(source)?;
         document.validate()?;
@@ -268,10 +326,12 @@ impl ProjectDocument {
     /// Resolves a relative reference against the bundle and then the approved sample roots.
     /// Absolute references must match an exact grant or be beneath an approved sample root.
     pub fn resolve_sample(&self, reference: &str) -> Result<PathBuf, ProjectError> {
-        if let Some((root, file)) = self
+        if let Some(SampleFile {
+            root, path: file, ..
+        }) = self
             .sample_files
             .iter()
-            .find(|(_, file)| file.as_os_str() == Path::new(reference).as_os_str())
+            .find(|entry| entry.path.as_os_str() == Path::new(reference).as_os_str())
         {
             let resolved = root
                 .resolve_absolute(file)

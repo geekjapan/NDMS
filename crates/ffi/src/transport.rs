@@ -3,13 +3,18 @@
 // Legacy transport ABI and meter layout follow Nota ea4778c2.
 
 mod click;
+mod clock;
 mod mapping;
+pub(crate) mod placement;
 mod presentation;
 mod sections;
 pub(crate) mod tempo;
 mod tempo_selftest;
 
-pub(crate) use click::{Runtime, render};
+pub(crate) use click::{
+    Runtime, cancel_count_in, count_in_frames, record_position, render, start_count_in,
+};
+pub(crate) use clock::ClockPosition;
 pub(crate) use presentation::hide_snapshot;
 
 use std::{
@@ -17,10 +22,11 @@ use std::{
     slice,
 };
 
-use ndms_transport::{MeterMap, MeterMarker};
+use ndms_project::ProjectDocument;
+use ndms_transport::{MeterMap, MeterMarker, TempoMap};
 use serde_json::{Value, json};
 
-use crate::{NotaEngine, NotaResult, access, change};
+use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -197,6 +203,35 @@ pub unsafe extern "C" fn nota_transport_meter_marker(
             NotaResult::Ok
         },
     )
+}
+
+// Project application resets the track graph before asking for the existing loop region
+// when an older document omitted it. The transport controls survive that graph reset.
+pub(crate) fn preserve_loop(fresh: ProjectDocument, previous: &ProjectDocument) -> ProjectDocument {
+    let source = &previous.manifest()["transport"];
+    if ["loopOn", "loopStart", "loopEnd"]
+        .iter()
+        .all(|key| source.get(key).is_none())
+    {
+        return fresh;
+    }
+    let mut manifest = fresh.manifest().clone();
+    for key in ["loopOn", "loopStart", "loopEnd"] {
+        if let Some(value) = source.get(key) {
+            manifest["transport"][key] = value.clone();
+        }
+    }
+    fresh
+        .with_manifest(manifest)
+        .expect("validated loop settings")
+}
+
+pub(crate) fn loop_landing(engine: &Engine, tempo: &TempoMap) -> Option<ClockPosition> {
+    let settings = &engine.document().manifest()["transport"];
+    if !engine.playing() || settings["loopOn"] != true {
+        return None;
+    }
+    ClockPosition::at_beat(tempo, settings["loopStart"].as_f64()?, engine.sample_rate()).ok()
 }
 
 #[unsafe(no_mangle)]

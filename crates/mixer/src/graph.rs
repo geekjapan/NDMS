@@ -703,9 +703,8 @@ impl Builder {
             let mut arrival = if own_source { stage.arrival } else { 0 };
             for input in &mut stage.inputs {
                 input.from = positions[input.from];
-                if input.enabled {
-                    arrival = arrival.max(graph.stages[input.from].arrival);
-                }
+                // Mute and solo gate audio without changing the latency of an authored route.
+                arrival = arrival.max(graph.stages[input.from].arrival);
             }
             if let Some(key) = &mut stage.key {
                 key.from = positions[key.from];

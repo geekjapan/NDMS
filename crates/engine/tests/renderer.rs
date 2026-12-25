@@ -956,6 +956,39 @@ fn session_slot_position_includes_legato_carry() {
 }
 
 #[test]
+fn audio_session_uses_tempo_lane_cycle_boundaries() {
+    let doc = variant(|manifest| {
+        manifest["master"]["automation"] = json!([{"target":6, "points":[
+            {"beat":0,"value":120},{"beat":0.0625,"value":60}
+        ]}]);
+        manifest["session"]["launchQuant"] = json!(0);
+        let track = &mut manifest["tracks"][0];
+        let mut sample = track["audioClips"][0].clone();
+        sample["lengthFrames"] = json!(300);
+        track["sessionSlots"] = json!([{"scene":0,"loop":true,"lengthBeats":0.03125,
+            "audio":sample}]);
+    });
+    let tempo = ndms_transport::TempoMap::from_manifest(doc.manifest()).unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    renderer.queue_slot_with_velocity(0, 0, 1.0, false).unwrap();
+    let mut pcm = vec![[0.; 2]; tempo.beat_to_frame(0.125, RATE) as usize];
+    for block in pcm.chunks_mut(127) {
+        renderer.process(block);
+    }
+    let hits: Vec<_> = pcm
+        .iter()
+        .enumerate()
+        .filter_map(|(i, frame)| (*frame != [0.; 2]).then_some(i))
+        .collect();
+    assert_eq!(
+        hits,
+        (0..4)
+            .map(|cycle| { tempo.beat_to_frame(f64::from(cycle) * 0.03125, RATE) as usize + 257 })
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn persisted_launch_velocity_scales_only_the_audio_slot_and_quantizes_scene_stop() {
     let doc = variant(|manifest| {
         manifest["session"]["launchQuant"] = json!(0.03125);

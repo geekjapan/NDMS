@@ -17,6 +17,7 @@ use crate::{
 };
 
 const PLAYER_EVENTS: usize = 16_384;
+pub(crate) const MAX_MIDI_SOURCES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Schedule {
@@ -230,6 +231,10 @@ pub(crate) struct SessionClip {
     pub clip: Clip,
 }
 
+#[path = "midi_routes.rs"]
+mod midi_routes;
+use midi_routes::MidiRoutes;
+
 pub(crate) struct MidiRender {
     pub timeline: MidiTimeline,
     pub player: MidiPlayer,
@@ -246,6 +251,7 @@ pub(crate) struct MidiRender {
     output: Vec<MidiEvent>,
     intermediate: Vec<MidiEvent>,
     pub(crate) live: LiveMidi,
+    routes: Option<MidiRoutes>,
 }
 
 impl MidiRender {
@@ -255,6 +261,7 @@ impl MidiRender {
         staged: bool,
         audio: bool,
         tracks: usize,
+        sources: Vec<Vec<usize>>,
     ) -> Result<Self, RenderError> {
         let input = timeline
             .arrangement_max_track_events(MIX_FRAMES as u32)
@@ -289,6 +296,7 @@ impl MidiRender {
             output: allocated(output)?,
             intermediate: allocated(if staged { output } else { 0 })?,
             live: LiveMidi::new(tracks)?,
+            routes: MidiRoutes::new(sources, input.max(output))?,
         })
     }
 
@@ -346,8 +354,11 @@ impl MidiRender {
         self.mode != Schedule::Indexed
     }
 
-    pub fn seek(&mut self, frame: u64) {
+    pub fn seek(&mut self, frame: u64, preserve_live: bool) {
         self.live.reset();
+        if let Some(routes) = &mut self.routes {
+            routes.reset(preserve_live);
+        }
         if frame == 0 {
             self.player.sync_arrangement(frame);
             self.mode = Schedule::Indexed;
@@ -361,10 +372,13 @@ impl MidiRender {
     pub fn wrap_arrangement(&mut self, landing: u64, previous_end: u64) {
         let indexed = self.mode == Schedule::Indexed;
         if !self.timeline.has_articulation_switches() && !self.player.has_articulation_holds() {
-            self.seek(landing);
+            self.seek(landing, false);
             return;
         }
         self.live.reset();
+        if let Some(routes) = &mut self.routes {
+            routes.reset(false);
+        }
         self.player
             .wrap_arrangement(landing, indexed.then_some(previous_end));
         self.mode = Schedule::Chase;
@@ -401,6 +415,51 @@ impl MidiRender {
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
         Ok(scheduled)
+    }
+
+    pub fn queue_slot_immediate(
+        &mut self,
+        frame: u64,
+        track: usize,
+        scene: usize,
+    ) -> Result<u64, SceneError> {
+        self.ensure_clock(frame, true);
+        let at = self
+            .player
+            .queue_slot_immediate(&self.timeline, track, scene)
+            .map_err(scene_error)?;
+        self.mode = Schedule::Session;
+        Ok(at)
+    }
+
+    pub fn queue_slot_relaunch(
+        &mut self,
+        frame: u64,
+        track: usize,
+        scene: usize,
+    ) -> Result<u64, SceneError> {
+        self.ensure_clock(frame, true);
+        let at = self
+            .player
+            .queue_slot_relaunch(&self.timeline, track, scene)
+            .map_err(scene_error)?;
+        self.mode = Schedule::Session;
+        Ok(at)
+    }
+
+    pub fn queue_landing_scene(
+        &mut self,
+        frame: u64,
+        scene: usize,
+        quantum: Option<f64>,
+    ) -> Result<u64, SceneError> {
+        self.ensure_clock(frame, true);
+        let at = self
+            .player
+            .queue_landing_scene(&self.timeline, scene, quantum)
+            .map_err(scene_error)?;
+        self.mode = Schedule::Session;
+        Ok(at)
     }
 
     pub fn release_slot(&mut self, track: usize, scene: usize) -> Result<Option<u64>, SceneError> {
@@ -663,20 +722,15 @@ impl MidiRender {
         }
     }
 
-    pub fn process(
+    fn prepare_events(
         &mut self,
         instrument: &mut PlayedInstrument,
         tempo: &TempoMap,
         rate: u32,
         track: usize,
         start: u64,
-        (frames, key, activity): (
-            &mut [Frame],
-            Option<&[Frame]>,
-            Option<crate::routing_activity::ActivityBlock<'_>>,
-        ),
-    ) -> Option<&[MidiEvent]> {
-        instrument.begin_part_block();
+        (frames, activity): (usize, Option<crate::routing_activity::ActivityBlock<'_>>),
+    ) -> Option<&mut Vec<MidiEvent>> {
         let mut overflow = false;
         self.input.clear();
         if self.live.preview {
@@ -694,7 +748,7 @@ impl MidiRender {
         } else {
             let articulation_enabled = self.articulation_enabled[track];
             self.timeline
-                .arrangement_track_events(track, start, frames.len() as u32, |event| {
+                .arrangement_track_events(track, start, frames as u32, |event| {
                     if !articulation_enabled
                         && matches!(
                             event.kind,
@@ -715,39 +769,110 @@ impl MidiRender {
         {
             activity.midi(track, false);
         }
-        let events = if instrument.chain.is_empty() {
-            &mut self.input
-        } else {
-            self.output.clear();
-            let beat = tempo.frame_to_beat(start, rate);
-            overflow |= !instrument.chain.process(
+        if instrument.chain.is_empty() {
+            return Some(&mut self.input);
+        }
+        self.output.clear();
+        instrument
+            .chain
+            .process(
                 &self.timeline,
-                (start, beat, tempo.bpm_at(beat)),
-                (frames.len() as u32, track, activity),
-                &self.input,
-                &mut self.output,
-                &mut self.intermediate,
-            );
-            &mut self.output
+                AutomationClock::Song { tempo, rate },
+                start,
+                (
+                    frames as u32,
+                    track,
+                    activity,
+                    !self.live.preview && self.active_slot(track).is_none(),
+                ),
+                &mut self.input,
+                (&mut self.output, &mut self.intermediate),
+            )
+            .then_some(&mut self.output)
+    }
+
+    pub(crate) fn prepare_routed_events(
+        &mut self,
+        tracks: &mut [crate::TrackSource],
+        tempo: &TempoMap,
+        rate: u32,
+        start: u64,
+        (frames, activity): (usize, Option<crate::routing_activity::ActivityBlock<'_>>),
+    ) -> bool {
+        let Some(mut routes) = self.routes.take() else {
+            return true;
         };
-        if !overflow {
-            if !self.live.preview && self.mode == Schedule::Session && !instrument.dynamic_clock {
-                render_session(instrument, &self.clocks, rate, start, (frames, key), events);
+        let mut valid = true;
+        for (track, own) in routes.wires().iter_mut().enumerate() {
+            let (Some(own), crate::TrackSource::Instrument(instrument)) = (own, &mut tracks[track])
+            else {
+                continue;
+            };
+            own.clear();
+            if let Some(events) =
+                self.prepare_events(instrument, tempo, rate, track, start, (frames, activity))
+            {
+                own.extend_from_slice(events);
             } else {
-                instrument.render(tempo, rate, start, (frames, key), events);
-            }
-            if !instrument.custom_faulted() {
-                if let Some(activity) = activity {
-                    activity.instrument(track, frames, key);
-                    if events.iter().any(is_activity_event) {
-                        activity.midi(track, true);
-                    }
-                }
-                self.live
-                    .observe(track, events, &instrument.instrument, frames);
+                valid = false;
             }
         }
-        (!overflow).then_some(events.as_slice())
+        self.routes = Some(routes);
+        valid
+    }
+
+    pub fn process(
+        &mut self,
+        instrument: &mut PlayedInstrument,
+        tempo: &TempoMap,
+        rate: u32,
+        track: usize,
+        start: u64,
+        (frames, key, activity): (
+            &mut [Frame],
+            Option<&[Frame]>,
+            Option<crate::routing_activity::ActivityBlock<'_>>,
+        ),
+    ) -> Option<&[MidiEvent]> {
+        instrument.begin_part_block();
+        let events = if self
+            .routes
+            .as_ref()
+            .is_some_and(|routes| routes.participates(track))
+        {
+            self.routes.as_mut()?.gather(track)?
+        } else {
+            let use_input = instrument.chain.is_empty();
+            self.prepare_events(
+                instrument,
+                tempo,
+                rate,
+                track,
+                start,
+                (frames.len(), activity),
+            )?;
+            if use_input {
+                &mut self.input
+            } else {
+                &mut self.output
+            }
+        };
+        if !self.live.preview && self.mode == Schedule::Session && !instrument.dynamic_clock {
+            render_session(instrument, &self.clocks, rate, start, (frames, key), events);
+        } else {
+            instrument.render(tempo, rate, start, (frames, key), events);
+        }
+        if !instrument.custom_faulted() {
+            if let Some(activity) = activity {
+                activity.instrument(track, frames, key);
+                if events.iter().any(is_activity_event) {
+                    activity.midi(track, true);
+                }
+            }
+            self.live
+                .observe(track, events, &instrument.instrument, frames);
+        }
+        Some(events.as_slice())
     }
 }
 

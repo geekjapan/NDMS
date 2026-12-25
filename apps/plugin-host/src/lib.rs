@@ -2,24 +2,51 @@
 
 #[cfg(target_os = "macos")]
 mod au;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 mod backend;
 #[cfg(target_os = "macos")]
 mod editor;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 mod vst2;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 mod vst3;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod windows;
 
-#[cfg(target_os = "macos")]
-mod macos {
-    use std::{
-        env, io,
-        path::Path,
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
+#[cfg(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod hosted {
+    use std::{env, io, path::Path, sync::mpsc, thread, time::Duration};
+
+    #[cfg(target_os = "macos")]
+    use std::time::Instant;
 
     use ndms_plugins::{
         BLOCK_FRAMES, BinaryFormat, PluginError, PluginHost, PluginId, StagedBinary, probe,
@@ -27,17 +54,19 @@ mod macos {
         wire::{self, Reply, Request, WORKER_ARGUMENT},
     };
 
+    #[cfg(target_os = "macos")]
     use crate::{
         au::{self, Unit},
-        backend::PluginBackend,
         editor::Editor,
-        vst2, vst3,
     };
+    use crate::{backend::PluginBackend, vst2, vst3};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const SAMPLE_RATE: u32 = 48_000;
 
     pub fn run_scanner() -> Result<(), PluginError> {
+        #[cfg(windows)]
+        crate::windows::restrict_dll_search()?;
         let args: Vec<_> = env::args_os().skip(1).collect();
         let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
         match args.as_slice() {
@@ -75,6 +104,8 @@ mod macos {
     }
 
     pub fn run_host() -> Result<(), PluginError> {
+        #[cfg(windows)]
+        crate::windows::restrict_dll_search()?;
         let args: Vec<_> = env::args_os().skip(1).collect();
         let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
         match args.as_slice() {
@@ -99,6 +130,7 @@ mod macos {
                     TIMEOUT,
                 )?)
             }
+            #[cfg(target_os = "macos")]
             ["editor", id] => {
                 let mut host =
                     PluginHost::open(&env::current_exe()?, id.parse()?, SAMPLE_RATE, TIMEOUT)?;
@@ -108,9 +140,11 @@ mod macos {
                 }
                 host.close()
             }
-            _ => Err(PluginError::InvalidRequest(
-                "usage: ndms-plugin-host impulse <id> [<path>] | editor <id>",
-            )),
+            _ => Err(PluginError::InvalidRequest(if cfg!(target_os = "macos") {
+                "usage: ndms-plugin-host impulse <id> [<path>] | editor <id>"
+            } else {
+                "usage: ndms-plugin-host impulse <id> <path>"
+            })),
         }
     }
 
@@ -140,12 +174,34 @@ mod macos {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn stock_catalog() -> Result<Reply, PluginError> {
+        au::scan().map(Reply::Catalog)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn stock_catalog() -> Result<Reply, PluginError> {
+        Err(PluginError::Rejected(
+            "VST scanning requires an explicitly approved binary path".into(),
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_stock(id: PluginId, sample_rate: u32) -> Result<Box<dyn PluginBackend>, PluginError> {
+        Unit::open(id, sample_rate).map(|unit| Box::new(unit) as Box<dyn PluginBackend>)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn open_stock(_id: PluginId, _sample_rate: u32) -> Result<Box<dyn PluginBackend>, PluginError> {
+        Err(PluginError::Rejected("Audio Units require macOS".into()))
+    }
+
     fn scan_worker() -> Result<(), PluginError> {
         let request = wire::read(&mut io::stdin().lock())?;
         let result = match request {
-            Some(Request::Scan) => au::scan().map(Reply::Catalog),
-            Some(Request::Probe { id }) => Unit::open(id, SAMPLE_RATE).and_then(|unit| {
-                let info = unit.info.clone();
+            Some(Request::Scan) => stock_catalog(),
+            Some(Request::Probe { id }) => open_stock(id, SAMPLE_RATE).and_then(|unit| {
+                let info = unit.info().clone();
                 unit.close()?;
                 Ok(Reply::Info(info))
             }),
@@ -184,9 +240,7 @@ mod macos {
         let mut output = io::stdout().lock();
         let request = requests.recv().ok().transpose()?.flatten();
         let opened = match request {
-            Some(Request::Open { id, sample_rate }) => {
-                Unit::open(id, sample_rate).map(|unit| Box::new(unit) as Box<dyn PluginBackend>)
-            }
+            Some(Request::Open { id, sample_rate }) => open_stock(id, sample_rate),
             Some(Request::OpenBinary {
                 id,
                 path,
@@ -202,10 +256,16 @@ mod macos {
             }
         };
         send(&mut output, Ok(Reply::Info(unit.info().clone())))?;
-        let mut editor = Editor::default();
-        let close = host_requests(unit.as_mut(), &mut editor, requests, &mut output);
-        // Detach the native view before releasing its window on every exit path.
-        editor.close(unit.as_mut());
+        #[cfg(target_os = "macos")]
+        let close = {
+            let mut editor = Editor::default();
+            let close = host_requests(unit.as_mut(), &mut editor, requests, &mut output);
+            // Detach the native view before releasing its window on every exit path.
+            editor.close(unit.as_mut());
+            close
+        };
+        #[cfg(not(target_os = "macos"))]
+        let close = host_requests(unit.as_mut(), requests, &mut output);
         if close? {
             send(&mut output, unit.close().map(|()| Reply::Done))?;
         }
@@ -214,15 +274,19 @@ mod macos {
 
     fn host_requests(
         unit: &mut dyn PluginBackend,
-        editor: &mut Editor,
+        #[cfg(target_os = "macos")] editor: &mut Editor,
         requests: mpsc::Receiver<Result<Option<Request>, PluginError>>,
         output: &mut impl io::Write,
     ) -> Result<bool, PluginError> {
         // Run AppKit at display cadence, not once per 64-frame audio request.
+        #[cfg(target_os = "macos")]
         const FRAME: Duration = Duration::from_millis(16);
+        #[cfg(target_os = "macos")]
         let mut refresh = Instant::now();
+        #[cfg(target_os = "macos")]
         let mut editor_hold = false;
         loop {
+            #[cfg(target_os = "macos")]
             let request = if editor.has_window() {
                 match requests.recv_timeout(refresh.saturating_duration_since(Instant::now())) {
                     Ok(request) => request?,
@@ -236,10 +300,14 @@ mod macos {
             } else {
                 requests.recv().ok().transpose()?.flatten()
             };
+            #[cfg(not(target_os = "macos"))]
+            let request = requests.recv().ok().transpose()?.flatten();
             let Some(request) = request else {
                 return Ok(false);
             };
+            #[cfg(target_os = "macos")]
             unit.set_editor_visible(editor_hold || editor.has_window());
+            #[cfg(target_os = "macos")]
             let serviced = matches!(request, Request::OpenEditor | Request::ServiceEditor { .. });
             let result = match request {
                 Request::Process {
@@ -257,22 +325,29 @@ mod macos {
                 Request::SetSleepMode { automatic } => {
                     unit.set_automatic_sleep(automatic).map(|()| Reply::Done)
                 }
-                Request::SetParameter { id, value } => unit
-                    .set_parameter(id, value)
-                    .and_then(|()| notify_editor(unit, editor, Some(id)))
-                    .map(|()| Reply::Done),
+                Request::SetParameter { id, value } => {
+                    let result = unit.set_parameter(id, value);
+                    #[cfg(target_os = "macos")]
+                    let result = result.and_then(|()| notify_editor(unit, editor, Some(id)));
+                    result.map(|()| Reply::Done)
+                }
                 Request::SaveState => unit.state().map(Reply::State),
-                Request::RestoreState(state) => unit
-                    .restore(&state)
-                    .and_then(|()| notify_editor(unit, editor, None))
-                    .map(|()| Reply::Done),
+                Request::RestoreState(state) => {
+                    let result = unit.restore(&state);
+                    #[cfg(target_os = "macos")]
+                    let result = result.and_then(|()| notify_editor(unit, editor, None));
+                    result.map(|()| Reply::Done)
+                }
                 Request::Reset => unit.reset().map(|()| Reply::Done),
                 Request::SetOffline { offline } => unit.set_offline(offline).map(|()| Reply::Done),
+                #[cfg(target_os = "macos")]
                 Request::OpenEditor => match objc2::rc::autoreleasepool(|_| editor.open(unit)) {
                     Ok(info) => Ok(Reply::Editor(Some(info))),
                     Err(error) => Ok(Reply::Rejected(error.to_string())),
                 },
+                #[cfg(target_os = "macos")]
                 Request::EditorStatus => Ok(Reply::Editor(editor.status())),
+                #[cfg(target_os = "macos")]
                 Request::SetEditorHold { held } => {
                     if unit.processing_status().is_none() {
                         Err(PluginError::InvalidRequest(
@@ -289,6 +364,7 @@ mod macos {
                         PluginError::InvalidRequest("backend has no processing status"),
                     )
                 }
+                #[cfg(target_os = "macos")]
                 Request::ServiceEditor { claimed } => {
                     if claimed.len() > ndms_plugins::MAX_EDITOR_KEYS {
                         Err(PluginError::InvalidRequest("too many editor key claims"))
@@ -297,10 +373,21 @@ mod macos {
                         Ok(Reply::EditorEvents { window, events })
                     }
                 }
+                #[cfg(target_os = "macos")]
                 Request::CloseEditor => {
                     editor.close(unit);
                     Ok(Reply::Done)
                 }
+                #[cfg(not(target_os = "macos"))]
+                Request::OpenEditor
+                | Request::ServiceEditor { .. }
+                | Request::SetEditorHold { .. } => Err(PluginError::Rejected(
+                    "native VST editor windows require macOS".into(),
+                )),
+                #[cfg(not(target_os = "macos"))]
+                Request::EditorStatus => Ok(Reply::Editor(None)),
+                #[cfg(not(target_os = "macos"))]
+                Request::CloseEditor => Ok(Reply::Done),
                 Request::Close => return Ok(true),
                 _ => Err(PluginError::Protocol("unexpected host request")),
             };
@@ -308,6 +395,7 @@ mod macos {
                 // A failed native call may have changed the instance. Require a fresh worker.
                 return Ok(false);
             }
+            #[cfg(target_os = "macos")]
             if serviced {
                 refresh = Instant::now() + FRAME;
             } else if editor.has_window() && Instant::now() >= refresh {
@@ -317,6 +405,7 @@ mod macos {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn notify_editor(
         unit: &dyn PluginBackend,
         editor: &Editor,
@@ -353,15 +442,36 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub use macos::{run_host, run_scanner};
+#[cfg(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub use hosted::{run_host, run_scanner};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
 pub fn run_host() -> Result<(), ndms_plugins::PluginError> {
     Err(ndms_plugins::PluginError::Worker(
-        "this plugin worker currently requires macOS".to_owned(),
+        "this plugin worker requires macOS or x86_64/aarch64 Linux".to_owned(),
     ))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
 pub use run_host as run_scanner;

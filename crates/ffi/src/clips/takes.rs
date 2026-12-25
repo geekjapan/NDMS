@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::state::Engine;
+use crate::state::{CLIP_SAMPLE_INSTANCE, Engine};
 use crate::{NotaEngine, NotaResult, access, change};
 
 use super::arrangement::{clip_end, overwrite};
@@ -227,6 +228,7 @@ pub extern "C" fn nota_clip_set_take_id(
                 object.insert("takeId".into(), json!(id));
             }
             if let Some(path) = shared {
+                object.remove(CLIP_SAMPLE_INSTANCE);
                 object.insert("sample".into(), json!(path));
             }
             Ok(())
@@ -469,6 +471,64 @@ fn plain_section<'a>(
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct TakeJoins {
+    persistent: u8,
+    playing: u8,
+}
+
+fn take_joins(engine: &Engine, row: &Value) -> Vec<TakeJoins> {
+    let clips = items(&row[AUDIO]);
+    let takes: HashMap<_, _> = items(&row["takes"])
+        .iter()
+        .filter_map(|take| {
+            let group = take["group"].as_i64()?;
+            (group >= 0).then_some((take["id"].as_i64()?, group))
+        })
+        .collect();
+    let group = |clip: &Value| clip["takeId"].as_i64().and_then(|id| takes.get(&id));
+    let marked = |clip: &Value| clip["joinedEdges"].as_u64().unwrap_or_default();
+    let active = |clip: &Value| clip["active"].as_bool().unwrap_or(true);
+    let mut heads = Vec::new();
+    let mut tails = Vec::new();
+    for (index, clip) in clips.iter().enumerate() {
+        if clip["warpEnabled"].as_i64().unwrap_or_default() != 0
+            || source_sample(engine, clip).is_none()
+        {
+            continue;
+        }
+        if let Some(end) = clip_end(engine, AUDIO, clip) {
+            heads.push((field(clip, "startBeat", 0.), index));
+            tails.push((end, index));
+        }
+    }
+    heads.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut masks = vec![TakeJoins::default(); clips.len()];
+    for (end, left) in tails {
+        let first = heads.partition_point(|&(start, _)| start < end - 1e-6);
+        for &(start, right) in &heads[first..] {
+            if start > end + 1e-6 {
+                break;
+            }
+            if left == right {
+                continue;
+            }
+            let (a, b) = (&clips[left], &clips[right]);
+            let same_take = group(a).is_some_and(|group_a| Some(group_a) == group(b));
+            let retained = marked(a) & 2 != 0 && marked(b) & 1 != 0;
+            if same_take || retained {
+                masks[left].persistent |= 2;
+                masks[right].persistent |= 1;
+                if active(a) && active(b) {
+                    masks[left].playing |= 2;
+                    masks[right].playing |= 1;
+                }
+            }
+        }
+    }
+    masks
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_track_takes_flatten(engine: *mut NotaEngine, track: i32) -> NotaResult {
     change(engine, |e| {
@@ -479,6 +539,7 @@ pub extern "C" fn nota_track_takes_flatten(engine: *mut NotaEngine, track: i32) 
             return Err(INVALID);
         }
         let original = items(&row[AUDIO]);
+        let joins = take_joins(e, row);
         let mut groups = Vec::new();
         let mut packed = Vec::new();
         let mut merged = Vec::new();
@@ -515,19 +576,20 @@ pub extern "C" fn nota_track_takes_flatten(engine: *mut NotaEngine, track: i32) 
             let mut frames = vec![[0.0_f32; 2]; reference.frame_count()];
             let rate = f64::from(reference.sample_rate());
             let device_factor = f64::from(e.sample_rate()) / rate;
+            let mut outer_joins = 0;
             for section in &sections {
                 remove.insert(section.index);
                 let offset = section.offset;
                 let end = offset + section.length;
-                let hints = section.clip["joinedEdges"].as_i64().unwrap_or(0);
-                let fade_head = offset != lo
-                    && hints & 1 == 0
-                    && !sections
-                        .iter()
-                        .any(|other| other.offset + other.length == offset);
-                let fade_tail = end != hi
-                    && hints & 2 == 0
-                    && !sections.iter().any(|other| other.offset == end);
+                let joined = joins[section.index];
+                if offset == lo {
+                    outer_joins |= joined.persistent & 1;
+                }
+                if end == hi {
+                    outer_joins |= joined.persistent & 2;
+                }
+                let fade_head = offset != lo && joined.playing & 1 == 0;
+                let fade_tail = end != hi && joined.playing & 2 == 0;
                 let fade = (0.003 * rate).min(section.length as f64 / 2.0);
                 let gain = field(section.clip, "gain", 1.0) as f32;
                 const BLOCK: usize = 8192;
@@ -565,11 +627,11 @@ pub extern "C" fn nota_track_takes_flatten(engine: *mut NotaEngine, track: i32) 
             ));
             merged.push(
                 json!({"startBeat":take_beat(e,origin,lo as f64,rate),"sourceOffsetFrames":lo,
-                "lengthFrames":hi-lo,"gain":1,"active":true}),
+                "lengthFrames":hi-lo,"gain":1,"active":true,"joinedEdges":outer_joins}),
             );
         }
         let mut kept = Vec::new();
-        for (_, clip) in original
+        for (index, clip) in original
             .iter()
             .enumerate()
             .filter(|(i, _)| !remove.contains(i))
@@ -577,6 +639,9 @@ pub extern "C" fn nota_track_takes_flatten(engine: *mut NotaEngine, track: i32) 
             let mut clip = clip.clone();
             if takes.iter().any(|take| take["id"] == clip["takeId"]) {
                 clip.as_object_mut().ok_or(INVALID)?.remove("takeId");
+            }
+            if joins[index].persistent != 0 || !clip["joinedEdges"].is_null() {
+                clip["joinedEdges"] = json!(joins[index].persistent);
             }
             kept.push(clip);
         }

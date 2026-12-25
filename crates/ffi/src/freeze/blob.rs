@@ -22,10 +22,11 @@ pub(super) const MAX_FRAMES: usize = (i32::MAX as usize - HEADER_BYTES) / FRAME_
 pub(super) struct Frozen {
     pub(super) audio: Arc<Audio>,
     pub(super) samples_per_beat: f64,
-    pub(super) mapping: Option<Mapping>,
+    pub(super) mapping: Option<Arc<Mapping>>,
     pub(super) routing: Option<Routing>,
 }
 
+#[derive(Clone)]
 pub(super) struct Mapping {
     rate: f64,
     start: f64,
@@ -33,6 +34,7 @@ pub(super) struct Mapping {
     playback: Option<Playback>,
 }
 
+#[derive(Clone)]
 struct Playback {
     bpm: f64,
     points: Vec<Point>,
@@ -52,6 +54,28 @@ struct Point {
 }
 
 impl Frozen {
+    pub(super) fn retain_audio_timing(&mut self, bpm: f64, source: Option<&Mapping>) {
+        if self
+            .mapping
+            .as_ref()
+            .is_some_and(|timing| timing.playback.is_some())
+        {
+            return;
+        }
+        let timing = self.mapping.get_or_insert_with(|| {
+            Arc::new(Mapping {
+                rate: f64::from(self.audio.sample_rate),
+                start: 0.0,
+                capture: Vec::new(),
+                playback: None,
+            })
+        });
+        Arc::make_mut(timing).playback = Some(Playback {
+            bpm,
+            points: source.map_or_else(Vec::new, |source| source.capture.clone()),
+        });
+    }
+
     pub(super) fn size(&self) -> Option<i32> {
         let mut count = HEADER_BYTES + self.audio.frames.len() * FRAME_BYTES;
         if let Some(mapping) = &self.mapping {
@@ -108,7 +132,7 @@ impl Frozen {
             return None;
         }
         let mapping = if spb < 0.0 {
-            Some(Mapping::decode(&mut read)?)
+            Some(Arc::new(Mapping::decode(&mut read)?))
         } else {
             None
         };
@@ -445,7 +469,7 @@ mod tests {
                 frames: vec![[0.0; 2], [0.25; 2], [0.5; 2], [0.75; 2]],
             }),
             samples_per_beat: 4.0,
-            mapping: Some(Mapping {
+            mapping: Some(Arc::new(Mapping {
                 rate: 8.0,
                 start: 0.0,
                 capture: vec![flat_point(120.0)],
@@ -453,7 +477,7 @@ mod tests {
                     bpm: 60.0,
                     points: Vec::new(),
                 }),
-            }),
+            })),
             routing: Some(Routing {
                 latency: 8,
                 rate: 8.0,

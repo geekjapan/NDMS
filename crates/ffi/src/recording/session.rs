@@ -19,6 +19,10 @@ pub(crate) struct SlotTake {
     quantum: f64,
     fresh: bool,
     own_length: bool,
+    midi: bool,
+    cancelled: bool,
+    pub(crate) awaiting_count_in: bool,
+    skipped_audio_frames: usize,
 }
 
 pub(crate) fn slot_recording(engine: &Engine, track: i32) -> Option<SlotTake> {
@@ -32,6 +36,58 @@ pub(crate) fn slot_recording(engine: &Engine, track: i32) -> Option<SlotTake> {
         .find(|slot| slot.track == track)
 }
 
+pub(crate) fn provisional_length(engine: &Engine, track: i32, scene: i32) -> Option<f64> {
+    let slot = slot_recording(engine, track)?;
+    (slot.scene == scene && slot.fresh && slot.midi && !slot.cancelled && !slot.awaiting_count_in)
+        .then_some(if slot.limit > 0.0 { slot.limit } else { 4096.0 })
+}
+
+pub(crate) fn playing_scene(engine: &Engine, track: i32) -> Option<i32> {
+    let slot = slot_recording(engine, track)?;
+    (slot.midi && !slot.cancelled && !slot.awaiting_count_in && engine.frame() > slot.start_frame)
+        .then_some(slot.scene)
+}
+
+pub(crate) fn cancel_launch(engine: &mut Engine, track: i32, scene: i32) -> bool {
+    let Some(slot) = slot_recording(engine, track) else {
+        return false;
+    };
+    if slot.scene != scene || !slot.midi || slot.cancelled || engine.frame() > slot.start_frame {
+        return false;
+    }
+    cancel_pending(engine, slot);
+    if let Some(take) = &mut engine.recording.take
+        && let Some(target) = take.slots.iter_mut().find(|target| target.track == track)
+    {
+        target.cancelled = true;
+    }
+    true
+}
+
+fn cancel_pending(engine: &mut Engine, slot: SlotTake) {
+    if slot.midi
+        && engine.frame() <= slot.start_frame
+        && let Some(index) = engine.track_index(slot.track)
+        && let Ok(renderer) = engine.session_renderer()
+    {
+        renderer.cancel_slot(index);
+    }
+}
+
+pub(super) fn retry(engine: &mut Engine, old: &Take) -> Result<bool, NotaResult> {
+    crate::transport::cancel_count_in(engine);
+    for &slot in &old.slots {
+        cancel_pending(engine, slot);
+    }
+    for &slot in &old.slots {
+        if !start_request(engine, slot.track, slot.scene, true)? {
+            engine.recording.take = None;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn target(engine: &Engine) -> Option<(SlotTake, f64)> {
     let take = engine.recording.take.as_ref()?;
     let target = *take.slots.first()?;
@@ -39,6 +95,9 @@ pub(crate) fn target(engine: &Engine) -> Option<(SlotTake, f64)> {
 }
 
 fn elapsed(engine: &Engine, target: SlotTake) -> f64 {
+    if target.cancelled || target.awaiting_count_in {
+        return 0.0;
+    }
     let clock = (engine.position() - target.start_beat).max(0.0);
     if target.limit > 0.0 {
         clock.min(target.limit)
@@ -53,7 +112,12 @@ fn captured_elapsed(take: &Take, target: SlotTake) -> f64 {
         .iter()
         .find(|lane| lane.track == target.track)
         .map_or(0.0, |lane| {
-            take.beat_after_frames(target.start_beat, lane.captured.len()) - target.start_beat
+            take.beat_after_frames(
+                target.start_beat,
+                lane.captured
+                    .len()
+                    .saturating_sub(target.skipped_audio_frames),
+            ) - target.start_beat
         });
     if target.limit > 0.0 {
         received.min(target.limit)
@@ -63,6 +127,15 @@ fn captured_elapsed(take: &Take, target: SlotTake) -> f64 {
 }
 
 pub(crate) fn start(engine: &mut Engine, track: i32, scene: i32) -> Result<bool, NotaResult> {
+    start_request(engine, track, scene, false)
+}
+
+fn start_request(
+    engine: &mut Engine,
+    track: i32,
+    scene: i32,
+    retry: bool,
+) -> Result<bool, NotaResult> {
     let index = session::locate(engine, track, scene)?;
     let track_kind = engine.document().manifest()["tracks"][index]["type"]
         .as_u64()
@@ -71,7 +144,10 @@ pub(crate) fn start(engine: &mut Engine, track: i32, scene: i32) -> Result<bool,
         return Ok(false);
     }
     if let Some(take) = &engine.recording.take {
-        if take.slots.is_empty() || take.slots.len() == MAX_LANES {
+        if take.slots.is_empty()
+            || take.slots.len() == MAX_LANES
+            || take.slots.iter().any(|slot| slot.awaiting_count_in)
+        {
             return Ok(false);
         }
         if take.slots.iter().any(|slot| slot.track == track) {
@@ -119,17 +195,80 @@ pub(crate) fn start(engine: &mut Engine, track: i32, scene: i32) -> Result<bool,
         None
     };
     let mut next = slot_plan(engine, track, scene, track_kind == 0)?;
-    let arrangement = engine.playing() && crate::session::playback::arrangement_active(engine);
-    if track_kind == 1 {
-        if engine
-            .cached_renderer()
-            .and_then(|renderer| renderer.active_slot(index))
-            != Some(scene as usize)
-        {
-            let frame = engine
+    next.awaiting_count_in =
+        engine.recording.take.is_none() && crate::transport::start_count_in(engine)?;
+    if !next.awaiting_count_in {
+        activate(engine, &mut next, false, retry)?;
+    }
+
+    let mut take = match engine.recording.take.take() {
+        Some(take) => take,
+        None => setup_take(engine, engine.position())?,
+    };
+    take.loop_window = None;
+    take.slots.push(next);
+    if let Some(audio) = audio {
+        take.audio.push(audio);
+        engine.recording.last_audio_start = next.start_beat;
+    } else {
+        let held = engine
+            .recording
+            .presses
+            .iter()
+            .filter_map(|press| {
+                let source =
+                    super::recording_source(engine, press.track, track, press.note.source)?;
+                Some(super::NotaRecordHeldNote {
+                    source,
+                    start_beat: next.start_beat,
+                    ..press.note
+                })
+            })
+            .collect();
+        take.midi.push(MidiLane {
+            track,
+            held,
+            notes: Vec::new(),
+            controllers: Vec::new(),
+        });
+    }
+    engine.recording.take = Some(take);
+    engine.recording.start_status = 0;
+    engine.recording.skipped.clear();
+    if !next.awaiting_count_in {
+        engine.set_playing(true);
+    }
+    Ok(true)
+}
+
+fn activate(
+    engine: &mut Engine,
+    next: &mut SlotTake,
+    immediate: bool,
+    retry: bool,
+) -> Result<(), NotaResult> {
+    let index = session::locate(engine, next.track, next.scene)?;
+    let scene = next.scene;
+    let arrangement = crate::session::playback::arrangement_active(engine);
+    if next.midi {
+        if immediate {
+            engine
                 .session_renderer()?
-                .queue_slot_with_arrangement(index, scene as usize, arrangement)
+                .queue_slot_immediate(index, scene as usize)
                 .map_err(|_| NotaResult::InvalidArg)?;
+        } else if retry
+            || engine
+                .cached_renderer()
+                .and_then(|renderer| renderer.active_slot(index))
+                != Some(scene as usize)
+        {
+            let renderer = engine.session_renderer()?;
+            let frame = if retry {
+                renderer.queue_slot_relaunch(index, scene as usize)
+            } else {
+                renderer.queue_slot_with_arrangement(index, scene as usize, arrangement)
+            }
+            .map_err(|_| NotaResult::InvalidArg)?;
             next.start_frame = frame;
             next.start_beat =
                 engine.beat_at_seconds(frame as f64 / f64::from(engine.sample_rate()));
@@ -145,28 +284,51 @@ pub(crate) fn start(engine: &mut Engine, track: i32, scene: i32) -> Result<bool,
             .map_err(|_| NotaResult::InvalidArg)?;
     }
 
-    let mut take = match engine.recording.take.take() {
-        Some(take) => take,
-        None => setup_take(engine, engine.position())?,
-    };
-    take.loop_window = None;
-    take.slots.push(next);
-    if let Some(audio) = audio {
-        take.audio.push(audio);
-        engine.recording.last_audio_start = next.start_beat;
-    } else {
-        take.midi.push(MidiLane {
-            track,
-            held: Vec::new(),
-            notes: Vec::new(),
-            controllers: Vec::new(),
-        });
+    if retry && !next.midi {
+        let project = engine.document().manifest();
+        let quantum = project["session"]["launchQuant"].as_f64().unwrap_or(4.0);
+        if quantum > 0.0 {
+            let boundary = (next.start_beat / quantum).ceil() * quantum;
+            let frame = engine.session_renderer()?.arrangement_frame_at(boundary);
+            next.skipped_audio_frames = frame.saturating_sub(next.start_frame) as usize;
+            next.start_frame = frame;
+            next.start_beat = boundary;
+        }
     }
-    engine.recording.take = Some(take);
-    engine.recording.start_status = 0;
-    engine.recording.skipped.clear();
-    engine.set_playing(true);
-    Ok(true)
+    Ok(())
+}
+
+pub(crate) fn finish_count_in(engine: &mut Engine) -> Result<(), NotaResult> {
+    let Some(mut next) = engine.recording.take.as_ref().and_then(|take| {
+        take.slots
+            .iter()
+            .find(|slot| slot.awaiting_count_in)
+            .copied()
+    }) else {
+        return Ok(());
+    };
+    next.awaiting_count_in = false;
+    next.start_frame = engine.frame();
+    next.start_beat = engine.position();
+    activate(engine, &mut next, true, false)?;
+    if let Some(take) = &mut engine.recording.take
+        && let Some(target) = take.slots.iter_mut().find(|slot| slot.track == next.track)
+    {
+        *target = next;
+    }
+    Ok(())
+}
+
+pub(crate) fn cancel_count_in(engine: &mut Engine) {
+    if engine
+        .recording
+        .take
+        .as_ref()
+        .is_some_and(|take| take.slots.iter().any(|slot| slot.awaiting_count_in))
+    {
+        engine.recording.take = None;
+        crate::transport::cancel_count_in(engine);
+    }
 }
 
 fn slot_plan(engine: &Engine, track: i32, scene: i32, audio: bool) -> Result<SlotTake, NotaResult> {
@@ -177,7 +339,7 @@ fn slot_plan(engine: &Engine, track: i32, scene: i32, audio: bool) -> Result<Slo
     let global_quant = project["session"]["launchQuant"].as_f64().unwrap_or(4.0);
     let tempo_meter = MeterMap::from_manifest(project).map_err(|_| NotaResult::InvalidArg)?;
     let geometry = tempo_meter.at_beat(engine.position()).marker;
-    let bar = geometry.beats_per_bar();
+    let bar = f64::from(geometry.numerator);
     let index = session::locate(engine, track, scene)?;
     let settings = project["tracks"][index]["sessionTakeLengths"]
         .as_array()
@@ -218,12 +380,158 @@ fn slot_plan(engine: &Engine, track: i32, scene: i32, audio: bool) -> Result<Slo
         start_beat,
         limit,
         quantum,
-        fresh: audio || fresh,
+        fresh,
         own_length: mode == 2,
+        midi: !audio,
+        cancelled: false,
+        awaiting_count_in: false,
+        skipped_audio_frames: 0,
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LandingWait {
+    track: i32,
+    source: i32,
+    destination: i32,
+    quantum: Option<f64>,
+}
+
+pub(crate) fn clear_waiting_landing(engine: &mut Engine) {
+    engine.recording.landing_wait = None;
+}
+
+pub(crate) fn clear_landing(engine: &mut Engine) {
+    engine.recording.landed_slots.clear();
+    engine.recording.landing_wait = None;
+}
+
+pub(crate) fn has_waiting_landing(engine: &Engine) -> bool {
+    engine.recording.landing_wait.is_some_and(|wait| {
+        engine
+            .cached_renderer()
+            .is_some_and(|renderer| renderer.pending_scene() == Some(wait.destination as usize))
+    })
+}
+
+pub(crate) fn remap_scenes(
+    engine: &mut Engine,
+    map: impl Fn(i32) -> Option<i32>,
+    was_waiting: bool,
+) -> Result<(), NotaResult> {
+    let old_wait = engine.recording.landing_wait.take();
+    if let Some(take) = &mut engine.recording.take
+        && !take.slots.is_empty()
+    {
+        take.slots.retain_mut(|slot| {
+            let Some(scene) = map(slot.scene) else {
+                return false;
+            };
+            slot.scene = scene;
+            true
+        });
+        take.audio
+            .retain(|lane| take.slots.iter().any(|slot| slot.track == lane.track));
+        take.midi
+            .retain(|lane| take.slots.iter().any(|slot| slot.track == lane.track));
+        if take.slots.is_empty() {
+            engine.recording.take = None;
+        }
+    }
+    engine.recording.landed_slots.retain_mut(|(_, scene)| {
+        let Some(mapped) = map(*scene) else {
+            return false;
+        };
+        *scene = mapped;
+        true
+    });
+    if was_waiting
+        && let Some(wait) = old_wait
+        && let (Some(source), Some(destination)) = (map(wait.source), map(wait.destination))
+    {
+        engine
+            .session_renderer()?
+            .queue_landing_scene(destination as usize, wait.quantum)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        engine.recording.landing_wait = Some(LandingWait {
+            source,
+            destination,
+            ..wait
+        });
+    }
+    Ok(())
+}
+
+fn service_landing(engine: &mut Engine) -> Result<(), NotaResult> {
+    if !engine.playing() {
+        clear_landing(engine);
+        return Ok(());
+    }
+    if let Some(wait) = engine.recording.landing_wait {
+        let pending = engine.session_renderer()?.pending_scene();
+        if pending != Some(wait.destination as usize) {
+            engine.recording.landing_wait = None;
+        } else if session::slot(engine, wait.track, wait.source).is_none() {
+            engine.session_renderer()?.cancel_scene();
+            engine.recording.landing_wait = None;
+        }
+    }
+    let landed = std::mem::take(&mut engine.recording.landed_slots);
+    if engine.document().manifest()["session"]["follow"].as_bool() == Some(false) {
+        return Ok(());
+    }
+    for (track, scene) in landed {
+        let Some(slot) = session::slot(engine, track, scene) else {
+            continue;
+        };
+        if slot["audio"].is_null() && slot["notes"].as_array().is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let Ok(index) = session::locate(engine, track, scene) else {
+            continue;
+        };
+        let project = engine.document().manifest();
+        let Some(rule) = project["tracks"][index]["sessionLandingRules"]
+            .as_array()
+            .and_then(|rules| {
+                rules
+                    .iter()
+                    .find(|rule| rule["scene"].as_i64() == Some(i64::from(scene)))
+            })
+        else {
+            continue;
+        };
+        let scenes = session::scene_count(project);
+        let target = match rule["action"].as_i64() {
+            Some(1) => (scene + 1).rem_euclid(scenes),
+            Some(2) => rule["targetScene"]
+                .as_i64()
+                .and_then(|scene| i32::try_from(scene).ok())
+                .unwrap_or(-1),
+            _ => continue,
+        };
+        if !(0..scenes).contains(&target) {
+            continue;
+        }
+        let quantum = rule["quantBeats"]
+            .as_f64()
+            .filter(|quantum| *quantum >= 0.0);
+        engine
+            .session_renderer()?
+            .queue_landing_scene(target as usize, quantum)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        engine.recording.landing_wait = Some(LandingWait {
+            track,
+            source: scene,
+            destination: target,
+            quantum,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn poll(engine: &mut Engine) -> Result<(), NotaResult> {
+    service_landing(engine)?;
     let Some(take) = &engine.recording.take else {
         return Ok(());
     };
@@ -232,7 +540,9 @@ pub(crate) fn poll(engine: &mut Engine) -> Result<(), NotaResult> {
         .iter()
         .copied()
         .filter_map(|target| {
-            (target.limit > 0.0
+            (!target.cancelled
+                && !target.awaiting_count_in
+                && target.limit > 0.0
                 && elapsed(engine, target).max(captured_elapsed(take, target)) + 1e-9
                     >= target.limit)
                 .then_some(target.track)
@@ -249,6 +559,14 @@ pub(crate) fn stop(
     only_track: Option<i32>,
     relaunch: bool,
 ) -> Result<(), NotaResult> {
+    if engine.recording.take.as_ref().is_some_and(|take| {
+        take.slots.iter().any(|slot| {
+            slot.awaiting_count_in && only_track.is_none_or(|track| slot.track == track)
+        })
+    }) {
+        cancel_count_in(engine);
+        return Ok(());
+    }
     drain_queued(engine)?;
     let Some(mut take) = engine.recording.take.take() else {
         return Ok(());
@@ -257,7 +575,6 @@ pub(crate) fn stop(
         engine.recording.take = Some(take);
         return Ok(());
     }
-    let arrangement = crate::session::playback::arrangement_active(engine);
     let targets: Vec<_> = take
         .slots
         .iter()
@@ -266,6 +583,7 @@ pub(crate) fn stop(
         .collect();
     let mut landed = Vec::new();
     for slot in &targets {
+        cancel_pending(engine, *slot);
         match land(engine, &mut take, *slot) {
             Ok(true) => landed.push(*slot),
             Ok(false) => {}
@@ -286,14 +604,21 @@ pub(crate) fn stop(
             let index = session::locate(engine, slot.track, slot.scene)?;
             engine
                 .session_renderer()?
-                .queue_slot_with_arrangement(index, slot.scene as usize, arrangement)
+                .queue_slot_immediate(index, slot.scene as usize)
                 .map_err(|_| NotaResult::InvalidArg)?;
+            if slot.fresh {
+                engine.recording.landed_slots.push((slot.track, slot.scene));
+            }
         }
     }
     Ok(())
 }
 
 fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, NotaResult> {
+    if slot.cancelled || slot.awaiting_count_in || (slot.midi && engine.frame() <= slot.start_frame)
+    {
+        return Ok(false);
+    }
     let target = session::locate(engine, slot.track, slot.scene)?;
     let live_length = elapsed(engine, slot).max(captured_elapsed(take, slot));
     let existing =
@@ -318,17 +643,21 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
             - take.tempo.seconds_at(slot.start_beat))
             * f64::from(take.rate))
         .round() as usize;
+        let captured = audio
+            .captured
+            .get(slot.skipped_audio_frames..)
+            .unwrap_or_default();
         let count = if slot.limit > 0.0 {
-            audio.captured.len().min(maximum)
+            captured.len().min(maximum)
         } else {
-            audio.captured.len()
+            captured.len()
         };
         if count == 0 {
             return Ok(false);
         }
         let sample = Audio {
             sample_rate: take.rate,
-            frames: audio.captured[..count].to_vec(),
+            frames: captured[..count].to_vec(),
         };
         engine.edit_with_generated_audios(
             &[(sample, audio.width as u16)],
@@ -349,28 +678,8 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
     let Some(midi) = take.midi.iter().find(|lane| lane.track == slot.track) else {
         return Ok(false);
     };
-    if engine.frame() < slot.start_frame
-        || (midi.held.is_empty() && midi.notes.is_empty() && midi.controllers.is_empty())
-    {
-        return Ok(false);
-    }
-    let last = slot.start_beat + live_length;
-    let notes: Vec<_> = midi
-        .notes
-        .iter()
-        .map(|note| (note.on, note.end))
-        .chain(midi.held.iter().map(|note| (*note, last)))
-        .filter_map(|(note, end)| {
-            let start = (note.start_beat - slot.start_beat)
-                .max(0.0)
-                .rem_euclid(length);
-            let duration = (end - note.start_beat).min(length - start);
-            (duration > 0.0).then(|| json!({
-                "pitch": note.pitch, "start": start, "length": duration, "velocity": note.velocity
-            }))
-        })
-        .collect();
-    if notes.is_empty() && midi.controllers.is_empty() {
+    let notes = midi_notes(midi, slot, length, live_length);
+    if !slot.fresh && notes.is_empty() && midi.controllers.is_empty() {
         return Ok(false);
     }
     engine.edit_manifest(|manifest| {
@@ -404,6 +713,50 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
         Ok(())
     })?;
     Ok(true)
+}
+
+pub(crate) fn live_notes(engine: &Engine, track: i32, scene: i32) -> Vec<Value> {
+    let Some(slot) = slot_recording(engine, track).filter(|slot| {
+        slot.midi
+            && slot.scene == scene
+            && !slot.cancelled
+            && !slot.awaiting_count_in
+            && engine.frame() > slot.start_frame
+    }) else {
+        return Vec::new();
+    };
+    let Some(midi) = engine
+        .recording
+        .take
+        .as_ref()
+        .and_then(|take| take.midi.iter().find(|lane| lane.track == track))
+    else {
+        return Vec::new();
+    };
+    let length = session::slot(engine, track, scene)
+        .and_then(|slot| slot["lengthBeats"].as_f64())
+        .or_else(|| provisional_length(engine, track, scene));
+    length.map_or_else(Vec::new, |length| {
+        midi_notes(midi, slot, length, elapsed(engine, slot))
+    })
+}
+
+fn midi_notes(midi: &MidiLane, slot: SlotTake, length: f64, live_length: f64) -> Vec<Value> {
+    let last = slot.start_beat + live_length;
+    midi.notes
+        .iter()
+        .map(|note| (note.on, note.end))
+        .chain(midi.held.iter().map(|note| (*note, last)))
+        .filter_map(|(note, end)| {
+            let start = (note.start_beat - slot.start_beat)
+                .max(0.0)
+                .rem_euclid(length);
+            let duration = (end - note.start_beat).min(length - start);
+            (duration > 0.0).then(|| json!({
+                "pitch": note.pitch, "start": start, "length": duration, "velocity": note.velocity
+            }))
+        })
+        .collect()
 }
 
 fn entry(manifest: &mut Value, track: usize, scene: i32) -> Result<&mut Value, NotaResult> {
@@ -456,4 +809,65 @@ pub(crate) fn self_test() -> Result<bool, NotaResult> {
     engine.render_arrangement(&mut output, None)?;
     let power = output.iter().map(|frame| frame[0] * frame[0]).sum::<f32>() / output.len() as f32;
     Ok(materialized && power.sqrt() > 0.01)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instrument(engine: &mut Engine) -> i32 {
+        engine
+            .add_track_row(json!({"type":1,"armed":true,"instrument":{"kind":0}}))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_started_midi_take_without_notes_lands_and_undoes_once() {
+        let mut engine = Engine::new();
+        engine.set_mode(true, Some(48_000)).unwrap();
+        let track = instrument(&mut engine);
+        engine
+            .edit_manifest(|project| {
+                project["session"]["recordLength"] = json!(4.0);
+                project["session"]["launchQuant"] = json!(0.0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(start(&mut engine, track, 0).unwrap());
+        assert_eq!(provisional_length(&engine, track, 0), Some(4.0));
+        assert!(session::slot(&engine, track, 0).is_none());
+        engine
+            .render_arrangement(&mut [[0.0; 2]; 128], None)
+            .unwrap();
+        stop(&mut engine, None, true).unwrap();
+        let clip = session::slot(&engine, track, 0).unwrap();
+        assert_eq!(clip["lengthBeats"], 4.0);
+        assert_eq!(clip["notes"], json!([]));
+        engine.undo().unwrap();
+        assert!(session::slot(&engine, track, 0).is_none());
+    }
+
+    #[test]
+    fn deleting_a_scene_discards_only_its_recording_lane() {
+        let mut engine = Engine::new();
+        engine.set_mode(true, Some(48_000)).unwrap();
+        let first = instrument(&mut engine);
+        let other = instrument(&mut engine);
+        engine
+            .edit_manifest(|project| {
+                project["sceneCount"] = json!(3);
+                Ok(())
+            })
+            .unwrap();
+        assert!(start(&mut engine, first, 0).unwrap());
+        assert!(start(&mut engine, other, 1).unwrap());
+        remap_scenes(
+            &mut engine,
+            |scene| (scene != 0).then_some(scene - 1),
+            false,
+        )
+        .unwrap();
+        assert!(slot_recording(&engine, first).is_none());
+        assert_eq!(slot_recording(&engine, other).unwrap().scene, 0);
+    }
 }

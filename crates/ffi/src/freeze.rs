@@ -5,13 +5,18 @@
 mod blob;
 mod paste;
 
-use std::{collections::HashMap, ptr, sync::Arc};
+use std::{
+    collections::HashMap,
+    ptr,
+    sync::{Arc, Weak},
+};
 
 use ndms_engine::{RenderError, Renderer};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
+use serde_json::Value;
 
-use crate::{NotaEngine, access, state::Engine};
+use crate::{NotaEngine, NotaResult, access, state::Engine};
 
 use self::blob::{Frozen, MAX_FRAMES, Mapping, capture_profile};
 pub use paste::nota_track_paste_audio_frames;
@@ -20,6 +25,27 @@ pub use paste::nota_track_paste_audio_frames;
 pub(crate) struct FreezeState {
     capture: Option<Capture>,
     frozen: HashMap<i32, Frozen>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FreezeTimings(HashMap<i32, FreezeTiming>);
+
+#[derive(Clone)]
+struct FreezeTiming {
+    audio: Weak<Audio>,
+    mapping: Option<Arc<Mapping>>,
+}
+
+pub(crate) struct FrozenPlayback {
+    bpm: f64,
+    source: Option<Mapping>,
+}
+
+impl FrozenPlayback {
+    pub(crate) fn from_manifest(manifest: &Value, rate: u32, bpm: f64) -> Result<Self, NotaResult> {
+        let source = capture_profile(manifest, rate, 0.0).ok_or(NotaResult::InvalidArg)?;
+        Ok(Self { bpm, source })
+    }
 }
 
 struct Capture {
@@ -34,6 +60,49 @@ struct Capture {
 impl FreezeState {
     pub(crate) fn has_frozen(&self) -> bool {
         !self.frozen.is_empty()
+    }
+
+    pub(crate) fn retain_flat_audio_timing(&mut self, tracks: &[i32], bpm: f64) {
+        for track in tracks {
+            if let Some(frozen) = self.frozen.get_mut(track) {
+                frozen.retain_audio_timing(bpm, None);
+            }
+        }
+    }
+
+    pub(crate) fn retain_mapped_audio_timing(&mut self, tracks: &[i32], clock: FrozenPlayback) {
+        for track in tracks {
+            if let Some(frozen) = self.frozen.get_mut(track) {
+                frozen.retain_audio_timing(clock.bpm, clock.source.as_ref());
+            }
+        }
+    }
+
+    pub(crate) fn timing_snapshot(&self) -> FreezeTimings {
+        FreezeTimings(
+            self.frozen
+                .iter()
+                .map(|(&track, frozen)| {
+                    (
+                        track,
+                        FreezeTiming {
+                            audio: Arc::downgrade(&frozen.audio),
+                            mapping: frozen.mapping.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn restore_timing(&mut self, timings: FreezeTimings) {
+        for (track, timing) in timings.0 {
+            if let Some(frozen) = self.frozen.get_mut(&track)
+                && std::ptr::eq(Arc::as_ptr(&frozen.audio), timing.audio.as_ptr())
+            {
+                frozen.mapping = timing.mapping;
+            }
+        }
     }
 
     pub(crate) fn capture_track(&self) -> Option<i32> {
@@ -177,7 +246,7 @@ pub extern "C" fn nota_track_freeze_end(engine: *mut NotaEngine, track: i32) {
                 sample_rate: capture.rate,
             }),
             samples_per_beat: capture.samples_per_beat,
-            mapping: capture.mapping,
+            mapping: capture.mapping.map(Arc::new),
             routing: None,
         };
         engine.freeze.frozen.insert(track, frozen);
@@ -288,4 +357,63 @@ pub unsafe extern "C" fn nota_track_freeze_set_state(
             engine.invalidate_renderer();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tempo_mapping_freeze_profile_restores_only_the_same_print() {
+        let rate = 48_000;
+        let audio = Arc::new(Audio {
+            sample_rate: rate,
+            frames: vec![[0.4; 2]; 8],
+        });
+        let frozen_print = |audio| Frozen {
+            audio,
+            samples_per_beat: f64::from(rate) / 2.0,
+            mapping: None,
+            routing: None,
+        };
+        let mut state = FreezeState::default();
+        state.frozen.insert(1, frozen_print(audio.clone()));
+        let original = state.timing_snapshot();
+        let manifest = serde_json::json!({"master":{"automation":[{
+            "target":6,"points":[{"beat":0.0,"value":120.0},{"beat":4.0,"value":120.0}]
+        }]}});
+        let old = FrozenPlayback::from_manifest(&manifest, rate, 120.0).unwrap();
+        state.retain_mapped_audio_timing(&[1], old);
+
+        let slowed = ndms_transport::TempoMap::constant(60.0).unwrap();
+        let frozen = &state.frozen[&1];
+        let blob = frozen.encode(frozen.size().unwrap() as usize).unwrap();
+        let reload = Frozen::decode(&blob, rate).unwrap();
+        assert_eq!(
+            reload.for_playback(&slowed, rate).unwrap().frames,
+            audio.frames
+        );
+
+        let retained = state.timing_snapshot();
+        state.restore_timing(original);
+        assert_eq!(
+            state.frozen[&1]
+                .for_playback(&slowed, rate)
+                .unwrap()
+                .frames
+                .len(),
+            16
+        );
+        state.restore_timing(retained.clone());
+        assert_eq!(
+            state.frozen[&1].for_playback(&slowed, rate).unwrap().frames,
+            audio.frames
+        );
+
+        state
+            .frozen
+            .insert(1, frozen_print(Arc::new((*audio).clone())));
+        state.restore_timing(retained);
+        assert!(state.frozen[&1].mapping.is_none());
+    }
 }

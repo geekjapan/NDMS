@@ -76,6 +76,40 @@ pub(crate) fn evaluate(
     })
 }
 
+pub(crate) fn probe_sandbox(executable: &Path) -> Result<(), ScriptError> {
+    use crate::wire::{RunMode, Transport};
+
+    let request = Request {
+        mode: RunMode::Inspect,
+        source: "void 0;".into(),
+        arguments: serde_json::json!({}),
+        tracks: Vec::new(),
+        transport: Transport::new(&serde_json::Value::Null),
+    };
+    match evaluate(executable, &request, || Ok(())) {
+        Ok(Ok(output))
+            if output.result.is_null()
+                && output.edits.is_empty()
+                && output.log.is_empty()
+                && output.declaration.is_none()
+                && output.listeners.is_empty()
+                && output.stop_mode.is_none() =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("script sandbox probe failed: {error}"),
+        )
+        .into()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "invalid script sandbox probe response",
+        )
+        .into()),
+    }
+}
+
 pub(crate) fn read_bounded(reader: impl Read, max: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take(max as u64 + 1).read_to_end(&mut bytes)?;

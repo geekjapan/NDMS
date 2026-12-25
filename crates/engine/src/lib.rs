@@ -17,6 +17,7 @@ pub use live_midi::{
     ControllerReceipts, InstrumentReadback, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent,
     LiveMidiKind, MidiWireEvent,
 };
+mod midi_automation;
 mod midi_effects;
 pub use midi_effects::MidiEffectReadback;
 pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
@@ -754,6 +755,15 @@ impl Renderer {
                 .map(|metronome| {
                     metronome.render(start, output.len(), tempo, clocks, session_meter)
                 });
+            if let Some(midi) = midi.as_mut() {
+                *faulted |= !midi.prepare_routed_events(
+                    tracks,
+                    tempo,
+                    *sample_rate,
+                    start,
+                    (output.len(), activity),
+                );
+            }
             mixer.process_observed_keyed_sources(
                 start,
                 output,
@@ -992,6 +1002,18 @@ impl Renderer {
         self.mixer.master_controls()
     }
 
+    pub fn has_mixer_automation(&self) -> bool {
+        self.mixer.has_automation()
+    }
+
+    pub fn track_controls(&self, track: usize) -> Option<[f32; 2]> {
+        self.mixer.track_controls(track)
+    }
+
+    pub fn automated_effect_parameter(&self, effect: EffectId, parameter: usize) -> Option<f32> {
+        self.mixer.automated_effect_parameter(effect, parameter)
+    }
+
     pub fn main_latency(&self) -> usize {
         self.mixer.main_latency()
     }
@@ -1040,7 +1062,7 @@ impl Renderer {
             }
         }
         if let Some(midi) = &mut self.midi {
-            midi.seek(frame);
+            midi.seek(frame, rolling);
         }
         if let Some(modulation) = &mut self.modulation {
             modulation.reset();
@@ -1078,7 +1100,7 @@ impl Renderer {
     fn reset_instruments(&mut self, frame: u64) {
         self.reset_instrument_sources();
         if let Some(midi) = &mut self.midi {
-            midi.seek(frame);
+            midi.seek(frame, false);
         }
     }
 

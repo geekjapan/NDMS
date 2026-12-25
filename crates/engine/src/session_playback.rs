@@ -69,6 +69,34 @@ impl Renderer {
         Ok(scheduled)
     }
 
+    pub fn queue_landing_scene(
+        &mut self,
+        scene: usize,
+        quantum: Option<f64>,
+    ) -> Result<u64, SceneError> {
+        self.scene_readiness()?;
+        self.midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .queue_landing_scene(self.position, scene, quantum)
+    }
+
+    pub fn queue_slot_immediate(&mut self, track: usize, scene: usize) -> Result<u64, SceneError> {
+        self.validate_slot_track(track)?;
+        self.midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .queue_slot_immediate(self.position, track, scene)
+    }
+
+    pub fn queue_slot_relaunch(&mut self, track: usize, scene: usize) -> Result<u64, SceneError> {
+        self.validate_slot_track(track)?;
+        self.midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .queue_slot_relaunch(self.position, track, scene)
+    }
+
     pub fn cancel_scene(&mut self) -> bool {
         self.midi
             .as_mut()
@@ -290,10 +318,12 @@ impl Renderer {
         if !midi.continue_session_from(old_midi) {
             return false;
         }
-        self.position = previous.position;
-        self.loop_armed = previous.loop_armed;
+        if self.sample_rate == previous.sample_rate {
+            self.position = previous.position;
+            self.loop_armed = previous.loop_armed;
+            std::mem::swap(&mut self.metronome, &mut previous.metronome);
+        }
         self.arrangement_running = previous.arrangement_running;
-        std::mem::swap(&mut self.metronome, &mut previous.metronome);
         true
     }
 

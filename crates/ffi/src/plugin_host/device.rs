@@ -909,75 +909,128 @@ pub extern "C" fn nota_plugin_param_set(
             engine.hosted.invalidate();
             return Ok(());
         }
-        engine.edit_document(true, |document| {
-            let device = target
-                .read(document.manifest())
-                .ok_or(NotaResult::InvalidArg)?;
-            if let Some(kind) = target.kind(device).and_then(|kind| target.rack(kind)) {
-                let state =
-                    state_bytes(document, target, device, true).ok_or(NotaResult::InvalidArg)?;
-                let mut rack =
-                    RackState::decode(kind, &state).map_err(|_| NotaResult::InvalidArg)?;
-                *rack
-                    .macro_values
-                    .get_mut(index)
-                    .ok_or(NotaResult::InvalidArg)? = value;
-                let bytes = rack.encode().map_err(|_| NotaResult::InvalidArg)?;
-                return Ok((put_blob(document, target, "state", &bytes, None)?, ()));
-            }
-            let registration = target.registration(device).ok_or(NotaResult::InvalidArg)?;
-            registration
-                .parameters
-                .get(index)
-                .ok_or(NotaResult::InvalidArg)?;
-            if registration.kind == 12
-                && let Target::Instrument(index_track) = target
-            {
-                return Ok((
-                    crate::instruments::rhythm::write_param(
-                        document,
-                        index_track,
-                        track,
-                        index,
-                        value,
-                    )?,
-                    (),
-                ));
-            }
-            let bytes =
-                read_blob(document, device, "state", BLOB_MAX).ok_or(NotaResult::Unknown)?;
-            if matches!(registration.kind, 1 | 10) && bytes.is_empty() {
-                let mut manifest = document.manifest().clone();
-                let device = target.edit(&mut manifest).ok_or(NotaResult::InvalidArg)?;
-                let mut params = device["sampler"]["params"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                for missing in params.len()..=index {
-                    params.push(json!(registration.parameters[missing].default));
-                }
-                params[index] = json!(value);
-                if device["sampler"].is_null() {
-                    device["sampler"] = json!({});
-                }
-                device["sampler"]["params"] = json!(params);
-                return Ok((
-                    document
-                        .with_manifest(manifest)
-                        .map_err(|_| NotaResult::InvalidArg)?,
-                    (),
-                ));
-            }
-            let bytes = ndms_instruments::with_parameter_value(
-                registration.kind,
-                (!bytes.is_empty()).then_some(bytes.as_slice()),
-                index,
-                value,
-            )
-            .map_err(|_| NotaResult::InvalidArg)?;
-            Ok((put_blob(document, target, "state", &bytes, None)?, ()))
+        engine.edit_document(false, |document| {
+            Ok((put_parameter(document, target, track, index, value)?, ()))
         })
     })
+}
+
+pub(crate) fn instrument_parameter(
+    document: &ProjectDocument,
+    track_index: usize,
+    track: i32,
+    index: usize,
+) -> Option<f32> {
+    let target = Target::Instrument(track_index);
+    parameter_value(
+        document,
+        target,
+        target.read(document.manifest())?,
+        track,
+        index,
+    )
+}
+
+pub(crate) fn instrument_parameter_index(
+    document: &ProjectDocument,
+    track_index: usize,
+    id: &str,
+) -> Option<i32> {
+    let target = Target::Instrument(track_index);
+    let row = target.read(document.manifest())?;
+    if target
+        .kind(row)
+        .and_then(|kind| target.rack(kind))
+        .is_some()
+    {
+        let macro_index = id.strip_prefix("macro")?.parse::<i32>().ok()?;
+        return (1..=8).contains(&macro_index).then(|| macro_index - 1);
+    }
+    let index = target
+        .registration(row)?
+        .parameters
+        .iter()
+        .position(|param| param.id == id)?;
+    i32::try_from(index).ok()
+}
+
+pub(crate) fn put_instrument_parameter(
+    document: &ProjectDocument,
+    track_index: usize,
+    track: i32,
+    index: usize,
+    value: f32,
+) -> Result<ProjectDocument, NotaResult> {
+    put_parameter(
+        document,
+        Target::Instrument(track_index),
+        track,
+        index,
+        value,
+    )
+}
+
+fn put_parameter(
+    document: &ProjectDocument,
+    target: Target,
+    track: i32,
+    index: usize,
+    value: f32,
+) -> Result<ProjectDocument, NotaResult> {
+    let device = target
+        .read(document.manifest())
+        .ok_or(NotaResult::InvalidArg)?;
+    if parameter_value(document, target, device, track, index) == Some(value) {
+        return Ok(document.clone());
+    }
+    if let Some(kind) = target.kind(device).and_then(|kind| target.rack(kind)) {
+        let state = state_bytes(document, target, device, true).ok_or(NotaResult::InvalidArg)?;
+        let mut rack = RackState::decode(kind, &state).map_err(|_| NotaResult::InvalidArg)?;
+        *rack
+            .macro_values
+            .get_mut(index)
+            .ok_or(NotaResult::InvalidArg)? = value;
+        let bytes = rack.encode().map_err(|_| NotaResult::InvalidArg)?;
+        return put_blob(document, target, "state", &bytes, None);
+    }
+    let registration = target.registration(device).ok_or(NotaResult::InvalidArg)?;
+    registration
+        .parameters
+        .get(index)
+        .ok_or(NotaResult::InvalidArg)?;
+    if registration.kind == 12
+        && let Target::Instrument(index_track) = target
+    {
+        return crate::instruments::rhythm::write_param(document, index_track, track, index, value);
+    }
+    let bytes = read_blob(document, device, "state", BLOB_MAX).ok_or(NotaResult::Unknown)?;
+    if matches!(registration.kind, 1 | 10) && bytes.is_empty() {
+        let mut manifest = document.manifest().clone();
+        let device = target.edit(&mut manifest).ok_or(NotaResult::InvalidArg)?;
+        let mut params = device["sampler"]["params"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for missing in params.len()..=index {
+            params.push(json!(registration.parameters[missing].default));
+        }
+        params[index] = json!(value);
+        if device["sampler"].is_null() {
+            device["sampler"] = json!({});
+        }
+        device["sampler"]["params"] = json!(params);
+        return document
+            .with_manifest(manifest)
+            .map_err(|_| NotaResult::InvalidArg);
+    }
+    let bytes = ndms_instruments::with_parameter_value(
+        registration.kind,
+        (!bytes.is_empty()).then_some(bytes.as_slice()),
+        index,
+        value,
+    )
+    .map_err(|_| NotaResult::InvalidArg)?;
+    put_blob(document, target, "state", &bytes, None)
 }
 
 #[unsafe(no_mangle)]

@@ -344,6 +344,8 @@ async def run_host_requests(endpoint):
                 "launch_scene", "cancel_scene_launch", "launch_slot", "cancel_slot_launch",
                 "stop_slot", "stop_scene", "stop_all_session", "release_slot", "back_to_arrangement", "export_master",
                 "export_stems", "list_downloads", "install_downloads", "remove_downloads",
+                "add_sampler_track", "load_sampler_sample", "get_sampler_info", "add_grain_track",
+                "load_grain_sample", "get_grain_info", "load_chain_sample",
             }
             assert required <= names
 
@@ -398,6 +400,36 @@ async def run_host_requests(endpoint):
             for name in ("install_downloads", "remove_downloads"):
                 denied = await client.call_tool(name, download)
                 assert denied.isError and "declined" in denied.content[0].text
+            samples = await call("search_samples", {})
+            references = {sample["name"]: sample["path"] for sample in samples["samples"]}
+            path = references["Sample 1"]
+            for invalid in ["/tmp/external.wav", "https://example.invalid/asset.wav", references["Sample 2"]]:
+                assert (await client.call_tool("add_sampler_track", {"path": invalid})).isError
+            assert (await client.call_tool("add_sampler_track", {"path": path, "rootNote": 61})).isError
+            track = await call("add_sampler_track", {"path": path, "rootNote": 48})
+            saved = await call("get_sampler_info", {"trackId": track})
+            assert saved == {
+                "hasSample": True, "sampleId": saved["sampleId"], "rootNote": 48,
+                "loop": False, "channels": 1, "frames": 256, "sampleRate": 48000,
+                "name": "Sample 1",
+            } and saved["sampleId"] > 0
+            assert await call("undo") is True
+            assert await call("redo") is True
+            assert await call("get_sampler_info", {"trackId": track}) == saved
+            assert await call("load_sampler_sample", {"trackId": track, "path": path, "rootNote": 52}) is True
+            assert (await call("get_sampler_info", {"trackId": track}))["rootNote"] == 52
+            grain = await call("add_grain_track", {"path": path, "rootNote": 56})
+            assert await call("load_grain_sample", {"trackId": grain, "path": path, "rootNote": 60}) is True
+            grain_info = await call("get_grain_info", {"trackId": grain})
+            assert grain_info["sampleId"] == saved["sampleId"] and grain_info["rootNote"] == 60
+            assert (await client.call_tool("load_sampler_sample", {"trackId": grain, "path": path})).isError
+            rack = await call("add_instrument_track", {"kind": 3})
+            chains = await call("get_rack", {"trackId": rack})
+            chain = len(chains["chains"])
+            await call("add_rack_chain", {"trackId": rack, "instrumentKind": 1})
+            assert await call("load_chain_sample", {"trackId": rack, "chain": chain, "path": path}) is True
+
+
             return {
                 "mcp_sdk": version("mcp"),
                 "protocol": protocol,
@@ -410,7 +442,7 @@ async def run_host_requests(endpoint):
                     }
                     for tool in tools if tool.annotations
                 },
-                "validation": "real Session launch with velocity, cancel, stop scene/all, return to Arrangement; real WAV mix and stems; no download installed; invalid path/unknown ids denied",
+                "validation": "real Session launch with velocity, cancel, stop scene/all, return to Arrangement; real WAV mix and stems; no download installed; invalid path/unknown ids denied; approved Sampler, Grain and rack assignment with stable sample receipt",
             }
 
 

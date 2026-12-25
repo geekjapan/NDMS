@@ -20,5 +20,6 @@ serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
+ndms-engine = { path = "../engine" }
 ndms-storage = { path = "../storage" }
 tempfile = "3"

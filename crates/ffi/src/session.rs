@@ -117,7 +117,7 @@ fn finite_beat(beat: f64) -> bool {
     beat.is_finite() && beat.abs() <= 100_000_000.0
 }
 
-fn scene_count(manifest: &Value) -> i32 {
+pub(crate) fn scene_count(manifest: &Value) -> i32 {
     integer(manifest, "sceneCount", 8)
 }
 
@@ -160,7 +160,7 @@ fn row_mut<'a>(value: &'a mut Value, name: &str, key: &str, id: i32) -> Result<&
 }
 
 fn set_setting(engine: &mut Engine, key: &str, value: Value) -> Result {
-    engine.edit_manifest(|doc| {
+    engine.update_manifest(false, |doc| {
         doc["session"][key] = value;
         Ok(())
     })
@@ -472,7 +472,10 @@ pub extern "C" fn nota_session_slot_length(
     scene: i32,
 ) -> f64 {
     access(engine, 0.0, 0.0, |engine| {
-        slot(engine, track, scene).map_or(0.0, |v| number(v, "lengthBeats", 4.0))
+        slot(engine, track, scene).map_or_else(
+            || crate::recording::session::provisional_length(engine, track, scene).unwrap_or(0.0),
+            |v| number(v, "lengthBeats", 4.0),
+        )
     })
 }
 
