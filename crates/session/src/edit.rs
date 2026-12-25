@@ -177,6 +177,11 @@ impl<'a> Candidate<'a> {
             MoveSectionWithContent { .. }
             | DuplicateSectionWithContent { .. }
             | DeleteSectionWithContent { .. } => crate::section_edit::apply(self, command)?,
+            InsertArrangementTime {
+                at_beat,
+                length_beats,
+                duplicate,
+            } => crate::section_edit::insert_time(self, *at_beat, *length_beats, *duplicate)?,
             RenameTrack { track, name } => {
                 validate_name(name)?;
                 object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));

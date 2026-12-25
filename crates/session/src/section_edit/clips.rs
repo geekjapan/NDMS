@@ -56,13 +56,17 @@ impl Media<'_> {
     }
 }
 
-pub(super) fn apply(edit: &mut Candidate<'_>, remap: &Remap) -> Result<(), SessionError> {
+pub(super) fn apply(
+    edit: &mut Candidate<'_>,
+    remap: &Remap,
+    remap_takes: bool,
+) -> Result<(), SessionError> {
     let mut media = Media {
         document: &edit.document,
         files: HashMap::new(),
         tempo: TempoMap::from_manifest(&edit.manifest)?,
     };
-    let mut take_ids = takes::Identities::new(&edit.manifest);
+    let mut take_ids = remap_takes.then(|| takes::Identities::new(&edit.manifest));
     let Some(tracks) = edit
         .manifest
         .get_mut("tracks")
@@ -164,7 +168,9 @@ pub(super) fn apply(edit: &mut Candidate<'_>, remap: &Remap) -> Result<(), Sessi
             track[field] = Value::Array(next_clips);
             *ids = next_ids;
         }
-        takes::apply(track, &mut media, remap, &mut take_ids, &copied)?;
+        if let Some(take_ids) = &mut take_ids {
+            takes::apply(track, &mut media, remap, take_ids, &copied)?;
+        }
     }
     Ok(())
 }

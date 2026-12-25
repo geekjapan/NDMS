@@ -105,7 +105,7 @@ impl RecoveryStore {
 
     /// Serializes writers for one recovery directory and keeps any previously offered snapshot.
     pub fn begin_session(&self) -> Result<RecoverySession, HistoryError> {
-        fs::create_dir_all(&self.root).map_err(|e| io::io_at(&self.root, e))?;
+        io::ensure_private_tree(&self.root)?;
         let root = io::real_dir(&self.root)?;
         let lock = io::lock_file(&root, LOCK)?;
         let candidate = match load_state(&root)? {
@@ -158,10 +158,11 @@ impl RecoverySession {
         let generations = Path::new(GENERATIONS);
         io::create_dir(&self.root, generations)?;
         let location = self.root.join(generations);
-        let staged = tempfile::Builder::new()
-            .prefix("snapshot-")
-            .tempdir_in(&location)
-            .map_err(|e| io::io_at(&location, e))?;
+        let staged = ndms_storage::private::tempdir_in(
+            tempfile::Builder::new().prefix("snapshot-"),
+            &location,
+        )
+        .map_err(|e| io::io_at(&location, e))?;
         let generation = staged
             .path()
             .file_name()

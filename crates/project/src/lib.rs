@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod json;
+mod note_starts;
 mod paths;
 mod projection;
 mod scripting;
 mod staged_state;
+
+pub use note_starts::{NoteStartValue, NoteStarts};
 mod tempo;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use paths::{SearchRoot, is_missing, reference_path};
 use serde_json::{Map, Value, json};
@@ -65,7 +69,7 @@ pub struct ProjectDocument {
     manifest: Value,
     original_version: u32,
     import_warnings: Vec<String>,
-    warnings: Vec<String>,
+    warnings: Arc<[String]>,
 }
 
 impl ProjectDocument {
@@ -112,7 +116,7 @@ impl ProjectDocument {
             manifest,
             original_version,
             import_warnings,
-            warnings: Vec::new(),
+            warnings: Arc::default(),
         };
         document.validate()?;
         Ok(document)
@@ -276,7 +280,7 @@ impl ProjectDocument {
             manifest,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
-            warnings: Vec::new(),
+            warnings: Arc::default(),
         };
         document.validate()?;
         Ok(document)
@@ -302,14 +306,15 @@ impl ProjectDocument {
             }),
             original_version: CURRENT_VERSION,
             import_warnings: Vec::new(),
-            warnings: Vec::new(),
+            warnings: Arc::default(),
         }
     }
 
     fn validate(&mut self) -> Result<(), ProjectError> {
         projection::add_defaults(manifest_object(&mut self.manifest)?);
-        self.warnings = self.import_warnings.clone();
-        self.warnings.extend(projection::inspect(self)?);
+        let mut warnings = self.import_warnings.clone();
+        warnings.extend(projection::inspect(self)?);
+        self.warnings = warnings.into();
         Ok(())
     }
 

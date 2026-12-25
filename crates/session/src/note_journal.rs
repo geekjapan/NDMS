@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ndms_project::{NoteStartValue, NoteStarts, ProjectDocument};
+use serde_json::Value;
+
+use crate::edit::{source_id, validate_span};
+use crate::identity::{ClipPosition, Identities, items};
+use crate::{Command, SessionError};
+
+#[derive(Debug)]
+pub(crate) enum Saved {
+    Unsaved,
+    NoteChanges(BTreeMap<(usize, usize), SavedNotes>),
+    Document(Arc<ProjectDocument>),
+}
+
+#[derive(Debug)]
+pub(crate) struct SavedNotes {
+    starts: Vec<Option<NoteStartValue>>,
+    count: usize,
+}
+
+impl Saved {
+    pub fn current() -> Self {
+        Self::NoteChanges(BTreeMap::new())
+    }
+
+    pub fn is_dirty(&self, document: &Arc<ProjectDocument>) -> bool {
+        match self {
+            Self::Unsaved => true,
+            Self::NoteChanges(changed) => !changed.is_empty(),
+            Self::Document(saved) => {
+                !Arc::ptr_eq(document, saved)
+                    && (document.manifest() != saved.manifest()
+                        || !document.same_script_edits(saved))
+            }
+        }
+    }
+
+    pub fn consolidate(&mut self, document: &Arc<ProjectDocument>) -> Result<(), SessionError> {
+        let Self::NoteChanges(changed) = self else {
+            return Ok(());
+        };
+        if changed.is_empty() {
+            *self = Self::Document(document.clone());
+            return Ok(());
+        }
+        let mut saved = document.as_ref().clone();
+        for (&(track, clip), original) in changed {
+            let values = original
+                .starts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| value.clone().map(|value| (index, value)))
+                .collect();
+            saved.exchange_note_starts(&mut NoteStarts::from_preimages(track, clip, values))?;
+        }
+        *self = Self::Document(Arc::new(saved));
+        Ok(())
+    }
+
+    pub fn updated(&mut self, document: &ProjectDocument, delta: &NoteStarts) {
+        let Self::NoteChanges(changed) = self else {
+            return;
+        };
+        let key = delta.clip_position();
+        let (track, clip) = key;
+        let notes = items(&document.manifest()["tracks"][track]["midiClips"][clip]["notes"]);
+        let clip = changed.entry(key).or_insert_with(|| SavedNotes {
+            starts: vec![None; notes.len()],
+            count: 0,
+        });
+        for (index, previous) in delta.preimages() {
+            let before = &mut clip.starts[*index];
+            match before {
+                Some(old) if old.matches(notes[*index].get("start")) => {
+                    *before = None;
+                    clip.count -= 1;
+                }
+                None => {
+                    *before = Some(previous.clone());
+                    clip.count += 1;
+                }
+                _ => {}
+            }
+        }
+        if clip.count == 0 {
+            changed.remove(&key);
+        }
+    }
+}
+
+pub(crate) struct PlannedStarts {
+    pub track: usize,
+    pub clip: usize,
+    pub values: Vec<(usize, f64)>,
+}
+
+/// Return None for other command types, multiple clips, linked clips or duplicate targets.
+/// Those operations keep their ordered, existing snapshot transaction path.
+pub(crate) fn plan(
+    document: &ProjectDocument,
+    ids: &Identities,
+    commands: &[Command],
+) -> Option<PlannedStarts> {
+    let Command::MoveNote { note, .. } = commands.first()? else {
+        return None;
+    };
+    let (position, mut index) = ids.note_position(*note)?;
+    let ClipPosition {
+        track,
+        index: clip_index,
+        ..
+    } = position;
+    let clip = &document.manifest()["tracks"][track]["midiClips"][clip_index];
+    if !matches!(source_id(clip), Ok(None)) {
+        return None;
+    }
+    let notes = items(&clip["notes"]);
+    let ids = &ids.clip(position).notes;
+    let mut changes = Vec::with_capacity(commands.len());
+    let mut ascending = true;
+    let mut previous = index;
+    for (step, command) in commands.iter().enumerate() {
+        let Command::MoveNote { note, start } = command else {
+            return None;
+        };
+        if step != 0 {
+            if ids.get(index + 1) == Some(note) {
+                index += 1;
+            } else {
+                let Ok(found) = ids.binary_search(note) else {
+                    return None;
+                };
+                index = found;
+            }
+            ascending &= index > previous;
+            previous = index;
+        }
+        // Defer errors to the general path if the batch might contain other command kinds.
+        let note = notes.get(index)?.as_object()?;
+        let length = note.get("length")?.as_f64()?;
+        if validate_span(*start, length).is_err() {
+            return None;
+        }
+        let before = note.get("start");
+        let next = if before.map_or(Some(0.), Value::as_f64) == Some(*start) {
+            None
+        } else {
+            Some(*start)
+        };
+        changes.push((index, next));
+    }
+    if !ascending {
+        changes.sort_unstable_by_key(|(index, _)| *index);
+        if changes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return None;
+        }
+    }
+    let values = changes
+        .into_iter()
+        .filter_map(|(index, value)| value.map(|value| (index, value)))
+        .collect();
+    Some(PlannedStarts {
+        track,
+        clip: clip_index,
+        values,
+    })
+}

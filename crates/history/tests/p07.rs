@@ -530,3 +530,94 @@ fn failed_parallel_object_copy_never_publishes_checkout() {
         Some(version.id.as_str())
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn newly_saved_history_checkout_and_recovery_outputs_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let document = fixture(&source, 39);
+    let saved = save_version(&document, &temp.path().join("saved.nota"), None).unwrap();
+    let head = read_history(saved.root()).unwrap().head.unwrap();
+    let restored =
+        checkout_version(saved.root(), &head, &temp.path().join("restored.nota")).unwrap();
+    let recovery = temp.path().join("new-state").join("recovery");
+    let store = RecoveryStore::new(&recovery);
+    let mut session = store.begin_session().unwrap();
+    session.autosave(&document, Some(&source)).unwrap();
+    drop(session);
+    let candidate = store.discover().unwrap().unwrap();
+    for bundle in [saved.root(), restored.root(), candidate.bundle_path()] {
+        for path in [
+            bundle.to_owned(),
+            bundle.join(SCRIPT),
+            bundle.join("project.json"),
+        ] {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0,
+                "{path:?}"
+            );
+        }
+    }
+    assert_eq!(
+        fs::metadata(&recovery).unwrap().permissions().mode() & 0o077,
+        0
+    );
+}
+
+#[test]
+fn recording_a_version_with_stale_script_fingerprint_never_publishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let document = fixture(&source, 39);
+    commit_version(&source, None).unwrap();
+    let manifest_before = fs::read(source.join("project.json")).unwrap();
+    let index_before = fs::read(source.join(".history/versions.json")).unwrap();
+    let edited = document
+        .with_script_sidecar(SCRIPT, b"throw new Error('edited but unreviewed');\n")
+        .unwrap();
+    let destination = temp.path().join("should-not-exist.nota");
+    assert!(matches!(
+        save_version(&edited, &destination, None),
+        Err(HistoryError::UnversionedState { path, .. }) if path == Path::new(SCRIPT)
+    ));
+    assert!(!destination.exists());
+    assert_eq!(
+        fs::read(source.join(SCRIPT)).unwrap(),
+        SCRIPT_TEXT.as_bytes()
+    );
+    assert_eq!(
+        fs::read(source.join("project.json")).unwrap(),
+        manifest_before
+    );
+    assert_eq!(
+        fs::read(source.join(".history/versions.json")).unwrap(),
+        index_before
+    );
+}
+
+#[test]
+fn legacy_script_without_a_fingerprint_still_saves_and_records_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("legacy.nota");
+    let document = fixture(&source, 33);
+    let mut manifest = document.manifest().clone();
+    manifest["scripting"]["items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("fingerprint");
+    manifest["formatVersion"] = json!(33);
+    put_manifest(&source, &manifest);
+    let legacy = ProjectDocument::open(&source).unwrap();
+    let destination = temp.path().join("saved.nota");
+    let saved = save_version(&legacy, &destination, None).unwrap();
+    assert!(saved.manifest()["scripting"]["items"][0]["fingerprint"].is_null());
+    assert!(read_history(&destination).unwrap().head.is_some());
+    assert_eq!(
+        fs::read(destination.join(SCRIPT)).unwrap(),
+        SCRIPT_TEXT.as_bytes()
+    );
+}

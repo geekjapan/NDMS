@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fs::{self, File, Metadata, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use tempfile::{Builder, TempDir};
 
-use crate::SaveError;
+use crate::{SaveError, private};
 
 const MANIFEST: &str = "project.json";
 
@@ -79,11 +81,11 @@ impl<'a> Stage<'a> {
         destination: &Destination,
         sync_file: &'a dyn Fn(&File) -> io::Result<()>,
     ) -> Result<Self, SaveError> {
-        let temporary = Builder::new()
-            .prefix(".ndms-save-")
-            .suffix(".nota")
-            .tempdir_in(&destination.parent)
-            .map_err(|error| SaveError::io(&destination.parent, error))?;
+        let temporary = private::tempdir_in(
+            Builder::new().prefix(".ndms-save-").suffix(".nota"),
+            &destination.parent,
+        )
+        .map_err(|error| SaveError::io(&destination.parent, error))?;
         #[cfg(unix)]
         let directory = open_staged_directory(destination, temporary.path())?;
         Ok(Self {
@@ -166,7 +168,7 @@ impl<'a> Stage<'a> {
             if has_bundle_extension(from) {
                 return Err(SaveError::UnsafePath(from.to_owned()));
             }
-            fs::create_dir(to).map_err(|error| SaveError::io(to, error))?;
+            private::create_dir(to).map_err(|error| SaveError::io(to, error))?;
             self.copy_directory(&input, from, to)
         } else {
             self.copy_file(input, from, to)
@@ -174,11 +176,7 @@ impl<'a> Stage<'a> {
     }
 
     fn copy_file(&self, mut input: File, from: &Path, to: &Path) -> Result<(), SaveError> {
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to)
-            .map_err(|error| SaveError::io(to, error))?;
+        let mut output = private::create_file(to).map_err(|error| SaveError::io(to, error))?;
         copy_contents(&mut input, from, &mut output, to)?;
         // The source manifest is read for preservation checks, then replaced before publication.
         if to.parent() != Some(self.path())
@@ -227,7 +225,7 @@ impl<'a> Stage<'a> {
         channels: u16,
     ) -> Result<(), SaveError> {
         create_asset_parent(path)?;
-        let file = File::create_new(path).map_err(|error| SaveError::io(path, error))?;
+        let file = private::create_file(path).map_err(|error| SaveError::io(path, error))?;
         audio
             .write_wav_to(&file, channels)
             .map_err(|source| SaveError::Media {
@@ -385,7 +383,7 @@ fn open_external(from: &Path) -> Result<(PathBuf, File), SaveError> {
 
 fn create_asset_parent(path: &Path) -> Result<(), SaveError> {
     let parent = path.parent().expect("asset has a parent");
-    match fs::create_dir(parent) {
+    match private::create_dir(parent) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && parent.is_dir() => Ok(()),
         Err(error) => Err(SaveError::io(parent, error)),

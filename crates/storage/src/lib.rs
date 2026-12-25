@@ -11,6 +11,7 @@ use uuid::Uuid;
 mod assets;
 mod filesystem;
 mod preservation;
+pub mod private;
 
 use filesystem::{Destination, Stage};
 

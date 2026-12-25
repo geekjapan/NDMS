@@ -765,3 +765,56 @@ fn an_external_audio_file_changed_while_it_is_open_is_rejected() {
     );
     assert!(!destination.path().exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn save_as_keeps_new_project_payload_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().unwrap();
+    let source = root.path().join("source.nota");
+    let document = project(&source, json!({"uid": UID}));
+    add_asset(&source, "custom/private", b"private settings");
+    let destination = root.path().join("saved.nota");
+    save_as(&document, &destination).unwrap();
+    for path in [
+        destination.clone(),
+        destination.join("custom"),
+        destination.join("custom/private"),
+        destination.join("project.json"),
+    ] {
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0,
+            "{path:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn save_as_rejects_inherited_access_before_copying_payload() {
+    use std::process::Command;
+
+    let root = tempdir().unwrap();
+    let shared = root.path().join("inherits-acl");
+    fs::create_dir(&shared).unwrap();
+    assert!(
+        Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "everyone allow list,search,file_inherit,directory_inherit"
+            ])
+            .arg(&shared)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let document = ProjectDocument::new();
+    assert!(matches!(
+        save_as(&document, &shared.join("private.nota")),
+        Err(SaveError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert!(fs::read_dir(&shared).unwrap().next().is_none());
+    assert!(private::has_extended_acl(&fs::File::open(shared).unwrap()).unwrap());
+}

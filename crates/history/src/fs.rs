@@ -6,6 +6,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use ndms_storage::private;
 use tempfile::TempDir;
 
 use crate::HistoryError;
@@ -108,6 +109,28 @@ pub(crate) fn required_file(root: &Path, relative: &Path) -> Result<File, Histor
     })
 }
 
+pub(crate) fn ensure_private_tree(path: &Path) -> Result<(), HistoryError> {
+    match private::create_dir(path) {
+        Ok(()) => private::verify_directory(path).map_err(|error| io_at(path, error)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => real_dir(path).map(|_| ()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .ok_or_else(|| io_at(path, error))?;
+            ensure_private_tree(parent)?;
+            match private::create_dir(path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    real_dir(path).map(|_| ())
+                }
+                Ok(()) => private::verify_directory(path).map_err(|error| io_at(path, error)),
+                Err(error) => Err(io_at(path, error)),
+            }
+        }
+        Err(error) => Err(io_at(path, error)),
+    }
+}
+
 pub(crate) fn create_dir(root: &Path, relative: &Path) -> Result<(), HistoryError> {
     let dir = root.join(relative);
     match checked_metadata(root, relative)? {
@@ -115,7 +138,7 @@ pub(crate) fn create_dir(root: &Path, relative: &Path) -> Result<(), HistoryErro
         Some(_) => return Err(HistoryError::UnsafePath(dir)),
         None => {}
     }
-    match fs::create_dir(&dir) {
+    match private::create_dir(&dir) {
         Ok(()) => sync_dir(dir.parent().expect("directory has parent")),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => real_dir(&dir).map(|_| ()),
         Err(e) => Err(io_at(&dir, e)),
@@ -135,6 +158,7 @@ pub(crate) fn sync_dir(path: &Path) -> Result<(), HistoryError> {
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), HistoryError> {
     let parent = path.parent().expect("destination has parent");
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| io_at(parent, e))?;
+    private::verify(temp.as_file()).map_err(|e| io_at(temp.path(), e))?;
     temp.write_all(bytes)
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|e| io_at(path, e))?;
@@ -143,7 +167,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), HistoryError
 }
 
 pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), HistoryError> {
-    let mut file = File::create_new(path).map_err(|e| io_at(path, e))?;
+    let mut file = private::create_file(path).map_err(|e| io_at(path, e))?;
     file.write_all(bytes)
         .and_then(|()| ndms_storage::sync_staged_entry(&file))
         .map_err(|e| io_at(path, e))
@@ -215,9 +239,7 @@ pub(crate) fn destination_stage(
             io::Error::from(io::ErrorKind::AlreadyExists),
         ));
     }
-    let stage = tempfile::Builder::new()
-        .prefix(".ndms-history-")
-        .tempdir_in(&parent)
+    let stage = private::tempdir_in(tempfile::Builder::new().prefix(".ndms-history-"), &parent)
         .map_err(|e| io_at(&parent, e))?;
     Ok((publish_path, stage))
 }
@@ -330,7 +352,7 @@ fn copy_entry(
             target_parent,
             destination_name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o666),
+            Mode::from_raw_mode(0o600),
         )
         .map(File::from)
         .map_err(|e| io_at(to, e.into()))?;
@@ -339,7 +361,7 @@ fn copy_entry(
     if !metadata.is_dir() {
         return Err(HistoryError::UnsafePath(from));
     }
-    mkdirat(target_parent, destination_name, Mode::from_raw_mode(0o777))
+    mkdirat(target_parent, destination_name, Mode::from_raw_mode(0o700))
         .map_err(|e| io_at(to, e.into()))?;
     let target = openat(
         target_parent,
@@ -424,10 +446,10 @@ fn copy_tree_at(root: &Path, relative: &Path, to: &Path, depth: usize) -> Result
     if metadata.is_file() {
         let input = required_file(root, relative)?;
         let metadata = input.metadata().map_err(|e| io_at(&source, e))?;
-        let target = File::create_new(to).map_err(|e| io_at(to, e))?;
+        let target = private::create_file(to).map_err(|e| io_at(to, e))?;
         return copy_file(input, target, &metadata, &source, to);
     }
-    fs::create_dir(to).map_err(|e| io_at(to, e))?;
+    private::create_dir(to).map_err(|e| io_at(to, e))?;
     for entry in fs::read_dir(&source).map_err(|e| io_at(&source, e))? {
         let name = entry.map_err(|e| io_at(&source, e))?.file_name();
         copy_tree_at(root, &relative.join(&name), &to.join(name), depth + 1)?;

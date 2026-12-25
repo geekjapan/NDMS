@@ -210,6 +210,11 @@ pub enum Command {
     DeleteSectionWithContent {
         index: usize,
     },
+    InsertArrangementTime {
+        at_beat: f64,
+        length_beats: f64,
+        duplicate: bool,
+    },
     SetTrackColor {
         track: TrackId,
         color_index: i32,

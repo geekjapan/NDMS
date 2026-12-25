@@ -10,21 +10,40 @@ use crate::{SessionError, edit::validate_position};
 const JOIN_EPSILON: f64 = 1e-9;
 
 pub(super) fn apply(manifest: &mut Value, remap: &Remap) -> Result<(), SessionError> {
+    lanes(manifest, |points| remap_lane(points, remap))
+}
+
+pub(super) fn insert_time(
+    manifest: &mut Value,
+    at: f64,
+    length: f64,
+    duplicate: bool,
+) -> Result<(), SessionError> {
+    lanes(manifest, |points| insert_gap(points, at, length, duplicate))
+}
+
+fn lanes(
+    manifest: &mut Value,
+    mut edit: impl FnMut(&mut Value) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
     if let Some(points) = manifest.get_mut("masterVolumeAutomation") {
-        remap_lane(points, remap)?;
+        edit(points)?;
     }
     if let Some(master) = manifest.get_mut("master").filter(|row| !row.is_null()) {
-        owner(master, remap)?;
+        owner(master, &mut edit)?;
     }
     if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
         for track in tracks {
-            owner(track, remap)?;
+            owner(track, &mut edit)?;
         }
     }
     Ok(())
 }
 
-fn owner(owner: &mut Value, remap: &Remap) -> Result<(), SessionError> {
+fn owner(
+    owner: &mut Value,
+    edit: &mut impl FnMut(&mut Value) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
     let Some(lanes) = owner.get_mut("automation").filter(|row| !row.is_null()) else {
         return Ok(());
     };
@@ -36,12 +55,13 @@ fn owner(owner: &mut Value, remap: &Remap) -> Result<(), SessionError> {
         if lane["target"].as_i64() != Some(6)
             && let Some(points) = lane.get_mut("points")
         {
-            remap_lane(points, remap)?;
+            edit(points)?;
         }
     }
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct Point<'a> {
     row: Option<&'a Value>,
     beat: f64,
@@ -135,6 +155,48 @@ fn remap_lane(rows: &mut Value, remap: &Remap) -> Result<(), SessionError> {
     }
     settle_joins(&mut out)?;
     *rows = Value::Array(out.into_iter().map(Point::into_row).collect());
+    Ok(())
+}
+
+fn insert_gap(rows: &mut Value, at: f64, length: f64, duplicate: bool) -> Result<(), SessionError> {
+    let points = points(rows, "automation points")?;
+    let Some(last) = points.last() else {
+        return Ok(());
+    };
+    let mid = points.partition_point(|point| point.beat < at - JOIN_EPSILON);
+    let source = at - length;
+    let fill = duplicate && last.beat >= source - super::EPSILON;
+    if !fill && mid == points.len() {
+        return Ok(());
+    }
+    let value = value_at(&points, at, false);
+    let tail = piece_curve(&points, at, END);
+    let boundary = |beat, curve| Point {
+        row: None,
+        beat,
+        value,
+        curve,
+    };
+    let mut next = points[..mid].to_vec();
+    if let Some(before) = next.last_mut() {
+        before.curve = piece_curve(&points, before.beat, at);
+    }
+    if fill {
+        next.push(boundary(at, 0.));
+        append_slice(&points, Region::new(source, at, length), &mut next);
+        next.last_mut()
+            .expect("lane slice emits an end point")
+            .curve = tail;
+    } else if mid != 0 {
+        next.push(boundary(at, 0.));
+        next.push(boundary(at + length, tail));
+    }
+    for point in &points[mid..] {
+        let beat = point.beat + length;
+        validate_position(beat)?;
+        next.push(Point { beat, ..*point });
+    }
+    *rows = Value::Array(next.into_iter().map(Point::into_row).collect());
     Ok(())
 }
 

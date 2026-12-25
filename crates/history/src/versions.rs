@@ -198,7 +198,7 @@ pub fn checkout_version(
         .ok_or_else(|| HistoryError::UnknownVersion(version_id.to_owned()))?;
     let (destination, stage) = io::destination_stage(destination, &root)?;
     let prepared = stage.path().join("project.nota");
-    fs::create_dir(&prepared).map_err(|e| io::io_at(&prepared, e))?;
+    ndms_storage::private::create_dir(&prepared).map_err(|e| io::io_at(&prepared, e))?;
     for entry in fs::read_dir(&root).map_err(|e| io::io_at(&root, e))? {
         let entry = entry.map_err(|e| io::io_at(&root, e))?;
         let name = entry.file_name();
@@ -232,7 +232,7 @@ pub fn checkout_version(
                     version.id
                 )));
             }
-            verify_unversioned_assets(&prepared, &manifest)?;
+            verify_unversioned_assets(&prepared, &manifest, AssetValidation::Checkout)?;
             for binary in manifest_binaries(&manifest)? {
                 io::required_file(&prepared, Path::new(&binary))?;
             }
@@ -389,6 +389,7 @@ fn capture(root: &Path) -> Result<Snapshot, HistoryError> {
         .ok_or_else(|| HistoryError::InvalidIndex("missing project.json".into()))?;
     let manifest = parse_manifest(manifest)?;
     let project_format = project_format(&manifest)?;
+    verify_unversioned_assets(root, &manifest, AssetValidation::Recording)?;
     let mut binaries = BTreeSet::new();
     for binary in manifest_binaries(&manifest)? {
         if !content_named(&binary) {
@@ -450,16 +451,35 @@ fn manifest_binaries(value: &Value) -> Result<BTreeSet<String>, HistoryError> {
     Ok(binaries)
 }
 
-fn verify_unversioned_assets(root: &Path, manifest: &Value) -> Result<(), HistoryError> {
+#[derive(Clone, Copy)]
+enum AssetValidation {
+    Recording,
+    Checkout,
+}
+
+fn verify_unversioned_assets(
+    root: &Path,
+    manifest: &Value,
+    validation: AssetValidation,
+) -> Result<(), HistoryError> {
     for (field, prefix) in [
         ("items", "scripting/"),
         ("devices", "custom/"),
         ("samples", "custom/samples/"),
     ] {
+        if field != "items" && matches!(validation, AssetValidation::Recording) {
+            continue;
+        }
         let Some(entries) = manifest["scripting"][field].as_array() else {
             continue;
         };
         for entry in entries {
+            let fingerprint = &entry["fingerprint"];
+            if matches!(validation, AssetValidation::Recording)
+                && (fingerprint.is_null() || fingerprint.as_str() == Some(""))
+            {
+                continue;
+            }
             let path = entry["file"].as_str().unwrap_or_default();
             let failure = |reason| HistoryError::UnversionedState {
                 path: if path.is_empty() {
@@ -486,7 +506,7 @@ fn verify_unversioned_assets(root: &Path, manifest: &Value) -> Result<(), Histor
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
                 let hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
-                let expected = entry["fingerprint"]
+                let expected = fingerprint
                     .as_str()
                     .filter(|hash| !hash.is_empty())
                     .ok_or_else(|| failure("the version has no script fingerprint"))?;

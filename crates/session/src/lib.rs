@@ -9,6 +9,7 @@ mod device;
 mod edit;
 mod hosted;
 mod identity;
+mod note_journal;
 mod program_authoring;
 mod properties;
 mod rack_edit;
@@ -38,7 +39,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use identity::{Identities, next_id};
-use ndms_project::{ProjectDocument, ProjectError};
+use ndms_project::{NoteStarts, ProjectDocument, ProjectError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -101,9 +102,9 @@ pub enum SessionError {
 pub struct ProjectSession {
     current: Snapshot,
     stamp: Stamp,
-    saved: Option<Arc<ProjectDocument>>,
-    undo: VecDeque<Snapshot>,
-    redo: Vec<Snapshot>,
+    saved: note_journal::Saved,
+    undo: VecDeque<History>,
+    redo: Vec<History>,
     piano_folds: HashMap<TrackId, bool>,
 }
 
@@ -111,6 +112,35 @@ pub struct ProjectSession {
 struct Snapshot {
     document: Arc<ProjectDocument>,
     ids: Arc<Identities>,
+}
+
+#[derive(Debug)]
+enum History {
+    Snapshot(Snapshot),
+    NoteStarts(NoteStarts),
+}
+
+impl History {
+    fn map_snapshots<'a>(
+        current: &Snapshot,
+        entries: impl DoubleEndedIterator<Item = &'a History>,
+        mut map: impl FnMut(&Snapshot) -> Result<History, SessionError>,
+    ) -> Result<Vec<History>, SessionError> {
+        let mut snapshot = current.clone();
+        let mut out = Vec::new();
+        for entry in entries.rev() {
+            match entry {
+                Self::Snapshot(previous) => snapshot = previous.clone(),
+                Self::NoteStarts(patch) => {
+                    let mut patch = patch.clone();
+                    Arc::make_mut(&mut snapshot.document).exchange_note_starts(&mut patch)?;
+                }
+            }
+            out.push(map(&snapshot)?);
+        }
+        out.reverse();
+        Ok(out)
+    }
 }
 
 /// A candidate edit derived from a committed revision. Drop it to cancel.
@@ -143,7 +173,7 @@ impl ProjectSession {
             document: Arc::new(document),
         };
         Self {
-            saved: Some(current.document.clone()),
+            saved: note_journal::Saved::current(),
             current,
             stamp: Stamp {
                 generation: next_id(),
@@ -207,34 +237,30 @@ impl ProjectSession {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.saved.as_ref().is_none_or(|saved| {
-            !Arc::ptr_eq(&self.current.document, saved)
-                && (self.document().manifest() != saved.manifest()
-                    || !self.document().same_script_edits(saved))
-        })
+        self.saved.is_dirty(&self.current.document)
     }
 
     /// A recovery copy backs the assets but is not a user-confirmed save point.
     pub fn mark_recovered(&mut self) {
-        self.saved = None;
+        self.saved = note_journal::Saved::Unsaved;
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved = Some(self.current.document.clone());
+        self.saved = note_journal::Saved::current();
     }
 
     /// Rebase retained revisions after a successful Save As of the current project.
     pub fn mark_saved_as(&mut self, document: ProjectDocument) -> Result<(), SessionError> {
         let revision = self.next_revision()?;
         let rebase = assets::Rebase::new(self.document(), document)?;
-        let map = |snapshot: &Snapshot| -> Result<Snapshot, SessionError> {
-            Ok(Snapshot {
+        let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
+            Ok(History::Snapshot(Snapshot {
                 document: Arc::new(rebase.apply(&snapshot.document)?),
                 ids: snapshot.ids.clone(),
-            })
+            }))
         };
-        let undo = self.undo.iter().map(map).collect::<Result<_, _>>()?;
-        let redo = self.redo.iter().map(map).collect::<Result<_, _>>()?;
+        let undo = History::map_snapshots(&self.current, self.undo.iter(), map)?.into();
+        let redo = History::map_snapshots(&self.current, self.redo.iter(), map)?;
         self.undo = undo;
         self.redo = redo;
         self.current.document = Arc::new(rebase.finish());
@@ -253,17 +279,15 @@ impl ProjectSession {
         let revision = self.next_revision()?;
         let (baseline, ids) = recording::inspect(self.document(), &document, &self.current.ids)?;
         let rebase = assets::Rebase::from_baseline(self.document(), document, baseline)?;
-        let mut undo = self
-            .undo
-            .iter()
-            .chain(std::iter::once(&self.current))
-            .map(|snapshot| {
-                Ok::<_, SessionError>(Snapshot {
-                    document: Arc::new(rebase.apply(&snapshot.document)?),
-                    ids: snapshot.ids.clone(),
-                })
-            })
-            .collect::<Result<VecDeque<_>, _>>()?;
+        let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
+            Ok(History::Snapshot(Snapshot {
+                document: Arc::new(rebase.apply(&snapshot.document)?),
+                ids: snapshot.ids.clone(),
+            }))
+        };
+        let mut undo: VecDeque<_> =
+            History::map_snapshots(&self.current, self.undo.iter(), map)?.into();
+        undo.push_back(map(&self.current)?);
         if undo.len() > UNDO_LIMIT {
             undo.pop_front();
         }
@@ -459,9 +483,13 @@ impl ProjectSession {
             return Ok(self.stamp);
         }
         let revision = self.next_revision()?;
+        if !preview.piano_folds.is_empty() {
+            self.materialize_note_history()?;
+        }
+        self.saved.consolidate(&self.current.document)?;
         let previous = std::mem::replace(&mut self.current, preview.snapshot);
         if preview.record_history {
-            self.undo.push_back(previous);
+            self.undo.push_back(History::Snapshot(previous));
             if self.undo.len() > UNDO_LIMIT {
                 self.undo.pop_front();
             }
@@ -473,17 +501,73 @@ impl ProjectSession {
     }
 
     pub fn apply(&mut self, expected: Stamp, commands: &[Command]) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        if let Some(plan) = note_journal::plan(self.document(), &self.current.ids, commands) {
+            if plan.values.is_empty() {
+                return Ok(self.stamp);
+            }
+            let revision = self.next_revision()?;
+            let document = Arc::make_mut(&mut self.current.document);
+            let patch = document.move_note_starts(plan.track, plan.clip, plan.values)?;
+            self.saved.updated(document, &patch);
+            self.undo.push_back(History::NoteStarts(patch));
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.pop_front();
+            }
+            self.redo.clear();
+            self.stamp.revision = revision;
+            return Ok(self.stamp);
+        }
         let preview = self.preview(expected, commands)?;
         self.commit_preview(preview)
+    }
+
+    fn materialize_note_history(&mut self) -> Result<(), SessionError> {
+        // A fold persists across history and can refresh asset warnings when replayed.
+        // Keep exact snapshots for entries authored before this change.
+        if self
+            .undo
+            .iter()
+            .chain(&self.redo)
+            .any(|entry| matches!(entry, History::NoteStarts(_)))
+        {
+            let keep = |snapshot: &Snapshot| Ok(History::Snapshot(snapshot.clone()));
+            let undo = History::map_snapshots(&self.current, self.undo.iter(), keep)?.into();
+            let redo = History::map_snapshots(&self.current, self.redo.iter(), keep)?;
+            self.undo = undo;
+            self.redo = redo;
+        }
+        Ok(())
+    }
+
+    fn exchange_note_starts(&mut self, patch: &mut NoteStarts) -> Result<(), SessionError> {
+        let document = Arc::make_mut(&mut self.current.document);
+        document.exchange_note_starts(patch)?;
+        self.saved.updated(document, patch);
+        Ok(())
+    }
+
+    fn exchange_history(&mut self, entry: &mut History) -> Result<(), SessionError> {
+        match entry {
+            History::Snapshot(snapshot) => {
+                self.saved.consolidate(&self.current.document)?;
+                let next = self.restore_piano_folds(snapshot)?;
+                *snapshot = std::mem::replace(&mut self.current, next);
+                Ok(())
+            }
+            History::NoteStarts(patch) => self.exchange_note_starts(patch),
+        }
     }
 
     pub fn undo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
-        let previous = self.restore_piano_folds(self.undo.back().ok_or(SessionError::NoUndo)?)?;
-        self.undo.pop_back();
-        self.redo
-            .push(std::mem::replace(&mut self.current, previous));
+        let mut entry = self.undo.pop_back().ok_or(SessionError::NoUndo)?;
+        if let Err(error) = self.exchange_history(&mut entry) {
+            self.undo.push_back(entry);
+            return Err(error);
+        }
+        self.redo.push(entry);
         self.stamp.revision = revision;
         Ok(self.stamp)
     }
@@ -491,10 +575,12 @@ impl ProjectSession {
     pub fn redo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
-        let next = self.restore_piano_folds(self.redo.last().ok_or(SessionError::NoRedo)?)?;
-        self.redo.pop();
-        self.undo
-            .push_back(std::mem::replace(&mut self.current, next));
+        let mut entry = self.redo.pop().ok_or(SessionError::NoRedo)?;
+        if let Err(error) = self.exchange_history(&mut entry) {
+            self.redo.push(entry);
+            return Err(error);
+        }
+        self.undo.push_back(entry);
         self.stamp.revision = revision;
         Ok(self.stamp)
     }

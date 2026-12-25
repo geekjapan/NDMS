@@ -175,11 +175,42 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
     }
     next.sort_by(|left, right| left.0.total_cmp(&right.0));
 
-    clips::apply(edit, &remap)?;
+    clips::apply(edit, &remap, true)?;
     lanes::apply(&mut edit.manifest, &remap)?;
     edit.manifest["sections"] =
         Value::Array(next.into_iter().map(|(_, section)| section).collect());
     Ok(())
+}
+
+pub(crate) fn insert_time(
+    edit: &mut Candidate<'_>,
+    at: f64,
+    length: f64,
+    duplicate: bool,
+) -> Result<(), SessionError> {
+    if !at.is_finite() || !length.is_finite() || length <= 1e-9 {
+        return Err(SessionError::InvalidEdit("invalid inserted time span"));
+    }
+    let at = at.max(0.0);
+    validate_span(at, length)?;
+    let source = at - length;
+    if duplicate && source < -1e-9 {
+        return Err(SessionError::InvalidEdit(
+            "duplicated time starts before beat zero",
+        ));
+    }
+    let mut regions = Vec::with_capacity(2);
+    if duplicate {
+        regions.push(Region::copy(source, at, length));
+    }
+    regions.push(Region::new(at, END, length));
+    let remap = Remap {
+        from: at,
+        to: END,
+        regions,
+    };
+    clips::apply(edit, &remap, false)?;
+    lanes::insert_time(&mut edit.manifest, at, length, duplicate)
 }
 
 fn array<'a>(value: &'a Value, field: &'static str) -> Result<&'a [Value], SessionError> {
