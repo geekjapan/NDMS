@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path};
 
-use ndms_media::{Audio, MediaError, OutputFormat};
+use ndms_media::{Audio, MediaError, OutputFormat, WavReader};
 
 fn chunk(wave: &mut Vec<u8>, tag: &[u8; 4], bytes: &[u8]) {
     wave.extend(tag);
@@ -59,6 +59,32 @@ fn decodes_integer_and_ieee_samples_with_padding() {
         assert_eq!(audio.sample_rate, 48000);
         assert_eq!(audio.frames, [expected]);
     }
+}
+
+#[test]
+fn reads_wav_ranges_and_bounds_full_decode_by_source_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("range.wav");
+    let data = (0..5000_i16).flat_map(i16::to_le_bytes).collect::<Vec<_>>();
+    fs::write(&path, fixture(1, 1, 16, &data)).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    assert!(matches!(
+        Audio::read_wav_file_with_decoded_limit(&file, Some(19_999)),
+        Err(MediaError::TooLarge)
+    ));
+    let (full, channels) = Audio::read_wav_file_with_decoded_limit(&file, Some(20_000)).unwrap();
+    let mut reader = WavReader::open(file).unwrap();
+    assert_eq!(reader.channels(), channels);
+    assert_eq!(reader.sample_rate(), full.sample_rate);
+    assert_eq!(reader.len(), full.frames.len());
+    let untouched = [f32::MAX; 2];
+    let mut output = vec![untouched; 4902];
+    assert_eq!(reader.read_frames(100, &mut output).unwrap(), 4900);
+    assert_eq!(&output[..4900], &full.frames[100..]);
+    assert_eq!(&output[4900..], &[untouched; 2]);
+    assert_eq!(reader.read_frames(usize::MAX, &mut output).unwrap(), 0);
+    assert_eq!(reader.read_frames(40, &mut output[..2]).unwrap(), 2);
+    assert_eq!(&output[..2], &full.frames[40..42]);
 }
 
 #[test]

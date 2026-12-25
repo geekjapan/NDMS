@@ -66,7 +66,7 @@ impl McpScripts {
         if same_publication && self.verify_at.is_some_and(|next| now < next) {
             return Ok(());
         }
-        let result = publication.bundle.verify(session.document());
+        let result = publication.bundle.verify_session(session);
         if let Err(error) = result {
             self.withdraw(server)?;
             return Err(error.to_string());

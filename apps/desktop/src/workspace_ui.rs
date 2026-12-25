@@ -57,6 +57,9 @@ impl Desktop {
             actions.push(Action::Connect(settings));
         }
         if self.modal.is_none() {
+            if let Some(path) = self.analysis.show(ctx, &mut self.analysis_visible) {
+                actions.push(Action::Transition(Transition::Open(path)));
+            }
             self.downloads.show(ctx, &mut self.downloads_visible);
             if let Some(roots) = self.downloads.take_sample_roots() {
                 self.browser.set_pack_roots(ctx, roots);
@@ -189,6 +192,10 @@ impl Desktop {
                         ui.add_enabled_ui(self.workspace.is_some(), |ui| {
                             ui.checkbox(&mut self.browser_visible, tr("Sample browser"))
                         });
+                        if ui.button(tr("Audio analysis…")).clicked() {
+                            self.analysis_visible = true;
+                            ui.close();
+                        }
                         if ui.button(tr("Downloads…")).clicked() {
                             self.downloads_visible = true;
                             ui.close();
@@ -1226,7 +1233,8 @@ impl Desktop {
                             ui.end_row();
                             let label = ui.label(secondary("Toolsets"));
                             ui.horizontal(|ui| {
-                                ui.add(
+                                crate::theme::text_edit(
+                                    ui,
                                     egui::TextEdit::singleline(&mut self.mcp.toolsets)
                                         .desired_width(145.0),
                                 )
@@ -1357,9 +1365,11 @@ impl Desktop {
                     ui.set_width(355.0);
                     ui.label(strong("Rename track", 21.0));
                     let label = ui.label(secondary("Track name"));
-                    let edit = ui
-                        .add(egui::TextEdit::singleline(&mut value).desired_width(f32::INFINITY))
-                        .labelled_by(label.id);
+                    let edit = crate::theme::text_edit(
+                        ui,
+                        egui::TextEdit::singleline(&mut value).desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
                     if initial_focus {
                         edit.request_focus();
                     }
@@ -1619,8 +1629,11 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
             }
             if draft.mode == files::ExportMode::Stems {
                 let label = ui.label(secondary("New folder name"));
-                ui.add(egui::TextEdit::singleline(&mut draft.stems_folder).desired_width(208.0))
-                    .labelled_by(label.id);
+                crate::theme::text_edit(
+                    ui,
+                    egui::TextEdit::singleline(&mut draft.stems_folder).desired_width(208.0),
+                )
+                .labelled_by(label.id);
                 ui.end_row();
             }
             ui.label(secondary("Range"));

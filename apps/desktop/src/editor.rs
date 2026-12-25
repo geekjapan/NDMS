@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod fold;
 mod lanes;
+
+use fold::{FoldPads, PitchRows, black_key};
 
 use eframe::egui::{
     self, Align2, Context, DragValue, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -46,6 +49,7 @@ pub(crate) struct Editor {
     floating: bool,
     page: Page,
     lanes: lanes::Lanes,
+    fold_pads: FoldPads,
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +258,17 @@ impl Editor {
             return;
         };
         let length = source_length(target);
+        let folded = target.track_data["pianoFold"].as_bool().unwrap_or(false);
+        let row_gesture = self.drag.is_some()
+            || ui.input(|input| input.pointer.primary_down())
+                && ui.rect_contains_pointer(ui.available_rect_before_wrap());
+        let pads = if folded {
+            self.fold_pads.names(ui.ctx(), target, row_gesture)
+        } else {
+            None
+        };
+        let mut requested_fold = folded;
+        let mut add_note = false;
         ui.horizontal_wrapped(|ui| {
             if ui.button("Octave −").clicked() {
                 self.high = self.high.saturating_sub(12);
@@ -265,8 +280,13 @@ impl Editor {
             ui.toggle_value(&mut snap, "Snap")
                 .on_hover_text("Snap note edits to the time grid");
             self.snap_off = !snap;
-            ui.toggle_value(&mut self.scale_highlight, "C major")
-                .on_hover_text("Highlight the notes of C major");
+            ui.add_enabled_ui(self.drag.is_none(), |ui| {
+                ui.toggle_value(&mut self.scale_highlight, "C major")
+                    .on_hover_text("Highlight the notes of C major");
+                ui.toggle_value(&mut requested_fold, "Fold").on_hover_text(
+                    "Show scale pitches or drum pads and keep every pitch used in the clip",
+                );
+            });
             if ui.button("Fit").clicked() {
                 self.zoom = 0.0;
                 self.first = 0.0;
@@ -281,11 +301,39 @@ impl Editor {
             if ui.button("+").on_hover_text("Zoom in piano roll").clicked() {
                 self.zoom *= 1.45;
             }
-            if ui.button("Add note").clicked() {
-                out.push(self.create_note(target, self.anchor, self.high.saturating_sub(4)));
-            }
+            add_note = ui.button("Add note").clicked();
             ui.menu_button("Clip", |ui| self.midi_properties(ui, target, out));
         });
+        let fold_shortcut = self.drag.is_none()
+            && ui.memory(|memory| memory.has_focus(ui.id().with("piano-roll-grid")))
+            && ui.input_mut(|input| input.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F));
+        if fold_shortcut {
+            requested_fold = !folded;
+        }
+        if requested_fold != folded {
+            out.push(Command::SetPianoFold {
+                track: target.track.id,
+                on: requested_fold,
+            });
+            return;
+        }
+        let pitches = PitchRows::new(
+            folded,
+            self.scale_highlight,
+            notes,
+            pads.as_deref().map(Vec::as_slice),
+        );
+        let pad_rows = pads.as_ref().filter(|pads| !pads.is_empty());
+        if folded && !pitches.compact {
+            ui.label(secondary("Fold is on. All pitch rows are visible."));
+        }
+        let insertion = self.note.map_or_else(
+            || pitches.pitch(pitches.near(self.high.saturating_sub(4))),
+            |_| notes[self.note_index].pitch as u8,
+        );
+        if add_note {
+            out.push(self.create_note(target, self.anchor, insertion));
+        }
         if self.note.is_some() {
             self.note_properties(ui, target, out);
         } else {
@@ -302,7 +350,13 @@ impl Editor {
         );
         response.widget_info(|| {
             let label = self.note.map_or_else(
-                || "Piano roll".into(),
+                || {
+                    if folded {
+                        "Piano roll, folded".into()
+                    } else {
+                        "Piano roll".into()
+                    }
+                },
                 |_| {
                     format!(
                         "Piano roll, selected {}",
@@ -312,9 +366,15 @@ impl Editor {
             );
             WidgetInfo::labeled(WidgetType::Other, true, label)
         });
-        let canvas = Rect::from_min_max(area.min + vec2(PIANO_GUTTER, TIME_HEADER), area.max);
-        let rows = (canvas.height() / PITCH_ROW).floor().max(1.0) as u8;
-        self.high = self.high.max(rows - 1);
+        let gutter = if pad_rows.is_some() {
+            96.0
+        } else {
+            PIANO_GUTTER
+        };
+        let canvas = Rect::from_min_max(area.min + vec2(gutter, TIME_HEADER), area.max);
+        let rows = ((canvas.height() / PITCH_ROW).floor().max(1.0) as usize).min(pitches.len());
+        let max_top = pitches.len() - rows;
+        let mut top = pitches.near(self.high).min(max_top);
         let fit = (f64::from(canvas.width()) / length).clamp(4.0, 2400.0);
         self.zoom = if self.zoom <= 0.0 {
             fit
@@ -340,9 +400,10 @@ impl Editor {
                     self.first -= f64::from(scroll.x + scroll.y) / self.zoom;
                 } else {
                     self.first -= f64::from(scroll.x) / self.zoom;
-                    self.high = (f32::from(self.high) + scroll.y / PITCH_ROW)
-                        .round()
-                        .clamp(f32::from(rows - 1), 127.0) as u8;
+                    top = top
+                        .saturating_add_signed(-(scroll.y / PITCH_ROW).round() as isize)
+                        .min(max_top);
+                    self.high = pitches.pitch(top);
                 }
             }
         }
@@ -354,26 +415,29 @@ impl Editor {
             canvas,
             first: self.first,
             zoom: self.zoom,
-            high: self.high,
+            pitches: &pitches,
+            top,
             rows,
         };
         let painter = ui.painter().with_clip_rect(area);
         painter.rect_filled(area, 3.0, WELL);
         let body = painter.with_clip_rect(canvas);
         for row in 0..rows {
-            let pitch = self.high - row;
+            let pitch = pitches.pitch(top + row);
             let top = grid.y(pitch);
-            let black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
-            let key = Rect::from_min_size(
-                pos2(area.left(), top),
-                vec2(PIANO_GUTTER - 1.0, PITCH_ROW - 1.0),
-            );
+            let black = black_key(pitch);
+            let pad = pad_rows.and_then(|pads| pads.iter().find(|(note, _)| *note == pitch));
+            let key =
+                Rect::from_min_size(pos2(area.left(), top), vec2(gutter - 1.0, PITCH_ROW - 1.0));
             painter.rect_filled(key, 0.0, if black { CONTROL } else { SELECTED });
-            if !black {
-                painter.text(
+            if pitches.compact || !black {
+                let name = pad
+                    .filter(|(_, name)| !name.is_empty())
+                    .map_or_else(|| note_name(pitch), |(_, name)| name.clone());
+                painter.with_clip_rect(key).text(
                     key.left_center() + vec2(6.0, 0.0),
                     Align2::LEFT_CENTER,
-                    note_name(pitch),
+                    name,
                     numeric(9.0),
                     MUTED,
                 );
@@ -477,8 +541,7 @@ impl Editor {
                 start = self
                     .snap(target, drag.start + delta)
                     .clamp(0.0, (length - drag.length).max(0.0));
-                pitch =
-                    (f32::from(drag.pitch) - (pixel.y / PITCH_ROW).round()).clamp(0.0, 127.0) as u8;
+                pitch = pitches.step(drag.pitch, (pixel.y / PITCH_ROW).round() as isize);
             }
             if grid.visible_pitch(pitch) {
                 let rect = grid.note_rect(start, start + length_beats, pitch);
@@ -508,7 +571,7 @@ impl Editor {
             }
         }
         if let Some(pointer) = click_pos {
-            if response.double_clicked() && hit.is_none() {
+            if response.double_clicked() && hit.is_none() && grid.contains_row(pointer.y) {
                 out.push(self.create_note(target, grid.beat(pointer.x), grid.pitch(pointer.y)));
             }
             if response.clicked() {
@@ -532,7 +595,7 @@ impl Editor {
                     self.select_note(target, index);
                     let event = &notes[index];
                     let pitch = event.pitch as u8;
-                    self.high = self.high.max(pitch).min(pitch.saturating_add(rows - 1));
+                    self.high = pitches.pitch(keep_pitch_visible(&pitches, top, rows, pitch));
                     if event.start < self.first || event.start > grid.beat(canvas.right()) {
                         self.first = event.start.max(0.0);
                     }
@@ -562,13 +625,17 @@ impl Editor {
                 }
                 for (key, offset) in [(Key::ArrowDown, -1), (Key::ArrowUp, 1)] {
                     if consume(ui, key) {
-                        let pitch = (original.pitch as i16 + offset).clamp(0, 127) as u8;
-                        out.push(Command::SetNotePitch { note, pitch });
-                        self.high = self.high.max(pitch).min(pitch.saturating_add(rows - 1));
+                        let before = original.pitch as u8;
+                        let pitch = pitches.step(before, -offset);
+                        if pitch != before {
+                            out.push(Command::SetNotePitch { note, pitch });
+                            self.high =
+                                pitches.pitch(keep_pitch_visible(&pitches, top, rows, pitch));
+                        }
                     }
                 }
             } else if consume(ui, Key::Insert) {
-                out.push(self.create_note(target, self.anchor, self.high.saturating_sub(4)));
+                out.push(self.create_note(target, self.anchor, insertion));
             }
         }
     }
@@ -1096,16 +1163,22 @@ fn source_length(target: SelectedClip<'_>) -> f64 {
         .max(MIN_LENGTH)
 }
 
+fn keep_pitch_visible(pitches: &PitchRows, top: usize, rows: usize, pitch: u8) -> usize {
+    let row = pitches.near(pitch);
+    top.min(row).max(row.saturating_sub(rows - 1))
+}
+
 #[derive(Clone, Copy)]
-struct RollGeometry {
+struct RollGeometry<'a> {
     canvas: Rect,
     first: f64,
     zoom: f64,
-    high: u8,
-    rows: u8,
+    pitches: &'a PitchRows,
+    top: usize,
+    rows: usize,
 }
 
-impl RollGeometry {
+impl RollGeometry<'_> {
     fn x(self, beat: f64) -> f32 {
         self.canvas.left() + ((beat - self.first) * self.zoom).clamp(-1e7, 1e7) as f32
     }
@@ -1113,14 +1186,19 @@ impl RollGeometry {
         self.first + f64::from(x - self.canvas.left()) / self.zoom
     }
     fn y(self, pitch: u8) -> f32 {
-        self.canvas.top() + f32::from(self.high.saturating_sub(pitch)) * PITCH_ROW
+        self.canvas.top() + self.pitches.near(pitch).saturating_sub(self.top) as f32 * PITCH_ROW
+    }
+    fn contains_row(self, y: f32) -> bool {
+        y >= self.canvas.top() && y < self.canvas.top() + self.rows as f32 * PITCH_ROW
     }
     fn pitch(self, y: f32) -> u8 {
-        self.high
-            .saturating_sub(((y - self.canvas.top()) / PITCH_ROW) as u8)
+        self.pitches
+            .pitch(self.top + ((y - self.canvas.top()) / PITCH_ROW) as usize)
     }
     fn visible_pitch(self, pitch: u8) -> bool {
-        pitch <= self.high && self.high - pitch < self.rows
+        self.pitches
+            .row(pitch)
+            .is_some_and(|row| (self.top..self.top + self.rows).contains(&row))
     }
     fn note_rect(self, start: f64, end: f64, pitch: u8) -> Rect {
         let y = self.y(pitch);
@@ -1132,7 +1210,13 @@ impl RollGeometry {
     }
 }
 
-fn draw_time_grid(ui: &Ui, area: Rect, grid: RollGeometry, target: SelectedClip<'_>, length: f64) {
+fn draw_time_grid(
+    ui: &Ui,
+    area: Rect,
+    grid: RollGeometry<'_>,
+    target: SelectedClip<'_>,
+    length: f64,
+) {
     let painter = ui.painter().with_clip_rect(Rect::from_min_max(
         pos2(grid.canvas.left(), area.top()),
         area.max,
@@ -1444,6 +1528,141 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn fold_toggle_compacts_used_rows_and_keyboard_uses_the_same_pitch_map() {
+        let (source, ctx) = fixture();
+        let mut manifest = source.document().manifest().clone();
+        manifest["tracks"][0]["midiClips"][0]["notes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"pitch":72,"start":2,"length":0.5,"velocity":0.7}));
+        let mut session = ProjectSession::new(source.document().with_manifest(manifest).unwrap());
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let track = session.track_id(0).unwrap();
+        let selection = Selection {
+            track,
+            clip: Some(0),
+        };
+        let mut editor = Editor::default();
+        let initial = edit_frame(
+            &ctx,
+            1,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            Vec::new(),
+        )
+        .0;
+        let toggle = initial
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "Fold" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Fold switch");
+        edit_frame(
+            &ctx,
+            2,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            vec![Event::PointerMoved(toggle), click(toggle, true)],
+        );
+        let commands = edit_frame(
+            &ctx,
+            3,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            vec![click(toggle, false)],
+        )
+        .1;
+        assert_eq!(commands, vec![Command::SetPianoFold { track, on: true }]);
+        session.apply(session.stamp(), &commands).unwrap();
+        assert!(!session.can_undo());
+        let folder = tempfile::tempdir().unwrap();
+        let saved =
+            ndms_storage::save_as(session.document(), &folder.path().join("fold.nota")).unwrap();
+        assert_eq!(saved.manifest()["tracks"][0]["pianoFold"], true);
+        assert!(saved.manifest()["tracks"][1]["pianoFold"].is_null());
+
+        let song = Song::read(&session, &assets);
+        let folded = edit_frame(
+            &ctx,
+            4,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            Vec::new(),
+        )
+        .0;
+        let tone = track_color(song.tracks[0].color).gamma_multiply(0.8);
+        let visible: Vec<_> = folded
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == tone => Some(rect.rect.center()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].y - visible[1].y, PITCH_ROW);
+        let anchor = visible[0];
+        edit_frame(
+            &ctx,
+            5,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            vec![Event::PointerMoved(anchor), click(anchor, true)],
+        );
+        edit_frame(
+            &ctx,
+            6,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            vec![click(anchor, false)],
+        );
+        let changes = edit_frame(
+            &ctx,
+            7,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            vec![press(Key::ArrowUp)],
+        )
+        .1;
+        assert!(matches!(
+            changes.as_slice(),
+            [Command::SetNotePitch { pitch: 72, .. }]
+        ));
+        session.apply(session.stamp(), &changes).unwrap();
+        session.undo(session.stamp()).unwrap();
+        let row = &session.document().manifest()["tracks"][0];
+        assert_eq!(row["midiClips"][0]["notes"][0]["pitch"], 60);
+        assert_eq!(row["pianoFold"], true);
+        assert!(!session.can_undo());
     }
 
     #[test]

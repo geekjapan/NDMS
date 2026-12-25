@@ -10,7 +10,7 @@ mod instrument;
 mod live_midi;
 pub use live_midi::{
     ControllerReceipts, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent, LiveMidiKind,
-    MidiWireEvent,
+    MidiWireEvent, SoundingNotes,
 };
 mod metronome;
 mod modulation;
@@ -135,6 +135,14 @@ pub struct ModulatorObservers {
     pub scope: Option<ScopeObserver>,
 }
 
+/// Readback from an active compressor in a Rhythm voice effect slot.
+pub struct RhythmObserver {
+    pub track: usize,
+    pub voice: usize,
+    pub slot: usize,
+    pub compressor: ndms_effects::CompressorObserver,
+}
+
 /// A prepared arrangement renderer. Build and drop it on the control thread.
 pub struct Renderer {
     sample_rate: u32,
@@ -197,8 +205,19 @@ impl Renderer {
         rate: u32,
         inserts: Vec<PreparedHostedInsert>,
     ) -> Result<Self, RenderError> {
+        Self::prepare_with_hosted_inserts_and_custom(doc, rate, inserts, &CustomPrograms::default())
+    }
+
+    /// Assemble a realtime graph from already-opened hosts and independently approved programs.
+    #[cfg(unix)]
+    pub fn prepare_with_hosted_inserts_and_custom(
+        doc: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedHostedInsert>,
+        custom: &CustomPrograms,
+    ) -> Result<Self, RenderError> {
         let hosted = HostedInserts::bind(doc, rate, inserts)?;
-        Self::prepare_hosted(doc, rate, hosted)
+        Self::prepare_hosted(doc, rate, hosted, custom)
     }
 
     #[cfg(unix)]
@@ -206,14 +225,9 @@ impl Renderer {
         doc: &ProjectDocument,
         rate: u32,
         hosted: HostedInserts,
+        custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
-        prepare::renderer(
-            doc,
-            rate,
-            BTreeMap::new(),
-            hosted,
-            &CustomPrograms::default(),
-        )
+        prepare::renderer(doc, rate, BTreeMap::new(), hosted, custom)
     }
 
     #[cfg(unix)]
@@ -597,6 +611,41 @@ impl Renderer {
             })
     }
 
+    /// Opt in to Rhythm telemetry on the control thread before moving this graph to audio.
+    pub fn enable_rhythm_observers(&mut self) -> Vec<RhythmObserver> {
+        let mut observers = Vec::new();
+        for (track, source) in self.tracks.iter_mut().enumerate() {
+            if let TrackSource::Instrument(source) = source
+                && let rack::TrackInstrument::Leaf(instrument) = &mut source.instrument
+            {
+                instrument.enable_rhythm_observation(|voice, slot, compressor| {
+                    observers.push(RhythmObserver {
+                        track,
+                        voice,
+                        slot,
+                        compressor,
+                    });
+                });
+            }
+        }
+        observers
+    }
+
+    pub fn rhythm_compressor(
+        &self,
+        track: usize,
+        voice: usize,
+        slot: usize,
+    ) -> Option<&ndms_effects::CompressorObserver> {
+        let TrackSource::Instrument(source) = self.tracks.get(track)? else {
+            return None;
+        };
+        let rack::TrackInstrument::Leaf(instrument) = &source.instrument else {
+            return None;
+        };
+        instrument.rhythm_compressor(voice, slot)
+    }
+
     pub fn modulator_value(&self, node: NodeId, id: i32) -> Option<f32> {
         let index = match node {
             NodeId::Track(index) if index < self.tracks.len() => index,
@@ -713,6 +762,19 @@ impl Renderer {
     /// Cumulative latency already present in samples from `process_track_tap`.
     pub fn track_tap_latency(&self, track: usize) -> Option<usize> {
         self.mixer.track_latency(track)
+    }
+
+    /// Own instrument and insert latency, excluding routing and compensation.
+    pub fn strip_latency(&self, node: NodeId) -> Option<usize> {
+        let source = match node {
+            NodeId::Track(index) => match self.tracks.get(index)? {
+                TrackSource::Instrument(source) => source.instrument.latency_frames(),
+                TrackSource::Frozen { latency, .. } => return Some(*latency),
+                _ => 0,
+            },
+            NodeId::Master => 0,
+        };
+        Some(source.saturating_add(self.effects.strip_latency(node)))
     }
 
     pub fn duration_frames(&self) -> u64 {

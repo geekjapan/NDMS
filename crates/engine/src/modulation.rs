@@ -38,7 +38,7 @@ enum Endpoint {
         track: usize,
         device: usize,
     },
-    InstrumentMacro {
+    InstrumentParameter {
         track: usize,
         outer: Option<usize>,
     },
@@ -363,11 +363,9 @@ impl Modulation {
                                 source.chain.set_cv(device, parameter as usize, value);
                             }
                         }
-                        Endpoint::InstrumentMacro { track, outer } => {
-                            if let TrackSource::Instrument(source) = &mut tracks[track]
-                                && let Some(rack) = source.instrument.rack_mut(outer)
-                            {
-                                rack.set_macro(parameter as usize, value);
+                        Endpoint::InstrumentParameter { track, outer } => {
+                            if let TrackSource::Instrument(source) = &mut tracks[track] {
+                                source.instrument.set_cv_parameter(outer, parameter, value);
                             }
                         }
                     }
@@ -492,7 +490,7 @@ fn address(
             chain,
             slot,
         },
-        (1, chain, None) if device == -1 => Endpoint::InstrumentMacro {
+        (1, chain, None) if device == -1 => Endpoint::InstrumentParameter {
             track: instrument()?,
             outer: chain,
         },
@@ -695,7 +693,21 @@ impl PortResolver<'_> {
                 };
                 (value, None, Vec::new())
             }
-            Endpoint::InstrumentMacro { track, outer } => {
+            Endpoint::InstrumentParameter { track, outer }
+                if outer.is_none()
+                    && let Some(TrackSource::Instrument(source)) = self.prepared.get(track)
+                    && let Some(custom) = source.instrument.custom_device() =>
+            {
+                let initial = custom
+                    .normalized_parameter(parameter)
+                    .ok_or_else(|| invalid("invalid Custom instrument CV parameter index"))?;
+                (
+                    (Parameter { min: 0.0, max: 1.0 }, initial),
+                    None,
+                    Vec::new(),
+                )
+            }
+            Endpoint::InstrumentParameter { track, outer } => {
                 let supported = self
                     .instrument_rack(track, outer)
                     .is_some_and(|rack| rack.supports_macro(parameter as usize));

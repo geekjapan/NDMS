@@ -27,6 +27,7 @@ use ndms_realtime::{GraphStamp, SessionEvent, SessionOutcome, SessionRequestId, 
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
 use ndms_transport::TempoMap;
 
+use crate::custom_devices;
 use crate::song::array;
 use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
 use crate::theme::*;
@@ -86,7 +87,7 @@ struct HostedBinding {
 }
 
 #[derive(Clone)]
-pub struct HostedPlan(Vec<HostedBinding>);
+pub struct HostedPlan(Vec<HostedBinding>, custom_devices::Plan);
 
 #[cfg(unix)]
 #[derive(Clone)]
@@ -104,6 +105,7 @@ pub struct Playback {
     settings: OutputSettings,
     pending: Option<GraphRequest>,
     hosted_permissions: Vec<Consent>,
+    custom_permissions: custom_devices::Approvals,
     hosted_workers: Vec<HostedWorker>,
     pub beat: f64,
     pub playing: bool,
@@ -128,6 +130,23 @@ impl HostedPlan {
         !self.0.is_empty()
     }
 
+    pub fn has_custom(&self) -> bool {
+        self.1.needed()
+    }
+
+    pub fn prepare_custom_offline(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+    ) -> Result<Renderer, ndms_export::ExportError> {
+        let document = self
+            .1
+            .prepare_document(document)
+            .map_err(ndms_export::ExportError::Encoding)?;
+        Renderer::prepare_with_custom(&document, rate, &self.1.programs().for_offline())
+            .map_err(Into::into)
+    }
+
     #[cfg(unix)]
     fn prepare_live(
         self,
@@ -137,8 +156,9 @@ impl HostedPlan {
         previous: Vec<HostedWorker>,
         cancelled: &AtomicBool,
     ) -> Result<PreparedGraph, String> {
+        let document = &self.1.prepare_document(document)?;
         if !self.is_active() {
-            return Renderer::prepare(document, rate)
+            return Renderer::prepare_with_custom(document, rate, self.1.programs())
                 .map(|renderer| PreparedGraph {
                     renderer,
                     workers: Vec::new(),
@@ -194,7 +214,7 @@ impl HostedPlan {
             );
             workers.push(HostedWorker { binding, control });
         }
-        Renderer::prepare_with_hosted_inserts(document, rate, inserts)
+        Renderer::prepare_with_hosted_inserts_and_custom(document, rate, inserts, self.1.programs())
             .map(|renderer| PreparedGraph { renderer, workers })
             .map_err(|error| error.to_string())
     }
@@ -211,7 +231,8 @@ impl HostedPlan {
         if self.is_active() {
             return Err("Audio Unit playback is available on macOS.".into());
         }
-        Renderer::prepare(document, rate)
+        let document = self.1.prepare_document(document)?;
+        Renderer::prepare_with_custom(&document, rate, self.1.programs())
             .map(|renderer| PreparedGraph {
                 renderer,
                 workers: Vec::new(),
@@ -255,7 +276,9 @@ impl HostedPlan {
                 .map_err(|error| make_error(error.to_string()))?,
             );
         }
-        HostedOfflineRenderer::prepare(document, rate, inserts).map_err(Into::into)
+        let document = self.1.prepare_document(document).map_err(make_error)?;
+        HostedOfflineRenderer::prepare_with_custom(&document, rate, inserts, self.1.programs())
+            .map_err(Into::into)
     }
 }
 
@@ -405,6 +428,39 @@ impl Playback {
         Ok(())
     }
 
+    pub(crate) fn apply_custom_action(
+        &mut self,
+        session: &ProjectSession,
+        action: custom_devices::Action,
+    ) -> Result<Option<custom_devices::Notice>, String> {
+        let notice = self.custom_permissions.apply(session, action)?;
+        if matches!(
+            notice,
+            custom_devices::Notice::Approved { .. } | custom_devices::Notice::Revoked(_)
+        ) {
+            if let Some(output) = &self.output
+                && let Ok(tempo) = TempoMap::from_manifest(session.document().manifest())
+            {
+                let snapshot = output.snapshot();
+                if snapshot.playing {
+                    self.beat = tempo.frame_to_beat(snapshot.position, snapshot.sample_rate);
+                }
+            }
+            self.pending = None;
+            self.output = None;
+            self.snapshot = None;
+            self.graph_target = None;
+            self.render_extent = None;
+            self.slots.clear();
+            self.studio_requests.clear();
+            self.preparing = false;
+            self.playing = false;
+            self.peak = [0.0; 2];
+            self.error = None;
+        }
+        Ok(Some(notice))
+    }
+
     pub fn hosted_plan(&self, session: &ProjectSession) -> Result<HostedPlan, String> {
         let inserts: Result<_, _> = self
             .hosted_permissions
@@ -434,7 +490,7 @@ impl Playback {
                 }))
             })
             .collect();
-        inserts.map(HostedPlan)
+        Ok(HostedPlan(inserts?, self.custom_permissions.plan(session)?))
     }
 
     pub fn settings(&self) -> &OutputSettings {
@@ -459,7 +515,7 @@ impl Playback {
     ) -> Result<(), String> {
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        if plan.is_active() {
+        if plan.is_active() || plan.has_custom() {
             let negotiation = Output::negotiate(&settings).map_err(|error| error.to_string())?;
             let config = negotiation.config();
             let previous = if self
@@ -612,6 +668,7 @@ impl Playback {
         self.stop();
         self.output = None;
         self.hosted_permissions.clear();
+        self.custom_permissions.clear();
         self.hosted_workers.clear();
         self.snapshot = None;
         self.graph_target = None;
@@ -624,6 +681,7 @@ impl Playback {
     }
 
     pub fn update_graph(&mut self, ctx: &Context, session: &ProjectSession) {
+        self.custom_permissions.refresh(session);
         self.hosted_permissions
             .retain(|permission| resolve_consent(session, permission).is_some());
         let previous_connect = self.pending.take().and_then(|job| match job.destination {

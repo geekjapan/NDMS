@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use eframe::egui::{self, RichText, Ui};
+use ndms_custom::{Kind, ProgramDigest};
+use ndms_engine::custom::CustomTelemetry;
+use ndms_session::{Command, ProjectSession, Stamp};
+
+use crate::custom_devices::{Action, Device, Notice, Review};
+use crate::theme::{self, WARNING};
+
+#[derive(Default)]
+pub(super) struct Inspector {
+    request: Option<Action>,
+    import: Option<(Stamp, Device, Asset)>,
+    imported_sample: Option<(Stamp, Command)>,
+    current: Option<Selection>,
+}
+
+enum Asset {
+    Source,
+    Sample(u8),
+}
+
+struct Selection {
+    stamp: Stamp,
+    device: Device,
+    review: Option<Arc<Review>>,
+    telemetry: Option<Arc<CustomTelemetry>>,
+    feedback: Option<Result<&'static str, String>>,
+    draft: Option<Draft>,
+    knobs: BTreeMap<u32, f64>,
+}
+
+struct Draft {
+    stamp: Stamp,
+    source: String,
+    validation: Option<Result<(), String>>,
+    submitted: bool,
+}
+
+impl Inspector {
+    pub(super) fn take_action(&mut self) -> Option<Action> {
+        if let Some((stamp, device, asset)) = self.import.take()
+            && let Some(selection) = self
+                .current
+                .as_mut()
+                .filter(|state| state.stamp == stamp && state.device == device)
+        {
+            match asset {
+                Asset::Source if selection.draft.is_some() => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Load custom DSP source into the draft")
+                        .add_filter("JavaScript", &["js"])
+                        .pick_file()
+                    {
+                        match crate::custom_devices::import::source(&path) {
+                            Ok(source) => {
+                                selection.draft = Some(Draft {
+                                    stamp,
+                                    source,
+                                    validation: None,
+                                    submitted: false,
+                                });
+                                selection.feedback = Some(Ok(
+                                    "Source loaded into the draft. Validate and save it to the project.",
+                                ));
+                            }
+                            Err(error) => selection.feedback = Some(Err(error)),
+                        }
+                    }
+                }
+                Asset::Sample(slot) => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Load a WAV into the custom instrument")
+                        .add_filter("WAV", &["wav"])
+                        .pick_file()
+                    {
+                        match crate::custom_devices::import::sample(&path) {
+                            Ok(wav) => {
+                                self.imported_sample = Some((
+                                    stamp,
+                                    Command::SetCustomDeviceSample {
+                                        device: device.id,
+                                        slot,
+                                        wav: Some(wav),
+                                    },
+                                ));
+                            }
+                            Err(error) => selection.feedback = Some(Err(error)),
+                        }
+                    }
+                }
+                Asset::Source => {}
+            }
+        }
+        self.request.take()
+    }
+
+    pub(super) fn take_command(&mut self, session: Option<&ProjectSession>) -> Option<Command> {
+        let (stamp, command) = self.imported_sample.take()?;
+        if session.is_some_and(|session| session.stamp() == stamp) {
+            Some(command)
+        } else {
+            if let Some(selection) = &mut self.current {
+                selection.feedback = Some(Err(
+                    "The project changed before the sample could be added.".into(),
+                ));
+            }
+            None
+        }
+    }
+
+    pub(super) fn receive(&mut self, result: Result<Option<Notice>, String>) {
+        let Some(current) = &mut self.current else {
+            return;
+        };
+        match result {
+            Ok(Some(Notice::Inspected { review, telemetry }))
+                if current.device == review.device =>
+            {
+                let saved = current
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.submitted && draft.source == review.source);
+                if saved {
+                    current.draft = None;
+                    current.feedback = Some(Ok(
+                        "Saved to the project. Review this version before approving playback.",
+                    ));
+                } else {
+                    current.feedback = None;
+                }
+                current.review = Some(review);
+                current.telemetry = telemetry;
+            }
+            Ok(Some(Notice::Approved { device, telemetry })) if current.device == device => {
+                current.telemetry = Some(telemetry);
+                current.feedback = Some(Ok(
+                    "Approved. Press Play to load this version into the audio graph.",
+                ));
+            }
+            Ok(Some(Notice::Revoked(device))) if current.device == device => {
+                current.telemetry = None;
+                current.feedback = Some(Ok(
+                    "Approval revoked. Live and prepared renders lose access to this program.",
+                ));
+            }
+            Ok(Some(Notice::Inactive)) => {
+                current.telemetry = None;
+                current.feedback = Some(Ok("This program has no active approval."));
+            }
+            Ok(Some(Notice::FaultCleared)) => {
+                current.feedback = Some(Ok("Fault reset requested."));
+            }
+            Err(error) => current.feedback = Some(Err(error)),
+            _ => {}
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        device: Device,
+        kind: Kind,
+        saved: bool,
+        commands: &mut Vec<Command>,
+    ) {
+        let stamp = session.stamp();
+        if self.current.as_ref().is_none_or(|state| {
+            state.stamp.generation != stamp.generation || state.device != device
+        }) {
+            self.current = Some(Selection {
+                stamp,
+                device,
+                review: None,
+                telemetry: None,
+                feedback: None,
+                draft: None,
+                knobs: BTreeMap::new(),
+            });
+        }
+        let selection = self.current.as_mut().expect("device selection");
+        if selection.stamp != stamp {
+            selection.stamp = stamp;
+            let reviewed = selection.review.take().is_some();
+            let submitted = selection
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.submitted);
+            if saved && (reviewed || submitted) {
+                self.request = Some(Action::Inspect { stamp, device });
+            }
+            selection.telemetry = None;
+            selection.feedback = None;
+            selection.knobs.clear();
+        }
+        ui.separator();
+        ui.label(theme::strong("Custom DSP", 13.0));
+        ui.label(theme::secondary(
+            "Saved custom DSP starts inactive in each open project.",
+        ));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(saved, egui::Button::new("Inspect saved source"))
+                .clicked()
+            {
+                self.request = Some(Action::Inspect { stamp, device });
+            }
+            let review = selection.review.as_ref();
+            let editable = !saved
+                || review.is_some()
+                || selection.feedback.as_ref().is_some_and(Result::is_err);
+            let button = if saved { "Edit source" } else { "Write source" };
+            if selection.draft.is_none()
+                && ui
+                    .add_enabled(editable, egui::Button::new(button))
+                    .on_disabled_hover_text("Inspect the saved source first.")
+                    .clicked()
+            {
+                selection.draft = Some(Draft {
+                    stamp,
+                    source: review
+                        .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
+                    validation: None,
+                    submitted: false,
+                });
+            }
+            if ui
+                .button("Revoke approval")
+                .on_hover_text("Revoke this device’s approved version in this open project.")
+                .clicked()
+            {
+                self.request = Some(Action::Revoke { stamp, device });
+            }
+        });
+        if let Some(message) = &selection.feedback {
+            match message {
+                Ok(text) => ui.label(*text),
+                Err(error) => ui.label(RichText::new(error).color(WARNING)),
+            };
+        }
+        if selection.draft.is_some() {
+            if ui.button("Load JS into draft…").clicked() {
+                self.import = Some((stamp, device, Asset::Source));
+            }
+            edit_source(ui, selection, kind, commands);
+            return;
+        }
+        let Some(review) = &selection.review else {
+            return;
+        };
+        match &review.validation {
+            Ok(program) => {
+                ui.label(format!(
+                    "Validated {:?} DSP · {} parameters",
+                    program.kind,
+                    program.parameters.len()
+                ));
+                ui.label(theme::secondary(format!("Program digest {}", program.digest))).on_hover_text(
+                    "Approval applies to this exact compiled program for this device in the open project.",
+                );
+                if !program.parameters.is_empty() {
+                    ui.collapsing("Program parameters", |ui| {
+                        for parameter in &program.parameters {
+                            let current = review.normalized(parameter);
+                            let value = selection
+                                .knobs
+                                .entry(parameter.id)
+                                .or_insert_with(|| parameter.display(current));
+                            let response = ui.add(
+                                egui::Slider::new(value, parameter.minimum..=parameter.maximum)
+                                    .text(&parameter.name)
+                                    .suffix(&parameter.unit)
+                                    .step_by(match parameter.curve {
+                                        ndms_custom::Curve::Stepped
+                                        | ndms_custom::Curve::Toggle => 1.0,
+                                        _ => 0.0,
+                                    }),
+                            );
+                            let normalized = parameter.normalized(*value) as f32;
+                            if (response.drag_stopped()
+                                || response.changed() && !response.dragged())
+                                && normalized != current as f32
+                            {
+                                commands.push(Command::SetCustomDeviceParameter {
+                                    device: device.id,
+                                    parameter_id: parameter.id,
+                                    normalized,
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+            Err(error) => {
+                ui.label(RichText::new(error).color(WARNING));
+            }
+        }
+        if kind == Kind::Instrument && review.validation.is_ok() {
+            ui.collapsing("Sample slots", |ui| {
+                for (slot, fingerprint) in review.samples.iter().enumerate() {
+                    ui.push_id(slot, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let empty = *fingerprint == [0; 32];
+                            let label = if empty {
+                                format!("Slot {} · Empty", slot + 1)
+                            } else {
+                                format!("Slot {} · Bound", slot + 1)
+                            };
+                            ui.label(label).on_hover_text(if empty {
+                                "No sample is bound.".into()
+                            } else {
+                                ProgramDigest::from_bytes(*fingerprint).to_string()
+                            });
+                            let slot = slot as u8;
+                            if ui.button("Load WAV…").clicked() {
+                                self.import = Some((stamp, device, Asset::Sample(slot)));
+                            }
+                            if !empty && ui.button("Remove").clicked() {
+                                commands.push(Command::SetCustomDeviceSample {
+                                    device: device.id,
+                                    slot,
+                                    wav: None,
+                                });
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("custom-source-text")
+            .max_height(160.0)
+            .show(ui, |ui| {
+                crate::theme::text_edit(
+                    ui,
+                    egui::TextEdit::multiline(&mut review.source.as_str())
+                        .code_editor()
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        if ui
+            .add_enabled(
+                review.validation.is_ok() && selection.telemetry.is_none(),
+                egui::Button::new("Approve this version"),
+            )
+            .clicked()
+        {
+            self.request = Some(Action::Approve {
+                stamp,
+                review: Arc::clone(review),
+            });
+        }
+        if let Some(telemetry) = &selection.telemetry {
+            let (fault, beat, instruction) = telemetry.fault();
+            ui.label(theme::secondary(format!(
+                "Approved · DSP load {:.1}%",
+                telemetry.load() * 100.0
+            )));
+            if fault != 0 {
+                let reason = match fault {
+                    1 => "Non-finite DSP output",
+                    3 => "Program approval was revoked",
+                    _ => "DSP processing halted",
+                };
+                let message = if instruction >= 0 {
+                    format!("{reason} at beat {beat:.2}, instruction {instruction}")
+                } else {
+                    format!("{reason} at beat {beat:.2}")
+                };
+                ui.label(RichText::new(message).color(WARNING));
+                if ui.button("Clear DSP fault").clicked() {
+                    self.request = Some(Action::ClearFault { stamp, device });
+                }
+            }
+        }
+    }
+}
+
+fn edit_source(ui: &mut Ui, selection: &mut Selection, kind: Kind, commands: &mut Vec<Command>) {
+    let draft = selection.draft.as_mut().expect("active draft");
+    let reverted = draft.stamp != selection.stamp;
+    if reverted {
+        ui.label(
+            RichText::new(
+                "The project changed during editing. Copy the draft before reopening the source.",
+            )
+            .color(WARNING),
+        );
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("custom-draft-text")
+        .max_height(220.0)
+        .show(ui, |ui| {
+            if crate::theme::text_edit(
+                ui,
+                egui::TextEdit::multiline(&mut draft.source)
+                    .code_editor()
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+            {
+                draft.validation = None;
+                draft.submitted = false;
+            }
+        });
+    if let Some(result) = &draft.validation {
+        match result {
+            Ok(()) => ui.label(theme::secondary(
+                "Draft validated. Save it to the project, then review it for playback.",
+            )),
+            Err(error) => ui.label(RichText::new(error).color(WARNING)),
+        };
+    }
+    let close = ui
+        .horizontal_wrapped(|ui| {
+            if ui.button("Validate draft").clicked() {
+                draft.validation = Some(validate(&draft.source, kind));
+            }
+            if ui
+                .add_enabled(
+                    !reverted && draft.validation.as_ref().is_some_and(Result::is_ok),
+                    egui::Button::new("Save source"),
+                )
+                .clicked()
+            {
+                commands.push(Command::SetCustomDeviceSource {
+                    device: selection.device.id,
+                    source: draft.source.clone(),
+                });
+                draft.submitted = true;
+            }
+            ui.button("Discard draft").clicked()
+        })
+        .inner;
+    if close {
+        selection.draft = None;
+    }
+}
+
+fn validate(source: &str, expected: Kind) -> Result<(), String> {
+    let bytes = ndms_custom::compiler::compile(source).map_err(|error| error.to_string())?;
+    let metadata = ndms_custom::inspect_bytes(&bytes).map_err(|error| error.to_string())?;
+    if metadata.kind != expected {
+        return Err(format!(
+            "This device needs a {expected:?} program. The draft declares {:?}.",
+            metadata.kind
+        ));
+    }
+    Ok(())
+}
+
+fn starter(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Audio => {
+            "export default device({
+  process(left, right) { return [left, right]; },
+});"
+        }
+        Kind::Midi => {
+            "export default device({
+  kind: 'midi',
+  onNote(note) { send(note); },
+  onNoteOff(note) { send(note); },
+});"
+        }
+        Kind::Instrument => {
+            "export default device({
+  kind: 'instrument',
+  voice: { process() { return [0, 0]; } },
+});"
+        }
+    }
+}

@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod jobs;
+
+use std::{
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, Mutex, mpsc},
+    task::{Context as TaskContext, Poll, Wake, Waker},
+    time::Duration,
+};
+
+use eframe::egui::{self, Context, Ui};
+use ndms_analysis::{AssetStatus, Cancellation, Job, Model, Progress, Stage, runtime_pin};
+
+use jobs::{AUDIO_EXTENSIONS, Assets, MAX_CANDIDATES, MAX_SECONDS, Operation, Output, file_label};
+
+#[derive(Default)]
+pub(crate) struct AnalysisPanel {
+    operation: Operation,
+    assets: Option<Assets>,
+    source: Option<PathBuf>,
+    candidates: Vec<PathBuf>,
+    output: Option<Arc<Output>>,
+    saved: Option<PathBuf>,
+    dialog: Option<Dialog>,
+    worker: Option<Worker>,
+    error: Option<String>,
+}
+
+type Dialog = Pin<Box<dyn Future<Output = Option<Selection>>>>;
+
+enum Selection {
+    Assets(PathBuf),
+    Source(PathBuf),
+    Candidates(Vec<PathBuf>),
+    Destination(PathBuf),
+}
+
+#[derive(Clone, Copy)]
+enum Task {
+    Verify,
+    Analyze,
+    Save,
+}
+
+impl Task {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Verify => "Checking asset sizes and SHA-256",
+            Self::Analyze => "Analyzing audio",
+            Self::Save => "Writing the new project",
+        }
+    }
+}
+
+enum Completed {
+    Assets(Assets),
+    Analysis(Output),
+    Saved(PathBuf),
+}
+
+struct Worker {
+    task: Task,
+    cancellation: Arc<Cancellation>,
+    progress: Arc<Mutex<Option<Progress>>>,
+    result: mpsc::Receiver<Result<Completed, String>>,
+}
+
+struct Repaint(Context);
+
+impl Wake for Repaint {
+    fn wake(self: Arc<Self>) {
+        self.0.request_repaint();
+    }
+}
+
+impl AnalysisPanel {
+    pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool) -> Option<PathBuf> {
+        self.poll_worker();
+        self.poll_dialog(ctx);
+        if !*open {
+            return None;
+        }
+        let mut project = None;
+        egui::Window::new("Audio analysis")
+            .default_width(480.0)
+            .open(open)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for operation in [
+                        Operation::Transcription,
+                        Operation::Separation,
+                        Operation::Similarity,
+                    ] {
+                        let previous = self.operation;
+                        ui.add_enabled_ui(self.worker.is_none() && self.dialog.is_none(), |ui| {
+                            ui.selectable_value(&mut self.operation, operation, operation.title());
+                        });
+                        if self.operation != previous {
+                            self.output = None;
+                            self.saved = None;
+                            self.error = None;
+                        }
+                    }
+                });
+                ui.separator();
+                if let Some(error) = &self.error {
+                    ui.colored_label(crate::theme::DANGER, error);
+                }
+                self.show_progress(ui, ctx);
+                ui.add_enabled_ui(self.worker.is_none() && self.dialog.is_none(), |ui| {
+                    self.show_setup(ui, ctx);
+                    self.show_output(ui, ctx, &mut project);
+                });
+            });
+        project
+    }
+
+    fn show_setup(&mut self, ui: &mut Ui, ctx: &Context) {
+        if let Some(model) = self.operation.model() {
+            ui.label(match model {
+                Model::BasicPitch => {
+                    "Basic Pitch converts the selected audio into editable MIDI notes."
+                }
+                Model::HtDemucs => {
+                    "HTDemucs separates the selected audio into drums, bass, other and vocals."
+                }
+            });
+            if ndms_analysis::ONNX_ENABLED && runtime_pin().is_some() {
+                ui.horizontal(|ui| {
+                    if ui.button("Choose model folder…").clicked() {
+                        self.open_dialog(ctx, async {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Choose a folder with the pinned ONNX assets")
+                                .pick_folder()
+                                .await
+                                .map(|folder| Selection::Assets(folder.path().to_owned()))
+                        });
+                    }
+                    if let Some(folder) = self.assets.as_ref().map(|assets| &assets.folder) {
+                        ui.label(file_label(folder));
+                        if ui.button("Clear models").clicked() {
+                            self.assets = None;
+                            self.error = None;
+                        }
+                    }
+                });
+                self.asset_status(ui);
+            } else {
+                ui.label("This build or platform does not support the pinned ONNX Runtime.");
+            }
+        } else {
+            ui.label(
+                "Rank selected samples by timbre. This operation runs locally without a model.",
+            );
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Choose source audio…").clicked() {
+                self.open_dialog(ctx, async {
+                    audio_picker("Choose the source audio")
+                        .pick_file()
+                        .await
+                        .map(|file| Selection::Source(file.path().to_owned()))
+                });
+            }
+            if let Some(source) = &self.source {
+                ui.label(file_label(source));
+            }
+        });
+        ui.label(format!("WAV, FLAC or MP3, up to {MAX_SECONDS} seconds."));
+        if self.operation == Operation::Similarity {
+            ui.horizontal(|ui| {
+                if ui.button("Choose candidate samples…").clicked() {
+                    self.open_dialog(ctx, async {
+                        audio_picker("Choose candidate samples")
+                            .pick_files()
+                            .await
+                            .map(|files| {
+                                Selection::Candidates(
+                                    files
+                                        .into_iter()
+                                        .map(|file| file.path().to_owned())
+                                        .collect(),
+                                )
+                            })
+                    });
+                }
+                ui.label(format!("{} selected", self.candidates.len()));
+            });
+        }
+        let ready = self.source.is_some()
+            && match self.operation.model() {
+                Some(model) => self
+                    .assets
+                    .as_ref()
+                    .is_some_and(|assets| assets.ready(model)),
+                None => !self.candidates.is_empty(),
+            };
+        if ui
+            .add_enabled(
+                ready,
+                egui::Button::new(match self.operation {
+                    Operation::Transcription => "Transcribe to MIDI",
+                    Operation::Separation => "Separate stems",
+                    Operation::Similarity => "Find similar samples",
+                }),
+            )
+            .clicked()
+            && let Some(source) = self.source.clone()
+        {
+            let folder = self.assets.as_ref().map(|assets| assets.folder.clone());
+            let candidates = self.candidates.clone();
+            let operation = self.operation;
+            self.start(ctx, Task::Analyze, move |job| {
+                jobs::run(operation, &source, &candidates, folder.as_deref(), job)
+                    .map(Completed::Analysis)
+                    .map_err(|error| error.to_string())
+            });
+        }
+    }
+
+    fn asset_status(&self, ui: &mut Ui) {
+        let Some(runtime) = runtime_pin() else { return };
+        let assets = self.assets.as_ref();
+        egui::Grid::new("local-analysis-models")
+            .striped(true)
+            .show(ui, |ui| {
+                for (file, status) in [
+                    (
+                        runtime.library.name,
+                        assets.and_then(|assets| assets.runtime),
+                    ),
+                    (
+                        Model::BasicPitch.pin().name,
+                        assets.map(|assets| assets.pitch),
+                    ),
+                    (
+                        Model::HtDemucs.pin().name,
+                        assets.map(|assets| assets.demucs),
+                    ),
+                ] {
+                    ui.label(file);
+                    match status {
+                        Some(AssetStatus::Verified) => {
+                            ui.label("Verified");
+                        }
+                        Some(status) => {
+                            ui.colored_label(crate::theme::DANGER, status.to_string());
+                        }
+                        None => {
+                            ui.label("Folder not selected");
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+    }
+
+    fn show_progress(&self, ui: &mut Ui, ctx: &Context) {
+        let Some(worker) = &self.worker else { return };
+        ctx.request_repaint_after(Duration::from_millis(80));
+        if let Some(progress) = worker.progress.lock().ok().and_then(|value| *value) {
+            let stage = match progress.stage {
+                Stage::Verify => "Checking SHA-256",
+                Stage::PrepareAudio => "Preparing audio",
+                Stage::Inference => "Running the model",
+                Stage::Decode => "Preparing results",
+                Stage::Similarity => "Comparing samples",
+            };
+            let fraction = progress.completed as f64 / progress.total.max(1) as f64;
+            ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0) as f32).text(stage));
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(worker.task.label());
+            });
+        }
+        ui.add_enabled_ui(!worker.cancellation.is_cancelled(), |ui| {
+            if ui.button("Cancel operation").clicked() {
+                worker.cancellation.cancel();
+            }
+        });
+    }
+
+    fn show_output(&mut self, ui: &mut Ui, ctx: &Context, open: &mut Option<PathBuf>) {
+        let Some(output) = &self.output else { return };
+        ui.separator();
+        let filename = match &**output {
+            Output::Midi(notes) if notes.is_empty() => {
+                ui.label("No notes were detected.");
+                return;
+            }
+            Output::Midi(notes) => {
+                ui.label(format!("{} editable notes detected.", notes.len()));
+                "Transcription.nota"
+            }
+            Output::Stems(_) => {
+                ui.label("Four stereo stems are ready to save as tracks.");
+                "Separated Stems.nota"
+            }
+            Output::Matches { rows, skipped } => {
+                ui.label("Matches, closest first");
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for row in rows {
+                            ui.label(format!("{}  ·  {:.3}", row.name, row.distance));
+                        }
+                    });
+                if *skipped != 0 {
+                    ui.label(format!(
+                        "{skipped} duplicate or unreadable candidates skipped."
+                    ));
+                }
+                return;
+            }
+        };
+        if ui.button("Save as new editable project…").clicked() {
+            self.open_dialog(ctx, async move {
+                rfd::AsyncFileDialog::new()
+                    .set_title("Save a separate NDMS project")
+                    .add_filter("NDMS project", &["nota"])
+                    .set_file_name(filename)
+                    .save_file()
+                    .await
+                    .map(|file| Selection::Destination(file.path().to_owned()))
+            });
+        }
+        if let Some(saved) = &self.saved {
+            ui.horizontal(|ui| {
+                ui.label(format!("Saved {}", file_label(saved)));
+                if ui.button("Open saved project…").clicked() {
+                    *open = Some(saved.clone());
+                }
+            });
+        }
+    }
+
+    fn open_dialog(
+        &mut self,
+        ctx: &Context,
+        dialog: impl Future<Output = Option<Selection>> + 'static,
+    ) {
+        if self.worker.is_none() && self.dialog.is_none() {
+            self.dialog = Some(Box::pin(dialog));
+            ctx.request_repaint();
+        }
+    }
+
+    fn poll_dialog(&mut self, ctx: &Context) {
+        let Some(dialog) = &mut self.dialog else {
+            return;
+        };
+        let waker = Waker::from(Arc::new(Repaint(ctx.clone())));
+        let Poll::Ready(selection) = dialog.as_mut().poll(&mut TaskContext::from_waker(&waker))
+        else {
+            return;
+        };
+        self.dialog = None;
+        match selection {
+            Some(Selection::Assets(folder)) => {
+                self.start(ctx, Task::Verify, move |job| {
+                    jobs::checked_assets(folder, job)
+                        .map(Completed::Assets)
+                        .map_err(|error| error.to_string())
+                });
+            }
+            Some(Selection::Source(source)) => {
+                self.source = Some(source);
+                self.output = None;
+                self.saved = None;
+                self.error = None;
+            }
+            Some(Selection::Candidates(candidates)) => {
+                if candidates.len() > MAX_CANDIDATES {
+                    self.error = Some(format!("Choose at most {MAX_CANDIDATES} candidate files."));
+                } else {
+                    self.candidates = candidates;
+                    self.output = None;
+                    self.saved = None;
+                    self.error = None;
+                }
+            }
+            Some(Selection::Destination(destination)) => {
+                if destination
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    != Some("nota")
+                {
+                    self.error = Some("Use a new project name ending in .nota.".into());
+                } else if let Some(output) = self.output.clone() {
+                    self.start(ctx, Task::Save, move |job| {
+                        jobs::save(&output, &destination, job.cancellation)?;
+                        Ok(Completed::Saved(destination))
+                    });
+                }
+            }
+            None => (),
+        }
+    }
+
+    fn start(
+        &mut self,
+        ctx: &Context,
+        task: Task,
+        execute: impl FnOnce(&mut Job<'_>) -> Result<Completed, String> + Send + 'static,
+    ) {
+        if self.worker.is_some() {
+            return;
+        }
+        let cancellation = Arc::new(Cancellation::default());
+        let progress = Arc::new(Mutex::new(None));
+        let worker_cancel = cancellation.clone();
+        let worker_progress = progress.clone();
+        let (send, result) = mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        let launched = std::thread::Builder::new()
+            .name("ndms-analysis".into())
+            .spawn(move || {
+                let mut job = Job {
+                    cancellation: &worker_cancel,
+                    progress: &mut |value| {
+                        if let Ok(mut progress) = worker_progress.lock() {
+                            *progress = Some(value);
+                        }
+                    },
+                };
+                let _ = send.send(execute(&mut job));
+                ctx.request_repaint();
+            });
+        self.error = None;
+        match launched {
+            Ok(_) => {
+                self.worker = Some(Worker {
+                    task,
+                    cancellation,
+                    progress,
+                    result,
+                })
+            }
+            Err(_) => self.error = Some("Could not start the audio analysis worker.".into()),
+        }
+    }
+
+    fn poll_worker(&mut self) {
+        let Some(worker) = &self.worker else { return };
+        let result = match worker.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("The audio analysis worker stopped.".into())
+            }
+        };
+        self.worker = None;
+        match result {
+            Ok(Completed::Assets(assets)) => self.assets = Some(assets),
+            Ok(Completed::Analysis(output)) => {
+                self.output = Some(Arc::new(output));
+                self.saved = None;
+            }
+            Ok(Completed::Saved(path)) => self.saved = Some(path),
+            Err(error) => self.error = Some(error),
+        }
+    }
+}
+
+impl Drop for AnalysisPanel {
+    fn drop(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.cancellation.cancel();
+        }
+    }
+}
+
+fn audio_picker(title: &str) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter("Audio", AUDIO_EXTENSIONS)
+}
+
+#[cfg(test)]
+mod tests;

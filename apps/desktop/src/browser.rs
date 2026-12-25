@@ -274,7 +274,8 @@ impl BrowserState {
                 self.requests.push(Request::ChooseFolder);
             }
         });
-        ui.add(
+        crate::theme::text_edit(
+            ui,
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Search files and tags")
                 .desired_width(f32::INFINITY)
@@ -466,7 +467,8 @@ impl BrowserState {
                     self.dirty |= remove;
                     !remove
                 });
-                let response = ui.add(
+                let response = crate::theme::text_edit(
+                    ui,
                     egui::TextEdit::singleline(&mut self.tag_input)
                         .hint_text("Tag")
                         .desired_width(70.0)

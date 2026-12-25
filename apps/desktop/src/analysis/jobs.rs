@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use ndms_analysis::{
+    AnalysisError, AssetStatus, Cancellation, Candidate, Job, Model, Note, OnnxRuntime, Pin,
+    Progress, SampleKind, Stage, Stems, availability, rank_similar, runtime_pin, separate, timbre,
+    transcribe,
+};
+use ndms_import::Preview;
+use ndms_media::Audio;
+
+pub(super) const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3"];
+pub(super) const MAX_CANDIDATES: usize = 32;
+pub(super) const MAX_SECONDS: u64 = 30;
+const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const READ_BLOCK: usize = 32_768;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Operation {
+    #[default]
+    Transcription,
+    Separation,
+    Similarity,
+}
+
+impl Operation {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Transcription => "Transcription",
+            Self::Separation => "Stem separation",
+            Self::Similarity => "Sample similarity",
+        }
+    }
+
+    pub(super) fn model(self) -> Option<Model> {
+        match self {
+            Self::Transcription => Some(Model::BasicPitch),
+            Self::Separation => Some(Model::HtDemucs),
+            Self::Similarity => None,
+        }
+    }
+}
+
+pub(super) struct Assets {
+    pub(super) folder: PathBuf,
+    pub(super) runtime: Option<AssetStatus>,
+    pub(super) pitch: AssetStatus,
+    pub(super) demucs: AssetStatus,
+}
+
+impl Assets {
+    pub(super) fn ready(&self, model: Model) -> bool {
+        self.runtime == Some(AssetStatus::Verified)
+            && match model {
+                Model::BasicPitch => self.pitch,
+                Model::HtDemucs => self.demucs,
+            } == AssetStatus::Verified
+    }
+}
+
+pub(super) enum Output {
+    Midi(Vec<Note>),
+    Stems(Stems),
+    Matches { rows: Vec<Similar>, skipped: usize },
+}
+
+pub(super) struct Similar {
+    pub(super) name: String,
+    pub(super) distance: f64,
+}
+
+pub(super) fn checked_assets(folder: PathBuf, job: &mut Job<'_>) -> Result<Assets, AnalysisError> {
+    let folder = folder
+        .canonicalize()
+        .map_err(|_| AnalysisError::Asset(AssetStatus::Unreadable))?;
+    job.cancellation.check()?;
+    if !folder.is_dir() {
+        return Err(AnalysisError::Asset(AssetStatus::NotAFile));
+    }
+    Ok(Assets {
+        runtime: runtime_pin()
+            .map(|pin| verify(&folder, pin.library, job))
+            .transpose()?,
+        pitch: verify(&folder, Model::BasicPitch.pin(), job)?,
+        demucs: verify(&folder, Model::HtDemucs.pin(), job)?,
+        folder,
+    })
+}
+
+fn verify(folder: &Path, pin: Pin<'_>, job: &mut Job<'_>) -> Result<AssetStatus, AnalysisError> {
+    job.cancellation.check()?;
+    let path = folder.join(pin.name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => availability(Some(&path), pin, job),
+        Ok(_) => Ok(AssetStatus::NotAFile),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(AssetStatus::Missing),
+        Err(_) => Ok(AssetStatus::Unreadable),
+    }
+}
+
+fn pinned_file(folder: &Path, pin: Pin<'_>) -> Result<PathBuf, AnalysisError> {
+    let path = folder.join(pin.name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => Ok(path),
+        Ok(_) => Err(AnalysisError::Asset(AssetStatus::NotAFile)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(AnalysisError::Asset(AssetStatus::Missing))
+        }
+        Err(_) => Err(AnalysisError::Asset(AssetStatus::Unreadable)),
+    }
+}
+
+pub(super) fn run(
+    operation: Operation,
+    source: &Path,
+    candidates: &[PathBuf],
+    folder: Option<&Path>,
+    job: &mut Job<'_>,
+) -> Result<Output, AnalysisError> {
+    let (source, audio) = read_audio(source, job)?;
+    let Some(model) = operation.model() else {
+        return find_similar(&source, &audio, candidates, job);
+    };
+    let folder = folder.ok_or(AnalysisError::Asset(AssetStatus::Missing))?;
+    let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
+    let runtime = OnnxRuntime::load_pinned(&pinned_file(folder, runtime)?, job)?;
+    let mut session = runtime.open_pinned(model, &pinned_file(folder, model.pin())?, 1, job)?;
+    match model {
+        Model::BasicPitch => transcribe(&audio, &mut session, job).map(Output::Midi),
+        Model::HtDemucs => separate(&audio, &mut session, job).map(Output::Stems),
+    }
+}
+
+fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio), AnalysisError> {
+    job.cancellation.check()?;
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            AUDIO_EXTENSIONS
+                .iter()
+                .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+        })
+    {
+        return Err(AnalysisError::Audio("choose a WAV, FLAC or MP3 file"));
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|_| AnalysisError::Audio("the selected file cannot be read"))?;
+    let metadata = path
+        .metadata()
+        .map_err(|_| AnalysisError::Audio("the selected file cannot be read"))?;
+    if !metadata.is_file() {
+        return Err(AnalysisError::Audio("choose a regular audio file"));
+    }
+    if metadata.len() > MAX_SOURCE_BYTES {
+        return Err(AnalysisError::Audio("the selected file exceeds 64 MiB"));
+    }
+    let mut reader = Preview::open(&path)
+        .map_err(|_| AnalysisError::Audio("cannot read the selected WAV, FLAC or MP3 audio"))?;
+    let metadata = reader.metadata();
+    if !(8000..=192_000).contains(&metadata.sample_rate) {
+        return Err(AnalysisError::Audio(
+            "sample rate must be between 8 kHz and 192 kHz",
+        ));
+    }
+    let limit = MAX_SECONDS * u64::from(metadata.sample_rate);
+    if metadata.frames.is_some_and(|count| count > limit) {
+        return Err(AnalysisError::Audio(
+            "choose an audio file up to 30 seconds long",
+        ));
+    }
+    let requested = metadata.frames.unwrap_or(limit + 1);
+    let mut frames = Vec::new();
+    (job.progress)(Progress {
+        stage: Stage::PrepareAudio,
+        completed: 0,
+        total: requested,
+    });
+    while (frames.len() as u64) < requested {
+        job.cancellation.check()?;
+        let next = (requested - frames.len() as u64).min(READ_BLOCK as u64) as usize;
+        let block = reader
+            .read_frames(frames.len() as u64, next)
+            .map_err(|_| AnalysisError::Audio("cannot decode the selected audio"))?;
+        let read = block.len();
+        frames
+            .try_reserve(read)
+            .map_err(|_| AnalysisError::TooLarge)?;
+        frames.extend(block);
+        (job.progress)(Progress {
+            stage: Stage::PrepareAudio,
+            completed: frames.len() as u64,
+            total: requested,
+        });
+        if read < next {
+            break;
+        }
+    }
+    job.cancellation.check()?;
+    if frames.is_empty() {
+        return Err(AnalysisError::Audio("the selected audio has no samples"));
+    }
+    if frames.len() as u64 > limit {
+        return Err(AnalysisError::Audio(
+            "choose an audio file up to 30 seconds long",
+        ));
+    }
+    Ok((
+        path,
+        Audio {
+            sample_rate: metadata.sample_rate,
+            frames,
+        },
+    ))
+}
+
+fn find_similar(
+    source: &Path,
+    audio: &Audio,
+    chosen: &[PathBuf],
+    job: &mut Job<'_>,
+) -> Result<Output, AnalysisError> {
+    if chosen.is_empty() || chosen.len() > MAX_CANDIDATES {
+        return Err(AnalysisError::Controls(
+            "choose between 1 and 32 candidate samples",
+        ));
+    }
+    let anchor = Candidate {
+        id: "source",
+        kind: SampleKind::Unknown,
+        timbre: timbre(audio, job)?,
+    };
+    let mut paths = BTreeSet::from([source.to_path_buf()]);
+    let mut identifiers = Vec::new();
+    let mut signatures = Vec::new();
+    let mut skipped = 0;
+    for (index, path) in chosen.iter().enumerate() {
+        job.cancellation.check()?;
+        if let Ok(resolved) = path.canonicalize()
+            && paths.insert(resolved)
+        {
+            match read_audio(path, job).and_then(|(_, audio)| timbre(&audio, job)) {
+                Ok(signature) => {
+                    identifiers.push(index.to_string());
+                    signatures.push(signature);
+                }
+                Err(AnalysisError::Cancelled) => return Err(AnalysisError::Cancelled),
+                Err(_) => skipped += 1,
+            }
+        } else {
+            skipped += 1;
+        }
+    }
+    if signatures.is_empty() {
+        return Err(AnalysisError::Controls(
+            "choose at least one distinct, readable candidate",
+        ));
+    }
+    let candidates: Vec<_> = identifiers
+        .iter()
+        .zip(&signatures)
+        .map(|(id, &timbre)| Candidate {
+            id,
+            kind: SampleKind::Unknown,
+            timbre,
+        })
+        .collect();
+    let rows = rank_similar(anchor, &candidates, MAX_CANDIDATES, job)?
+        .into_iter()
+        .map(|item| Similar {
+            name: file_label(&chosen[item.id.parse::<usize>().expect("internal sample index")]),
+            distance: item.distance,
+        })
+        .collect();
+    Ok(Output::Matches { rows, skipped })
+}
+
+pub(super) fn file_label(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "Selected item".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+pub(super) fn save(
+    output: &Output,
+    destination: &Path,
+    cancel: &Cancellation,
+) -> Result<(), String> {
+    cancel.check().map_err(|error| error.to_string())?;
+    let result = match output {
+        Output::Midi(notes) => ndms_analysis::save_transcription(notes, destination, cancel),
+        Output::Stems(stems) => ndms_analysis::save_stems(stems, destination, cancel),
+        Output::Matches { .. } => {
+            return Err("Similarity results do not contain editable tracks.".into());
+        }
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(ndms_analysis::OutputError::Analysis(AnalysisError::Cancelled)) => {
+            Err(AnalysisError::Cancelled.to_string())
+        }
+        Err(ndms_analysis::OutputError::Save(ndms_storage::SaveError::Committed { .. })) => {
+            Err("The new project was written, but final verification failed. Check the destination before retrying.".into())
+        }
+        Err(_) => Err(
+            "Could not save the project. Choose an unused .nota path in a writable folder.".into(),
+        ),
+    }
+}

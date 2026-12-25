@@ -1,0 +1,651 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use ndms_session::{ClipKind, Command, ProjectSession, SessionNote};
+use serde_json::{Value, json};
+
+fn fixture(tracks: Value) -> ProjectSession {
+    fixture_document(ProjectDocument::new(), tracks)
+}
+
+fn fixture_document(doc: ProjectDocument, tracks: Value) -> ProjectSession {
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = tracks;
+    manifest["sceneCount"] = json!(4);
+    ProjectSession::new(doc.with_manifest(manifest).unwrap())
+}
+
+fn manifest(session: &ProjectSession) -> &Value {
+    session.document().manifest()
+}
+
+fn sample_note() -> SessionNote {
+    SessionNote {
+        pitch: 64,
+        start: 0.25,
+        length: 0.75,
+        velocity: 0.8,
+        articulation: 3,
+    }
+}
+
+fn apply(session: &mut ProjectSession, commands: &[Command]) {
+    session.apply(session.stamp(), commands).unwrap();
+}
+
+#[test]
+fn create_and_populate_a_midi_slot_in_one_undo_with_correct_dto_types() {
+    let mut session = fixture(json!([{
+        "type": 1, "sessionNoStop": [0, 2],
+        "sessionTakeLengths": [{"scene": 2, "mode": 2, "bars": 1, "beats": 0}],
+        "articulationMap": {"articulations": [{"id": 3}]}
+    }]));
+    let track = session.track_id(0).unwrap();
+    let before = manifest(&session).clone();
+    apply(
+        &mut session,
+        &[
+            Command::CreateSessionMidiClip {
+                track,
+                scene: 2,
+                length_beats: 4.,
+            },
+            Command::ReplaceSessionNotes {
+                track,
+                scene: 2,
+                notes: vec![sample_note()],
+            },
+        ],
+    );
+    let row = &manifest(&session)["tracks"][0];
+    let slot = &row["sessionSlots"][0];
+    assert_eq!(slot["scene"].as_u64(), Some(2));
+    assert_eq!(slot["lengthBeats"], 4.);
+    assert_eq!(slot["notes"][0]["pitch"].as_u64(), Some(64));
+    assert_eq!(slot["notes"][0]["start"], 0.25);
+    assert_eq!(slot["notes"][0]["articulation"].as_u64(), Some(3));
+    assert_eq!(row["sessionNoStop"], json!([0]));
+    assert_eq!(
+        row["sessionTakeLengths"],
+        before["tracks"][0]["sessionTakeLengths"]
+    );
+    let after = manifest(&session).clone();
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    assert_eq!(manifest(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &after);
+    let command = Command::ReplaceSessionNotes {
+        track,
+        scene: 2,
+        notes: vec![sample_note()],
+    };
+    let wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["op"], "replace_session_notes");
+    assert_eq!(serde_json::from_value::<Command>(wire).unwrap(), command);
+}
+
+#[test]
+fn replacement_and_length_keep_slot_extensions_and_mpe() {
+    let original = json!({
+        "scene": 0, "name": "MIDI", "lengthBeats": 4,
+        "notes": [{"pitch": 61, "start": 0.25, "length": 1, "velocity": 0.8,
+            "mpe": {"pressure": [0.0, 0.3, 0.5, 0.7], "future": {"v": "preserved"}},
+            "opaqueNote": {"index": 4}}],
+        "controllers": [{"id": 1, "beats": [0.0, 1.0], "values": [0.6, 0.8]}],
+        "futureClip": {"name": "preserved"}, "loop": false
+    });
+    let mut session = fixture(json!([{
+        "type": 1, "sessionSlots": [original],
+        "articulationMap": {"articulations": [{"id": 3}]}
+    }]));
+    let track = session.track_id(0).unwrap();
+    apply(
+        &mut session,
+        &[
+            Command::ReplaceSessionNotes {
+                track,
+                scene: 0,
+                notes: vec![sample_note()],
+            },
+            Command::SetSessionSlotLength {
+                track,
+                scene: 0,
+                length_beats: 2.,
+            },
+        ],
+    );
+    let mut expected = original.clone();
+    expected["lengthBeats"] = json!(2.);
+    expected["notes"][0]["pitch"] = json!(64);
+    expected["notes"][0]["length"] = json!(0.75);
+    expected["notes"][0]["articulation"] = json!(3);
+    assert_eq!(manifest(&session)["tracks"][0]["sessionSlots"][0], expected);
+    let stamp = session.stamp();
+    let noop = session
+        .apply(
+            stamp,
+            &[Command::ReplaceSessionNotes {
+                track,
+                scene: 0,
+                notes: vec![sample_note()],
+            }],
+        )
+        .unwrap();
+    assert_eq!(noop, stamp);
+    let shortened = SessionNote {
+        length: 0.25,
+        ..sample_note()
+    };
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::ReplaceSessionNotes {
+                    track,
+                    scene: 0,
+                    notes: vec![shortened]
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::ReplaceSessionNotes {
+                    track,
+                    scene: 0,
+                    notes: vec![]
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(manifest(&session)["tracks"][0]["sessionSlots"][0], expected);
+}
+
+#[test]
+fn invalid_or_stale_slot_batches_keep_project_and_redo() {
+    let mut session = fixture(json!([{"type": 1}, {"type": 0}, {"type": 2}]));
+    let track = session.track_id(0).unwrap();
+    let initial = session.stamp();
+    apply(
+        &mut session,
+        &[Command::CreateSessionMidiClip {
+            track,
+            scene: 0,
+            length_beats: 4.,
+        }],
+    );
+    session.undo(session.stamp()).unwrap();
+    let stamp = session.stamp();
+    let before = manifest(&session).clone();
+    for (track, scene, length) in [
+        (track, 4, 4.),
+        (track, 0, 0.125),
+        (track, 0, f64::NAN),
+        (session.track_id(1).unwrap(), 0, 4.),
+        (session.track_id(2).unwrap(), 0, 4.),
+    ] {
+        assert!(
+            session
+                .apply(
+                    stamp,
+                    &[
+                        Command::SetTempo { bpm: 131. },
+                        Command::CreateSessionMidiClip {
+                            track,
+                            scene,
+                            length_beats: length
+                        },
+                    ]
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(manifest(&session), &before);
+        assert!(session.can_redo());
+    }
+    for note in [
+        SessionNote {
+            pitch: 128,
+            articulation: 0,
+            ..sample_note()
+        },
+        SessionNote {
+            start: -1.,
+            articulation: 0,
+            ..sample_note()
+        },
+        SessionNote {
+            velocity: 1.1,
+            articulation: 0,
+            ..sample_note()
+        },
+        SessionNote {
+            articulation: 65_536,
+            ..sample_note()
+        },
+    ] {
+        assert!(
+            session
+                .apply(
+                    stamp,
+                    &[
+                        Command::CreateSessionMidiClip {
+                            track,
+                            scene: 1,
+                            length_beats: 4.
+                        },
+                        Command::ReplaceSessionNotes {
+                            track,
+                            scene: 1,
+                            notes: vec![note]
+                        },
+                    ]
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(manifest(&session), &before);
+        assert!(session.can_redo());
+    }
+    assert!(
+        session
+            .apply(
+                initial,
+                &[Command::CreateSessionMidiClip {
+                    track,
+                    scene: 0,
+                    length_beats: 4.
+                }]
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn copy_move_and_clear_are_atomic_and_preserve_slot_location_settings() {
+    let slot = json!({"scene": 0, "lengthBeats": 2, "notes": [], "unknownField": {"x": 5}});
+    let mut session = fixture(json!([
+        {"type": 1, "sessionSlots": [slot], "sessionLandingRules": [{"scene": 0, "action": 2}]},
+        {"type": 1, "sessionTakeLengths": [{"scene": 2, "mode": 1}]},
+        {"type": 0},
+    ]));
+    let source_track = session.track_id(0).unwrap();
+    let track = session.track_id(1).unwrap();
+    let audio = session.track_id(2).unwrap();
+    let before = manifest(&session).clone();
+    let initial = session.stamp();
+    assert!(
+        session
+            .apply(
+                initial,
+                &[Command::CopySessionSlot {
+                    source_track,
+                    source_scene: 0,
+                    track: audio,
+                    scene: 2,
+                    move_slot: true,
+                }]
+            )
+            .is_err()
+    );
+    apply(
+        &mut session,
+        &[Command::CopySessionSlot {
+            source_track,
+            source_scene: 0,
+            track,
+            scene: 2,
+            move_slot: false,
+        }],
+    );
+    let mut copy = slot.clone();
+    copy["scene"] = json!(2);
+    let current = manifest(&session).clone();
+    assert_eq!(current["tracks"][0]["sessionSlots"], json!([slot]));
+    assert_eq!(current["tracks"][1]["sessionSlots"], json!([copy]));
+    let stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::CopySessionSlot {
+                    source_track,
+                    source_scene: 0,
+                    track,
+                    scene: 2,
+                    move_slot: true,
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(manifest(&session), &current);
+    assert_eq!(
+        session
+            .apply(
+                stamp,
+                &[Command::CopySessionSlot {
+                    source_track: track,
+                    source_scene: 2,
+                    track,
+                    scene: 2,
+                    move_slot: true,
+                }]
+            )
+            .unwrap(),
+        stamp
+    );
+    apply(
+        &mut session,
+        &[
+            Command::ClearSessionSlot { track, scene: 2 },
+            Command::CopySessionSlot {
+                source_track,
+                source_scene: 0,
+                track,
+                scene: 2,
+                move_slot: true,
+            },
+        ],
+    );
+    assert_eq!(manifest(&session)["tracks"][0]["sessionSlots"], json!([]));
+    assert_eq!(
+        manifest(&session)["tracks"][0]["sessionLandingRules"],
+        before["tracks"][0]["sessionLandingRules"]
+    );
+    assert_eq!(
+        manifest(&session)["tracks"][1]["sessionTakeLengths"],
+        before["tracks"][1]["sessionTakeLengths"]
+    );
+    assert_eq!(
+        manifest(&session)["tracks"][1]["sessionSlots"],
+        json!([copy])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &current);
+}
+
+#[test]
+fn arrangement_midi_conversion_keeps_source_and_full_note_data() {
+    let original = json!({
+        "startBeat": 8, "lengthBeats": 4, "clipSourceId": 9, "active": false,
+        "notes": [{"pitch": 61, "start": 0, "length": 0.5, "mpe": {"slide": [0, 0.25]}}],
+        "loop": {"begin": 0, "end": 2, "offset": 1},
+        "unknown": {"x": true}
+    });
+    let mut session = fixture(json!([{"type": 1, "midiClips": [original]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    apply(
+        &mut session,
+        &[Command::ArrangementClipToSession { clip, scene: 1 }],
+    );
+    let track_node = &manifest(&session)["tracks"][0];
+    assert_eq!(track_node["midiClips"][0], original);
+    let slot = &track_node["sessionSlots"][0];
+    assert_eq!(slot["scene"], 1);
+    assert_eq!(slot["notes"], original["notes"]);
+    assert_eq!(slot["unknown"], original["unknown"]);
+    for key in ["clipSourceId", "startBeat", "loop", "active"] {
+        assert!(slot.get(key).is_none());
+    }
+    let stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::ArrangementClipToSession { clip, scene: 1 }]
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+}
+
+#[test]
+fn arrangement_audio_uses_project_asset_and_source_trim_without_exposing_a_path_command() {
+    let directory = std::env::temp_dir().join(format!("ndms-slot-audio-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let sample = directory.join("synthetic.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.; 2]; 12_000],
+    }
+    .write_wav_with_channels(&sample, 1)
+    .unwrap();
+    let sample = sample.canonicalize().unwrap();
+    let original = json!({
+        "sample": sample, "startBeat": 8, "name": "Trimmed",
+        "sourceOffsetFrames": 2000, "lengthFrames": 6000, "gain": 0.5, "active": true,
+        "unknown": {"x": true}
+    });
+    let doc = ProjectDocument::new()
+        .with_sample_file(&directory, &sample)
+        .unwrap();
+    let mut session = fixture_document(doc, json!([{"type": 0, "audioClips": [original]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    apply(
+        &mut session,
+        &[Command::ArrangementClipToSession { clip, scene: 1 }],
+    );
+    let slot = &manifest(&session)["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["name"], "Trimmed");
+    assert_eq!(slot["lengthBeats"], 0.25);
+    for key in [
+        "sample",
+        "sourceOffsetFrames",
+        "lengthFrames",
+        "gain",
+        "unknown",
+    ] {
+        assert_eq!(slot["audio"][key], original[key]);
+    }
+    assert!(slot["audio"].get("startBeat").is_none());
+    std::fs::remove_dir_all(&directory).unwrap();
+    let stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::ArrangementClipToSession { clip, scene: 2 }]
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+}
+
+#[test]
+fn session_midi_lands_at_requested_beat_with_fresh_ids_and_keeps_the_slot() {
+    let source = json!({
+        "scene": 2, "name": "Pattern", "lengthBeats": 2, "loop": true, "quant": 4,
+        "color": 8, "launchMode": 3, "followA": 1, "followBypass": true,
+        "controllers": [{"id": 7, "beats": [0], "values": [0.5]}],
+        "volumeEnvelope": [{"beat": 0, "value": 0.5}],
+        "notes": [{"pitch": 60, "start": 0.25, "length": 0.5,
+            "mpe": {"bend": [0, 0, 0.25, 0.5]}, "opaqueNote": 1}],
+        "unknown": {"x": true}
+    });
+    let arrangement = json!({"startBeat": 12, "lengthBeats": 4, "active": true,
+        "notes": [{"pitch": 50, "start": 0, "length": 1}]});
+    let mut session = fixture(json!([{
+        "type": 1, "sessionSlots": [source], "midiClips": [arrangement]
+    }]));
+    let track = session.track_id(0).unwrap();
+    let original = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let before = manifest(&session).clone();
+    apply(
+        &mut session,
+        &[Command::SessionSlotToArrangement {
+            track,
+            scene: 2,
+            start_beat: 4.,
+        }],
+    );
+    let new = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    assert_ne!(new, original);
+    let note = session.note_id(new, 0).unwrap();
+    assert_ne!(Some(note), session.note_id(original, 0));
+    let row = &manifest(&session)["tracks"][0];
+    assert_eq!(row["sessionSlots"], json!([source]));
+    assert_eq!(row["midiClips"][0], arrangement);
+    let clip = &row["midiClips"][1];
+    assert_eq!(clip["startBeat"], 4.);
+    assert_eq!(clip["lengthBeats"], 2);
+    assert_eq!(clip["active"], true);
+    for key in ["name", "notes", "controllers", "volumeEnvelope", "unknown"] {
+        assert_eq!(clip[key], source[key]);
+    }
+    for key in [
+        "scene",
+        "loop",
+        "quant",
+        "color",
+        "launchMode",
+        "followA",
+        "followBypass",
+    ] {
+        assert!(clip.get(key).is_none());
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.clip_id(track, ClipKind::Midi, 1), Some(new));
+    assert_eq!(session.note_id(new, 0), Some(note));
+}
+
+#[test]
+fn session_audio_lands_as_one_pass_and_failed_conversion_preserves_redo() {
+    let directory = std::env::temp_dir().join(format!("ndms-slot-reverse-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let sample = directory.join("synthetic.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.; 2]; 12_000],
+    }
+    .write_wav_with_channels(&sample, 1)
+    .unwrap();
+    let sample = sample.canonicalize().unwrap();
+    let audio = json!({
+        "sample": sample, "sourceOffsetFrames": 2000, "lengthFrames": 6000,
+        "reversed": true, "gain": 0.5, "active": true, "opaqueAudio": "keep"
+    });
+    let source = json!({
+        "scene": 1, "name": "Audio pass", "loop": true,
+        "lengthBeats": 4, "audio": audio
+    });
+    let document = ProjectDocument::new()
+        .with_sample_file(&directory, &sample)
+        .unwrap();
+    let mut warped = source.clone();
+    warped["scene"] = json!(3);
+    warped["audio"]["warpEnabled"] = json!(1);
+    warped["audio"]["warpMode"] = json!(5);
+    warped["audio"]["warpPlayStart"] = json!(0.25);
+    warped["audio"]["warpMarkers"] = json!([{"src": 2000, "beat": 0}, {"src": 8000, "beat": 0.5}]);
+    let mut session = fixture_document(
+        document,
+        json!([{"type": 0, "sessionSlots": [source, warped]}]),
+    );
+    let track = session.track_id(0).unwrap();
+    let before = manifest(&session).clone();
+    apply(
+        &mut session,
+        &[Command::SessionSlotToArrangement {
+            track,
+            scene: 1,
+            start_beat: 7.,
+        }],
+    );
+    let row = &manifest(&session)["tracks"][0];
+    assert_eq!(row["sessionSlots"], json!([source, warped]));
+    let mut expected = audio.clone();
+    expected["name"] = json!("Audio pass");
+    expected["startBeat"] = json!(7.);
+    expected["active"] = json!(true);
+    assert_eq!(row["audioClips"], json!([expected]));
+    session.undo(session.stamp()).unwrap();
+    let stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::SessionSlotToArrangement {
+                    track,
+                    scene: 1,
+                    start_beat: -1.
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::SessionSlotToArrangement {
+                    track,
+                    scene: 2,
+                    start_beat: 7.
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::SessionSlotToArrangement {
+                    track,
+                    scene: 1,
+                    start_beat: 100_000_000.
+                }]
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::SessionSlotToArrangement {
+                    track,
+                    scene: 3,
+                    start_beat: 99_999_999.6,
+                }]
+            )
+            .is_err()
+    );
+    apply(
+        &mut session,
+        &[Command::SessionSlotToArrangement {
+            track,
+            scene: 3,
+            start_beat: 10.,
+        }],
+    );
+    let posted = &manifest(&session)["tracks"][0]["audioClips"][0];
+    assert_eq!(posted["warpMarkers"], warped["audio"]["warpMarkers"]);
+    assert_eq!(posted["warpPlayStart"], 0.25);
+    session.undo(session.stamp()).unwrap();
+    let stamp = session.stamp();
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[
+                    Command::SetTempo { bpm: 155. },
+                    Command::SessionSlotToArrangement {
+                        track,
+                        scene: 1,
+                        start_beat: 7.
+                    },
+                ]
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(manifest(&session), &before);
+    assert!(session.can_redo());
+}

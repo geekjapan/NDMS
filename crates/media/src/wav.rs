@@ -43,6 +43,10 @@ struct WaveFormat {
 }
 
 impl WaveFormat {
+    fn frame_size(&self) -> usize {
+        usize::from(self.encoding.bytes() * self.channels)
+    }
+
     fn read(input: &mut impl Read, size: u32) -> Result<Self, MediaError> {
         if size < 16 || size == 17 {
             return Err(MediaError::InvalidWav("truncated fmt chunk"));
@@ -112,23 +116,16 @@ impl WaveFormat {
     }
 }
 
-impl Audio {
-    /// Read a little-endian RIFF WAV with 16/24/32-bit PCM or 32-bit IEEE float samples.
-    pub fn read(path: &Path) -> Result<Self, MediaError> {
-        Self::read_with_channels(path).map(|(audio, _)| audio)
-    }
+struct WaveLayout {
+    format: WaveFormat,
+    data_offset: u64,
+    frames: usize,
+}
 
-    /// Read WAV audio and report the original channel count before duplicating mono.
-    pub fn read_with_channels(path: &Path) -> Result<(Self, u16), MediaError> {
-        Self::read_wav_file(&File::open(path)?)
-    }
-
-    /// Read the WAV from the beginning of an already opened input file.
-    pub fn read_wav_file(file: &File) -> Result<(Self, u16), MediaError> {
-        let file_size = file.metadata()?.len();
-        let mut input = BufReader::new(file);
+impl WaveLayout {
+    fn read(input: &mut (impl Read + Seek), file_size: u64) -> Result<Self, MediaError> {
         input.seek(SeekFrom::Start(0))?;
-        let header = read_bytes::<12>(&mut input)?;
+        let header = read_bytes::<12>(input)?;
         if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
             return Err(MediaError::UnsupportedWav(
                 "expected little-endian RIFF/WAVE",
@@ -146,7 +143,7 @@ impl Audio {
             if riff_end - offset < 8 {
                 return Err(MediaError::InvalidWav("truncated chunk header"));
             }
-            let chunk = read_bytes::<8>(&mut input)?;
+            let chunk = read_bytes::<8>(input)?;
             let size = le_u32(&chunk[4..8]);
             let payload = offset + 8;
             offset = payload + u64::from(size) + u64::from(size % 2);
@@ -154,7 +151,7 @@ impl Audio {
                 return Err(MediaError::InvalidWav("truncated chunk or padding"));
             }
             match &chunk[0..4] {
-                b"fmt " if format.is_none() => format = Some(WaveFormat::read(&mut input, size)?),
+                b"fmt " if format.is_none() => format = Some(WaveFormat::read(input, size)?),
                 b"data" if format.is_some() && data.is_none() => data = Some((payload, size)),
                 b"fmt " | b"data" => {
                     return Err(MediaError::InvalidWav("unexpected fmt or data chunk"));
@@ -165,15 +162,32 @@ impl Audio {
         }
         let format = format.ok_or(MediaError::InvalidWav("missing fmt chunk"))?;
         let (data_offset, data_size) = data.ok_or(MediaError::InvalidWav("missing data chunk"))?;
-        let sample_size = usize::from(format.encoding.bytes());
-        let frame_size = sample_size * usize::from(format.channels);
-        let mut remaining = usize::try_from(data_size).map_err(|_| MediaError::TooLarge)?;
-        if remaining % frame_size != 0 {
+        let bytes = usize::try_from(data_size).map_err(|_| MediaError::TooLarge)?;
+        if bytes % format.frame_size() != 0 {
             return Err(MediaError::InvalidWav("data ends in a partial frame"));
         }
+        Ok(Self {
+            frames: bytes / format.frame_size(),
+            format,
+            data_offset,
+        })
+    }
 
-        input.seek(SeekFrom::Start(data_offset))?;
-        let mut frames = allocate_frames(remaining / frame_size)?;
+    fn decode(
+        &self,
+        input: &mut (impl Read + Seek),
+        start: usize,
+        length: usize,
+        mut emit: impl FnMut([f32; 2]),
+    ) -> Result<(), MediaError> {
+        let format = &self.format;
+        let sample_size = usize::from(format.encoding.bytes());
+        let frame_size = format.frame_size();
+        input.seek(SeekFrom::Start(
+            self.data_offset + (start * frame_size) as u64,
+        ))?;
+        let mut remaining = length * frame_size;
+        let mut index = start;
         let mut buffer = [0; 8192];
         let block = buffer.len() / frame_size * frame_size;
         while remaining != 0 {
@@ -187,17 +201,97 @@ impl Audio {
                     left
                 };
                 let samples = [left, right];
-                validate_frame(samples, frames.len())?;
-                frames.push(samples);
+                validate_frame(samples, index)?;
+                emit(samples);
+                index += 1;
             }
             remaining -= count;
         }
+        Ok(())
+    }
+}
+
+/// Seekable WAV decoder for control-side range reads without a full-file PCM allocation.
+pub struct WavReader {
+    input: BufReader<File>,
+    layout: WaveLayout,
+}
+
+impl WavReader {
+    pub fn open(file: File) -> Result<Self, MediaError> {
+        let file_size = file.metadata()?.len();
+        let mut input = BufReader::new(file);
+        let layout = WaveLayout::read(&mut input, file_size)?;
+        Ok(Self { input, layout })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.layout.format.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.layout.format.channels
+    }
+
+    pub fn len(&self) -> usize {
+        self.layout.frames
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layout.frames == 0
+    }
+
+    /// Decode at most `out.len()` frames, leaving any tail after EOF untouched.
+    pub fn read_frames(&mut self, start: usize, out: &mut [[f32; 2]]) -> Result<usize, MediaError> {
+        let length = self.layout.frames.saturating_sub(start).min(out.len());
+        if length != 0 {
+            let mut frames = out.iter_mut();
+            self.layout
+                .decode(&mut self.input, start, length, |value| {
+                    *frames.next().expect("frame within requested output") = value;
+                })?;
+        }
+        Ok(length)
+    }
+}
+
+impl Audio {
+    /// Read a little-endian RIFF WAV with 16/24/32-bit PCM or 32-bit IEEE float samples.
+    pub fn read(path: &Path) -> Result<Self, MediaError> {
+        Self::read_with_channels(path).map(|(audio, _)| audio)
+    }
+
+    /// Read WAV audio and report the original channel count before duplicating mono.
+    pub fn read_with_channels(path: &Path) -> Result<(Self, u16), MediaError> {
+        Self::read_wav_file(&File::open(path)?)
+    }
+
+    /// Read the WAV from the beginning of an already opened input file.
+    pub fn read_wav_file(file: &File) -> Result<(Self, u16), MediaError> {
+        Self::read_wav_file_with_decoded_limit(file, None)
+    }
+
+    /// Reject a source exceeding the optional float32 byte budget before allocating PCM.
+    pub fn read_wav_file_with_decoded_limit(
+        file: &File,
+        limit: Option<u64>,
+    ) -> Result<(Self, u16), MediaError> {
+        let file_size = file.metadata()?.len();
+        let mut input = BufReader::new(file);
+        let layout = WaveLayout::read(&mut input, file_size)?;
+        let channels = layout.format.channels;
+        let decoded_bytes = layout.frames as u64 * u64::from(channels) * size_of::<f32>() as u64;
+        if limit.is_some_and(|limit| decoded_bytes > limit) {
+            return Err(MediaError::TooLarge);
+        }
+        let mut frames = allocate_frames(layout.frames)?;
+        layout.decode(&mut input, 0, layout.frames, |frame| frames.push(frame))?;
         Ok((
             Self {
-                sample_rate: format.sample_rate,
+                sample_rate: layout.format.sample_rate,
                 frames,
             },
-            format.channels,
+            channels,
         ))
     }
 

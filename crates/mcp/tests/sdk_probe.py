@@ -34,7 +34,7 @@ def stats(samples):
     }
 
 
-async def run(endpoint, playback):
+async def run(endpoint, playback, approved_data):
     async with streamable_http_client(f"http://{endpoint}/") as (read, write, _):
         async with ClientSession(read, write) as client:
             protocol = (await client.initialize()).protocolVersion
@@ -55,6 +55,23 @@ async def run(endpoint, playback):
                 assert transport["positionBeats"] == 3.5 and transport["playing"]
                 assert tool_result(await client.call_tool("stop")) is None
                 assert not tool_result(await client.call_tool("get_transport"))["playing"]
+            data_tools = {"get_session", "search_samples", "get_sample_info", "find_similar_samples", "read_custom_device"}
+            assert (data_tools <= names) if approved_data else not (data_tools & names)
+            if approved_data:
+                published = tool_result(await client.call_tool("search_samples", {"text": "reference"}))
+                reference = published["samples"][0]["path"]
+                assert reference == "ndms-sample:reference"
+                info = tool_result(await client.call_tool("get_sample_info", {"path": reference}))
+                assert info["durationSec"] == 2
+                ranked = tool_result(await client.call_tool("find_similar_samples", {"path": reference}))
+                assert [hit["path"] for hit in ranked] == ["ndms-sample:match"]
+                assert (await client.call_tool("get_sample_info", {"path": "/private/unapproved.wav"})).isError
+                session_view = tool_result(await client.call_tool("get_session"))
+                assert session_view["filledSlots"][0]["scene"] == 0
+                project = tool_result(await client.call_tool("get_overview"))
+                dsp_track = project["tracks"][2]["id"]
+                dsp = tool_result(await client.call_tool("read_custom_device", {"trackId": dsp_track, "deviceIndex": 0}))
+                assert dsp["state"] == "untrusted" and dsp["source"].startswith("export default device")
             assert len((await client.list_resource_templates()).resourceTemplates) == 2
             resource = await client.read_resource("nota://skills/gain-staging")
             assert "Reference material" in resource.contents[0].text
@@ -116,6 +133,7 @@ async def run(endpoint, playback):
                 "mcp_sdk": version("mcp"),
                 "protocol": protocol,
                 "playback_enabled": playback,
+                "approved_data": approved_data,
                 "tools": sorted(names),
                 "published_annotations": {
                     item.name: {
@@ -174,13 +192,18 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("nota", nargs="?")
     parser.add_argument("--playback", action="store_true")
+    parser.add_argument("--approved-data", action="store_true")
     args = parser.parse_args()
-    command = [args.binary] + (["--playback"] if args.playback else [])
+    command = [args.binary]
+    if args.playback:
+        command.append("--playback")
+    if args.approved_data:
+        command.append("--approved-data")
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
         endpoint = server.stdout.readline().strip()
         assert endpoint.startswith("127.0.0.1:")
         try:
-            outcome = asyncio.run(asyncio.wait_for(run(endpoint, args.playback), timeout=30))
+            outcome = asyncio.run(asyncio.wait_for(run(endpoint, args.playback, args.approved_data), timeout=30))
         finally:
             server.stdin.write("q")
             server.stdin.flush()

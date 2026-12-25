@@ -214,9 +214,10 @@ fn insert(
         if pristine && builtin_kind == 0 {
             return Ok(());
         }
-        if !ndms_instruments::REGISTRATIONS
-            .iter()
-            .any(|entry| entry.kind == builtin_kind)
+        if builtin_kind != 20
+            && !ndms_instruments::REGISTRATIONS
+                .iter()
+                .any(|entry| entry.kind == builtin_kind)
         {
             return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
         }
@@ -260,6 +261,12 @@ fn insert(
 }
 
 fn defaults(kind: DeviceKind, code: i32) -> Option<Vec<f32>> {
+    if matches!(
+        (kind, code),
+        (DeviceKind::Audio, 28) | (DeviceKind::Midi, 7)
+    ) {
+        return Some(Vec::new());
+    }
     match kind {
         DeviceKind::Audio => Some(
             ndms_effects::builtin_parameters(u32::try_from(code).ok()?)?

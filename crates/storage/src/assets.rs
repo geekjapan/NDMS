@@ -124,6 +124,47 @@ pub(crate) fn prepare(
     assets.walk(manifest, &mut String::new())
 }
 
+pub(crate) fn apply_script_removals(
+    document: &ProjectDocument,
+    stage: &Stage<'_>,
+    original: &mut Value,
+    edited: &Value,
+) -> Result<(), SaveError> {
+    for id in document.removed_script_items() {
+        if edited["scripting"]["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"].as_str() == Some(id)))
+        {
+            continue;
+        }
+        let Some(items) = original
+            .get_mut("scripting")
+            .and_then(|scripting| scripting.get_mut("items"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let Some(index) = items
+            .iter()
+            .position(|item| item["id"].as_str() == Some(id))
+        else {
+            continue;
+        };
+        let item = &items[index];
+        let extension = if item["kind"] == "toolPatch" {
+            "patch.json"
+        } else {
+            "js"
+        };
+        let reference = format!("scripting/{id}.{extension}");
+        if item["file"].as_str() == Some(&reference) {
+            stage.remove_script_asset(&stage.path().join(reference))?;
+        }
+        items.remove(index);
+    }
+    Ok(())
+}
+
 struct Assets<'a, 's> {
     document: &'a ProjectDocument,
     stage: &'a Stage<'s>,
@@ -325,7 +366,15 @@ impl Assets<'_, '_> {
                 format!("custom/{fingerprint}.js")
             }
         };
-        if file != expected || !self.stage.path().join(&expected).is_file() {
+        if file != expected {
+            return Err(invalid());
+        }
+        let destination = self.stage.path().join(&expected);
+        if self.document.staged_script_sidecar(&expected).is_some() {
+            let source = self.document.resolve_bundle_file(&expected)?;
+            self.stage.replace_script_asset(&source, &destination)?;
+        }
+        if !destination.is_file() {
             return Err(invalid());
         }
         Ok(())

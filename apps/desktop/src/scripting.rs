@@ -7,12 +7,14 @@ use eframe::egui::{self, Context, ScrollArea, Ui};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     BundleScript, BundleScriptKind, Cancellation, RunResult, ScriptError, ScriptHost,
-    ScriptInspection, StagedRun, ToolAccess, ToolDeclaration, review_bundle_script,
+    ScriptInspection, StagedRun, ToolAccess, ToolDeclaration, review_session_script,
 };
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::Value;
 
 use crate::theme;
+
+mod authoring;
 
 const PAGE_BYTES: usize = 4096;
 const OUTPUT_LIMIT: usize = 8192;
@@ -23,6 +25,9 @@ pub(crate) struct ScriptPanel {
     review: Option<Review>,
     pending: Option<Pending>,
     feedback: Option<Result<Completion, String>>,
+    draft: Option<authoring::Draft>,
+    authoring_notice: Option<&'static str>,
+    last_polled: Option<Stamp>,
 }
 
 pub(crate) struct ScriptAction {
@@ -31,6 +36,11 @@ pub(crate) struct ScriptAction {
 }
 
 enum Intent {
+    New,
+    Edit(usize),
+    DiscardDraft,
+    SaveDraft,
+    RemoveDraft,
     Review(usize),
     Approve,
     Revoke,
@@ -117,8 +127,8 @@ fn entries(document: &ProjectDocument) -> &[Value] {
 }
 
 impl Review {
-    fn load(document: &ProjectDocument, index: usize) -> Result<Self, String> {
-        let bundle = review_bundle_script(document, index).map_err(|error| error.to_string())?;
+    fn load(session: &ProjectSession, index: usize) -> Result<Self, String> {
+        let bundle = review_session_script(session, index).map_err(|error| error.to_string())?;
         let validation_error = (bundle.kind() == BundleScriptKind::ToolPatch)
             .then(|| bundle.javascript().err().map(|error| error.to_string()))
             .flatten();
@@ -133,9 +143,9 @@ impl Review {
         })
     }
 
-    fn verify(&self, document: &ProjectDocument) -> Result<(), String> {
+    fn verify(&self, session: &ProjectSession) -> Result<(), String> {
         self.bundle
-            .verify(document)
+            .verify_session(session)
             .map_err(|error| error.to_string())
     }
 
@@ -215,6 +225,15 @@ impl ScriptPanel {
         }
     }
 
+    pub(crate) fn revoke_review(&mut self) {
+        if let Some(review) = &mut self.review {
+            review.revoke();
+        }
+        if let Some(pending) = &self.pending {
+            pending.cancel.cancel();
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -222,8 +241,32 @@ impl ScriptPanel {
         mcp_scripting_available: bool,
     ) -> Option<ScriptAction> {
         self.sync_project(session);
+        if let Some(draft) = &mut self.draft {
+            let intent = draft.show(ui);
+            if let Some(Err(error)) = &self.feedback {
+                ui.colored_label(theme::DANGER, display_source(error));
+            }
+            return intent.map(|intent| ScriptAction {
+                stamp: session.stamp(),
+                intent,
+            });
+        }
         let mut intent = None;
         let scripts = entries(session.document());
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    self.pending.is_none(),
+                    theme::quiet_button("New script or tool"),
+                )
+                .clicked()
+            {
+                intent = Some(Intent::New);
+            }
+            if let Some(notice) = self.authoring_notice {
+                ui.colored_label(theme::GREEN, notice);
+            }
+        });
         ui.label(theme::secondary(
             "Review and approve an embedded script before running it. Approval lasts for this review.",
         ));
@@ -258,6 +301,17 @@ impl ScriptPanel {
                                         .clicked()
                                     {
                                         intent = Some(Intent::Review(index));
+                                    }
+                                    if authoring::has_editable_id(entry.0)
+                                        && ui
+                                            .add_enabled(
+                                                self.pending.is_none() && supported.is_ok(),
+                                                theme::quiet_button("Edit"),
+                                            )
+                                            .on_hover_text(format!("Edit {}", entry.label()))
+                                            .clicked()
+                                    {
+                                        intent = Some(Intent::Edit(index));
                                     }
                                     let label = match supported {
                                         Err(reason) => format!("{} · {reason}", entry.label()),
@@ -457,14 +511,16 @@ impl ScriptPanel {
                 ui.label(theme::secondary(
                     "JSON object. Omitted values use the script’s defaults.",
                 ));
-                ui.add_enabled(
-                    self.pending.is_none(),
-                    egui::TextEdit::multiline(&mut review.arguments)
-                        .code_editor()
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .char_limit(16 * 1024),
-                );
+                ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                    crate::theme::text_edit(
+                        ui,
+                        egui::TextEdit::multiline(&mut review.arguments)
+                            .code_editor()
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(16 * 1024),
+                    );
+                });
             });
         }
         match &self.feedback {
@@ -505,9 +561,9 @@ impl ScriptPanel {
     pub(crate) fn dispatch(
         &mut self,
         action: ScriptAction,
-        session: &ProjectSession,
+        session: &mut ProjectSession,
         ctx: &Context,
-    ) {
+    ) -> bool {
         self.sync_project(session);
         ctx.request_repaint();
         if action.stamp.generation != session.stamp().generation
@@ -518,21 +574,31 @@ impl ScriptPanel {
                 ))
         {
             self.feedback = Some(Err("The project changed. Try the action again.".into()));
-            return;
+            return false;
         }
+        let previous = session.stamp();
         self.feedback = None;
+        self.authoring_notice = None;
         if let Err(error) = self.handle(action.intent, session, ctx) {
             self.feedback = Some(Err(error));
         }
+        session.stamp() != previous
     }
 
     fn handle(
         &mut self,
         intent: Intent,
-        session: &ProjectSession,
+        session: &mut ProjectSession,
         ctx: &Context,
     ) -> Result<(), String> {
         match intent {
+            Intent::New
+            | Intent::Edit(_)
+            | Intent::DiscardDraft
+            | Intent::SaveDraft
+            | Intent::RemoveDraft => {
+                self.author(intent, session)?;
+            }
             Intent::Review(index) => {
                 if self.pending.is_some() {
                     return Err("Stop the current run before reviewing a script.".into());
@@ -540,16 +606,9 @@ impl ScriptPanel {
                 if let Some(mut review) = self.review.take() {
                     review.revoke();
                 }
-                self.review = Some(Review::load(session.document(), index)?);
+                self.review = Some(Review::load(session, index)?);
             }
-            Intent::Revoke => {
-                if let Some(review) = &mut self.review {
-                    review.revoke();
-                }
-                if let Some(pending) = &self.pending {
-                    pending.cancel.cancel();
-                }
-            }
+            Intent::Revoke => self.revoke_review(),
             Intent::Cancel => {
                 if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
@@ -557,7 +616,7 @@ impl ScriptPanel {
             }
             Intent::Unpublish => self.clear_mcp_publication(),
             Intent::Publish => {
-                let review = self.verified_review(session.document())?;
+                let review = self.verified_review(session)?;
                 let declaration = review
                     .inspection
                     .as_ref()
@@ -578,7 +637,7 @@ impl ScriptPanel {
                 if self.pending.is_some() {
                     return Err("A script is already running.".into());
                 }
-                let review = self.verified_review(session.document())?;
+                let review = self.verified_review(session)?;
                 if matches!(intent, Intent::Approve) {
                     review.approve(&installed_worker()?)?;
                 } else {
@@ -620,9 +679,9 @@ impl ScriptPanel {
         Ok(())
     }
 
-    fn verified_review(&mut self, document: &ProjectDocument) -> Result<&mut Review, String> {
+    fn verified_review(&mut self, session: &ProjectSession) -> Result<&mut Review, String> {
         let review = self.review.as_mut().ok_or("Review a script first.")?;
-        if let Err(error) = review.verify(document) {
+        if let Err(error) = review.verify(session) {
             review.revoke();
             return Err(format!("{error} Review the source again."));
         }
@@ -631,10 +690,20 @@ impl ScriptPanel {
 
     pub(crate) fn poll(&mut self, session: &mut ProjectSession, ctx: &Context) -> bool {
         self.sync_project(session);
+        let stamp = session.stamp();
+        if self.last_polled.replace(stamp) != Some(stamp)
+            && let Some(review) = &mut self.review
+            && review.approval.is_some()
+            && let Err(error) = review.verify(session)
+        {
+            review.revoke();
+            self.pending = None;
+            self.feedback = Some(Err(format!("{error} Review the source again.")));
+            ctx.request_repaint();
+        }
         let Some(pending) = &self.pending else {
             return false;
         };
-        let stamp = session.stamp();
         if pending.stamp != stamp {
             self.pending = None;
             self.feedback = Some(Err("Run discarded because the project changed.".into()));
@@ -653,7 +722,7 @@ impl ScriptPanel {
             if pending.cancel.is_cancelled() {
                 return Err("Script run cancelled.".into());
             }
-            let review = self.verified_review(session.document())?;
+            let review = self.verified_review(session)?;
             let host = review
                 .approval
                 .as_ref()

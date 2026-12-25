@@ -119,6 +119,10 @@ pub fn export_mix(
 
 /// Renders with a fresh offline renderer, which may host blocking plug-in workers.
 /// A preparation or processing error prevents publication.
+/// The factory receives an arrangement snapshot with loop and metronome disabled.
+/// Use `Renderer::prepare_with_custom` with an offline approval snapshot for Custom
+/// devices alone, or `HostedOfflineRenderer::prepare_with_custom` with independently
+/// opened offline inserts when the same graph also hosts external plug-ins.
 pub fn export_mix_with_renderer<R: ExportRenderer>(
     doc: &ProjectDocument,
     destination: &Path,
@@ -160,7 +164,9 @@ pub fn export_stems(
 }
 
 /// Prepares a fresh renderer for the mix and each isolated stem, keeping graph
-/// and hosted plug-in state independent between renders.
+/// and hosted plug-in state independent between renders. The factory receives
+/// the same playback-neutral snapshot and supports the same bindings as
+/// [`export_mix_with_renderer`].
 pub fn export_stems_with_renderer<R: ExportRenderer>(
     doc: &ProjectDocument,
     destination: &Path,

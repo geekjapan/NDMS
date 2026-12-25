@@ -246,6 +246,22 @@ impl<'a> Stage<'a> {
         )
     }
 
+    pub(crate) fn replace_script_asset(&self, from: &Path, to: &Path) -> Result<(), SaveError> {
+        self.remove_script_asset(to)?;
+        self.copy_asset(from, to)
+    }
+
+    pub(crate) fn remove_script_asset(&self, to: &Path) -> Result<(), SaveError> {
+        match fs::symlink_metadata(to) {
+            Ok(info) if info.is_file() => {
+                fs::remove_file(to).map_err(|error| SaveError::io(to, error))
+            }
+            Ok(_) => Err(SaveError::UnsafePath(to.to_owned())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(SaveError::io(to, error)),
+        }
+    }
+
     pub(crate) fn write_manifest(
         &self,
         write: impl FnOnce(&mut File) -> Result<(), SaveError>,
@@ -266,6 +282,9 @@ impl<'a> Stage<'a> {
         for path in [
             self.path().join("samples"),
             self.path().join("plugin-states"),
+            self.path().join("scripting"),
+            self.path().join("custom/samples"),
+            self.path().join("custom"),
             self.path().to_owned(),
         ] {
             if path.is_dir() {

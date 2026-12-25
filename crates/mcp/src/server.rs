@@ -21,10 +21,14 @@ use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
+use crate::local_catalog::LocalCatalogs;
 use crate::protocol::{self, Call, Target};
 use crate::tools;
 use crate::user_tool::{Publications, SharedPublications};
-use crate::{Toolsets, TransportCommand, TransportView, UserTool, UserToolInvocation};
+use crate::{
+    ApprovedDeviceSource, ApprovedModelInventory, ApprovedSampleCatalog, SessionRuntimeView,
+    Toolsets, TransportCommand, TransportView, UserTool, UserToolInvocation,
+};
 
 const DEADLINE: Duration = Duration::from_secs(3);
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(10);
@@ -39,6 +43,7 @@ pub struct McpServer {
     toolsets: Toolsets,
     transport_allowed: Arc<AtomicBool>,
     publications: SharedPublications,
+    catalogs: Arc<Mutex<LocalCatalogs>>,
     queue: mpsc::Receiver<Pending>,
     stamp: Arc<Mutex<Option<Stamp>>>,
     stop: Option<oneshot::Sender<()>>,
@@ -56,6 +61,7 @@ struct Pending {
 struct HttpState {
     addr: SocketAddr,
     publications: SharedPublications,
+    catalogs: Arc<Mutex<LocalCatalogs>>,
     queue: mpsc::Sender<Pending>,
     stamp: Arc<Mutex<Option<Stamp>>>,
     toolsets: Toolsets,
@@ -84,9 +90,11 @@ impl McpServer {
         let stamp = Arc::new(Mutex::new(None));
         let publications = Arc::new(Mutex::new(Publications::default()));
         let transport_allowed = Arc::new(AtomicBool::new(false));
+        let catalogs = Arc::new(Mutex::new(LocalCatalogs::default()));
         let state = HttpState {
             addr,
             publications: publications.clone(),
+            catalogs: catalogs.clone(),
             transport_allowed: transport_allowed.clone(),
             queue: send,
             stamp: stamp.clone(),
@@ -99,6 +107,7 @@ impl McpServer {
             addr,
             toolsets,
             publications,
+            catalogs,
             transport_allowed,
             queue,
             stamp,
@@ -124,6 +133,71 @@ impl McpServer {
             .lock()
             .expect("MCP publications lock")
             .replace(tools)
+    }
+
+    /// Publish an owner-approved metadata snapshot. This never scans or opens a sample path.
+    pub fn set_sample_catalog(&mut self, catalog: Option<ApprovedSampleCatalog>) -> io::Result<()> {
+        if catalog.is_some() && !self.toolsets.includes("library") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The library toolset is disabled",
+            ));
+        }
+        self.catalogs.lock().expect("MCP catalog lock").samples = catalog.map(Arc::new);
+        Ok(())
+    }
+
+    /// Publish independently verified model status from the host without downloading or opening assets.
+    pub fn set_model_inventory(
+        &mut self,
+        inventory: Option<ApprovedModelInventory>,
+    ) -> io::Result<()> {
+        if inventory.is_some() && (!self.toolsets.includes("ai") || !ndms_analysis::ONNX_ENABLED) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Local model tools are unavailable",
+            ));
+        }
+        self.catalogs.lock().expect("MCP catalog lock").models = inventory;
+        Ok(())
+    }
+
+    /// Publish live Session state from the owner thread, or revoke discovery with None.
+    pub fn set_session_runtime(&mut self, runtime: Option<SessionRuntimeView>) -> io::Result<()> {
+        if let Some(runtime) = &runtime {
+            if !self.toolsets.includes("session") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "The session toolset is disabled",
+                ));
+            }
+            if !runtime.validate() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid Session playback view",
+                ));
+            }
+        }
+        self.catalogs.lock().expect("MCP catalog lock").session = runtime.map(Arc::new);
+        Ok(())
+    }
+
+    /// Publish approved source text from the host, without accessing device files or executing it.
+    pub fn set_device_sources(&mut self, entries: Vec<ApprovedDeviceSource>) -> io::Result<()> {
+        if !entries.is_empty() && !self.toolsets.includes("scripting") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The scripting toolset is disabled",
+            ));
+        }
+        if !tools::dsp_source::validate(&entries) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid approved device sources",
+            ));
+        }
+        self.catalogs.lock().expect("MCP catalog lock").dsp_sources = entries.into();
+        Ok(())
     }
 
     /// Publish playback controls after the owner has installed a working transport callback.
@@ -181,10 +255,12 @@ impl McpServer {
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
                 match pending.call.target {
                     Target::Builtin(_) => {
+                        let published = self.catalogs.lock().expect("MCP catalog lock").clone();
                         let response = pending.call.run(
                             session,
                             &mut transport,
                             pending.observed,
+                            &published,
                             |session, command| {
                                 if self.transport_allowed.load(Ordering::Acquire) {
                                     playback(session, command)
@@ -346,6 +422,7 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         Ok(Err(_)) => return empty(StatusCode::BAD_REQUEST),
         Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
     };
+    let catalogs = state.catalogs.lock().expect("MCP catalog lock").clone();
     let dispatch = {
         let publications = state.publications.lock().expect("MCP publications lock");
         protocol::dispatch(
@@ -353,6 +430,7 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
             &state.toolsets,
             &publications,
             state.transport_allowed.load(Ordering::Acquire),
+            &catalogs,
         )
     };
     let outcome = match dispatch {
@@ -363,6 +441,11 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
             name,
             arguments,
         } => protocol::tool_response(id, tools::reference(name, &arguments), None),
+        protocol::Dispatch::LocalCatalog {
+            id,
+            name,
+            arguments,
+        } => protocol::tool_response(id, catalogs.query(name, &arguments), None),
         protocol::Dispatch::Project(call) => queue_call(state, call, observed).await,
     };
     let payload = outcome.to_string();

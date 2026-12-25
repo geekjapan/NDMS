@@ -2908,8 +2908,10 @@ name = "ndms-desktop"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "ndms-analysis",
  "ndms-assistant",
  "ndms-catalog",
+ "ndms-custom",
  "ndms-effects",
  "ndms-engine",
  "ndms-export",
@@ -2934,6 +2936,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "rfd",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "tempfile",
@@ -2979,6 +2982,7 @@ dependencies = [
  "flacenc",
  "hound",
  "mp3lame-encoder",
+ "ndms-custom",
  "ndms-engine",
  "ndms-import",
  "ndms-media",
@@ -3095,6 +3099,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ndms-analysis",
  "ndms-assistant",
  "ndms-custom",
  "ndms-effects",
@@ -3279,12 +3284,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.24",
+ "uuid",
 ]
 
 [[package]]
 name = "ndms-session"
 version = "0.1.0"
 dependencies = [
+ "ndms-custom",
  "ndms-effects",
  "ndms-instruments",
  "ndms-media",
@@ -3292,9 +3299,11 @@ dependencies = [
  "ndms-plugins",
  "ndms-project",
  "ndms-racks",
+ "ndms-storage",
  "ndms-transport",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
 ]
 

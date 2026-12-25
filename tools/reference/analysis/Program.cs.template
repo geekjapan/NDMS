@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+using System.Diagnostics;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using Nota.Infrastructure;
+
+var (wav, models, mode) = (args[0], args[1], args[2]);
+var runtime = Path.Combine(models, "libonnxruntime.1.23.2.dylib");
+var original = typeof(StemSeparator).Assembly;
+var resampler = original.GetType("Nota.Infrastructure.Resampler")!.GetMethod("Convert")!;
+float[] Resample(float[] source, double from, double to) =>
+    (float[])resampler.Invoke(null, [source, from, to, CancellationToken.None])!;
+
+using var reader = new BinaryReader(File.OpenRead(wav));
+string Tag() => Encoding.ASCII.GetString(reader.ReadBytes(4));
+if (Tag() != "RIFF") throw new InvalidDataException("Expected RIFF");
+reader.ReadUInt32();
+if (Tag() != "WAVE" || Tag() != "fmt " || reader.ReadUInt32() != 16
+    || reader.ReadUInt16() != 1 || reader.ReadUInt16() != 2)
+    throw new InvalidDataException("Expected stereo PCM");
+var rate = reader.ReadUInt32();
+reader.ReadUInt32();
+if (reader.ReadUInt16() != 4 || reader.ReadUInt16() != 16 || Tag() != "data")
+    throw new InvalidDataException("Expected 16-bit PCM");
+var frames = (int)(reader.ReadUInt32() / 4);
+var left = new float[frames];
+var right = new float[frames];
+var mono = new float[frames];
+for (int i = 0; i < frames; ++i)
+{
+    left[i] = reader.ReadInt16() / 32768f;
+    right[i] = reader.ReadInt16() / 32768f;
+    mono[i] = (left[i] + right[i]) * 0.5f;
+}
+
+var watch = Stopwatch.StartNew();
+if (mode == "transcribe")
+{
+    var signal = Resample(mono, rate, PitchTranscriber.SampleRate);
+    using var transcriber = new PitchTranscriber(runtime, Path.Combine(models, "nmp.onnx"));
+    var notes = transcriber.Transcribe(signal);
+    Console.WriteLine(JsonSerializer.Serialize(new { notes, analysis_ms = watch.Elapsed.TotalMilliseconds }));
+}
+else if (mode == "separate")
+{
+    var modelLeft = Resample(left, rate, StemSeparator.SampleRate);
+    var modelRight = Resample(right, rate, StemSeparator.SampleRate);
+    using var separator = new StemSeparator(runtime, Path.Combine(models, "htdemucs.onnx"));
+    var stems = separator.Separate(modelLeft, modelRight);
+    var elapsed = watch.Elapsed.TotalMilliseconds;
+    var writer = original.GetType("Nota.Infrastructure.ClipAi")!
+        .GetMethod("WriteStem", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var raw = new List<object>();
+    for (int s = 0; s < stems.Length; ++s)
+    {
+        string name = StemSeparator.Stems[s];
+        var samples = stems[s].SelectMany(channel => channel);
+        raw.Add(new { name, peak = samples.Max(Math.Abs), over_full_scale = samples.Count(x => Math.Abs(x) > 1) });
+        var l = Resample(stems[s][0], StemSeparator.SampleRate, rate);
+        var r = Resample(stems[s][1], StemSeparator.SampleRate, rate);
+        Array.Resize(ref l, frames);
+        Array.Resize(ref r, frames);
+        writer.Invoke(null, [name + ".wav", (int)rate, (long)frames, 0L, l, r]);
+    }
+    Console.WriteLine(JsonSerializer.Serialize(new { raw, analysis_ms = elapsed }));
+}
+else
+{
+    throw new ArgumentException("Expected transcribe or separate");
+}

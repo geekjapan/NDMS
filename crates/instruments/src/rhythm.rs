@@ -4,7 +4,7 @@
 
 use std::f64::consts::TAU;
 
-use ndms_effects::{Effect, ProcessContext};
+use ndms_effects::{CompressorObserver, Effect, ProcessContext};
 use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -101,7 +101,7 @@ struct State {
     values: [f32; COUNT],
     pattern: Pattern,
     samples: [bool; PADS],
-    effects: [Vec<Effect>; PADS],
+    effects: [Vec<(usize, Effect)>; PADS],
 }
 
 impl State {
@@ -161,53 +161,25 @@ impl State {
             }
             *sample = take::<1>(&mut bytes)?[0] == 1;
         }
+        let mut pad_effects: [Vec<PadEffect<'_>>; PADS] = Default::default();
         if bytes.starts_with(b"RFX1") {
             word(&mut bytes)?;
-            for chain in &mut state.effects {
+            for chain in &mut pad_effects {
                 let count = take::<1>(&mut bytes)?[0];
                 if count > 8 {
                     return Err(InstrumentError::Invalid("Rhythm pad effect count"));
                 }
                 for _ in 0..count {
                     let kind = word(&mut bytes)?;
-                    let bypass = take::<1>(&mut bytes)?[0] != 0;
+                    let bypassed = take::<1>(&mut bytes)?[0] != 0;
                     let count = word(&mut bytes)? as usize;
-                    let length = count.saturating_mul(4);
-                    let (values, tail) = bytes
-                        .split_at_checked(length)
-                        .ok_or(InstrumentError::Invalid("Rhythm pad effect state"))?;
-                    bytes = tail;
-                    if !bypass {
-                        let defaults = ndms_effects::builtin_parameters(kind)
-                            .ok_or(InstrumentError::Unsupported("Rhythm pad effect identifier"))?;
-                        if count > defaults.len() {
-                            return Err(InstrumentError::Unsupported(
-                                "Rhythm pad effect parameter layout",
-                            ));
-                        }
-                        let params: Vec<f32> = values
-                            .chunks_exact(4)
-                            .zip(defaults)
-                            .map(|(bytes, parameter)| {
-                                let value = f32::from_le_bytes(bytes.try_into().unwrap());
-                                if value.is_finite() {
-                                    value
-                                } else {
-                                    parameter.default
-                                }
-                            })
-                            .collect();
-                        let effect = Effect::prepare(
-                            &json!({"builtinKind": kind, "params": params}),
-                            sample_rate,
-                            CHUNK,
-                        )
-                        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))?;
-                        if effect.latency_frames() != 0 {
-                            return Err(InstrumentError::Unsupported("Rhythm pad effect latency"));
-                        }
-                        chain.push(effect);
-                    }
+                    let values = span(&mut bytes, count.saturating_mul(4))?;
+                    chain.push(PadEffect {
+                        kind,
+                        bypassed,
+                        values,
+                        state: &[],
+                    });
                 }
             }
             skip_text(&mut bytes, 64)?;
@@ -225,11 +197,85 @@ impl State {
                 skip_text(&mut bytes, 32)?;
             }
         }
+        // RFX1 retains native parameter compatibility. RDS1 carries the state
+        // blobs that Nota's managed client transfers via separate effect calls.
+        if bytes.starts_with(b"RDS1") {
+            word(&mut bytes)?;
+            for effect in pad_effects.iter_mut().flatten() {
+                let size = word(&mut bytes)? as usize;
+                if size > 64 * 1024 * 1024 {
+                    return Err(InstrumentError::Invalid("Rhythm pad effect state size"));
+                }
+                effect.state = span(&mut bytes, size)?;
+            }
+        }
         if !bytes.is_empty() {
             return Err(InstrumentError::Invalid("Rhythm state trailing bytes"));
         }
+        for (chain, effects) in state.effects.iter_mut().zip(pad_effects) {
+            for (slot, effect) in effects
+                .into_iter()
+                .enumerate()
+                .filter(|(_, effect)| !effect.bypassed)
+            {
+                chain.push((slot, effect.prepare(sample_rate)?));
+            }
+        }
         Ok(state)
     }
+}
+
+struct PadEffect<'a> {
+    kind: u32,
+    bypassed: bool,
+    values: &'a [u8],
+    state: &'a [u8],
+}
+
+impl PadEffect<'_> {
+    fn prepare(self, sample_rate: u32) -> Result<Effect, InstrumentError> {
+        let defaults = ndms_effects::builtin_parameters(self.kind)
+            .ok_or(InstrumentError::Unsupported("Rhythm pad effect identifier"))?;
+        if self.values.len() / 4 > defaults.len() {
+            return Err(InstrumentError::Unsupported(
+                "Rhythm pad effect parameter layout",
+            ));
+        }
+        let params = self
+            .values
+            .chunks_exact(4)
+            .zip(defaults)
+            .map(|(bytes, parameter)| {
+                let value = f32::from_le_bytes(bytes.try_into().unwrap());
+                if value.is_finite() {
+                    value
+                } else {
+                    parameter.default
+                }
+            })
+            .collect::<Vec<_>>();
+        let effect = Effect::prepare_with_state(
+            &json!({"builtinKind": self.kind, "params": params}),
+            Some(self.state),
+            sample_rate,
+            CHUNK,
+        )
+        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))?;
+        if effect.latency_frames() != 0 {
+            return Err(InstrumentError::Unsupported("Rhythm pad effect latency"));
+        }
+        Ok(effect)
+    }
+}
+
+fn span<'a>(bytes: &mut &'a [u8], size: usize) -> Result<&'a [u8], InstrumentError> {
+    let (value, rest) = bytes
+        .split_at_checked(size)
+        .ok_or(InstrumentError::Invalid(
+            "truncated Rhythm pad effect state",
+        ))?;
+    *bytes = rest;
+    Ok(value)
 }
 
 fn take<'a, const N: usize>(bytes: &mut &'a [u8]) -> Result<&'a [u8; N], InstrumentError> {
@@ -549,7 +595,7 @@ fn decay_coef(seconds: f32, sample_rate: f64) -> f32 {
 
 pub(crate) struct Rhythm {
     pads: [Pad; PADS],
-    effects: [Vec<Effect>; PADS],
+    effects: [Vec<(usize, Effect)>; PADS],
     effect_pads: [bool; PADS],
     frame: u64,
     pattern: Pattern,
@@ -764,7 +810,7 @@ impl VoiceEngine for Rhythm {
                 if chain.is_empty() {
                     continue;
                 }
-                for effect in chain {
+                for (_, effect) in chain {
                     effect.process(&mut buffer[..output.len()], context);
                 }
                 for (mix, buffer) in mix[..output.len()].iter_mut().zip(buffer) {
@@ -793,7 +839,10 @@ impl VoiceEngine for Rhythm {
         for pad in &mut self.pads {
             pad.voice = Voice::default();
         }
-        self.effects.iter_mut().flatten().for_each(Effect::reset);
+        self.effects
+            .iter_mut()
+            .flatten()
+            .for_each(|(_, effect)| effect.reset());
         self.frame = 0;
         self.beat = 0.0;
         self.playing = false;
@@ -816,12 +865,34 @@ impl VoiceEngine for Rhythm {
                     .saturating_add(
                         effects
                             .iter()
-                            .map(Effect::tail_frames)
+                            .map(|(_, effect)| effect.tail_frames())
                             .fold(0, u64::saturating_add),
                     )
             })
             .max()
             .unwrap_or(0)
+    }
+
+    fn enable_rhythm_observation(
+        &mut self,
+        emit: &mut dyn FnMut(usize, usize, CompressorObserver),
+    ) {
+        for (voice, chain) in self.effects.iter_mut().enumerate() {
+            for (slot, effect) in chain {
+                if let Some(observer) = effect.enable_compressor_observation() {
+                    emit(voice, *slot, observer);
+                }
+            }
+        }
+    }
+
+    fn rhythm_compressor(&self, voice: usize, slot: usize) -> Option<&CompressorObserver> {
+        self.effects
+            .get(voice)?
+            .iter()
+            .find(|(index, _)| *index == slot)?
+            .1
+            .compressor_observer()
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {

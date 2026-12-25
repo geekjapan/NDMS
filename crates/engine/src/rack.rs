@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_effects::ProcessContext;
+use ndms_effects::{ProcessContext, Processor};
 use ndms_instruments::Instrument;
 use ndms_midi::{MidiEvent, MidiTimeline};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
@@ -20,6 +20,7 @@ pub(crate) enum TrackInstrument {
     Leaf(Instrument),
     Rack(Box<InstrumentRack>, MeterMap),
     Custom(Box<CustomDevice>),
+    ExternalMidi,
 }
 
 impl TrackInstrument {
@@ -32,6 +33,9 @@ impl TrackInstrument {
         custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
         let instrument = &track["instrument"];
+        if instrument["kind"].as_i64() == Some(19) {
+            return Ok(Self::ExternalMidi);
+        }
         if instrument["kind"].as_i64() == Some(20) {
             if instrument["bypassed"].as_bool() == Some(true)
                 || instrument["ndmsCustomDisabled"].as_bool() == Some(true)
@@ -68,6 +72,23 @@ impl TrackInstrument {
         ))
     }
 
+    pub(crate) fn custom_device(&self) -> Option<&CustomDevice> {
+        match self {
+            Self::Custom(custom) => Some(custom),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_cv_parameter(&mut self, outer: Option<usize>, parameter: u32, value: f32) {
+        if outer.is_none()
+            && let Self::Custom(custom) = self
+        {
+            custom.set_parameter(parameter, value);
+        } else if let Some(rack) = self.rack_mut(outer) {
+            rack.set_macro(parameter as usize, value);
+        }
+    }
+
     pub(crate) fn rack(&self, outer: Option<usize>) -> Option<&InstrumentRack> {
         let Self::Rack(rack, _) = self else {
             return None;
@@ -98,7 +119,7 @@ impl TrackInstrument {
 
     pub(crate) fn latency_frames(&self) -> usize {
         match self {
-            Self::Leaf(_) => 0,
+            Self::Leaf(_) | Self::ExternalMidi => 0,
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack, _) => rack.latency_frames(),
         }
@@ -107,6 +128,7 @@ impl TrackInstrument {
     pub(crate) fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
         match self {
             Self::Leaf(leaf) => Some(leaf.tail_frames()),
+            Self::ExternalMidi => Some(0),
             Self::Custom(custom) => Some(custom.tail_frames()),
             Self::Rack(rack, _) => {
                 let intrinsic = rack
@@ -120,6 +142,7 @@ impl TrackInstrument {
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Leaf(leaf) => leaf.reset(),
+            Self::ExternalMidi => {}
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack, _) => rack.reset(),
         }
@@ -135,6 +158,7 @@ impl TrackInstrument {
         bpm: f64,
     ) {
         match self {
+            Self::ExternalMidi => frames.fill([0.0; 2]),
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, f64::from(rate) * 60.0 / bpm, true);
                 leaf.process(frames, events);

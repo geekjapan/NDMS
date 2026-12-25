@@ -24,6 +24,7 @@ mod volt;
 use std::fs::File;
 use std::io::{self, Read};
 
+use ndms_effects::CompressorObserver;
 use ndms_media::{Audio, MediaError};
 use ndms_midi::MidiEvent;
 use ndms_project::{ProjectDocument, ProjectError};
@@ -67,6 +68,10 @@ pub(crate) trait VoiceEngine: Send {
     fn render(&mut self, output: &mut [[f32; 2]]);
     fn reset(&mut self);
     fn tail_frames(&self) -> u64;
+    fn enable_rhythm_observation(&mut self, _: &mut dyn FnMut(usize, usize, CompressorObserver)) {}
+    fn rhythm_compressor(&self, _: usize, _: usize) -> Option<&CompressorObserver> {
+        None
+    }
     fn plays_one_shot(&self) -> bool {
         false
     }
@@ -253,6 +258,20 @@ impl Instrument {
         if let Some(device) = &mut self.device {
             device.reset();
         }
+    }
+
+    /// Opt in to meter collection for Rhythm voice compressors before processing.
+    pub fn enable_rhythm_observation(
+        &mut self,
+        mut emit: impl FnMut(usize, usize, CompressorObserver),
+    ) {
+        if let Some(device) = &mut self.device {
+            device.enable_rhythm_observation(&mut emit);
+        }
+    }
+
+    pub fn rhythm_compressor(&self, voice: usize, slot: usize) -> Option<&CompressorObserver> {
+        self.device.as_ref()?.rhythm_compressor(voice, slot)
     }
 
     /// Whether a drum pad can let this instrument finish after key-up.

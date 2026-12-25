@@ -580,3 +580,136 @@ fn hosted_offline_mix_and_stems_are_wet_and_deterministic() {
     ));
     assert!(!would_be_dry.exists());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires NDMS_TEST_PLUGIN_HOST pointing to the built approved stock-AU worker"]
+fn combined_custom_and_hosted_exports_use_isolated_grants_and_publish_atomically() {
+    use std::sync::Arc;
+
+    use ndms_custom::{Approval, Program, ProgramDigest, compiler::compile};
+    use ndms_engine::{
+        HostedInsertError, HostedNode, HostedOfflineRenderer, PreparedOfflineHostedInsert,
+        custom::{CustomPrograms, CustomTelemetry},
+    };
+    use ndms_plugins::{PluginHost, PluginId};
+
+    let worker: std::path::PathBuf = std::env::var_os("NDMS_TEST_PLUGIN_HOST")
+        .expect("NDMS_TEST_PLUGIN_HOST must be set")
+        .into();
+    let root = TempDir::new().unwrap();
+    let document = impulses(root.path(), 1, FRAMES);
+    let mut manifest = document.manifest().clone();
+    manifest["transport"]["metronomeOn"] = json!(true);
+    manifest["transport"]["loopOn"] = json!(true);
+    let plugin = json!({"builtinKind": -1, "pluginId": PluginId::AppleLowPass.to_string()});
+    manifest["tracks"][0]["devices"] = json!([plugin.clone()]);
+    let hosted = document.with_manifest(manifest.clone()).unwrap();
+
+    let bytes =
+        compile(r#"export default device({ process(l, r) { return [l * 0.25, r * 0.25]; } });"#)
+            .unwrap();
+    let digest = ProgramDigest::of(&bytes);
+    let approval = Approval::for_reviewed_digest(digest);
+    let program = Program::load(&bytes, Some(approval.clone())).unwrap();
+    let mut programs = CustomPrograms::default();
+    programs
+        .register(
+            1,
+            program,
+            Default::default(),
+            Arc::new(CustomTelemetry::default()),
+        )
+        .unwrap();
+    manifest["tracks"][0]["devices"] = json!([
+        {"builtinKind":28,"ndmsCustomInstance":1,"ndmsCustomProgram":digest.to_string()},
+        plugin
+    ]);
+    let combined = document.with_manifest(manifest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let options = ExportOptions {
+        range: Some(0..FRAMES as u64),
+        block_size: 113,
+        ..ExportOptions::default()
+    };
+    let insert = |document: &ProjectDocument, rate, slot| -> Result<_, ExportError> {
+        assert_eq!(document.manifest()["transport"]["loopOn"], false);
+        assert_eq!(document.manifest()["transport"]["metronomeOn"], false);
+        let mut host = PluginHost::open(
+            &worker,
+            PluginId::AppleLowPass,
+            rate,
+            Duration::from_secs(5),
+        )
+        .map_err(HostedInsertError::from)
+        .map_err(RenderError::from)?;
+        host.set_parameter(0, 350.0)
+            .map_err(HostedInsertError::from)
+            .map_err(RenderError::from)?;
+        Ok(
+            PreparedOfflineHostedInsert::new(HostedNode::Track(0), slot, host)
+                .map_err(RenderError::from)?,
+        )
+    };
+    let prepare = |document: &ProjectDocument, rate| -> Result<_, ExportError> {
+        let insert = insert(document, rate, 1)?;
+        Ok(HostedOfflineRenderer::prepare_with_custom(
+            document,
+            rate,
+            vec![insert],
+            &programs,
+        )?)
+    };
+    let hosted_path = root.path().join("hosted.wav");
+    export_mix_with_renderer(
+        &hosted,
+        &hosted_path,
+        &options,
+        &cancel,
+        |document, rate| {
+            Ok(HostedOfflineRenderer::prepare(
+                document,
+                rate,
+                vec![insert(document, rate, 0)?],
+            )?)
+        },
+    )
+    .unwrap();
+    let mix = root.path().join("combined.wav");
+    export_mix_with_renderer(&combined, &mix, &options, &cancel, prepare).unwrap();
+    let expected = Audio::read(&hosted_path).unwrap();
+    let actual = Audio::read(&mix).unwrap();
+    assert_ne!(actual.frames, expected.frames);
+    assert_eq!(actual.frames[1], [0.0; 2]);
+    assert!(
+        actual
+            .frames
+            .as_flattened()
+            .iter()
+            .zip(expected.frames.as_flattened())
+            .all(|(actual, expected)| (actual - expected * 0.25).abs() <= 1e-6)
+    );
+    let stem = export_stems_with_renderer(
+        &combined,
+        &root.path().join("combined-stems"),
+        &options,
+        &cancel,
+        prepare,
+    )
+    .unwrap();
+    assert_eq!(stem.files.len(), 1);
+    assert_eq!(Audio::read(&stem.files[0]).unwrap().frames, actual.frames);
+
+    let rejected = root.path().join("revoked.wav");
+    let files_before = fs::read_dir(root.path()).unwrap().count();
+    assert!(matches!(
+        export_mix_with_renderer(&combined, &rejected, &options, &cancel, |document, rate| {
+            let render = prepare(document, rate)?;
+            approval.revoke();
+            Ok(render)
+        }),
+        Err(ExportError::Render(RenderError::CustomFault))
+    ));
+    assert!(!rejected.exists());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), files_before);
+}

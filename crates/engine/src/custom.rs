@@ -41,9 +41,10 @@ pub struct CustomSample {
 
 /// Authoritative grants supplied by the trusted host. A manifest reference only selects
 /// a supplied instance and cannot construct a grant.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CustomPrograms(HashMap<u64, Entry>);
 
+#[derive(Clone)]
 struct Entry {
     program: Program,
     samples: [Option<CustomSample>; 8],
@@ -78,6 +79,26 @@ impl CustomPrograms {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Retain the exact approval tokens and source assets while giving an offline
+    /// graph independent diagnostics and a separate Clear request.
+    pub fn for_offline(&self) -> Self {
+        Self(
+            self.0
+                .iter()
+                .map(|(&id, entry)| {
+                    (
+                        id,
+                        Entry {
+                            program: entry.program.clone(),
+                            samples: entry.samples.clone(),
+                            telemetry: Arc::new(CustomTelemetry::default()),
+                        },
+                    )
+                })
+                .collect(),
+        )
     }
 
     pub fn prepare(
@@ -278,6 +299,20 @@ pub struct CustomDevice {
 }
 
 impl CustomDevice {
+    pub(crate) fn normalized_parameter(&self, slot: u32) -> Option<f32> {
+        let id = self
+            .runtime
+            .parameters()
+            .iter()
+            .find(|param| u32::from(param.slot) == slot)?
+            .id;
+        self.runtime
+            .saved_state()
+            .values()
+            .iter()
+            .find_map(|&(key, value)| (key == id).then_some(value))
+    }
+
     pub fn faulted(&self) -> bool {
         self.last_error || self.runtime.is_faulted()
     }

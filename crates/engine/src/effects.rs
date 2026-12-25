@@ -224,6 +224,18 @@ impl Effects {
         strip[slot].as_ref().map_or(0, Insert::latency_frames)
     }
 
+    pub(crate) fn strip_latency(&self, node: NodeId) -> usize {
+        let strip = match node {
+            NodeId::Track(index) => &self.tracks[index],
+            NodeId::Master => &self.master,
+        };
+        strip
+            .iter()
+            .flatten()
+            .map(Insert::latency_frames)
+            .fold(0, usize::saturating_add)
+    }
+
     pub(crate) fn tail_frames(&self) -> u64 {
         self.tail
     }

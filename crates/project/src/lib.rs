@@ -3,10 +3,11 @@
 mod json;
 mod paths;
 mod projection;
+mod scripting;
 mod staged_state;
 mod tempo;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -59,6 +60,8 @@ pub struct ProjectDocument {
     sample_roots: Vec<SearchRoot>,
     sample_files: Vec<(SearchRoot, PathBuf)>,
     staged_states: BTreeMap<String, StagedState>,
+    staged_scripts: BTreeMap<String, StagedState>,
+    removed_script_items: BTreeSet<String>,
     manifest: Value,
     original_version: u32,
     import_warnings: Vec<String>,
@@ -104,6 +107,8 @@ impl ProjectDocument {
             sample_roots,
             sample_files: Vec::new(),
             staged_states: BTreeMap::new(),
+            staged_scripts: BTreeMap::new(),
+            removed_script_items: BTreeSet::new(),
             manifest,
             original_version,
             import_warnings,
@@ -193,6 +198,7 @@ impl ProjectDocument {
         let mut document = self.clone();
         document.sample_files.clone_from(&source.sample_files);
         document.staged_states.clone_from(&source.staged_states);
+        document.rebase_script_sidecars(source)?;
         document.validate()?;
         Ok(document)
     }
@@ -265,6 +271,8 @@ impl ProjectDocument {
             sample_roots: self.sample_roots.clone(),
             sample_files: self.sample_files.clone(),
             staged_states: self.staged_states.clone(),
+            staged_scripts: self.staged_scripts.clone(),
+            removed_script_items: self.removed_script_items.clone(),
             manifest,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
@@ -280,6 +288,8 @@ impl ProjectDocument {
             sample_roots: Vec::new(),
             sample_files: Vec::new(),
             staged_states: BTreeMap::new(),
+            staged_scripts: BTreeMap::new(),
+            removed_script_items: BTreeSet::new(),
             manifest: json!({
                 "formatVersion": CURRENT_VERSION,
                 "app": "Nota",
@@ -307,6 +317,9 @@ impl ProjectDocument {
     pub fn resolve_bundle_file(&self, reference: &str) -> Result<PathBuf, ProjectError> {
         if let Some(state) = self.staged_states.get(reference) {
             return state.resolve();
+        }
+        if let Some(script) = self.staged_scripts.get(reference) {
+            return script.resolve();
         }
         let path = reference_path(reference)?;
         if path.is_absolute() {

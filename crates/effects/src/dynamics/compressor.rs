@@ -5,7 +5,10 @@
 use super::{
     Delay, Param, Ramp, Svf, SvfState, fast_gain, follow, initial, param, parameter_index, retain,
 };
-use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
+use crate::{
+    CompressorObserver, DeviceState, EffectError, Frame, ProcessContext, Processor,
+    compressor_observer::Telemetry,
+};
 
 const PARAMS: [Param; 22] = [
     param("Thresh", -18.0, -60.0, 0.0),
@@ -50,6 +53,7 @@ pub(super) struct Compressor {
     makeup: Ramp,
     mix: Ramp,
     quiet: usize,
+    telemetry: Option<Box<Telemetry>>,
 }
 
 impl Compressor {
@@ -62,6 +66,7 @@ impl Compressor {
             makeup: Ramp::default(),
             mix: Ramp::default(),
             quiet: 0,
+            telemetry: None,
         })
     }
 }
@@ -119,9 +124,22 @@ impl Processor for Compressor {
         let delay = self.latency_frames();
         let self_silent = silent(frames);
         let key_silent = key.is_none_or(|key| silent(&key.frames[..frames.len()]));
+        if let Some(telemetry) = &mut self.telemetry {
+            telemetry.begin();
+        }
         if self_silent && key_silent && self.quiet > 16384 {
-            for _ in frames {
+            for _ in &mut *frames {
                 self.delay.tick([0.0; 2], delay);
+            }
+            if let Some(telemetry) = &mut self.telemetry {
+                telemetry.finish(
+                    frames.len(),
+                    atk as f32 * 1000.0,
+                    rel as f32 * 1000.0,
+                    context.bpm,
+                    delay,
+                    key.is_some(),
+                );
             }
             return;
         }
@@ -143,7 +161,9 @@ impl Processor for Compressor {
         self.makeup.begin(makeup, frames.len());
         self.mix.begin(mix * 0.01, frames.len());
 
+        let mut block_reduction = 0.0f32;
         for (i, frame) in frames.iter_mut().enumerate() {
+            let input = *frame;
             let mut raw = key
                 .map_or(*frame, |key| key.frames[i])
                 .map(|s| s * key_gain);
@@ -214,6 +234,32 @@ impl Processor for Compressor {
                     dry[c] * ((1.0 - mix) + mix * fast_gain(makeup - reduction[c]))
                 })
             };
+            if let Some(telemetry) = &mut self.telemetry {
+                let reduction = reduction[0].max(reduction[1]);
+                block_reduction = block_reduction.max(reduction);
+                let (avg, peak) = if linked {
+                    (raw[0], raw[0].abs())
+                } else {
+                    ((raw[0] + raw[1]) * 0.5, raw[0].abs().max(raw[1].abs()))
+                };
+                telemetry.sample(input, *frame, avg, peak, reduction);
+            }
+        }
+
+        if let Some(telemetry) = &mut self.telemetry {
+            let release = if auto_rel >= 0.5 && block_reduction > 3.0 {
+                rel * 4.0
+            } else {
+                rel
+            };
+            telemetry.finish(
+                frames.len(),
+                atk as f32 * 1000.0,
+                release as f32 * 1000.0,
+                context.bpm,
+                delay,
+                key.is_some(),
+            );
         }
 
         if self_silent && key_silent && silent(frames) {
@@ -229,6 +275,20 @@ impl Processor for Compressor {
         self.makeup = Ramp::default();
         self.mix = Ramp::default();
         self.quiet = 0;
+        if let Some(telemetry) = &mut self.telemetry {
+            telemetry.reset();
+        }
+    }
+
+    fn enable_compressor_observation(&mut self) -> Option<CompressorObserver> {
+        let telemetry = self
+            .telemetry
+            .get_or_insert_with(|| Box::new(Telemetry::new(self.rate)));
+        Some(telemetry.observer().clone())
+    }
+
+    fn compressor_observer(&self) -> Option<&CompressorObserver> {
+        Some(self.telemetry.as_deref()?.observer())
     }
 
     fn parameter_count(&self) -> u32 {

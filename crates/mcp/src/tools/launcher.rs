@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Session wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::collections::{BTreeMap, HashSet};
+
+use ndms_session::{Command, ProjectSession, SessionNote, Stamp, TrackId};
+use ndms_transport::MeterMap;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{clip_at, index, items, number, session_error, track_at};
+
+const MAX_SCENES: usize = 4096;
+const MAX_SLOT_ROWS: usize = 16384;
+const MODES: [&str; 4] = ["trigger", "gate", "toggle", "repeat"];
+const FOLLOW: [&str; 10] = [
+    "none", "stop", "again", "previous", "next", "first", "last", "any", "other", "jump",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionSlotState {
+    Queued,
+    Playing,
+    Recording,
+    RecordPending,
+}
+
+impl SessionSlotState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Playing => "playing",
+            Self::Recording => "recording",
+            Self::RecordPending => "record pending",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SessionSlotView {
+    pub track: TrackId,
+    pub scene: usize,
+    pub state: SessionSlotState,
+    pub position_beats: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionRuntimeView {
+    pub stamp: Stamp,
+    pub position_beats: f64,
+    pub active_slots: Vec<SessionSlotView>,
+}
+
+impl SessionRuntimeView {
+    pub(crate) fn validate(&self) -> bool {
+        let mut slots = HashSet::new();
+        self.position_beats.is_finite()
+            && self.position_beats >= 0.0
+            && self.active_slots.len() <= MAX_SLOT_ROWS
+            && self.active_slots.iter().all(|entry| {
+                entry.scene < MAX_SCENES
+                    && (0.0..=1e8).contains(&entry.position_beats)
+                    && slots.insert((entry.track, entry.scene))
+            })
+    }
+}
+
+fn scene_count(manifest: &Value) -> Result<usize, String> {
+    let count = manifest["sceneCount"].as_u64().unwrap_or(8);
+    usize::try_from(count)
+        .ok()
+        .filter(|count| *count <= MAX_SCENES)
+        .ok_or_else(|| "Project Session exceeds the supported scene count".into())
+}
+
+fn scene_index(value: &Value) -> Option<usize> {
+    value.as_u64().and_then(|scene| usize::try_from(scene).ok())
+}
+
+fn row_at(track: &Value, scene: usize) -> Option<&Value> {
+    items(&track["sessionSlots"])
+        .iter()
+        .find(|slot| scene_index(&slot["scene"]) == Some(scene))
+}
+
+fn label(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn mode<const N: usize>(value: &Value, names: [&'static str; N], default: usize) -> &'static str {
+    names[scene_index(value).unwrap_or(default).min(N - 1)]
+}
+
+fn slot_row(track: TrackId, scene: usize, slot: &Value, state: Option<SessionSlotState>) -> Value {
+    let quant = slot["quant"].as_f64().filter(|quant| *quant >= 0.0);
+    let state = state.map(SessionSlotState::as_str).unwrap_or("filled");
+    json!({"trackId":track,"scene":scene,"state":state,"lengthBeats":number(&slot["lengthBeats"],4.0),
+        "name":label(&slot["name"]),"color":slot["color"].as_i64().unwrap_or(-1),
+        "launchMode":mode(&slot["launchMode"],MODES,0),"quantBeats":quant,
+        "legato":slot["legato"]==true,"loop":slot["loop"].as_bool().unwrap_or(true),
+        "velocityAmount":number(&slot["velocityAmount"],0.0),"followBeats":number(&slot["followBeats"],0.0),
+        "jumpScene":slot["jumpScene"].as_i64().unwrap_or(0),"followBypass":slot["followBypass"]==true,
+        "a":{"action":mode(&slot["followA"],FOLLOW,0),"chance":slot["chanceA"].as_u64().unwrap_or(100)},
+        "b":{"action":mode(&slot["followB"],FOLLOW,0),"chance":slot["chanceB"].as_u64().unwrap_or(0)}})
+}
+
+pub(crate) fn snapshot(
+    session: &ProjectSession,
+    runtime: &SessionRuntimeView,
+) -> Result<Value, String> {
+    if session.stamp() != runtime.stamp {
+        return Err("Session playback snapshot is stale".into());
+    }
+    let manifest = session.document().manifest();
+    let count = scene_count(manifest)?;
+    let settings = &manifest["session"];
+    let scene_data = items(&settings["scenes"])
+        .iter()
+        .filter_map(|scene| Some((scene_index(&scene["index"])?, scene)))
+        .collect::<BTreeMap<_, _>>();
+    let scenes = (0..count).map(|index| {
+        let scene=scene_data.get(&index).copied().unwrap_or(&Value::Null);
+        let signature=scene["sigNum"].as_u64().filter(|number|*number>0).zip(
+            scene["sigDen"].as_u64().filter(|number|*number>0))
+            .map(|(num,den)|format!("{num}/{den}"));
+        json!({"index":index,"name":label(&scene["name"]),"color":scene["color"].as_i64().unwrap_or(-1),
+            "tempo":scene["tempo"].as_f64().filter(|tempo|*tempo>0.0),"signature":signature,
+            "followNextAfterBeats":(scene["follow"]==true).then(|| number(&scene["followBeats"],32.0))})
+    }).collect::<Vec<_>>();
+    let tracks = items(&manifest["tracks"]);
+    let meter = MeterMap::from_manifest(manifest).map_err(|_| "Project meter is invalid")?;
+    let bar_beats = f64::from(
+        meter
+            .at_bar(meter.bar_at_beat(runtime.position_beats))
+            .marker
+            .numerator,
+    );
+    let mut playing = Vec::new();
+    let mut runtime_slots = BTreeMap::new();
+    for entry in &runtime.active_slots {
+        let Some(track) = session.track_index(entry.track) else {
+            return Err("Unknown track in Session playback data".into());
+        };
+        if entry.scene >= count || !matches!(tracks[track]["type"].as_u64().unwrap_or(0), 0 | 1) {
+            return Err("Invalid slot in Session playback data".into());
+        }
+        if entry.state == SessionSlotState::Playing {
+            playing.push(json!({"trackId":entry.track,"playingScene":entry.scene,
+                "positionBeats":(entry.position_beats*1000.0).round_ties_even()/1000.0}));
+        }
+        runtime_slots.insert((track, entry.scene), entry.state);
+    }
+    let mut filled = Vec::new();
+    let mut no_stop = Vec::new();
+    let mut prepared = Vec::new();
+    let mut landings = Vec::new();
+    for (index, track) in tracks.iter().enumerate() {
+        if !matches!(track["type"].as_u64().unwrap_or(0), 0 | 1) {
+            continue;
+        }
+        let Some(id) = session.track_id(index) else {
+            continue;
+        };
+        let mut slots = BTreeMap::new();
+        for slot in items(&track["sessionSlots"]) {
+            let Some(scene) = scene_index(&slot["scene"]).filter(|scene| *scene < count) else {
+                continue;
+            };
+            slots.insert(scene, slot);
+        }
+        for ((_, scene), state) in runtime_slots.range((index, 0)..(index, count)) {
+            if !slots.contains_key(scene)
+                && matches!(
+                    state,
+                    SessionSlotState::Recording | SessionSlotState::RecordPending
+                )
+            {
+                slots.insert(*scene, &Value::Null);
+            }
+        }
+        for (&scene, slot) in &slots {
+            filled.push(slot_row(
+                id,
+                scene,
+                slot,
+                runtime_slots.get(&(index, scene)).copied(),
+            ));
+        }
+        for scene in items(&track["sessionNoStop"])
+            .iter()
+            .filter_map(scene_index)
+        {
+            if scene < count && !slots.contains_key(&scene) {
+                no_stop.push(json!({"trackId":id,"scene":scene}));
+            }
+        }
+        for take in items(&track["sessionTakeLengths"]) {
+            let Some(scene) = scene_index(&take["scene"])
+                .filter(|scene| *scene < count && !slots.contains_key(scene))
+            else {
+                continue;
+            };
+            let bars = take["bars"].as_u64().unwrap_or(0);
+            let beats = take["beats"].as_u64().unwrap_or(0);
+            let (mode, resolved) = match take["mode"].as_u64() {
+                Some(1) => ("open", 0.0),
+                Some(2) => ("fixed", bars as f64 * bar_beats + beats as f64),
+                _ => continue,
+            };
+            prepared.push(json!({"trackId":id,"scene":scene,"mode":mode,"bars":bars,"beats":beats,"resolvedBeats":resolved}));
+        }
+        for landing in items(&track["sessionLandingRules"]) {
+            let Some(scene) = scene_index(&landing["scene"]).filter(|scene| *scene < count) else {
+                continue;
+            };
+            let action = match landing["action"].as_u64() {
+                Some(1) => "next_scene",
+                Some(2) => "scene",
+                _ => continue,
+            };
+            landings.push(json!({"trackId":id,"scene":scene,"action":action,
+                "targetScene":landing["targetScene"].as_u64().unwrap_or(0),"quantBeats":number(&landing["quantBeats"],-1.0)}));
+        }
+        if filled.len() + no_stop.len() + prepared.len() + landings.len() > MAX_SLOT_ROWS {
+            return Err("Session export exceeds the supported slot count".into());
+        }
+    }
+    Ok(
+        json!({"sceneCount":count,"launchQuantBeats":number(&settings["launchQuant"],4.0),
+        "followActions":settings["follow"].as_bool().unwrap_or(true),"recordLengthBeats":number(&settings["recordLength"],0.0),
+        "scenes":scenes,"filledSlots":filled,"playing":playing,"noStopButton":no_stop,"preparedSlots":prepared,"landingRules":landings}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Note {
+    pitch: u8,
+    start: f64,
+    length: f64,
+    velocity: f64,
+    #[serde(default)]
+    articulation: u32,
+}
+
+pub(super) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let (command, result) = match name {
+        "copy_session_slot" => (
+            Command::CopySessionSlot {
+                source_track: serde_json::from_value(args["srcTrackId"].clone())
+                    .map_err(|_| "Invalid source track id")?,
+                source_scene: index(args, "srcScene")?,
+                track: serde_json::from_value(args["dstTrackId"].clone())
+                    .map_err(|_| "Invalid destination track id")?,
+                scene: index(args, "dstScene")?,
+                move_slot: args["move"] == true,
+            },
+            json!(true),
+        ),
+        _ => {
+            let (track, node) = track_at(session, args)?;
+            let scene = index(args, "scene")?;
+            match name {
+                "add_session_midi_clip" => (
+                    Command::CreateSessionMidiClip {
+                        track,
+                        scene,
+                        length_beats: number(&args["lengthBeats"], 4.0),
+                    },
+                    Value::Null,
+                ),
+                "clear_session_slot" => (
+                    Command::ClearSessionSlot { track, scene },
+                    json!(row_at(node, scene).is_some()),
+                ),
+                "set_session_notes" => {
+                    let notes: Vec<Note> = serde_json::from_value(args["notes"].clone())
+                        .map_err(|_| "Invalid Session note fields")?;
+                    let notes = notes
+                        .into_iter()
+                        .map(|note| SessionNote {
+                            pitch: note.pitch,
+                            start: note.start,
+                            length: note.length,
+                            velocity: note.velocity,
+                            articulation: note.articulation,
+                        })
+                        .collect();
+                    (
+                        Command::ReplaceSessionNotes {
+                            track,
+                            scene,
+                            notes,
+                        },
+                        Value::Null,
+                    )
+                }
+                "set_session_slot_length" => (
+                    Command::SetSessionSlotLength {
+                        track,
+                        scene,
+                        length_beats: number(&args["lengthBeats"], f64::NAN),
+                    },
+                    Value::Null,
+                ),
+                "session_slot_to_arrangement" => {
+                    let slot = row_at(node, scene).ok_or("The Session slot is empty")?;
+                    let kind = if slot["audio"].is_null() {
+                        "midiClips"
+                    } else {
+                        "audioClips"
+                    };
+                    let clip_index = items(&node[kind]).len();
+                    (
+                        Command::SessionSlotToArrangement {
+                            track,
+                            scene,
+                            start_beat: number(&args["startBeat"], f64::NAN),
+                        },
+                        json!(clip_index),
+                    )
+                }
+                "arrangement_clip_to_session" => {
+                    let (kind, index, _) = clip_at(node, args)?;
+                    let clip = session.clip_id(track, kind, index).ok_or("Unknown clip")?;
+                    (
+                        Command::ArrangementClipToSession { clip, scene },
+                        json!(true),
+                    )
+                }
+                _ => return Err("Unknown Session clip edit".into()),
+            }
+        }
+    };
+    session.apply(stamp, &[command]).map_err(session_error)?;
+    Ok(result)
+}

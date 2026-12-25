@@ -618,6 +618,12 @@ fn rack_address_changes_only_the_selected_child_and_undoes() {
         );
         assert_eq!(invalid["result"]["isError"], true);
         assert_eq!(read(1)["parameters"][0]["value"], 6.0);
+        let inspected = client.tool(
+            "get_device_state",
+            json!({"device":address(1),"raw":true}),
+            None,
+        );
+        let inspected_stamp = recent(&inspected).clone();
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(read(0)["parameters"][0]["value"], 0.0);
         assert_eq!(read(1)["parameters"][0]["value"], 0.0);
@@ -636,6 +642,16 @@ fn rack_address_changes_only_the_selected_child_and_undoes() {
             )),
             2
         );
+        let stale = client.tool(
+            "set_device_params",
+            json!({
+                "device":address(1),"raw":[{"index":0,"value":12}]
+            }),
+            Some(&inspected_stamp),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        assert_eq!(read(1)["parameters"][0]["value"], 0.0);
+        assert_eq!(read(2)["parameters"][0]["value"], 0.0);
         let copied = result(&client.tool(
             "get_effect_rack",
             json!({"trackId":track,"deviceIndex":0}),
@@ -1088,4 +1104,353 @@ fn piano_fold_survives_the_next_arrangement_undo() {
             true
         );
     });
+}
+
+#[test]
+fn local_library_requires_approval_and_never_resolves_paths() {
+    use ndms_mcp::{ApprovedSample, ApprovedSampleCatalog, SampleKind, TempoSource, Timbre};
+
+    let sample = |id: &str, name: &str, kind, bpm, key: Option<&str>, timbre| ApprovedSample {
+        id: id.into(),
+        name: name.into(),
+        kind,
+        bpm,
+        key: key.map(str::to_owned),
+        duration_sec: 2.0,
+        bpm_source: TempoSource::Name,
+        timbre: Some(Timbre::from_values([timbre; 16]).unwrap()),
+    };
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library").unwrap()).unwrap();
+    let client = Client(server.local_addr());
+    let list = || client.request("tools/list", json!({}));
+    assert!(
+        !list()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "search_samples")
+    );
+    assert!(
+        ApprovedSampleCatalog::new(
+            vec![sample(
+                "../x",
+                "Invalid",
+                SampleKind::Loop,
+                120.0,
+                None,
+                0.0
+            )],
+            0
+        )
+        .is_err()
+    );
+    server
+        .set_sample_catalog(Some(
+            ApprovedSampleCatalog::new(
+                vec![
+                    sample(
+                        "reference",
+                        "Reference Loop",
+                        SampleKind::Loop,
+                        120.0,
+                        Some("C"),
+                        0.0,
+                    ),
+                    sample(
+                        "near",
+                        "Warm Loop",
+                        SampleKind::Loop,
+                        123.0,
+                        Some("Am"),
+                        0.05,
+                    ),
+                    sample(
+                        "far",
+                        "Bright Loop",
+                        SampleKind::Loop,
+                        124.0,
+                        Some("G"),
+                        3.0,
+                    ),
+                    sample("hit", "One Shot", SampleKind::OneShot, 0.0, Some("C"), 0.01),
+                ],
+                1,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    assert!(
+        list()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "search_samples")
+    );
+    let results = result(&client.tool(
+        "search_samples",
+        json!({"kind":"loop","key":"A minor","bpmMin":120,"bpmMax":123,"text":"loop"}),
+        None,
+    ));
+    assert_eq!(results["stillAnalysing"], 1);
+    let found: Vec<_> = results["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sample| sample["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(found, ["ndms-sample:near", "ndms-sample:reference"]);
+    assert_eq!(
+        result(&client.tool(
+            "get_sample_info",
+            json!({"path":"ndms-sample:reference"}),
+            None
+        ))["name"],
+        "Reference Loop"
+    );
+    assert_eq!(
+        client.tool("get_sample_info", json!({"path":"/private/test.wav"}), None)["result"]["isError"],
+        true
+    );
+    let similar = result(&client.tool(
+        "find_similar_samples",
+        json!({"path":"ndms-sample:reference","count":2}),
+        None,
+    ));
+    assert_eq!(similar[0]["path"], "ndms-sample:near");
+    assert_eq!(similar[1]["path"], "ndms-sample:far");
+    server.set_sample_catalog(None).unwrap();
+    assert_eq!(
+        client.tool("search_samples", json!({}), None)["error"]["code"],
+        -32602
+    );
+}
+
+#[test]
+fn session_slot_edits_are_atomic_and_runtime_snapshot_is_opt_in() {
+    use ndms_mcp::{SessionRuntimeView, SessionSlotState, SessionSlotView};
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Synthetic Session".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("session,arrangement").unwrap()).unwrap();
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(
+            client.tool("get_session", json!({}), None)["error"]["code"],
+            -32602
+        );
+        result(&client.tool(
+            "add_session_midi_clip",
+            json!({"trackId":track,"scene":0}),
+            None,
+        ));
+        result(&client.tool("set_session_notes",json!({"trackId":track,"scene":0,"notes":[{"pitch":60,"start":0,"length":1,"velocity":0.75}]}),None));
+        assert_eq!(client.tool("set_session_notes",json!({"trackId":track,"scene":0,"notes":[{"pitch":200,"start":0,"length":1,"velocity":0.75}]}),None)["result"]["isError"],true);
+        assert_eq!(
+            result(&client.tool(
+                "get_session_notes",
+                json!({"trackId":track,"scene":0}),
+                None
+            ))[0]["pitch"],
+            60
+        );
+        let copy = |scene, take| json!({"srcTrackId":track,"srcScene":0,"dstTrackId":track,"dstScene":scene,"move":take});
+        assert_eq!(
+            result(&client.tool("copy_session_slot", copy(1, false), None)),
+            true
+        );
+        assert_eq!(
+            client.tool("copy_session_slot", copy(1, true), None)["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            result(&client.tool(
+                "clear_session_slot",
+                json!({"trackId":track,"scene":1}),
+                None
+            )),
+            true
+        );
+        assert_eq!(
+            result(&client.tool("copy_session_slot", copy(2, true), None)),
+            true
+        );
+        assert_eq!(
+            result(&client.tool(
+                "get_session_notes",
+                json!({"trackId":track,"scene":0}),
+                None
+            )),
+            json!([])
+        );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(
+            result(&client.tool(
+                "get_session_notes",
+                json!({"trackId":track,"scene":0}),
+                None
+            ))[0]["pitch"],
+            60
+        );
+        assert_eq!(
+            result(&client.tool(
+                "get_session_notes",
+                json!({"trackId":track,"scene":2}),
+                None
+            )),
+            json!([])
+        );
+        result(&client.tool(
+            "add_midi_clip",
+            json!({"trackId":track,"startBeat":4,"lengthBeats":2}),
+            None,
+        ));
+        assert_eq!(
+            result(&client.tool(
+                "arrangement_clip_to_session",
+                json!({"trackId":track,"clipIndex":0,"scene":3}),
+                None
+            )),
+            true
+        );
+        result(&client.tool(
+            "set_session_slot_length",
+            json!({"trackId":track,"scene":3,"lengthBeats":3}),
+            None,
+        ));
+        assert_eq!(
+            result(&client.tool(
+                "session_slot_to_arrangement",
+                json!({"trackId":track,"scene":3,"startBeat":8}),
+                None
+            )),
+            1
+        );
+        let overview = result(&client.tool("get_overview", json!({}), None));
+        assert_eq!(overview["tracks"][0]["clips"][1]["startBeat"], 8.0);
+        assert_eq!(overview["tracks"][0]["clips"][1]["lengthBeats"], 3.0);
+    });
+    let stamp = session.stamp();
+    server
+        .set_session_runtime(Some(SessionRuntimeView {
+            stamp,
+            position_beats: 4.0,
+            active_slots: vec![SessionSlotView {
+                track,
+                scene: 0,
+                state: SessionSlotState::Playing,
+                position_beats: 1.25,
+            }],
+        }))
+        .unwrap();
+    owner(&mut server, &mut session, |client| {
+        let view = result(&client.tool("get_session", json!({}), None));
+        assert_eq!(view["sceneCount"], 8);
+        assert_eq!(
+            view["playing"],
+            json!([{"trackId":track,"playingScene":0,"positionBeats":1.25}])
+        );
+        assert_eq!(view["filledSlots"][0]["state"], "playing");
+        assert_eq!(view["filledSlots"][1]["lengthBeats"], 3.0);
+        result(&client.tool(
+            "set_session_notes",
+            json!({"trackId":track,"scene":0,"notes":[]}),
+            None,
+        ));
+        assert_eq!(
+            client.tool("get_session", json!({}), None)["result"]["isError"],
+            true
+        );
+    });
+}
+
+#[cfg(feature = "local-models")]
+#[test]
+fn model_inventory_is_hidden_until_local_owner_publishes_status() {
+    use ndms_mcp::{ApprovedModelInventory, AssetStatus};
+    let mut server = McpServer::start_with_toolsets(0, Toolsets::parse("ai").unwrap()).unwrap();
+    let client = Client(server.local_addr());
+    assert_eq!(
+        client.tool("list_ai_models", json!({}), None)["error"]["code"],
+        -32602
+    );
+    server
+        .set_model_inventory(Some(ApprovedModelInventory {
+            runtime: AssetStatus::Missing,
+            basic_pitch: AssetStatus::Missing,
+            ht_demucs: AssetStatus::Missing,
+        }))
+        .unwrap();
+    let inventory = result(&client.tool("list_ai_models", json!({}), None));
+    assert_eq!(inventory[0]["id"], "htdemucs");
+    assert_eq!(inventory[1]["id"], "basic-pitch");
+    assert_eq!(inventory[1]["installed"], false);
+    assert!(
+        inventory[0]["downloadMb"].as_f64().unwrap() > inventory[1]["downloadMb"].as_f64().unwrap()
+    );
+    assert_eq!(
+        client.tool("separate_stems", json!({"trackId":1,"clipIndex":0}), None)["error"]["code"],
+        -32602
+    );
+}
+
+#[test]
+fn explicitly_published_custom_source_is_bound_to_device_identity_and_revision() {
+    use ndms_mcp::{ApprovedDeviceSource, CustomDeviceStatus};
+    use ndms_session::DeviceKind;
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Custom fixture","devices":[{"builtinKind":28}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let stamp = session.stamp();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("scripting,arrangement").unwrap())
+            .unwrap();
+    let client = Client(server.local_addr());
+    let args = json!({"trackId":track,"deviceIndex":0});
+    assert_eq!(
+        client.tool("read_custom_device", args.clone(), None)["error"]["code"],
+        -32602
+    );
+    server
+        .set_device_sources(vec![ApprovedDeviceSource {
+            stamp,
+            device,
+            source: Some("export default device({kind: 'audio'});".into()),
+            draft: None,
+            state: CustomDeviceStatus::Untrusted,
+            params: vec![],
+        }])
+        .unwrap();
+    owner(&mut server, &mut session, |client| {
+        let read = result(&client.tool("read_custom_device", args.clone(), None));
+        assert_eq!(read["state"], "untrusted");
+        assert_eq!(read["draft"], Value::Null);
+        assert_eq!(read["source"], "export default device({kind: 'audio'});");
+        result(&client.tool(
+            "rename_track",
+            json!({"trackId":track,"name":"Revision changed"}),
+            None,
+        ));
+        assert_eq!(
+            client.tool("read_custom_device", args.clone(), None)["result"]["isError"],
+            true
+        );
+    });
+    server.set_device_sources(Vec::new()).unwrap();
+    assert_eq!(
+        client.tool("read_custom_device", args, None)["error"]["code"],
+        -32602
+    );
 }

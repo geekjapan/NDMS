@@ -6,6 +6,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
+ndms-custom = { path = "../custom" }
 ndms-racks = { path = "../racks" }
 ndms-plugins = { path = "../plugins" }
 ndms-effects = { path = "../effects" }
@@ -17,3 +18,7 @@ ndms-project = { path = "../project" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
+[dev-dependencies]
+ndms-storage = { path = "../storage" }
+tempfile = "3"

@@ -103,7 +103,8 @@ impl AssistantPanel {
         ui.label(theme::secondary("Search the manual included with NDMS."));
         let submit = ui
             .horizontal(|ui| {
-                let input = ui.add(
+                let input = crate::theme::text_edit(
+                    ui,
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("Search manual")
                         .char_limit(256)
@@ -360,7 +361,8 @@ impl Draft {
                     track["name"].as_str().unwrap_or_default().into(),
                 ) && let Some(name) = &mut self.name
                 {
-                    ui.add(
+                    crate::theme::text_edit(
+                        ui,
                         egui::TextEdit::singleline(name)
                             .hint_text("New track name")
                             .char_limit(96),

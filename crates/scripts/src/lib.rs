@@ -6,7 +6,9 @@ mod exchange;
 mod listeners;
 mod patch;
 mod process;
-pub use bundle::{BundleScript, BundleScriptKind, review_bundle_script};
+pub use bundle::{
+    BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,
+};
 pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 pub use exchange::{ImportedTool, read_nota_tool};
 pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
@@ -257,7 +259,7 @@ impl ScriptHost {
         review: &BundleScript,
         inspection: &ScriptInspection,
     ) -> Result<ListenerSession, ScriptError> {
-        review.verify(session.document())?;
+        review.verify_session(session)?;
         if inspection.stamp != session.stamp()
             || inspection.fingerprint != review.fingerprint()
             || inspection.listeners.is_empty()
@@ -291,7 +293,7 @@ impl ScriptHost {
     ) -> Result<ScriptRun, ScriptError> {
         let fingerprint = review.fingerprint();
         let approval = self.require_approval(fingerprint)?;
-        review.verify(session.document())?;
+        review.verify_session(session)?;
         let code = review.javascript()?.into_owned();
         self.prepare_run(
             session,
@@ -431,7 +433,7 @@ impl ScriptHost {
     ) -> Result<RunResult, ScriptError> {
         self.verify_staged(&staged, cancel)?;
         if let Some(review) = &staged.review {
-            review.verify(session.document())?;
+            review.verify_session(session)?;
         }
         let preview = session.preview(staged.stamp, &staged.commands)?;
         let cancelled = cancel.0.lock().unwrap();

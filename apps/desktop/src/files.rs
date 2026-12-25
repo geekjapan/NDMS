@@ -135,6 +135,24 @@ pub enum ExportMode {
 }
 
 impl ExportMode {
+    fn write_with<R: ndms_export::ExportRenderer>(
+        self,
+        document: &ProjectDocument,
+        target: &Path,
+        options: &ExportOptions,
+        cancel: &AtomicBool,
+        prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+    ) -> Result<ExportReport, ExportError> {
+        match self {
+            Self::Mix => {
+                ndms_export::export_mix_with_renderer(document, target, options, cancel, prepare)
+            }
+            Self::Stems => {
+                ndms_export::export_stems_with_renderer(document, target, options, cancel, prepare)
+            }
+        }
+    }
+
     pub fn write(
         self,
         document: &ProjectDocument,
@@ -180,34 +198,33 @@ impl ExportJob {
         std::thread::Builder::new()
             .name("ndms-export".into())
             .spawn(move || {
-                let result = match hosted.filter(crate::playback::HostedPlan::is_active) {
-                    None => mode.write(&document, &destination, &options, &worker_cancel),
-                    #[cfg(unix)]
-                    Some(plan) => {
-                        let prepare = |document: &ProjectDocument, rate| {
-                            plan.prepare_offline(document, rate, &worker_cancel)
-                        };
-                        match mode {
-                            ExportMode::Mix => ndms_export::export_mix_with_renderer(
+                let result = match hosted {
+                    Some(plan) if !plan.is_active() && plan.has_custom() => mode.write_with(
+                        &document,
+                        &destination,
+                        &options,
+                        &worker_cancel,
+                        |doc, rate| plan.prepare_custom_offline(doc, rate),
+                    ),
+                    Some(plan) if plan.is_active() => {
+                        #[cfg(unix)]
+                        {
+                            mode.write_with(
                                 &document,
                                 &destination,
                                 &options,
                                 &worker_cancel,
-                                prepare,
-                            ),
-                            ExportMode::Stems => ndms_export::export_stems_with_renderer(
-                                &document,
-                                &destination,
-                                &options,
-                                &worker_cancel,
-                                prepare,
-                            ),
+                                |doc, rate| plan.prepare_offline(doc, rate, &worker_cancel),
+                            )
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            Err(ExportError::Invalid(
+                                "Hosted plug-in export is unavailable on this platform.",
+                            ))
                         }
                     }
-                    #[cfg(not(unix))]
-                    Some(_) => Err(ExportError::Invalid(
-                        "Audio Unit export is available on macOS.",
-                    )),
+                    _ => mode.write(&document, &destination, &options, &worker_cancel),
                 };
                 let _ = sender.send(result);
                 ctx.request_repaint();

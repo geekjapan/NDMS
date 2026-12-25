@@ -135,3 +135,47 @@ fn custom_midi_and_instrument_render_in_normal_arrangement() {
     disabled.process(&mut plain);
     assert_eq!(plain, [[0.0; 2]; 128]);
 }
+
+#[test]
+fn approved_custom_instrument_leaf_exposes_normalized_cv_input() {
+    let bytes = ndms_custom::compiler::compile(
+        r#"
+        export default device({
+            kind:"instrument", voices: 2,
+            params: { gain: percent(50) },
+            voice: { process() { return [gain, -gain]; } }
+        });
+        "#,
+    )
+    .unwrap();
+    let mut programs = CustomPrograms::default();
+    let _grant = grant(&mut programs, 1, &bytes);
+    let mut manifest = json!({
+        "formatVersion":39,
+        "tracks":[{
+            "type":1,
+            "instrument":reference("kind",20,1,&bytes),
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                {"pitch":60,"start":0,"length":0.5}
+            ]}],
+            "modulators":[{"id":0,"kind":4,"depth":0.25}],
+            "cvLinks":[{"source":0,"targetKind":1,"device":-1,"param":0}]
+        }]
+    });
+    let doc = ProjectDocument::new()
+        .with_manifest(manifest.clone())
+        .unwrap();
+    let mut renderer = Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap();
+    let mut tap = [[0.0; 2]; 8];
+    renderer
+        .process_track_tap(&mut [[0.0; 2]; 8], 0, &mut tap)
+        .unwrap();
+    assert_eq!(tap, [[0.25, -0.25]; 8]);
+
+    manifest["tracks"][0]["cvLinks"][0]["param"] = json!(9);
+    let invalid = doc.with_manifest(manifest).unwrap();
+    assert!(matches!(
+        Renderer::prepare_with_custom(&invalid, RATE, &programs),
+        Err(ndms_engine::RenderError::InvalidSetting(reason)) if reason.contains("Custom instrument CV")
+    ));
+}

@@ -168,7 +168,8 @@ impl Downloads {
                     Catalog::load(Source::file(&path)?, cancel).map(Outcome::Catalog)
                 });
             }
-            ui.add(
+            crate::theme::text_edit(
+                ui,
                 egui::TextEdit::singleline(&mut self.source_input)
                     .hint_text("http://127.0.0.1:PORT/index.json")
                     .char_limit(1024)
@@ -200,7 +201,8 @@ impl Downloads {
             ));
         }
         ui.horizontal(|ui| {
-            ui.add(
+            crate::theme::text_edit(
+                ui,
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Search packages")
                     .char_limit(256),
@@ -439,7 +441,10 @@ impl Downloads {
                     }
                 });
             ui.label(format!("Type {confirm} to continue."));
-            ui.add(egui::TextEdit::singleline(&mut self.typed).char_limit(32));
+            crate::theme::text_edit(
+                ui,
+                egui::TextEdit::singleline(&mut self.typed).char_limit(32),
+            );
             ui.horizontal(|ui| {
                 let run = ui
                     .add_enabled(

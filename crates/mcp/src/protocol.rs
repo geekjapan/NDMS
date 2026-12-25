@@ -3,6 +3,7 @@
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::{Value, json};
 
+use crate::local_catalog::LocalCatalogs;
 use crate::tools::{self, Access, Tool};
 use crate::user_tool::Publications;
 use crate::{Toolsets, TransportCommand, TransportView};
@@ -15,6 +16,11 @@ pub(crate) enum Dispatch {
     Notify,
     Reply(Value),
     Reference {
+        id: Value,
+        name: &'static str,
+        arguments: Value,
+    },
+    LocalCatalog {
         id: Value,
         name: &'static str,
         arguments: Value,
@@ -55,6 +61,7 @@ pub(crate) fn dispatch(
     toolsets: &Toolsets,
     publications: &Publications,
     transport_allowed: bool,
+    catalogs: &LocalCatalogs,
 ) -> Dispatch {
     let request: Value = match serde_json::from_slice(body) {
         Ok(request) => request,
@@ -77,8 +84,14 @@ pub(crate) fn dispatch(
         return invalid("params must be an object");
     }
     let available = || {
-        tools::catalog(toolsets)
-            .filter(|tool| tool.access != Access::Transport || transport_allowed)
+        tools::catalog(toolsets).filter(|tool| match tool.access {
+            Access::Transport => transport_allowed,
+            Access::Samples => catalogs.samples.is_some(),
+            Access::Models => catalogs.models_visible(),
+            Access::SessionView => catalogs.session.is_some(),
+            Access::DspSource => !catalogs.dsp_sources.is_empty(),
+            _ => true,
+        })
     };
     let result = match method {
         "initialize" => {
@@ -164,6 +177,13 @@ pub(crate) fn dispatch(
             if let Err(message) = tool.validate(&arguments) {
                 return Dispatch::Reply(success(id, tool_result(Err(message), None)));
             }
+            if matches!(tool.access, Access::Samples | Access::Models) {
+                return Dispatch::LocalCatalog {
+                    id,
+                    name: tool.name,
+                    arguments,
+                };
+            }
             if tool.access == Access::Reference {
                 return Dispatch::Reference {
                     id,
@@ -190,6 +210,7 @@ impl Call {
         session: &mut ProjectSession,
         transport: &mut TransportView,
         observed: Option<Stamp>,
+        published: &LocalCatalogs,
         mut owner: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
     ) -> Value {
         let Target::Builtin(tool) = self.target else {
@@ -211,6 +232,14 @@ impl Call {
                 }
                 None => Err("Project owner has not published a revision yet.".into()),
             },
+            Access::DspSource => {
+                tools::dsp_source::read(&self.arguments, session, &published.dsp_sources)
+            }
+            Access::SessionView => published
+                .session
+                .as_deref()
+                .ok_or_else(|| "No approved Session playback view".into())
+                .and_then(|view| tools::launcher::snapshot(session, view)),
             Access::Transport => {
                 if self.expected.or(observed) != Some(session.stamp()) {
                     Err("Stale project generation or revision. Read get_overview and retry.".into())
@@ -221,7 +250,9 @@ impl Call {
                     })
                 }
             }
-            Access::Reference => unreachable!("reference tools dispatch without a project"),
+            Access::Reference | Access::Samples | Access::Models => {
+                unreachable!("read-only catalogs dispatch without a project")
+            }
         };
         tool_response(self.id, result, Some(session.stamp()))
     }

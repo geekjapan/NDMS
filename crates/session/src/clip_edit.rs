@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_media::Audio;
+use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
@@ -71,7 +72,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             length_frames,
         } => {
             let pos = position(edit, *clip, ClipKind::Audio)?;
-            let geometry = audio_geometry(edit, pos)?;
+            let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
             let clip = edit.clip_mut(pos)?;
             ensure_source_geometry_editable(clip)?;
             check_region(*source_offset_frames, *length_frames, geometry.frames)?;
@@ -83,7 +84,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Audio)?;
             let geometry = warp
                 .as_ref()
-                .map(|_| audio_geometry(edit, pos))
+                .map(|_| audio_geometry(&edit.document, edit.clip(pos)))
                 .transpose()?;
             set_warp(
                 edit.clip_mut(pos)?,
@@ -248,16 +249,19 @@ fn set_loop(
     Ok(())
 }
 
-struct AudioGeometry {
-    frames: u64,
-    sample_rate: u32,
+pub(crate) struct AudioGeometry {
+    pub(crate) frames: u64,
+    pub(crate) sample_rate: u32,
 }
 
-fn audio_geometry(edit: &Candidate<'_>, pos: ClipPosition) -> Result<AudioGeometry, SessionError> {
-    let sample = edit.clip(pos)["sample"]
+pub(crate) fn audio_geometry(
+    document: &ProjectDocument,
+    clip: &Value,
+) -> Result<AudioGeometry, SessionError> {
+    let sample = clip["sample"]
         .as_str()
         .ok_or(SessionError::MalformedField("sample"))?;
-    let path = edit.document.resolve_sample(sample)?;
+    let path = document.resolve_sample(sample)?;
     let audio = Audio::read(&path)?;
     if audio.frames.is_empty() {
         return Err(SessionError::InvalidEdit("audio file contains no frames"));
@@ -298,7 +302,7 @@ fn ensure_source_geometry_editable(clip: &Value) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn check_region(offset: f64, length: u64, available: u64) -> Result<(), SessionError> {
+pub(crate) fn check_region(offset: f64, length: u64, available: u64) -> Result<(), SessionError> {
     if !offset.is_finite()
         || offset < 0.
         || offset >= available as f64
@@ -328,7 +332,7 @@ fn split(edit: &mut Candidate<'_>, id: ClipId, split_frame: u64) -> Result<(), S
             "reverse the clip back before splitting",
         ));
     }
-    let geometry = audio_geometry(edit, pos)?;
+    let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
     let offset = original["sourceOffsetFrames"].as_f64().unwrap_or(0.);
     let length = original["lengthFrames"].as_u64().unwrap_or(0);
     check_region(offset, length, geometry.frames)?;

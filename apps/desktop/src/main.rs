@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod analysis;
 mod arrangement;
 mod browser;
 mod connections;
+mod custom_devices;
 mod devices_editor;
 mod downloads;
 mod editor;
@@ -308,6 +310,8 @@ struct Desktop {
     assistant_visible: bool,
     browser: browser::BrowserState,
     browser_visible: bool,
+    analysis: analysis::AnalysisPanel,
+    analysis_visible: bool,
     downloads: downloads::Downloads,
     downloads_visible: bool,
     editor_visible: bool,
@@ -393,6 +397,8 @@ impl Desktop {
             browser_visible: false,
             downloads: downloads::Downloads::new(state_root.as_deref()),
             downloads_visible: false,
+            analysis: analysis::AnalysisPanel::default(),
+            analysis_visible: false,
             editor_visible: false,
             view: View::Arrangement,
             studio: studio::StudioState::default(),
@@ -482,6 +488,9 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         {
             self.pending_binary = None;
+        }
+        if let Some(export) = &self.export {
+            export.cancel();
         }
         self.playback.replace_project();
         self.browser.cancel_or_reset();
@@ -840,7 +849,7 @@ impl Desktop {
         let published = self.scripts.mcp_publication();
         #[cfg(target_os = "macos")]
         if let Err(error) = self.mcp.scripts.sync(server, published, &workspace.session) {
-            self.scripts.clear_mcp_publication();
+            self.scripts.revoke_review();
             self.mcp.error = Some(error);
         }
         if self.modal.is_none() && !self.recording.capturing() && self.after_export.is_none() {
@@ -1064,14 +1073,16 @@ impl Desktop {
                 let Some(workspace) = &mut self.workspace else {
                     return;
                 };
-                match workspace.arrangement.clipboard_action(
+                match workspace.arrangement.clipboard_commands(
                     &workspace.session,
                     &workspace.song,
                     self.playback.beat,
                     action,
                 ) {
-                    Ok(Some(command)) => self.dispatch(Action::Commands(vec![command]), ctx),
-                    Ok(None) => self.status(self.settings.current.language.text("Clip copied")),
+                    Ok(commands) if commands.is_empty() => {
+                        self.status(self.settings.current.language.text("Clip copied"))
+                    }
+                    Ok(commands) => self.dispatch(Action::Commands(commands), ctx),
                     Err(error) => self.status(error),
                 }
             }
@@ -1099,8 +1110,10 @@ impl Desktop {
             Action::OpenScripts => self.scripts_visible = true,
             #[cfg(target_os = "macos")]
             Action::Script(action) => {
-                if let Some(workspace) = &self.workspace {
-                    self.scripts.dispatch(action, &workspace.session, ctx);
+                if let Some(workspace) = &mut self.workspace
+                    && self.scripts.dispatch(action, &mut workspace.session, ctx)
+                {
+                    self.revision_changed(ctx);
                 }
             }
             Action::PlayStop => {
@@ -1482,6 +1495,17 @@ impl eframe::App for Desktop {
         self.tick(ctx);
         if !self.recording.capturing() && !self.exit_approved {
             let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+            if let Some(action) = self.device_editor.poll_custom_action() {
+                let result = session
+                    .ok_or_else(|| "This project has been closed.".to_owned())
+                    .and_then(|session| self.playback.apply_custom_action(session, action));
+                if matches!(result, Ok(Some(custom_devices::Notice::Revoked(_))))
+                    && let Some(export) = &self.export
+                {
+                    export.cancel();
+                }
+                self.device_editor.receive_custom_notice(result);
+            }
             if let Some(command) = self.device_editor.poll_plugin(ctx, session) {
                 deferred.push(Action::Commands(vec![command]));
             }

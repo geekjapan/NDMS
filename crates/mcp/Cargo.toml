@@ -5,10 +5,14 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
+[features]
+local-models = ["ndms-analysis/onnx"]
+
 [dependencies]
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+ndms-analysis = { path = "../analysis" }
 ndms-assistant = { path = "../assistant" }
 ndms-custom = { path = "../custom" }
 ndms-effects = { path = "../effects" }

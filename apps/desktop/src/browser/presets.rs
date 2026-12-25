@@ -175,7 +175,8 @@ impl PresetState {
             .find(|device| Some(device.id) == self.target);
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            ui.add(
+            crate::theme::text_edit(
+                ui,
                 egui::TextEdit::singleline(&mut self.name)
                     .hint_text("Preset name")
                     .char_limit(80)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use ndms_midi::{MidiEvent, MidiEventKind};
 pub use ndms_midi::{MidiEvent as MidiWireEvent, MidiEventKind as LiveMidiKind};
@@ -77,9 +77,85 @@ impl ControllerReceipts {
     }
 }
 
+/// Shared post-effect MIDI pitches published by an instrument track's renderer.
+pub struct SoundingNotes {
+    tracks: Vec<[AtomicU64; 2]>,
+}
+
+impl SoundingNotes {
+    pub fn get(&self, track: usize) -> Option<[u64; 2]> {
+        Some(
+            self.tracks
+                .get(track)?
+                .each_ref()
+                .map(|word| word.load(Relaxed)),
+        )
+    }
+}
+
+struct SoundingTrack {
+    counts: [u16; 128],
+    bits: [u64; 2],
+}
+
+impl Default for SoundingTrack {
+    fn default() -> Self {
+        Self {
+            counts: [0; 128],
+            bits: [0; 2],
+        }
+    }
+}
+
+impl SoundingTrack {
+    fn observe(&mut self, events: &[MidiEvent], shared: &[AtomicU64; 2]) {
+        let previous = self.bits;
+        for event in events {
+            let (pitch, down) = match event.kind {
+                MidiEventKind::NoteOn {
+                    pitch, velocity, ..
+                } => (pitch, velocity > 0),
+                MidiEventKind::NoteOff { pitch, .. } => (pitch, false),
+                MidiEventKind::AllNotesOff => {
+                    self.counts.fill(0);
+                    self.bits = [0; 2];
+                    continue;
+                }
+                _ => continue,
+            };
+            let pitch = usize::from(pitch);
+            let Some(count) = self.counts.get_mut(pitch) else {
+                continue;
+            };
+            if down {
+                *count = count.saturating_add(1);
+            } else {
+                *count = count.saturating_sub(1);
+            }
+            let mask = 1 << (pitch % 64);
+            if *count == 0 {
+                self.bits[pitch / 64] &= !mask;
+            } else {
+                self.bits[pitch / 64] |= mask;
+            }
+        }
+        for (index, word) in shared.iter().enumerate() {
+            if self.bits[index] != previous[index] {
+                word.store(self.bits[index], Relaxed);
+            }
+        }
+    }
+}
+
+struct SoundingObserver {
+    state: Vec<SoundingTrack>,
+    shared: Arc<SoundingNotes>,
+}
+
 pub(crate) struct LiveMidi {
     pending: Vec<LiveMidiEvent>,
     receipts: Arc<ControllerReceipts>,
+    sounding: Option<SoundingObserver>,
     block_start: u64,
     pub(crate) preview: bool,
     preview_frame: Option<u64>,
@@ -102,6 +178,7 @@ impl LiveMidi {
         Ok(Self {
             pending,
             receipts: Arc::new(ControllerReceipts { values }),
+            sounding: None,
             block_start: 0,
             preview: false,
             preview_frame: None,
@@ -127,6 +204,14 @@ impl LiveMidi {
         self.pending.clear();
         self.preview_frame = None;
         self.engaged = false;
+        if let Some(sounding) = &mut self.sounding {
+            for (track, bits) in sounding.state.iter_mut().zip(&sounding.shared.tracks) {
+                *track = SoundingTrack::default();
+                for word in bits {
+                    word.store(0, Relaxed);
+                }
+            }
+        }
         for values in &self.receipts.values {
             for value in values {
                 value.store(f32::NAN.to_bits(), Relaxed);
@@ -155,7 +240,10 @@ impl LiveMidi {
         true
     }
 
-    pub(crate) fn observe(&self, track: usize, events: &[MidiEvent]) {
+    pub(crate) fn observe(&mut self, track: usize, events: &[MidiEvent]) {
+        if let Some(sounding) = &mut self.sounding {
+            sounding.state[track].observe(events, &sounding.shared.tracks[track]);
+        }
         let mut pending = self.pending.iter().filter(|item| item.event.track == track);
         for event in events {
             let (controller, value) = match event.kind {
@@ -191,6 +279,44 @@ impl LiveMidi {
 }
 
 impl Renderer {
+    /// Opt into post-effect MIDI readback before moving the renderer into a callback.
+    pub fn observe_sounding_notes(&mut self) -> Result<Option<Arc<SoundingNotes>>, RenderError> {
+        let Some(midi) = &mut self.midi else {
+            return Ok(None);
+        };
+        let live = &mut midi.live;
+        if let Some(observer) = &live.sounding {
+            return Ok(Some(Arc::clone(&observer.shared)));
+        }
+        let tracks = live.receipts.values.len();
+        let mut state = Vec::new();
+        let mut shared = Vec::new();
+        state
+            .try_reserve_exact(tracks)
+            .map_err(RenderError::MidiAllocation)?;
+        shared
+            .try_reserve_exact(tracks)
+            .map_err(RenderError::MidiAllocation)?;
+        state.resize_with(tracks, SoundingTrack::default);
+        shared.resize_with(tracks, Default::default);
+        let shared = Arc::new(SoundingNotes { tracks: shared });
+        live.sounding = Some(SoundingObserver {
+            state,
+            shared: Arc::clone(&shared),
+        });
+        Ok(Some(shared))
+    }
+
+    pub fn sounding_notes(&self, track: usize) -> Option<[u64; 2]> {
+        self.midi
+            .as_ref()?
+            .live
+            .sounding
+            .as_ref()?
+            .shared
+            .get(track)
+    }
+
     /// Stage one atomic broadcast batch for the first sample of the next nonempty block.
     pub fn queue_live_midi(&mut self, events: &[LiveMidiEvent]) -> Result<(), LiveMidiError> {
         if events.is_empty() {

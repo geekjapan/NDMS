@@ -11,7 +11,7 @@ use ndms_plugins::{
 use ndms_project::ProjectDocument;
 use thiserror::Error;
 
-use crate::{RenderError, Renderer};
+use crate::{RenderError, Renderer, custom::CustomPrograms};
 
 const MAX_HOSTED_LATENCY: usize = 1_048_576;
 
@@ -155,9 +155,19 @@ impl HostedOfflineRenderer {
         rate: u32,
         inserts: Vec<PreparedOfflineHostedInsert>,
     ) -> Result<Self, RenderError> {
+        Self::prepare_with_custom(document, rate, inserts, &CustomPrograms::default())
+    }
+
+    /// Assemble an offline graph from independent synchronous hosts and approved programs.
+    pub fn prepare_with_custom(
+        document: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedOfflineHostedInsert>,
+        custom: &CustomPrograms,
+    ) -> Result<Self, RenderError> {
         let hosted = HostedInserts::bind_offline(document, rate, inserts)?;
         Ok(Self {
-            renderer: Renderer::prepare_hosted(document, rate, hosted)?,
+            renderer: Renderer::prepare_hosted(document, rate, hosted, &custom.for_offline())?,
             failed: false,
         })
     }

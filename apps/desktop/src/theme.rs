@@ -226,3 +226,63 @@ pub fn apply(ctx: &egui::Context, classic: bool) {
     }
     ctx.set_style(style);
 }
+
+// AccessKit presses can arrive without a pointer position. egui otherwise misses text focus.
+pub(crate) fn text_edit(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+    let response = ui.add(edit);
+    if response.enabled()
+        && ui.input(|input| {
+            input.has_accesskit_action_request(response.id, egui::accesskit::Action::Click)
+        })
+    {
+        response.request_focus();
+    }
+    response
+}
+
+#[cfg(test)]
+mod accessibility_tests {
+    use super::*;
+    use egui::{
+        Event, RawInput,
+        accesskit::{Action, ActionRequest},
+    };
+
+    #[test]
+    fn accessible_press_focuses_only_enabled_editors_without_a_pointer() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let id = egui::Id::new("search");
+        let press = || {
+            Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target: id.value().into(),
+                data: None,
+            })
+        };
+        let mut value = String::new();
+        let mut frame = |events: Vec<Event>, enabled| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            text_edit(ui, egui::TextEdit::singleline(&mut value).id(id));
+                        });
+                    });
+                },
+            );
+        };
+        frame(vec![], false);
+        frame(vec![press()], false);
+        assert!(!ctx.memory(|m| m.has_focus(id)));
+        frame(vec![], true);
+        frame(vec![press()], true);
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        frame(vec![Event::Text("検索".into())], true);
+        assert_eq!(value, "検索");
+    }
+}

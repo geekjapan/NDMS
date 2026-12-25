@@ -4,6 +4,8 @@
 
 mod auto_pan;
 mod color;
+#[path = "dynamics/compressor/observer.rs"]
+mod compressor_observer;
 mod delay;
 mod dynamics;
 mod eq;
@@ -17,6 +19,7 @@ mod utility;
 use serde_json::Value;
 use thiserror::Error;
 
+pub use compressor_observer::{COMPRESSOR_SCOPE_CAPACITY, CompressorObserver};
 pub use metadata::{ParameterInfo, builtin_accepts_sidechain, builtin_parameters};
 
 pub type Frame = [f32; 2];
@@ -104,6 +107,14 @@ pub trait Processor: Send {
 
     fn device_action(&mut self, _id: u32, _index: i32, _value: f32) -> bool {
         false
+    }
+
+    fn enable_compressor_observation(&mut self) -> Option<CompressorObserver> {
+        None
+    }
+
+    fn compressor_observer(&self) -> Option<&CompressorObserver> {
+        None
     }
 
     /// Capture device binary state off the audio thread.
@@ -351,6 +362,17 @@ impl Effect {
                 .processor
                 .as_deref_mut()
                 .is_some_and(|processor| processor.device_action(id, index, value))
+    }
+
+    /// Enable compressor meter collection on the control thread.
+    pub fn enable_compressor_observation(&mut self) -> Option<CompressorObserver> {
+        self.processor
+            .as_deref_mut()?
+            .enable_compressor_observation()
+    }
+
+    pub fn compressor_observer(&self) -> Option<&CompressorObserver> {
+        self.processor.as_deref()?.compressor_observer()
     }
 
     pub fn save_state(&self) -> Option<Vec<u8>> {

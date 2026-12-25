@@ -98,7 +98,9 @@ fn save_as_with(
     if !document.root().as_os_str().is_empty() {
         stage.copy_bundle(document.root())?;
         let source = ProjectDocument::open(stage.path())?;
-        preservation::validate(source.manifest(), &manifest, stage.path())?;
+        let mut original = source.manifest().clone();
+        assets::apply_script_removals(document, &stage, &mut original, &manifest)?;
+        preservation::validate(&original, &manifest, stage.path())?;
         let uid = uid_of(source.manifest())?;
         if uid.is_some() && uid != edited_uid {
             return Err(SaveError::Uid("the source UID changed".into()));

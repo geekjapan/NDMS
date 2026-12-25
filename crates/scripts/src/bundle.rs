@@ -3,6 +3,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use ndms_project::ProjectDocument;
+use ndms_session::ProjectSession;
 
 use crate::{Fingerprint, ScriptError};
 
@@ -21,12 +22,13 @@ impl BundleScriptKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct BundleScript {
     index: usize,
     root: PathBuf,
+    generation: Option<u64>,
+    entry: serde_json::Value,
     reference: String,
-    id: Option<String>,
     name: String,
     enabled: bool,
     kind: BundleScriptKind,
@@ -70,16 +72,29 @@ impl BundleScript {
 
     /// Check that the manifest selection is enabled and the byte-for-byte source is unchanged.
     pub fn verify(&self, document: &ProjectDocument) -> Result<(), ScriptError> {
+        self.verify_current(document, None)
+    }
+
+    /// Check exact bytes and metadata in the originating session generation.
+    pub fn verify_session(&self, session: &ProjectSession) -> Result<(), ScriptError> {
+        self.verify_current(session.document(), Some(session.stamp().generation))
+    }
+
+    fn verify_current(
+        &self,
+        document: &ProjectDocument,
+        generation: Option<u64>,
+    ) -> Result<(), ScriptError> {
+        if self.generation.is_some() && self.generation != generation {
+            return Err(ScriptError::Input(
+                "review belongs to another project session",
+            ));
+        }
         if document.root() != self.root {
             return Err(ScriptError::Input("review belongs to another bundle"));
         }
-        let current = review_bundle_script(document, self.index)?;
-        if current.id != self.id
-            || current.reference != self.reference
-            || current.name != self.name
-            || current.kind != self.kind
-            || current.source != self.source
-        {
+        let current = read_bundle_script(document, self.index, self.generation)?;
+        if current != *self {
             return Err(ScriptError::Input("bundle script changed after review"));
         }
         if !current.enabled {
@@ -89,10 +104,33 @@ impl BundleScript {
     }
 }
 
-/// Open the manifest's selected source as inert, bounded UTF-8 text.
+/// Open saved bundle source as inert, bounded UTF-8 text.
+///
+/// Use [review_session_script] for an edited or unsaved project.
 pub fn review_bundle_script(
     document: &ProjectDocument,
     index: usize,
+) -> Result<BundleScript, ScriptError> {
+    read_bundle_script(document, index, None)
+}
+
+/// Open inert source, including staged content in a project that has never been saved.
+pub fn review_session_script(
+    session: &ProjectSession,
+    index: usize,
+) -> Result<BundleScript, ScriptError> {
+    read_bundle_script(session.document(), index, Some(session.stamp().generation))
+}
+
+/// Allocate a canonical Nota identifier for a newly authored script.
+pub fn new_script_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn read_bundle_script(
+    document: &ProjectDocument,
+    index: usize,
+    generation: Option<u64>,
 ) -> Result<BundleScript, ScriptError> {
     let entry = document.manifest()["scripting"]["items"]
         .get(index)
@@ -120,21 +158,28 @@ pub fn review_bundle_script(
         return Err(ScriptError::Input("invalid bundle script reference"));
     }
     let root = document.root();
-    if !root.is_absolute() {
-        return Err(ScriptError::Input(
-            "bundle script has no saved project root",
-        ));
-    }
-    let source = read_source(root, Path::new(reference))?;
+    let source = if let Some(path) = document.staged_script_sidecar(reference) {
+        if generation.is_none() {
+            return Err(ScriptError::Input(
+                "staged script review requires a project session",
+            ));
+        }
+        read_source(path)?
+    } else {
+        if !root.is_absolute() {
+            return Err(ScriptError::Input(
+                "bundle script has no saved project root",
+            ));
+        }
+        read_source(&root.join(reference))?
+    };
     Ok(BundleScript {
         index,
         root: root.to_owned(),
+        generation,
+        entry: serde_json::Value::Object(entry.clone()),
         fingerprint: Fingerprint::of(&source)?,
         reference: reference.into(),
-        id: entry
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
         name: entry
             .get("name")
             .and_then(serde_json::Value::as_str)
@@ -148,7 +193,7 @@ pub fn review_bundle_script(
 }
 
 #[cfg(unix)]
-fn read_source(root: &Path, path: &Path) -> Result<String, ScriptError> {
+fn read_source(path: &Path) -> Result<String, ScriptError> {
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::fs::File;
     use std::io;
@@ -156,8 +201,7 @@ fn read_source(root: &Path, path: &Path) -> Result<String, ScriptError> {
     let read = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let directory = read | OFlags::DIRECTORY;
     let mut fd = open("/", directory, Mode::empty()).map_err(io::Error::from)?;
-    let full_path = root.join(path);
-    let mut components = full_path.components().peekable();
+    let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         if let Component::Normal(name) = component {
             let flags = if components.peek().is_some() {
@@ -177,7 +221,7 @@ fn read_source(root: &Path, path: &Path) -> Result<String, ScriptError> {
 }
 
 #[cfg(not(unix))]
-fn read_source(_: &Path, _: &Path) -> Result<String, ScriptError> {
+fn read_source(_: &Path) -> Result<String, ScriptError> {
     Err(ScriptError::Input(
         "safe bundle script reads are unavailable on this platform",
     ))

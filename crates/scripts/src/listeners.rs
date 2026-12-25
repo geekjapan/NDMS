@@ -202,7 +202,7 @@ impl ListenerSession {
         {
             return Err(ScriptError::Input("result belongs to another listener"));
         }
-        self.review.verify(session.document())?;
+        self.review.verify_session(session)?;
         host.verify_staged(&staged, &self.cancel)?;
         match staged.stop_mode {
             Some(StopMode::Restore) => {

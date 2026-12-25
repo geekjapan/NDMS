@@ -10,7 +10,7 @@ use serde_json::json;
 use super::*;
 use crate::mcp_scripts::McpScripts;
 
-fn http(endpoint: SocketAddr, request: Value) -> Value {
+pub(super) fn http(endpoint: SocketAddr, request: Value) -> Value {
     let body = request.to_string();
     let mut stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).unwrap();
     stream
@@ -66,7 +66,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
                 stamp: session.stamp(),
                 intent,
             },
-            &session,
+            &mut session,
             &ctx,
         );
     }
@@ -98,7 +98,7 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
             stamp: session.stamp(),
             intent: Intent::Publish,
         },
-        &session,
+        &mut session,
         &ctx,
     );
     let mut scripts = McpScripts::default();
@@ -139,4 +139,11 @@ fn explicit_mcp_publication_runs_the_sandbox_and_applies_one_undo_step() {
             .is_err()
     );
     assert!(!read_tools());
+    let publication = panel.mcp_publication().unwrap();
+    panel.revoke_review();
+    assert!(
+        !publication
+            .host
+            .is_approved(publication.bundle.fingerprint())
+    );
 }

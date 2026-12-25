@@ -9,8 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ndms_custom::{Approval, Program, ProgramDigest};
 use ndms_engine::{
-    HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert, Renderer,
+    HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
+    RenderError, Renderer,
+    custom::{CustomPrograms, CustomTelemetry},
 };
 use ndms_plugins::{
     BLOCK_FRAMES, PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost, PluginId,
@@ -63,10 +66,14 @@ fn event(control: &mut PluginControl) -> PluginEvent {
 }
 
 fn offline(worker: &Path, project: &ProjectDocument, state: &PluginState) -> HostedOfflineRenderer {
+    let insert = offline_insert(worker, 0, state);
+    HostedOfflineRenderer::prepare(project, RATE, vec![insert]).unwrap()
+}
+
+fn offline_insert(worker: &Path, slot: usize, state: &PluginState) -> PreparedOfflineHostedInsert {
     let mut host = native(worker);
     host.restore_state(state).unwrap();
-    let insert = PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, host).unwrap();
-    HostedOfflineRenderer::prepare(project, RATE, vec![insert]).unwrap()
+    PreparedOfflineHostedInsert::new(HostedNode::Track(0), slot, host).unwrap()
 }
 
 fn realtime(
@@ -75,6 +82,17 @@ fn realtime(
     state: PluginState,
     callback_frames: usize,
 ) -> (Renderer, Arc<Mutex<PluginControl>>, usize) {
+    let (insert, control, delay) = realtime_insert(worker, 0, state, callback_frames);
+    let renderer = Renderer::prepare_with_hosted_inserts(project, RATE, vec![insert]).unwrap();
+    (renderer, control, delay)
+}
+
+fn realtime_insert(
+    worker: &Path,
+    slot: usize,
+    state: PluginState,
+    callback_frames: usize,
+) -> (PreparedHostedInsert, Arc<Mutex<PluginControl>>, usize) {
     let (mut control, effect) = start_playback_for_callback(
         PlaybackConfig {
             worker: worker.to_owned(),
@@ -90,9 +108,9 @@ fn realtime(
     let delay = effect.latency_frames() as usize;
     let control = Arc::new(Mutex::new(control));
     let insert =
-        PreparedHostedInsert::new(HostedNode::Track(0), 0, effect, Arc::clone(&control)).unwrap();
-    let renderer = Renderer::prepare_with_hosted_inserts(project, RATE, vec![insert]).unwrap();
-    (renderer, control, delay)
+        PreparedHostedInsert::new(HostedNode::Track(0), slot, effect, Arc::clone(&control))
+            .unwrap();
+    (insert, control, delay)
 }
 
 fn close_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
@@ -364,4 +382,102 @@ unsafe impl GlobalAlloc for MeteredAllocator {
         count();
         unsafe { System.realloc(ptr, layout, size) }
     }
+}
+
+#[test]
+#[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
+fn custom_and_hosted_inserts_require_independent_approval_and_render_in_one_graph() {
+    let worker = worker();
+    let (_, hosted) = document();
+    let bytes = include_bytes!("../../../tools/abi/groups/custom/scope_gain.ncdp");
+    let digest = ProgramDigest::of(bytes);
+    let approval = Approval::for_reviewed_digest(digest);
+    let program = Program::load(bytes, Some(approval.clone())).unwrap();
+    let telemetry = Arc::new(CustomTelemetry::default());
+    let mut programs = CustomPrograms::default();
+    programs
+        .register(42, program, Default::default(), Arc::clone(&telemetry))
+        .unwrap();
+    let mut manifest = hosted.manifest().clone();
+    manifest["tracks"][0]["devices"]
+        .as_array_mut()
+        .unwrap()
+        .insert(
+            0,
+            json!({
+                "builtinKind":28,"ndmsCustomInstance":42,"ndmsCustomProgram":digest.to_string()
+            }),
+        );
+    let combined = hosted.with_manifest(manifest.clone()).unwrap();
+    let state = state(&worker);
+    let expected = offline(&worker, &hosted, &state)
+        .render(FRAMES, 128)
+        .unwrap();
+    let expected: Vec<_> = expected
+        .frames
+        .iter()
+        .map(|frame| frame.map(|sample| sample * 2.0))
+        .collect();
+
+    let mut render = HostedOfflineRenderer::prepare_with_custom(
+        &combined,
+        RATE,
+        vec![offline_insert(&worker, 1, &state)],
+        &programs,
+    )
+    .unwrap();
+    close_pcm(&render.render(FRAMES, 173).unwrap().frames, &expected);
+    assert_eq!(telemetry.read_tap(0, &mut [0.0; 8]), 0);
+
+    let (insert, _control, _) = realtime_insert(&worker, 1, state.clone(), 128);
+    let mut live =
+        Renderer::prepare_with_hosted_inserts_and_custom(&combined, RATE, vec![insert], &programs)
+            .unwrap();
+    let live_pcm = paced_callbacks(&mut live, 128, Duration::from_millis(25));
+    close_pcm(
+        &live_pcm[BLOCK_FRAMES..],
+        &expected[..FRAMES - BLOCK_FRAMES],
+    );
+    assert_eq!(live.hosted_telemetry().unavailable, 0);
+    assert_eq!(live.hosted_telemetry().underruns, 0);
+    assert_eq!(telemetry.read_tap(0, &mut [0.0; 8]), 8);
+
+    assert!(matches!(
+        Renderer::prepare_with_custom(&combined, RATE, &programs),
+        Err(RenderError::Unsupported { feature, .. }) if feature.contains("hosted effect")
+    ));
+    assert!(matches!(
+        HostedOfflineRenderer::prepare(&combined, RATE, vec![offline_insert(&worker, 1, &state)]),
+        Err(RenderError::Unsupported { feature, .. }) if feature.contains("approved binding")
+    ));
+    manifest["tracks"][0]["devices"][0]["ndmsCustomProgram"] =
+        json!(ProgramDigest::of(b"other-program").to_string());
+    let stale = hosted.with_manifest(manifest).unwrap();
+    assert!(matches!(
+        HostedOfflineRenderer::prepare_with_custom(
+            &stale,
+            RATE,
+            vec![offline_insert(&worker, 1, &state)],
+            &programs
+        ),
+        Err(RenderError::Custom { .. })
+    ));
+
+    let approved_snapshot = programs.clone();
+    approval.revoke();
+    assert!(matches!(
+        render.process(&mut [[0.0; 2]; 64]),
+        Err(RenderError::CustomFault)
+    ));
+    live.process(&mut [[0.0; 2]; 128]);
+    assert_eq!(telemetry.fault().0, 3);
+    assert!(matches!(
+        HostedOfflineRenderer::prepare_with_custom(
+            &combined,
+            RATE,
+            vec![offline_insert(&worker, 1, &state)],
+            &approved_snapshot
+        ),
+        Err(RenderError::Custom { .. })
+    ));
 }

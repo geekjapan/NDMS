@@ -191,6 +191,13 @@ impl<'a> Candidate<'a> {
                 let position = self.clip_position(*clip)?;
                 self.remove_clip(position)?;
             }
+            CreateSessionMidiClip { .. }
+            | ReplaceSessionNotes { .. }
+            | ClearSessionSlot { .. }
+            | CopySessionSlot { .. }
+            | SetSessionSlotLength { .. }
+            | ArrangementClipToSession { .. }
+            | SessionSlotToArrangement { .. } => crate::session_slots::apply(self, command)?,
             MakeClipUnique { clip } => {
                 let position = self.clip_position(*clip)?;
                 if source_id(self.clip(position))?.is_some() {
@@ -283,28 +290,7 @@ impl<'a> Candidate<'a> {
                 let (position, index) = self.note_position(*note)?;
                 let current = &self.clip(position)["notes"][index];
                 validate_span(current["start"].as_f64().unwrap_or(0.), *length)?;
-                if current["mpe"].as_object().is_some_and(|mpe| {
-                    mpe.iter().any(|(field, points)| {
-                        matches!(
-                            field.as_str(),
-                            "bend"
-                                | "pressure"
-                                | "slide"
-                                | "bendRoute"
-                                | "liltVibrato"
-                                | "liltExpression"
-                                | "liltRelease"
-                                | "liltDrift"
-                        ) && items(points)
-                            .iter()
-                            .step_by(2)
-                            .any(|beat| beat.as_f64().is_some_and(|beat| beat > *length))
-                    })
-                }) {
-                    return Err(SessionError::InvalidEdit(
-                        "note would end before its expression points",
-                    ));
-                }
+                validate_note_expression_length(current, *length)?;
                 self.edit_notes(
                     position,
                     NoteEdit::Field {
@@ -371,6 +357,11 @@ impl<'a> Candidate<'a> {
             | SetDeviceBypass { .. }
             | SetDeviceSidechain { .. }
             | SetSamplerSample { .. } => crate::device::apply(self, command)?,
+            SetCustomDeviceSource { .. }
+            | SetCustomDeviceParameter { .. }
+            | SetCustomDeviceSample { .. }
+            | PutScript { .. }
+            | RemoveScript { .. } => crate::program_authoring::apply(self, command)?,
             SetAutomationPoint {
                 target,
                 beat,
@@ -820,6 +811,35 @@ fn note_length(note: &Value) -> Result<f64, SessionError> {
     note["length"]
         .as_f64()
         .ok_or(SessionError::MalformedField("note.length"))
+}
+
+pub(crate) fn validate_note_expression_length(
+    note: &Value,
+    length: f64,
+) -> Result<(), SessionError> {
+    if note["mpe"].as_object().is_some_and(|mpe| {
+        mpe.iter().any(|(field, points)| {
+            matches!(
+                field.as_str(),
+                "bend"
+                    | "pressure"
+                    | "slide"
+                    | "bendRoute"
+                    | "liltVibrato"
+                    | "liltExpression"
+                    | "liltRelease"
+                    | "liltDrift"
+            ) && items(points)
+                .iter()
+                .step_by(2)
+                .any(|beat| beat.as_f64().is_some_and(|beat| beat > length))
+        })
+    }) {
+        return Err(SessionError::InvalidEdit(
+            "note would end before its expression points",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_note_move(note: &Value, start: f64) -> Result<(), SessionError> {

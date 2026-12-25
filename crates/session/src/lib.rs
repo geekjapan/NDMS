@@ -9,18 +9,21 @@ mod device;
 mod edit;
 mod hosted;
 mod identity;
+mod program_authoring;
 mod properties;
 mod rack_edit;
 mod recording;
 mod routing;
+mod session_slots;
 mod studio;
 
 pub use clipboard::ClipSnapshot;
 pub use command::{
     AutomationPoint, AutomationTarget, ClipKind, ClipLoop, ClipWarp, Command, DeviceKind,
-    ExpressionDimension, RecordInput, TrackKind, TrackOutput, WarpMarker,
+    ExpressionDimension, RecordInput, SessionNote, TrackKind, TrackOutput, WarpMarker,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId};
+pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
 pub use studio::{CvLinkIdentity, CvOwner};
 
@@ -76,6 +79,10 @@ pub enum SessionError {
     MidiEffect(#[from] ndms_midi_effects::MidiEffectError),
     #[error(transparent)]
     Instrument(#[from] ndms_instruments::InstrumentError),
+    #[error(transparent)]
+    CustomCompile(#[from] ndms_custom::compiler::Diagnostic),
+    #[error(transparent)]
+    CustomState(#[from] ndms_custom::Error),
     #[error(transparent)]
     Media(#[from] ndms_media::MediaError),
     #[error(transparent)]
@@ -195,7 +202,8 @@ impl ProjectSession {
 
     pub fn is_dirty(&self) -> bool {
         !Arc::ptr_eq(&self.current.document, &self.saved)
-            && self.document().manifest() != self.saved.manifest()
+            && (self.document().manifest() != self.saved.manifest()
+                || !self.document().same_script_edits(&self.saved))
     }
 
     pub fn mark_saved(&mut self) {
@@ -305,7 +313,10 @@ impl ProjectSession {
                 edit::Candidate::new(self.document(), &self.current.ids, expected.generation);
             change(&mut candidate)?;
             let (base, manifest, ids) = candidate.finish()?;
-            if &manifest == self.document().manifest() && ids == *self.current.ids {
+            if &manifest == self.document().manifest()
+                && ids == *self.current.ids
+                && self.document().same_script_edits(&base)
+            {
                 self.current.clone()
             } else {
                 Snapshot {
@@ -471,7 +482,9 @@ impl ProjectSession {
     }
 
     fn changes_beyond_piano_fold(&self, preview: &EditPreview) -> bool {
-        if self.current.ids != preview.snapshot.ids {
+        if self.current.ids != preview.snapshot.ids
+            || !self.document().same_script_edits(preview.document())
+        {
             return true;
         }
         let mut candidate = preview.document().manifest().clone();

@@ -15,6 +15,11 @@ use crate::TransportView;
 mod arrangement;
 mod automation;
 mod device;
+pub(crate) mod dsp_source;
+pub(crate) mod launcher;
+
+pub use dsp_source::{ApprovedDeviceSource, CustomDeviceStatus};
+pub use launcher::{SessionRuntimeView, SessionSlotState, SessionSlotView};
 mod project_settings;
 
 const GROUPS: &[&str] = &[
@@ -78,6 +83,10 @@ impl Toolsets {
 pub(crate) enum Access {
     Read,
     Reference,
+    Samples,
+    Models,
+    SessionView,
+    DspSource,
     Transport,
     Change,
     Destroy,
@@ -150,7 +159,7 @@ impl Tool {
             "name": self.name, "description": self.description,
             "inputSchema": {"type": "object", "properties": fields.collect::<serde_json::Map<_, _>>(),
                 "required": required, "additionalProperties": false},
-            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference),
+            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource),
                 "destructiveHint": self.access == Access::Destroy}
         })
     }
@@ -203,6 +212,29 @@ macro_rules! tool {
 }
 
 static TOOLS: &[Tool] = &[
+    tool!("read_custom_device", ["scripting"], DspSource, "Read the Custom audio effect source explicitly published for this project revision.", "trackId":"integer","deviceIndex":"integer"),
+    tool!(
+        "get_session",
+        ["session"],
+        SessionView,
+        "Read the project's Session launcher and its owner-supplied live slot state."
+    ),
+    tool!("add_session_midi_clip", ["session"], Change, "Create a looping MIDI clip in an empty Session slot.", "trackId":"integer","scene":"integer","lengthBeats":"number?"),
+    tool!("clear_session_slot", ["session"], Destroy, "Clear the clip in a Session slot, or return false if it is empty.", "trackId":"integer","scene":"integer"),
+    tool!("copy_session_slot", ["session"], Destroy, "Copy or move a Session slot to an empty slot on a track of the same kind.", "srcTrackId":"integer","srcScene":"integer","dstTrackId":"integer","dstScene":"integer","move":"boolean?"),
+    tool!("set_session_notes", ["session"], Destroy, "Replace the notes of an existing Session MIDI clip.", "trackId":"integer","scene":"integer","notes":"notes"),
+    tool!("set_session_slot_length", ["session"], Change, "Set the loop length of a Session MIDI slot.", "trackId":"integer","scene":"integer","lengthBeats":"number"),
+    tool!("session_slot_to_arrangement", ["session"], Change, "Copy a Session slot to an arrangement beat on its own track. Returns the new clip index.", "trackId":"integer","scene":"integer","startBeat":"number"),
+    tool!("arrangement_clip_to_session", ["session"], Change, "Copy an authored arrangement clip to an empty Session slot without opening an input path.", "trackId":"integer","clipIndex":"integer","scene":"integer"),
+    tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?", "bpmMax":"number?", "key":"string?", "text":"string?", "limit":"integer?"),
+    tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
+    tool!("find_similar_samples", ["library"], Samples, "Rank approved samples with indexed timbre against a returned sample reference.", "path":"string", "count":"integer?"),
+    tool!(
+        "list_ai_models",
+        ["ai"],
+        Models,
+        "Read the approved model/runtime inventory. This tool does not install anything."
+    ),
     tool!("set_sections", ["project"], Change, "Replace the arrangement sections in one undo step.", "sections":"sections"),
     tool!("set_time_signature", ["core"], Change, "Set the project's initial time signature.", "numerator":"integer","denominator":"integer"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
@@ -699,6 +731,13 @@ pub(crate) fn edit(
         "set_sections" | "set_time_signature" | "set_loop" | "set_metronome"
         | "set_master_volume" | "set_master_pan" | "set_track_color" | "set_group_link"
         | "set_piano_fold" => project_settings::edit(name, args, session, expected),
+        "add_session_midi_clip"
+        | "clear_session_slot"
+        | "copy_session_slot"
+        | "set_session_notes"
+        | "set_session_slot_length"
+        | "arrangement_clip_to_session"
+        | "session_slot_to_arrangement" => launcher::edit(name, args, session, expected),
         "set_clip_controller"
         | "set_record_input"
         | "set_input_channels"

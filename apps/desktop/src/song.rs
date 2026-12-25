@@ -310,9 +310,11 @@ impl Assets {
                 }
                 ctx.request_repaint();
             }
-            let result = Renderer::prepare(&document, EXPORT_RATE)
-                .map(|renderer| renderer.duration_frames())
-                .map_err(|error| error.to_string());
+            let result = crate::custom_devices::prepare_inactive(&document)
+                .and_then(|document| {
+                    Renderer::prepare(&document, EXPORT_RATE).map_err(|error| error.to_string())
+                })
+                .map(|renderer| renderer.duration_frames());
             if sender.send(AssetResult::Validation(result)).is_ok() {
                 ctx.request_repaint();
             }

@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
 
+mod custom;
 mod parameters;
 #[cfg(target_os = "macos")]
 mod plugins;
@@ -39,6 +40,7 @@ pub(crate) struct DeviceEditor {
     automation_support: Option<AutomationSupport>,
     automation: AutomationEditor,
     racks: RackInspector,
+    custom: custom::Inspector,
     #[cfg(target_os = "macos")]
     plugins: plugins::PluginInspector,
 }
@@ -69,6 +71,9 @@ impl DeviceEditor {
         ctx: &egui::Context,
         session: Option<&ProjectSession>,
     ) -> Option<Command> {
+        if let Some(command) = self.custom.take_command(session) {
+            return Some(command);
+        }
         #[cfg(target_os = "macos")]
         return self.plugins.poll(ctx, session);
         #[cfg(not(target_os = "macos"))]
@@ -76,6 +81,17 @@ impl DeviceEditor {
             let _ = (ctx, session);
             None
         }
+    }
+
+    pub(crate) fn poll_custom_action(&mut self) -> Option<crate::custom_devices::Action> {
+        self.custom.take_action()
+    }
+
+    pub(crate) fn receive_custom_notice(
+        &mut self,
+        result: Result<Option<crate::custom_devices::Notice>, String>,
+    ) {
+        self.custom.receive(result);
     }
 
     pub(crate) fn poll_runtime_approval(&mut self) -> Option<HostedApproval> {
@@ -326,6 +342,21 @@ impl DeviceEditor {
                     self.plugins.show(ui, chain.session, chain.track, card);
                     return;
                 }
+                if let Some(kind) = crate::custom_devices::kind(card.stage, card.value) {
+                    self.custom.show(
+                        ui,
+                        chain.session,
+                        crate::custom_devices::Device {
+                            track: chain.track,
+                            id: card.id,
+                            stage: card.stage,
+                        },
+                        kind,
+                        card.value["state"].is_string(),
+                        commands,
+                    );
+                    return;
+                }
                 if rack_kind(card).is_some() {
                     self.racks.show(ui, chain.session.stamp(), card, commands);
                     return;
@@ -500,6 +531,14 @@ fn card_name(card: Card<'_>) -> String {
             .unwrap_or("Missing plug-in identifier")
             .to_owned();
     }
+    if let Some(kind) = crate::custom_devices::kind(card.stage, card.value) {
+        return match kind {
+            ndms_custom::Kind::Audio => "Custom Audio Effect",
+            ndms_custom::Kind::Midi => "Custom MIDI Effect",
+            ndms_custom::Kind::Instrument => "Custom Instrument",
+        }
+        .into();
+    }
     if let Some(rack) = rack_kind(card) {
         return match rack {
             ndms_racks::RackKind::Instrument => "Instrument Rack",
@@ -525,7 +564,6 @@ fn unsupported(card: Card<'_>) -> Option<&'static str> {
         );
     }
     match (card.stage, kind(card)) {
-        (DeviceKind::Audio, Some(28)) => Some("Custom device settings are unavailable here."),
         (DeviceKind::Audio, Some(kind))
             if u32::try_from(kind).is_ok_and(ndms_effects::builtin_is_supported) =>
         {
@@ -538,7 +576,7 @@ fn unsupported(card: Card<'_>) -> Option<&'static str> {
 }
 
 fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
-    match stage {
+    let mut available: Vec<_> = match stage {
         DeviceKind::Audio => (0..)
             .map_while(|id| registered_slug(stage, id).map(|slug| (id, slug)))
             .filter(|(id, _)| ndms_effects::builtin_is_supported(*id as u32))
@@ -551,7 +589,13 @@ fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
             .iter()
             .map(|kind| (*kind as i32, kind.slug()))
             .collect(),
-    }
+    };
+    available.push(match stage {
+        DeviceKind::Audio => (28, "custom-audio-effect"),
+        DeviceKind::Midi => (7, "custom-midi-effect"),
+        DeviceKind::Instrument => (20, "custom-instrument"),
+    });
+    available
 }
 
 fn add_device(ui: &mut Ui, stage: DeviceKind) -> Option<i32> {
@@ -939,6 +983,73 @@ mod tests {
             session.document().manifest()["tracks"][0]["automation"][0]["deviceIndex"],
             1
         );
+    }
+
+    #[test]
+    fn custom_audio_card_saves_a_validated_draft_then_requires_approval() {
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "DSP".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 28,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let click = |editor: &mut DeviceEditor, session: &ProjectSession, label| {
+            let (shapes, _) = frame(&ctx, editor, session, track, None);
+            let at = text_position(&shapes, label);
+            frame(&ctx, editor, session, track, Some(at)).1
+        };
+        assert!(click(&mut editor, &session, "Custom Audio Effect").is_empty());
+        assert!(click(&mut editor, &session, "Write source").is_empty());
+        assert!(click(&mut editor, &session, "Validate draft").is_empty());
+        let commands = click(&mut editor, &session, "Save source");
+        assert!(
+            matches!(&commands[..], [Command::SetCustomDeviceSource {device: id, ..}] if *id == device)
+        );
+        assert!(editor.poll_custom_action().is_none());
+        session.apply(session.stamp(), &commands).unwrap();
+        frame(&ctx, &mut editor, &session, track, None);
+        let inspect = editor.poll_custom_action().expect("inspect saved version");
+        assert!(matches!(
+            inspect,
+            crate::custom_devices::Action::Inspect { .. }
+        ));
+
+        let mut playback = crate::playback::Playback::default();
+        editor.receive_custom_notice(playback.apply_custom_action(&session, inspect));
+        assert!(!playback.playing);
+        assert!(click(&mut editor, &session, "Approve this version").is_empty());
+        let approve = editor.poll_custom_action().expect("explicit approval");
+        assert!(matches!(
+            approve,
+            crate::custom_devices::Action::Approve { .. }
+        ));
+        editor.receive_custom_notice(playback.apply_custom_action(&session, approve));
+        let plan = playback.hosted_plan(&session).unwrap();
+        assert!(plan.has_custom());
+        assert!(
+            plan.prepare_custom_offline(session.document(), 48_000)
+                .is_ok()
+        );
+        assert!(!playback.playing);
     }
 
     #[test]

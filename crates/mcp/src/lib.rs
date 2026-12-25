@@ -2,13 +2,21 @@
 
 //! Opt-in local MCP transport. The owner thread keeps the live project and runs queued edits.
 
+mod local_catalog;
 mod protocol;
 mod server;
 mod tools;
 mod user_tool;
 
+pub use local_catalog::{
+    ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
+    TempoSource, Timbre,
+};
 pub use server::McpServer;
-pub use tools::Toolsets;
+pub use tools::{
+    ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,
+    SessionSlotView, Toolsets,
+};
 pub use user_tool::{UserTool, UserToolInvocation};
 
 #[derive(Clone, Copy, Debug, Default)]

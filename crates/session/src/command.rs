@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ClipId, ClipSnapshot, CvLinkIdentity, CvOwner, DeviceId, NoteId, Section, TrackId};
+use crate::{
+    ClipId, ClipSnapshot, CvLinkIdentity, CvOwner, DeviceId, NoteId, ScriptAsset, Section, TrackId,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +122,17 @@ pub enum DeviceKind {
     Instrument,
 }
 
+/// Authored properties of a Session MIDI note.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNote {
+    pub pitch: u8,
+    pub start: f64,
+    pub length: f64,
+    pub velocity: f64,
+    pub articulation: u32,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutomationPoint {
@@ -228,6 +241,42 @@ pub enum Command {
     },
     DeleteClip {
         clip: ClipId,
+    },
+    CreateSessionMidiClip {
+        track: TrackId,
+        scene: usize,
+        length_beats: f64,
+    },
+    /// Replace note rows in order, retaining additional metadata of existing rows.
+    ReplaceSessionNotes {
+        track: TrackId,
+        scene: usize,
+        notes: Vec<SessionNote>,
+    },
+    ClearSessionSlot {
+        track: TrackId,
+        scene: usize,
+    },
+    CopySessionSlot {
+        source_track: TrackId,
+        source_scene: usize,
+        track: TrackId,
+        scene: usize,
+        move_slot: bool,
+    },
+    SetSessionSlotLength {
+        track: TrackId,
+        scene: usize,
+        length_beats: f64,
+    },
+    ArrangementClipToSession {
+        clip: ClipId,
+        scene: usize,
+    },
+    SessionSlotToArrangement {
+        track: TrackId,
+        scene: usize,
+        start_beat: f64,
     },
     MakeClipUnique {
         clip: ClipId,
@@ -392,6 +441,26 @@ pub enum Command {
         device: DeviceId,
         index: usize,
         value: f64,
+    },
+    SetCustomDeviceSource {
+        device: DeviceId,
+        source: String,
+    },
+    SetCustomDeviceParameter {
+        device: DeviceId,
+        parameter_id: u32,
+        normalized: f32,
+    },
+    SetCustomDeviceSample {
+        device: DeviceId,
+        slot: u8,
+        wav: Option<Vec<u8>>,
+    },
+    PutScript {
+        asset: ScriptAsset,
+    },
+    RemoveScript {
+        id: String,
     },
     SetDeviceBypass {
         device: DeviceId,
