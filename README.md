@@ -4,6 +4,19 @@
 
 [ロードマップと受け入れ条件](docs/roadmap.md) ・ [進捗と検証結果](https://github.com/geekjapan/NDMS/issues/1)
 
+## CLI で曲を開く
+
+```sh
+cargo build --release --locked -p ndms-cli
+target/release/ndms inspect tests/reference/source.nota
+target/release/ndms time tests/reference/source.nota --beat 1 --rate 48000
+target/release/ndms render tests/reference/source.nota test.wav --frames 8192
+```
+
+`inspect --manifest` で変換後の文書を確認できます。バンドル外の音源は `--sample-root` に指定したディレクトリ内だけを検索します。`time` はゼロ起点の拍、小節、フレームを変換します。
+
+`render` の既定は 48 kHz ステレオの float32 WAV です。`--format pcm16` は整数 WAV、`--format f32le` はヘッダーのない生 PCM を出力します。`--frames` 省略時はアレンジの末尾まで出力します。既存ファイルへの上書き、欠損した音源や未対応の処理を含むレンダーはエラーになります。
+
 ## 基準データを検証する
 
 macOS arm64 と Rust 1.95.0 で検証しています。リポジトリのルートで実行してください。
@@ -12,6 +25,9 @@ macOS arm64 と Rust 1.95.0 で検証しています。リポジトリのルー�
 cargo test --workspace --locked
 cargo build --release --locked -p ndms-check
 target/release/ndms-check verify tests/reference/reference.json
+for size in 64 128 512; do
+  target/release/ndms-check run tests/reference/reference.json target/release/ndms tests/reference/source.nota --block-size "$size"
+done
 ```
 
 `tests/reference/` の入力は左右の異なる位置に一つずつインパルスを置いた合成 WAV です。`verify` はファイルの SHA-256、フレーム数、ピークを検証します。`compare` は別の 48 kHz ステレオ f32le 出力を全サンプル比較します。音声の最大絶対差は 0.000001 までです。製品の依存関係と実行結果を調べるには `run` を使います。実行しなかった検査は `NOT RUN` です。

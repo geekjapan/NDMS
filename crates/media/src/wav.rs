@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// PCM16 quantization derived from PcmDitherConverter.h, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::{Audio, MediaError, OutputFormat, allocate_frames, validate_frame};
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Float32,
+}
+
+impl Encoding {
+    fn bytes(self) -> u16 {
+        match self {
+            Self::Pcm16 => 2,
+            Self::Pcm24 => 3,
+            Self::Pcm32 | Self::Float32 => 4,
+        }
+    }
+
+    fn decode(self, bytes: &[u8]) -> f32 {
+        match self {
+            Self::Pcm16 => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0,
+            Self::Pcm24 => {
+                i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) as f32 / 2147483648.0
+            }
+            Self::Pcm32 => i32::from_le_bytes(bytes.try_into().unwrap()) as f32 / 2147483648.0,
+            Self::Float32 => f32::from_le_bytes(bytes.try_into().unwrap()),
+        }
+    }
+}
+
+struct WaveFormat {
+    sample_rate: u32,
+    channels: u16,
+    encoding: Encoding,
+}
+
+impl WaveFormat {
+    fn read(input: &mut impl Read, size: u32) -> Result<Self, MediaError> {
+        if size < 16 || size == 17 {
+            return Err(MediaError::InvalidWav("truncated fmt chunk"));
+        }
+        let fmt = read_bytes::<16>(input)?;
+        let mut tag = le_u16(&fmt[0..2]);
+        let channels = le_u16(&fmt[2..4]);
+        let sample_rate = le_u32(&fmt[4..8]);
+        let byte_rate = le_u32(&fmt[8..12]);
+        let block_align = le_u16(&fmt[12..14]);
+        let bits = le_u16(&fmt[14..16]);
+
+        if !matches!(channels, 1 | 2) {
+            return Err(MediaError::UnsupportedWav("expected mono or stereo"));
+        }
+        if sample_rate == 0 {
+            return Err(MediaError::InvalidSampleRate(sample_rate));
+        }
+
+        if size >= 18 {
+            let extra_size = u32::from(u16::from_le_bytes(read_bytes::<2>(input)?));
+            if extra_size != size - 18 {
+                return Err(MediaError::InvalidWav("inconsistent fmt extension size"));
+            }
+            if tag == 0xfffe {
+                if extra_size < 22 {
+                    return Err(MediaError::InvalidWav("truncated extensible fmt"));
+                }
+                let extension = read_bytes::<22>(input)?;
+                let valid_bits = le_u16(&extension[0..2]);
+                let channel_mask = le_u32(&extension[2..6]);
+                if channel_mask != 0 && channel_mask.count_ones() != u32::from(channels) {
+                    return Err(MediaError::InvalidWav("inconsistent channel mask"));
+                }
+                let guid_tail = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+                if extension[8..] != guid_tail {
+                    return Err(MediaError::UnsupportedWav("unknown extensible subformat"));
+                }
+                tag = le_u16(&extension[6..8]);
+                if valid_bits == 0 || valid_bits > bits || (tag == 3 && valid_bits != bits) {
+                    return Err(MediaError::InvalidWav("inconsistent valid bits per sample"));
+                }
+            }
+        } else if tag == 0xfffe {
+            return Err(MediaError::InvalidWav("missing extensible fmt"));
+        }
+
+        let encoding = match (tag, bits) {
+            (1, 16) => Encoding::Pcm16,
+            (1, 24) => Encoding::Pcm24,
+            (1, 32) => Encoding::Pcm32,
+            (3, 32) => Encoding::Float32,
+            _ => return Err(MediaError::UnsupportedWav("unknown encoding or bit depth")),
+        };
+        if block_align != channels * encoding.bytes()
+            || sample_rate.checked_mul(u32::from(block_align)) != Some(byte_rate)
+        {
+            return Err(MediaError::InvalidWav(
+                "inconsistent block align or byte rate",
+            ));
+        }
+        Ok(Self {
+            sample_rate,
+            channels,
+            encoding,
+        })
+    }
+}
+
+impl Audio {
+    /// Read a little-endian RIFF WAV with 16/24/32-bit PCM or 32-bit IEEE float samples.
+    pub fn read(path: &Path) -> Result<Self, MediaError> {
+        Self::read_with_channels(path).map(|(audio, _)| audio)
+    }
+
+    /// Read WAV audio and report the original channel count before duplicating mono.
+    pub fn read_with_channels(path: &Path) -> Result<(Self, u16), MediaError> {
+        let file = File::open(path)?;
+        let file_size = file.metadata()?.len();
+        let mut input = BufReader::new(file);
+        let header = read_bytes::<12>(&mut input)?;
+        if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+            return Err(MediaError::UnsupportedWav(
+                "expected little-endian RIFF/WAVE",
+            ));
+        }
+        let riff_end = 8 + u64::from(le_u32(&header[4..8]));
+        if riff_end < 12 || riff_end != file_size {
+            return Err(MediaError::InvalidWav("inconsistent RIFF length"));
+        }
+
+        let mut format = None;
+        let mut data = None;
+        let mut offset = 12;
+        while offset < riff_end {
+            if riff_end - offset < 8 {
+                return Err(MediaError::InvalidWav("truncated chunk header"));
+            }
+            let chunk = read_bytes::<8>(&mut input)?;
+            let size = le_u32(&chunk[4..8]);
+            let payload = offset + 8;
+            offset = payload + u64::from(size) + u64::from(size % 2);
+            if offset > riff_end {
+                return Err(MediaError::InvalidWav("truncated chunk or padding"));
+            }
+            match &chunk[0..4] {
+                b"fmt " if format.is_none() => format = Some(WaveFormat::read(&mut input, size)?),
+                b"data" if format.is_some() && data.is_none() => data = Some((payload, size)),
+                b"fmt " | b"data" => {
+                    return Err(MediaError::InvalidWav("unexpected fmt or data chunk"));
+                }
+                _ => {}
+            }
+            input.seek(SeekFrom::Start(offset))?;
+        }
+        let format = format.ok_or(MediaError::InvalidWav("missing fmt chunk"))?;
+        let (data_offset, data_size) = data.ok_or(MediaError::InvalidWav("missing data chunk"))?;
+        let sample_size = usize::from(format.encoding.bytes());
+        let frame_size = sample_size * usize::from(format.channels);
+        let mut remaining = usize::try_from(data_size).map_err(|_| MediaError::TooLarge)?;
+        if remaining % frame_size != 0 {
+            return Err(MediaError::InvalidWav("data ends in a partial frame"));
+        }
+
+        input.seek(SeekFrom::Start(data_offset))?;
+        let mut frames = allocate_frames(remaining / frame_size)?;
+        let mut buffer = [0; 8192];
+        let block = buffer.len() / frame_size * frame_size;
+        while remaining != 0 {
+            let count = remaining.min(block);
+            input.read_exact(&mut buffer[..count])?;
+            for frame in buffer[..count].chunks_exact(frame_size) {
+                let left = format.encoding.decode(&frame[..sample_size]);
+                let right = if format.channels == 2 {
+                    format.encoding.decode(&frame[sample_size..])
+                } else {
+                    left
+                };
+                let samples = [left, right];
+                validate_frame(samples, frames.len())?;
+                frames.push(samples);
+            }
+            remaining -= count;
+        }
+        Ok((
+            Self {
+                sample_rate: format.sample_rate,
+                frames,
+            },
+            format.channels,
+        ))
+    }
+
+    /// Write stereo IEEE float32 WAV with the same sample bits and no clipping.
+    pub fn write_wav(&self, path: &Path) -> Result<(), MediaError> {
+        self.write(path, OutputFormat::Wav)
+    }
+
+    /// Write headerless, interleaved little-endian float32 samples.
+    pub fn write_f32le(&self, path: &Path) -> Result<(), MediaError> {
+        self.write(path, OutputFormat::F32le)
+    }
+
+    /// Write stereo PCM16 WAV using Nota's deterministic no-dither quantization.
+    pub fn write_pcm16(&self, path: &Path) -> Result<(), MediaError> {
+        self.write(path, OutputFormat::Pcm16)
+    }
+
+    fn write(&self, path: &Path, format: OutputFormat) -> Result<(), MediaError> {
+        Self::write_frames(
+            path,
+            self.sample_rate,
+            self.frames.len(),
+            format,
+            self.frames.iter().copied(),
+        )
+    }
+
+    /// Write a known number of stereo float32 frames without buffering them in memory.
+    /// The destination is created only after the iterator has yielded exactly `frame_count` frames.
+    pub fn write_wav_frames(
+        path: &Path,
+        sample_rate: u32,
+        frame_count: usize,
+        frames: impl IntoIterator<Item = [f32; 2]>,
+    ) -> Result<(), MediaError> {
+        Self::write_frames(path, sample_rate, frame_count, OutputFormat::Wav, frames)
+    }
+
+    /// Stream stereo audio to a new file, validating every frame and the declared count.
+    /// An existing destination is preserved. A new destination appears only after the write completes.
+    pub fn write_frames(
+        path: &Path,
+        sample_rate: u32,
+        frame_count: usize,
+        format: OutputFormat,
+        frames: impl IntoIterator<Item = [f32; 2]>,
+    ) -> Result<(), MediaError> {
+        if sample_rate == 0 {
+            return Err(MediaError::InvalidSampleRate(sample_rate));
+        }
+        let header = match format {
+            OutputFormat::Wav => Some(wav_header(sample_rate, frame_count, Encoding::Float32)?),
+            OutputFormat::Pcm16 => Some(wav_header(sample_rate, frame_count, Encoding::Pcm16)?),
+            OutputFormat::F32le => None,
+        };
+        write_new(path, |output| {
+            if let Some(header) = header {
+                output.write_all(&header)?;
+            }
+            let mut frames = frames.into_iter();
+            for index in 0..frame_count {
+                let frame = frames.next().ok_or(MediaError::FrameCountMismatch)?;
+                validate_frame(frame, index)?;
+                for sample in frame {
+                    match format {
+                        OutputFormat::Pcm16 => {
+                            let pcm = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            output.write_all(&pcm.to_le_bytes())?;
+                        }
+                        OutputFormat::Wav | OutputFormat::F32le => {
+                            output.write_all(&sample.to_le_bytes())?;
+                        }
+                    }
+                }
+            }
+            if frames.next().is_some() {
+                return Err(MediaError::FrameCountMismatch);
+            }
+            Ok(())
+        })
+    }
+}
+
+fn wav_header(sample_rate: u32, frames: usize, encoding: Encoding) -> Result<[u8; 44], MediaError> {
+    let block_align = 2 * encoding.bytes();
+    let byte_rate = sample_rate
+        .checked_mul(u32::from(block_align))
+        .ok_or(MediaError::InvalidSampleRate(sample_rate))?;
+    let data_size = u32::try_from(frames)
+        .ok()
+        .and_then(|count| count.checked_mul(u32::from(block_align)))
+        .ok_or(MediaError::TooLarge)?;
+    let riff_size = data_size.checked_add(36).ok_or(MediaError::TooLarge)?;
+    let tag: u16 = if matches!(encoding, Encoding::Float32) {
+        3
+    } else {
+        1
+    };
+    let mut header = [0; 44];
+    header[..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16_u32.to_le_bytes());
+    header[20..22].copy_from_slice(&tag.to_le_bytes());
+    header[22..24].copy_from_slice(&2_u16.to_le_bytes());
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&block_align.to_le_bytes());
+    header[34..36].copy_from_slice(&(encoding.bytes() * 8).to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_size.to_le_bytes());
+    Ok(header)
+}
+
+fn read_bytes<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn le_u16(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes(bytes.try_into().unwrap())
+}
+
+fn le_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes.try_into().unwrap())
+}
+
+fn write_new(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&File>) -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut output = BufWriter::new(temp.as_file());
+        write(&mut output)?;
+        output.flush()?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path).map_err(|error| error.error)?;
+    Ok(())
+}

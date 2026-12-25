@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// TempoMap.h, AutomationTypes.h and TapTempo.cs at Nota ea4778c2.
+
+use serde_json::Value;
+
+use crate::TimeError;
+
+const MIN_LANE_BPM: f64 = 20.0;
+const MAX_LANE_BPM: f64 = 300.0;
+const MIN_POINT_GAP: f64 = 1e-6;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TempoPoint {
+    pub beat: f64,
+    pub bpm: f64,
+    /// Shape of the outgoing segment, between -1 and 1.
+    pub curve: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct TempoMap {
+    segments: Vec<Segment>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    beat: f64,
+    seconds: f64,
+    bpm: f64,
+    width: f64,
+    change: Change,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Flat,
+    Linear { relative_delta: f64 },
+    Exponential { exponent: f64, coefficient: f64 },
+}
+
+impl Segment {
+    fn bpm_after(self, beat_delta: f64) -> f64 {
+        match self.change {
+            Change::Flat => self.bpm,
+            Change::Linear { relative_delta } => {
+                self.bpm * (1.0 + relative_delta * (beat_delta / self.width))
+            }
+            Change::Exponential {
+                exponent,
+                coefficient,
+            } => self.bpm * (1.0 + coefficient * (exponent * (beat_delta / self.width)).exp_m1()),
+        }
+    }
+
+    fn seconds_after(self, beat_delta: f64) -> f64 {
+        let linear_time = beat_delta * (60.0 / self.bpm);
+        match self.change {
+            Change::Flat => linear_time,
+            Change::Linear { relative_delta } => {
+                linear_time * log_ratio(relative_delta * (beat_delta / self.width))
+            }
+            Change::Exponential {
+                exponent,
+                coefficient,
+            } => {
+                let x = -exponent * (beat_delta / self.width);
+                // Integrate the reciprocal of bpm * (1 + coefficient * expm1(-x)).
+                // Ratio forms cover a zero exponent argument or asymptote without cancellation.
+                linear_time * exp_ratio(x) * log_ratio((1.0 - coefficient) * x.exp_m1())
+            }
+        }
+    }
+
+    fn beats_after(self, seconds_delta: f64) -> f64 {
+        let linear_beats = seconds_delta * (self.bpm / 60.0);
+        match self.change {
+            Change::Flat => linear_beats,
+            Change::Linear { relative_delta } => {
+                linear_beats * exp_ratio(relative_delta * (linear_beats / self.width))
+            }
+            Change::Exponential {
+                exponent,
+                coefficient,
+            } => {
+                let x = -exponent * (linear_beats / self.width);
+                let ratio = exp_ratio((1.0 - coefficient) * x);
+                linear_beats * ratio * log_ratio(x * ratio)
+            }
+        }
+    }
+}
+
+fn exp_ratio(x: f64) -> f64 {
+    if x == 0.0 { 1.0 } else { x.exp_m1() / x }
+}
+
+fn log_ratio(x: f64) -> f64 {
+    if x == 0.0 { 1.0 } else { x.ln_1p() / x }
+}
+
+impl TempoMap {
+    pub const MAX_POINTS: usize = 4096;
+
+    /// Fixed tempo permits the full range accepted by Nota's transport.
+    pub fn constant(bpm: f64) -> Result<Self, TimeError> {
+        if !(1.0..=999.0).contains(&bpm) {
+            return Err(TimeError::Tempo);
+        }
+        Ok(Self {
+            segments: vec![Segment {
+                beat: 0.0,
+                seconds: 0.0,
+                bpm,
+                width: 0.0,
+                change: Change::Flat,
+            }],
+        })
+    }
+
+    /// Compile the master Tempo lane of a migrated project manifest.
+    pub fn from_manifest(manifest: &Value) -> Result<Self, TimeError> {
+        let lanes = &manifest["master"]["automation"];
+        if !lanes.is_null() && !lanes.is_array() {
+            return Err(TimeError::Tempo);
+        }
+        if let Some(lane) = lanes
+            .as_array()
+            .and_then(|lanes| lanes.iter().find(|lane| lane["target"].as_i64() == Some(6)))
+        {
+            let points = &lane["points"];
+            if !points.is_null() {
+                let points = points.as_array().ok_or(TimeError::Tempo)?;
+                if points.len() > 2 * Self::MAX_POINTS {
+                    return Err(TimeError::Tempo);
+                }
+                if !points.is_empty() {
+                    let points = points
+                        .iter()
+                        .map(|point| {
+                            Ok(TempoPoint {
+                                beat: json_number(&point["beat"], 0.0)?,
+                                bpm: f64::from(json_number(&point["value"], 0.0)? as f32),
+                                curve: f64::from(json_number(&point["curve"], 0.0)? as f32),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    return Self::from_points(&points);
+                }
+            }
+        }
+        Self::constant(json_number(&manifest["transport"]["bpm"], 120.0)?)
+    }
+
+    /// Compile lane points, preserving insertion order at equal beats.
+    pub fn from_points(points: &[TempoPoint]) -> Result<Self, TimeError> {
+        if points.is_empty() || points.len() > 2 * Self::MAX_POINTS {
+            return Err(TimeError::Tempo);
+        }
+        let mut sorted = points.to_vec();
+        for point in &mut sorted {
+            if !point.beat.is_finite() || point.beat > 1e8 || !point.bpm.is_finite() {
+                return Err(TimeError::Tempo);
+            }
+            point.beat = point.beat.max(0.0);
+            point.bpm = point.bpm.clamp(MIN_LANE_BPM, MAX_LANE_BPM);
+            point.curve = if point.curve.is_finite() {
+                point.curve.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        sorted.sort_by(|first, second| first.beat.partial_cmp(&second.beat).unwrap());
+        let mut segments = Vec::with_capacity(sorted.len() + 1);
+        segments.push(Segment {
+            beat: 0.0,
+            seconds: 0.0,
+            bpm: sorted[0].bpm,
+            width: 0.0,
+            change: Change::Flat,
+        });
+        let mut previous_curve = 0.0;
+        let mut points = sorted.iter().peekable();
+        while let Some(arrival) = points.next() {
+            let mut departure = arrival;
+            while points
+                .peek()
+                .is_some_and(|point| point.beat - arrival.beat < MIN_POINT_GAP)
+            {
+                departure = points.next().unwrap();
+            }
+            if arrival.beat == 0.0 {
+                segments[0].bpm = departure.bpm;
+                previous_curve = departure.curve;
+                continue;
+            }
+            if arrival.beat < MIN_POINT_GAP || segments.len() == Self::MAX_POINTS {
+                return Err(TimeError::Tempo);
+            }
+            let previous = segments.last_mut().unwrap();
+            previous.width = arrival.beat - previous.beat;
+            let relative_delta = (arrival.bpm - previous.bpm) / previous.bpm;
+            let exponent: f64 = -8.0 * previous_curve;
+            previous.change = if relative_delta == 0.0 {
+                Change::Flat
+            } else if exponent.abs() < 1e-6 {
+                Change::Linear { relative_delta }
+            } else {
+                Change::Exponential {
+                    exponent,
+                    coefficient: relative_delta / exponent.exp_m1(),
+                }
+            };
+            let seconds = previous.seconds + previous.seconds_after(previous.width);
+            previous_curve = departure.curve;
+            segments.push(Segment {
+                beat: arrival.beat,
+                seconds,
+                bpm: departure.bpm,
+                width: 0.0,
+                change: Change::Flat,
+            });
+        }
+        Ok(Self { segments })
+    }
+
+    pub fn bpm_at(&self, beat: f64) -> f64 {
+        let segment = self.segment_at_beat(beat);
+        segment.bpm_after((beat - segment.beat).max(0.0))
+    }
+
+    pub fn seconds_at(&self, beat: f64) -> f64 {
+        if beat <= 0.0 {
+            return beat * (60.0 / self.segments[0].bpm);
+        }
+        let segment = self.segment_at_beat(beat);
+        segment.seconds + segment.seconds_after(beat - segment.beat)
+    }
+
+    pub fn beat_at_seconds(&self, seconds: f64) -> f64 {
+        if seconds <= 0.0 {
+            return seconds * (self.segments[0].bpm / 60.0);
+        }
+        let index = self
+            .segments
+            .partition_point(|segment| segment.seconds <= seconds)
+            .saturating_sub(1);
+        let segment = self.segments[index];
+        segment.beat + segment.beats_after(seconds - segment.seconds)
+    }
+
+    pub fn beat_to_frame(&self, beat: f64, sample_rate: u32) -> u64 {
+        self.sample_at(beat, sample_rate).round() as u64
+    }
+
+    pub fn frame_to_beat(&self, frame: u64, sample_rate: u32) -> f64 {
+        if sample_rate == 0 {
+            return 0.0;
+        }
+        self.beat_at_sample(frame as f64, sample_rate)
+    }
+
+    pub fn sample_at(&self, beat: f64, sample_rate: u32) -> f64 {
+        self.seconds_at(beat) * f64::from(sample_rate)
+    }
+
+    pub(crate) fn beat_at_sample(&self, sample: f64, sample_rate: u32) -> f64 {
+        self.beat_at_seconds(sample / f64::from(sample_rate))
+    }
+
+    pub(crate) fn frames_to_next_change(
+        &self,
+        origin: f64,
+        elapsed: u64,
+        sample_rate: u32,
+    ) -> Option<u32> {
+        let distance = |point: &Segment| {
+            (point.seconds * f64::from(sample_rate) - origin).ceil() - elapsed as f64
+        };
+        let next = self
+            .segments
+            .partition_point(|point| distance(point) <= 0.0);
+        self.segments.get(next).map(|point| distance(point) as u32)
+    }
+
+    fn segment_at_beat(&self, beat: f64) -> Segment {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.beat <= beat)
+            .saturating_sub(1);
+        self.segments[index]
+    }
+}
+
+fn json_number(value: &Value, default: f64) -> Result<f64, TimeError> {
+    if value.is_null() {
+        Ok(default)
+    } else {
+        value.as_f64().ok_or(TimeError::Tempo)
+    }
+}
+
+/// Estimate a fixed tempo from the last eight tap intervals.
+#[derive(Clone, Debug, Default)]
+pub struct TapTempo {
+    taps: [f64; 9],
+    count: usize,
+}
+
+impl TapTempo {
+    pub fn reset(&mut self) {
+        self.count = 0;
+    }
+
+    pub fn tap(&mut self, now_ms: f64) -> Option<f64> {
+        if !now_ms.is_finite() {
+            return self.estimate();
+        }
+        if let Some(last) = self.count.checked_sub(1) {
+            let gap = now_ms - self.taps[last];
+            if !(0.0..=60_000.0 / MIN_LANE_BPM).contains(&gap) {
+                self.reset();
+            } else if gap < 50.0 {
+                return self.estimate();
+            } else if last >= 2 && (gap - self.mean_gap()).abs() > self.mean_gap() * 0.25 {
+                self.taps[0] = self.taps[last];
+                self.count = 1;
+            }
+        }
+        if self.count == self.taps.len() {
+            self.taps.copy_within(1.., 0);
+            self.count -= 1;
+        }
+        self.taps[self.count] = now_ms;
+        self.count += 1;
+        self.estimate()
+    }
+
+    fn mean_gap(&self) -> f64 {
+        (self.taps[self.count - 1] - self.taps[0]) / (self.count - 1) as f64
+    }
+
+    fn estimate(&self) -> Option<f64> {
+        (self.count >= 2).then(|| {
+            (60_000.0 / self.mean_gap())
+                .round_ties_even()
+                .clamp(MIN_LANE_BPM, MAX_LANE_BPM)
+        })
+    }
+}

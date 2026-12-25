@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ndms_engine::Renderer;
+use ndms_media::{Audio, OutputFormat};
+use ndms_project::ProjectDocument;
+use ndms_transport::{MeterMap, TempoMap};
+use serde_json::{Value, json};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Inspect and render Nota projects with the NDMS Rust engine"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Operation,
+}
+
+#[derive(Args)]
+struct Input {
+    /// Directory containing project.json
+    bundle: PathBuf,
+    /// Allow sample reads under an additional directory (repeatable)
+    #[arg(long)]
+    sample_root: Vec<PathBuf>,
+}
+
+impl Input {
+    fn open(&self) -> Result<ProjectDocument> {
+        ProjectDocument::open_with_roots(&self.bundle, &self.sample_root)
+            .with_context(|| format!("could not open {}", self.bundle.display()))
+    }
+}
+
+#[derive(Subcommand)]
+enum Operation {
+    /// Report import warnings, track names, levels and clip counts
+    Inspect {
+        #[command(flatten)]
+        input: Input,
+        /// Include the migrated manifest
+        #[arg(long)]
+        manifest: bool,
+    },
+    /// Convert a beat, frame or zero-based bar through the project tempo map
+    Time {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long, group = "position", required_unless_present_any = ["frame", "bar"])]
+        beat: Option<f64>,
+        #[arg(long, group = "position")]
+        frame: Option<u64>,
+        #[arg(long, group = "position")]
+        bar: Option<u32>,
+        #[arg(long, default_value_t = 48000, value_parser = clap::value_parser!(u32).range(1..))]
+        rate: u32,
+    },
+    /// Write stereo audio to a new file without overwriting existing data
+    Render {
+        #[command(flatten)]
+        input: Input,
+        output: PathBuf,
+        #[arg(long, default_value_t = 48000, value_parser = clap::value_parser!(u32).range(1..))]
+        rate: u32,
+        #[arg(long, default_value_t = 0)]
+        start_frame: u64,
+        /// Frame count, defaults to the rest of the arrangement
+        #[arg(long)]
+        frames: Option<u64>,
+        #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..=65536))]
+        block_size: u32,
+        #[arg(long, value_enum, default_value_t = Format::Wav)]
+        format: Format,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    /// 32-bit float WAV
+    Wav,
+    /// Signed 16-bit integer WAV
+    #[value(name = "pcm16")]
+    Pcm16,
+    /// Headerless interleaved little-endian float32
+    #[value(name = "f32le")]
+    F32le,
+}
+
+fn inspect(doc: &ProjectDocument, include_manifest: bool) -> Value {
+    let manifest = doc.manifest();
+    let tracks: Vec<_> = manifest["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, track)| {
+            json!({
+                "index":index, "name":track["name"], "type":track["type"],
+                "volume":track["volume"], "pan":track["pan"],
+                "audio_clips":track["audioClips"].as_array().map_or(0, Vec::len),
+                "midi_clips":track["midiClips"].as_array().map_or(0, Vec::len),
+            })
+        })
+        .collect();
+    let mut result = json!({
+        "original_version":doc.original_version(),
+        "format_version":manifest["formatVersion"],
+        "bpm":manifest["transport"]["bpm"],
+        "track_count":tracks.len(), "tracks":tracks,
+        "warnings":doc.warnings(),
+    });
+    if include_manifest {
+        result["manifest"] = manifest.clone();
+    }
+    result
+}
+
+fn main() -> Result<()> {
+    let result = match Cli::parse().command {
+        Operation::Inspect { input, manifest } => inspect(&input.open()?, manifest),
+        Operation::Time {
+            input,
+            beat,
+            frame,
+            bar,
+            rate,
+        } => {
+            let doc = input.open()?;
+            let tempo = TempoMap::from_manifest(doc.manifest())?;
+            let meters = MeterMap::from_manifest(doc.manifest())?;
+            let beat = match (beat, frame, bar) {
+                (Some(beat), _, _) => beat,
+                (_, Some(frame), _) => tempo.frame_to_beat(frame, rate),
+                (_, _, Some(bar)) => meters.beat_at_bar(bar),
+                _ => unreachable!("clap requires a position"),
+            };
+            ensure!(
+                beat.is_finite() && beat >= 0.0,
+                "beat must be finite and nonnegative"
+            );
+            let sample = tempo.sample_at(beat, rate);
+            ensure!(
+                sample.is_finite() && sample < u64::MAX as f64,
+                "position is out of range"
+            );
+            let marker = meters.at_beat(beat).marker;
+            json!({
+                "beat":beat, "frame":frame.unwrap_or_else(||tempo.beat_to_frame(beat, rate)),
+                "bar":meters.bar_at_beat(beat), "bpm":tempo.bpm_at(beat),
+                "meter":[marker.numerator, marker.denominator], "sample_rate":rate,
+            })
+        }
+        Operation::Render {
+            input,
+            output,
+            rate,
+            start_frame,
+            frames,
+            block_size,
+            format,
+        } => {
+            let doc = input.open()?;
+            let mut renderer = Renderer::prepare(&doc, rate)?;
+            let frames =
+                frames.unwrap_or_else(|| renderer.duration_frames().saturating_sub(start_frame));
+            ensure!(frames > 0, "empty render range");
+            start_frame
+                .checked_add(frames)
+                .context("render range overflow")?;
+            let count = usize::try_from(frames)?;
+            count.checked_mul(8).context("output size overflow")?;
+            renderer.seek(start_frame);
+            let mut block = vec![[0.0; 2]; count.min(block_size as usize)];
+            let samples = (0..count).map(|index| {
+                let offset = index % block.len();
+                if offset == 0 {
+                    let len = block.len().min(count - index);
+                    renderer.process(&mut block[..len]);
+                }
+                block[offset]
+            });
+            let encoding = match format {
+                Format::Wav => OutputFormat::Wav,
+                Format::Pcm16 => OutputFormat::Pcm16,
+                Format::F32le => OutputFormat::F32le,
+            };
+            Audio::write_frames(&output, rate, count, encoding, samples)
+                .with_context(|| format!("could not create {}", output.display()))?;
+            json!({
+                "frames":frames, "start_frame":start_frame, "sample_rate":rate,
+                "channels":2, "block_size":block_size, "warnings":doc.warnings(),
+            })
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-cli"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "ndms"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ndms-engine = { path = "../../crates/engine" }
+ndms-media = { path = "../../crates/media" }
+ndms-project = { path = "../../crates/project" }
+ndms-transport = { path = "../../crates/transport" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

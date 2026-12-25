@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-project"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
+thiserror = "2"

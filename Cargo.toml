@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
+    "apps/cli",
+    "crates/engine",
+    "crates/media",
+    "crates/project",
+    "crates/transport",
     "tools/check",
 ]
 
