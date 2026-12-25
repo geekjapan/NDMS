@@ -109,6 +109,14 @@ impl PlayedInstrument {
         self.instrument.custom_faulted() || self.chain.custom_faulted()
     }
 
+    pub(crate) fn release_for_playback_seek(&mut self) {
+        self.chain.reset();
+        match &mut self.instrument {
+            TrackInstrument::Leaf(device) => device.release_for_playback_seek(),
+            other => other.reset(),
+        }
+    }
+
     pub fn reset(&mut self) {
         self.chain.reset();
         self.instrument.reset();
@@ -171,6 +179,7 @@ pub(crate) struct MidiRender {
     capture_end: u64,
     transitions: Vec<SessionTransition>,
     audio: Vec<(SessionAudioSegment, f32)>,
+    articulation_enabled: Vec<bool>,
     input: Vec<MidiEvent>,
     output: Vec<MidiEvent>,
     intermediate: Vec<MidiEvent>,
@@ -213,6 +222,7 @@ impl MidiRender {
             capture_end: 0,
             transitions: allocated(PLAYER_EVENTS)?,
             audio: allocated(if audio { PLAYER_EVENTS } else { 0 })?,
+            articulation_enabled: vec![true; tracks],
             input: allocated(input)?,
             output: allocated(output)?,
             intermediate: allocated(if staged { output } else { 0 })?,
@@ -389,6 +399,7 @@ impl MidiRender {
                     scene,
                     frame,
                     started: false,
+                    capture: None,
                 });
             }
         }
@@ -409,6 +420,18 @@ impl MidiRender {
             return None;
         }
         self.player.active_slot_position(&self.timeline, track)
+    }
+
+    pub(crate) fn active_slot_capture(
+        &self,
+        track: usize,
+        frame: u64,
+    ) -> Option<(usize, f64, f32)> {
+        if self.dispatched_stops {
+            return None;
+        }
+        self.player
+            .active_slot_capture(&self.timeline, track, frame)
     }
 
     pub(crate) fn return_track_to_arrangement(
@@ -449,13 +472,13 @@ impl MidiRender {
         let mut overflow = false;
         let mut transition_overflow = false;
         let mut audio_overflow = false;
-        let result = player.process_session(
+        let result = player.process_session_with_capture(
             timeline,
             frames,
             |event| {
                 overflow |= !push_bounded(ordered, (ordered.len(), event));
             },
-            |change| {
+            |change, capture| {
                 if change.started || change.frame_offset != 0 || !*dispatched_stops {
                     transition_overflow |= !push_bounded(
                         transitions,
@@ -464,6 +487,7 @@ impl MidiRender {
                             scene: change.scene,
                             frame: start.saturating_add(u64::from(change.frame_offset)),
                             started: change.started,
+                            capture,
                         },
                     );
                 }
@@ -501,6 +525,13 @@ impl MidiRender {
             *dispatched_stops = true;
         }
         valid
+    }
+
+    pub(crate) fn update_articulation_gates(&mut self, mixer: &ndms_mixer::Mixer) {
+        for (track, gate) in self.articulation_enabled.iter_mut().enumerate() {
+            *gate = mixer.track_audible(track);
+            self.player.set_articulation_enabled(track, *gate);
+        }
     }
 
     pub fn render_audio(
@@ -564,7 +595,11 @@ impl MidiRender {
         rate: u32,
         track: usize,
         start: u64,
-        (frames, key): (&mut [Frame], Option<&[Frame]>),
+        (frames, key, activity): (
+            &mut [Frame],
+            Option<&[Frame]>,
+            Option<crate::routing_activity::ActivityBlock<'_>>,
+        ),
     ) -> Option<&[MidiEvent]> {
         instrument.begin_part_block();
         let mut overflow = false;
@@ -582,13 +617,28 @@ impl MidiRender {
                 overflow |= !push_bounded(&mut self.input, event);
             }
         } else {
+            let articulation_enabled = self.articulation_enabled[track];
             self.timeline
                 .arrangement_track_events(track, start, frames.len() as u32, |event| {
+                    if !articulation_enabled
+                        && matches!(
+                            event.kind,
+                            ndms_midi::MidiEventKind::Articulation { .. }
+                                | ndms_midi::MidiEventKind::ArticulationAction(_)
+                        )
+                    {
+                        return;
+                    }
                     overflow |= !push_bounded(&mut self.input, event);
                 });
         }
         if overflow || !self.live.merge(&mut self.input, track, start) {
             return None;
+        }
+        if let Some(activity) = activity
+            && self.input.iter().any(is_activity_event)
+        {
+            activity.midi(track, false);
         }
         let events = if instrument.chain.is_empty() {
             &mut self.input
@@ -598,7 +648,7 @@ impl MidiRender {
             overflow |= !instrument.chain.process(
                 &self.timeline,
                 (start, beat, tempo.bpm_at(beat)),
-                frames.len() as u32,
+                (frames.len() as u32, track, activity),
                 &self.input,
                 &mut self.output,
                 &mut self.intermediate,
@@ -612,12 +662,22 @@ impl MidiRender {
                 instrument.render(tempo, rate, start, (frames, key), events);
             }
             if !instrument.custom_faulted() {
+                if let Some(activity) = activity {
+                    activity.instrument(track, frames, key);
+                    if events.iter().any(is_activity_event) {
+                        activity.midi(track, true);
+                    }
+                }
                 self.live
                     .observe(track, events, &instrument.instrument, frames);
             }
         }
         (!overflow).then_some(events.as_slice())
     }
+}
+
+pub(crate) fn is_activity_event(event: &MidiEvent) -> bool {
+    !matches!(event.kind, ndms_midi::MidiEventKind::AllNotesOff)
 }
 
 pub(crate) fn push_bounded<T>(events: &mut Vec<T>, event: T) -> bool {

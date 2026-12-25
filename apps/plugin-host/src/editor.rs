@@ -2,18 +2,19 @@
 
 use std::process;
 
-use ndms_plugins::{EditorInfo, PluginError};
+use ndms_plugins::{EditorInfo, EditorKeyEvent, EditorKeyRouter, PluginError};
 use objc2::{
     MainThreadMarker, msg_send,
     rc::{Allocated, Retained, autoreleasepool},
-    runtime::AnyClass,
+    runtime::{AnyClass, AnyProtocol, NSObjectProtocol},
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSEventMask, NSRunningApplication, NSView, NSWindow, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask,
 };
-use objc2_audio_toolbox::AudioUnit;
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSString};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRange, NSRect, NSSize, NSString};
+
+use crate::backend::PluginBackend;
 
 #[link(name = "CoreAudioKit", kind = "framework")]
 unsafe extern "C" {
@@ -24,34 +25,48 @@ unsafe extern "C" {
 #[derive(Default)]
 pub struct Editor {
     window: Option<Retained<NSWindow>>,
+    keys: EditorKeyRouter,
+    had_focus: bool,
+    embedded: bool,
     app: Option<Retained<NSApplication>>,
 }
 
 impl Editor {
-    pub fn open(&mut self, unit: AudioUnit, title: &str) -> Result<EditorInfo, PluginError> {
+    pub fn open(&mut self, backend: &mut dyn PluginBackend) -> Result<EditorInfo, PluginError> {
         let mtm = MainThreadMarker::new().ok_or(PluginError::Protocol(
-            "Audio Unit editor requires the macOS main thread",
+            "plugin editor requires the macOS main thread",
         ))?;
         if self.status().is_none() {
-            self.close();
-            let app = self.app.get_or_insert_with(|| {
+            self.close(backend);
+            self.app.get_or_insert_with(|| {
                 let app = NSApplication::sharedApplication(mtm);
                 app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
                 app.finishLaunching();
                 app
             });
 
-            // CoreAudioKit owns the generic controls, and they edit this exact hosted AU.
-            let view: Option<Retained<NSView>> = unsafe {
-                let allocation: Allocated<NSView> = msg_send![&AU_GENERIC_VIEW, alloc];
-                msg_send![allocation, initWithAudioUnit: unit]
+            let au = backend.editor_target();
+            let view: Retained<NSView> = match au {
+                Some(unit) => {
+                    // CoreAudioKit owns these controls for this exact hosted AU.
+                    let view: Option<Retained<NSView>> = unsafe {
+                        let allocation: Allocated<NSView> = msg_send![&AU_GENERIC_VIEW, alloc];
+                        msg_send![allocation, initWithAudioUnit: unit]
+                    };
+                    view.ok_or(PluginError::Protocol(
+                        "Audio Unit editor could not be created",
+                    ))?
+                }
+                None => NSView::initWithFrame(
+                    mtm.alloc(),
+                    NSRect::new(NSPoint::ZERO, NSSize::new(320.0, 180.0)),
+                ),
             };
-            let view = view.ok_or(PluginError::Protocol(
-                "Audio Unit editor could not be created",
-            ))?;
             let frame = view.frame();
-            if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
-                return Err(PluginError::Protocol("Audio Unit editor has no size"));
+            if !valid_size(frame.size) {
+                return Err(PluginError::Protocol(
+                    "plugin editor has invalid dimensions",
+                ));
             }
             let window = unsafe {
                 NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -63,25 +78,45 @@ impl Editor {
                 )
             };
             unsafe { window.setReleasedWhenClosed(false) };
-            window.setTitle(&NSString::from_str(title));
+            window.setTitle(&NSString::from_str(&backend.info().descriptor.name));
             window.setContentView(Some(&view));
+            if au.is_none() {
+                let (width, height) = backend.attach_editor(&view)?;
+                let size = NSSize::new(f64::from(width), f64::from(height));
+                if !valid_size(size) {
+                    backend.detach_editor();
+                    return Err(PluginError::Protocol(
+                        "plugin editor has invalid dimensions",
+                    ));
+                }
+                window.setContentSize(size);
+                self.embedded = true;
+            }
             window.center();
-            window.makeKeyAndOrderFront(None);
-            app.activate();
+            window.orderFrontRegardless();
             self.window = Some(window);
         } else if let Some(window) = &self.window {
-            window.makeKeyAndOrderFront(None);
+            window.orderFrontRegardless();
         }
-        self.status().ok_or(PluginError::Protocol(
-            "Audio Unit editor did not become visible",
-        ))
+        if let Some(info) = self.status() {
+            Ok(info)
+        } else {
+            self.close(backend);
+            Err(PluginError::Protocol(
+                "plugin editor did not become visible",
+            ))
+        }
     }
 
     pub fn status(&self) -> Option<EditorInfo> {
         let window = self.window.as_ref()?;
-        (window.isVisible() && window.windowNumber() > 0).then(|| EditorInfo {
+        let size = window.contentView()?.frame().size;
+        (window.isVisible() && window.windowNumber() > 0 && valid_size(size)).then(|| EditorInfo {
             worker_pid: process::id(),
             window_number: window.windowNumber() as i64,
+            width: size.width.round() as u32,
+            height: size.height.round() as u32,
+            text_input: takes_typing(window),
         })
     }
 
@@ -89,11 +124,10 @@ impl Editor {
         self.window.is_some()
     }
 
-    pub fn pump(&mut self) {
-        let Some(app) = &self.app else { return };
-        if self.window.is_none() {
+    pub fn pump(&mut self, backend: &mut dyn PluginBackend) {
+        let (Some(app), Some(window)) = (&self.app, &self.window) else {
             return;
-        }
+        };
         autoreleasepool(|_| {
             let past = NSDate::distantPast();
             // Keep the main thread responsive to the next bounded IPC request.
@@ -105,37 +139,147 @@ impl Editor {
                     true,
                 );
                 let Some(event) = event else { break };
-                app.sendEvent(&event);
+                if !route_key(&mut self.keys, window.windowNumber(), &event, || {
+                    takes_typing(window)
+                }) {
+                    app.sendEvent(&event);
+                }
             }
             app.updateWindows();
         });
+        let focused = window.isKeyWindow();
+        if self.had_focus && !focused {
+            self.keys.release_all();
+        }
+        self.had_focus = focused;
         if self.status().is_none() {
-            self.close();
+            self.close(backend);
         }
     }
 
-    pub fn close(&mut self) {
+    pub fn service(
+        &mut self,
+        backend: &mut dyn PluginBackend,
+        claims: &[i32],
+    ) -> (Option<EditorInfo>, Vec<EditorKeyEvent>) {
+        self.keys.set_claimed(claims);
+        self.pump(backend);
+        (self.status(), self.keys.drain())
+    }
+
+    pub fn close(&mut self, backend: &mut dyn PluginBackend) {
+        if std::mem::take(&mut self.embedded) {
+            backend.detach_editor();
+        }
+        self.release_window();
+    }
+
+    fn release_window(&mut self) {
+        self.keys.release_all();
+        self.had_focus = false;
         if let Some(window) = self.window.take() {
-            let was_active = self.app.as_ref().is_some_and(|app| app.isActive());
             if window.isVisible() {
                 window.close();
             }
             // Release the view and its AU listeners before the hosting worker disposes the AU.
             window.setContentView(None);
-            if was_active
-                && let Some(parent) =
-                    NSRunningApplication::runningApplicationWithProcessIdentifier(unsafe {
-                        libc::getppid()
-                    })
-            {
-                parent.activateWithOptions(NSApplicationActivationOptions::empty());
-            }
         }
     }
 }
 
 impl Drop for Editor {
     fn drop(&mut self) {
-        self.close();
+        self.release_window();
+    }
+}
+
+pub(crate) fn valid_size(size: NSSize) -> bool {
+    (1.0..=4096.0).contains(&size.width) && (1.0..=4096.0).contains(&size.height)
+}
+
+fn takes_typing(window: &NSWindow) -> bool {
+    let Some(responder) = window.firstResponder() else {
+        return false;
+    };
+    if responder.isKindOfClass(objc2::class!(NSText)) {
+        return true;
+    }
+    AnyProtocol::get(c"NSTextInputClient").is_some_and(|protocol| {
+        if !responder.conformsToProtocol(protocol) {
+            return false;
+        }
+        // NSTextInputClient requires selectedRange and uses NSNotFound when inactive.
+        let selection: NSRange = unsafe { msg_send![&*responder, selectedRange] };
+        selection.location != isize::MAX as usize
+    })
+}
+
+fn route_key(
+    keys: &mut EditorKeyRouter,
+    window_number: isize,
+    event: &NSEvent,
+    takes_typing: impl FnOnce() -> bool,
+) -> bool {
+    let down = match event.r#type() {
+        NSEventType::KeyDown => true,
+        NSEventType::KeyUp => false,
+        _ => return false,
+    };
+    if event.windowNumber() != window_number {
+        return false;
+    }
+    let modifiers = event.modifierFlags().intersects(
+        NSEventModifierFlags::Command
+            | NSEventModifierFlags::Control
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Shift,
+    );
+    let typing = down && takes_typing();
+    let token = event
+        .charactersIgnoringModifiers()
+        .filter(|characters| characters.length() > 0)
+        .map_or(0, |characters| i32::from(characters.characterAtIndex(0)));
+    keys.route(event.keyCode(), token, down, modifiers, typing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_event_routing_is_local_and_respects_text_entry() {
+        autoreleasepool(|_| {
+            let key = NSString::from_str("a");
+            let event = |kind, modifiers, window| {
+                NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    kind, NSPoint::ZERO, modifiers, 0.0, window, None, &key, &key, false, 0,
+                )
+                .unwrap()
+            };
+            let mut keys = EditorKeyRouter::default();
+            keys.set_claimed(&[65]);
+            let down = event(NSEventType::KeyDown, NSEventModifierFlags::empty(), 17);
+            let modified = event(NSEventType::KeyDown, NSEventModifierFlags::Command, 17);
+            let up = event(NSEventType::KeyUp, NSEventModifierFlags::Shift, 17);
+            assert!(!route_key(&mut keys, 42, &down, || false));
+            assert!(!route_key(&mut keys, 17, &down, || true));
+            assert!(!route_key(&mut keys, 17, &modified, || false));
+            assert!(route_key(&mut keys, 17, &down, || false));
+            keys.set_claimed(&[]);
+            assert!(route_key(&mut keys, 17, &up, || true));
+            assert_eq!(
+                keys.drain(),
+                [
+                    EditorKeyEvent {
+                        token: 65,
+                        down: true
+                    },
+                    EditorKeyEvent {
+                        token: 65,
+                        down: false
+                    },
+                ],
+            );
+        });
     }
 }

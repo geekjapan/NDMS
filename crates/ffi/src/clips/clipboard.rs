@@ -24,6 +24,7 @@ pub(crate) struct Clipboard {
     single: Option<ClipEntry>,
     block: Option<block::Block>,
     pub(super) last: Vec<(i32, i32)>,
+    pub(crate) last_move_kept_device_automation: bool,
 }
 
 #[derive(Clone)]
@@ -109,7 +110,7 @@ fn checked_end(engine: &Engine, kind: &str, clip: &Value) -> Result<f64, NotaRes
         .ok_or(INVALID)
 }
 
-fn in_range(point: &Value, start: f64, end: f64) -> bool {
+pub(super) fn in_range(point: &Value, start: f64, end: f64) -> bool {
     let beat = field(point, "beat", 0.);
     beat >= start - EPSILON && beat <= end + EPSILON
 }

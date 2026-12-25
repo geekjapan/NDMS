@@ -105,7 +105,7 @@ pub(super) fn apply(
                     let span = match kind {
                         ClipKind::Midi => midi_span(clip, start)?,
                         ClipKind::Audio => {
-                            placement = Some(audio_span(&mut media, clip, start)?);
+                            placement = Some(audio_span(&mut media, clip, start, false)?);
                             placement.as_ref().unwrap().span
                         }
                     };
@@ -319,6 +319,7 @@ fn audio_span(
     media: &mut Media<'_>,
     clip: &Value,
     start: f64,
+    virtual_origin: bool,
 ) -> Result<AudioPlacement, SessionError> {
     let offset = number(clip, "sourceOffsetFrames", Some(0.))?;
     let frames = if clip["lengthFrames"].is_null() {
@@ -368,13 +369,59 @@ fn audio_span(
             .beat_at_seconds(media.tempo.seconds_at(start) + frames as f64 / rate)
             - start
     };
-    let span = checked_span(start, duration, Some(rate))?;
+    let span = if virtual_origin && start < 0.0 && start.is_finite() {
+        checked_span(0.0, duration, Some(rate))?;
+        Span {
+            start,
+            end: start + duration,
+            rate: Some(rate),
+        }
+    } else {
+        checked_span(start, duration, Some(rate))?
+    };
     Ok(AudioPlacement {
         span,
         source,
         warp,
         retained: !retained.is_null(),
     })
+}
+
+/// Slice the placed repetitions of a Session audio slot with the same source geometry
+/// and edge treatment as Arrangement sections.
+pub fn slice_session_audio(
+    document: &ProjectDocument,
+    tempo: &TempoMap,
+    slot: &Value,
+    placements: impl IntoIterator<Item = (f64, f64, f64)>,
+) -> Result<Vec<Value>, SessionError> {
+    let mut media = Media {
+        document,
+        files: HashMap::new(),
+        tempo: tempo.clone(),
+    };
+    let mut pieces = Vec::new();
+    for (origin, start, stop) in placements {
+        let audio = audio_span(&mut media, slot, origin, true)?;
+        let from = start.max(audio.span.start);
+        let to = stop.min(audio.span.end);
+        if to - from <= EPSILON
+            || audio.span.rate.is_some_and(|rate| {
+                audio.warp.is_none() && (tempo.seconds_at(to) - tempo.seconds_at(from)) * rate < 1.0
+            })
+        {
+            continue;
+        }
+        let mut piece = slot.clone();
+        slice_audio(&mut piece, &audio, tempo, from, to)?;
+        piece["startBeat"] = json!(from);
+        // The saved-recording boundary requires the asset's explicit nonzero extent.
+        if piece["lengthFrames"].as_u64().unwrap_or(0) == 0 {
+            piece["lengthFrames"] = json!(audio.source.frames);
+        }
+        pieces.push(piece);
+    }
+    Ok(pieces)
 }
 
 fn warp_window(clip: &Value) -> Result<Option<(f64, f64)>, SessionError> {

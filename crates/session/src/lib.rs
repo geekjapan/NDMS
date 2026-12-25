@@ -17,6 +17,7 @@ mod rack_transactions;
 mod recording;
 mod routing;
 mod section_edit;
+pub use section_edit::slice_session_audio;
 mod session_scenes;
 mod session_slots;
 mod studio;

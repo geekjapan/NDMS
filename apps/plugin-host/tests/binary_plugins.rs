@@ -233,3 +233,55 @@ fn vst3_instrument_receives_timed_notes_and_automation() {
     thread::sleep(Duration::from_millis(20));
     assert_eq!(audio.take_previous_block(), second);
 }
+
+#[test]
+#[ignore = "opens the explicitly approved self-built NDMS VST3 Cocoa editor"]
+fn vst3_native_cocoa_editor_resizes_keeps_typing_local_and_closes() {
+    use ndms_plugins::MidiEvent;
+
+    let path = std::env::var_os("NDMS_TEST_VST3_EDITOR").expect("self-built VST3 editor fixture");
+    let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
+    let id = "vst3:4e444d53544553544e4f544556335431".parse().unwrap();
+    assert!(PluginHost::open(worker, id, RATE, TIMEOUT).is_err());
+    let approval = StagedBinary::stage(BinaryFormat::Vst3, Path::new(&path))
+        .unwrap()
+        .approve();
+    let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+    assert!(host.editor_status().unwrap().is_none());
+    assert!(
+        host.service_editor(&[i32::from(b'A')])
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    let open = host.open_editor().unwrap();
+    assert_eq!((open.width, open.height), (420, 210));
+    assert!(open.text_input);
+    assert!(open.window_number > 0);
+    assert_eq!(host.open_editor().unwrap(), open);
+    assert_eq!(
+        host.service_editor(&[65]).unwrap(),
+        (Some(open.clone()), vec![])
+    );
+    let first = host
+        .process_with_midi(
+            &[[0.0; 2]; BLOCK_FRAMES],
+            &[],
+            &[MidiEvent {
+                frame_offset: 3,
+                data: [0x90, 60, 127],
+                note_id: Some(1),
+            }],
+        )
+        .unwrap();
+    assert_eq!(first[..3], [[0.0; 2]; 3]);
+    assert_eq!(first[3..], [[0.5; 2]; BLOCK_FRAMES - 3]);
+    host.close_editor().unwrap();
+    assert_eq!(host.service_editor(&[]).unwrap(), (None, vec![]));
+    let reopened = host.open_editor().unwrap();
+    assert_eq!(reopened.worker_pid, open.worker_pid);
+    assert_ne!(reopened.window_number, open.window_number);
+    assert_eq!((reopened.width, reopened.height), (420, 210));
+    assert!(reopened.text_input);
+    host.close().unwrap();
+}

@@ -25,6 +25,7 @@ struct GraphSources<'a> {
     document: &'a ProjectDocument,
     overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
     warp_build: &'a crate::warp_auto::build::WarpBuild,
+    track_ids: &'a [i32],
 }
 
 impl GraphSources<'_> {
@@ -52,17 +53,21 @@ pub(crate) struct Runtime {
     preview: preview::Preview,
     synthetic_preview: Option<(u32, preview::Mixer)>,
     output: Option<Output>,
+    pub(crate) external_midi: crate::external_midi::Routes,
     master_stereo: StereoMaster,
     readback: GraphReadback,
     device_telemetry: ndms_effects::DeviceTelemetryPolicy,
+    hybrid: crate::hybrid::Configuration,
     revision: u64,
     retired_xruns: u64,
 }
 
 #[derive(Default)]
 struct GraphReadback {
+    hybrid: Option<ndms_engine::HybridObserver>,
     streaming: Option<StreamingObserver>,
     stereo: Option<std::sync::Arc<StereoReadback>>,
+    routing_activity: Option<std::sync::Arc<ndms_engine::RoutingActivityReadback>>,
     racks: Vec<ndms_engine::RackObserver>,
     effects: Vec<ndms_engine::EffectReadback>,
     midi_effects: Vec<ndms_engine::MidiEffectReadback>,
@@ -78,8 +83,10 @@ impl GraphReadback {
         renderer: &mut Renderer,
         master_stereo: StereoMaster,
         policy: &ndms_effects::DeviceTelemetryPolicy,
+        routing_activity: Option<ndms_engine::RoutingActivityPlan>,
     ) -> Result<Self, NotaResult> {
         let graph = Self {
+            hybrid: None,
             racks: renderer.observe_racks(),
             effects: renderer.observe_effects(),
             midi_effects: renderer.observe_midi_effects(),
@@ -90,6 +97,7 @@ impl GraphReadback {
                     .map_err(|_| NotaResult::Unknown)?,
             ),
             modulators: renderer.modulator_observers(),
+            routing_activity: routing_activity.map(|plan| renderer.observe_routing_activity(plan)),
             strip_latencies: (0..)
                 .map_while(|track| renderer.strip_latency(NodeId::Track(track)))
                 .collect(),
@@ -115,6 +123,30 @@ impl GraphReadback {
 }
 
 impl Runtime {
+    pub(crate) fn hybrid_mode(&self) -> crate::hybrid::Mode {
+        self.hybrid.mode
+    }
+
+    pub(crate) fn set_hybrid_mode(&mut self, mode: crate::hybrid::Mode) {
+        self.hybrid.mode = mode;
+    }
+
+    pub(crate) fn hybrid_stats(&self) -> ndms_engine::HybridStatistics {
+        if let Some(output) = self.output.as_ref().filter(|output| output.is_available()) {
+            let snapshot = output.snapshot();
+            if !snapshot.closed && !snapshot.faulted && snapshot.stamp.revision == self.revision {
+                if let Some(hybrid) = &self.readback.hybrid {
+                    return hybrid.stats(snapshot.playing && !snapshot.render_faulted);
+                }
+                return ndms_engine::HybridStatistics {
+                    live_tracks: self.readback.strip_latencies.len(),
+                    ..self.hybrid.counters.stats()
+                };
+            }
+        }
+        self.hybrid.counters.stats()
+    }
+
     pub(crate) fn device_telemetry_policy(&self) -> &ndms_effects::DeviceTelemetryPolicy {
         &self.device_telemetry
     }
@@ -166,6 +198,7 @@ impl Runtime {
         beat: f64,
         playing: bool,
         restart: bool,
+        routing_activity: ndms_engine::RoutingActivityPlan,
     ) -> Result<(), NotaResult> {
         if self.running() && !restart {
             return Ok(());
@@ -177,12 +210,21 @@ impl Runtime {
         let (mut renderer, provider) = graph.prepare(rate)?;
         let frame = tempo.beat_to_frame(beat, rate);
         renderer.seek(frame);
+        let external =
+            self.external_midi
+                .prepare(graph.document.manifest(), graph.track_ids, &mut renderer);
         renderer
             .preload_streaming_at(frame)
             .map_err(|_| NotaResult::Unknown)?;
         let master_stereo = StereoMaster::default();
-        let readback =
-            GraphReadback::prepare(&mut renderer, master_stereo.clone(), &self.device_telemetry)?;
+        let hybrid = self.hybrid.attach(&mut renderer, graph.document, frame)?;
+        let mut readback = GraphReadback::prepare(
+            &mut renderer,
+            master_stereo.clone(),
+            &self.device_telemetry,
+            Some(routing_activity),
+        )?;
+        readback.hybrid = hybrid;
         let stamp = self.next_stamp()?;
         self.stop();
         let mut mixer = self.preview.attach(rate);
@@ -202,6 +244,7 @@ impl Runtime {
                 return Err(NotaResult::AudioDevice);
             }
         };
+        self.external_midi.commit(external);
         if playing {
             output.control().play();
         }
@@ -209,6 +252,9 @@ impl Runtime {
         self.revision = stamp.revision;
         self.output = Some(output);
         self.master_stereo = master_stereo;
+        if readback.hybrid.is_some() {
+            self.hybrid.counters.invalidate();
+        }
         self.readback = readback;
         Ok(())
     }
@@ -222,12 +268,16 @@ impl Runtime {
 
     pub(crate) fn stop(&mut self) -> Option<(u64, u32)> {
         let position = self.position();
+        if self.readback.hybrid.is_some() {
+            self.hybrid.counters.invalidate();
+        }
         self.readback = GraphReadback::default();
         self.master_stereo = StereoMaster::default();
         if let Some(output) = self.output.take() {
             self.retired_xruns = self.retired_xruns.saturating_add(output.xrun_count());
             drop(output);
         }
+        self.external_midi.stop();
         self.synthetic_preview = None;
         self.preview.detach();
         position
@@ -272,6 +322,13 @@ impl Runtime {
     pub(crate) fn stereo_readback(&self) -> Option<&StereoReadback> {
         self.graph_is_current().then_some(())?;
         self.readback.stereo.as_deref()
+    }
+
+    pub(crate) fn routing_activity_readback(
+        &self,
+    ) -> Option<&ndms_engine::RoutingActivityReadback> {
+        self.graph_is_current().then_some(())?;
+        self.readback.routing_activity.as_deref()
     }
 
     pub(crate) fn instrument_readback(&self) -> Option<&ndms_engine::InstrumentReadback> {
@@ -420,9 +477,15 @@ impl Runtime {
             .map(|output| output.config().clone())
     }
 
-    pub(crate) fn position(&self) -> Option<(u64, u32)> {
+    pub(crate) fn transport_beat(&self) -> Option<f64> {
         let output = self.output.as_ref()?;
         let snapshot = output.snapshot();
+        (!snapshot.closed && !snapshot.faulted && !snapshot.render_faulted)
+            .then_some(snapshot.session_beat)
+    }
+
+    fn position(&self) -> Option<(u64, u32)> {
+        let snapshot = self.output.as_ref()?.snapshot();
         (!snapshot.closed && !snapshot.faulted).then_some((snapshot.position, snapshot.sample_rate))
     }
 
@@ -433,24 +496,71 @@ impl Runtime {
         if playing {
             output.control().play();
         } else {
+            self.external_midi.flush();
             let frame = output.snapshot().position;
             output.control().stop();
             output.control().seek(frame);
         }
     }
 
-    pub(crate) fn seek(&mut self, beat: f64, tempo: &TempoMap) {
+    pub(crate) fn seek(&mut self, beat: f64) {
         if let Some(output) = &mut self.output {
-            let frame = tempo.beat_to_frame(beat, output.sample_rate());
-            output.control().seek(frame);
+            output.control().seek_beat(beat);
         }
     }
 
-    pub(crate) fn publish(
+    pub(crate) fn publish_graph(
         &mut self,
         document: &ProjectDocument,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
         warp_build: &crate::warp_auto::build::WarpBuild,
+        routing_activity: Option<ndms_engine::RoutingActivityPlan>,
+        track_ids: &[i32],
+        preserve_beat: bool,
+    ) -> Result<(), NotaResult> {
+        self.publish_graph_with(
+            GraphSources {
+                document,
+                overrides,
+                warp_build,
+                track_ids,
+            },
+            routing_activity,
+            preserve_beat,
+            false,
+        )
+    }
+
+    pub(crate) fn refresh_hybrid_graph(
+        &mut self,
+        document: &ProjectDocument,
+        overrides: &BTreeMap<PathBuf, StreamingPolicy>,
+        warp_build: &crate::warp_auto::build::WarpBuild,
+        routing_activity: ndms_engine::RoutingActivityPlan,
+        track_ids: &[i32],
+    ) -> Result<(), NotaResult> {
+        if self.hybrid.mode == crate::hybrid::Mode::Off && self.readback.hybrid.is_none() {
+            return Ok(());
+        }
+        self.publish_graph_with(
+            GraphSources {
+                document,
+                overrides,
+                warp_build,
+                track_ids,
+            },
+            Some(routing_activity),
+            false,
+            true,
+        )
+    }
+
+    fn publish_graph_with(
+        &mut self,
+        graph: GraphSources<'_>,
+        routing_activity: Option<ndms_engine::RoutingActivityPlan>,
+        preserve_beat: bool,
+        keep_existing_serial: bool,
     ) -> Result<(), NotaResult> {
         let stamp = self.next_stamp()?;
         let Some(output) = &mut self.output else {
@@ -458,26 +568,43 @@ impl Runtime {
         };
         output.control().reclaim();
         self.preview.reclaim();
-        let graph = GraphSources {
-            document,
-            overrides,
-            warp_build,
-        };
         let (mut renderer, provider) = graph.prepare(output.sample_rate())?;
+        let external =
+            self.external_midi
+                .prepare(graph.document.manifest(), graph.track_ids, &mut renderer);
+        let outgoing = output.snapshot();
+        let preload = if preserve_beat {
+            renderer.arrangement_frame_at(outgoing.session_beat)
+        } else {
+            outgoing.position
+        };
         renderer
-            .preload_streaming_at(output.snapshot().position)
+            .preload_streaming_at(preload)
             .map_err(|_| NotaResult::Unknown)?;
-        let readback = GraphReadback::prepare(
+        let hybrid = self.hybrid.attach(&mut renderer, graph.document, preload)?;
+        if keep_existing_serial && hybrid.is_none() && self.readback.hybrid.is_none() {
+            return Ok(());
+        }
+        let mut readback = GraphReadback::prepare(
             &mut renderer,
             self.master_stereo.clone(),
             &self.device_telemetry,
+            routing_activity,
         )?;
-        output
-            .control()
-            .publish(stamp, renderer)
-            .map_err(|_| NotaResult::Unknown)?;
+        readback.hybrid = hybrid;
+        let control = output.control();
+        let published = if preserve_beat {
+            control.publish_preserving_beat(stamp, renderer)
+        } else {
+            control.publish(stamp, renderer)
+        };
+        published.map_err(|_| NotaResult::Unknown)?;
+        self.external_midi.commit(external);
         provider.commit();
         self.revision = stamp.revision;
+        if self.readback.hybrid.is_some() || readback.hybrid.is_some() {
+            self.hybrid.counters.invalidate();
+        }
         self.readback = readback;
         Ok(())
     }
@@ -486,11 +613,22 @@ impl Runtime {
         &mut self,
         document: &ProjectDocument,
         warp_build: &crate::warp_auto::build::WarpBuild,
+        routing_activity: Option<ndms_engine::RoutingActivityPlan>,
     ) {
         self.preview.stop();
         self.preview.set_tone(false);
+        if !self.has_output() {
+            self.external_midi.clear();
+        }
         if self
-            .publish(document, &BTreeMap::new(), warp_build)
+            .publish_graph(
+                document,
+                &BTreeMap::new(),
+                warp_build,
+                routing_activity,
+                &[],
+                false,
+            )
             .is_err()
         {
             self.stop();
@@ -583,16 +721,20 @@ impl Engine {
         let overrides = self.streaming_overrides(&document, None)?;
         let beat = self.position();
         let playing = self.playing();
+        let routing_activity = self.routing_activity_plan();
+        let track_ids = self.ordered_track_ids();
         if let Err(error) = self.runtime.start(
             GraphSources {
                 document: &document,
                 overrides: &overrides,
                 warp_build: &self.warp_build,
+                track_ids: &track_ids,
             },
             &settings,
             beat,
             playing,
             restart,
+            routing_activity,
         ) {
             self.audio.set_output_state(
                 self.runtime.output_config(),

@@ -13,7 +13,10 @@ use serde_json::json;
 
 use crate::audio::AudioChild;
 use crate::midi::prepare_chain;
-use crate::{Chain, Child, MacroMapping, RackError, RackKind, RackReadback, RackState};
+use crate::{
+    Chain, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, MacroMapping,
+    RackError, RackHosts, RackKind, RackReadback, RackState,
+};
 
 const MAX_BLOCK: usize = 16_384;
 const EVENT_CAPACITY: usize = MAX_BLOCK_NOTES * 4 + 1;
@@ -24,6 +27,7 @@ type SidechainResolver<'audio, 'callback> =
 enum Source {
     Instrument(Instrument),
     Drum(Box<InstrumentRack>),
+    Hosted(Box<dyn HostedInstrument>),
 }
 
 struct Pad {
@@ -149,7 +153,7 @@ impl InstrumentRack {
             && self.branches.iter().any(|branch| match &branch.source {
                 Some(Source::Instrument(instrument)) => instrument.audition_active(),
                 Some(Source::Drum(rack)) => rack.audition_active(),
-                None => false,
+                Some(Source::Hosted(_)) | None => false,
             })
     }
 
@@ -207,28 +211,55 @@ impl InstrumentRack {
         tempo: &TempoMap,
         track: Option<usize>,
     ) -> Result<Self, RackError> {
+        Self::prepare_with_hosted(
+            doc,
+            state,
+            PrepareSpec {
+                sample_rate,
+                max_block,
+            },
+            tempo,
+            track,
+            RackHosts::default(),
+        )
+    }
+
+    pub fn prepare_with_hosted(
+        doc: &ProjectDocument,
+        state: &RackState,
+        spec: PrepareSpec,
+        tempo: &TempoMap,
+        track: Option<usize>,
+        mut hosts: RackHosts,
+    ) -> Result<Self, RackError> {
         let mut state = state.clone();
         state.apply_initial_macros()?;
-        Self::prepare_applied(
+        let rack = Self::prepare_applied(
             doc,
             &state,
-            sample_rate,
-            max_block,
+            spec,
             tempo,
             0,
-            track.map(|t| (t, None)),
-        )
+            track.map(|track| (track, None)),
+            &mut hosts,
+        )?;
+        if !hosts.effects.is_empty() || !hosts.instruments.is_empty() {
+            return Err(RackError::Invalid("unused hosted rack binding"));
+        }
+        Ok(rack)
     }
 
     fn prepare_applied(
         doc: &ProjectDocument,
         state: &RackState,
-        sample_rate: u32,
-        max_block: usize,
+        spec: PrepareSpec,
         tempo: &TempoMap,
         depth: usize,
         rack_location: Option<(usize, Option<usize>)>,
+        hosts: &mut RackHosts,
     ) -> Result<Self, RackError> {
+        let sample_rate = spec.sample_rate;
+        let max_block = spec.max_block;
         if !matches!(state.kind, RackKind::Instrument | RackKind::Drum)
             || sample_rate == 0
             || max_block == 0
@@ -264,7 +295,7 @@ impl InstrumentRack {
                 drum,
                 chain: index,
             });
-            let source = prepare_source(doc, chain, spec, tempo, depth, address)?;
+            let source = prepare_source(doc, chain, spec, tempo, depth, address, hosts)?;
             let one_shot =
                 matches!(&source, Some(Source::Instrument(leaf)) if leaf.plays_one_shot());
             let pad = if drum && chain.trigger >= 0 {
@@ -295,17 +326,30 @@ impl InstrumentRack {
             let effects = chain
                 .effects
                 .iter()
-                .map(|child| AudioChild::prepare(child, spec))
+                .enumerate()
+                .map(|(slot, child)| {
+                    AudioChild::prepare_hosted(
+                        child,
+                        spec,
+                        &mut hosts.effects,
+                        HostedEffectAddress {
+                            drum: address.and_then(|address| address.drum),
+                            chain: index,
+                            slot,
+                        },
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let pan = chain.pan.clamp(-1.0, 1.0);
             let gain = chain.gain.clamp(0.0, 4.0);
             let source_tail = match &source {
                 Some(Source::Instrument(leaf)) => leaf.tail_frames(),
                 Some(Source::Drum(nested)) => nested.tail_frames(),
-                None => 0,
+                Some(Source::Hosted(_)) | None => 0,
             };
             let source_latency = match &source {
                 Some(Source::Drum(nested)) => nested.latency_frames(),
+                Some(Source::Hosted(host)) => host.latency_frames(),
                 _ => 0,
             };
             let insert_tail = effects
@@ -385,6 +429,7 @@ impl InstrumentRack {
             match &mut branch.source {
                 Some(Source::Instrument(leaf)) => leaf.reset(),
                 Some(Source::Drum(nested)) => nested.reset(),
+                Some(Source::Hosted(host)) => host.reset(),
                 None => {}
             }
             if let Some(pad) = &mut branch.pad {
@@ -430,14 +475,14 @@ impl InstrumentRack {
     pub fn nested_drum(&self, outer: usize) -> Option<&InstrumentRack> {
         match self.branches.get(outer)?.source.as_ref()? {
             Source::Drum(rack) => Some(rack),
-            Source::Instrument(_) => None,
+            Source::Instrument(_) | Source::Hosted(_) => None,
         }
     }
 
     pub fn nested_drum_mut(&mut self, outer: usize) -> Option<&mut InstrumentRack> {
         match self.branches.get_mut(outer)?.source.as_mut()? {
             Source::Drum(rack) => Some(rack),
-            Source::Instrument(_) => None,
+            Source::Instrument(_) | Source::Hosted(_) => None,
         }
     }
 
@@ -677,6 +722,10 @@ impl InstrumentRack {
                     }
                 }
                 Source::Drum(nested) => nested.process(scratch, events, context),
+                Source::Hosted(host) => {
+                    scratch.fill([0.0; 2]);
+                    host.process(scratch, events, context);
+                }
             }
             if let Some(part) = &mut branch.part {
                 part.pre[..scratch.len()].copy_from_slice(scratch);
@@ -722,6 +771,7 @@ fn prepare_source(
     tempo: &TempoMap,
     depth: usize,
     address: Option<RackGrainAddress>,
+    hosts: &mut RackHosts,
 ) -> Result<Option<Source>, RackError> {
     let Child {
         kind,
@@ -729,8 +779,21 @@ fn prepare_source(
         payload,
         ..
     } = &chain.instrument;
+    if let Some(host) = address.and_then(|address| {
+        hosts.instruments.remove(&HostedInstrumentAddress {
+            drum: address.drum,
+            chain: address.chain,
+        })
+    }) {
+        if *kind != -1 || chain.instrument.bypassed || plugin_id != host.identifier() {
+            return Err(RackError::Invalid(
+                "hosted instrument binding does not match rack child",
+            ));
+        }
+        return Ok(Some(Source::Hosted(host)));
+    }
     if *kind == -1 {
-        return if plugin_id.is_empty() {
+        return if plugin_id.is_empty() || chain.instrument.bypassed {
             Ok(None)
         } else {
             Err(RackError::Unsupported("hosted instrument in rack"))
@@ -747,11 +810,11 @@ fn prepare_source(
             InstrumentRack::prepare_applied(
                 doc,
                 nested,
-                spec.sample_rate,
-                spec.max_block,
+                spec,
                 tempo,
                 depth + 1,
                 address.map(|address| (address.track, Some(address.chain))),
+                hosts,
             )?,
         ))));
     }

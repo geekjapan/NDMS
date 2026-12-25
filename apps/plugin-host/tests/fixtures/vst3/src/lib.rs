@@ -13,6 +13,9 @@ use vst3::{
     uid,
 };
 
+#[cfg(all(feature = "editor", target_os = "macos"))]
+mod editor;
+
 const INSTRUMENT: bool = cfg!(feature = "instrument");
 const CLASS_ID: TUID = if INSTRUMENT {
     uid(0x4e444d53, 0x54455354, 0x4e4f5445, 0x56335431)
@@ -375,7 +378,12 @@ impl IEditControllerTrait for Gain {
     unsafe fn setComponentHandler(&self, _: *mut IComponentHandler) -> tresult {
         kResultOk
     }
-    unsafe fn createView(&self, _: FIDString) -> *mut IPlugView {
+    unsafe fn createView(&self, name: FIDString) -> *mut IPlugView {
+        #[cfg(all(feature = "editor", target_os = "macos"))]
+        if !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) } == c"editor" {
+            return editor::create();
+        }
+        let _ = name;
         ptr::null_mut()
     }
 }

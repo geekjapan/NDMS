@@ -18,13 +18,13 @@ pub struct TempoPoint {
     pub curve: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TempoMap {
     segments: Vec<Segment>,
     has_tempo_lane: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Segment {
     beat: f64,
     seconds: f64,
@@ -34,7 +34,7 @@ struct Segment {
     change: Change,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Change {
     Flat,
     Linear { relative_delta: f64 },

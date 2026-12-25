@@ -5,6 +5,8 @@
 mod clips;
 mod lanes;
 
+pub use clips::slice_session_audio;
+
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, validate_span};

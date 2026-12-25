@@ -5,7 +5,7 @@
 
 mod auto_gain;
 pub(crate) use auto_gain::WindowLoudness;
-mod ceiling;
+pub(crate) mod ceiling;
 mod compressor;
 mod dynamic_eq;
 

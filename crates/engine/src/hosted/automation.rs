@@ -31,6 +31,14 @@ pub(super) fn instrument_lane(lane: &Value) -> bool {
 }
 
 impl AutomationLanes {
+    pub(super) fn empty(rate: u32) -> Self {
+        Self {
+            lanes: Vec::new(),
+            timing: ParameterTiming::SampleOffset,
+            rate,
+        }
+    }
+
     pub(super) fn bind(
         owner: &Value,
         slot: Option<usize>,

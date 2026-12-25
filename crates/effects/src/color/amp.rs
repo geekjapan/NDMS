@@ -7,6 +7,9 @@ use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, parameter_index, tanh};
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
+mod observation;
+use observation::Meter;
+
 const DEFAULTS: [f32; 24] = [
     2.0, 3.0, 5.0, 5.0, 5.0, 5.0, 5.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5119, 0.4732, 0.0, 0.0,
     1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
@@ -110,6 +113,38 @@ const MODELS: [Model; 7] = [
     },
 ];
 
+fn shaper(p: [f32; 24], model: &'static Model) -> (impl Fn(f32) -> f32 + Copy, f32, f32) {
+    let gain = p[1] / 10.0;
+    let drive = model.drive * (0.35 + gain * gain * 3.0);
+    let even = p[19] >= 0.5;
+    let makeup = if even {
+        1.0
+    } else {
+        (1.6 / drive.max(0.001).sqrt()).clamp(0.2, 2.5)
+    };
+    let bias_dc = model.bias.tanh();
+    let shape = move |input| {
+        if even {
+            let pre = input * drive * 0.5;
+            let harmonic = 0.5 * (tanh(pre + 0.6) + tanh(0.6 - pre)) - 0.537_049_6;
+            input - harmonic * (0.4 + 1.4 * gain)
+        } else {
+            let mut sample = tanh(input * drive + model.bias);
+            for _ in 1..model.stages {
+                sample = tanh(sample * 2.0);
+            }
+            sample - bias_dc
+        }
+    };
+    (shape, makeup, drive)
+}
+
+struct Chain {
+    filters: [Coeff; 16],
+    lowpass: f64,
+    highpass: f64,
+}
+
 pub(super) struct Amp {
     params: [f32; 24],
     rate: f64,
@@ -124,6 +159,7 @@ pub(super) struct Amp {
     mix: Ramp,
     quiet_frames: usize,
     feed_peak: f32,
+    meter: Option<Meter>,
 }
 
 impl Amp {
@@ -150,12 +186,11 @@ impl Amp {
             mix: Default::default(),
             quiet_frames: 0,
             feed_peak: 0.0,
+            meter: None,
         }
     }
 
-    fn coefficients(&self, model: &Model) -> [Coeff; 16] {
-        let p = self.params;
-        let rate = self.rate;
+    fn coefficients(p: [f32; 24], rate: f64, model: &Model) -> Chain {
         let cab = p[9].round() as usize;
         let mic = p[10].round() as usize;
         let axis = f64::from(p[11]);
@@ -168,7 +203,8 @@ impl Amp {
             f64::from(model.cab_lp * [1.0, 0.9, 1.0, 1.15, 0.72][cab] * [1.0, 1.28, 0.8][mic]);
         let cab_hp = f64::from(model.cab_hp * [1.0, 1.10, 1.0, 0.90, 0.70][cab]);
         let halvings = (5.0 / exp_map(p[15], 1.0, 30.0).max(1.0)).log2();
-        [
+        let cab_lp = (cab_lp * (1.0 - axis * 0.45)).max(800.0).min(rate * 0.45);
+        let filters = [
             hp(model.pre_hp),
             shelf(
                 2500.0,
@@ -189,7 +225,7 @@ impl Amp {
             shelf(4500.0, f64::from((p[5] - 5.0) / 5.0 * 8.0), true),
             peak(85.0, if p[22] >= 0.5 { 5.0 } else { 0.0 }, 0.9),
             hp(cab_hp),
-            lp((cab_lp * (1.0 - axis * 0.45)).max(800.0).min(rate * 0.45)),
+            lp(cab_lp),
             peak(
                 [100.0, 125.0, 105.0, 90.0, 70.0][cab],
                 [0.0, 2.0, 3.0, 4.5, 4.0][cab],
@@ -221,17 +257,153 @@ impl Amp {
             } else {
                 Coeff::default()
             },
-        ]
+        ];
+        Chain {
+            filters,
+            lowpass: cab_lp,
+            highpass: cab_hp,
+        }
     }
 }
 
 impl Processor for Amp {
     fn reset(&mut self) {
+        let meter = self.meter.take();
         *self = Self::from_params(self.params, self.rate);
+        self.meter = meter;
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
+    }
+
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Deferred)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(2)
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter
+            .get_or_insert_with(|| Meter::new(self.rate, self.params));
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        self.meter.as_ref().map(Meter::layers)
     }
 
     fn parameter_count(&self) -> u32 {
         NAMES.len() as u32
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        use crate::device_text::frequency;
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let model =
+            ["Clean", "Boost", "Blues", "Rock", "Lead", "Heavy", "Bass"][p[0].round() as usize];
+        let mid = frequency(exp_map(p[14], 200.0, 2000.0));
+        let mut text = format!(
+            "{model} - gain {:.1} - bass {:.1} / mid {:.1} @ {mid} / treble {:.1} / presence {:.1}",
+            p[1], p[2], p[3], p[4], p[5]
+        );
+        for (parameter, label) in [
+            (21, " - bright"),
+            (22, " - deep"),
+            (19, " - even harmonics only"),
+        ] {
+            if p[parameter] >= 0.5 {
+                text.push_str(label);
+            }
+        }
+        if p[8] >= 0.5 {
+            let cab = [
+                "Match",
+                "1x12 Open",
+                "2x12 Combo",
+                "4x12 Closed",
+                "1x15 Bass",
+            ][p[9].round() as usize];
+            let mic = ["dynamic", "condenser", "ribbon"][p[10].round() as usize];
+            let axis = if p[11] <= 0.005 {
+                "on-axis".into()
+            } else {
+                format!("{:.0} % off-axis", (p[11] * 100.0).round())
+            };
+            let position = if p[16] >= 0.5 { "edge" } else { "cap" };
+            let _ = write!(
+                text,
+                " - cab {cab}, {mic} mic {:.0} cm, {axis}, {position}",
+                exp_map(p[15], 1.0, 30.0)
+            );
+        } else {
+            text.push_str(" - no cabinet");
+        }
+        if p[17] > 0.005 {
+            let _ = write!(
+                text,
+                " - low cut {}",
+                frequency(exp_map(p[17], 20.0, 300.0))
+            );
+        }
+        if p[18] < 0.995 {
+            let _ = write!(
+                text,
+                " - high cut {}",
+                frequency(exp_map(p[18], 2000.0, 20000.0))
+            );
+        }
+        if p[12] > 0.001 {
+            let _ = write!(text, " - gate {:.0} dB", -75.0 + p[12] * 55.0);
+        }
+        let os = ["off", "2x", "4x", "8x"][(p[13] * 3.0).round() as usize];
+        let _ = write!(
+            text,
+            " - mix {:.0} % - out {:+.1} dB - OS {os}",
+            p[7] * 100.0,
+            (p[6] - 5.0) / 5.0 * 12.0
+        );
+        if p[20] >= 0.5 {
+            text.push_str(" - auto-comp");
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{peak_db, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<32>(observer)?;
+        let gate = if self.params[12] <= 0.001 {
+            "off"
+        } else if sc[14] > 0.5 {
+            "open"
+        } else {
+            "closed"
+        };
+        let os = ["off", "2x", "4x", "8x"][(self.params[13] * 3.0).round() as usize];
+        Some(format!(
+            "in {:.1} dB - out {:.1} dB - THD {:.1} % at {:.1} dBFS (2nd {:.0} dB, 3rd {:.0} dB) - aliasing {:.0} dB at {os} OS - drive {:.1} - gate {gate} - comp {:+.1} dB - cab {:+.1} dB at 4 kHz vs on-axis",
+            peak_db(sc[0]),
+            peak_db(sc[1]),
+            sc[4] * 100.0,
+            peak_db(sc[12]),
+            sc[6],
+            sc[7],
+            sc[15],
+            sc[16],
+            sc[13],
+            sc[19]
+        ))
     }
 
     fn parameter_index(&self, key: &str) -> Option<u32> {
@@ -241,6 +413,9 @@ impl Processor for Amp {
     fn set_parameter(&mut self, index: u32, value: f32) {
         let i = index as usize;
         self.params[i] = value.clamp(0.0, MAX[i]);
+        if let Some(meter) = &self.meter {
+            meter.set_parameter(i, self.params[i]);
+        }
         self.quiet_frames = 0;
         self.feed_peak = 0.0;
     }
@@ -252,29 +427,8 @@ impl Processor for Amp {
         }
         let p = self.params;
         let model = &MODELS[p[0].round() as usize];
-        let coefficients = self.coefficients(model);
-        let gain = p[1] / 10.0;
-        let drive = model.drive * (0.35 + gain * gain * 3.0);
-        let even = p[19] >= 0.5;
-        let makeup = if even {
-            1.0
-        } else {
-            (1.6 / drive.max(0.001).sqrt()).clamp(0.2, 2.5)
-        };
-        let bias_dc = model.bias.tanh();
-        let shape = |input| {
-            if even {
-                let pre = input * drive * 0.5;
-                let harmonic = 0.5 * (tanh(pre + 0.6) + tanh(0.6 - pre)) - 0.537_049_6;
-                input - harmonic * (0.4 + 1.4 * gain)
-            } else {
-                let mut sample = tanh(input * drive + model.bias);
-                for _ in 1..model.stages {
-                    sample = tanh(sample * 2.0);
-                }
-                sample - bias_dc
-            }
-        };
+        let coefficients = Self::coefficients(p, self.rate, model).filters;
+        let (shape, makeup, _) = shaper(p, model);
         let threshold = if p[12] > 0.001 {
             db_gain(-75.0 + p[12] * 55.0)
         } else {
@@ -289,6 +443,8 @@ impl Processor for Amp {
         self.mix.begin(p[7], frames.len());
         let mut peak = 0.0_f32;
         let mut feed = 0.0_f32;
+        let mut input_peak = 0.0_f32;
+        let mut gate_sum = 0.0_f32;
         for frame in frames.iter_mut() {
             let dry = *frame;
             let pre = std::array::from_fn(|c| {
@@ -335,6 +491,20 @@ impl Processor for Amp {
                 frame[c] = dry[c] * (1.0 - mix) + wet[c] * gains * self.gate_gain[c] * mix;
                 peak = peak.max(frame[c].abs());
             }
+            if self.meter.is_some() {
+                input_peak = input_peak.max(dry[0].abs()).max(dry[1].abs());
+                gate_sum += 0.5 * (self.gate_gain[0] + self.gate_gain[1]);
+            }
+        }
+        if let Some(meter) = &mut self.meter
+            && !frames.is_empty()
+        {
+            meter.end(
+                frames.len(),
+                [input_peak, peak],
+                self.compensation,
+                gate_sum / frames.len() as f32,
+            );
         }
         self.feed_peak = if feed > self.feed_peak {
             feed

@@ -80,6 +80,86 @@ impl RoutingIdentities {
         )
     }
 
+    pub(crate) fn rack_plugin_instruments<'a>(
+        &'a self,
+        track: i32,
+        plugin: &'a str,
+    ) -> impl Iterator<Item = (i32, i32)> + 'a {
+        let rack = self.0.get(&track).and_then(|track| rack_at(track, -1));
+        rack.into_iter().flat_map(move |rack| {
+            rack.chains
+                .iter()
+                .enumerate()
+                .flat_map(move |(chain, row)| {
+                    let leaf = row.as_ref().and_then(|row| row.instrument.as_ref());
+                    let direct = leaf
+                        .filter(|leaf| leaf.key.plugin.as_deref() == Some(plugin))
+                        .map(|_| (-1, chain as i32));
+                    let drum = leaf.and_then(|leaf| leaf.rack.as_ref());
+                    direct
+                        .into_iter()
+                        .chain(drum.into_iter().flat_map(move |rack| {
+                            rack.chains
+                                .iter()
+                                .enumerate()
+                                .filter_map(move |(pad, row)| {
+                                    let leaf = row.as_ref()?.instrument.as_ref()?;
+                                    (leaf.key.plugin.as_deref() == Some(plugin))
+                                        .then_some((-100_000 - chain as i32, pad as i32))
+                                })
+                        }))
+                })
+        })
+    }
+
+    pub(crate) fn rack_plugin_effects<'a>(
+        &'a self,
+        track: i32,
+        plugin: &'a str,
+    ) -> impl Iterator<Item = (i32, i32, i32)> + 'a {
+        let track = self.0.get(&track);
+        let instrument = track.and_then(|track| rack_at(track, -1));
+        let audio = track
+            .into_iter()
+            .flat_map(|track| track.audio.iter().enumerate())
+            .filter_map(|(slot, device)| {
+                Some((i32::try_from(slot).ok()?, device.as_ref()?.rack.as_ref()?))
+            });
+        let nested = instrument
+            .into_iter()
+            .flat_map(|rack| rack.chains.iter().enumerate())
+            .filter_map(|(slot, chain)| {
+                Some((
+                    -100_000 - i32::try_from(slot).ok()?,
+                    chain.as_ref()?.instrument.as_ref()?.rack.as_ref()?,
+                ))
+            });
+        instrument
+            .into_iter()
+            .map(|rack| (-1, rack))
+            .chain(nested)
+            .chain(audio)
+            .flat_map(move |(host, rack)| {
+                rack.chains
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(chain, row)| {
+                        row.iter()
+                            .flat_map(|row| row.audio.iter())
+                            .enumerate()
+                            .filter_map(move |(slot, child)| {
+                                let child = child.as_ref()?;
+                                if child.key.kind != -1
+                                    || child.key.plugin.as_deref() != Some(plugin)
+                                {
+                                    return None;
+                                }
+                                Some((host, i32::try_from(chain).ok()?, i32::try_from(slot).ok()?))
+                            })
+                    })
+            })
+    }
+
     pub(crate) fn renew_grain_leaf(&mut self, track: i32, host: i32, chain: i32) -> Option<u64> {
         let leaf = chain_at_mut(self.0.get_mut(&track)?, host, chain)?
             .instrument
@@ -135,6 +215,12 @@ impl RoutingIdentities {
                     })
             })
         })
+    }
+
+    pub(crate) fn activity_slots(&self, id: i32) -> (usize, usize) {
+        self.0
+            .get(&id)
+            .map_or((0, 0), |track| (track.audio.len(), track.midi.len()))
     }
 
     pub(crate) fn query(

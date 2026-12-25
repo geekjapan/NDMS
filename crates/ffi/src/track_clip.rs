@@ -4,7 +4,9 @@
 mod curves;
 mod notes;
 mod retained;
-pub(crate) use notes::{NotaExprPoint, NotaNoteData, decode_notes, encode_notes};
+pub(crate) use notes::{
+    NotaExprPoint, NotaNoteData, decode_notes, encode_notes, expression_points,
+};
 
 use serde_json::{Value, json};
 use std::{mem::size_of, ptr, slice};

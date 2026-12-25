@@ -7,13 +7,16 @@ use ndms_plugins::{
     PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_app_kit::NSView;
+use objc2_foundation::NSSize;
 use plughost_core::{
     AudioDirection, AutomationEvent, BlockContext, Event, EventData, Events, HostIdentity, Layout,
     Note, ParameterChange, PluginKind, ProcessConfig, ProcessMode, SampleFormat, StatePurpose,
     render::Process,
 };
 use plughost_formats::{
-    HostedPlugin,
+    EditorView, HostedPlugin,
     vst3::{Module, Plugin},
 };
 
@@ -319,7 +322,48 @@ impl PluginBackend for Vst3Unit {
         Ok(())
     }
 
+    fn attach_editor(&mut self, view: &Retained<NSView>) -> Result<(u32, u32), PluginError> {
+        if MainThreadMarker::new().is_none() || view.window().is_none() {
+            return Err(PluginError::Protocol(
+                "VST3 Cocoa attachment needs an owned main-thread view",
+            ));
+        }
+        let parent = Retained::as_ptr(view).cast_mut().cast();
+        let view = view.clone();
+        let resize = Box::new(move |width, height| {
+            if MainThreadMarker::new().is_none() {
+                return false;
+            }
+            let size = NSSize::new(f64::from(width), f64::from(height));
+            if !crate::editor::valid_size(size) {
+                return false;
+            }
+            let Some(window) = view.window() else {
+                return false;
+            };
+            window.setContentSize(size);
+            window
+                .contentView()
+                .is_some_and(|content| content.frame().size == size)
+        });
+        // The plug frame retains the closure and its Cocoa view until close_editor detaches.
+        let result = unsafe { HostedPlugin::open_editor(&mut self.plugin, parent, resize) }
+            .map_err(native_error)?;
+        if let EditorView::Embedded { width, height } = result {
+            return Ok((width, height));
+        }
+        self.detach_editor();
+        Err(PluginError::Rejected(
+            "only embedded Cocoa VST3 editors are supported".into(),
+        ))
+    }
+
+    fn detach_editor(&mut self) {
+        self.plugin.close_editor();
+    }
+
     fn close(mut self: Box<Self>) -> Result<(), PluginError> {
+        self.detach_editor();
         self.plugin.unprepare();
         Ok(())
     }

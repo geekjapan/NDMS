@@ -633,6 +633,57 @@ impl AutoShift {
 }
 
 impl Processor for AutoShift {
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let notes = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        let note = |value| {
+            let midi = 24 + steps(value, 72);
+            format!("{}{}", notes[midi % 12], midi / 12 - 1)
+        };
+        let key = notes[steps(p[0], 11)];
+        let scale = if p[17] >= 0.5 {
+            "Custom"
+        } else {
+            ["Chromatic", "Major", "Minor", "Penta Maj", "Penta Min"][steps(p[1], 4)]
+        };
+        let source = ["auto", "manual", "MIDI"][steps(p[8], 2)];
+        let formant = if p[7] >= 0.5 { "preserved" } else { "moves" };
+        let mut text = format!("{key} {scale} - {source}");
+        let _ = write!(
+            text,
+            " - amount {:.0} % - speed {:.0} ms - range ±{:.0} st - human {:.0} %",
+            p[2] * 100.0,
+            exp_map(p[3], 2.0, 300.0),
+            1.0 + p[6] * 11.0,
+            p[10] * 100.0
+        );
+        let _ = write!(
+            text,
+            " - shift {:+.0} st {:+.0} ct - formant {formant}, shift {:+.0} % - mix {:.0} %",
+            (f64::from(p[4]) - 0.5) * 24.0,
+            (f64::from(p[11]) - 0.5) * 200.0,
+            (f64::from(p[12]) - 0.5) * 200.0,
+            p[5] * 100.0
+        );
+        let _ = write!(
+            text,
+            " - detect {}..{} sens {:.0} %",
+            note(p[13]),
+            note(p[14]),
+            p[15] * 100.0
+        );
+        if p[16] >= 0.5 {
+            text.push_str(" - skip sibilants");
+        }
+        Some(text)
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let mix = self.params[5];
         let tau = exp_map(self.params[3], 0.002, 0.30);

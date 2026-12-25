@@ -21,6 +21,10 @@ pub enum ScopeLayout {
     Deferred,
     Fixed(usize),
     Truncated(usize),
+    TruncatedWithMinimum {
+        size: usize,
+        minimum: usize,
+    },
     Sections(&'static [usize]),
     CompleteHistory {
         header: usize,
@@ -37,6 +41,7 @@ impl ScopeLayout {
         match self {
             Self::GainOnly | Self::Deferred => 0,
             Self::Fixed(size) | Self::Truncated(size) => size,
+            Self::TruncatedWithMinimum { size, .. } => size,
             Self::Sections(sizes) => sizes.last().copied().unwrap_or_default(),
             Self::History { header, .. } | Self::CompleteHistory { header, .. } => header,
         }
@@ -45,6 +50,7 @@ impl ScopeLayout {
     fn readable(self, max: usize) -> usize {
         match self {
             Self::Truncated(size) => size.min(max),
+            Self::TruncatedWithMinimum { size, minimum } if max >= minimum => size.min(max),
             Self::History { header, .. } => header.min(max),
             Self::CompleteHistory { header, .. } if header <= max => header,
             Self::Sections(sizes) => sizes

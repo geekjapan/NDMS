@@ -283,6 +283,112 @@ impl Processor for Vintage {
         NAMES.len() as u32
     }
 
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let mut text = ["Vinyl", "Cassette", "Reel", "VHS", "Tube", "Analog"]
+            [(p[0] * 5.0).round() as usize]
+            .to_owned();
+        if p[14] < 0.5 {
+            text.push_str(" (voicing off)");
+        }
+        let model = ["warm", "flat", "dark"][(p[13] * 2.0).round() as usize];
+        let _ = write!(
+            text,
+            " - drive {:.0} % - tone {:+.1} - {model}",
+            p[1] * 100.0,
+            (p[2] - 0.5) * 10.0
+        );
+        if (p[11] - 0.5).abs() > 0.004 || (p[12] - 0.5).abs() > 0.004 {
+            let _ = write!(
+                text,
+                " (low {:+.1} / high {:+.1} dB)",
+                (p[11] - 0.5) * 24.0,
+                (p[12] - 0.5) * 24.0
+            );
+        }
+        if p[3] > 0.004 || p[4] > 0.004 {
+            let wow = if p[18] >= 0.5 {
+                ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"][(p[16] * 5.0).round() as usize]
+                    .to_owned()
+            } else {
+                format!("{:.2} Hz", exp_map(p[16], 0.1, 4.0))
+            };
+            let _ = write!(
+                text,
+                " - wow {:.0} % @ {wow} - flutter {:.0} % @ {:.1} Hz",
+                p[3] * 100.0,
+                p[4] * 100.0,
+                exp_map(p[17], 2.0, 20.0)
+            );
+        }
+        let _ = write!(
+            text,
+            " - noise {:.0} % - crackle {:.0} % - wear {:.0} %",
+            p[5] * 100.0,
+            p[6] * 100.0,
+            p[7] * 100.0
+        );
+        text.push_str(["", " - tube stage", " - analog stage"][(p[22] * 2.0).round() as usize]);
+        for (parameter, label) in [
+            (23, " - even harmonics only"),
+            (20, " - wear follows input"),
+            (21, " - stereo drift"),
+        ] {
+            if p[parameter] >= 0.5 {
+                text.push_str(label);
+            }
+        }
+        let os = ["off", "2x", "4x", "8x"][(p[10] * 3.0).round() as usize];
+        let _ = write!(
+            text,
+            " - mix {:.0} % - out {:+.1} dB - OS {os}",
+            p[8] * 100.0,
+            (p[9] - 0.5) * 24.0
+        );
+        if p[15] >= 0.5 {
+            text.push_str(" - auto-comp");
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{frequency, peak_db, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<32>(observer)?;
+        let band = if sc[10] > 0.0 {
+            frequency(f64::from(sc[10]))
+        } else {
+            "open".into()
+        };
+        Some(format!(
+            "in {:.1} dB - out {:.1} dB - THD {:.1} % at {:.1} dBFS (2nd {:.0} dB, 3rd {:.0} dB) - asym {:.0} % - wow +/-{:.1} ct @ {:.2} Hz - flutter +/-{:.1} ct @ {:.1} Hz - band {band} - hiss {:.0} dBFS - comp {:+.1} dB - crackles {:.0}",
+            peak_db(sc[0]),
+            peak_db(sc[1]),
+            sc[12] * 100.0,
+            peak_db(sc[20]),
+            sc[14],
+            sc[15],
+            sc[21] * 100.0,
+            sc[8],
+            sc[6],
+            sc[9],
+            sc[7],
+            sc[11],
+            sc[22],
+            sc[24]
+        ))
+    }
+
     fn parameter_index(&self, key: &str) -> Option<u32> {
         parameter_index(&NAMES, key)
     }

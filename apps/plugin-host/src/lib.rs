@@ -195,24 +195,39 @@ mod macos {
                 return Ok(());
             }
         };
-        // Keep the editor on this process's main thread, including teardown before Unit.
-        let mut editor = Editor::default();
         send(&mut output, Ok(Reply::Info(unit.info().clone())))?;
+        let mut editor = Editor::default();
+        let close = host_requests(unit.as_mut(), &mut editor, requests, &mut output);
+        // Detach the native view before releasing its window on every exit path.
+        editor.close(unit.as_mut());
+        if close? {
+            send(&mut output, unit.close().map(|()| Reply::Done))?;
+        }
+        Ok(())
+    }
+
+    fn host_requests(
+        unit: &mut dyn PluginBackend,
+        editor: &mut Editor,
+        requests: mpsc::Receiver<Result<Option<Request>, PluginError>>,
+        output: &mut impl io::Write,
+    ) -> Result<bool, PluginError> {
+        let mut editor_hold = false;
         loop {
             let request = if editor.has_window() {
-                editor.pump();
+                editor.pump(unit);
                 match requests.recv_timeout(Duration::from_millis(3)) {
                     Ok(request) => request?,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
                 }
             } else {
                 requests.recv().ok().transpose()?.flatten()
             };
             let Some(request) = request else {
-                return Ok(());
+                return Ok(false);
             };
-            unit.set_editor_visible(editor.has_window());
+            unit.set_editor_visible(editor_hold || editor.has_window());
             let result = match request {
                 Request::Process {
                     input,
@@ -231,41 +246,54 @@ mod macos {
                 }
                 Request::SetParameter { id, value } => unit
                     .set_parameter(id, value)
-                    .and_then(|()| notify_editor(unit.as_ref(), &editor, Some(id)))
+                    .and_then(|()| notify_editor(unit, editor, Some(id)))
                     .map(|()| Reply::Done),
                 Request::SaveState => unit.state().map(Reply::State),
                 Request::RestoreState(state) => unit
                     .restore(&state)
-                    .and_then(|()| notify_editor(unit.as_ref(), &editor, None))
+                    .and_then(|()| notify_editor(unit, editor, None))
                     .map(|()| Reply::Done),
                 Request::Reset => unit.reset().map(|()| Reply::Done),
                 Request::SetOffline { offline } => unit.set_offline(offline).map(|()| Reply::Done),
-                Request::OpenEditor => match unit.editor_target() {
-                    Some(handle) => match objc2::rc::autoreleasepool(|_| {
-                        editor.open(handle, &unit.info().descriptor.name)
-                    }) {
-                        Ok(info) => Ok(Reply::Editor(Some(info))),
-                        Err(error) => Ok(Reply::Rejected(error.to_string())),
-                    },
-                    None => Ok(Reply::Rejected(
-                        "this backend does not expose an editor window".into(),
-                    )),
+                Request::OpenEditor => match objc2::rc::autoreleasepool(|_| editor.open(unit)) {
+                    Ok(info) => Ok(Reply::Editor(Some(info))),
+                    Err(error) => Ok(Reply::Rejected(error.to_string())),
                 },
                 Request::EditorStatus => Ok(Reply::Editor(editor.status())),
+                Request::SetEditorHold { held } => {
+                    if unit.processing_status().is_none() {
+                        Err(PluginError::InvalidRequest(
+                            "backend has no editor hold policy",
+                        ))
+                    } else {
+                        editor_hold = held;
+                        unit.set_editor_visible(editor_hold || editor.has_window());
+                        Ok(Reply::Done)
+                    }
+                }
+                Request::ProcessingStatus => {
+                    unit.processing_status().map(Reply::ProcessingStatus).ok_or(
+                        PluginError::InvalidRequest("backend has no processing status"),
+                    )
+                }
+                Request::ServiceEditor { claimed } => {
+                    if claimed.len() > ndms_plugins::MAX_EDITOR_KEYS {
+                        Err(PluginError::InvalidRequest("too many editor key claims"))
+                    } else {
+                        let (window, events) = editor.service(unit, &claimed);
+                        Ok(Reply::EditorEvents { window, events })
+                    }
+                }
                 Request::CloseEditor => {
-                    editor.close();
+                    editor.close(unit);
                     Ok(Reply::Done)
                 }
-                Request::Close => {
-                    editor.close();
-                    send(&mut output, unit.close().map(|()| Reply::Done))?;
-                    return Ok(());
-                }
+                Request::Close => return Ok(true),
                 _ => Err(PluginError::Protocol("unexpected host request")),
             };
-            if !send(&mut output, result)? {
+            if !send(output, result)? {
                 // A failed native call may have changed the instance. Require a fresh worker.
-                return Ok(());
+                return Ok(false);
             }
         }
     }

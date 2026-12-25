@@ -12,6 +12,8 @@ use super::parameter_index;
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
 use crate::{dynamics::WindowLoudness, observation::WaveWriter};
 
+mod sync;
+
 const DEFAULTS: [f32; 43] = [
     0.0,
     0.0,
@@ -132,12 +134,14 @@ struct Lens {
 
 struct Capture {
     writer: WaveWriter<4>,
+    sync: sync::Capture,
     view: Arc<Readback>,
     loudness: WindowLoudness,
 }
 
 struct Readback {
     waves: crate::LayerWaves,
+    sync: Arc<sync::View>,
     rate: f64,
     config: [AtomicU32; 43],
     reset: AtomicU32,
@@ -571,6 +575,14 @@ impl Readback {
     }
 
     fn read(&self, layer: i32, output: &mut [f32]) -> usize {
+        if layer == 6 {
+            let config = self
+                .config
+                .each_ref()
+                .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)));
+            let key = self.meters[2].load(Ordering::Relaxed) != 0;
+            return self.sync.read(&self.waves, config, key, output);
+        }
         if !(0..=5).contains(&layer) {
             return 0;
         }
@@ -594,13 +606,132 @@ impl Readback {
 }
 
 impl Processor for Lens {
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use std::fmt::Write;
+        let p = self.params;
+        let observer = observer?;
+        let sc = crate::device_text::scope::<22>(Some(observer))?;
+        match id {
+            0 => {
+                let view = ["Spectrum", "Scope", "Waterfall"][(p[0] * 2.0).round() as usize];
+                let names = if p[3] >= 0.5 {
+                    ["Mid", "Mid", "Side"]
+                } else {
+                    ["L+R", "L", "R"]
+                };
+                let source = names[(p[2] * 2.0).round() as usize];
+                Some(format!(
+                    "{view} · {source} · peak {:.1} Hz {:.1} dB · rms {:.1} dB · crest {:.1} dB · LUFS {:.1} · corr {:+.2}",
+                    sc[0], sc[1], sc[2], sc[4], sc[6], sc[5]
+                ))
+            }
+            1 | 3 => {
+                let mut curve = [0.0; TRACE];
+                if observer.read_layer_wave(0, &mut curve) != TRACE {
+                    return None;
+                }
+                let high = (self.rate * 0.45).clamp(20.001, 20_000.0);
+                let span = (high / 20.0).ln();
+                let mut text = String::new();
+                if id == 1 {
+                    for hz in [
+                        20.0_f64, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0,
+                        250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0,
+                        2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0,
+                        20000.0,
+                    ] {
+                        let x = ((hz / 20.0).ln() / span).clamp(0.0, 1.0) * (TRACE - 1) as f64;
+                        let lower = (x as usize).min(TRACE - 2);
+                        let value = mix(curve[lower], curve[lower + 1], x - lower as f64);
+                        let _ = writeln!(text, "{hz:.0} Hz\t{value:.1} dB");
+                    }
+                } else {
+                    let floor = -117.0 + p[10] * 80.0;
+                    let mut peaks = (2..TRACE - 2)
+                        .filter(|&index| {
+                            curve[index] > floor
+                                && curve[index - 2..index + 3]
+                                    .iter()
+                                    .all(|value| curve[index] >= *value)
+                        })
+                        .collect::<Vec<_>>();
+                    peaks.sort_unstable_by(|&left, &right| curve[right].total_cmp(&curve[left]));
+                    for index in peaks.into_iter().take(8) {
+                        let hz = 20.0 * (span * index as f64 / (TRACE - 1) as f64).exp();
+                        let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+                        let note = midi.round() as i32;
+                        let name = [
+                            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                        ][note.rem_euclid(12) as usize];
+                        let cents = ((midi - f64::from(note)) * 100.0).round() as i32;
+                        let _ = writeln!(
+                            text,
+                            "{hz:.1} Hz\t{:.1} dB\t{name}{} {cents:+} ct",
+                            curve[index],
+                            note / 12 - 1
+                        );
+                    }
+                    if text.is_empty() {
+                        text.push_str("(no peaks above the floor)");
+                    }
+                }
+                Some(text)
+            }
+            2 => {
+                let trigger = if sc[7] > 0.5 { "locked" } else { "free-run" };
+                let sync = if p[37] >= 0.5 { "on" } else { "off" };
+                let span = [
+                    "1/4 beat", "1/2 beat", "1 beat", "2 beats", "1 bar", "2 bars", "4 bars",
+                ][(p[38] * 6.0).round() as usize];
+                let mut time = [0.0; 8];
+                observer.read_layer_wave(6, &mut time);
+                let grid = if time[0] >= 0.5 {
+                    "on the beat grid"
+                } else {
+                    "free"
+                };
+                let key = if sc[20] >= 0.5 { "arriving" } else { "none" };
+                let shown = if p[39] >= 0.5 { "" } else { " (hidden)" };
+                let layout = if p[41] >= 0.5 { "stacked" } else { "overlay" };
+                Some(format!(
+                    "trigger {trigger} · window {:.2} ms · period {:.3} ms ({:.1} Hz) · Vpp {:.3} · Vrms {:.3} · sync {sync} ({span}, {grid}) · key {key}{shown}, {:+.1} dB, {layout}",
+                    sc[12],
+                    sc[8],
+                    sc[9],
+                    sc[10],
+                    sc[11],
+                    -24.0 + p[40] * 48.0
+                ))
+            }
+            4 => {
+                let a = p[26] * sc[12];
+                let b = p[27] * sc[12];
+                let dt = (a - b).abs();
+                let hz = if dt > 1e-6 { 1000.0 / dt } else { 0.0 };
+                Some(format!(
+                    "A {a:.3} ms · B {b:.3} ms · dt {dt:.3} ms ({hz:.1} Hz) · dV {:.3}",
+                    sc[17] - sc[16]
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
         let Some(capture) = &mut self.capture else {
             return;
         };
         let frozen = self.params[1] >= 0.5;
+        let syncing = self.params[37] >= 0.5;
+        let source =
+            (self.params[2] * 2.0).round() as u32 | if self.params[3] >= 0.5 { 4 } else { 0 };
         if !frozen {
             capture.writer.begin();
+            capture.sync.begin(ctx, syncing);
         }
         let mut correlation = [0.0_f64; 3];
         for (index, frame) in frames.iter().enumerate() {
@@ -619,10 +750,14 @@ impl Processor for Lens {
                     .unwrap_or([0.0; 2]);
                 capture.writer.push(2, key[0]);
                 capture.writer.push(3, key[1]);
+                capture
+                    .sync
+                    .sample([*frame, key], ctx.beat, index, source, syncing);
             }
         }
         if !frozen {
             capture.writer.end();
+            capture.sync.end(syncing);
         }
         let meter = &capture.view.meters;
         if correlation[0] > 1e-12 && correlation[1] > 1e-12 {
@@ -640,6 +775,7 @@ impl Processor for Lens {
     fn reset(&mut self) {
         if let Some(capture) = &mut self.capture {
             capture.writer.reset();
+            capture.sync.reset();
             capture.loudness = WindowLoudness::new(self.rate);
             capture.view.meters[0].store(0, Ordering::Relaxed);
             capture.view.meters[1].store((-120.0_f32).to_bits(), Ordering::Relaxed);
@@ -656,8 +792,10 @@ impl Processor for Lens {
     fn enable_scope_sampling(&mut self) {
         self.capture.get_or_insert_with(|| {
             let writer = WaveWriter::new([RING; 4]);
+            let sync = sync::Capture::new(self.rate);
             let view = Arc::new(Readback {
                 waves: writer.readback(),
+                sync: sync.state(),
                 rate: self.rate,
                 config: self.params.map(|sample| AtomicU32::new(sample.to_bits())),
                 reset: AtomicU32::new(0),
@@ -680,6 +818,7 @@ impl Processor for Lens {
             });
             Capture {
                 writer,
+                sync,
                 view,
                 loudness: WindowLoudness::new(self.rate),
             }

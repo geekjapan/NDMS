@@ -8,8 +8,8 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    BinaryFormat, EditorInfo, MidiEvent, ParameterEvent, PluginDescriptor, PluginError, PluginId,
-    PluginInfo, PluginState,
+    BinaryFormat, EditorInfo, EditorKeyEvent, MidiEvent, ParameterEvent, PluginDescriptor,
+    PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus,
 };
 
 const MAGIC: [u8; 4] = *b"NDP3";
@@ -75,6 +75,13 @@ pub enum Request {
     },
     OpenEditor,
     EditorStatus,
+    SetEditorHold {
+        held: bool,
+    },
+    ProcessingStatus,
+    ServiceEditor {
+        claimed: Vec<i32>,
+    },
     CloseEditor,
     Close,
 }
@@ -95,6 +102,11 @@ pub enum Reply {
     LastTouched(Option<u32>),
     State(PluginState),
     Editor(Option<EditorInfo>),
+    ProcessingStatus(ProcessingStatus),
+    EditorEvents {
+        window: Option<EditorInfo>,
+        events: Vec<EditorKeyEvent>,
+    },
     Done,
     Error(String),
     Rejected(String),

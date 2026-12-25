@@ -12,7 +12,7 @@ use ndms_transport::TempoMap;
 
 pub use player::{
     MidiPlayer, SceneClockChange, SessionAudioSegment, SessionAudioSource, SessionClock,
-    SessionMeter, SlotChange,
+    SessionMeter, SlotCapture, SlotChange,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +20,51 @@ pub enum ExpressionDimension {
     Pitch,
     Pressure,
     Timbre,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArticulationAction {
+    KeyOn {
+        note_id: u64,
+        pitch: u8,
+        velocity: u8,
+    },
+    KeyOff {
+        note_id: u64,
+        pitch: u8,
+    },
+    Control {
+        controller: u8,
+        value: u8,
+    },
+    Program {
+        program: u8,
+    },
+}
+
+impl ArticulationAction {
+    pub fn as_midi(self) -> MidiEventKind {
+        match self {
+            Self::KeyOn {
+                note_id,
+                pitch,
+                velocity,
+            } => MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            },
+            Self::KeyOff { note_id, pitch } => MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity: 0,
+            },
+            Self::Control { controller, value } => {
+                MidiEventKind::ControlChange { controller, value }
+            }
+            Self::Program { program } => MidiEventKind::ProgramChange { program },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +105,7 @@ pub enum MidiEventKind {
     Articulation {
         index: u16,
     },
+    ArticulationAction(ArticulationAction),
     AllNotesOff,
 }
 
@@ -127,12 +173,13 @@ impl Scheduled {
             (articulation::Event::Trigger { .. } | articulation::Event::Action { .. }, _) => 3,
             (_, event) => match event {
                 MidiEventKind::AllNotesOff => 0,
-                MidiEventKind::NoteOff { .. } => 1,
+                MidiEventKind::NoteOff { .. }
+                | MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { .. }) => 1,
                 MidiEventKind::ControlChange {
                     controller: 64..=69,
                     value: 0,
                 } => 2,
-                MidiEventKind::Articulation { .. } => 3,
+                MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
                 MidiEventKind::ControlChange { .. }
                 | MidiEventKind::ProgramChange { .. }
                 | MidiEventKind::PitchBend { .. }
@@ -355,11 +402,16 @@ impl MidiTimeline {
             }
             emit(MidiEvent {
                 frame_offset: (entry.frame - start_frame) as u32,
+                kind: match entry.event.kind {
+                    MidiEventKind::ArticulationAction(action) => action.as_midi(),
+                    kind => kind,
+                },
                 ..entry.event
             });
         }
     }
 
+    /// Prepared events for an instrument, including the origin of articulation actions.
     pub fn arrangement_track_events(
         &self,
         track: usize,

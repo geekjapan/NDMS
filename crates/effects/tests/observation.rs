@@ -178,14 +178,19 @@ fn observed_scope_layouts_keep_native_return_lengths() {
         (1, 6158, 14, 4),
         (2, 5131, 11, 4),
         (3, 5131, 11, 4),
+        (4, 784, 1, 33),
+        (6, 416, 1, 16),
         (7, 6160, 1, 9),
         (8, 2128, 1, 25),
         (9, 32, 1, 11),
         (10, 1196, 1, 8),
         (11, 352, 1, 15),
+        (12, 112, 1, 22),
         (13, 1056, 1, 18),
+        (14, 848, 1, 16),
         (15, 35, 6, 32),
         (16, 272, 1, 7),
+        (17, 1096, 1, 8),
         (18, 21, 1, 17),
         (19, 416, 1, 10),
         (20, 22, 22, 7),
@@ -195,6 +200,7 @@ fn observed_scope_layouts_keep_native_return_lengths() {
         (24, 32, 1, 10),
         (25, 32, 1, 14),
         (26, 100, 1, 68),
+        (27, 1027, 2, 0),
         (29, 11, 1, 7),
     ] {
         let mut effect = fx(kind, &[], None);
@@ -224,7 +230,8 @@ fn observed_scope_layouts_keep_native_return_lengths() {
 fn opt_in_observation_does_not_allocate_or_free_during_processing() {
     let mut scope = [0.0; EFFECT_SCOPE_CAPACITY];
     for kind in [
-        0, 1, 2, 3, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 29,
+        0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 29,
     ] {
         let mut effect = fx(kind, &[], None);
         let observer = effect.enable_observation().unwrap();
@@ -429,6 +436,131 @@ fn vintage_scope_uses_native_transfer_curve_and_live_wow_history() {
 }
 
 #[test]
+fn color_scope_reads_actual_dry_and_tuned_spectra() {
+    let mut color = fx(27, &[], None);
+    let observer = color.enable_observation().unwrap();
+    let mut scope = [0.0; 1027];
+    let exact_dry_peak = |scope: &[f32]| scope[2..514].iter().copied().fold(0.0, f32::max);
+    render(&mut color, 60, 415.3, 0.8, 0);
+    assert_eq!(observer.read_scope(&mut scope), 1027);
+    assert_eq!(&scope[..2], &[48_000.0, 1024.0]);
+    assert!(exact_dry_peak(&scope) > 0.9);
+    assert!(scope[514..1026].iter().any(|&point| point > 0.1));
+    assert_eq!(scope[1026], 0.0);
+    color.reset();
+    assert_eq!(observer.read_scope(&mut scope[..1026]), 1026);
+    assert!(scope[2..1026].iter().all(|&point| point == 0.0));
+}
+
+#[test]
+fn device_text_matches_pinned_control_formatters() {
+    let cases = [
+        (4, &[][..], "Stereo - L/R width 100 % - gain +0.0 dB"),
+        (
+            6,
+            &[][..],
+            "Blues - gain 3.0 - bass 5.0 / mid 5.0 @ 650 Hz / treble 5.0 / presence 5.0 - cab Match, dynamic mic 5 cm, on-axis, cap - mix 100 % - out +0.0 dB - OS off",
+        ),
+        (
+            8,
+            &[][..],
+            "Vinyl - drive 35 % - tone +0.0 - warm - wow 30 % @ 0.55 Hz - flutter 25 % @ 7.0 Hz - noise 30 % - crackle 45 % - wear 20 % - mix 100 % - out +0.0 dB - OS off",
+        ),
+        (
+            12,
+            &[][..],
+            "Digital - 13.7 bit - rate 1911 Hz (hold 25.1) - drive -0.0 dB - wet 100 % - dither 15 % - post filter 10024 Hz - output +0.0 dB",
+        ),
+        (
+            14,
+            &[(0, -12.0)][..],
+            "Clean - gain +0.0 dB - ceiling -12.0 dB - release 120 ms - look-ahead 3.0 ms - link 100 % - target -14 LUFS",
+        ),
+        (
+            16,
+            &[(10, 1.0)][..],
+            "LR4 24 dB/oct - low/mid 250 Hz - mid/high 2.5 kHz | low +0.0 dB | mid +0.0 dB | high +0.0 dB | range isolator -24..+6 dB | output +0.0 dB",
+        ),
+        (
+            17,
+            &[][..],
+            "serial - amount +10.5 dB - wet 100 % - output +0.0 dB - S1 Tube drive 40 % - S2 off - S3 off - oversampling off",
+        ),
+    ];
+    for (kind, params, expected) in cases {
+        let effect = fx(kind, params, None);
+        assert_eq!(
+            effect.device_text(0).as_deref(),
+            Some(expected),
+            "kind {kind}"
+        );
+        assert!(effect.device_text(2).is_some_and(|text| text.len() > 500));
+        assert_eq!(effect.device_text(400), None);
+    }
+}
+
+#[test]
+fn final_scope_families_match_pinned_native_meters() {
+    for (kind, params, values) in [
+        (
+            4,
+            &[][..],
+            &[
+                (0, 0.8999875),
+                (4, 1.0),
+                (5, -1.6446338),
+                (7, -3.925452),
+                (11, -0.9150643),
+                (22, 100.0),
+            ][..],
+        ),
+        (
+            12,
+            &[][..],
+            &[
+                (0, -0.9152703),
+                (2, -6.221512),
+                (6, 1910.7301),
+                (8, 13.65),
+                (11, 0.4156008),
+                (12, -8.326319),
+                (22, 1.0),
+            ][..],
+        ),
+        (
+            14,
+            &[(0, -12.0)][..],
+            &[
+                (0, -0.9152703),
+                (1, -12.0),
+                (2, 11.012521),
+                (6, -11.995031),
+                (13, 0.818333),
+                (16, 120.0),
+                (19, 1.0),
+            ][..],
+        ),
+    ] {
+        let mut effect = fx(kind, params, None);
+        let observer = effect.enable_observation().unwrap();
+        render(&mut effect, 50, 440.0, 0.9, 0);
+        let mut data = [0.0; 848];
+        observer.read_scope(&mut data);
+        for &(slot, expected) in values {
+            assert!(
+                (data[slot] - expected).abs() < 0.035,
+                "kind {kind} slot {slot}: {} vs {expected}",
+                data[slot]
+            );
+        }
+        if kind == 4 {
+            assert_eq!(observer.read_scope(&mut data[..687]), 528);
+            assert_eq!(observer.read_scope(&mut data[..688]), 688);
+        }
+    }
+}
+
+#[test]
 fn lens_trace_keeps_pass_through_pcm_and_captures_key_with_trigger() {
     let mut lens = fx(22, &[(15, 1.0 / 3.0)], None);
     let observer = lens.enable_observation().unwrap();
@@ -470,4 +602,45 @@ fn lens_trace_keeps_pass_through_pcm_and_captures_key_with_trigger() {
     assert_eq!(observer.read_layer_wave(4, &mut raw), 256);
     assert_eq!(observer.read_layer_wave(-1, &mut raw), 0);
     assert!(raw[..256].iter().any(|&level| level > 0.5));
+}
+
+#[test]
+fn lens_beat_scope_preserves_passes_and_drops_history_across_a_seek() {
+    let mut lens = fx(22, &[(37, 1.0), (38, 0.0)], None);
+    let observer = lens.enable_observation().unwrap();
+    render(&mut lens, 50, 440.0, 0.9, 0);
+    let mut scope = [0.0; 5128];
+    assert_eq!(observer.read_layer_wave(6, &mut scope), 5128);
+    assert_eq!(scope[0], 1.0);
+    assert!((scope[1] - 0.133_333_3).abs() < 0.0001);
+    assert_eq!(&scope[2..7], &[120.0, 4.0, 0.25, 0.5, 0.0]);
+    assert!(
+        scope[8..]
+            .chunks_exact(5)
+            .any(|column| column[4] == 0.0 && column[1] > 0.8)
+    );
+    assert!(
+        scope[8..]
+            .chunks_exact(5)
+            .any(|column| column[4] == 1.0 && column[1] > 0.8)
+    );
+    render(&mut lens, 1, 440.0, 0.9, 240_000);
+    observer.read_layer_wave(6, &mut scope);
+    assert_eq!(scope[5], 10.0);
+    assert!(scope[8..].chunks_exact(5).all(|column| column[4] != 1.0));
+    assert!(scope[8..].chunks_exact(5).any(|column| column[4].is_nan()));
+
+    let mut stopped = [[0.3; 2]; 256];
+    lens.process(
+        &mut stopped,
+        ProcessContext {
+            start_frame: 240_256,
+            beat: 10.0,
+            bpm: 120.0,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        },
+    );
+    observer.read_layer_wave(6, &mut scope);
+    assert_eq!(&scope[..2], &[0.0, 1.0]);
 }

@@ -12,7 +12,7 @@ use super::{AUDIO, ClipAddress, INVALID, MIDI, array_mut, field, finite, items, 
 const MIN_BEATS: f64 = 0.0001;
 const EPS: f64 = 0.000_001;
 
-pub(super) fn clip_end(engine: &Engine, kind: &str, clip: &Value) -> Option<f64> {
+pub(crate) fn clip_end(engine: &Engine, kind: &str, clip: &Value) -> Option<f64> {
     let start = field(clip, "startBeat", 0.0);
     if kind == MIDI {
         return Some(start + field(clip, "lengthBeats", 0.0));
@@ -195,7 +195,7 @@ fn slice_midi_events(result: &mut Value, clip: &Value, from: f64, to: f64) {
     }
 }
 
-pub(super) fn slice_clip(
+pub(crate) fn slice_clip(
     engine: &Engine,
     kind: &str,
     clip: &Value,
@@ -304,7 +304,7 @@ pub(super) fn slice_clip(
     Ok(result)
 }
 
-pub(super) fn overwrite(
+pub(crate) fn overwrite(
     engine: &Engine,
     kind: &str,
     clips: &[Value],
@@ -343,14 +343,17 @@ fn move_placement(
     target: f64,
 ) -> Result<(), NotaResult> {
     let start = finite(target)?.max(0.0);
-    let a = ClipAddress::arrangement(e, from, clip)?;
+    let source_index = e.track_index(from).ok_or(INVALID)?;
     let dest = e.track_index(to).ok_or(INVALID)?;
+    let tracks = &e.document().manifest()["tracks"];
+    if kind(&tracks[source_index])? != kind(&tracks[dest])? {
+        return Err(INVALID);
+    }
+    e.clip_clipboard.last_move_kept_device_automation = false;
+    let a = ClipAddress::arrangement(e, from, clip)?;
     let manifest = e.document().manifest();
     let source = a.row(manifest);
     let destination = &manifest["tracks"][dest];
-    if kind(destination)? != a.kind {
-        return Err(INVALID);
-    }
     let mut source_clips = items(&source[a.kind]).to_vec();
     let mut moved = source_clips.remove(a.index);
     if !moved["retainedTiming"].is_null() || (a.track != dest && !moved["takeId"].is_null()) {
@@ -373,7 +376,7 @@ fn move_placement(
     )?;
     landing.push(moved);
     let follow = !automation_locked(e) && (a.track != dest || (start - old_start).abs() > 1e-9);
-    e.edit_manifest(|manifest| {
+    let kept = e.edit_manifest(|manifest| {
         if a.track != dest {
             manifest["tracks"][a.track][a.kind] = Value::Array(source_clips);
         }
@@ -381,10 +384,23 @@ fn move_placement(
         if follow {
             move_automation(
                 manifest, a.track, dest, old_start, old_end, start, end, false,
-            )?;
+            )
+        } else {
+            Ok(false)
         }
-        Ok(())
-    })
+    })?;
+    e.clip_clipboard.last_move_kept_device_automation = kept;
+    Ok(())
+}
+
+pub(super) fn device_layout_matches(a: &Value, b: &Value) -> bool {
+    a["instrument"]["kind"] == b["instrument"]["kind"]
+        && items(&a["devices"])
+            .iter()
+            .map(|device| &device["builtinKind"])
+            .eq(items(&b["devices"])
+                .iter()
+                .map(|device| &device["builtinKind"]))
 }
 
 #[expect(
@@ -400,10 +416,11 @@ pub(super) fn move_automation(
     start: f64,
     end: f64,
     copy: bool,
-) -> Result<(), NotaResult> {
-    let same_layout = from == to
-        || manifest["tracks"][from]["devices"] == manifest["tracks"][to]["devices"]
-            && manifest["tracks"][from]["instrument"] == manifest["tracks"][to]["instrument"];
+) -> Result<bool, NotaResult> {
+    let same_layout =
+        from == to || device_layout_matches(&manifest["tracks"][from], &manifest["tracks"][to]);
+    let mut kept_device_automation = false;
+    let in_range = super::clipboard::in_range;
     let target_match = |a: &Value, b: &Value| {
         [
             "target",
@@ -420,19 +437,20 @@ pub(super) fn move_automation(
     let lanes = items(&manifest["tracks"][from]["automation"]).to_vec();
     for lane in lanes {
         let target = lane["target"].as_i64().unwrap_or(0);
-        if !same_layout && !matches!(target, 0 | 1) {
-            continue;
-        }
         let points = items(&lane["points"]);
         if !points
             .iter()
-            .any(|p| (old_start..old_end).contains(&field(p, "beat", 0.0)))
+            .any(|point| in_range(point, old_start, old_end))
         {
+            continue;
+        }
+        if !same_layout && !matches!(target, 0 | 1) {
+            kept_device_automation |= !copy;
             continue;
         }
         let moved: Vec<_> = points
             .iter()
-            .filter(|p| (old_start..old_end).contains(&field(p, "beat", 0.0)))
+            .filter(|p| in_range(p, old_start, old_end))
             .cloned()
             .map(|mut p| {
                 p["beat"] = json!(
@@ -448,8 +466,7 @@ pub(super) fn move_automation(
                 .iter_mut()
                 .find(|row| target_match(row, &lane))
                 .ok_or(INVALID)?;
-            array_mut(origin, "points")?
-                .retain(|p| !(old_start..old_end).contains(&field(p, "beat", 0.0)));
+            array_mut(origin, "points")?.retain(|p| !in_range(p, old_start, old_end));
         }
         let target_lanes = array_mut(&mut manifest["tracks"][to], "automation")?;
         let index = target_lanes
@@ -462,11 +479,18 @@ pub(super) fn move_automation(
             target_lanes.push(new);
         }
         let points = array_mut(&mut target_lanes[index], "points")?;
-        points.retain(|p| !(start..end).contains(&field(p, "beat", 0.0)));
+        points.retain(|p| !in_range(p, start, end));
         points.extend(moved);
         points.sort_by(|a, b| field(a, "beat", 0.0).total_cmp(&field(b, "beat", 0.0)));
     }
-    Ok(())
+    Ok(kept_device_automation)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_last_move_kept_device_automation(engine: *const NotaEngine) -> i32 {
+    access(engine, 0, 0, |e| {
+        i32::from(e.clip_clipboard.last_move_kept_device_automation)
+    })
 }
 
 #[unsafe(no_mangle)]

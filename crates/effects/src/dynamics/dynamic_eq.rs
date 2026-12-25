@@ -434,6 +434,135 @@ impl DynamicEq {
 }
 
 impl Processor for DynamicEq {
+    fn device_text(&self, id: i32) -> Option<String> {
+        use crate::device_text::{EQ_BAND_CHANNELS, EQ_BAND_TYPES};
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let bands = p[..80].as_chunks::<10>().0;
+        let active = bands.iter().filter(|band| band[0] > 0.5);
+        let on = p[83] >= 0.5;
+        let dynamic = if on {
+            active
+                .clone()
+                .filter(|b| Shape::from_parameter(b[1]).uses_gain() && b[5].round() > 0.0)
+                .count()
+        } else {
+            0
+        };
+        let dynamics = if on { "on" } else { "off (all static)" };
+        let phase = if p[134] >= 0.5 {
+            " - natural phase"
+        } else {
+            ""
+        };
+        let lookahead = if p[135] >= 0.5 {
+            " - lookahead 3 ms"
+        } else {
+            ""
+        };
+        let mut text = format!(
+            "{} bands on, {dynamic} dynamic - dynamics {dynamics}{phase}{lookahead}",
+            active.count()
+        );
+        for (
+            index,
+            &[
+                enabled,
+                kind,
+                hz,
+                gain,
+                q,
+                mode,
+                threshold,
+                range,
+                attack,
+                release,
+            ],
+        ) in bands.iter().enumerate()
+        {
+            if enabled <= 0.5 {
+                continue;
+            }
+            let name = EQ_BAND_TYPES[kind.round() as usize];
+            let _ = write!(text, " | B{} {name} {hz:.0} Hz", index + 1);
+            let shaped = Shape::from_parameter(kind).uses_gain();
+            if shaped {
+                let _ = write!(text, " {gain:+.1} dB");
+            }
+            let channel = EQ_BAND_CHANNELS[p[101 + index].round() as usize];
+            let _ = write!(text, " Q {q:.2}{channel}");
+            if shaped && mode.round() > 0.0 {
+                let mode = ["static", "duck", "lift"][mode.round() as usize];
+                let adaptive = if p[109 + index] >= 0.5 { "auto-" } else { "" };
+                let key = if p[81] >= 0.5 || p[84 + index] >= 0.5 {
+                    "ext"
+                } else {
+                    "self"
+                };
+                let knee = p[117 + index];
+                let _ = write!(
+                    text,
+                    " {mode} {adaptive}thr {threshold:.0} dB range {range:+.1} dB knee {knee:.0} atk {attack:.1} ms rel {release:.0} ms key {key}"
+                );
+            }
+        }
+        if p[82].round() > 0.0 {
+            let _ = write!(text, " | solo B{:.0}", p[82].round());
+        }
+        let _ = write!(text, " | output {:+.1} dB", p[80]);
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{level, scope};
+        use std::fmt::Write;
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<32>(observer)?;
+        let key = if sc[21] > 0.5 { "live" } else { "none" };
+        let mut text = format!(
+            "in {} dBFS - out {} dBFS - key {key}",
+            level(sc[19]),
+            level(sc[20])
+        );
+        for (index, p) in self.params[..80].as_chunks::<10>().0.iter().enumerate() {
+            if p[0] <= 0.5 {
+                continue;
+            }
+            let _ = write!(
+                text,
+                " | B{} level {} dBFS",
+                index + 1,
+                level(sc[8 + index])
+            );
+            if self.params[83] >= 0.5
+                && Shape::from_parameter(p[1]).uses_gain()
+                && p[5].round() > 0.0
+            {
+                let _ = write!(
+                    text,
+                    " (thr {:.0}) gain now {:+.1} of {:+.1} dB",
+                    p[6], sc[index], p[7]
+                );
+            }
+        }
+        let _ = write!(
+            text,
+            " | latency {} smp | CPU {:.2} %",
+            sc[23] as i32,
+            sc[17] * 100.0
+        );
+        Some(text)
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;

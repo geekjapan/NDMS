@@ -111,14 +111,29 @@ pub(crate) fn renderer(
                     "arrangement audio on an instrument track",
                 ));
             }
+            #[cfg(unix)]
+            let (plugin, rack_hosts) = {
+                let address = ndms_mixer::EffectId {
+                    node: ndms_mixer::NodeId::Track(index),
+                    slot: None,
+                };
+                (hosted.take(address), hosted.take_rack(address))
+            };
+            #[cfg(not(unix))]
+            let rack_hosts = ndms_racks::RackHosts::default();
             let prepare_instrument = || {
-                TrackInstrument::prepare(doc, track, sample_rate, &tempo, &location, custom, index)
+                TrackInstrument::prepare(
+                    doc,
+                    track,
+                    sample_rate,
+                    &tempo,
+                    &location,
+                    custom,
+                    (index, rack_hosts),
+                )
             };
             #[cfg(unix)]
-            let instrument = match hosted.take(ndms_mixer::EffectId {
-                node: ndms_mixer::NodeId::Track(index),
-                slot: None,
-            }) {
+            let instrument = match plugin {
                 Some(hosted) => TrackInstrument::Hosted(Box::new(hosted)),
                 None => prepare_instrument()?,
             };
@@ -382,6 +397,7 @@ pub(crate) fn renderer(
         position: 0,
         duration,
         tracks: prepared,
+        hybrid: None,
         mixer,
         effects,
         midi_cc,
@@ -400,6 +416,7 @@ pub(crate) fn renderer(
         streams,
         streaming_observer,
         stereo: None,
+        routing_activity: None,
     };
     renderer.prime_streaming()?;
     Ok(renderer)

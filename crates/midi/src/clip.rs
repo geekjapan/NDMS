@@ -7,8 +7,8 @@ use std::{ops::Range, sync::Arc};
 use ndms_transport::TempoMap;
 
 use crate::{
-    Destination, ExpressionDimension, MAX_EVENTS, MidiError, MidiEvent, MidiEventKind, Scheduled,
-    articulation,
+    ArticulationAction, Destination, ExpressionDimension, MAX_EVENTS, MidiError, MidiEvent,
+    MidiEventKind, Scheduled, articulation,
 };
 
 pub(crate) struct Clock<'a> {
@@ -619,30 +619,29 @@ fn articulation_events(
     for (index, action) in art.actions.iter().enumerate() {
         let channel = action.channel.unwrap_or(trigger.channel);
         let kind = match action.kind {
-            ActionKind::Control => MidiEventKind::ControlChange {
+            ActionKind::Control => ArticulationAction::Control {
                 controller: action.data1,
                 value: action.data2,
             },
-            ActionKind::Program => MidiEventKind::ProgramChange {
+            ActionKind::Program => ArticulationAction::Program {
                 program: action.data1,
             },
             ActionKind::Keyswitch => {
-                let note_id = trigger.note_id ^ (1 << 63) ^ ((index as u64) << 52);
+                let note_id = trigger.note_id ^ ((index as u64) << 52);
                 if art.momentary {
                     sink.put_articulation(
                         trigger.release.max(trigger.frame.saturating_add(1)),
                         dest.event(
                             channel,
-                            MidiEventKind::NoteOff {
+                            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
                                 note_id,
                                 pitch: action.data1,
-                                velocity: 0,
-                            },
+                            }),
                         ),
                         articulation::Event::MomentaryRelease,
                     )?;
                 }
-                MidiEventKind::NoteOn {
+                ArticulationAction::KeyOn {
                     note_id,
                     pitch: action.data1,
                     velocity: action.data2.max(1),
@@ -656,7 +655,7 @@ fn articulation_events(
         };
         sink.put_articulation(
             trigger.frame,
-            dest.event(channel, kind),
+            dest.event(channel, MidiEventKind::ArticulationAction(kind)),
             articulation::Event::Action { hold },
         )?;
     }

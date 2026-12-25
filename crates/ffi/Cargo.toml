@@ -10,6 +10,7 @@ name = "nota_engine"
 crate-type = ["cdylib"]
 
 [dependencies]
+crossbeam-queue = "0.3.14"
 ndms-analysis = { path = "../analysis" }
 ndms-custom = { path = "../custom" }
 ndms-effects = { path = "../effects" }
@@ -25,6 +26,7 @@ ndms-plugins = { path = "../plugins" }
 ndms-project = { path = "../project" }
 ndms-racks = { path = "../racks" }
 ndms-realtime = { path = "../realtime" }
+ndms-recording = { path = "../recording" }
 ndms-session = { path = "../session" }
 ndms-transport = { path = "../transport" }
 roxmltree = "0.21"
@@ -35,7 +37,8 @@ tempfile = "3"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSControl", "NSGraphics", "NSResponder", "NSTextField", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString"] }
 
 [dev-dependencies]
 ndms-storage = { path = "../storage" }

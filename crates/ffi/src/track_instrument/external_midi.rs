@@ -106,9 +106,15 @@ pub extern "C" fn nota_external_midi_status(handle: *const NotaEngine, track: i3
             if row["outputUid"].as_str().is_none_or(str::is_empty) {
                 0
             } else {
-                // Offline FFI handles have no MIDI output connections.
-                2
+                engine.runtime.external_midi.status(track, row).unwrap_or(2)
             }
         })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_external_midi_dropped(handle: *const NotaEngine, track: i32) -> u32 {
+    access(handle, 0, 0, |engine| {
+        settings(engine, track).map_or(0, |row| engine.runtime.external_midi.dropped(track, row))
     })
 }

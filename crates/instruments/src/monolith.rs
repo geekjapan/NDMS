@@ -215,6 +215,16 @@ pub(crate) struct Monolith {
 }
 
 impl Monolith {
+    fn clear_notes(&mut self) {
+        self.voice.asleep = false;
+        self.voice.held_count = 0;
+        self.voice.sounding = None;
+        self.voice.amp = Envelope::default();
+        self.voice.filter = Envelope::default();
+        self.voice.pedal_channels = 0;
+        self.voice.deferred.fill(false);
+    }
+
     pub(crate) fn prepare(
         _doc: &ProjectDocument,
         _instrument: &Value,
@@ -391,15 +401,7 @@ impl VoiceEngine for Monolith {
                 }
             }
             MidiEventKind::PitchBend { value } => self.bend = 0.5 + wheel(value) * 0.5,
-            MidiEventKind::AllNotesOff => {
-                self.voice.asleep = false;
-                self.voice.held_count = 0;
-                self.voice.sounding = None;
-                self.voice.amp = Envelope::default();
-                self.voice.filter = Envelope::default();
-                self.voice.pedal_channels = 0;
-                self.voice.deferred.fill(false);
-            }
+            MidiEventKind::AllNotesOff => self.clear_notes(),
             _ => {}
         }
     }
@@ -535,6 +537,11 @@ impl VoiceEngine for Monolith {
         }
         // The native zero-hangover gate freezes the ladder control clock on silence.
         v.asleep = v.amp.stage == Stage::Off && v.held_count == 0;
+    }
+
+    fn release_for_playback_seek(&mut self) {
+        self.clear_notes();
+        self.bend = self.params.bend;
     }
 
     fn reset(&mut self) {

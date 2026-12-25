@@ -5,6 +5,7 @@ use std::{fs::File, io::Read};
 use ndms_project::ProjectDocument;
 
 mod audio;
+mod hosted;
 mod instrument;
 pub mod links;
 mod midi;
@@ -12,6 +13,10 @@ mod observation;
 mod state;
 
 pub use audio::AudioRack;
+pub use hosted::{
+    HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument, HostedInstrumentAddress,
+    HostedInstruments, RackHosts,
+};
 pub use instrument::InstrumentRack;
 pub use midi::MidiRack;
 pub use observation::RackReadback;

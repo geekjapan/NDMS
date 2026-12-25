@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 
 mod automation;
 mod midi;
+mod rack;
+pub use rack::{PreparedOfflineRackEffect, PreparedOfflineRackInstrument};
 
 use ndms_media::Audio;
 use ndms_midi::MidiEvent;
@@ -18,6 +20,8 @@ use ndms_transport::TempoMap;
 use thiserror::Error;
 
 use crate::{RenderError, Renderer, StreamingPolicy, custom::CustomPrograms};
+
+pub(crate) mod diagnostics;
 
 const MAX_HOSTED_LATENCY: usize = 1_048_576;
 
@@ -207,6 +211,7 @@ impl PreparedOfflineHostedInsert {
 /// Keeps the blocking host inaccessible to the realtime renderer and output endpoint.
 pub struct HostedOfflineRenderer {
     renderer: Renderer,
+    rack_faults: Option<rack::RackFault>,
     failed: bool,
 }
 
@@ -236,7 +241,39 @@ impl HostedOfflineRenderer {
         custom: &CustomPrograms,
         policy: StreamingPolicy,
     ) -> Result<Self, RenderError> {
-        let hosted = HostedInserts::bind_offline(document, rate, inserts)?;
+        Self::prepare_with_rack_effects(document, rate, inserts, Vec::new(), custom, policy)
+    }
+
+    pub fn prepare_with_rack_effects(
+        document: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedOfflineHostedInsert>,
+        rack_effects: Vec<PreparedOfflineRackEffect>,
+        custom: &CustomPrograms,
+        policy: StreamingPolicy,
+    ) -> Result<Self, RenderError> {
+        Self::prepare_with_rack_plugins(
+            document,
+            rate,
+            inserts,
+            rack_effects,
+            Vec::new(),
+            custom,
+            policy,
+        )
+    }
+
+    pub fn prepare_with_rack_plugins(
+        document: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedOfflineHostedInsert>,
+        rack_effects: Vec<PreparedOfflineRackEffect>,
+        rack_instruments: Vec<PreparedOfflineRackInstrument>,
+        custom: &CustomPrograms,
+        policy: StreamingPolicy,
+    ) -> Result<Self, RenderError> {
+        let mut hosted = HostedInserts::bind_offline(document, rate, inserts)?;
+        let rack_faults = rack::bind(&mut hosted, document, rate, rack_effects, rack_instruments)?;
         Ok(Self {
             renderer: Renderer::prepare_hosted(
                 document,
@@ -245,6 +282,7 @@ impl HostedOfflineRenderer {
                 &custom.for_offline(),
                 policy,
             )?,
+            rack_faults,
             failed: false,
         })
     }
@@ -306,7 +344,11 @@ impl HostedOfflineRenderer {
     }
 
     fn check_host(&mut self) -> Result<(), RenderError> {
-        if let Some(error) = self.renderer.take_hosted_error() {
+        let rack_error = self
+            .rack_faults
+            .as_ref()
+            .and_then(|fault| fault.lock().ok()?.take());
+        if let Some(error) = rack_error.or_else(|| self.renderer.take_hosted_error()) {
             self.failed = true;
             return Err(HostedInsertError::Plugin(error).into());
         }
@@ -321,9 +363,23 @@ impl HostedOfflineRenderer {
 }
 
 #[derive(Default)]
-pub(crate) struct HostedInserts(HashMap<EffectId, HostedProcessor>);
+pub(crate) struct HostedInserts(
+    HashMap<EffectId, HostedProcessor>,
+    HashMap<EffectId, ndms_racks::RackHosts>,
+);
 
 impl HostedInserts {
+    pub(crate) fn take_rack(&mut self, owner: EffectId) -> ndms_racks::RackHosts {
+        self.1.remove(&owner).unwrap_or_default()
+    }
+
+    pub(crate) fn reject_unused_racks(&self) -> Result<(), HostedInsertError> {
+        match self.1.keys().next() {
+            Some(owner) => Err(HostedInsertError::InvalidBinding(*owner)),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn bind(
         document: &ProjectDocument,
         rate: u32,
@@ -504,6 +560,7 @@ impl OfflineHost {
 enum Host {
     Realtime(Box<RealtimeHost>),
     Offline(Box<OfflineHost>),
+    Trace(diagnostics::TraceSink),
 }
 
 impl Host {
@@ -511,6 +568,7 @@ impl Host {
         match self {
             Self::Realtime(host) => host.endpoint.info(),
             Self::Offline(host) => Some(host.host.info()),
+            Self::Trace(_) => None,
         }
     }
 }
@@ -537,7 +595,8 @@ impl HostedProcessor {
         tempo: Arc<TempoMap>,
         automation: automation::AutomationLanes,
     ) -> Result<Self, HostedInsertError> {
-        let instrument = host.info().is_some_and(|info| info.instrument);
+        let instrument =
+            host.info().is_some_and(|info| info.instrument) || matches!(&host, Host::Trace(_));
         Ok(Self {
             host,
             input: [[0.0; 2]; BLOCK_FRAMES],
@@ -582,6 +641,7 @@ impl HostedProcessor {
                     host.fail(error);
                 }
             }
+            Host::Trace(_) => {}
         }
     }
 
@@ -591,6 +651,7 @@ impl HostedProcessor {
                 self.wet = match &mut self.host {
                     Host::Realtime(host) => host.endpoint.take_previous_wet(),
                     Host::Offline(host) => host.output.take(),
+                    Host::Trace(_) => None,
                 };
             }
             let offset = self.tile_offset;
@@ -626,6 +687,14 @@ impl HostedProcessor {
             self.tile_offset += 1;
             if self.tile_offset == BLOCK_FRAMES {
                 self.render_tile();
+            }
+        }
+        if let Some(midi) = &mut self.midi {
+            for event in events {
+                if event.frame_offset as usize != frames.len() {
+                    break;
+                }
+                self.invalid_tile |= !self.invalid_tile && !midi.push(event, self.tile_offset);
             }
         }
     }
@@ -665,6 +734,8 @@ impl HostedProcessor {
                 }
             }
             Host::Offline(_) => {}
+            Host::Trace(sink) if !self.invalid_tile => sink.submit(midi),
+            Host::Trace(_) => self.dropped_events = true,
         }
         if let Some(midi) = &mut self.midi {
             if self.invalid_tile {
@@ -686,14 +757,14 @@ impl HostedProcessor {
                 late_blocks: host.endpoint.late_blocks(),
                 minimum_pipeline_frames: u64::from(host.endpoint.pipeline_latency_frames()),
             },
-            Host::Offline(_) => HostedTelemetry::default(),
+            Host::Offline(_) | Host::Trace(_) => HostedTelemetry::default(),
         }
     }
 
     pub(crate) fn take_error(&mut self) -> Option<PluginError> {
         match &mut self.host {
             Host::Offline(host) => host.error.take(),
-            Host::Realtime(_) => None,
+            Host::Realtime(_) | Host::Trace(_) => None,
         }
     }
 }

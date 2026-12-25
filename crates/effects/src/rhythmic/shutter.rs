@@ -234,6 +234,101 @@ impl Shutter {
 }
 
 impl Processor for Shutter {
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let parameter_ms = |value: f64| {
+            if value >= 100.0 {
+                format!("{value:.0} ms")
+            } else if value >= 10.0 {
+                format!("{value:.1} ms")
+            } else {
+                format!("{value:.2} ms")
+            }
+        };
+        let mode = if p[7] >= 0.5 { "Duck" } else { "Gate" };
+        let shape = ["linear", "log", "snap"][steps(p[11], 2)];
+        let [attack, hold, release] = [
+            exp_map(p[2], 0.01, 100.0),
+            exp_map(p[3], 0.1, 500.0),
+            exp_map(p[4], 1.0, 2000.0),
+        ]
+        .map(parameter_ms);
+        let floor = if p[5] <= 0.001 {
+            "-inf".into()
+        } else {
+            format!("{:.1} dB", -70.0 + p[5] * 70.0)
+        };
+        let lookahead = [0, 1, 5][steps(p[6], 2)];
+        let mut text = format!(
+            "{mode} - threshold {:.1} dB - return {:.1} dB - {shape} {attack} / {hold} / {release} - floor {floor} - look {lookahead} ms",
+            -70.0 + p[0] * 70.0,
+            p[1] * 24.0
+        );
+        if p[12] >= 0.5 {
+            text.push_str(" - retrigger");
+        }
+        text.push_str(" - internal key");
+        if p[13] >= 0.5 {
+            let frequency = crate::device_text::frequency;
+            let _ = write!(
+                text,
+                " - key filter {}...{}",
+                frequency(exp_map(p[8], 20.0, 2000.0)),
+                frequency(exp_map(p[9], 200.0, 20000.0))
+            );
+        } else {
+            text.push_str(" - key full-band");
+        }
+        if p[14] >= 0.5 {
+            text.push_str(" - peak hold");
+        }
+        if p[10] >= 0.5 {
+            text.push_str(" - LISTEN (key monitor)");
+        }
+        let pattern = steps(p[16], 2);
+        if pattern > 0 {
+            let target = if pattern == 2 {
+                "map (Pattern Out)"
+            } else if p[25] >= 0.5 {
+                "volume (gated)"
+            } else {
+                "volume"
+            };
+            let rate = if p[19] >= 0.5 {
+                ["1/4", "1/2", "1 bar", "2 bars", "4 bars"]
+            } else {
+                ["4 Hz", "2 Hz", "1 Hz", "0.5 Hz", "0.25 Hz"]
+            }[steps(p[17], 4)];
+            let count = [8, 16, 32][steps(p[22], 2)];
+            let levels = [4.0, 8.0, 16.0][steps(p[23], 2)];
+            let _ = write!(
+                text,
+                " - PATTERN {target} {rate}, {count} steps x {levels:.0} levels, depth {:.0} %, smooth {:.0} %, swing {:.0} % [",
+                p[18] * 100.0,
+                p[20] * 100.0,
+                p[21] * 75.0
+            );
+            for step in &p[STEP_ONE..STEP_ONE + count] {
+                let value = (step * levels).round() / levels;
+                text.push(if value <= 0.0 {
+                    '.'
+                } else if value >= 1.0 {
+                    '#'
+                } else if value >= 0.5 {
+                    '+'
+                } else {
+                    '-'
+                });
+            }
+            text.push(']');
+        }
+        Some(text)
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.reduction = 0.0;
         let p = &self.params;

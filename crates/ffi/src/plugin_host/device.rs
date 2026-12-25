@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{autoload_blocked, cached_string, catalog, parameter, runtime};
 use crate::state::{Engine, MASTER_TRACK_ID};
-use crate::{NotaEngine, NotaResult, access, change, guarded};
+use crate::{NotaEngine, NotaResult, access, change};
 
 const FROZEN_REASON: i32 = 5;
 const FAILED_STATE: i32 = 4;
@@ -782,7 +782,7 @@ pub extern "C" fn nota_plugin_param_id(
     )
 }
 
-fn normalized(native: f32, info: &ndms_plugins::ParameterInfo) -> f32 {
+pub(crate) fn normalized(native: f32, info: &ndms_plugins::ParameterInfo) -> f32 {
     if info.max > info.min {
         ((native - info.min) / (info.max - info.min)).clamp(0.0, 1.0)
     } else {
@@ -970,46 +970,5 @@ pub extern "C" fn nota_plugin_param_index_from_v1(
             return Some(index);
         }
         Some(parameter::twin_index(index as usize) as i32)
-    })
-}
-
-static KEY_QUEUE: std::sync::Mutex<std::collections::VecDeque<(i32, u8)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nota_editor_keys_push(code: i32, down: i32) {
-    guarded((), || {
-        if let Ok(mut queue) = KEY_QUEUE.lock()
-            && queue.len() < 256
-        {
-            let code = if (97..=122).contains(&code) {
-                code - 32
-            } else {
-                code
-            };
-            queue.push_back((code, u8::from(down != 0)));
-        }
-    });
-}
-
-/// # Safety
-/// Both non-null outputs must be writable for max entries and must not overlap.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nota_editor_keys_drain(codes: *mut i32, down: *mut u8, max: i32) -> i32 {
-    guarded(0, || {
-        if max <= 0 || codes.is_null() || down.is_null() || !codes.is_aligned() {
-            return 0;
-        }
-        let Ok(mut queue) = KEY_QUEUE.lock() else {
-            return 0;
-        };
-        let count = (max as usize).min(queue.len());
-        for (index, (code, pressed)) in queue.drain(..count).enumerate() {
-            unsafe {
-                codes.add(index).write(code);
-                down.add(index).write(pressed);
-            }
-        }
-        count as i32
     })
 }

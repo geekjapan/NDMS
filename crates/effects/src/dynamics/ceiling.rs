@@ -9,6 +9,9 @@ use super::{
 };
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 
+mod observation;
+use observation::{HEADER, LENGTHS, Meter, Sample};
+
 const PARAMS: [Param; 12] = [
     param("Ceiling", -1.0, -12.0, 0.0),
     param("Gain", 0.0, -12.0, 24.0),
@@ -24,17 +27,17 @@ const PARAMS: [Param; 12] = [
     param("View", 0.0, 0.0, 1.0),
 ];
 
-type TruePeakCoeffs = [[f32; 16]; 3];
+pub(crate) type TruePeakCoeffs = [[f32; 16]; 3];
 const PROTECTION: usize = 16;
 
 #[derive(Clone, Copy, Default)]
-struct TruePeak {
+pub(crate) struct TruePeak {
     history: [f32; 32],
     write: usize,
 }
 
 impl TruePeak {
-    fn detect(&mut self, value: f32, coefs: &TruePeakCoeffs) -> f32 {
+    pub(crate) fn detect(&mut self, value: f32, coefs: &TruePeakCoeffs) -> f32 {
         self.history[self.write] = value;
         self.history[self.write + 16] = value;
         self.write = (self.write + 1) & 15;
@@ -48,7 +51,7 @@ impl TruePeak {
     }
 }
 
-fn true_peak_coeffs() -> TruePeakCoeffs {
+pub(crate) fn true_peak_coeffs() -> TruePeakCoeffs {
     std::array::from_fn(|p| {
         let phase = (p + 1) as f64 * 0.25;
         let taps: [f64; 16] = std::array::from_fn(|i| {
@@ -91,6 +94,8 @@ pub(super) struct Ceiling {
     guard_peak: f32,
     peak_active: bool,
     filtered_active: bool,
+    meter: Option<Box<Meter>>,
+    release_now: f32,
 }
 
 impl Ceiling {
@@ -112,6 +117,8 @@ impl Ceiling {
             guard_peak: 0.0,
             peak_active: false,
             filtered_active: false,
+            meter: None,
+            release_now: 0.0,
         })
     }
 }
@@ -165,6 +172,9 @@ impl Processor for Ceiling {
         let required = |peak: f32| if peak > ceiling { ceiling / peak } else { 1.0 };
 
         self.block_reduction = 0.0;
+        if let Some(meter) = &mut self.meter {
+            meter.begin();
+        }
         for (index, frame) in frames.iter_mut().enumerate() {
             if index & 15 == 0 && auto > 0.5 {
                 let depth = ((self.reduction - 1.0) / 6.0).clamp(0.0, 1.0);
@@ -217,7 +227,7 @@ impl Processor for Ceiling {
             self.reduction = -20.0 * linked.min(safe).max(1e-6).log10();
             self.block_reduction = self.block_reduction.max(self.reduction);
             let dry = self.delay.tick(input, delay_frames);
-            *frame = std::array::from_fn(|c| {
+            let before_clamp: Frame = std::array::from_fn(|c| {
                 let gain = if link < 0.999 {
                     link * linked + (1.0 - link) * linked.min(required(detected[c]))
                 } else {
@@ -228,21 +238,168 @@ impl Processor for Ceiling {
                     let clipped = ceiling * tanh_precise(output / ceiling.max(1e-6));
                     output += 0.6 * (clipped - output);
                 }
-                output = output.clamp(-ceiling, ceiling);
-                if delta > 0.5 { dry[c] - output } else { output }
+                output
             });
+            let limited = before_clamp.map(|output| output.clamp(-ceiling, ceiling));
+            *frame = if delta > 0.5 {
+                std::array::from_fn(|c| dry[c] - limited[c])
+            } else {
+                limited
+            };
+            if let Some(meter) = &mut self.meter {
+                meter.sample(
+                    Sample {
+                        input,
+                        limited,
+                        reduction: self.reduction,
+                        ceiling,
+                        release: effective_release_ms,
+                        clipped: before_clamp
+                            .iter()
+                            .any(|sample| sample.abs() > ceiling * 1.0001),
+                    },
+                    &self.coeffs,
+                );
+            }
+        }
+        self.release_now = effective_release_ms;
+        if let Some(meter) = &mut self.meter {
+            meter.end(self.block_reduction);
         }
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
-        Some(crate::ScopeLayout::GainOnly)
+        Some(crate::ScopeLayout::History {
+            header: HEADER,
+            lengths: LENGTHS,
+        })
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter
+            .get_or_insert_with(|| Box::new(Meter::new(self.rate)));
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        self.meter.as_deref().map(Meter::history)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(21)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        if let Some(meter) = &self.meter {
+            meter.write(
+                output,
+                self.release_now,
+                self.params[8] > 0.5,
+                self.block_reduction,
+                self.latency_frames(),
+            );
+        }
+    }
+
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        if id > 1 {
+            return false;
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.clear(id == 1);
+        }
+        true
     }
 
     fn observed_gain(&self) -> f32 {
         self.block_reduction
     }
 
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let [
+            ceiling,
+            gain,
+            release,
+            auto,
+            character,
+            lookahead,
+            link,
+            true_peak,
+            delta,
+            hp,
+            target,
+            _,
+        ] = self.params;
+        let character = ["Clean", "Punch", "Glue"][character.round() as usize];
+        let peak = if true_peak > 0.5 { " TP" } else { "" };
+        let mut text = format!("{character} - gain {gain:+.1} dB - ceiling {ceiling:.1} dB{peak}");
+        if auto > 0.5 {
+            let _ = write!(text, " - release auto (from {release:.0} ms)");
+        } else {
+            let _ = write!(text, " - release {release:.0} ms");
+        }
+        let _ = write!(text, " - look-ahead {lookahead:.1} ms - link {link:.0} %");
+        if hp > 20.5 {
+            let _ = write!(text, " - SC HP {hp:.0} Hz");
+        }
+        let _ = write!(text, " - target {target:.0} LUFS");
+        if delta > 0.5 {
+            text.push_str(" - DELTA (playing what it removes)");
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{level, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<HEADER>(observer)?;
+        let target = self.params[10];
+        let difference = if sc[5] > -119.0 {
+            level(sc[5] - target)
+        } else {
+            "n/a".into()
+        };
+        let delta = if sc[29] > 0.5 { " - DELTA on" } else { "" };
+        Some(format!(
+            "GR {:.1} dB (window avg {:.1}, max {:.1}; max since reset {:.1}) - in {} dBFS, out {} dBFS - peaks since reset in {}, out {}, true peak {} dBTP - over the ceiling {:.0} % of the last 4 s - release now {:.0} ms ({:.0}..{:.0}) - {:.0} transients reached the clip - LUFS M {}, S {}, I {} ({:.0} s measured, {difference} LU from target {target:.0}) - LRA {:.1} LU - PLR {:.1} dB - latency {:.0} samples{delta}",
+            sc[2],
+            sc[14],
+            sc[15],
+            sc[9],
+            level(sc[0]),
+            level(sc[1]),
+            level(sc[7]),
+            level(sc[8]),
+            level(sc[10]),
+            sc[13] * 100.0,
+            sc[16],
+            sc[17],
+            sc[18],
+            sc[19],
+            level(sc[3]),
+            level(sc[4]),
+            level(sc[5]),
+            sc[30],
+            sc[11],
+            sc[12],
+            sc[22]
+        ))
+    }
+
     fn reset(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
+        self.release_now = 0.0;
         self.envelope = 1.0;
         self.reduction = 0.0;
         self.block_reduction = 0.0;

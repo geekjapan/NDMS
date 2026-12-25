@@ -490,11 +490,7 @@ impl VoiceEngine for Flux {
             | MidiEventKind::ControlChange {
                 controller: 120 | 123,
                 ..
-            } => {
-                self.sustain = Sustain::default();
-                self.voices.fill(Voice::default());
-                self.quiet_frames = 0;
-            }
+            } => self.release_for_playback_seek(),
             _ => {}
         }
     }
@@ -589,6 +585,12 @@ impl VoiceEngine for Flux {
                 }
             }
         }
+    }
+
+    fn release_for_playback_seek(&mut self) {
+        self.sustain = Sustain::default();
+        self.voices.fill(Voice::default());
+        self.quiet_frames = 0;
     }
 
     fn reset(&mut self) {

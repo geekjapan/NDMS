@@ -180,7 +180,9 @@ impl MidiInput {
         let mut accepted = 0;
         let mut dropped = 0;
         for &event in events {
-            if self.tracks.binary_search(&event.track).is_err() {
+            if self.tracks.binary_search(&event.track).is_err()
+                || matches!(event.kind, ndms_midi::MidiEventKind::ArticulationAction(_))
+            {
                 continue;
             }
             let Some(frame) = start_frame.checked_add(u64::from(event.frame_offset)) else {
@@ -221,6 +223,21 @@ impl SessionInput {
         track: usize,
         scene: Option<usize>,
     ) -> bool {
+        self.change_with_capture(generation, frame, track, scene, None)
+    }
+
+    /// Queue a transition and the exact source state observed when the slot launched.
+    pub fn change_with_capture(
+        &mut self,
+        generation: u64,
+        frame: u64,
+        track: usize,
+        scene: Option<usize>,
+        capture: Option<ndms_midi::SlotCapture>,
+    ) -> bool {
+        if !crate::spool::valid_slot_capture(scene, capture) {
+            return false;
+        }
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
@@ -233,6 +250,7 @@ impl SessionInput {
                 frame,
                 track,
                 scene,
+                capture,
             })
             .is_err()
         {

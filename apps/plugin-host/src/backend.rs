@@ -37,12 +37,24 @@ pub trait PluginBackend {
             "backend has no sleep-mode control".into(),
         ))
     }
+    fn processing_status(&self) -> Option<ndms_plugins::ProcessingStatus> {
+        None
+    }
     fn set_editor_visible(&mut self, _visible: bool) {}
     fn state(&mut self) -> Result<PluginState, PluginError>;
     fn restore(&mut self, state: &PluginState) -> Result<(), PluginError>;
     fn reset(&mut self) -> Result<(), PluginError>;
     fn set_offline(&mut self, offline: bool) -> Result<(), PluginError>;
     fn close(self: Box<Self>) -> Result<(), PluginError>;
+    fn attach_editor(
+        &mut self,
+        _view: &objc2::rc::Retained<objc2_app_kit::NSView>,
+    ) -> Result<(u32, u32), PluginError> {
+        Err(PluginError::Rejected(
+            "this backend does not expose an editor window".into(),
+        ))
+    }
+    fn detach_editor(&mut self) {}
     fn editor_target(&self) -> Option<objc2_audio_toolbox::AudioUnit> {
         None
     }

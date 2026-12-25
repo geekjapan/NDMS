@@ -184,6 +184,89 @@ impl AutoGain {
 }
 
 impl Processor for AutoGain {
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
+            [(p[1] * 2.0).round() as usize];
+        let mut text = format!("target {:.1} LUFS - {scale}", -36.0 + p[0] * 36.0);
+        let fast = p[4] < 0.5;
+        if p[2] >= 0.5 {
+            let speed = if fast { "fast" } else { "slow" };
+            let glide = 0.4 * 25.0_f64.powf(f64::from(p[5])) * if fast { 0.25 } else { 1.0 };
+            let _ = write!(text, " - auto ({speed}, glide {glide:.1} s)");
+        } else {
+            let _ = write!(text, " - manual gain {:+.1} dB", (p[9] - 0.5) * 48.0);
+        }
+        let _ = write!(text, " - max gain {:.0} dB", p[6] * 24.0);
+        let trim = (p[3] - 0.5) * 24.0;
+        if trim.abs() > 0.05 {
+            let _ = write!(text, " - trim {trim:+.1} dB");
+        }
+        if p[7] >= 0.5 {
+            let _ = write!(
+                text,
+                " - true-peak safe {:.1} dBTP, look-ahead {} ms",
+                -6.0 + p[8] * 6.0,
+                if fast { 5 } else { 20 }
+            );
+        } else {
+            text.push_str(" - true-peak safe off");
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{level, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let t = scope::<21>(observer)?;
+        let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
+            [(self.params[1] * 2.0).round() as usize];
+        let state = if t[18] < 0.5 {
+            "waiting for signal"
+        } else if t[15] > 0.5 {
+            "input silent, holding"
+        } else if self.params[2] < 0.5 {
+            "manual"
+        } else if t[14] > 1.5 {
+            "held at -max gain"
+        } else if t[14] > 0.5 {
+            "held at +max gain"
+        } else if t[19].abs() < 1.0 {
+            "on target"
+        } else {
+            "tracking"
+        };
+        Some(format!(
+            "{state} - in {} LUFS ({scale}), momentary {}, short {} - out {} LUFS, momentary {}, short {} - target {} - delta {:+.1} LU - correction {:+.1} dB, applied {:+.1} dB (wanted {:+.1}) - limiter {:.1} dB (held {:.1}) - true peak {} dBTP - correlation {:+.2} - latency {:.0} smp",
+            level(t[9]),
+            level(t[2]),
+            level(t[0]),
+            level(t[10]),
+            level(t[11]),
+            level(t[1]),
+            level(t[3]),
+            t[19],
+            t[12],
+            t[4],
+            t[8],
+            t[13].max(0.0),
+            t[20].max(0.0),
+            level(t[5]),
+            t[6],
+            t[16]
+        ))
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;

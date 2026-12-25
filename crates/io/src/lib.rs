@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod asio_format;
 #[cfg(target_os = "macos")]
 mod core_audio;
 #[cfg(not(target_os = "macos"))]

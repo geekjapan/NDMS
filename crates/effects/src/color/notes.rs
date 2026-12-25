@@ -367,9 +367,9 @@ impl Path {
         dry: Frame,
         settings: Sample,
         position: usize,
-    ) -> Frame {
+    ) -> (Frame, Frame) {
         if !self.active() {
-            return dry;
+            return (dry, [0.0; 2]);
         }
         let mut correction = [0.0; 2];
         if self.shifts() {
@@ -408,7 +408,10 @@ impl Path {
                 );
             }
         }
-        std::array::from_fn(|c| lerp(dry[c], wet[c], settings.correction))
+        (
+            std::array::from_fn(|c| lerp(dry[c], wet[c], settings.correction)),
+            correction.map(|sample| sample * settings.correction),
+        )
     }
 
     pub(super) fn analyze(

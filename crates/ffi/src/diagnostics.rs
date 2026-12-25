@@ -139,3 +139,8 @@ pub extern "C" fn nota_engine_reverb_wrap_selftest(handle: *mut NotaEngine) -> i
         i32::from(ndms_effects::reverb_comb_wrap_selftest())
     })
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_asio_selftest() -> i32 {
+    crate::guarded(0, || i32::from(ndms_io::asio_format::selftest()))
+}

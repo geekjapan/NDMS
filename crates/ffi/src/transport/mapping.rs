@@ -432,6 +432,9 @@ fn clip_end_seconds(engine: &Engine, clip: &Value, beat: f64, seconds: f64) -> O
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_tempo_mapping_begin(handle: *mut NotaEngine, beat: f64) -> u64 {
     access(handle, 0, 0, |engine| {
+        if !(MIN_GAP..=MAX_BEAT).contains(&beat) {
+            return 0;
+        }
         let revision = engine.revision();
         if engine
             .transport_runtime
@@ -440,6 +443,9 @@ pub extern "C" fn nota_tempo_mapping_begin(handle: *mut NotaEngine, beat: f64) -
             .as_ref()
             .is_some_and(|edit| edit.revision == revision)
         {
+            return 0;
+        }
+        if crate::automation::write::resume_tempo_override(engine).is_err() {
             return 0;
         }
         let Some(edit) = Edit::new(engine, beat) else {

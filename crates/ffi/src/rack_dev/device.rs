@@ -404,13 +404,28 @@ pub unsafe extern "C" fn nota_rackdev_chain_device_set_state(
     let Ok(bytes) = (unsafe { input_bytes(data, size) }) else {
         return NotaResult::InvalidArg;
     };
-    edit(e, t, host, true, NotaResult::Unknown, |r| {
-        let child = child_mut(r, chain, slot)?;
-        let dto = json!({"builtinKind": child.kind, "params": child.params});
-        Effect::prepare_with_state(&dto, Some(bytes), 48_000, 128)
-            .map_err(|_| NotaResult::Unknown)?;
-        child.payload = Payload::Bytes(bytes.to_vec());
-        Ok(NotaResult::Ok)
+    access(e, NotaResult::InvalidArg, NotaResult::Unknown, |engine| {
+        if let Some(result) = super::plugin::restore(
+            engine,
+            super::plugin::Address {
+                track: t,
+                host,
+                chain,
+                slot,
+            },
+            bytes,
+        ) {
+            return result.map_or_else(|error| error, |()| NotaResult::Ok);
+        }
+        crate::rack::edit_rack(engine, t, host, true, |r| {
+            let child = child_mut(r, chain, slot)?;
+            let dto = json!({"builtinKind": child.kind, "params": child.params});
+            Effect::prepare_with_state(&dto, Some(bytes), 48_000, 128)
+                .map_err(|_| NotaResult::Unknown)?;
+            child.payload = Payload::Bytes(bytes.to_vec());
+            Ok(NotaResult::Ok)
+        })
+        .unwrap_or(NotaResult::Unknown)
     })
 }
 
@@ -517,8 +532,10 @@ pub unsafe extern "C" fn nota_rackdev_chain_device_text(
     cap: i32,
 ) -> i32 {
     access(e, 0, 0, |engine| {
+        let observer = crate::rack::observation::readback(engine, t, host)
+            .and_then(|rack| rack.effect(chain.try_into().ok()?, slot.try_into().ok()?));
         let text = inspect_device(engine, t, host, chain, slot)
-            .and_then(|effect| effect.device_text(id))
+            .and_then(|effect| effect.device_text_observed(id, observer))
             .unwrap_or_default();
         if !out.is_null() && cap > 0 {
             let count = text.len().min(cap as usize - 1);

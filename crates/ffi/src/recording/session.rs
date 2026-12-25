@@ -159,6 +159,7 @@ pub(crate) fn start(engine: &mut Engine, track: i32, scene: i32) -> Result<bool,
             track,
             held: Vec::new(),
             notes: Vec::new(),
+            controllers: Vec::new(),
         });
     }
     engine.recording.take = Some(take);
@@ -348,7 +349,9 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
     let Some(midi) = take.midi.iter().find(|lane| lane.track == slot.track) else {
         return Ok(false);
     };
-    if engine.frame() < slot.start_frame || (midi.held.is_empty() && midi.notes.is_empty()) {
+    if engine.frame() < slot.start_frame
+        || (midi.held.is_empty() && midi.notes.is_empty() && midi.controllers.is_empty())
+    {
         return Ok(false);
     }
     let last = slot.start_beat + live_length;
@@ -367,7 +370,7 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
             }))
         })
         .collect();
-    if notes.is_empty() {
+    if notes.is_empty() && midi.controllers.is_empty() {
         return Ok(false);
     }
     engine.edit_manifest(|manifest| {
@@ -381,6 +384,23 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
             .as_array_mut()
             .ok_or(NotaResult::InvalidArg)?
             .extend(notes);
+        let passes = (live_length / length).floor() as usize;
+        super::controller::fold(
+            entry,
+            midi.controllers.iter().copied().map(|mut control| {
+                let elapsed = (control.beat - slot.start_beat).max(0.0);
+                control.pass = (elapsed / length).floor() as usize;
+                control.beat = elapsed.rem_euclid(length);
+                control
+            }),
+            |pass| {
+                if pass < passes {
+                    length
+                } else {
+                    live_length.rem_euclid(length)
+                }
+            },
+        )?;
         Ok(())
     })?;
     Ok(true)

@@ -15,7 +15,7 @@ objc2-core-audio-types = { version = "0.3.2", default-features = false, features
 objc2-core-foundation = "0.3.2"
 libc = "0.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphics", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "libc"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "libc"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDate", "NSGeometry", "NSObject", "NSRunLoop", "NSString"] }
 libloading = "0.8"
 plughost-core = "=0.6.2"

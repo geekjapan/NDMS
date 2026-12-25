@@ -157,6 +157,7 @@ pub(crate) struct Engine {
     next_cv_id: u64,
     cv_identities: Arc<CvIdentities>,
     pub(crate) routing_identities: Arc<RoutingIdentities>,
+    pub(crate) routing_activity: crate::routing_activity::RoutingActivity,
     pub(crate) rack_grains: Arc<crate::rack::grain::Bindings>,
     section_names: Vec<Option<CString>>,
     tempo: TempoMap,
@@ -210,6 +211,7 @@ impl Engine {
             next_cv_id: 1,
             cv_identities: Arc::default(),
             routing_identities,
+            routing_activity: Default::default(),
             rack_grains: Arc::default(),
             section_names: Vec::new(),
             tempo,
@@ -267,6 +269,7 @@ impl Engine {
         transport_runtime.reset_project();
         let expressions = std::mem::take(&mut self.note_expressions);
         let live_midi = self.live_midi.project_reset();
+        let kept_device_automation = self.clip_clipboard.last_move_kept_device_automation;
         history.clear();
         *self = Self::new();
         self.revision = revision;
@@ -281,13 +284,15 @@ impl Engine {
         self.audio = audio;
         self.gamepad = gamepad;
         self.sample_loading = sample_loading;
-        runtime.reset(&self.document, &self.warp_build);
+        let activity = runtime.has_output().then(|| self.routing_activity_plan());
+        runtime.reset(&self.document, &self.warp_build, activity);
         self.runtime = runtime;
         self.preset_tags = preset_tags;
         self.track_io = track_io;
         self.transport_runtime = transport_runtime;
         self.note_expressions = expressions;
         self.live_midi = live_midi;
+        self.clip_clipboard.last_move_kept_device_automation = kept_device_automation;
     }
 
     pub(crate) fn add_track(&mut self) -> Option<i32> {
@@ -851,6 +856,10 @@ impl Engine {
         self.tracks.iter().position(|track| track.id == id)
     }
 
+    pub(crate) fn ordered_track_ids(&self) -> Vec<i32> {
+        self.tracks.iter().map(|track| track.id).collect()
+    }
+
     pub(crate) fn track_id(&self, index: usize) -> Option<i32> {
         self.tracks.get(index).map(|track| track.id)
     }
@@ -876,9 +885,22 @@ impl Engine {
 
     pub(crate) fn refresh_automation_view(&mut self) -> Result<(), NotaResult> {
         let document = self.playback_document()?;
+        let tempo_change = self.playback_tempo_change(&document)?;
         let overrides = self.streaming_overrides(&document, None)?;
-        self.runtime
-            .publish(&document, &overrides, &self.warp_build)?;
+        let activity = self
+            .runtime
+            .has_output()
+            .then(|| self.routing_activity_plan());
+        let track_ids = self.ordered_track_ids();
+        self.runtime.publish_graph(
+            &document,
+            &overrides,
+            &self.warp_build,
+            activity,
+            &track_ids,
+            tempo_change.is_some(),
+        )?;
+        self.apply_playback_tempo(tempo_change);
         self.invalidate_renderer();
         self.meters.clear();
         Ok(())
@@ -892,6 +914,11 @@ impl Engine {
         edit(&mut manifest)?;
         if manifest == *self.document.manifest() {
             return Ok(());
+        }
+        if crate::transport::tempo::tempo_points(&manifest)
+            != crate::transport::tempo::tempo_points(self.document.manifest())
+        {
+            TempoMap::from_manifest(&manifest).map_err(|_| NotaResult::InvalidArg)?;
         }
         let document = self
             .document
@@ -1432,28 +1459,36 @@ impl Engine {
             || old["transport"]["timeSigNumerator"] != new["transport"]["timeSigNumerator"]
             || old["transport"]["timeSigDenominator"] != new["transport"]["timeSigDenominator"];
         let tempo_changed = old["transport"]["bpm"] != new["transport"]["bpm"]
-            || old["master"]["automation"] != new["master"]["automation"];
-        let tempo_change = if tempo_changed {
-            let tempo = TempoMap::from_manifest(new).map_err(|_| NotaResult::InvalidArg)?;
-            let frame = beat_frame(&tempo, self.position(), self.rate)?;
-            Some((tempo, frame))
-        } else {
-            None
-        };
+            || crate::transport::tempo::tempo_points(old)
+                != crate::transport::tempo::tempo_points(new);
+        if tempo_changed {
+            TempoMap::from_manifest(new).map_err(|_| NotaResult::InvalidArg)?;
+        }
         let mut playback = self
             .automation_write
             .projected(&document, ids)?
             .unwrap_or_else(|| document.clone());
         grains.project(&mut playback, &routing, ids);
         let playback = &playback;
+        let tempo_change = if tempo_changed {
+            self.playback_tempo_change(playback)?
+        } else {
+            None
+        };
         let overrides = self.streaming_overrides(playback, pending_sample)?;
-        self.runtime
-            .publish(playback, &overrides, &self.warp_build)?;
-        if let Some((tempo, frame)) = tempo_change {
-            self.tempo = tempo;
-            self.frame = frame;
-            self.transport_runtime.discontinuity();
-        }
+        let activity = self
+            .runtime
+            .has_output()
+            .then(|| self.routing_activity.prepare(&routing, ids));
+        self.runtime.publish_graph(
+            playback,
+            &overrides,
+            &self.warp_build,
+            activity,
+            ids,
+            tempo_change.is_some(),
+        )?;
+        self.apply_playback_tempo(tempo_change);
         self.document = document;
         self.cv_identities = Arc::new(cv);
         self.routing_identities = Arc::new(routing);
@@ -1530,15 +1565,31 @@ impl Engine {
         if self.tempo_automated() || !(1.0..=999.0).contains(&bpm) {
             return Err(NotaResult::InvalidArg);
         }
-        self.edit_live_manifest(|manifest| {
-            manifest["transport"]["bpm"] = json!(bpm);
-            Ok(())
-        })
+        let held = self.automation_write.held_tempo();
+        if held.is_some() {
+            self.automation_write.set_held_tempo(Some(bpm));
+        }
+        let result = if self.document.manifest()["transport"]["bpm"].as_f64() == Some(bpm) {
+            if held.is_some_and(|previous| previous != bpm) {
+                self.refresh_automation_view()
+            } else {
+                Ok(())
+            }
+        } else {
+            self.edit_live_manifest(|manifest| {
+                manifest["transport"]["bpm"] = json!(bpm);
+                Ok(())
+            })
+        };
+        if result.is_err() {
+            self.automation_write.set_held_tempo(held);
+        }
+        result
     }
 
     pub(crate) fn position(&self) -> f64 {
-        if let Some((frame, rate)) = self.runtime.position() {
-            return self.tempo.frame_to_beat(frame, rate);
+        if let Some(beat) = self.runtime.transport_beat() {
+            return beat;
         }
         self.tempo.frame_to_beat(self.frame, self.rate)
     }
@@ -1555,6 +1606,27 @@ impl Engine {
         self.tempo.bpm_at(beat)
     }
 
+    fn playback_tempo_change(
+        &self,
+        document: &ProjectDocument,
+    ) -> Result<Option<(TempoMap, u64)>, NotaResult> {
+        let tempo =
+            TempoMap::from_manifest(document.manifest()).map_err(|_| NotaResult::InvalidArg)?;
+        if self.tempo == tempo {
+            return Ok(None);
+        }
+        let frame = beat_frame(&tempo, self.position(), self.rate)?;
+        Ok(Some((tempo, frame)))
+    }
+
+    fn apply_playback_tempo(&mut self, change: Option<(TempoMap, u64)>) {
+        if let Some((tempo, frame)) = change {
+            self.tempo = tempo;
+            self.frame = frame;
+            self.transport_runtime.discontinuity();
+        }
+    }
+
     pub(crate) fn seek(&mut self, beat: f64) -> Result<(), NotaResult> {
         if !beat.is_finite() {
             return Err(NotaResult::InvalidArg);
@@ -1564,7 +1636,7 @@ impl Engine {
             renderer.seek(frame);
         }
         self.frame = frame;
-        self.runtime.seek(beat.max(0.0), &self.tempo);
+        self.runtime.seek(beat.max(0.0));
         self.transport_runtime.discontinuity();
         Ok(())
     }
@@ -1630,6 +1702,7 @@ impl Engine {
             renderer
                 .observe_stereo(None)
                 .map_err(|_| NotaResult::Unknown)?;
+            renderer.observe_routing_activity(self.routing_activity_plan());
             provider.commit();
             self.renderer = Some(renderer);
         }
@@ -1650,6 +1723,21 @@ impl Engine {
             return self.runtime.strip_latency(node);
         }
         self.session_renderer().ok()?.strip_latency(node)
+    }
+
+    pub(crate) fn routing_activity_plan(&self) -> ndms_engine::RoutingActivityPlan {
+        let tracks = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        self.routing_activity
+            .prepare(&self.routing_identities, &tracks)
+    }
+
+    pub(crate) fn routing_activity_readback(
+        &self,
+    ) -> Option<&ndms_engine::RoutingActivityReadback> {
+        if self.runtime.running() {
+            return self.runtime.routing_activity_readback();
+        }
+        self.cached_renderer()?.routing_activity()
     }
 
     pub(crate) fn instrument_readback(&self) -> Option<&ndms_engine::InstrumentReadback> {
@@ -1786,9 +1874,6 @@ impl Engine {
     }
 
     pub(crate) fn hosted_nodes_active(&self) -> bool {
-        if !self.hosted.has_nodes() {
-            return false;
-        }
         let tracks = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         self.hosted
             .has_current_nodes(&self.document, &self.routing_identities, &tracks)

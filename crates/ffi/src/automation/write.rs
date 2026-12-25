@@ -11,6 +11,7 @@ use super::{Owner, Target, aligned_or_null, list, list_mut};
 use crate::{
     NotaEngine, NotaResult, access,
     state::{Engine, MASTER_TRACK_ID},
+    transport::tempo,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,9 +34,33 @@ pub(crate) struct WriteState {
     recording: bool,
     active: Vec<Write>,
     overrides: Vec<Lane>,
+    held_tempo: Option<f64>,
 }
 
 impl WriteState {
+    pub(crate) fn held_tempo(&self) -> Option<f64> {
+        self.held_tempo
+    }
+
+    pub(crate) fn set_held_tempo(&mut self, bpm: Option<f64>) {
+        self.held_tempo = bpm;
+    }
+
+    pub(super) fn forget_tempo(&mut self) {
+        self.active
+            .retain(|write| write.lane.target.kind != tempo::TARGET);
+        self.overrides
+            .retain(|lane| lane.target.kind != tempo::TARGET);
+        self.held_tempo = None;
+    }
+
+    fn has_tempo_gesture(&self) -> bool {
+        self.overrides
+            .iter()
+            .chain(self.active.iter().map(|write| &write.lane))
+            .any(|lane| lane.target.kind == tempo::TARGET)
+    }
+
     pub(crate) fn projected(
         &self,
         document: &ProjectDocument,
@@ -60,6 +85,13 @@ impl WriteState {
             let row = &mut owner.edit(&mut manifest)["automation"][index];
             if !list(&row["points"]).is_empty() {
                 row["points"] = json!([]);
+                changed = true;
+            }
+            if lane.target.kind == tempo::TARGET
+                && let Some(bpm) = self.held_tempo
+                && manifest["transport"]["bpm"].as_f64() != Some(bpm)
+            {
+                manifest["transport"]["bpm"] = json!(bpm);
                 changed = true;
             }
         }
@@ -102,6 +134,7 @@ impl Lane {
                 self.target.device,
                 self.target.parameter,
             ),
+            tempo::TARGET => Some(engine.bpm().clamp(20.0, 300.0) as f32),
             _ => None,
         }
     }
@@ -124,6 +157,9 @@ impl Lane {
 fn change_view(engine: &mut Engine, edit: impl FnOnce(&mut WriteState)) -> Result<(), NotaResult> {
     let previous = engine.automation_write.clone();
     edit(&mut engine.automation_write);
+    if !engine.automation_write.has_tempo_gesture() {
+        engine.automation_write.held_tempo = None;
+    }
     if let Err(err) = engine.refresh_automation_view() {
         engine.automation_write = previous;
         return Err(err);
@@ -140,7 +176,10 @@ fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult>
     {
         return Ok(());
     }
-    if !engine.automation_write.recording {
+    let tempo = lane.target.kind == tempo::TARGET;
+    let stopped_tempo = tempo && !engine.playing();
+    let bpm = tempo.then(|| engine.bpm());
+    if !engine.automation_write.recording || stopped_tempo {
         let Some((owner, index)) = lane.resolve(engine) else {
             return Ok(());
         };
@@ -149,7 +188,12 @@ fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult>
         {
             return Ok(());
         }
-        return change_view(engine, |state| state.overrides.push(lane));
+        return change_view(engine, |state| {
+            state.overrides.push(lane);
+            if tempo {
+                state.held_tempo = bpm;
+            }
+        });
     }
     let Some(before) = lane.current(engine) else {
         return Err(NotaResult::InvalidArg);
@@ -173,6 +217,9 @@ fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult>
             sampled: false,
             latch,
         });
+        if tempo {
+            state.held_tempo = bpm;
+        }
     })?;
     engine.checkpoint_automation_write(lane.track, record)
 }
@@ -270,12 +317,16 @@ pub(crate) fn sample(engine: &mut Engine) -> Result<(), NotaResult> {
         .filter_map(|write| {
             let (owner, index) = write.lane.resolve(engine)?;
             let value = write.lane.current(engine)?;
-            Some((owner, index, value, write.last_beat))
+            Some((owner, index, value, write.last_beat, *write))
         })
         .collect::<Vec<_>>();
     engine.edit_automation_samples(|manifest| {
-        for (owner, index, value, last) in updates {
+        for (owner, index, value, last, write) in updates {
             let pts = list_mut(&mut owner.edit(manifest)["automation"][index]["points"])?;
+            if write.lane.target.kind == tempo::TARGET {
+                tempo::write_sample(pts, beat, last, value, write.sampled);
+                continue;
+            }
             let (min, max) = (beat.min(last), beat.max(last));
             pts.retain(|point| !(beat_of(point) > min && beat_of(point) <= max));
             pts.push(point(beat, value, 0.0));
@@ -286,6 +337,22 @@ pub(crate) fn sample(engine: &mut Engine) -> Result<(), NotaResult> {
     for write in &mut engine.automation_write.active {
         write.last_beat = beat;
         write.sampled = true;
+    }
+    Ok(())
+}
+
+pub(crate) fn resume_tempo_override(engine: &mut Engine) -> Result<(), NotaResult> {
+    if engine
+        .automation_write
+        .overrides
+        .iter()
+        .any(|lane| lane.target.kind == tempo::TARGET)
+    {
+        change_view(engine, |state| {
+            state
+                .overrides
+                .retain(|lane| lane.target.kind != tempo::TARGET)
+        })?;
     }
     Ok(())
 }

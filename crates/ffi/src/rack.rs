@@ -142,8 +142,16 @@ fn decode_rack(
 }
 
 pub(crate) fn read_rack(engine: &Engine, track: i32, host: i32) -> Result<RackState, NotaResult> {
+    read_document_rack(engine.document(), owner(engine, track)?, host)
+}
+
+pub(crate) fn read_document_rack(
+    document: &ProjectDocument,
+    owner: LinkOwner,
+    host: i32,
+) -> Result<RackState, NotaResult> {
     let address = Address::from_host(host)?;
-    let rack = decode_rack(engine.document(), owner(engine, track)?, address)?;
+    let rack = decode_rack(document, owner, address)?;
     if let Address::Pad(index) = address {
         let child = &rack.chains.get(index).ok_or(BAD)?.instrument;
         return child
@@ -926,15 +934,13 @@ pub(crate) fn set_effect_param(
 }
 
 macro_rules! instrument_query {
-    ($name:ident -> $ty:ty, $fallback:expr, $read:expr) => {
+    ($name:ident, $rackdev:ident -> $ty:ty) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn $name(handle: *const NotaEngine, track: i32, index: i32) -> $ty {
-            get(handle, track, $fallback, |rack| {
-                ($read)(&chain(rack, index)?.instrument)
-            })
+            crate::rack_dev::instrument::$rackdev(handle, track, ROOT, index)
         }
     };
-    ($name:ident($param:ident) -> $ty:ty, $fallback:expr, $read:expr) => {
+    ($name:ident, $rackdev:ident($param:ident) -> $ty:ty) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn $name(
             handle: *const NotaEngine,
@@ -942,25 +948,18 @@ macro_rules! instrument_query {
             index: i32,
             $param: i32,
         ) -> $ty {
-            get(handle, track, $fallback, |rack| {
-                ($read)(&chain(rack, index)?.instrument, $param)
-            })
+            crate::rack_dev::instrument::$rackdev(handle, track, ROOT, index, $param)
         }
     };
 }
 
-instrument_query!(nota_rack_chain_instrument_name -> *const c_char, rack_string(""),
-    |child| Some(rack_string(instrument_name(child))));
-instrument_query!(nota_rack_chain_instrument_plugin_id -> *const c_char, rack_string(""),
-    |child: &Child| Some(rack_string(&child.plugin_id)));
-instrument_query!(nota_rack_chain_instrument_param_count -> i32, 0,
-    |child| Some(instrument_param_count(child)));
-instrument_query!(nota_rack_chain_instrument_param_name(param) -> *const c_char, rack_string(""),
-    |child, param| instrument_param_name(child, param).map(rack_string));
-instrument_query!(nota_rack_chain_instrument_param_id(param) -> *const c_char, rack_string(""),
-    |child, param| instrument_param_id(child, param).map(rack_string));
-instrument_query!(nota_rack_chain_instrument_param_default(param) -> f32, 0.0, instrument_param_default);
-instrument_query!(nota_rack_chain_instrument_param_get(param) -> f32, 0.0, instrument_param_value);
+instrument_query!(nota_rack_chain_instrument_name, nota_rackdev_chain_instrument_name -> *const c_char);
+instrument_query!(nota_rack_chain_instrument_plugin_id, nota_rackdev_chain_instrument_plugin_id -> *const c_char);
+instrument_query!(nota_rack_chain_instrument_param_count, nota_rackdev_chain_instrument_param_count -> i32);
+instrument_query!(nota_rack_chain_instrument_param_name, nota_rackdev_chain_instrument_param_name(param) -> *const c_char);
+instrument_query!(nota_rack_chain_instrument_param_id, nota_rackdev_chain_instrument_param_id(param) -> *const c_char);
+instrument_query!(nota_rack_chain_instrument_param_default, nota_rackdev_chain_instrument_param_default(param) -> f32);
+instrument_query!(nota_rack_chain_instrument_param_get, nota_rackdev_chain_instrument_param_get(param) -> f32);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_chain_instrument_param_set(
@@ -970,11 +969,9 @@ pub extern "C" fn nota_rack_chain_instrument_param_set(
     param: i32,
     value: f32,
 ) {
-    access(handle, (), (), |engine| {
-        let _ = edit_rack(engine, track, ROOT, false, |rack| {
-            set_instrument_param(&mut chain_mut(rack, index)?.instrument, param, value)
-        });
-    });
+    crate::rack_dev::instrument::nota_rackdev_chain_instrument_param_set(
+        handle, track, ROOT, index, param, value,
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -1544,6 +1541,11 @@ pub unsafe extern "C" fn nota_rack_chain_instrument_set_state_undoable(
         return 0;
     };
     access(handle, 0, 0, |engine| {
+        if let Some(result) =
+            crate::rack_dev::plugin::restore_instrument_state(engine, track, ROOT, index, bytes)
+        {
+            return i32::from(result.is_ok());
+        }
         let document = engine.document().clone();
         i32::from(
             edit_rack(engine, track, ROOT, true, |rack| {

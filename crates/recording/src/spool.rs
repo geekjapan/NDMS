@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, SlotCapture};
 use rtrb::Consumer;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -32,7 +32,17 @@ pub(crate) enum Event {
         frame: u64,
         track: usize,
         scene: Option<usize>,
+        capture: Option<SlotCapture>,
     },
+}
+
+pub(crate) fn valid_slot_capture(scene: Option<usize>, capture: Option<SlotCapture>) -> bool {
+    capture.is_none_or(|capture| {
+        scene.is_some()
+            && capture.phase().is_finite()
+            && capture.phase() >= 0.0
+            && (0.0..=1.0).contains(&capture.gain())
+    })
 }
 
 impl Event {
@@ -56,7 +66,15 @@ enum WireEvent {
         frame: u64,
         track: usize,
         scene: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<WireSlotCapture>,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+struct WireSlotCapture {
+    phase: f64,
+    gain: f32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -73,9 +91,11 @@ enum WireKind {
     AllNotesOff,
 }
 
-impl From<Event> for WireEvent {
-    fn from(value: Event) -> Self {
-        match value {
+impl TryFrom<Event> for WireEvent {
+    type Error = RecordingError;
+
+    fn try_from(value: Event) -> Result<Self, Self::Error> {
+        Ok(match value {
             Event::Midi { frame, event } => {
                 use MidiEventKind::*;
                 let kind = match event.kind {
@@ -109,6 +129,9 @@ impl From<Event> for WireEvent {
                         },
                         value,
                     ),
+                    ArticulationAction(_) => {
+                        return Err(RecordingError::Data("generated articulation event"));
+                    }
                     Articulation { index } => WireKind::Articulation(index),
                     AllNotesOff => WireKind::AllNotesOff,
                 };
@@ -124,12 +147,17 @@ impl From<Event> for WireEvent {
                 frame,
                 track,
                 scene,
+                capture,
             } => Self::Slot {
                 frame,
                 track,
                 scene,
+                capture: capture.map(|capture| WireSlotCapture {
+                    phase: capture.phase(),
+                    gain: capture.gain(),
+                }),
             },
-        }
+        })
     }
 }
 
@@ -197,11 +225,19 @@ impl TryFrom<WireEvent> for Event {
                 frame,
                 track,
                 scene,
-            } => Ok(Self::Slot {
-                frame,
-                track,
-                scene,
-            }),
+                capture,
+            } => {
+                let capture = capture.map(|capture| SlotCapture::new(capture.phase, capture.gain));
+                if !valid_slot_capture(scene, capture) {
+                    return Err(RecordingError::Data("Session capture state"));
+                }
+                Ok(Self::Slot {
+                    frame,
+                    track,
+                    scene,
+                    capture,
+                })
+            }
         }
     }
 }
@@ -236,6 +272,7 @@ pub(crate) fn valid_midi(event: MidiEvent) -> bool {
                     }
             }
             Articulation { .. } | AllNotesOff => true,
+            ArticulationAction(_) => false,
         }
 }
 
@@ -359,7 +396,7 @@ impl Spool {
         for queue in [midi, slots] {
             for _ in 0..queue.slots() {
                 let event = queue.pop().map_err(|_| RecordingError::Worker)?;
-                serde_json::to_writer(&mut self.events, &WireEvent::from(event)).map_err(
+                serde_json::to_writer(&mut self.events, &WireEvent::try_from(event)?).map_err(
                     |source| RecordingError::Journal {
                         path: path.clone(),
                         source,

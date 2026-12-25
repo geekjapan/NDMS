@@ -803,6 +803,10 @@ impl VoiceEngine for Physical {
         }
     }
 
+    fn release_for_playback_seek(&mut self) {
+        self.stop();
+    }
+
     fn reset(&mut self) {
         self.stop();
         self.rng = SEED;

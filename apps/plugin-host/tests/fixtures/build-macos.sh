@@ -3,8 +3,8 @@
 set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ ! -d "$1" ] ||
-    { [ "$#" -eq 2 ] && [ "$2" != "--instrument" ]; }; then
-    echo "usage: build-macos.sh <existing scratch directory> [--instrument]" >&2
+    { [ "$#" -eq 2 ] && [ "$2" != "--instrument" ] && [ "$2" != "--editor" ]; }; then
+    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --editor]" >&2
     exit 2
 fi
 
@@ -12,14 +12,21 @@ fixture_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 output_dir=$(CDPATH= cd -- "$1" && pwd)
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 if [ "$#" -eq 2 ]; then
+    features=instrument
+    label=Note
+    if [ "$2" = "--editor" ]; then
+        features=instrument,editor
+        label=Editor
+    fi
+    target="$output_dir/vst3-$label"
     cargo build --release --manifest-path "$fixture_dir/vst3/Cargo.toml" \
-        --features instrument --target-dir "$output_dir/vst3-instrument"
-    bundle="$output_dir/NDMS Note.vst3"
+        --features "$features" --target-dir "$target"
+    bundle="$output_dir/NDMS $label.vst3"
     mkdir "$bundle"
     mkdir -p "$bundle/Contents/MacOS"
-    sed 's/vst3.gain/vst3.note/; s/NDMS Gain Fixture/NDMS Note Fixture/' \
+    sed "s/vst3.gain/vst3.$label/; s/NDMS Gain Fixture/NDMS $label Fixture/" \
         "$fixture_dir/vst3/Info.plist" > "$bundle/Contents/Info.plist"
-    cp "$output_dir/vst3-instrument/release/libndms_fixture_vst3.dylib" \
+    cp "$target/release/libndms_fixture_vst3.dylib" \
         "$bundle/Contents/MacOS/NDMSGain"
     printf '%s\n' "$bundle"
     exit

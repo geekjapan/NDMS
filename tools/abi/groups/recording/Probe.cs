@@ -17,6 +17,9 @@ static int ClipCount(Track track)
 }
 
 CheckMidiCapture();
+CheckControllerCapture();
+CheckCapturedExpression();
+CheckWarpedSessionAudio();
 using var engine = new Engine();
 engine.Diagnostics.SetTestInputDevice(4);
 engine.Transport.SetBpm(120);
@@ -130,4 +133,90 @@ static void CheckMidiCapture()
     Check(engine.Session.ReadPassSpans(spans) == 1 && !spans[0].IsOpen);
     Receipt("nota_engine_session_pass_spans");
     engine.Recorder.Stop();
+}
+
+static void CheckControllerCapture()
+{
+    using var engine = new Engine();
+    engine.SetOfflineRender(true, 48_000);
+    engine.Transport.SetBpm(120);
+    var track = engine.Tracks.AddInstrument();
+    track.SetArmed(true);
+    engine.Transport.Play();
+    engine.RenderOffline(new float[2], 48_000);
+    engine.Recorder.Start();
+    var output = new float[9600];
+    engine.RenderOffline(output, 48_000);
+    engine.Midi.SendController(track, 1, .3f);
+    engine.RenderOffline(output, 48_000);
+    engine.Midi.SendController(track, 1, .9f);
+    engine.RenderOffline(output, 48_000);
+    engine.Recorder.Stop();
+    var curve = track.Clips.GetMidiController(0, 1);
+    Check(curve.Any(point => Math.Abs(point.Value - .3f) < .012f));
+    Check(curve.Any(point => Math.Abs(point.Value - .9f) < .012f));
+    Receipt("nota_track_controller");
+    Receipt("nota_midi_clip_ctl_get");
+    Check(engine.Session.RunSessionPassSelfTest() == 0);
+    Receipt("nota_engine_session_pass_selftest");
+    Check(engine.Session.RunAudioRecordSelfTest());
+    Receipt("nota_audio_record_selftest");
+}
+
+
+static void CheckCapturedExpression()
+{
+    using var engine = new Engine();
+    engine.SetOfflineRender(true, 48_000);
+    engine.Transport.SetBpm(120);
+    engine.Session.SetLaunchQuantization(0);
+    var track = engine.Tracks.AddInstrument();
+    engine.Session.AddMidiClip(track, 0, .25);
+    var expression = engine.Midi.CreateNoteExpression([new(0, 0, 0), new(0, .2f, 2)]);
+    Check(expression > 0);
+    engine.Session.SetNotes(track, 0, [new MidiNote(60, 0, .3, .8f, expression)]);
+    engine.Session.LaunchSlot(track, 0);
+    engine.RenderOffline(new float[4_800], 48_000);
+    engine.Recorder.Start();
+    engine.RenderOffline(new float[4_800], 48_000);
+    engine.Poll();
+    engine.Recorder.Stop();
+    var captured = track.Clips.GetNotes(0)[0];
+    Check(captured.ExpressionId > 0 && captured.ExpressionId != expression);
+    var points = engine.Midi.GetNoteExpression(captured.ExpressionId);
+    Check(points.Length == 2 && points[0].Beat == 0 && Math.Abs(points[0].Value - 1f) < 1e-6);
+}
+
+static void CheckWarpedSessionAudio()
+{
+    using var engine = new Engine();
+    engine.SetOfflineRender(true, 48_000);
+    engine.Transport.SetBpm(120);
+    engine.Session.SetLaunchQuantization(0);
+    var track = engine.Tracks.AddAudio();
+    var impulse = new float[9_600];
+    impulse[2_400] = impulse[2_401] = .8f;
+    Check(track.PasteAudioFrames(impulse, 4_800, 4, "impulse") == 0);
+    track.Clips.SetWarp(0, true, WarpMode.RePitch);
+    track.Clips.SetWarpMarkers(0, [0, 4_800], [0, .4]);
+    Check(engine.Session.CopyAudioFromArrangement(track, 0, 0));
+    engine.Session.LaunchSlot(track, 0);
+    engine.RenderOffline(new float[2_400], 48_000);
+    engine.Recorder.Start();
+    var heard = new float[12_000];
+    engine.RenderOffline(heard, 48_000);
+    engine.Poll();
+    engine.Recorder.Stop();
+    Check(track.Clips.TryGetAudioClipInfo(0, out var clip) && clip.WarpEnabled);
+    Check(Math.Abs(clip.StartBeat - .05) < 1e-6 && Math.Abs(clip.WarpPlayStart - .05) < 1e-6);
+    Check(Math.Abs(clip.WarpPlayEnd - .30) < 1e-6);
+    engine.Session.ReturnTrackToArrangement(track);
+    engine.Transport.Seek(.05);
+    engine.Transport.Play();
+    var landed = new float[12_000];
+    engine.RenderOffline(landed, 48_000);
+    static double Rms(float[] pcm) => Math.Sqrt(pcm.Average(sample => (double)sample * sample));
+    static int Peak(float[] pcm) => Array.IndexOf(pcm, pcm.Max()) / 2;
+    Check(Rms(heard) > 0 && Math.Abs(Rms(heard) - Rms(landed)) < .0005);
+    Check(Math.Abs(Peak(heard) - Peak(landed)) <= 1);
 }

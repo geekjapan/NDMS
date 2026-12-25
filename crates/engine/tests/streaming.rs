@@ -358,7 +358,8 @@ fn prepared_sources_keep_frozen_custom_and_live_readback_in_checked_offline_grap
             frame: 0,
             track: 1,
             scene: 0,
-            started: true
+            started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         }]
     );
     let before = observer.stats().pages_faulted;

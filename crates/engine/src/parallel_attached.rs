@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+use ndms_project::ProjectDocument;
+
+use crate::{Frame, MIX_FRAMES, RenderError, Renderer, TrackSource};
+
+use super::{
+    AnticipativeControl, AnticipativeMissPolicy, LOOKAHEAD, PreparedTrack, Readiness, Shared,
+    start_lanes,
+};
+
+/// Device-lifetime counters survive graph exchanges and mode changes. Read them
+/// on the control side. The callback only increments atomics.
+#[derive(Clone, Default)]
+pub struct HybridCounters(Arc<Counts>);
+
+#[derive(Default)]
+struct Counts {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    invalidations: AtomicU64,
+    drops: AtomicU64,
+}
+
+impl HybridCounters {
+    pub fn stats(&self) -> HybridStatistics {
+        HybridStatistics {
+            cache_hits: self.0.hits.load(Ordering::Relaxed),
+            cache_misses: self.0.misses.load(Ordering::Relaxed),
+            invalidations: self.0.invalidations.load(Ordering::Relaxed),
+            drop_ticks: self.0.drops.load(Ordering::Relaxed),
+            ..HybridStatistics::default()
+        }
+    }
+
+    pub fn invalidate(&self) {
+        self.0.invalidations.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HybridStatistics {
+    pub active: bool,
+    pub live_tracks: usize,
+    pub anticipative_tracks: usize,
+    pub lookahead_frames: usize,
+    pub chunk_frames: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub invalidations: u64,
+    pub drop_ticks: u64,
+}
+
+impl Default for HybridStatistics {
+    fn default() -> Self {
+        Self {
+            active: false,
+            live_tracks: 0,
+            anticipative_tracks: 0,
+            lookahead_frames: LOOKAHEAD,
+            chunk_frames: MIX_FRAMES,
+            cache_hits: 0,
+            cache_misses: 0,
+            invalidations: 0,
+            drop_ticks: 0,
+        }
+    }
+}
+
+/// Control-side readback. Retaining it does not keep PCM pages or workers alive.
+#[derive(Clone)]
+pub struct HybridObserver {
+    shared: Arc<Shared>,
+    counters: HybridCounters,
+    tracks: usize,
+    total: usize,
+}
+
+impl HybridObserver {
+    pub fn stats(&self, playing: bool) -> HybridStatistics {
+        let active = playing
+            && !self.shared.stopped.load(Ordering::Acquire)
+            && self.shared.active_workers.load(Ordering::Acquire) > 0;
+        let treated = if active { self.tracks } else { 0 };
+        HybridStatistics {
+            active,
+            live_tracks: self.total - treated,
+            anticipative_tracks: treated,
+            ..self.counters.stats()
+        }
+    }
+}
+
+/// Owned by the prepared renderer and retired with its graph. The device
+/// endpoint returns retired graphs to control before their destructors run.
+pub(crate) struct HybridLease {
+    control: AnticipativeControl,
+    counters: HybridCounters,
+}
+
+impl HybridLease {
+    pub(crate) fn seek(&self, frame: u64) {
+        if self.control.shared.request.swap(frame, Ordering::AcqRel) != frame {
+            self.counters.invalidate();
+        }
+    }
+}
+
+pub(crate) struct HybridClip {
+    track: Arc<PreparedTrack>,
+    shared: Arc<Shared>,
+    counters: HybridCounters,
+}
+
+impl HybridClip {
+    pub(crate) fn render(&self, frame: u64, output: &mut [Frame]) {
+        self.shared.request.store(frame, Ordering::Release);
+        let result = self.track.read_span(
+            frame,
+            output,
+            AnticipativeMissPolicy::RenderAvailable,
+            &self.shared,
+        );
+        match result {
+            Readiness::Cached => {
+                self.counters.0.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            Readiness::Rendered => {
+                self.counters.0.misses.fetch_add(1, Ordering::Relaxed);
+            }
+            Readiness::Missing => {
+                output.fill([0.0; 2]);
+                self.counters.0.misses.fetch_add(1, Ordering::Relaxed);
+                self.counters.0.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Renderer {
+    /// Activate Auto hybrid mode on a candidate device graph before publication.
+    /// Unsupported or empty graphs retain their complete serial graph and return
+    /// `None`. Discard the candidate if worker startup fails.
+    pub fn enable_device_hybrid(
+        &mut self,
+        project: &ProjectDocument,
+        frame: u64,
+        counters: HybridCounters,
+    ) -> Result<Option<HybridObserver>, RenderError> {
+        if self.hybrid.is_some() {
+            return Err(RenderError::InvalidSetting(
+                "hybrid graph already prepared".into(),
+            ));
+        }
+        let tracks = project.manifest()["tracks"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        if tracks.len() != self.tracks.len()
+            || self.streams.is_some()
+            || self.loop_window.is_some()
+            || self.session_audio.is_some()
+            || self.session_clock_conflict
+            || self.tempo.has_tempo_lane()
+            || self.modulation.is_some()
+            || tracks.iter().any(|track| {
+                track["instrument"]["kind"].as_i64() == Some(19)
+                    || track["monitor"].as_bool() == Some(true)
+            })
+        {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        if self.effects.has_realtime_hosted() {
+            return Ok(None);
+        }
+
+        let preferred = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(4);
+        let eligible = self
+            .tracks
+            .iter()
+            .zip(tracks)
+            .filter(|(source, track)| {
+                matches!(source, TrackSource::Clips(clips) if !clips.is_empty())
+                    && track["armed"].as_bool() != Some(true)
+            })
+            .count();
+        if eligible == 0 {
+            return Ok(None);
+        }
+
+        let workers = preferred.min(eligible);
+        let mut lanes = (0..workers).map(|_| Vec::new()).collect::<Vec<_>>();
+        let mut next = 0;
+        for (index, (source, manifest)) in self.tracks.iter_mut().zip(tracks).enumerate() {
+            if matches!(source, TrackSource::Clips(clips) if !clips.is_empty())
+                && manifest["armed"].as_bool() != Some(true)
+            {
+                lanes[next].push((index, std::mem::replace(source, TrackSource::Silent)));
+                next = (next + 1) % workers;
+            }
+        }
+        let control = start_lanes(lanes, frame)?;
+        for track in &control.tracks {
+            self.tracks[track.index] = TrackSource::HybridClip(HybridClip {
+                track: Arc::clone(track),
+                shared: Arc::clone(&control.shared),
+                counters: counters.clone(),
+            });
+        }
+        let observer = HybridObserver {
+            shared: Arc::clone(&control.shared),
+            counters: counters.clone(),
+            tracks: eligible,
+            total: self.tracks.len(),
+        };
+        self.hybrid = Some(HybridLease { control, counters });
+        Ok(Some(observer))
+    }
+}

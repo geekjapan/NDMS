@@ -372,14 +372,31 @@ pub extern "C" fn nota_track_remove_automation_lane(
     change(handle, |engine| {
         let owner = Owner::resolve(engine, track).ok_or(NotaResult::InvalidArg)?;
         let index = usize::try_from(lane_index).map_err(|_| NotaResult::InvalidArg)?;
+        let removing_tempo = lane(engine, track, lane_index).is_some_and(|row| {
+            row["target"].as_i64() == Some(i64::from(crate::transport::tempo::TARGET))
+        });
+        let follow_audio = removing_tempo && engine.tempo_automated();
+        let from = follow_audio
+            .then(|| ndms_transport::TempoMap::from_manifest(engine.document().manifest()))
+            .transpose()
+            .map_err(|_| NotaResult::InvalidArg)?;
         engine.edit_manifest(|manifest| {
             let lanes = list_mut(&mut owner.edit(manifest)["automation"])?;
             if index >= lanes.len() {
                 return Err(NotaResult::InvalidArg);
             }
             lanes.remove(index);
+            if let Some(from) = &from {
+                let to = ndms_transport::TempoMap::from_manifest(manifest)
+                    .map_err(|_| NotaResult::InvalidArg)?;
+                crate::transport::tempo::reproject_clip_starts(manifest, from, &to)?;
+            }
             Ok(())
-        })
+        })?;
+        if removing_tempo {
+            engine.automation_write.forget_tempo();
+        }
+        Ok(())
     })
 }
 
@@ -484,6 +501,12 @@ fn replace_points(
         })
         .transpose()?;
     let replacement = encoded_points(points, addressed.is_some_and(|(_, _, tempo)| tempo))?;
+    let retime = addressed.is_some_and(|(_, _, tempo)| tempo)
+        && engine.automation_write.held_tempo().is_none();
+    let from = retime
+        .then(|| ndms_transport::TempoMap::from_manifest(engine.document().manifest()))
+        .transpose()
+        .map_err(|_| NotaResult::InvalidArg)?;
     let edit = |manifest: &mut Value| {
         let destination = if let Some((owner, lane_index, _)) = addressed {
             &mut owner.edit(manifest)["automation"][lane_index]["points"]
@@ -491,6 +514,11 @@ fn replace_points(
             &mut manifest["masterVolumeAutomation"]
         };
         *destination = replacement;
+        if let Some(from) = &from {
+            let to = ndms_transport::TempoMap::from_manifest(manifest)
+                .map_err(|_| NotaResult::InvalidArg)?;
+            crate::transport::tempo::reproject_clip_starts(manifest, from, &to)?;
+        }
         Ok(())
     };
     if live {

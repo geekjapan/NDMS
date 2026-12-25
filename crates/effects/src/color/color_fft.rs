@@ -148,6 +148,7 @@ pub(super) struct Bands {
 #[derive(Clone, Copy, Default)]
 pub(super) struct PreDelta {
     pub(super) difference: Frame,
+    pub(super) tuned: Frame,
     pub(super) blend: f32,
 }
 
@@ -222,13 +223,16 @@ impl Pre {
         } else {
             weight + self.pole * (self.blend - weight)
         };
-        let difference = std::array::from_fn(|c| {
+        let tuned = std::array::from_fn(|c| {
             let shifted = if rendered.weight > 0.001 {
                 super::note_color::clean(rendered.sum[c] / rendered.weight)
             } else {
                 0.0
             };
-            let difference = self.blend * shifted - self.blend * delayed.mid[c];
+            self.blend * shifted
+        });
+        let difference = std::array::from_fn(|c| {
+            let difference = tuned[c] - self.blend * delayed.mid[c];
             delayed.mid[c] += difference;
             difference
         });
@@ -240,6 +244,7 @@ impl Pre {
             delayed,
             PreDelta {
                 difference,
+                tuned,
                 blend: self.blend,
             },
         )
@@ -280,6 +285,7 @@ impl Pre {
 #[derive(Clone, Copy, Default)]
 pub(super) struct OutputFrame {
     pub(super) dry: Frame,
+    pub(super) tuned: Frame,
     pub(super) wet: Frame,
     pub(super) sides: Frame,
     pub(super) muted: Frame,
@@ -299,6 +305,17 @@ pub(super) struct Gate {
 }
 
 impl Gate {
+    pub(super) fn gain_at(&self, frequency: f64, rate: f64) -> f32 {
+        let last = self.gains.len() - 1;
+        let bin = (frequency * self.input.len() as f64 / rate).clamp(0.0, last as f64);
+        let low = bin as usize;
+        lerp(
+            self.gains[low],
+            self.gains[(low + 1).min(last)],
+            bin.fract() as f32,
+        )
+    }
+
     pub(super) fn new(size: usize, rate: f64) -> Self {
         let hop = (size / 4) as f64;
         Self {

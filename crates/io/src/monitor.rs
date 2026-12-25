@@ -67,6 +67,49 @@ impl MonitorEndpoint {
     }
 }
 
+pub(crate) fn shared_clock_selftest() -> bool {
+    const BLOCK: usize = 512;
+    const FIRST: usize = 10;
+    const GENERATION: u64 = 1;
+    let Ok((mut source, sink)) = ndms_recording::monitor_pair(BLOCK) else {
+        return false;
+    };
+    let (mut control, mut device) = connect();
+    if control
+        .set(Some(OutputMonitor {
+            generation: GENERATION,
+            gain: 1.0,
+            sink,
+        }))
+        .is_err()
+    {
+        return false;
+    }
+    let input: [[f32; 2]; BLOCK] = std::array::from_fn(|index| {
+        let value = index as f32;
+        [value, -value]
+    });
+    if source.push(GENERATION, &input) != BLOCK {
+        return false;
+    }
+    device.refresh();
+    let Some(monitor) = &mut device.active else {
+        return false;
+    };
+    let mut first = [[0.0; 2]; FIRST];
+    let mut rest = [[0.0; 2]; BLOCK - FIRST];
+    monitor
+        .sink
+        .mix(monitor.generation, &mut first, monitor.gain)
+        == FIRST
+        && monitor
+            .sink
+            .mix(monitor.generation, &mut rest, monitor.gain)
+            == BLOCK - FIRST
+        && first == input[..FIRST]
+        && rest == input[FIRST..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

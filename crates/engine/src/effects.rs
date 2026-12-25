@@ -226,6 +226,8 @@ impl Effects {
             (&mut hosted, custom),
         )?;
         #[cfg(unix)]
+        hosted.reject_unused_racks()?;
+        #[cfg(unix)]
         if !hosted.is_empty() {
             return Err(RenderError::InvalidSetting(
                 "unused hosted insert endpoints".into(),
@@ -673,8 +675,21 @@ fn prepare_insert(
             sample_rate,
             max_block: MIX_FRAMES,
         };
-        let rack =
-            AudioRack::prepare(&state, spec).map_err(|source| rack::error(location, source))?;
+        #[cfg(unix)]
+        let hosts = {
+            let rack = _hosted.take_rack(_id);
+            if !rack.instruments.is_empty() {
+                return Err(invalid(
+                    location,
+                    "hosted instrument in an audio effect rack",
+                ));
+            }
+            rack.effects
+        };
+        #[cfg(not(unix))]
+        let hosts = ndms_racks::HostedEffects::new();
+        let rack = AudioRack::prepare_with_hosted(&state, spec, hosts)
+            .map_err(|source| rack::error(location, source))?;
         return Ok(Some(Insert::Rack(Box::new(rack))));
     }
     let id = ndms_effects::builtin_id(kind);

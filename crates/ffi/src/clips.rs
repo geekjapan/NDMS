@@ -12,8 +12,13 @@ mod ranges;
 mod takes;
 mod warp;
 
+pub(crate) use arrangement::{
+    clip_end as arrangement_clip_end, overwrite as overwrite_arrangement,
+    slice_clip as slice_arrangement,
+};
 pub(crate) use clipboard::Clipboard;
 pub(crate) use levels::nota_clip_get_peaks;
+pub(crate) use takes::comp_take;
 
 use std::ffi::{CStr, c_char};
 use std::mem::size_of;

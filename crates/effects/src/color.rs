@@ -7,6 +7,7 @@ mod color_fft;
 mod crush;
 mod fft;
 mod forge;
+mod harmonics;
 mod note_color;
 mod notes;
 pub(crate) mod oversample;

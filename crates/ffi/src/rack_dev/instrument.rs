@@ -27,9 +27,15 @@ pub extern "C" fn nota_rackdev_chain_instrument_name(
     host: i32,
     chain: i32,
 ) -> *const c_char {
-    read(e, t, host, c"".as_ptr(), |rack| {
-        Some(string_pointer(instrument_name(child(rack, chain)?)))
-    })
+    super::plugin::read_instrument(
+        e,
+        t,
+        host,
+        chain,
+        c"".as_ptr(),
+        |child| Some(string_pointer(instrument_name(child))),
+        |node| Some(string_pointer(&node.info().descriptor.name)),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -51,9 +57,15 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_count(
     host: i32,
     chain: i32,
 ) -> i32 {
-    read(e, t, host, 0, |rack| {
-        Some(instrument_param_count(child(rack, chain)?))
-    })
+    super::plugin::read_instrument(
+        e,
+        t,
+        host,
+        chain,
+        0,
+        |child| Some(instrument_param_count(child)),
+        |node| i32::try_from(node.info().parameters.len()).ok(),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -64,12 +76,23 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_name(
     chain: i32,
     param: i32,
 ) -> *const c_char {
-    read(e, t, host, c"".as_ptr(), |rack| {
-        Some(string_pointer(instrument_param_name(
-            child(rack, chain)?,
-            param,
-        )?))
-    })
+    super::plugin::read_instrument(
+        e,
+        t,
+        host,
+        chain,
+        c"".as_ptr(),
+        |child| instrument_param_name(child, param).map(string_pointer),
+        |node| {
+            Some(string_pointer(
+                &node
+                    .info()
+                    .parameters
+                    .get(usize::try_from(param).ok()?)?
+                    .name,
+            ))
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -80,12 +103,24 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_id(
     chain: i32,
     param: i32,
 ) -> *const c_char {
-    read(e, t, host, c"".as_ptr(), |rack| {
-        Some(string_pointer(instrument_param_id(
-            child(rack, chain)?,
-            param,
-        )?))
-    })
+    super::plugin::read_instrument(
+        e,
+        t,
+        host,
+        chain,
+        c"".as_ptr(),
+        |child| instrument_param_id(child, param).map(string_pointer),
+        |node| {
+            Some(string_pointer(
+                &node
+                    .info()
+                    .parameters
+                    .get(usize::try_from(param).ok()?)?
+                    .id
+                    .to_string(),
+            ))
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -96,9 +131,25 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_get(
     chain: i32,
     param: i32,
 ) -> f32 {
-    read(e, t, host, 0., |rack| {
-        instrument_param_value(child(rack, chain)?, param)
-    })
+    super::plugin::read_instrument(
+        e,
+        t,
+        host,
+        chain,
+        0.0,
+        |child| instrument_param_value(child, param),
+        |node| {
+            let parameter = node
+                .info()
+                .parameters
+                .get(usize::try_from(param).ok()?)?
+                .clone();
+            Some(crate::plugin_host::normalized_stock_value(
+                node.parameter(parameter.id).ok()?,
+                &parameter,
+            ))
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -109,9 +160,21 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_default(
     chain: i32,
     param: i32,
 ) -> f32 {
-    read(e, t, host, 0., |rack| {
-        instrument_param_default(child(rack, chain)?, param)
-    })
+    super::plugin::read_instrument(
+        e,
+        t,
+        host,
+        chain,
+        0.0,
+        |child| instrument_param_default(child, param),
+        |node| {
+            let parameter = node.info().parameters.get(usize::try_from(param).ok()?)?;
+            Some(crate::plugin_host::normalized_stock_value(
+                parameter.default,
+                parameter,
+            ))
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -123,12 +186,16 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_set(
     param: i32,
     value: f32,
 ) {
-    edit(e, t, host, false, (), |rack| {
-        set_instrument_param(
-            &mut at_mut(&mut rack.chains, chain)?.instrument,
-            param,
-            value,
-        )
+    access(e, (), (), |engine| {
+        if super::plugin::set_instrument_parameter(engine, t, host, chain, param, value).is_none() {
+            let _ = edit_rack(engine, t, host, false, |rack| {
+                set_instrument_param(
+                    &mut at_mut(&mut rack.chains, chain)?.instrument,
+                    param,
+                    value,
+                )
+            });
+        }
     });
 }
 
@@ -207,6 +274,10 @@ pub unsafe extern "C" fn nota_rackdev_chain_instrument_set_state_undoable(
         return 0;
     };
     access(e, 0, 0, |engine| {
+        if let Some(result) = super::plugin::restore_instrument_state(engine, t, host, chain, bytes)
+        {
+            return i32::from(result.is_ok());
+        }
         let document = engine.document().clone();
         edit_rack(engine, t, host, true, |rack| {
             let chain = at_mut(&mut rack.chains, chain)?;

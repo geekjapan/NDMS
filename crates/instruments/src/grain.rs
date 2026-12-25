@@ -487,11 +487,7 @@ impl VoiceEngine for Grain {
             | MidiEventKind::ControlChange {
                 controller: 120 | 123,
                 ..
-            } => {
-                self.voices.fill(Voice::default());
-                self.pedal_channels = 0;
-                self.pedal_keys.fill(false);
-            }
+            } => self.release_for_playback_seek(),
             _ => {}
         }
     }
@@ -587,10 +583,14 @@ impl VoiceEngine for Grain {
         }
     }
 
-    fn reset(&mut self) {
+    fn release_for_playback_seek(&mut self) {
         self.voices.fill(Voice::default());
         self.pedal_channels = 0;
         self.pedal_keys.fill(false);
+    }
+
+    fn reset(&mut self) {
+        self.release_for_playback_seek();
         self.sequence = 0;
         self.rng = SEED;
     }

@@ -70,6 +70,9 @@ pub enum SessionOutcome {
         scene: usize,
         frame: Option<u64>,
     },
+    ActiveSlotsCaptured {
+        frame: u64,
+    },
     SessionStopped {
         frame: Option<u64>,
     },
@@ -97,6 +100,7 @@ pub struct SessionEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
     Transition(SessionTransition),
+    ActiveSlotSnapshot { frame: u64 },
     GraphReplaced { next: GraphStamp, frame: u64 },
     RenderFault { frame: u64 },
     Closed { frame: u64 },
@@ -130,6 +134,7 @@ pub(crate) enum Command {
     StopSlot(usize),
     StopScene(usize),
     StopAllSession,
+    CaptureActiveSlots,
     ReadSlot(usize),
 }
 
@@ -293,6 +298,25 @@ impl SessionAudio {
         arrangement_running: bool,
     ) -> SessionOutcome {
         match command {
+            Command::CaptureActiveSlots => {
+                let frame = renderer.position();
+                for track in 0..renderer.session_track_count() {
+                    if let Some((scene, phase, gain)) = renderer.active_slot_capture(track, frame) {
+                        self.transition(
+                            stamp,
+                            SessionTransition {
+                                track,
+                                scene,
+                                frame,
+                                started: true,
+                                capture: Some(ndms_engine::SlotCapture::new(phase, gain)),
+                            },
+                        );
+                    }
+                }
+                self.event(stamp, SessionEventKind::ActiveSlotSnapshot { frame });
+                SessionOutcome::ActiveSlotsCaptured { frame }
+            }
             Command::QueueScene(scene) => {
                 match renderer.queue_scene_with_arrangement(scene, arrangement_running) {
                     Ok(frame) => SessionOutcome::Queued { scene, frame },

@@ -87,6 +87,17 @@ int main(int argc, char **argv) {
     char description[256];
     assert(nota_device_text(engine, track, pan, 0, description, sizeof description) > 0);
     assert(strstr(description, "40.00 Hz") && strstr(description, "amount 80 %"));
+    assert(nota_device_text(engine, track, compressor, 0, description, sizeof description) > 0);
+    const char *gr = strstr(description, " - GR ");
+    float text_gain = 0.0f;
+    assert(gr && sscanf(gr, " - GR %f dB", &text_gain) == 1);
+    assert(text_gain > 6.0f);
+    assert(fabsf(text_gain - nota_device_gain_reduction(engine, track, compressor)) <= 0.051f);
+    assert(nota_track_remove_device(engine, track, compressor) == NOTA_OK);
+    const int replacement = nota_track_add_builtin_device(engine, track, 1);
+    assert(replacement == pan);
+    assert(nota_device_text(engine, track, replacement, 0, description, sizeof description) > 0);
+    assert(strstr(description, " - GR 0.0 dB"));
     nota_engine_destroy(engine);
 
     engine = nota_engine_create();

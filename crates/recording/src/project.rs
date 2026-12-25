@@ -12,7 +12,7 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
-use crate::{MidiMode, RecordingError};
+use crate::{MidiMode, RecordingError, SessionSpan};
 
 impl Recording {
     /// Saves a new bundle using the session revision supplied by the caller.
@@ -207,26 +207,27 @@ impl Recording {
                 frame,
                 track,
                 scene,
+                capture,
             } = *event
             else {
                 continue;
             };
-            if let Some((start, previous_scene)) = active.remove(&track)
+            if let Some((start, previous_scene, previous_capture)) = active.remove(&track)
                 && frame > take.capture_start.max(start)
             {
-                intervals.push((track, previous_scene, start, frame));
+                intervals.push((track, previous_scene, start, frame, previous_capture));
             }
             if let Some(scene) = scene {
-                active.insert(track, (frame, scene));
+                active.insert(track, (frame, scene, capture));
             }
         }
         intervals.extend(
             active
                 .into_iter()
-                .map(|(track, (start, scene))| (track, scene, start, end)),
+                .map(|(track, (start, scene, capture))| (track, scene, start, end, capture)),
         );
-        intervals.sort_by_key(|&(track, _, start, _)| (track, start));
-        for (track_index, scene, launch, stop) in intervals {
+        intervals.sort_by_key(|&(track, _, start, _, _)| (track, start));
+        for (track_index, scene, launch, stop, capture) in intervals {
             let start = launch.max(take.capture_start);
             if start >= stop {
                 continue;
@@ -243,21 +244,39 @@ impl Recording {
                 })
                 .cloned()
                 .ok_or(RecordingError::Data("Session slot"))?;
-            let target_start = timeline.beat(take.start_frame + (start - take.capture_start));
-            let target_end = timeline.beat(take.start_frame + (stop - take.capture_start));
-            let phase = timeline.beat(start) - timeline.beat(launch);
+            let span = SessionSpan {
+                start_beat: timeline.beat(take.start_frame + (start - take.capture_start)),
+                end_beat: timeline.beat(take.start_frame + (stop - take.capture_start)),
+                phase: capture.map_or(0.0, |capture| capture.phase()) + timeline.beat(start)
+                    - timeline.beat(launch),
+                gain: capture.map_or(1.0, |capture| capture.gain()),
+            };
+            let length = slot["lengthBeats"].as_f64().unwrap_or(4.0);
+            let looping = slot["loop"].as_bool().unwrap_or(true);
             if slot["audio"].is_null() {
-                place_midi_slot(track, &slot, target_start, target_end - target_start, phase)?;
+                if !crate::repetitions(span, length, looping)?.is_empty() {
+                    let clip = crate::unroll_midi(&slot, span, length, looping)?;
+                    array(&mut track["midiClips"])?.push(clip);
+                }
             } else {
-                place_audio_slot(
-                    track,
-                    &slot,
-                    target_start,
-                    target_end,
-                    phase,
-                    timeline,
-                    document,
-                )?;
+                let mut clip = slot["audio"].clone();
+                clip["active"] = json!(true);
+                clip["gain"] = json!(clip["gain"].as_f64().unwrap_or(1.0) * f64::from(span.gain));
+                clip["name"] = slot["name"].clone();
+                let placements = crate::repetitions(span, length, looping)?
+                    .into_iter()
+                    .map(|at| {
+                        (
+                            at,
+                            at.max(span.start_beat),
+                            (at + length).min(span.end_beat),
+                        )
+                    });
+                let pieces =
+                    ndms_session::slice_session_audio(document, &timeline.map, &clip, placements)?;
+                if !pieces.is_empty() {
+                    array(&mut track["audioClips"])?.extend(pieces);
+                }
             }
         }
         Ok(())
@@ -311,119 +330,6 @@ pub fn select_saved_audio_take(
         clip[clip_key] = take[take_key].clone();
     }
     Ok(document.with_manifest(manifest)?)
-}
-
-fn place_midi_slot(
-    track: &mut Value,
-    slot: &Value,
-    start: f64,
-    span: f64,
-    phase: f64,
-) -> Result<(), RecordingError> {
-    let period = slot["lengthBeats"].as_f64().unwrap_or(4.0);
-    let looping = slot["loop"].as_bool().unwrap_or(true);
-    let length = if looping {
-        span
-    } else {
-        span.min(period - phase)
-    };
-    if length <= 0.0 || period <= 0.0 {
-        return Ok(());
-    }
-    let mut clip = json!({"startBeat": start, "lengthBeats": length, "active": true, "notes": []});
-    for key in ["notes", "controllers", "events", "name"] {
-        if let Some(value) = slot.get(key) {
-            clip[key] = value.clone();
-        }
-    }
-    if looping || phase > 0.0 {
-        clip["loop"] = json!({"begin": 0, "end": period, "offset": phase});
-    }
-    array(&mut track["midiClips"])?.push(clip);
-    Ok(())
-}
-
-fn place_audio_slot(
-    track: &mut Value,
-    slot: &Value,
-    start: f64,
-    end: f64,
-    phase: f64,
-    timeline: &Timeline,
-    document: &ProjectDocument,
-) -> Result<(), RecordingError> {
-    let clip = &slot["audio"];
-    if clip["warpEnabled"].as_i64().unwrap_or(0) != 0
-        || clip["pitchSemitones"].as_f64().unwrap_or(0.0) != 0.0
-        || clip["reversed"].as_bool().unwrap_or(false)
-        || [
-            "clipSourceId",
-            "loop",
-            "loopTiming",
-            "retainedTiming",
-            "adsr",
-            "panEnvelope",
-            "volumeEnvelope",
-        ]
-        .iter()
-        .any(|&key| !clip[key].is_null())
-    {
-        return Err(RecordingError::Data(
-            "Session audio timing or processing is unsupported",
-        ));
-    }
-    let period = slot["lengthBeats"].as_f64().unwrap_or(4.0);
-    if !period.is_finite() || period <= 0.0 {
-        return Err(RecordingError::Data("Session audio slot length"));
-    }
-    let looping = slot["loop"].as_bool().unwrap_or(true);
-    if !looping && phase >= period {
-        return Ok(());
-    }
-    let sample = clip["sample"]
-        .as_str()
-        .ok_or(RecordingError::Data("Session audio sample"))?;
-    let path = document.resolve_sample(sample)?;
-    let info =
-        ndms_media::Audio::read(&path).map_err(|source| RecordingError::Media { path, source })?;
-    let base = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
-    let source_length = clip["lengthFrames"]
-        .as_u64()
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| (info.frames.len() as u64).saturating_sub(base as u64));
-    let clip_rate = f64::from(info.sample_rate);
-    let mut beat = start;
-    let mut offset = phase.rem_euclid(period);
-    let clips = array(&mut track["audioClips"])?;
-    for _ in 0..4096 {
-        if beat >= end {
-            return Ok(());
-        }
-        let until = (beat + period - offset).min(end);
-        if until <= beat {
-            return Err(RecordingError::Data("Session audio period is too short"));
-        }
-        let skip = ((timeline.map.seconds_at(beat) - timeline.map.seconds_at(beat - offset))
-            * clip_rate)
-            .round() as u64;
-        let length =
-            (((timeline.map.seconds_at(until) - timeline.map.seconds_at(beat)) * clip_rate).round()
-                as u64)
-                .min(source_length.saturating_sub(skip));
-        if length > 0 {
-            let mut piece = clip.clone();
-            piece["startBeat"] = json!(beat);
-            piece["sourceOffsetFrames"] = json!(base + skip as f64);
-            piece["lengthFrames"] = json!(length);
-            clips.push(piece);
-        }
-        if !looping {
-            return Ok(());
-        }
-        offset = 0.0;
-        beat = until;
-    }
-    Err(RecordingError::TakeSize)
 }
 
 struct Timeline {
@@ -610,6 +516,7 @@ fn fold_midi(
             MidiEventKind::PolyPressure { pitch, value } => placement.events.push(json!({
                 "beat": beat(frame) - start_beat, "channel": channel + 1, "pitch": pitch, "pressure": value
             })),
+            MidiEventKind::ArticulationAction(_) => {}
             MidiEventKind::Articulation { index } => articulation[usize::from(channel)] = Some(index),
         }
     }

@@ -58,6 +58,7 @@ pub(super) fn submit(
     }
     let mut events = Vec::new();
     let mut notes = Vec::new();
+    let mut controls = Vec::new();
     for track in 0..engine.track_count() as usize {
         let Some(info) = engine.track_info(track).filter(|info| info.r#type == 1) else {
             continue;
@@ -128,6 +129,9 @@ pub(super) fn submit(
                     value,
                 },
             };
+            if matches!(message, Performance::Controller { .. }) {
+                controls.push((info.id, kind));
+            }
             events.push(LiveMidiEvent::new(MidiEvent {
                 frame_offset: 0,
                 track,
@@ -142,6 +146,9 @@ pub(super) fn submit(
     }
     for (track, pitch, velocity, down) in notes {
         crate::recording::record_midi(engine, track, pitch, velocity, down, -2 - source);
+    }
+    for (track, event) in controls {
+        crate::recording::record_control(engine, track, channel, event)?;
     }
     Ok(())
 }

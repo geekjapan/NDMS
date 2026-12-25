@@ -269,6 +269,8 @@ pub struct Unit {
     editor_visible: bool,
     quiet_frames: u64,
     sleep_frames: u64,
+    native_blocks: u64,
+    idle: bool,
 }
 
 impl Unit {
@@ -392,6 +394,8 @@ impl Unit {
             editor_visible: false,
             quiet_frames: 0,
             sleep_frames,
+            native_blocks: 0,
+            idle: false,
             info: PluginInfo {
                 instrument: false,
                 descriptor,
@@ -737,9 +741,12 @@ impl crate::backend::PluginBackend for Unit {
             && input.iter().flatten().all(|sample| *sample == 0.0);
         if self.automatic_sleep && quiet && self.quiet_frames >= self.sleep_frames {
             self.position = self.position.saturating_add(BLOCK_FRAMES as u64);
+            self.idle = true;
             return Ok([[0.; 2]; BLOCK_FRAMES]);
         }
         let output = Unit::process(self, input, events)?;
+        self.native_blocks = self.native_blocks.saturating_add(1);
+        self.idle = false;
         self.quiet_frames = if quiet && output.iter().flatten().all(|sample| sample.abs() < 1e-8) {
             self.quiet_frames.saturating_add(BLOCK_FRAMES as u64)
         } else {
@@ -769,12 +776,22 @@ impl crate::backend::PluginBackend for Unit {
     fn set_automatic_sleep(&mut self, automatic: bool) -> Result<(), PluginError> {
         self.automatic_sleep = automatic;
         self.quiet_frames = 0;
+        self.idle = false;
         Ok(())
+    }
+    fn processing_status(&self) -> Option<ndms_plugins::ProcessingStatus> {
+        Some(ndms_plugins::ProcessingStatus {
+            automatic: self.automatic_sleep,
+            held_by_editor: self.editor_visible,
+            idle: self.idle,
+            native_blocks: self.native_blocks,
+        })
     }
     fn set_editor_visible(&mut self, visible: bool) {
         self.editor_visible = visible;
         if visible {
             self.quiet_frames = 0;
+            self.idle = false;
         }
     }
     fn state(&mut self) -> Result<PluginState, PluginError> {
@@ -786,6 +803,7 @@ impl crate::backend::PluginBackend for Unit {
     }
     fn reset(&mut self) -> Result<(), PluginError> {
         self.quiet_frames = 0;
+        self.idle = false;
         Unit::reset(self)
     }
     fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {

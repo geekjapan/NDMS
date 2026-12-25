@@ -7,6 +7,9 @@ use super::{Ramp, SongClock, exp_map, parameter_index, tanh};
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
+mod observation;
+use observation::{DIVISIONS, Meter};
+
 const DEFAULTS: [f32; 37] = [
     0.35, 0.5, 1.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.4, 1.0, 0.0, 0.4, 0.5, 0.0, 1.0, 0.2, 0.3, 0.5,
     0.0, 0.0, 0.8, 0.2, 0.5, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.0,
@@ -235,6 +238,7 @@ pub(super) struct Forge {
     clock: SongClock,
     quiet_frames: usize,
     feed_peak: f32,
+    meter: Option<Meter>,
 }
 
 impl Forge {
@@ -258,13 +262,27 @@ impl Forge {
             clock: Default::default(),
             quiet_frames: 0,
             feed_peak: 0.0,
+            meter: None,
         }
     }
 }
 
 impl Processor for Forge {
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
-        Some(crate::ScopeLayout::GainOnly)
+        Some(crate::ScopeLayout::Deferred)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(5)
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter
+            .get_or_insert_with(|| Meter::new(self.rate, self.params));
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        self.meter.as_ref().map(Meter::layers)
     }
 
     fn observed_gain(&self) -> f32 {
@@ -272,11 +290,133 @@ impl Processor for Forge {
     }
 
     fn reset(&mut self) {
+        let meter = self.meter.take();
         *self = Self::from_params(self.params, self.rate);
+        self.meter = meter;
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
     }
 
     fn parameter_count(&self) -> u32 {
         NAMES.len() as u32
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let routing = (p[6] * 3.0).round() as usize;
+        let route = ["serial", "parallel", "mid/side", "multiband"][routing];
+        let mut text = format!(
+            "{route} - amount +{:.1} dB - wet {:.0} % - output {:+.1} dB",
+            p[0] * 30.0,
+            p[2] * 100.0,
+            (p[3] - 0.5) * 48.0
+        );
+        let mut aliases = false;
+        let os = (p[26] * 3.0).round() as usize;
+        for index in 0..3 {
+            let stage = Stage::from_params(&p, index);
+            let number = index + 1;
+            if !stage.on {
+                let _ = write!(text, " - S{number} off");
+                continue;
+            }
+            aliases |= os == 0 && matches!(stage.kind, 4 | 5);
+            let mode = ["Tube", "Diode", "Tape", "Fuzz", "Digital", "Fold"][stage.kind as usize];
+            let role = match routing {
+                2 => [" (mid)", " (side)", " (M+S)"][index],
+                3 => [" (low)", " (mid)", " (high)"][index],
+                _ => "",
+            };
+            let _ = write!(
+                text,
+                " - S{number} {mode}{role} drive {:.0} %",
+                stage.drive * 100.0
+            );
+            let base = 11 + index * 5;
+            let extra = 27 + index * 3;
+            if (p[base + 2] - 0.5).abs() > 0.002 {
+                let _ = write!(text, " out {:+.1} dB", (p[base + 2] - 0.5) * 24.0);
+            }
+            if p[base + 3] > 0.005 {
+                let _ = write!(text, " fb {:.0} %", p[base + 3] * 100.0);
+            }
+            if (p[extra] - 0.5).abs() > 0.002 {
+                let _ = write!(text, " bias {:+.0} %", (p[extra] - 0.5) * 200.0);
+            }
+            let tilt = (p[extra + 1] - 0.5) * 24.0;
+            if tilt.abs() > 0.05 {
+                let _ = write!(text, " tone {tilt:+.1} dB");
+            }
+            if (stage.width - 1.0).abs() > 0.005 {
+                let _ = write!(text, " width {:.0} %", stage.width * 100.0);
+            }
+        }
+        if p[7] > 0.005 {
+            let rate = if p[10] >= 0.5 {
+                format!(
+                    "{} sync",
+                    ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"]
+                        [(p[9] * 7.0).round() as usize]
+                )
+            } else {
+                format!("{:.2} Hz", exp_map(p[9], 0.05, 20.0))
+            };
+            let _ = write!(text, " - LFO -> drive {:.0} % at {rate}", p[7] * 100.0);
+        }
+        if p[8] > 0.005 {
+            let _ = write!(text, " - env -> tone {:.0} %", p[8] * 100.0);
+        }
+        if (p[1] - 0.5).abs() > 0.002 {
+            let _ = write!(text, " - master tone {:+.0} %", (p[1] - 0.5) * 200.0);
+        }
+        if (p[4] - 0.5).abs() > 0.002 {
+            let _ = write!(text, " - master bias {:+.0} %", (p[4] - 0.5) * 200.0);
+        }
+        if (p[5] - 0.5).abs() > 0.002 {
+            let _ = write!(text, " - master width {:.0} %", p[5] * 200.0);
+        }
+        let _ = write!(text, " - oversampling {}", ["off", "2x", "4x", "8x"][os]);
+        if aliases {
+            text.push_str(" (Digital / Fold without oversampling aliases)");
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{level, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<64>(observer)?;
+        let flavor = ["clean", "odd-heavy", "even-heavy", "mixed"][(sc[17] as usize).min(3)];
+        Some(format!(
+            "in {} dBFS peak / {} RMS - out {} dBFS peak / {} RMS - THD (-6 dB sine) {:.1} % {flavor} (S1 {:.1} %, S2 {:.1} %, S3 {:.1} %) - LFO {:.2} (drive {:+.2}) at {:.2} Hz - envelope {:.2} - master tilt {:+.2} - oversampling {:.0}x, latency {:.0} smp - CPU {:.2} %",
+            level(sc[0]),
+            level(sc[2]),
+            level(sc[1]),
+            level(sc[3]),
+            sc[13],
+            sc[14],
+            sc[15],
+            sc[16],
+            sc[8],
+            sc[9],
+            sc[25],
+            sc[10],
+            sc[11],
+            sc[7],
+            sc[6],
+            sc[5] * 100.0
+        ))
     }
 
     fn parameter_index(&self, key: &str) -> Option<u32> {
@@ -285,6 +425,9 @@ impl Processor for Forge {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         self.params[index as usize] = value.clamp(0.0, 1.0);
+        if let Some(meter) = &self.meter {
+            meter.set_parameter(index as usize, self.params[index as usize]);
+        }
         self.quiet_frames = 0;
         self.feed_peak = 0.0;
     }
@@ -295,8 +438,7 @@ impl Processor for Forge {
         let routing = (p[6] * 3.0).round() as u8;
         let (spb, jump) = self.clock.update(context, self.rate, frames.len());
         let sync = p[10] >= 0.5 && spb > 0.0;
-        let division =
-            [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625][(p[9] * 7.0).round() as usize];
+        let division = DIVISIONS[(p[9] * 7.0).round() as usize];
         let increment = exp_map(p[9], 0.05, 20.0) / self.rate;
         if let Some(sample) = jump.filter(|_| !sync) {
             self.phase = (sample * increment).rem_euclid(1.0);
@@ -321,6 +463,9 @@ impl Processor for Forge {
                 self.phase = (self.phase + increment * frames.len() as f64).fract();
             }
             self.env *= f64::from(release).powf(frames.len() as f64) as f32;
+            if let Some(meter) = &mut self.meter {
+                meter.decay(frames.len());
+            }
             return;
         }
         self.output
@@ -330,6 +475,7 @@ impl Processor for Forge {
         let inverse_ramp = (frames.len().min(256) as f32).recip();
         let mut peak = 0.0_f32;
         let mut feed = 0.0_f32;
+        let mut last = [0.0; 2];
         for (i, frame) in frames.iter_mut().enumerate() {
             let dry = *frame;
             let phase = if sync {
@@ -346,6 +492,10 @@ impl Processor for Forge {
             self.env = detector
                 + (self.env - detector) * if detector > self.env { attack } else { release };
             let tone = ((p[1] - 0.5) * 2.0 + p[8] * self.env.min(1.0) * 1.5).clamp(-1.0, 1.5);
+            if let Some(meter) = &mut self.meter {
+                meter.sample(dry);
+                last = [drive, tone];
+            }
             if trim != from {
                 let t = ((i + 1) as f32 * inverse_ramp).min(1.0);
                 for (s, stage) in config.stages.iter_mut().enumerate() {
@@ -371,6 +521,20 @@ impl Processor for Forge {
                 frame[c] = dry[c] * (1.0 - p[2]) + wet[c] * output * p[2];
                 peak = peak.max(frame[c].abs());
             }
+        }
+        if let Some(meter) = &mut self.meter
+            && !frames.is_empty()
+        {
+            let bpm = if spb > 0.0 {
+                (60.0 * self.rate / spb) as f32
+            } else {
+                0.0
+            };
+            meter.end(
+                frames.len(),
+                peak,
+                [self.observed_lfo, last[0], self.env.min(1.0), last[1], bpm],
+            );
         }
         self.old_trim = Some(trim);
         self.feed_peak = if feed > self.feed_peak {

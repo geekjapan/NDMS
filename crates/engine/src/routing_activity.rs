@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+use crate::{Frame, NodeId, Renderer, TrackSource};
+
+/// Serials follow an authored endpoint across immutable renderer publications.
+#[derive(Default)]
+pub struct RoutingEndpointSerials {
+    key: AtomicU64,
+    output: AtomicU64,
+    post_midi: AtomicU64,
+}
+
+impl RoutingEndpointSerials {
+    pub fn activity_serial(&self, key: bool) -> u64 {
+        if key { &self.key } else { &self.output }.load(Ordering::Relaxed)
+    }
+
+    pub fn midi_output_serial(&self) -> u64 {
+        self.post_midi.load(Ordering::Relaxed)
+    }
+}
+
+pub type ActivityEndpoint = Option<(u64, Arc<RoutingEndpointSerials>)>;
+
+#[derive(Default)]
+pub struct ActivityStripPlan {
+    pub boundary: ActivityEndpoint,
+    pub instrument: ActivityEndpoint,
+    pub audio: Vec<ActivityEndpoint>,
+    pub midi: Vec<ActivityEndpoint>,
+}
+
+#[derive(Default)]
+pub struct RoutingActivityRequest {
+    pending: AtomicBool,
+    remaining: AtomicUsize,
+}
+
+impl RoutingActivityRequest {
+    pub fn request(&self) {
+        self.pending.store(true, Ordering::Relaxed);
+    }
+
+    fn begin(&self, nframes: usize, sample_rate: u32) -> bool {
+        let previous = self.remaining.load(Ordering::Relaxed);
+        let remaining = if self.pending.load(Ordering::Relaxed)
+            && self.pending.swap(false, Ordering::Relaxed)
+        {
+            sample_rate.clamp(8_000, 384_000) as usize / 4
+        } else {
+            previous
+        };
+        if remaining == 0 {
+            return false;
+        }
+        self.remaining
+            .store(remaining.saturating_sub(nframes), Ordering::Relaxed);
+        true
+    }
+}
+
+pub struct RoutingActivityPlan {
+    pub requested: Arc<RoutingActivityRequest>,
+    pub master: ActivityStripPlan,
+    pub tracks: Vec<ActivityStripPlan>,
+}
+
+#[derive(Default)]
+struct Peak(AtomicU64);
+
+impl Peak {
+    fn observe(&self, block: u32, frames: &[Frame]) {
+        let previous = self.read(block);
+        let peak = frames
+            .iter()
+            .fold(previous, |peak, f| peak.max(f[0].abs()).max(f[1].abs()));
+        let stamp = (u64::from(block) << 32) | u64::from(peak.to_bits());
+        self.0.store(stamp, Ordering::Release);
+    }
+
+    fn read(&self, block: u32) -> f32 {
+        let stamp = self.0.load(Ordering::Acquire);
+        if block != 0 && (stamp >> 32) as u32 == block {
+            f32::from_bits(stamp as u32)
+        } else {
+            0.0
+        }
+    }
+}
+
+struct Endpoint {
+    key: Peak,
+    output: Peak,
+    serials: Arc<RoutingEndpointSerials>,
+    output_pulse_block: AtomicU32,
+    post_pulse_block: AtomicU32,
+}
+
+impl Endpoint {
+    fn pulse(&self, block: u32, post: bool) {
+        let (stamp, counter) = if post {
+            (&self.post_pulse_block, &self.serials.post_midi)
+        } else {
+            (&self.output_pulse_block, &self.serials.output)
+        };
+        if stamp.load(Ordering::Relaxed) != block {
+            stamp.store(block, Ordering::Relaxed);
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Strip {
+    audio_boundary: bool,
+    boundary: Option<Arc<Endpoint>>,
+    instrument: Option<Arc<Endpoint>>,
+    audio: Vec<Option<Arc<Endpoint>>>,
+    midi: Vec<Option<Arc<Endpoint>>>,
+}
+
+/// Current graph values. The renderer is the sole publisher.
+pub struct RoutingActivityReadback {
+    completed: AtomicU32,
+    endpoints: BTreeMap<u64, Arc<Endpoint>>,
+    master: Strip,
+    tracks: Vec<Strip>,
+}
+
+pub(crate) struct RoutingRenderActivity {
+    requested: Arc<RoutingActivityRequest>,
+    readback: Arc<RoutingActivityReadback>,
+    sequence: u32,
+    active: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ActivityBlock<'a> {
+    readback: &'a RoutingActivityReadback,
+    active: bool,
+    sequence: u32,
+}
+
+impl RoutingActivityReadback {
+    pub fn peak(&self, identity: u64, key: bool) -> f32 {
+        self.endpoints.get(&identity).map_or(0.0, |endpoint| {
+            let value = if key { &endpoint.key } else { &endpoint.output };
+            value.read(self.completed.load(Ordering::Acquire))
+        })
+    }
+
+    fn strip(&self, node: NodeId) -> Option<&Strip> {
+        match node {
+            NodeId::Master => Some(&self.master),
+            NodeId::Track(track) => self.tracks.get(track),
+        }
+    }
+}
+
+impl Renderer {
+    pub fn observe_routing_activity(
+        &mut self,
+        plan: RoutingActivityPlan,
+    ) -> Arc<RoutingActivityReadback> {
+        let mut endpoints = BTreeMap::new();
+        let mut bind = |plan: ActivityStripPlan, audio_boundary| {
+            let mut slot = |entry: ActivityEndpoint| {
+                entry.map(|(id, serials)| {
+                    let endpoint = Arc::new(Endpoint {
+                        key: Peak::default(),
+                        output: Peak::default(),
+                        serials,
+                        output_pulse_block: AtomicU32::default(),
+                        post_pulse_block: AtomicU32::default(),
+                    });
+                    endpoints.insert(id, Arc::clone(&endpoint));
+                    endpoint
+                })
+            };
+            Strip {
+                audio_boundary,
+                boundary: slot(plan.boundary),
+                instrument: slot(plan.instrument),
+                audio: plan.audio.into_iter().map(&mut slot).collect(),
+                midi: plan.midi.into_iter().map(slot).collect(),
+            }
+        };
+        let master = bind(plan.master, true);
+        let tracks = plan
+            .tracks
+            .into_iter()
+            .zip(&self.tracks)
+            .map(|(plan, source)| {
+                bind(
+                    plan,
+                    !matches!(
+                        source,
+                        TrackSource::Instrument(_) | TrackSource::Frozen { .. }
+                    ),
+                )
+            })
+            .collect();
+        let readback = Arc::new(RoutingActivityReadback {
+            completed: AtomicU32::new(0),
+            endpoints,
+            master,
+            tracks,
+        });
+        self.routing_activity = Some(RoutingRenderActivity {
+            requested: plan.requested,
+            readback: Arc::clone(&readback),
+            sequence: 0,
+            active: false,
+        });
+        readback
+    }
+
+    pub fn routing_activity(&self) -> Option<&RoutingActivityReadback> {
+        self.routing_activity
+            .as_ref()
+            .map(|activity| activity.readback.as_ref())
+    }
+}
+
+impl RoutingRenderActivity {
+    pub(crate) fn begin(&mut self, nframes: usize, sample_rate: u32) {
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        self.active = self.requested.begin(nframes, sample_rate);
+    }
+
+    pub(crate) fn block(&self) -> ActivityBlock<'_> {
+        ActivityBlock {
+            readback: &self.readback,
+            active: self.active,
+            sequence: self.sequence,
+        }
+    }
+}
+
+impl ActivityBlock<'_> {
+    pub(crate) fn finish(self, master: &[Frame]) {
+        self.audio_boundary(NodeId::Master, master);
+        if self.active {
+            self.readback
+                .completed
+                .store(self.sequence, Ordering::Release);
+        } else if self.readback.completed.load(Ordering::Relaxed) != 0 {
+            self.readback.completed.store(0, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn audio_boundary(self, node: NodeId, frames: &[Frame]) {
+        if self.active
+            && let Some(endpoint) = self
+                .readback
+                .strip(node)
+                .filter(|s| s.audio_boundary)
+                .and_then(|s| s.boundary.as_ref())
+        {
+            endpoint.output.observe(self.sequence, frames);
+        }
+    }
+
+    pub(crate) fn instrument(self, track: usize, frames: &[Frame], key: Option<&[Frame]>) {
+        if self.active
+            && let Some(endpoint) = self
+                .readback
+                .strip(NodeId::Track(track))
+                .and_then(|s| s.instrument.as_ref())
+        {
+            endpoint.output.observe(self.sequence, frames);
+            if let Some(key) = key {
+                endpoint.key.observe(self.sequence, key);
+            }
+        }
+    }
+
+    pub(crate) fn audio_effect(
+        self,
+        node: NodeId,
+        slot: usize,
+        frames: &[Frame],
+        key: Option<&[Frame]>,
+    ) {
+        if self.active
+            && let Some(endpoint) = self
+                .readback
+                .strip(node)
+                .and_then(|s| s.audio.get(slot))
+                .and_then(Option::as_ref)
+        {
+            endpoint.output.observe(self.sequence, frames);
+            if let Some(key) = key {
+                endpoint.key.observe(self.sequence, key);
+            }
+        }
+    }
+
+    pub(crate) fn midi(self, track: usize, post: bool) {
+        if (post || self.active)
+            && let Some(endpoint) = self
+                .readback
+                .strip(NodeId::Track(track))
+                .and_then(|s| s.boundary.as_ref())
+        {
+            endpoint.pulse(self.sequence, post);
+        }
+    }
+
+    pub(crate) fn midi_effect(self, track: usize, slot: usize) {
+        if self.active
+            && let Some(endpoint) = self
+                .readback
+                .strip(NodeId::Track(track))
+                .and_then(|s| s.midi.get(slot))
+                .and_then(Option::as_ref)
+        {
+            endpoint.pulse(self.sequence, false);
+        }
+    }
+}

@@ -9,11 +9,21 @@ use std::{
     thread::{self, JoinHandle, ThreadId},
 };
 
+use ndms_clip::Clip;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use thiserror::Error;
 
 use crate::{Frame, MIX_FRAMES, RenderError, Renderer, TrackSource};
+
+#[path = "parallel_rt.rs"]
+pub(crate) mod realtime;
+pub(crate) use realtime::attached::{HybridClip, HybridLease};
+pub use realtime::attached::{HybridCounters, HybridObserver, HybridStatistics};
+pub use realtime::{
+    AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,
+    AnticipativeStats,
+};
 
 const MAX_WORKERS: usize = 32;
 
@@ -24,7 +34,7 @@ pub enum ParallelRenderError {
     #[error("parallel rendering requires at least two tracks with active arrangement audio clips")]
     InsufficientTracks,
     #[error(
-        "parallel offline rendering requires a fixed arrangement without transport looping or Session audio slots"
+        "parallel rendering requires a fixed arrangement without transport looping or Session audio slots"
     )]
     UnsupportedArrangement,
     #[error("cannot start an offline render worker: {0}")]
@@ -33,6 +43,8 @@ pub enum ParallelRenderError {
     WorkerDisconnected,
     #[error("an offline render worker panicked")]
     WorkerPanicked,
+    #[error("timed out waiting for anticipative audio")]
+    PreloadTimeout,
     #[error("parallel offline rendering was cancelled")]
     Cancelled,
 }
@@ -75,33 +87,8 @@ impl ParallelOfflineRenderer {
         sample_rate: u32,
         workers: usize,
     ) -> Result<Self, RenderError> {
-        if !(2..=MAX_WORKERS).contains(&workers) {
-            return Err(ParallelRenderError::InvalidWorkerCount.into());
-        }
-        let mut renderer = Renderer::prepare(doc, sample_rate)?;
-        if renderer.loop_window.is_some() || renderer.session_audio.is_some() {
-            return Err(ParallelRenderError::UnsupportedArrangement.into());
-        }
-        let eligible = renderer
-            .tracks
-            .iter()
-            .filter(|source| matches!(source, TrackSource::Clips(clips) if !clips.is_empty()))
-            .count();
-        if eligible < 2 {
-            return Err(ParallelRenderError::InsufficientTracks.into());
-        }
-
+        let (renderer, lanes) = prepare_sources(doc, sample_rate, workers)?;
         let cancellation = ParallelCancellation(Arc::new(AtomicBool::new(false)));
-        let lane_count = workers.min(eligible);
-        let mut lanes = (0..lane_count).map(|_| Vec::new()).collect::<Vec<_>>();
-        let mut next_lane = 0;
-        for (index, track) in renderer.tracks.iter_mut().enumerate() {
-            if matches!(track, TrackSource::Clips(clips) if !clips.is_empty()) {
-                let source = std::mem::replace(track, TrackSource::ParallelAudio(Block::new()));
-                lanes[next_lane].push((index, source));
-                next_lane = (next_lane + 1) % lane_count;
-            }
-        }
         let workers = lanes
             .into_iter()
             .enumerate()
@@ -252,6 +239,50 @@ impl ParallelOfflineRenderer {
             sample_rate: self.sample_rate(),
             frames: output,
         })
+    }
+}
+
+type WorkerLane = Vec<(usize, TrackSource)>;
+
+fn prepare_sources(
+    doc: &ProjectDocument,
+    sample_rate: u32,
+    workers: usize,
+) -> Result<(Renderer, Vec<WorkerLane>), RenderError> {
+    if !(2..=MAX_WORKERS).contains(&workers) {
+        return Err(ParallelRenderError::InvalidWorkerCount.into());
+    }
+    let mut renderer = Renderer::prepare(doc, sample_rate)?;
+    if renderer.loop_window.is_some() || renderer.session_audio.is_some() {
+        return Err(ParallelRenderError::UnsupportedArrangement.into());
+    }
+    let eligible = renderer
+        .tracks
+        .iter()
+        .filter(|source| matches!(source, TrackSource::Clips(clips) if !clips.is_empty()))
+        .count();
+    if eligible < 2 {
+        return Err(ParallelRenderError::InsufficientTracks.into());
+    }
+
+    let lane_count = workers.min(eligible);
+    let mut lanes = (0..lane_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    let mut next_lane = 0;
+    for (index, track) in renderer.tracks.iter_mut().enumerate() {
+        if matches!(track, TrackSource::Clips(clips) if !clips.is_empty()) {
+            let source = std::mem::replace(track, TrackSource::ParallelAudio(Block::new()));
+            lanes[next_lane].push((index, source));
+            next_lane = (next_lane + 1) % lane_count;
+        }
+    }
+    Ok((renderer, lanes))
+}
+
+#[inline]
+pub(crate) fn mix_clips(clips: &[Clip], start: u64, frames: &mut [Frame]) {
+    let end = start.saturating_add(frames.len() as u64);
+    for clip in clips {
+        clip.mix(frames, start..end);
     }
 }
 

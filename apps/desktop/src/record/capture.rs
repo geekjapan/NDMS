@@ -196,6 +196,7 @@ struct Session {
     stamp: GraphStamp,
     initial_loss: u64,
     last_sequence: Option<u64>,
+    waiting_for_snapshot: bool,
 }
 
 impl Capture {
@@ -432,9 +433,16 @@ impl Capture {
                 stamp,
                 initial_loss,
                 last_sequence: None,
+                waiting_for_snapshot: false,
             }),
             monitoring: false,
         })
+    }
+
+    pub(super) fn expect_session_snapshot(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.waiting_for_snapshot = true;
+        }
     }
 
     pub(super) fn is_session(&self) -> bool {
@@ -478,14 +486,20 @@ impl Capture {
             SessionEventKind::Transition(change) => {
                 if change.frame >= self.span.start
                     && self.stop.is_none_or(|(frame, _)| change.frame < frame)
-                    && !session.sink.change(
+                    && !session.sink.change_with_capture(
                         session.stamp.generation,
                         change.frame,
                         change.track,
                         change.started.then_some(change.scene),
+                        change.capture,
                     )
                 {
                     self.report.problem = Some("Session transition queue overflowed.".into());
+                }
+            }
+            SessionEventKind::ActiveSlotSnapshot { frame } => {
+                if frame >= self.span.start {
+                    session.waiting_for_snapshot = false;
                 }
             }
             SessionEventKind::GraphReplaced { frame, .. } | SessionEventKind::Closed { frame } => {
@@ -647,6 +661,16 @@ impl Capture {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         drop(self.midi.take());
         let end = self.stop.map_or(self.now, |(end, _)| end.min(self.now));
+        if end > self.span.start
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.waiting_for_snapshot)
+        {
+            self.report
+                .problem
+                .get_or_insert_with(|| "The initial Session slot snapshot did not arrive.".into());
+        }
         Finalize {
             origin: self.origin,
             recorder: self.recorder,
@@ -760,6 +784,7 @@ mod tests {
             sequence: 10,
             stamp,
             kind: SessionEventKind::Transition(SessionTransition {
+                capture: None,
                 track: 0,
                 scene: 0,
                 frame: 200,
@@ -791,5 +816,128 @@ mod tests {
         let tempo = TempoMap::from_manifest(reopened.manifest()).unwrap();
         assert_eq!(tempo.beat_to_frame(start, 48_000), 200);
         assert_eq!(tempo.beat_to_frame(start + length, 48_000), 1_200);
+    }
+
+    #[test]
+    fn desktop_session_snapshot_recovers_held_expression_and_warped_impulse() {
+        use ndms_engine::Renderer;
+        use ndms_media::Audio;
+        use ndms_project::ProjectDocument;
+        use ndms_realtime::connect;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let asset = scratch.path().join("impulse.wav");
+        let mut samples = vec![[0.0; 2]; 4_800];
+        samples[1_200] = [0.8; 2];
+        Audio {
+            sample_rate: 48_000,
+            frames: samples,
+        }
+        .write_wav(&asset)
+        .unwrap();
+        let base = ProjectDocument::new()
+            .with_asset_roots(&[scratch.path().to_owned()])
+            .unwrap();
+        let document = base.with_manifest(json!({
+            "formatVersion":39,
+            "transport":{"bpm":120},
+            "sceneCount":1,
+            "session":{"launchQuant":0},
+            "tracks":[
+                {"type":1, "mute":true, "instrument":{"kind":0},
+                 "sessionSlots":[{"scene":0,"lengthBeats":1,"velocityAmount":1,"notes":[
+                     {"pitch":60,"start":0,"length":0.3,"velocity":0.8,"mpe":{"bend":[0,0,0.2,2]}}
+                 ]}]},
+                {"type":0,"sessionSlots":[{"scene":0,"lengthBeats":0.4,"velocityAmount":1,
+                 "audio":{"sample":"impulse.wav","gain":1,"sourceOffsetFrames":0,"lengthFrames":4800,
+                 "warpEnabled":1,"warpMode":5,"warpBeats":0.4,
+                 "warpMarkers":[{"src":0,"beat":0},{"src":4800,"beat":0.4}]}}]}
+            ]
+        })).unwrap();
+        let mut draft = ProjectSession::new(document);
+        let origin = Origin {
+            stamp: draft.stamp(),
+            document: draft.document().clone(),
+        };
+        let stamp = GraphStamp {
+            generation: origin.stamp.generation,
+            revision: origin.stamp.revision,
+        };
+        let (mut control, mut audio) =
+            connect(Renderer::prepare(draft.document(), 48_000).unwrap(), stamp);
+        control.play();
+        control.queue_slot_with_velocity(stamp, 0, 0, 0.5).unwrap();
+        control.queue_slot_with_velocity(stamp, 1, 0, 0.5).unwrap();
+        audio.process(&mut [[0.0; 2]; 1_200]);
+        while control.poll_session_event().is_some() {}
+        let start = control.snapshot().position;
+        assert_eq!(start, 1_200);
+        let mut capture = Capture::start_session(
+            &scratch.path().join("recordings"),
+            origin,
+            48_000,
+            start,
+            control.session_event_loss(),
+        )
+        .unwrap();
+        control.capture_active_slots(stamp).unwrap();
+        capture.expect_session_snapshot();
+        let mut heard = vec![[0.0; 2]; 6_000];
+        audio.process(&mut heard);
+        while let Some(event) = control.poll_session_event() {
+            capture.session_event(event);
+        }
+        capture.session_position(
+            Some((48_000, control.snapshot().position)),
+            Some(control.session_event_loss()),
+        );
+        capture.request_stop();
+        assert!(capture.tick());
+        let finished = capture.stop_streams().finish();
+        assert!(finished.report.problem.is_none());
+        let journal = finished.recording.unwrap();
+        let reopened = ndms_recording::recover(journal.directory()).unwrap();
+        let destination = scratch.path().join("session.nota");
+        let saved = reopened
+            .commit(&draft, draft.stamp(), &destination)
+            .unwrap();
+        draft.commit_recorded_bundle(draft.stamp(), saved).unwrap();
+
+        let saved = ProjectDocument::open(&destination).unwrap();
+        let note = &saved.manifest()["tracks"][0]["midiClips"][0]["notes"][0];
+        let clip = &saved.manifest()["tracks"][1]["audioClips"][0];
+        let near = |value: &Value, reference: f64| {
+            let value = value.as_f64().unwrap();
+            assert!((value - reference).abs() < 1e-6, "{value} != {reference}");
+        };
+        near(&note["start"], 0.0);
+        near(&note["length"], 0.25);
+        near(&note["velocity"], 0.4);
+        near(&note["mpe"]["bend"][1], 0.5);
+        near(&clip["startBeat"], 0.05);
+        near(&clip["warpPlayStart"], 0.05);
+        near(&clip["warpPlayEnd"], 0.30);
+        near(&clip["gain"], 0.5);
+        let mut arrangement = Renderer::prepare(&saved, 48_000).unwrap();
+        arrangement.seek(start);
+        let mut landed = vec![[0.0; 2]; heard.len()];
+        arrangement.process_offline(&mut landed).unwrap();
+        let measure = |pcm: &[[f32; 2]]| {
+            let frame = pcm
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
+                .unwrap()
+                .0;
+            let power = pcm
+                .iter()
+                .map(|sample| f64::from(sample[0]).powi(2))
+                .sum::<f64>();
+            (frame, (power / pcm.len() as f64).sqrt())
+        };
+        let (start_frame, heard_rms) = measure(&heard);
+        let (saved_frame, landed_rms) = measure(&landed);
+        assert_eq!((start_frame, saved_frame), (1_200, 1_200));
+        assert!(heard_rms > 0.0 && (heard_rms - landed_rms).abs() < 1e-6);
     }
 }

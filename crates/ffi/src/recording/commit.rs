@@ -2,7 +2,7 @@
 // Take placement adapted from Nota's EngineRecordingAudio.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use ndms_media::Audio;
 use serde_json::{Value, json};
@@ -193,7 +193,7 @@ pub(super) fn place(
         take.midi
             .iter()
             .filter_map(|lane| Some((engine.track_index(lane.track)?, lane)))
-            .filter(|(_, lane)| !lane.notes.is_empty())
+            .filter(|(_, lane)| !lane.notes.is_empty() || !lane.controllers.is_empty())
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -201,8 +201,8 @@ pub(super) fn place(
     let spans = if include_events {
         take.spans
             .iter()
-            .filter_map(|span| Some((engine.track_index(span.track_id)?, *span)))
-            .filter(|(_, span)| span.end_beat > span.start_beat)
+            .filter_map(|span| Some((engine.track_index(span.wire.track_id)?, *span)))
+            .filter(|(_, span)| span.wire.end_beat > span.wire.start_beat)
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -225,6 +225,83 @@ pub(super) fn place(
         rows.push((track, clips, take));
     }
 
+    let stop_beat = engine.position();
+    let loop_end = take
+        .loop_window
+        .map(|window| take.beat_after_frames(window.beat, window.frames));
+    let mut timeline_edits = BTreeMap::new();
+    let mut expressions = Vec::new();
+    for (track, lane) in midi_targets {
+        let clips = track_clips(engine, &mut timeline_edits, track, "midiClips");
+        let first = lane
+            .notes
+            .iter()
+            .map(|note| note.on.start_beat)
+            .chain(lane.controllers.iter().map(|control| control.beat))
+            .fold(take.start, f64::min);
+        let existing = clips.iter().position(|clip| {
+            let start = clip["startBeat"].as_f64().unwrap_or(0.0);
+            let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
+            start <= first && first < end
+        });
+        let index = existing.unwrap_or(clips.len());
+        if index == clips.len() {
+            clips.push(json!({"startBeat":first,"lengthBeats":4.0,"active":true,"notes":[]}));
+        }
+        let clip = &mut clips[index];
+        let begin = clip["startBeat"].as_f64().unwrap_or(take.start);
+        let control_end = |pass| {
+            if pass < take.pass {
+                loop_end.unwrap_or(stop_beat)
+            } else {
+                stop_beat
+            }
+        };
+        let end = lane
+            .notes
+            .iter()
+            .map(|note| note.end)
+            .chain(
+                lane.controllers
+                    .iter()
+                    .map(|control| control_end(control.pass)),
+            )
+            .fold(begin, f64::max);
+        clip["lengthBeats"] = json!(clip["lengthBeats"].as_f64().unwrap_or(0.0).max(end - begin));
+        let notes = array(&mut clip["notes"])?;
+        for note in &lane.notes {
+            if note.end > note.on.start_beat {
+                notes.push(
+                    json!({"pitch":note.on.pitch,"start":note.on.start_beat-begin,
+                    "length":note.end-note.on.start_beat,"velocity":note.on.velocity}),
+                );
+            }
+        }
+        super::controller::fold(
+            clip,
+            lane.controllers.iter().copied().map(|mut control| {
+                control.beat -= begin;
+                control
+            }),
+            |pass| control_end(pass) - begin,
+        )?;
+    }
+    for (track, span) in spans {
+        if rows
+            .iter()
+            .any(|(recorded_track, _, _)| *recorded_track == track)
+        {
+            continue; // The track's audio input take has priority over its slot.
+        }
+        place_span(
+            engine,
+            &mut timeline_edits,
+            track,
+            take,
+            span,
+            &mut expressions,
+        )?;
+    }
     let write = |manifest: &mut Value, samples: &[std::sync::Arc<crate::state::SampleAsset>]| {
         for carve in &carves {
             manifest["tracks"][carve.track]["audioClips"] = Value::Array(carve.clips.clone());
@@ -249,48 +326,23 @@ pub(super) fn place(
                 array(&mut track["audioClips"])?.push(row);
             }
         }
-        for (track, lane) in midi_targets {
-            let clips = array(&mut manifest["tracks"][track]["midiClips"])?;
-            let first = lane
-                .notes
-                .iter()
-                .map(|note| note.on.start_beat)
-                .fold(take.start, f64::min);
-            let existing = clips.iter().position(|clip| {
-                let start = clip["startBeat"].as_f64().unwrap_or(0.0);
-                let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
-                start <= first && first < end
-            });
-            let index = existing.unwrap_or(clips.len());
-            if index == clips.len() {
-                clips.push(json!({"startBeat":first,"lengthBeats":4.0,"active":true,"notes":[]}));
-            }
-            let clip = &mut clips[index];
-            let begin = clip["startBeat"].as_f64().unwrap_or(take.start);
-            let end = lane.notes.iter().map(|note| note.end).fold(begin, f64::max);
-            clip["lengthBeats"] =
-                json!(clip["lengthBeats"].as_f64().unwrap_or(0.0).max(end - begin));
-            let notes = array(&mut clip["notes"])?;
-            for note in &lane.notes {
-                if note.end > note.on.start_beat {
-                    notes.push(
-                        json!({"pitch":note.on.pitch,"start":note.on.start_beat-begin,
-                        "length":note.end-note.on.start_beat,"velocity":note.on.velocity}),
-                    );
-                }
-            }
-        }
-        for (index, span) in spans {
-            place_span(&mut manifest["tracks"][index], take, span)?;
+        for (&(index, key), clips) in &timeline_edits {
+            manifest["tracks"][index][key] = Value::Array(clips.clone());
         }
         Ok(())
     };
 
+    engine
+        .note_expressions
+        .try_reserve(expressions.len())
+        .map_err(|_| NotaResult::Unknown)?;
     if audio.is_empty() {
-        engine.edit_manifest(|manifest| write(manifest, &[]))
+        engine.edit_manifest(|manifest| write(manifest, &[]))?;
     } else {
-        engine.edit_with_generated_audios(&audio, write)
+        engine.edit_with_generated_audios(&audio, write)?;
     }
+    engine.note_expressions.extend(expressions);
+    Ok(())
 }
 
 fn array(value: &mut Value) -> Result<&mut Vec<Value>, NotaResult> {
@@ -379,88 +431,188 @@ fn make_carve(
     Ok(Carve { track, clips })
 }
 
-fn place_span(track: &mut Value, take: &Take, span: super::NotaPassSpan) -> Result<(), NotaResult> {
-    let slot = track["sessionSlots"]
+type TimelineEdits = BTreeMap<(usize, &'static str), Vec<Value>>;
+
+fn track_clips<'a>(
+    engine: &Engine,
+    edits: &'a mut TimelineEdits,
+    track: usize,
+    key: &'static str,
+) -> &'a mut Vec<Value> {
+    edits.entry((track, key)).or_insert_with(|| {
+        engine.document().manifest()["tracks"][track][key]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+fn place_span(
+    engine: &Engine,
+    edits: &mut TimelineEdits,
+    track: usize,
+    take: &Take,
+    span: super::performance::Span,
+    expressions: &mut Vec<Vec<crate::track_clip::NotaExprPoint>>,
+) -> Result<(), NotaResult> {
+    let Some(slot) = engine.document().manifest()["tracks"][track]["sessionSlots"]
         .as_array()
-        .and_then(|slots| {
-            slots
-                .iter()
-                .find(|slot| slot["scene"].as_i64() == Some(i64::from(span.slot)))
-        })
-        .cloned();
-    let Some(slot) = slot else { return Ok(()) };
-    let span_length = span.end_beat - span.start_beat;
-    let loop_length = slot["lengthBeats"]
+        .into_iter()
+        .flatten()
+        .find(|slot| slot["scene"].as_i64() == Some(i64::from(span.wire.slot)))
+    else {
+        return Ok(());
+    };
+    let length = slot["lengthBeats"]
         .as_f64()
         .filter(|len| *len > 0.0)
         .ok_or(NotaResult::InvalidArg)?;
-    if span_length / loop_length > 65_536.0 {
-        return Err(NotaResult::InvalidArg);
-    }
-    let repeats = slot["loop"].as_bool().unwrap_or(false);
-    if let Some(audio) = slot["audio"].as_object() {
-        if span.warped != 0 {
-            return Err(NotaResult::InvalidArg);
+    let loops = slot["loop"].as_bool().unwrap_or(false);
+    let start = span.wire.start_beat;
+    let end = span.wire.end_beat;
+    if slot["audio"].is_object() {
+        let replacements = span_audio(engine, slot, span, length, loops)?;
+        let clips = track_clips(engine, edits, track, "audioClips");
+        *clips = crate::clips::overwrite_arrangement(engine, "audioClips", clips, start, end)?;
+        clips.extend(replacements);
+        sort_clips(clips);
+    } else if slot["notes"].is_array() || slot["controllers"].is_array() {
+        let mut clip = super::performance::unroll_midi(slot, span, length, loops)?;
+        if let Some(lane) = take
+            .midi
+            .iter()
+            .find(|lane| lane.track == span.wire.track_id)
+        {
+            let notes = array(&mut clip["notes"])?;
+            notes.extend(lane.notes.iter().filter_map(|note| {
+                let on = note.on.start_beat;
+                ((start..end).contains(&on) && note.end > on).then(|| {
+                    json!({
+                        "pitch":note.on.pitch,"start":on-start,
+                        "length":note.end.min(end)-on,"velocity":note.on.velocity
+                    })
+                })
+            }));
+            notes.sort_by(|a, b| number(a, "start", 0.0).total_cmp(&number(b, "start", 0.0)));
+            super::controller::fold(
+                &mut clip,
+                lane.controllers
+                    .iter()
+                    .copied()
+                    .filter(|point| (start..end).contains(&point.beat))
+                    .map(|mut point| {
+                        point.beat -= start;
+                        point
+                    }),
+                |_| end - start,
+            )?;
         }
-        let clips = array(&mut track["audioClips"])?;
-        let mut left = span_length;
-        let mut beat = span.start_beat;
-        let mut source = span.slot_pos.rem_euclid(loop_length);
-        while left > 0.0 {
-            let len = left.min(loop_length - source);
-            let seconds = take.tempo.seconds_at(span.start_beat + source)
-                - take.tempo.seconds_at(span.start_beat);
-            let frames = (take.tempo.seconds_at(beat + len) - take.tempo.seconds_at(beat))
-                * f64::from(take.rate);
-            if frames < 1.0 {
-                break;
+        for note in array(&mut clip["notes"])? {
+            if note["ndmsAbiExprId"].as_i64().is_some_and(|id| id > 0) {
+                continue;
             }
-            let mut clip = Value::Object(audio.clone());
-            let offset =
-                clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0) + seconds * f64::from(take.rate);
-            clip["startBeat"] = json!(beat);
-            clip["sourceOffsetFrames"] = json!(offset);
-            clip["lengthFrames"] = json!(frames.round() as i64);
-            clips.push(clip);
-            if !repeats {
-                break;
+            let points = crate::track_clip::expression_points(note);
+            if points.is_empty() {
+                continue;
             }
-            beat += len;
-            left -= len;
-            source = 0.0;
+            let id = engine
+                .note_expressions
+                .len()
+                .checked_add(expressions.len())
+                .and_then(|len| len.checked_add(1))
+                .and_then(|len| i32::try_from(len).ok())
+                .ok_or(NotaResult::Unknown)?;
+            note["ndmsAbiExprId"] = json!(id);
+            expressions.push(points);
         }
-    } else {
-        let Some(notes) = slot["notes"].as_array() else {
-            return Ok(());
-        };
-        let mut left = span_length;
-        let mut offset = 0.0;
-        let mut source = span.slot_pos.rem_euclid(loop_length);
-        let mut recorded = Vec::new();
-        while left > 0.0 {
-            let len = left.min(loop_length - source);
-            for note in notes {
-                let start = note["start"].as_f64().unwrap_or(0.0);
-                let end = start + note["length"].as_f64().unwrap_or(0.0);
-                let begin = start.max(source);
-                let end = end.min(source + len);
-                if end > begin {
-                    let mut note = note.clone();
-                    note["start"] = json!(offset + begin - source);
-                    note["length"] = json!(end - begin);
-                    recorded.push(note);
-                }
-            }
-            offset += len;
-            left -= len;
-            source = 0.0;
-            if !repeats {
-                break;
-            }
-        }
-        array(&mut track["midiClips"])?.push(json!({
-            "startBeat":span.start_beat,"lengthBeats":offset,"notes":recorded,"active":true,
-        }));
+        let clips = track_clips(engine, edits, track, "midiClips");
+        *clips = crate::clips::overwrite_arrangement(engine, "midiClips", clips, start, end)?;
+        clips.push(clip);
+        sort_clips(clips);
     }
     Ok(())
+}
+
+fn span_audio(
+    engine: &Engine,
+    slot: &Value,
+    span: super::performance::Span,
+    length: f64,
+    loops: bool,
+) -> Result<Vec<Value>, NotaResult> {
+    let clip = &slot["audio"];
+    if span.wire.warped != 0 {
+        let mut piece = clip.clone();
+        piece["active"] = json!(true);
+        piece["gain"] = json!(number(clip, "gain", 1.0) * f64::from(span.gain));
+        piece["name"] = slot["name"].clone();
+        let mut result = Vec::new();
+        for at in super::performance::repetitions(span.wire, length, loops)? {
+            piece["startBeat"] = json!(at);
+            let begin = at.max(span.wire.start_beat);
+            let end = (at + length).min(span.wire.end_beat).min(
+                crate::clips::arrangement_clip_end(engine, "audioClips", &piece)
+                    .ok_or(NotaResult::InvalidArg)?,
+            );
+            if end - begin > 1e-6 {
+                result.push(crate::clips::slice_arrangement(
+                    engine,
+                    "audioClips",
+                    &piece,
+                    begin,
+                    end,
+                )?);
+            }
+        }
+        return Ok(result);
+    }
+    let asset = clip["sample"]
+        .as_str()
+        .and_then(|path| engine.sample_by_path(Path::new(path)))
+        .ok_or(NotaResult::InvalidArg)?;
+    let speed = 2.0f64.powf(number(clip, "pitchSemitones", 0.0) / 12.0);
+    let frames_per_second = f64::from(asset.sample_rate()) * speed;
+    let clip_start = number(clip, "sourceOffsetFrames", 0.0);
+    let available = (asset.frame_count() as f64 - clip_start).max(0.0);
+    let retained = number(clip, "lengthFrames", 0.0);
+    let limit = if retained > 0.0 {
+        available.min(retained)
+    } else {
+        available
+    };
+    let gain = number(clip, "gain", 1.0) * f64::from(span.gain);
+    let mut result = Vec::new();
+    for at in super::performance::repetitions(span.wire, length, loops)? {
+        let begin = at.max(span.wire.start_beat);
+        let end = (at + length).min(span.wire.end_beat);
+        let seconds_at = |beat| engine.seconds_at_beat(beat) - engine.seconds_at_beat(at);
+        let first = (seconds_at(begin) * frames_per_second).clamp(0.0, limit);
+        let last = (seconds_at(end) * frames_per_second).clamp(first, limit);
+        let frames = (last - first).round() as i64;
+        if frames == 0 {
+            continue;
+        }
+        let mut rendered = clip.clone();
+        let source_offset = if clip["reversed"] == true {
+            limit - last
+        } else {
+            first
+        };
+        rendered["startBeat"] = json!(begin);
+        rendered["sourceOffsetFrames"] = json!(clip_start + source_offset);
+        rendered["lengthFrames"] = json!(frames);
+        rendered["active"] = json!(true);
+        rendered["gain"] = json!(gain);
+        rendered["name"] = slot["name"].clone();
+        result.push(rendered);
+    }
+    Ok(result)
+}
+
+fn number(value: &Value, key: &str, fallback: f64) -> f64 {
+    value[key].as_f64().unwrap_or(fallback)
+}
+
+fn sort_clips(clips: &mut [Value]) {
+    clips.sort_by(|a, b| number(a, "startBeat", 0.0).total_cmp(&number(b, "startBeat", 0.0)));
 }

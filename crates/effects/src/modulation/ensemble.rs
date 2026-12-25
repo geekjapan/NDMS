@@ -65,6 +65,104 @@ struct Smoothed {
 }
 
 impl Processor for Chorus {
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let mode = selector(p[1], 2);
+        let mut text = ["Classic", "Ensemble", "Vibrato"][mode].to_owned();
+        if p[2] >= 0.5 {
+            let names = [
+                "4/1", "2/1", "1/1", "1/2", "1/4", "1/4T", "1/8", "1/8T", "1/16",
+            ];
+            let _ = write!(text, " - sync {}", names[selector(p[3], 8)]);
+        } else {
+            let _ = write!(text, " - {:.2} Hz", exp_map(p[0], 0.02, 8.0));
+        }
+        if mode == 1 {
+            text.push_str(" - 3 voices 120 deg apart");
+        } else {
+            let _ = write!(text, " - offset {:.0} deg", p[4] * 180.0);
+        }
+        if p[5] >= 0.01 {
+            let _ = write!(text, " - HPF {:.0} Hz", exp_map(p[5], 20.0, 2000.0));
+        } else {
+            text.push_str(" - HPF off");
+        }
+        let _ = write!(
+            text,
+            " - amount {:.0} % - feedback {:+.0} % - width {:.0} % - warmth {:.0} %",
+            p[6] * 100.0,
+            (f64::from(p[7]) - 0.5) * 180.0,
+            p[8] * 200.0,
+            p[9] * 100.0
+        );
+        if mode == 2 {
+            text.push_str(" - mix wet (vibrato)");
+        } else {
+            let _ = write!(text, " - mix {:.0} %", p[10] * 100.0);
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{beat_count, level, scope};
+        use std::fmt::Write;
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<32>(observer)?;
+        let lock = if sc[13] > 0.5 {
+            " locked to the song"
+        } else if self.params[2] >= 0.5 {
+            " free-running at the synced rate"
+        } else {
+            ""
+        };
+        let transport = if sc[12] > 0.5 { "playing" } else { "stopped" };
+        let voices = (sc[19] as usize).min(3);
+        let mut text = format!(
+            "LFO {:.2} Hz (period {:.0} ms){lock} - window phase {:.2} of 2 cycles - {voices} voices:",
+            sc[10],
+            1000.0 / sc[10].max(1e-3),
+            sc[9]
+        );
+        let names = if selector(self.params[1], 2) == 1 {
+            ["V1", "V2", "V3"]
+        } else {
+            ["L", "R", "R"]
+        };
+        for (index, name) in names.into_iter().enumerate().take(voices) {
+            let comma = if index + 1 < voices { "," } else { "" };
+            let _ = write!(
+                text,
+                " {name} {:.2} ms {:+.1} ct{comma}",
+                sc[3 + index],
+                sc[6 + index]
+            );
+        }
+        let _ = write!(
+            text,
+            " - sweep {:.2} .. {:.2} ms - detune up to +/-{:.1} ct - in {} dBFS - out L {}, R {} dBFS - {:.1} BPM, bar {} beats - transport {transport} - CPU {:.2} %",
+            sc[16],
+            sc[17],
+            sc[18],
+            level(sc[0]),
+            level(sc[1]),
+            level(sc[2]),
+            sc[11],
+            beat_count(sc[24]),
+            sc[25] * 100.0
+        );
+        Some(text)
+    }
+
     fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
         let [
             rate,

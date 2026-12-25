@@ -115,6 +115,109 @@ enum Kernel {
 }
 
 impl<const PHASER: bool> Processor for Sweep<PHASER> {
+    fn device_text(&self, id: i32) -> Option<String> {
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let wave = ["Sine", "Triangle", "Saw"][selector(p[5], 2)];
+        let rate = if p[6] >= 0.5 {
+            let names = if PHASER {
+                [
+                    "4/1", "2/1", "1/1", "1/2", "1/4D", "1/4", "1/4T", "1/8", "1/16",
+                ]
+            } else {
+                [
+                    "2/1", "1/1", "1/2", "1/4D", "1/4", "1/4T", "1/8", "1/8T", "1/16",
+                ]
+            };
+            format!("sync {}", names[selector(p[7], 8)])
+        } else {
+            format!("{:.2} Hz", exp_map(p[0], 0.02, 8.0))
+        };
+        let feedback = (f64::from(p[3]) - 0.5) * 1.9;
+        let mode = if feedback.abs() >= 0.85 {
+            "resonant"
+        } else if feedback <= -0.15 {
+            "negative"
+        } else if feedback >= 0.15 {
+            "positive"
+        } else if PHASER {
+            "clean"
+        } else {
+            "through"
+        };
+        let stereo = f64::from(p[8]) * 180.0;
+        let depth = f64::from(p[2]);
+        let mix = f64::from(p[4]) * 100.0;
+        if PHASER {
+            let stages = [2, 4, 6, 8, 12][selector(p[9], 4)];
+            let notches = stages / 2 - usize::from(feedback < 0.0);
+            Some(format!(
+                "{stages} stages ({notches} notches) - {wave} - {rate} - stereo {stereo:.0} deg - center {:.0} Hz - depth +/-{:.1} oct - feedback {:+.0} % ({mode}) - mix {mix:.0} %",
+                exp_map(p[1], 50.0, 5000.0),
+                depth * 3.0,
+                feedback * 100.0
+            ))
+        } else {
+            Some(format!(
+                "{wave} - {rate} - stereo {stereo:.0} deg - delay {:.2} ms - depth {:.0} % - feedback {:+.0} % ({mode}) - mix {mix:.0} %",
+                exp_map(p[1], 0.1, 8.0),
+                depth * 100.0,
+                feedback * 100.0
+            ))
+        }
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{beat_count, level, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<32>(observer)?;
+        let lock = if sc[9] > 0.5 {
+            " locked to the song"
+        } else if self.params[6] >= 0.5 {
+            " free-running at the synced rate"
+        } else {
+            ""
+        };
+        let transport = if sc[8] > 0.5 { "playing" } else { "stopped" };
+        let sweep = if PHASER {
+            format!(
+                "fc L {:.0} Hz, R {:.0} Hz (sweep {:.0} .. {:.0} Hz) - {} stages, {} notches",
+                sc[3], sc[4], sc[12], sc[13], sc[24] as i32, sc[25] as i32
+            )
+        } else {
+            format!(
+                "delay L {:.2} ms, R {:.2} ms (sweep {:.2} .. {:.2} ms)",
+                sc[3], sc[4], sc[12], sc[13]
+            )
+        };
+        let peak = if PHASER { "peaks" } else { "comb peaks" };
+        Some(format!(
+            "LFO {:.2} Hz (period {:.0} ms){lock} - window phase {:.2} of 2 cycles - {sweep} - first notch {:.0} Hz (sweeps {:.0} .. {:.0} Hz), {:.1} dB deep - {peak} {:+.1} dB - in {} dBFS - out L {}, R {} dBFS - {:.1} BPM, bar {} beats - transport {transport} - CPU {:.2} %",
+            sc[6],
+            1000.0 / sc[6].max(1e-3),
+            sc[5],
+            sc[14],
+            sc[15],
+            sc[16],
+            sc[17],
+            sc[18],
+            level(sc[0]),
+            level(sc[1]),
+            level(sc[2]),
+            sc[7],
+            beat_count(sc[20]),
+            sc[21] * 100.0
+        ))
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let [
             rate,

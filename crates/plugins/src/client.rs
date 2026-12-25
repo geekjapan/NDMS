@@ -13,8 +13,9 @@ use std::{
 };
 
 use crate::{
-    ApprovedBinary, AudioBlock, EditorInfo, MidiEvent, ParameterEvent, ParameterTiming,
-    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
+    ApprovedBinary, AudioBlock, EditorInfo, EditorKeyEvent, MAX_EDITOR_KEYS, MidiEvent,
+    ParameterEvent, ParameterTiming, PluginDescriptor, PluginError, PluginId, PluginInfo,
+    PluginState, ProcessingObserver, ProcessingStatus,
     wire::{self, MAX_EVENTS, MAX_MIDI_EVENTS, Reply, Request, WORKER_ARGUMENT},
 };
 
@@ -99,6 +100,7 @@ fn check_format(id: PluginId, approval: &ApprovedBinary) -> Result<(), PluginErr
 pub struct PluginHost {
     process: Worker,
     info: PluginInfo,
+    processing_observer: Option<ProcessingObserver>,
 }
 
 impl PluginHost {
@@ -175,7 +177,11 @@ impl PluginHost {
                 "worker opened a different plugin or sample rate",
             ));
         }
-        Ok(Self { process, info })
+        Ok(Self {
+            process,
+            info,
+            processing_observer: None,
+        })
     }
 
     pub fn info(&self) -> &PluginInfo {
@@ -229,6 +235,12 @@ impl PluginHost {
                 "invalid audio or parameter events",
             ));
         }
+        if let Some(observer) = &self.processing_observer {
+            let held = observer.requested_hold();
+            if held != observer.status().held_by_editor {
+                self.set_editor_hold(held)?;
+            }
+        }
         let Reply::Audio(output) = self.process.request(&Request::Process {
             input: input.to_vec(),
             events: events.to_vec(),
@@ -240,9 +252,13 @@ impl PluginHost {
         if output.iter().flatten().any(|sample| !sample.is_finite()) {
             return Err(PluginError::Protocol("worker returned non-finite audio"));
         }
-        output
+        let output = output
             .try_into()
-            .map_err(|_| PluginError::Protocol("invalid output block size"))
+            .map_err(|_| PluginError::Protocol("invalid output block size"))?;
+        if let Some(observer) = self.processing_observer.clone() {
+            observer.publish(self.processing_status()?);
+        }
+        Ok(output)
     }
 
     pub fn parameter(&mut self, id: u32) -> Result<f32, PluginError> {
@@ -298,6 +314,53 @@ impl PluginHost {
         self.editor(&Request::EditorStatus)
     }
 
+    /// Services the owned window on the control thread and drains its key queue.
+    pub fn service_editor(
+        &mut self,
+        claimed: &[i32],
+    ) -> Result<(Option<EditorInfo>, Vec<EditorKeyEvent>), PluginError> {
+        if claimed.len() > MAX_EDITOR_KEYS {
+            return Err(PluginError::InvalidRequest("too many editor key claims"));
+        }
+        let Reply::EditorEvents { window, events } = self.process.request_with_timeout(
+            &Request::ServiceEditor {
+                claimed: claimed.to_vec(),
+            },
+            Duration::from_millis(100),
+        )?
+        else {
+            return Err(PluginError::Protocol("expected native editor events"));
+        };
+        if events.len() > MAX_EDITOR_KEYS {
+            return Err(PluginError::Protocol("too many native editor events"));
+        }
+        Ok((self.check_editor(window)?, events))
+    }
+
+    /// Keep an isolated render instance active on behalf of its real editor.
+    pub fn set_editor_hold(&mut self, held: bool) -> Result<(), PluginError> {
+        self.process.expect_done(&Request::SetEditorHold { held })
+    }
+
+    /// Enable processing readback for an isolated synchronous diagnostic graph.
+    /// Each observed block makes an extra control request to the worker.
+    pub fn observe_processing(&mut self) -> Result<ProcessingObserver, PluginError> {
+        if let Some(observer) = &self.processing_observer {
+            return Ok(observer.clone());
+        }
+        let observer = ProcessingObserver::new(self.processing_status()?);
+        self.processing_observer = Some(observer.clone());
+        Ok(observer)
+    }
+
+    pub fn processing_status(&mut self) -> Result<ProcessingStatus, PluginError> {
+        let Reply::ProcessingStatus(status) = self.process.request(&Request::ProcessingStatus)?
+        else {
+            return Err(PluginError::Protocol("expected native processing status"));
+        };
+        Ok(status)
+    }
+
     pub fn close_editor(&mut self) -> Result<(), PluginError> {
         self.process.expect_done(&Request::CloseEditor)
     }
@@ -306,6 +369,10 @@ impl PluginHost {
         let Reply::Editor(editor) = self.process.request(request)? else {
             return Err(PluginError::Protocol("expected native editor status"));
         };
+        self.check_editor(editor)
+    }
+
+    fn check_editor(&self, editor: Option<EditorInfo>) -> Result<Option<EditorInfo>, PluginError> {
         if editor
             .as_ref()
             .is_some_and(|info| info.worker_pid != self.process.child.id())
@@ -374,9 +441,17 @@ impl Worker {
     }
 
     fn request(&mut self, request: &Request) -> Result<Reply, PluginError> {
+        self.request_with_timeout(request, self.timeout)
+    }
+
+    fn request_with_timeout(
+        &mut self,
+        request: &Request,
+        timeout: Duration,
+    ) -> Result<Reply, PluginError> {
         let mut socket = DeadlineSocket {
             io: &mut self.socket,
-            deadline: Instant::now() + self.timeout,
+            deadline: Instant::now() + timeout.min(self.timeout),
         };
         let result = wire::write(&mut socket, request).and_then(|()| wire::read(&mut socket));
         match result {

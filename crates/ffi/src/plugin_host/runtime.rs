@@ -7,15 +7,21 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ndms_engine::custom::CustomPrograms;
-use ndms_engine::{HostedOfflineRenderer, NodeId, PreparedOfflineHostedInsert};
+use ndms_engine::{
+    HostedOfflineRenderer, NodeId, PreparedOfflineHostedInsert, PreparedOfflineRackEffect,
+    PreparedOfflineRackInstrument, StreamingPolicy,
+};
 use ndms_plugins::{PluginError, PluginHost, PluginId, PluginState};
 use ndms_project::ProjectDocument;
+use ndms_racks::{HostedEffectAddress, HostedInstrumentAddress, links::LinkOwner};
 use serde_json::{Value, json};
 
+use crate::plugin_editor::{self, EditorLease};
 use crate::state::{Engine, MASTER_TRACK_ID};
 use crate::tracks::identity::RoutingIdentities;
 use crate::{NotaEngine, NotaResult, access, change};
@@ -46,13 +52,13 @@ impl Drop for StartPermit {
 }
 
 #[derive(Clone)]
-struct TrustedWorker {
+pub(super) struct TrustedWorker {
     path: PathBuf,
     stamp: [u64; 7],
 }
 
 impl TrustedWorker {
-    fn new(path: &Path) -> Result<Self, NotaResult> {
+    pub(super) fn new(path: &Path) -> Result<Self, NotaResult> {
         if !path.is_absolute() {
             return Err(NotaResult::InvalidArg);
         }
@@ -81,6 +87,21 @@ impl TrustedWorker {
         Self::stamp(&self.path).is_ok_and(|stamp| stamp == self.stamp)
     }
 
+    pub(super) fn open_binary(
+        &self,
+        id: PluginId,
+        approval: &ndms_plugins::ApprovedBinary,
+        rate: u32,
+        timeout: Duration,
+    ) -> Result<PluginHost, PluginError> {
+        if !self.check() {
+            return Err(PluginError::InvalidRequest(
+                "approved host executable changed",
+            ));
+        }
+        PluginHost::open_binary(&self.path, id, approval, rate, timeout)
+    }
+
     fn open(&self, rate: u32, timeout: Duration) -> Result<PluginHost, PluginError> {
         if !self.check() {
             return Err(PluginError::InvalidRequest(
@@ -89,6 +110,23 @@ impl TrustedWorker {
         }
         PluginHost::open(&self.path, PluginId::AppleLowPass, rate, timeout)
     }
+}
+
+#[cfg(target_os = "macos")]
+static DIAGNOSTIC_WORKER: Mutex<Option<(Weak<()>, TrustedWorker)>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn stock_diagnostic_host(catalog_index: i32) -> Option<PluginHost> {
+    let entry = super::catalog::entry(catalog_index)?;
+    if entry.instrument || entry.identifier != STOCK_ID {
+        return None;
+    }
+    let lock = DIAGNOSTIC_WORKER.lock().ok()?;
+    let (authorization, worker) = lock.as_ref()?;
+    let _approval = authorization.upgrade()?;
+    let worker = worker.clone();
+    drop(lock);
+    worker.open(48_000, CONTROL_TIMEOUT).ok()
 }
 
 type OpenResult = Result<PluginHost, PluginError>;
@@ -112,6 +150,7 @@ struct Instance {
     sample_rate: u32,
     name: String,
     editor_open: bool,
+    editor_keys: EditorLease,
     pending_state: Option<PluginState>,
 }
 
@@ -136,6 +175,29 @@ impl Instance {
         Ok(())
     }
 
+    fn service_editor(&mut self, claims: &[i32]) -> Result<bool, PluginError> {
+        let State::Ready(host) = &mut self.state else {
+            return Ok(false);
+        };
+        let (window, events) = host.service_editor(claims)?;
+        self.editor_keys.deliver(events);
+        if window.is_none() {
+            self.editor_keys.release();
+        }
+        let changed = self.editor_open != window.is_some();
+        self.editor_open = window.is_some();
+        Ok(changed)
+    }
+
+    fn editor_fault(&mut self, error: PluginError) {
+        self.editor_keys.release();
+        self.editor_open = false;
+        self.state = State::Failed {
+            reason: 6,
+            detail: error.to_string(),
+        };
+    }
+
     fn state(&self) -> (i32, i32, &str) {
         match &self.state {
             State::Waiting => (1, 1, &self.name),
@@ -156,9 +218,55 @@ struct Offline {
 #[derive(Default)]
 pub(crate) struct Runtime {
     worker: Option<TrustedWorker>,
+    #[cfg(target_os = "macos")]
+    diagnostic_approval: Option<Arc<()>>,
     nodes: HashMap<u64, Instance>,
     sleep: HashMap<u64, bool>,
     offline: Option<Offline>,
+    rack_control: Option<RackControl>,
+    pub(super) rack_instrument: super::rack_instrument::Permission,
+}
+
+struct RackControl {
+    id: u64,
+    rate: u32,
+    state: Vec<u8>,
+    plugin: PluginHost,
+}
+
+fn rack_keys<'a>(
+    routing: &'a RoutingIdentities,
+    tracks: &'a [i32],
+) -> impl Iterator<Item = (NodeId, i32, i32, i32)> + 'a {
+    std::iter::once((NodeId::Master, MASTER_TRACK_ID))
+        .chain(
+            tracks
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(ordinal, id)| (NodeId::Track(ordinal), id)),
+        )
+        .flat_map(|(node, track)| {
+            routing
+                .rack_plugin_effects(track, STOCK_ID)
+                .map(move |(host, chain, slot)| (node, host, chain, slot))
+        })
+}
+
+fn instrument_rack_keys<'a>(
+    routing: &'a RoutingIdentities,
+    tracks: &'a [i32],
+    plugin: &'a str,
+) -> impl Iterator<Item = (usize, i32, i32)> + 'a {
+    tracks
+        .iter()
+        .copied()
+        .enumerate()
+        .flat_map(|(ordinal, track)| {
+            routing
+                .rack_plugin_instruments(track, plugin)
+                .map(move |(host, chain)| (ordinal, host, chain))
+        })
 }
 
 fn keys(
@@ -219,6 +327,219 @@ impl Runtime {
         tracks: &[i32],
     ) -> bool {
         keys(document, routing, tracks).any(|(id, _, _)| self.nodes.contains_key(&id))
+            || (self.worker.is_some() && rack_keys(routing, tracks).next().is_some())
+            || self.rack_instrument.id().is_some_and(|id| {
+                instrument_rack_keys(routing, tracks, &id.to_string())
+                    .next()
+                    .is_some()
+            })
+    }
+
+    pub(crate) fn open_rack_instrument(
+        &self,
+        id: PluginId,
+        rate: u32,
+        state: &[u8],
+    ) -> Result<PluginHost, NotaResult> {
+        self.rack_instrument.open(id, rate, state)
+    }
+
+    pub(crate) fn rack_instrument_control(
+        &mut self,
+        id: u64,
+        plugin: PluginId,
+        bytes: &[u8],
+        rate: u32,
+    ) -> Result<&mut PluginHost, NotaResult> {
+        if self.rack_instrument.id() != Some(plugin) {
+            return Err(NotaResult::InvalidArg);
+        }
+        if self.rack_control.as_ref().is_none_or(|control| {
+            control.id != id || control.rate != rate || control.state != bytes
+        }) {
+            self.rack_control = Some(RackControl {
+                id,
+                rate,
+                state: bytes.to_vec(),
+                plugin: self.open_rack_instrument(plugin, rate, bytes)?,
+            });
+        }
+        Ok(&mut self
+            .rack_control
+            .as_mut()
+            .expect("opened rack control")
+            .plugin)
+    }
+
+    pub(super) fn revoke_rack_instrument(&mut self) {
+        self.rack_instrument = super::rack_instrument::Permission::default();
+        self.refresh_rack_instrument();
+    }
+
+    pub(super) fn refresh_rack_instrument(&mut self) {
+        self.rack_control = None;
+        self.invalidate();
+    }
+
+    fn prepare_rack_instruments(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        routing: &RoutingIdentities,
+        tracks: &[i32],
+    ) -> Result<Vec<PreparedOfflineRackInstrument>, NotaResult> {
+        let Some(id) = self.rack_instrument.id() else {
+            return Ok(Vec::new());
+        };
+        let plugin_id = id.to_string();
+        let mut output = Vec::new();
+        for (track, host, chain) in instrument_rack_keys(routing, tracks, &plugin_id) {
+            if document.manifest()["tracks"][track]["instrument"]["bypassed"].as_bool()
+                == Some(true)
+            {
+                continue;
+            }
+            let state = crate::rack::read_document_rack(document, LinkOwner::Track(track), host)?;
+            let drum = (host <= -100_000).then(|| (-100_000_i64 - i64::from(host)) as usize);
+            let address = HostedInstrumentAddress {
+                drum,
+                chain: chain as usize,
+            };
+            let leaf = &state
+                .chains
+                .get(address.chain)
+                .ok_or(NotaResult::InvalidArg)?
+                .instrument;
+            if leaf.bypassed {
+                continue;
+            }
+            if leaf.plugin_id != plugin_id || leaf.kind != -1 || output.len() >= MAX_NODES {
+                return Err(NotaResult::InvalidArg);
+            }
+            let data = leaf.payload.bytes().ok_or(NotaResult::InvalidArg)?;
+            let plugin = self.open_rack_instrument(id, rate, data)?;
+            output.push(
+                PreparedOfflineRackInstrument::new(track, address, plugin)
+                    .map_err(|_| NotaResult::InvalidArg)?,
+            );
+        }
+        Ok(output)
+    }
+
+    pub(crate) fn stock_rack_full(&self, routing: &RoutingIdentities, tracks: &[i32]) -> bool {
+        let instrument_count = self.rack_instrument.id().map_or(0, |id| {
+            instrument_rack_keys(routing, tracks, &id.to_string()).count()
+        });
+        self.nodes.len() + rack_keys(routing, tracks).count() + instrument_count >= MAX_NODES
+    }
+
+    pub(crate) fn open_stock_rack(
+        &self,
+        rate: u32,
+        bytes: &[u8],
+    ) -> Result<PluginHost, NotaResult> {
+        if bytes.len() > 32 * 1024 {
+            return Err(NotaResult::InvalidArg);
+        }
+        let worker = self.worker.as_ref().ok_or(NotaResult::InvalidArg)?;
+        let mut host = worker
+            .open(rate, CONTROL_TIMEOUT)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        if !bytes.is_empty() {
+            let state = PluginState::from_bytes(PluginId::AppleLowPass, bytes.to_vec())
+                .map_err(|_| NotaResult::InvalidArg)?;
+            host.restore_state(&state)
+                .map_err(|_| NotaResult::InvalidArg)?;
+        }
+        Ok(host)
+    }
+
+    pub(crate) fn stock_rack_control(
+        &mut self,
+        id: u64,
+        bytes: &[u8],
+        rate: u32,
+    ) -> Result<&mut PluginHost, NotaResult> {
+        if !self.worker.as_ref().is_some_and(TrustedWorker::check) {
+            self.rack_control = None;
+            return Err(NotaResult::InvalidArg);
+        }
+        if self.rack_control.as_ref().is_none_or(|control| {
+            control.id != id || control.rate != rate || control.state != bytes
+        }) {
+            self.rack_control = Some(RackControl {
+                id,
+                rate,
+                state: bytes.to_vec(),
+                plugin: self.open_stock_rack(rate, bytes)?,
+            });
+        }
+        Ok(&mut self
+            .rack_control
+            .as_mut()
+            .expect("opened rack control")
+            .plugin)
+    }
+
+    fn prepare_rack_effects(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        rack: impl Iterator<Item = (NodeId, i32, i32, i32)>,
+    ) -> Result<Vec<PreparedOfflineRackEffect>, NotaResult> {
+        let mut effects = Vec::new();
+        for (node, host, chain, slot) in rack {
+            let owner = match node {
+                NodeId::Master => LinkOwner::Master,
+                NodeId::Track(index) => LinkOwner::Track(index),
+            };
+            let parent = match node {
+                NodeId::Master => &document.manifest()["master"],
+                NodeId::Track(index) => &document.manifest()["tracks"][index],
+            };
+            let rack_slot = usize::try_from(host).ok();
+            let outer = rack_slot.map_or(&parent["instrument"], |index| &parent["devices"][index]);
+            if outer["bypassed"].as_bool() == Some(true) {
+                continue;
+            }
+            let drum = (host <= -100_000).then(|| (-100_000_i64 - i64::from(host)) as usize);
+            let address = HostedEffectAddress {
+                drum,
+                chain: chain as usize,
+                slot: slot as usize,
+            };
+            let state = crate::rack::read_document_rack(document, owner, host)?;
+            let child = state
+                .chains
+                .get(address.chain)
+                .and_then(|chain| chain.effects.get(address.slot))
+                .ok_or(NotaResult::InvalidArg)?;
+            if child.bypassed {
+                continue;
+            }
+            if ndms_racks::links::nested_sidechains(parent)
+                .map_err(|_| NotaResult::InvalidArg)?
+                .iter()
+                .any(|route| {
+                    route.host == host
+                        && route.chain == address.chain
+                        && route.slot == slot
+                        && route.source.is_some()
+                })
+            {
+                return Err(NotaResult::InvalidArg);
+            }
+            if child.kind != -1 || child.plugin_id != STOCK_ID || effects.len() >= MAX_NODES {
+                return Err(NotaResult::InvalidArg);
+            }
+            let plugin =
+                self.open_stock_rack(rate, child.payload.bytes().ok_or(NotaResult::InvalidArg)?)?;
+            effects.push(
+                PreparedOfflineRackEffect::new(node, rack_slot, address, plugin)
+                    .map_err(|_| NotaResult::InvalidArg)?,
+            );
+        }
+        Ok(effects)
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -240,6 +561,7 @@ impl Runtime {
             sample_rate,
             name,
             editor_open: false,
+            editor_keys: EditorLease::default(),
             pending_state: None,
         };
         if !self
@@ -258,13 +580,24 @@ impl Runtime {
         let before = self.nodes.len();
         self.nodes.retain(|key, _| current.contains(key));
         let mut changed = before - self.nodes.len();
+        let mut claims = None;
         for node in self.nodes.values_mut() {
             if !node.worker.check() && !matches!(node.state, State::Failed { .. }) {
-                node.state = State::Failed {
-                    reason: 6,
-                    detail: "approved host executable changed".into(),
-                };
+                node.editor_fault(PluginError::InvalidRequest(
+                    "approved host executable changed",
+                ));
                 changed += 1;
+                continue;
+            }
+            if node.editor_open {
+                let claims = claims.get_or_insert_with(plugin_editor::claims);
+                match node.service_editor(claims) {
+                    Ok(editor_changed) => changed += usize::from(editor_changed),
+                    Err(error) => {
+                        node.editor_fault(error);
+                        changed += 1;
+                    }
+                }
                 continue;
             }
             let State::Loading { receiver, .. } = &node.state else {
@@ -367,7 +700,13 @@ impl Runtime {
             .filter(|(id, _, _)| self.nodes.contains_key(id))
             .copied()
             .collect::<Vec<_>>();
-        if managed.is_empty() {
+        let has_rack = self.worker.is_some() && rack_keys(routing, tracks).next().is_some();
+        let has_instruments = self.rack_instrument.id().is_some_and(|id| {
+            instrument_rack_keys(routing, tracks, &id.to_string())
+                .next()
+                .is_some()
+        });
+        if managed.is_empty() && !has_rack && !has_instruments {
             self.invalidate();
             return Ok(None);
         }
@@ -401,10 +740,9 @@ impl Runtime {
                     .map_err(|_| NotaResult::Unknown)?;
                 host.restore_state(&state)
                     .map_err(|_| NotaResult::Unknown)?;
-                host.set_automatic_sleep(
-                    !instance.editor_open && !self.sleep.get(&id).copied().unwrap_or(false),
-                )
-                .map_err(|_| NotaResult::Unknown)?;
+                host.set_automatic_sleep(!self.sleep.get(&id).copied().unwrap_or(false))
+                    .and_then(|()| host.set_editor_hold(instance.editor_open))
+                    .map_err(|_| NotaResult::Unknown)?;
                 inserts.push(
                     PreparedOfflineHostedInsert::new(node, index, host)
                         .map_err(|_| NotaResult::InvalidArg)?,
@@ -413,9 +751,23 @@ impl Runtime {
             let document = document
                 .with_manifest(manifest)
                 .map_err(|_| NotaResult::InvalidArg)?;
-            let renderer =
-                HostedOfflineRenderer::prepare_with_custom(&document, rate, inserts, custom)
-                    .map_err(|_| NotaResult::InvalidArg)?;
+            let rack_effects = if has_rack {
+                self.prepare_rack_effects(&document, rate, rack_keys(routing, tracks))?
+            } else {
+                Vec::new()
+            };
+            let rack_instruments =
+                self.prepare_rack_instruments(&document, rate, routing, tracks)?;
+            let renderer = HostedOfflineRenderer::prepare_with_rack_plugins(
+                &document,
+                rate,
+                inserts,
+                rack_effects,
+                rack_instruments,
+                custom,
+                StreamingPolicy::Memory,
+            )
+            .map_err(|_| NotaResult::InvalidArg)?;
             self.offline = Some(Offline {
                 renderer,
                 revision,
@@ -556,6 +908,7 @@ pub(super) fn approved_stock_insert(
                 sample_rate: rate,
                 name: entry.name.clone(),
                 editor_open: false,
+                editor_keys: EditorLease::default(),
                 pending_state: None,
             },
         );
@@ -574,13 +927,22 @@ pub unsafe extern "C" fn ndms_pluginhost_allow_stock_au(
     worker: *const c_char,
 ) -> NotaResult {
     change(handle, |engine| {
-        if worker.is_null() || engine.runtime.running() || engine.hosted.has_nodes() {
+        if worker.is_null()
+            || engine.runtime.running()
+            || engine.hosted.has_nodes()
+            || engine.hosted_nodes_active()
+        {
             return Err(NotaResult::InvalidArg);
         }
         let worker = unsafe { CStr::from_ptr(worker) }
             .to_str()
             .map_err(|_| NotaResult::InvalidArg)?;
-        engine.hosted.worker = Some(TrustedWorker::new(Path::new(worker))?);
+        let worker = TrustedWorker::new(Path::new(worker))?;
+        let approval = Arc::new(());
+        let mut diagnostic = DIAGNOSTIC_WORKER.lock().map_err(|_| NotaResult::Unknown)?;
+        *diagnostic = Some((Arc::downgrade(&approval), worker.clone()));
+        engine.hosted.diagnostic_approval = Some(approval);
+        engine.hosted.worker = Some(worker);
         Ok(())
     })
 }
@@ -723,11 +1085,9 @@ pub extern "C" fn nota_plugin_open_editor(
 ) -> NotaResult {
     change(handle, |engine| {
         let id = device_id(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
-        engine
-            .hosted
-            .node(id)
-            .ok_or(NotaResult::InvalidArg)?
-            .open_editor()
+        let host = engine.hosted.node(id).ok_or(NotaResult::InvalidArg)?;
+        host.service_editor(&plugin_editor::claims())
+            .and_then(|_| host.open_editor())
             .map_err(|_| NotaResult::Unknown)?;
         engine
             .hosted
@@ -748,18 +1108,12 @@ pub extern "C" fn nota_plugin_close_editor(
 ) -> NotaResult {
     change(handle, |engine| {
         let id = device_id(engine, track, slot).ok_or(NotaResult::InvalidArg)?;
-        engine
-            .hosted
-            .node(id)
-            .ok_or(NotaResult::InvalidArg)?
-            .close_editor()
-            .map_err(|_| NotaResult::Unknown)?;
-        engine
-            .hosted
-            .nodes
-            .get_mut(&id)
-            .expect("managed editor")
-            .editor_open = false;
+        let host = engine.hosted.node(id).ok_or(NotaResult::InvalidArg)?;
+        host.close_editor().map_err(|_| NotaResult::Unknown)?;
+        let node = engine.hosted.nodes.get_mut(&id).expect("managed editor");
+        if let Err(error) = node.service_editor(&plugin_editor::claims()) {
+            node.editor_fault(error);
+        }
         engine.hosted.invalidate();
         Ok(())
     })
@@ -775,14 +1129,21 @@ pub extern "C" fn nota_plugin_editor_is_open(
         let Some(id) = device_id(engine, track, slot) else {
             return 0;
         };
-        let visible = engine
-            .hosted
-            .node(id)
-            .is_some_and(|host| host.editor_status().is_ok_and(|editor| editor.is_some()));
-        if let Some(node) = engine.hosted.nodes.get_mut(&id)
-            && node.editor_open != visible
-        {
-            node.editor_open = visible;
+        let Some(node) = engine.hosted.nodes.get_mut(&id) else {
+            return 0;
+        };
+        if !node.editor_open {
+            return 0;
+        }
+        let changed = match node.service_editor(&plugin_editor::claims()) {
+            Ok(changed) => changed,
+            Err(error) => {
+                node.editor_fault(error);
+                true
+            }
+        };
+        let visible = node.editor_open;
+        if changed {
             engine.hosted.invalidate();
         }
         i32::from(visible)

@@ -155,7 +155,11 @@ impl Processor for AutoPan {
         ]);
     }
 
-    fn device_text(&self, id: i32) -> Option<String> {
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
         match id {
             0 => {
                 let p = self.params;
@@ -182,9 +186,16 @@ impl Processor for AutoPan {
                     p[5] * 100.0
                 ))
             }
-            1 if self.meter.is_some() => {
-                let mut scope = [0.0; 32];
-                self.observed_scope(&mut scope);
+            1 => {
+                let scope = if observer.is_some() {
+                    crate::device_text::scope::<32>(observer)?
+                } else if self.meter.is_some() {
+                    let mut scope = [0.0; 32];
+                    self.observed_scope(&mut scope);
+                    scope
+                } else {
+                    return None;
+                };
                 let level = |value: f32| {
                     if value <= -119.0 {
                         "-inf".into()

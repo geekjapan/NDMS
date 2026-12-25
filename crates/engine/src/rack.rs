@@ -20,7 +20,7 @@ pub(crate) enum TrackInstrument {
     Leaf(Instrument),
     Rack(Box<InstrumentRack>, MeterMap),
     Custom(Box<CustomDevice>),
-    ExternalMidi,
+    ExternalMidi(Option<Box<dyn crate::ExternalMidiOutput>>),
     #[cfg(unix)]
     Hosted(Box<crate::hosted::HostedProcessor>),
 }
@@ -33,11 +33,11 @@ impl TrackInstrument {
         tempo: &TempoMap,
         location: &str,
         custom: &CustomPrograms,
-        track_index: usize,
+        (track_index, hosted): (usize, ndms_racks::RackHosts),
     ) -> Result<Self, RenderError> {
         let instrument = &track["instrument"];
         if instrument["kind"].as_i64() == Some(19) {
-            return Ok(Self::ExternalMidi);
+            return Ok(Self::ExternalMidi(None));
         }
         if instrument["kind"].as_i64() == Some(20) {
             if instrument["bypassed"].as_bool() == Some(true)
@@ -67,13 +67,16 @@ impl TrackInstrument {
             return prepare_leaf(doc, track, rate, location);
         }
         let state = load(doc, instrument, kind, location)?;
-        let rack = InstrumentRack::prepare_for_track(
+        let rack = InstrumentRack::prepare_with_hosted(
             doc,
             &state,
-            rate,
-            MIX_FRAMES,
+            ndms_effects::PrepareSpec {
+                sample_rate: rate,
+                max_block: MIX_FRAMES,
+            },
             tempo,
             Some(track_index),
+            hosted,
         )
         .map_err(|source| error(location, source))?;
         Ok(Self::Rack(
@@ -217,7 +220,7 @@ impl TrackInstrument {
 
     pub(crate) fn latency_frames(&self) -> usize {
         match self {
-            Self::Leaf(_) | Self::ExternalMidi => 0,
+            Self::Leaf(_) | Self::ExternalMidi(_) => 0,
             #[cfg(unix)]
             Self::Hosted(hosted) => hosted.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
@@ -228,7 +231,7 @@ impl TrackInstrument {
     pub(crate) fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
         match self {
             Self::Leaf(leaf) => Some(leaf.tail_frames()),
-            Self::ExternalMidi => Some(0),
+            Self::ExternalMidi(_) => Some(0),
             #[cfg(unix)]
             Self::Hosted(_) => Some(0),
             Self::Custom(custom) => Some(custom.tail_frames()),
@@ -244,7 +247,11 @@ impl TrackInstrument {
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Leaf(leaf) => leaf.reset(),
-            Self::ExternalMidi => {}
+            Self::ExternalMidi(destination) => {
+                if let Some(destination) = destination {
+                    destination.flush();
+                }
+            }
             #[cfg(unix)]
             Self::Hosted(hosted) => hosted.reset(),
             Self::Custom(custom) => custom.reset(),
@@ -262,7 +269,12 @@ impl TrackInstrument {
         bpm: f64,
     ) {
         match self {
-            Self::ExternalMidi => frames.fill([0.0; 2]),
+            Self::ExternalMidi(destination) => {
+                if let Some(destination) = destination {
+                    destination.submit(events, rate);
+                }
+                frames.fill([0.0; 2]);
+            }
             #[cfg(unix)]
             Self::Hosted(hosted) => hosted.process(frames, start, events),
             Self::Leaf(leaf) => {
@@ -521,7 +533,11 @@ impl TrackMidi {
         &mut self,
         timeline: &MidiTimeline,
         (start, beat, bpm): (u64, f64, f64),
-        frames: u32,
+        (frames, track, activity): (
+            u32,
+            usize,
+            Option<crate::routing_activity::ActivityBlock<'_>>,
+        ),
         input: &[MidiEvent],
         output: &mut Vec<MidiEvent>,
         intermediate: &mut Vec<MidiEvent>,
@@ -540,13 +556,18 @@ impl TrackMidi {
             let duration = |note| timeline.arrangement_note_length_beats(note);
             let emit = |event| overflow |= !push_bounded(output, event);
             let valid = match stage {
-                MidiStage::Leaf(_, chain) => chain.process_limited_checked(
+                MidiStage::Leaf(first, chain) => chain.process_limited_observed(
                     start,
                     frames,
                     source,
                     MAX_BLOCK_NOTES,
                     duration,
                     emit,
+                    |slot| {
+                        if let Some(activity) = activity {
+                            activity.midi_effect(track, *first + slot);
+                        }
+                    },
                 ),
                 MidiStage::Custom(custom) => {
                     let _ = custom.process_midi(
@@ -573,6 +594,11 @@ impl TrackMidi {
             };
             if !valid || overflow {
                 return false;
+            }
+            if let (Some(activity), MidiStage::Rack(slot, _)) = (activity, stage)
+                && output.iter().any(crate::instrument::is_activity_event)
+            {
+                activity.midi_effect(track, *slot);
             }
         }
         true

@@ -25,6 +25,12 @@ pub use playback::{
 };
 
 #[doc(hidden)]
+mod editor_keys;
+pub use editor_keys::{EditorKeyEvent, EditorKeyRouter, MAX_EDITOR_KEYS, editor_key_token};
+#[cfg(unix)]
+mod processing_observer;
+#[cfg(unix)]
+pub use processing_observer::ProcessingObserver;
 pub mod wire;
 
 pub const BLOCK_FRAMES: usize = 64;
@@ -152,6 +158,23 @@ pub struct PluginInfo {
 pub struct EditorInfo {
     pub worker_pid: u32,
     pub window_number: i64,
+    /// Logical size of the content view in points.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// Whether the current native responder accepts text input.
+    #[serde(default)]
+    pub text_input: bool,
+}
+
+/// Observable state of a backend implementing the hosted sleep policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessingStatus {
+    pub automatic: bool,
+    pub held_by_editor: bool,
+    pub idle: bool,
+    pub native_blocks: u64,
 }
 
 /// Finest parameter change timing that the native effect has verified.

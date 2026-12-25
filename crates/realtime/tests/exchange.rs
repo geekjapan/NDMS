@@ -172,6 +172,7 @@ fn scene_meter_and_stop_receipts_follow_the_callback_boundary() {
             scene: 0,
             frame: 240,
             started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         })
     );
 
@@ -191,7 +192,8 @@ fn scene_meter_and_stop_receipts_follow_the_callback_boundary() {
             track: 1,
             scene: 1,
             frame: 480,
-            started: true
+            started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         })
     );
 
@@ -215,7 +217,8 @@ fn scene_meter_and_stop_receipts_follow_the_callback_boundary() {
             track: 0,
             scene: 0,
             frame: 720,
-            started: false
+            started: false,
+            capture: None,
         })
     );
     assert_eq!(control.snapshot().session_meter, meter);
@@ -247,7 +250,8 @@ fn scene_meter_and_stop_receipts_follow_the_callback_boundary() {
             track: 1,
             scene: 1,
             frame: 960,
-            started: false
+            started: false,
+            capture: None,
         })
     );
     assert_eq!(control.snapshot().session_meter, meter);
@@ -324,6 +328,7 @@ fn session_receipts_and_transitions_report_actual_callback_state() {
             scene: 1,
             frame: 240,
             started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         })
     );
     assert!(block[176..].iter().flatten().any(|sample| *sample != 0.0));
@@ -343,6 +348,7 @@ fn session_receipts_and_transitions_report_actual_callback_state() {
             scene: 1,
             frame: 257,
             started: false,
+            capture: None,
         })
     );
     assert_eq!(control.snapshot().active_scene, None);
@@ -425,6 +431,7 @@ fn return_track_at_dispatch_emits_only_its_transition_and_respects_stamps() {
                 scene: 0,
                 frame: 0,
                 started: true,
+                capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
             })
         );
     }
@@ -449,6 +456,7 @@ fn return_track_at_dispatch_emits_only_its_transition_and_respects_stamps() {
             scene: 0,
             frame: 64,
             started: false,
+            capture: None,
         })
     );
     audio.process(&mut [[0.0; 2]; 1]);
@@ -539,6 +547,7 @@ fn slot_release_and_stop_reach_their_acknowledged_frames() {
             scene: 1,
             frame: 240,
             started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         })
     );
 
@@ -564,6 +573,7 @@ fn slot_release_and_stop_reach_their_acknowledged_frames() {
             scene: 1,
             frame: 480,
             started: false,
+            capture: None,
         })
     );
 
@@ -584,6 +594,7 @@ fn slot_release_and_stop_reach_their_acknowledged_frames() {
             scene: 0,
             frame: 720,
             started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         })
     );
 
@@ -605,6 +616,7 @@ fn slot_release_and_stop_reach_their_acknowledged_frames() {
             scene: 0,
             frame: 960,
             started: false,
+            capture: None,
         })
     );
     assert!(control.poll_session_event().is_none());
@@ -652,6 +664,7 @@ fn audio_slot_capability_and_pcm_follow_the_active_graph_stamp() {
             scene: 0,
             frame: 0,
             started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         })
     );
     let exchange = control.poll_session_event().unwrap();
@@ -1177,4 +1190,54 @@ fn session_readiness_survives_snapshot_publication_and_closing() {
         control.snapshot().scene_readiness,
         Err(SceneError::Unavailable)
     );
+}
+
+#[test]
+fn capture_active_slots_snapshots_at_dispatch_and_rejects_stale_requests() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    control.play();
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    audio.process(&mut [[0.0; 2]; 240]);
+    assert!(control.poll_session_receipt().is_some());
+    assert!(control.poll_session_event().is_some());
+
+    let request = control.capture_active_slots(FIRST).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 32])),
+        (0, 0)
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, request);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::ActiveSlotsCaptured { frame: 240 }
+    );
+    let event = control.poll_session_event().unwrap();
+    let SessionEventKind::Transition(transition) = event.kind else {
+        panic!("missing active slot state: {event:?}");
+    };
+    assert_eq!(
+        (transition.track, transition.scene, transition.frame),
+        (0, 0, 240)
+    );
+    let capture = transition.capture.unwrap();
+    assert!((capture.phase() - 0.01).abs() < 1e-9);
+    assert_eq!(capture.gain(), 1.0);
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::ActiveSlotSnapshot { frame: 240 }
+    );
+
+    let stale = control.capture_active_slots(FIRST).unwrap();
+    control.seek(0);
+    audio.process(&mut [[0.0; 2]; 32]);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, stale);
+    assert_eq!(receipt.outcome, SessionOutcome::Superseded);
+    while let Some(event) = control.poll_session_event() {
+        assert!(!matches!(
+            event.kind,
+            SessionEventKind::ActiveSlotSnapshot { .. }
+        ));
+    }
 }

@@ -14,8 +14,8 @@ use std::{
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{
-    ApprovedBinary, AudioBlock, BLOCK_FRAMES, EditorInfo, MidiEvent, ParameterEvent, PluginError,
-    PluginHost, PluginId, PluginInfo, PluginState,
+    ApprovedBinary, AudioBlock, BLOCK_FRAMES, EditorInfo, EditorKeyEvent, MidiEvent,
+    ParameterEvent, PluginError, PluginHost, PluginId, PluginInfo, PluginState,
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 
@@ -36,6 +36,7 @@ pub struct PlaybackConfig {
 pub enum PluginCommand {
     OpenEditor,
     EditorStatus,
+    ServiceEditor { claimed: Vec<i32> },
     CloseEditor,
     SaveState,
     RestoreState(PluginState),
@@ -47,6 +48,10 @@ pub enum PluginCommand {
 pub enum PluginEvent {
     Ready(PluginInfo),
     EditorChanged(Option<EditorInfo>),
+    EditorKeys {
+        window: Option<EditorInfo>,
+        events: Vec<EditorKeyEvent>,
+    },
     StateSaved(PluginState),
     StateRestored,
     ParameterSet,
@@ -473,6 +478,10 @@ fn handle_command(
     Ok(match command {
         PluginCommand::OpenEditor => (PluginEvent::EditorChanged(Some(host.open_editor()?)), false),
         PluginCommand::EditorStatus => (PluginEvent::EditorChanged(host.editor_status()?), false),
+        PluginCommand::ServiceEditor { claimed } => {
+            let (window, events) = host.service_editor(&claimed)?;
+            (PluginEvent::EditorKeys { window, events }, false)
+        }
         PluginCommand::CloseEditor => {
             host.close_editor()?;
             (PluginEvent::EditorChanged(None), false)

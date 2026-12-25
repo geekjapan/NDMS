@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Session performance span behavior follows Nota ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use serde_json::{Value, json};
+
+use crate::RecordingError;
+
+const EPS: f64 = 1e-9;
+const MAX_REPETITIONS: usize = 65_536;
+
+#[derive(Clone, Copy)]
+pub struct SessionSpan {
+    pub start_beat: f64,
+    pub end_beat: f64,
+    pub phase: f64,
+    pub gain: f32,
+}
+
+pub fn repetitions(
+    span: SessionSpan,
+    length: f64,
+    loops: bool,
+) -> Result<Vec<f64>, RecordingError> {
+    if !(length.is_finite() && length > EPS && span.phase.is_finite()) {
+        return Err(RecordingError::Data("Session slot"));
+    }
+    let origin = span.start_beat - span.phase;
+    if !loops {
+        return Ok(if span.phase < length - EPS {
+            vec![origin]
+        } else {
+            Vec::new()
+        });
+    }
+    let first = (span.phase / length + EPS).floor().max(0.0);
+    let mut repeats = Vec::new();
+    for repeat in 0..MAX_REPETITIONS {
+        let at = origin + (first + repeat as f64) * length;
+        if at >= span.end_beat - EPS {
+            return Ok(repeats);
+        }
+        repeats.push(at);
+    }
+    Err(RecordingError::TakeSize)
+}
+
+pub fn unroll_midi(
+    slot: &Value,
+    span: SessionSpan,
+    length: f64,
+    loops: bool,
+) -> Result<Value, RecordingError> {
+    let SessionSpan {
+        start_beat: start,
+        end_beat: end,
+        phase,
+        gain,
+    } = span;
+    let repeats = repetitions(span, length, loops)?;
+    let mut notes = Vec::new();
+    let previous = repeats
+        .first()
+        .copied()
+        .filter(|_| loops)
+        .map(|beat| beat - length);
+    for at in previous.into_iter().chain(repeats.iter().copied()) {
+        if at < start - phase - EPS {
+            continue;
+        }
+        for note in slot["notes"].as_array().into_iter().flatten() {
+            let local = note["start"].as_f64().unwrap_or(0.0);
+            if !(0.0..length).contains(&local) {
+                continue;
+            }
+            let on = at + local;
+            let off = on + note["length"].as_f64().unwrap_or(0.0);
+            let begin = on.max(start);
+            let finish = off.min(end);
+            if finish - begin <= EPS {
+                continue;
+            }
+            let mut note = note.clone();
+            note["start"] = json!(begin - start);
+            note["length"] = json!(finish - begin);
+            if begin > on + EPS {
+                rebase_expression(&mut note, begin - on);
+            }
+            note["velocity"] =
+                json!((note["velocity"].as_f64().unwrap_or(1.0) * f64::from(gain)).clamp(0.0, 1.0));
+            notes.push(note);
+        }
+    }
+    notes.sort_by(|a, b| {
+        a["start"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&b["start"].as_f64().unwrap_or(0.0))
+    });
+    let mut events = Vec::new();
+    for at in &repeats {
+        for event in slot["events"].as_array().into_iter().flatten() {
+            let local = event["beat"].as_f64().unwrap_or(0.0);
+            let beat = at + local;
+            if (0.0..length).contains(&local) && (start..end).contains(&beat) {
+                let mut event = event.clone();
+                event["beat"] = json!(beat - start);
+                events.push(event);
+            }
+        }
+    }
+    let controllers = slot["controllers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|run| tile_controller(run, &repeats, start, end, length))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut projected = json!({
+        "startBeat":start, "lengthBeats":end - start, "active":true,
+        "notes":notes, "events":events, "controllers":controllers,
+    });
+    if let Some(name) = slot["name"].as_str() {
+        projected["name"] = json!(name);
+    }
+    Ok(projected)
+}
+
+fn tile_controller(
+    run: &Value,
+    repeats: &[f64],
+    start: f64,
+    end: f64,
+    length: f64,
+) -> Result<Value, RecordingError> {
+    const NUDGE: f64 = 1e-6;
+    let mut output = run.clone();
+    let switching = matches!(run["ctl"].as_u64(), Some(64..=69));
+    let (mut beats, mut values, mut curves) = (Vec::new(), Vec::new(), Vec::new());
+    for &at in repeats {
+        let from = at.max(start);
+        let to = (at + length).min(end);
+        if to - from <= EPS {
+            continue;
+        }
+        let section = crate::slice_controller(run, from - at, to - at)?;
+        let points = section
+            .as_ref()
+            .and_then(|section| section["beats"].as_array());
+        if switching
+            && points
+                .and_then(|points| points.first())
+                .and_then(Value::as_f64)
+                != Some(0.0)
+        {
+            beats.push(json!(from - start));
+            values.push(json!(0.0));
+            curves.push(json!(0.0));
+        }
+        let (Some(section), Some(points)) = (section.as_ref(), points) else {
+            continue;
+        };
+        for (index, point) in points.iter().enumerate() {
+            let mut local = point.as_f64().ok_or(RecordingError::Data("Session slot"))?;
+            if !switching && index + 1 == points.len() && to < end - EPS {
+                local -= NUDGE.min((to - from) * 0.5);
+            }
+            beats.push(json!(from - start + local));
+            values.push(section["values"][index].clone());
+            curves.push(section["curves"][index].clone());
+        }
+    }
+    output["beats"] = json!(beats);
+    output["values"] = json!(values);
+    output["curves"] = json!(curves);
+    Ok(output)
+}
+
+pub const EXPRESSION_FIELDS: [&str; 10] = [
+    "bend",
+    "pressure",
+    "slide",
+    "",
+    "bendRoute",
+    "liltVibrato",
+    "liltExpression",
+    "liltRelease",
+    "liltDrift",
+    "liltSettings",
+];
+
+fn rebase_expression(note: &mut Value, offset: f64) {
+    let Some(expression) = note["mpe"].as_object_mut() else {
+        return;
+    };
+    for (dimension, field) in EXPRESSION_FIELDS.into_iter().enumerate() {
+        if matches!(dimension, 3 | 4 | 9) {
+            continue; // Reserved dimension, channel routing, and note settings.
+        }
+        let Some(values) = expression.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let points = flat_points(values).collect::<Vec<_>>();
+        let Some(&(first_beat, first_value)) = points.first() else {
+            continue;
+        };
+        let right = points.partition_point(|(beat, _)| *beat <= offset);
+        let value = match (
+            right.checked_sub(1).and_then(|i| points.get(i)),
+            points.get(right),
+        ) {
+            (Some(&(a, x)), Some(&(b, y))) if offset > first_beat => {
+                x + (y - x) * (offset - a) / (b - a)
+            }
+            (Some(&(_, value)), None) => value,
+            _ => first_value,
+        };
+        *values = [json!(0.0), json!(value)]
+            .into_iter()
+            .chain(
+                points
+                    .into_iter()
+                    .filter(|&(beat, _)| beat > offset + 1e-9)
+                    .flat_map(|(beat, value)| [json!(beat - offset), json!(value)]),
+            )
+            .collect();
+    }
+    note.as_object_mut()
+        .expect("note object")
+        .remove("ndmsAbiExprId");
+}
+
+fn flat_points(values: &[Value]) -> impl Iterator<Item = (f64, f64)> + '_ {
+    values
+        .chunks_exact(2)
+        .filter_map(|pair| Some((pair[0].as_f64()?, pair[1].as_f64()?)))
+}

@@ -134,6 +134,11 @@ fn submit(
     }
     if !events.is_empty() {
         engine.route_live_midi(&events)?;
+        if let Event::Control(kind) | Event::AddressedControl(kind) = event {
+            for &id in &selected {
+                crate::recording::record_control(engine, id, channel, kind)?;
+            }
+        }
     }
     if let Event::Note {
         pitch,

@@ -32,6 +32,11 @@ pub(crate) use midir_backend::enumerate;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use midir_backend::{MidiInput, MidiOutput, midi_host_delta_frames, midi_host_time};
 
+/// List MIDI input and output ports without opening a connection.
+pub fn inventory() -> Result<MidiInventory, IoError> {
+    enumerate()
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub(crate) fn enumerate() -> Result<MidiInventory, IoError> {
     Ok(MidiInventory {

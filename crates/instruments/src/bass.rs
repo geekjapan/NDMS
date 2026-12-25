@@ -279,19 +279,19 @@ impl VoiceEngine for Bass {
             | MidiEventKind::ControlChange {
                 controller: 120 | 123,
                 ..
-            } => {
-                self.voices.fill(Voice::default());
-                self.held = Held::default();
-                self.sustain = Sustain::default();
-            }
+            } => self.release_for_playback_seek(),
             _ => {}
         }
     }
 
-    fn reset(&mut self) {
+    fn release_for_playback_seek(&mut self) {
         self.voices.fill(Voice::default());
         self.held = Held::default();
         self.sustain = Sustain::default();
+    }
+
+    fn reset(&mut self) {
+        self.release_for_playback_seek();
         self.last_pitch = 0.0;
         self.mod_wheel = self.parameters[Param::ModWheel as usize];
         self.lfo_phase = 0.0;

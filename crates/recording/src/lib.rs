@@ -3,6 +3,7 @@
 
 mod capture;
 mod controllers;
+mod performance;
 mod project;
 mod spool;
 mod stream;
@@ -11,6 +12,8 @@ pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, SessionInput,
     monitor_pair, open,
 };
+pub use controllers::{controller_value_at, replace_controller, slice_controller};
+pub use performance::{EXPRESSION_FIELDS, SessionSpan, repetitions, unroll_midi};
 pub use project::select_saved_audio_take;
 pub use spool::{AudioTake, Recording, Take, recover};
 

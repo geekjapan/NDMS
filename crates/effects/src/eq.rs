@@ -422,6 +422,99 @@ impl Eq {
 }
 
 impl Processor for Eq {
+    fn device_text(&self, id: i32) -> Option<String> {
+        use crate::device_text::{EQ_BAND_CHANNELS, EQ_BAND_TYPES};
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let phase = ["zero latency", "natural phase", "linear phase"][p[PHASE].round() as usize];
+        let bands = p[..40].as_chunks::<5>().0;
+        let count = bands.iter().filter(|band| band[0] > 0.5).count();
+        let mut text = format!("{count} bands on - scale {:.0} % - {phase}", p[SCALE]);
+        for (index, &[on, kind, hz, gain, q]) in bands.iter().enumerate() {
+            if on <= 0.5 {
+                continue;
+            }
+            let kind_number = kind.round() as usize;
+            let name = EQ_BAND_TYPES[kind_number];
+            let _ = write!(text, " | B{} {name} {hz:.0} Hz", index + 1);
+            if Shape::from_parameter(kind).uses_gain() {
+                let _ = write!(text, " {gain:+.1} dB");
+            }
+            let _ = write!(text, " Q {q:.2}");
+            let slope = p[40 + index].round() as usize;
+            if slope == 8 {
+                text.push_str(" Brickwall");
+            } else if matches!(kind_number, 0 | 5) || slope != 0 {
+                let _ = write!(text, " {} dB/oct", 6 * filter::ORDERS[slope]);
+            }
+            text.push_str(EQ_BAND_CHANNELS[p[48 + index].round() as usize]);
+        }
+        let analyzer = ["pre", "post", "off"][p[59].round() as usize];
+        let auto_gain = if p[AUTO_GAIN] >= 0.5 {
+            " + auto gain"
+        } else {
+            ""
+        };
+        let _ = write!(
+            text,
+            " | output {:+.1} dB{auto_gain} | analyzer {analyzer}",
+            p[OUTPUT]
+        );
+        if let Some(mut bytes) = self
+            .annotations
+            .as_deref()
+            .and_then(|bytes| bytes.strip_prefix(b"NEQ1"))
+        {
+            for band in 1..=BANDS {
+                let mut complete = [""; 2];
+                for slot in &mut complete {
+                    let (length, rest) = bytes.split_first_chunk::<2>()?;
+                    let (value, rest) =
+                        rest.split_at_checked(u16::from_le_bytes(*length) as usize)?;
+                    *slot = std::str::from_utf8(value).ok()?;
+                    bytes = rest;
+                }
+                if complete != [""; 2] {
+                    let _ = write!(text, " | B{band}");
+                    for (name, value) in ["label", "note"].into_iter().zip(complete) {
+                        if !value.is_empty() {
+                            let _ = write!(text, " {name} \"{value}\"");
+                        }
+                    }
+                }
+            }
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{level, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<16>(observer)?;
+        let off = if self.params[AUTO_GAIN] >= 0.5 {
+            ""
+        } else {
+            " (off)"
+        };
+        Some(format!(
+            "in {} dBFS - out {} dBFS - auto gain {:+.1} dB{off} - latency {} smp - CPU {:.2} %",
+            level(sc[0]),
+            level(sc[1]),
+            sc[2],
+            sc[6] as i32,
+            sc[4] * 100.0
+        ))
+    }
+
     fn save_state(&self) -> Option<Vec<u8>> {
         self.annotations.as_deref().map(<[u8]>::to_vec)
     }

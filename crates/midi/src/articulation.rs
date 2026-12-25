@@ -7,7 +7,9 @@ use std::{
     ops::Range,
 };
 
-use crate::{MidiError, MidiEvent, MidiEventKind, Scheduled};
+use crate::{ArticulationAction, MidiError, MidiEvent, MidiEventKind, Scheduled};
+
+const PENDING_SWITCHES_PER_TRACK: usize = 256;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
@@ -34,6 +36,9 @@ pub(crate) struct State {
     held: HashMap<Key, Held>,
     momentary: HashSet<(Key, u64)>,
     pending: BinaryHeap<Reverse<(u64, usize, Key)>>,
+    pending_count: Vec<usize>,
+    enabled: Vec<bool>,
+    flush: Vec<bool>,
     serial: usize,
     releases: Vec<Scheduled>,
     limit: usize,
@@ -47,6 +52,9 @@ impl State {
             held: HashMap::new(),
             momentary: HashSet::new(),
             pending: BinaryHeap::new(),
+            pending_count: vec![0; tracks],
+            enabled: vec![true; tracks],
+            flush: vec![false; tracks],
             serial: 0,
             releases: Vec::new(),
             limit,
@@ -66,7 +74,16 @@ impl State {
         self.held.clear();
         self.momentary.clear();
         self.pending.clear();
+        self.pending_count.fill(0);
+        self.flush.fill(false);
         self.releases.clear();
+    }
+
+    pub fn set_enabled(&mut self, track: usize, enabled: bool) {
+        if let Some(previous) = self.enabled.get_mut(track) {
+            self.flush[track] |= *previous && !enabled;
+            *previous = enabled;
+        }
     }
 
     pub fn has_holds(&self) -> bool {
@@ -92,11 +109,12 @@ impl State {
                     continue;
                 }
             } else {
-                if self.pending.len() == self.limit {
+                if self.pending.len() == self.limit
+                    || self.pending_count[key.track] == PENDING_SWITCHES_PER_TRACK
+                {
                     return Err(MidiError::Density);
                 }
-                self.pending.push(Reverse((owner.end, self.serial, key)));
-                self.serial = self.serial.wrapping_add(1);
+                self.enqueue(owner.end, key);
             }
             count += 1;
         }
@@ -111,18 +129,60 @@ impl State {
         entries: &mut Vec<Scheduled>,
         window: Range<u64>,
     ) -> Result<(), MidiError> {
+        self.filter_with_capacity(entries, window, self.limit)
+    }
+
+    fn filter_with_capacity(
+        &mut self,
+        entries: &mut Vec<Scheduled>,
+        window: Range<u64>,
+        capacity: usize,
+    ) -> Result<(), MidiError> {
         self.releases.clear();
         self.overflow = false;
+        for track in 0..self.flush.len() {
+            if std::mem::take(&mut self.flush[track]) {
+                for channel in 0..16 {
+                    self.flush_channel(track, channel, window.start);
+                }
+            }
+        }
         let mut accept = false;
         let mut result = Ok(());
+        let critical = entries
+            .iter()
+            .filter(|entry| matches!(entry.articulation, Event::None | Event::MomentaryRelease))
+            .count();
+        let spare = capacity.checked_sub(critical).ok_or(MidiError::Density)?;
+        // Releases already due in this span reserve space before any new press.
+        let due = self
+            .pending
+            .iter()
+            .filter(|Reverse((frame, _, _))| *frame < window.end)
+            .count();
+        let available_actions = spare.saturating_sub(due + self.releases.len());
+        let mut actions = 0;
         // One trigger and its authored actions share a priority and stay in source order.
         entries.retain_mut(|entry| {
             if result.is_err() {
                 return false;
             }
-            self.release_due(entry.frame, window.start);
+            self.release_due(entry.frame, window.start, spare.saturating_sub(actions));
+            if !self.enabled[entry.event.track] && !matches!(entry.articulation, Event::None) {
+                return false;
+            }
+            let expendable = matches!(
+                entry.articulation,
+                Event::Action { .. } | Event::Trigger { .. }
+            );
+            if expendable && actions >= available_actions {
+                return false;
+            }
             match self.dispatch(entry, &mut accept) {
-                Ok(keep) => keep,
+                Ok(keep) => {
+                    actions += usize::from(keep && expendable);
+                    keep
+                }
                 Err(err) => {
                     result = Err(err);
                     false
@@ -130,8 +190,12 @@ impl State {
             }
         });
         result?;
-        self.release_due(window.end.saturating_sub(1), window.start);
-        if self.overflow || self.releases.len() + entries.len() > self.limit {
+        self.release_due(
+            window.end.saturating_sub(1),
+            window.start,
+            spare.saturating_sub(actions),
+        );
+        if self.overflow || self.releases.len() + entries.len() > capacity {
             return Err(MidiError::Density);
         }
         if !self.releases.is_empty() {
@@ -154,17 +218,24 @@ impl State {
                 Ok(*accept)
             }
             (Event::Action { .. }, _) if !*accept => Ok(false),
-            (Event::Action { hold }, MidiEventKind::NoteOn { pitch, note_id, .. }) => {
+            (
+                Event::Action { hold },
+                MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
+                    pitch, note_id, ..
+                }),
+            ) => {
                 let key = Key {
                     track: event.track,
                     channel: event.channel,
                     pitch: *pitch,
                 };
                 if (!self.held.contains_key(&key) && self.held.len() == self.limit)
-                    || (hold > 0 && self.pending.len() == self.limit)
+                    || (hold > 0
+                        && (self.pending.len() == self.limit
+                            || self.pending_count[key.track] == PENDING_SWITCHES_PER_TRACK))
                     || (hold == 0 && self.momentary.len() == self.limit)
                 {
-                    return Err(MidiError::Density);
+                    return Ok(false);
                 }
                 if hold == 0 && !self.momentary.insert((key, *note_id)) {
                     return Ok(false);
@@ -172,30 +243,31 @@ impl State {
                 let held = self.held.entry(key).or_insert_with(|| Held {
                     count: 0,
                     event: MidiEvent {
-                        kind: MidiEventKind::NoteOff {
+                        kind: MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
                             pitch: *pitch,
                             note_id: *note_id,
-                            velocity: 0,
-                        },
+                        }),
                         ..original
                     },
                 });
                 held.count += 1;
                 // A physical key has one release even when several notes pressed it.
-                if let MidiEventKind::NoteOff { note_id: first, .. } = held.event.kind {
+                if let MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
+                    note_id: first,
+                    ..
+                }) = held.event.kind
+                {
                     *note_id = first;
                 }
                 if hold > 0 {
-                    self.pending.push(Reverse((
-                        entry.frame.saturating_add(hold),
-                        self.serial,
-                        key,
-                    )));
-                    self.serial = self.serial.wrapping_add(1);
+                    self.enqueue(entry.frame.saturating_add(hold), key);
                 }
                 Ok(true)
             }
-            (Event::MomentaryRelease, MidiEventKind::NoteOff { pitch, note_id, .. }) => {
+            (
+                Event::MomentaryRelease,
+                MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, note_id }),
+            ) => {
                 let key = Key {
                     track: event.track,
                     channel: event.channel,
@@ -228,12 +300,22 @@ impl State {
         }
     }
 
-    fn release_due(&mut self, through: u64, start: u64) {
+    fn enqueue(&mut self, frame: u64, key: Key) {
+        self.pending.push(Reverse((frame, self.serial, key)));
+        self.pending_count[key.track] += 1;
+        self.serial = self.serial.wrapping_add(1);
+    }
+
+    fn release_due(&mut self, through: u64, start: u64, capacity: usize) {
         while let Some(Reverse((frame, _, key))) = self.pending.peek().copied() {
-            if frame > through {
+            if frame > through
+                || (self.releases.len() >= capacity
+                    && self.held.get(&key).is_some_and(|held| held.count == 1))
+            {
                 break;
             }
             self.pending.pop();
+            self.pending_count[key.track] -= 1;
             if let Some(event) = self.release(key) {
                 self.add_release(frame.max(start), event);
             }
@@ -256,7 +338,9 @@ impl State {
     fn flush_channel(&mut self, track: usize, channel: u8, frame: u64) {
         self.latch[track] = None;
         let matches = |key: Key| (key.track, key.channel) == (track, channel);
+        let before = self.pending.len();
         self.pending.retain(|Reverse((_, _, key))| !matches(*key));
+        self.pending_count[track] -= before - self.pending.len();
         self.momentary.retain(|(key, _)| !matches(*key));
         for pitch in 0..=127 {
             if let Some(held) = self.held.remove(&Key {
@@ -299,12 +383,21 @@ impl ChaseIndex {
         let mut pressed = HashMap::new();
         for entry in entries {
             let (pitch, note_id, on) = match (entry.articulation, entry.event.kind) {
-                (Event::Action { hold: 0 }, MidiEventKind::NoteOn { pitch, note_id, .. }) => {
-                    (pitch, note_id, true)
-                }
-                (Event::MomentaryRelease, MidiEventKind::NoteOff { pitch, note_id, .. }) => {
-                    (pitch, note_id, false)
-                }
+                (
+                    Event::Action { hold: 0 },
+                    MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
+                        pitch,
+                        note_id,
+                        ..
+                    }),
+                ) => (pitch, note_id, true),
+                (
+                    Event::MomentaryRelease,
+                    MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
+                        pitch,
+                        note_id,
+                    }),
+                ) => (pitch, note_id, false),
                 _ => continue,
             };
             let key = Key {
@@ -339,19 +432,17 @@ impl ChaseIndex {
                 self.latches[entry.event.track].push(i..i + 1 + actions);
             }
             let (pitch, off) = match entry.event.kind {
-                MidiEventKind::NoteOn { pitch, note_id, .. }
-                    if matches!(entry.articulation, Event::Action { .. }) =>
-                {
-                    (
-                        pitch,
-                        Some(MidiEventKind::NoteOff {
-                            pitch,
-                            note_id,
-                            velocity: 0,
-                        }),
-                    )
-                }
-                MidiEventKind::NoteOff { pitch, note_id, .. } if note_id >> 63 != 0 => {
+                MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
+                    pitch,
+                    note_id,
+                    ..
+                }) if matches!(entry.articulation, Event::Action { .. }) => (
+                    pitch,
+                    Some(MidiEventKind::ArticulationAction(
+                        ArticulationAction::KeyOff { pitch, note_id },
+                    )),
+                ),
+                MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, .. }) => {
                     (pitch, None)
                 }
                 _ => continue,
@@ -454,4 +545,62 @@ fn active_key(spans: &[KeySpan], frame: u64) -> Option<MidiEvent> {
     let index = spans.partition_point(|span| span.start < frame);
     let span = spans.get(index.checked_sub(1)?)?;
     (span.end >= frame).then_some(span.off)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_switch_queue_keeps_due_releases_that_do_not_fit() {
+        let mut state = State::new(1, 1024);
+        let mut entries = Vec::with_capacity(1024);
+        entries.push(Scheduled {
+            frame: 0,
+            event: MidiEvent {
+                frame_offset: 0,
+                track: 0,
+                channel: 0,
+                role: 0,
+                kind: MidiEventKind::Articulation { index: 1 },
+            },
+            order: 0,
+            articulation: Event::Trigger { momentary: false },
+        });
+        for i in 0..=PENDING_SWITCHES_PER_TRACK {
+            let kind = MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
+                note_id: i as u64,
+                pitch: (i % 128) as u8,
+                velocity: 100,
+            });
+            entries.push(Scheduled {
+                frame: 0,
+                event: MidiEvent {
+                    kind,
+                    frame_offset: 0,
+                    track: 0,
+                    channel: (i / 128) as u8,
+                    role: 0,
+                },
+                order: 1 + i,
+                articulation: Event::Action { hold: 960 },
+            });
+        }
+        state.filter(&mut entries, 0..1).unwrap();
+        assert_eq!(entries.len(), 1 + PENDING_SWITCHES_PER_TRACK);
+        assert_eq!(state.pending.len(), PENDING_SWITCHES_PER_TRACK);
+        assert_eq!(entries.last().unwrap().event.channel, 1);
+
+        entries.clear();
+        state.filter_with_capacity(&mut entries, 1..961, 1).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].frame, 960);
+        assert_eq!(state.pending.len(), PENDING_SWITCHES_PER_TRACK - 1);
+
+        entries.clear();
+        state.filter(&mut entries, 961..962).unwrap();
+        assert_eq!(entries.len(), PENDING_SWITCHES_PER_TRACK - 1);
+        assert!(entries.iter().all(|event| event.frame == 961));
+        assert!(!state.has_holds());
+    }
 }

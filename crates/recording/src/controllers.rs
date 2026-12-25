@@ -16,7 +16,8 @@ struct Point {
     curve: f64,
 }
 
-pub(crate) fn replace_controller(
+/// Splice time-ordered capture over an authored controller curve up to `stop`.
+pub fn replace_controller(
     run: &mut Value,
     number: u8,
     recorded: impl Iterator<Item = (f64, f64)>,
@@ -92,10 +93,62 @@ pub(crate) fn replace_controller(
         }
     }
     result.extend_from_slice(&original[end..]);
-    run["beats"] = json!(result.iter().map(|point| point.beat).collect::<Vec<_>>());
-    run["values"] = json!(result.iter().map(|point| point.value).collect::<Vec<_>>());
-    run["curves"] = json!(result.iter().map(|point| point.curve).collect::<Vec<_>>());
+    write_points(run, &result);
     Ok(())
+}
+
+/// Copy a controller interval, keeping the authored interpolation at each cut.
+pub fn slice_controller(run: &Value, from: f64, to: f64) -> Result<Option<Value>, RecordingError> {
+    if !(from.is_finite() && to.is_finite() && to > from) {
+        return Err(RecordingError::Data("controller slice range"));
+    }
+    let source = points(run)?;
+    let Some(first) = source.first() else {
+        return Ok(None);
+    };
+    let switching = matches!(run["ctl"].as_u64(), Some(64..=69));
+    let from_point = if switching {
+        from.max(first.beat)
+    } else {
+        from
+    };
+    if from_point >= to {
+        return Ok(None);
+    }
+    let mut output = vec![Point {
+        beat: from_point,
+        value: value_at(&source, from_point, switching),
+        curve: 0.0,
+    }];
+    output.extend(
+        source
+            .iter()
+            .copied()
+            .filter(|point| point.beat > from_point && point.beat < to),
+    );
+    if !switching {
+        output.push(Point {
+            beat: to,
+            value: value_at(&source, to, false),
+            curve: 0.0,
+        });
+        for index in 1..output.len() {
+            output[index - 1].curve =
+                piece_shape(&source, output[index - 1].beat, output[index].beat);
+        }
+    }
+    for point in &mut output {
+        point.beat -= from;
+    }
+    let mut sliced = run.clone();
+    write_points(&mut sliced, &output);
+    Ok(Some(sliced))
+}
+
+fn write_points(run: &mut Value, points: &[Point]) {
+    run["beats"] = json!(points.iter().map(|point| point.beat).collect::<Vec<_>>());
+    run["values"] = json!(points.iter().map(|point| point.value).collect::<Vec<_>>());
+    run["curves"] = json!(points.iter().map(|point| point.curve).collect::<Vec<_>>());
 }
 
 fn points(run: &Value) -> Result<Vec<Point>, RecordingError> {
@@ -151,6 +204,15 @@ fn value_at(points: &[Point], beat: f64, switch: bool) -> f64 {
         (fraction * shape).exp_m1() / shape.exp_m1()
     };
     left.value + (next.value - left.value) * fraction
+}
+
+/// Evaluate the authored shape of a persisted controller curve.
+pub fn controller_value_at(run: &Value, beat: f64) -> Result<f64, RecordingError> {
+    Ok(value_at(
+        &points(run)?,
+        beat,
+        matches!(run["ctl"].as_u64(), Some(64..=69)),
+    ))
 }
 
 fn piece_shape(points: &[Point], from: f64, to: f64) -> f64 {

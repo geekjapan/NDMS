@@ -361,3 +361,85 @@ fn source_render_timing_with_identical_pcm() {
             .all(|worker| worker.finished_blocks > 0)
     );
 }
+
+#[test]
+fn anticipative_workers_prime_exact_pcm_then_follow_ready_playback_and_seek() {
+    use ndms_engine::{AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer};
+    use std::time::Duration;
+
+    let doc = routed_project();
+    let mut serial = Renderer::prepare(&doc, RATE).unwrap();
+    let (mut playback, mut control) =
+        AnticipativeRenderer::prepare(&doc, RATE, 2, AnticipativeMissPolicy::Silence).unwrap();
+    let startup = control.stats();
+    assert_eq!(startup.active_workers, 2);
+    assert!(startup.worker_pages >= 64);
+    assert_eq!(playback.sample_rate(), RATE);
+
+    let mut expected = [[0.0; 2]; FRAMES];
+    let mut expected_cue = expected;
+    for (main, cue) in expected.chunks_mut(173).zip(expected_cue.chunks_mut(173)) {
+        serial.process_with_cue(main, cue).unwrap();
+    }
+    let mut actual = [[0.0; 2]; FRAMES];
+    let mut actual_cue = actual;
+    let mut cursor = 0;
+    for requested in [64, 128, 512, 251].into_iter().cycle() {
+        let frames = (FRAMES - cursor).min(requested);
+        if frames == 0 {
+            break;
+        }
+        if cursor + frames > 4096 {
+            control
+                .wait_until_ready(cursor as u64, frames, Duration::from_secs(2))
+                .unwrap();
+        }
+        ALLOCS.set(Some((0, 0)));
+        let status = playback.process_with_cue(
+            &mut actual[cursor..][..frames],
+            &mut actual_cue[cursor..][..frames],
+        );
+        let operations = ALLOCS.replace(None);
+        assert_eq!(operations, Some((0, 0)));
+        assert_eq!(status, AnticipativeRenderStatus::Ready);
+        cursor += frames;
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(actual_cue, expected_cue);
+    assert_eq!(playback.position(), FRAMES as u64);
+    assert_eq!(playback.stats().track_underruns, 0);
+    assert_eq!(playback.stats().synchronous_pages, 0);
+    assert!(playback.stats().worker_pages > startup.worker_pages);
+
+    let seek = 513;
+    ALLOCS.set(Some((0, 0)));
+    playback.seek(seek);
+    assert_eq!(ALLOCS.replace(None), Some((0, 0)));
+    serial.seek(seek);
+    control
+        .wait_until_ready(seek, 512, Duration::from_secs(2))
+        .unwrap();
+    let mut sought = [[0.0; 2]; 512];
+    assert_eq!(
+        playback.process(&mut sought),
+        AnticipativeRenderStatus::Ready
+    );
+    assert_eq!(sought, serial.render(512, 143).unwrap().frames.as_slice());
+
+    let last = playback.position();
+    let mut oversized = [[1.0; 2]; 4097];
+    assert_eq!(
+        playback.process(&mut oversized),
+        AnticipativeRenderStatus::Oversized
+    );
+    assert_eq!(oversized, [[0.0; 2]; 4097]);
+    assert_eq!(playback.position(), last);
+    control.stop();
+    assert_eq!(playback.stats().active_workers, 0);
+    assert_eq!(
+        playback.process(&mut sought),
+        AnticipativeRenderStatus::Stopped
+    );
+    assert_eq!(sought, [[0.0; 2]; 512]);
+    assert_eq!(playback.position(), last);
+}

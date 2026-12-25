@@ -84,6 +84,30 @@ pub struct SlotChange {
     pub started: bool,
 }
 
+/// Source phase and gain at the instant a slot launch is applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotCapture {
+    phase_bits: u64,
+    gain_bits: u32,
+}
+
+impl SlotCapture {
+    pub fn new(phase: f64, gain: f32) -> Self {
+        Self {
+            phase_bits: phase.to_bits(),
+            gain_bits: gain.to_bits(),
+        }
+    }
+
+    pub fn phase(self) -> f64 {
+        f64::from_bits(self.phase_bits)
+    }
+
+    pub fn gain(self) -> f32 {
+        f32::from_bits(self.gain_bits)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SessionAudioSource {
     Arrangement,
@@ -154,7 +178,7 @@ pub struct MidiPlayer {
     articulation: articulation::State,
     indexed_seam: Option<u64>,
     restore_articulation: bool,
-    changes: Vec<SlotChange>,
+    changes: Vec<(SlotChange, Option<SlotCapture>)>,
     position: u64,
     anchor_frame: u64,
     anchor_beat: f64,
@@ -266,6 +290,24 @@ impl MidiPlayer {
         };
         let length = timeline.tracks[track].slots[index].length();
         Some((self.beat() - start).rem_euclid(length))
+    }
+
+    /// Unwrapped slot phase and launch gain for a performance capture at `frame`.
+    pub fn active_slot_capture(
+        &self,
+        timeline: &MidiTimeline,
+        track: usize,
+        frame: u64,
+    ) -> Option<(usize, f64, f32)> {
+        let (scene, _) = self.active_slot(timeline, track)?;
+        let Source::Slot { start, gain, .. } = self.sources[track] else {
+            return None;
+        };
+        Some((
+            scene,
+            (self.clock().beat(frame as f64) - start).max(0.0),
+            gain,
+        ))
     }
 
     /// Return one track at the current callback boundary, without launch quantization.
@@ -650,6 +692,11 @@ impl MidiPlayer {
         self.articulation.has_holds()
     }
 
+    /// Release switches when a track is muted without moving its Session or Arrangement clock.
+    pub fn set_articulation_enabled(&mut self, track: usize, enabled: bool) {
+        self.articulation.set_enabled(track, enabled);
+    }
+
     /// Align a freshly initialized player with a running indexed Arrangement.
     /// The caller retains its current instrument and controller state.
     pub fn sync_arrangement(&mut self, frame: u64) {
@@ -738,8 +785,28 @@ impl MidiPlayer {
         &mut self,
         timeline: &MidiTimeline,
         frames: u32,
-        mut emit: impl FnMut(MidiEvent),
+        emit: impl FnMut(MidiEvent),
         mut change: impl FnMut(SlotChange),
+        clock_changed: impl FnMut(SessionClock),
+        audio: impl FnMut(SessionAudioSegment, f32),
+    ) -> Result<(), MidiError> {
+        self.process_session_with_capture(
+            timeline,
+            frames,
+            emit,
+            |event, _| change(event),
+            clock_changed,
+            audio,
+        )
+    }
+
+    /// Capture each launch's source state before another transition can supersede it.
+    pub fn process_session_with_capture(
+        &mut self,
+        timeline: &MidiTimeline,
+        frames: u32,
+        mut emit: impl FnMut(MidiEvent),
+        mut change: impl FnMut(SlotChange, Option<SlotCapture>),
         mut clock_changed: impl FnMut(SessionClock),
         mut audio: impl FnMut(SessionAudioSegment, f32),
     ) -> Result<(), MidiError> {
@@ -794,7 +861,7 @@ impl MidiPlayer {
         timeline: &MidiTimeline,
         range: std::ops::Range<u64>,
         emit: &mut dyn FnMut(MidiEvent),
-        change: &mut dyn FnMut(SlotChange),
+        change: &mut dyn FnMut(SlotChange, Option<SlotCapture>),
         callbacks: ScheduleCallbacks<'_>,
     ) -> Result<(), MidiError> {
         let start = range.start;
@@ -819,7 +886,7 @@ impl MidiPlayer {
                         continue;
                     }
                     flush(track, self.position, &mut self.scratch)?;
-                    self.record_slot_change(track, self.sources[index], false, frame_offset);
+                    self.record_slot_change(track, self.sources[index], None, frame_offset);
                     self.sources[index] = Source::Arrangement;
                     self.chase[index] = true;
                 }
@@ -830,7 +897,7 @@ impl MidiPlayer {
                     let previous = self.sources[index];
                     self.change_source(index, track, None, beat, false, 1.0)?;
                     if report {
-                        self.record_slot_change(track, previous, false, frame_offset);
+                        self.record_slot_change(track, previous, None, frame_offset);
                     }
                 }
             }
@@ -883,8 +950,13 @@ impl MidiPlayer {
                         true,
                         launch.gain,
                     )?;
-                    self.record_slot_change(track, previous, false, frame_offset);
-                    self.record_slot_change(track, self.sources[index], true, frame_offset);
+                    self.record_slot_change(track, previous, None, frame_offset);
+                    self.record_slot_change(
+                        track,
+                        self.sources[index],
+                        Some(launch.timing.beat),
+                        frame_offset,
+                    );
                 } else if self.launches[index].is_none()
                     && let Some(repeat) = self.repeats[index]
                     && self.is_due(repeat.beat)
@@ -902,8 +974,13 @@ impl MidiPlayer {
                         false,
                         repeat.gain,
                     )?;
-                    self.record_slot_change(track, previous, false, frame_offset);
-                    self.record_slot_change(track, self.sources[index], true, frame_offset);
+                    self.record_slot_change(track, previous, None, frame_offset);
+                    self.record_slot_change(
+                        track,
+                        self.sources[index],
+                        Some(repeat.beat),
+                        frame_offset,
+                    );
                 } else if self.launches[index].is_none()
                     && self.repeats[index].is_none()
                     && let Source::Slot {
@@ -930,8 +1007,13 @@ impl MidiPlayer {
                         let target = follow_target(track, slot, action, rules.jump, &mut self.rng);
                         let previous = self.sources[index];
                         self.change_source(index, track, target, follow_at, false, gain)?;
-                        self.record_slot_change(track, previous, false, frame_offset);
-                        self.record_slot_change(track, self.sources[index], true, frame_offset);
+                        self.record_slot_change(track, previous, None, frame_offset);
+                        self.record_slot_change(
+                            track,
+                            self.sources[index],
+                            Some(follow_at),
+                            frame_offset,
+                        );
                     }
                 }
             }
@@ -946,7 +1028,7 @@ impl MidiPlayer {
                     if !slot.looped() && self.is_due(end_beat) {
                         let previous = self.sources[index];
                         self.change_source(index, track, None, end_beat, false, 1.0)?;
-                        self.record_slot_change(track, previous, false, frame_offset);
+                        self.record_slot_change(track, previous, None, frame_offset);
                     }
                 }
             }
@@ -1076,8 +1158,8 @@ impl MidiPlayer {
                     callbacks.audio,
                 )?;
             }
-            for change_event in &self.changes {
-                change(*change_event);
+            for &(event, capture) in &self.changes {
+                change(event, capture);
             }
             for entry in &self.scratch {
                 emit(MidiEvent {
@@ -1116,16 +1198,23 @@ impl MidiPlayer {
         &mut self,
         track: &Track,
         source: Source,
-        started: bool,
+        launched_at: Option<f64>,
         frame_offset: u32,
     ) {
-        if let Source::Slot { index, .. } = source {
-            self.changes.push(SlotChange {
-                track: track.destination.track,
-                scene: track.slots[index].scene,
-                frame_offset,
-                started,
-            });
+        if let Source::Slot {
+            index, start, gain, ..
+        } = source
+        {
+            let capture = launched_at.map(|beat| SlotCapture::new((beat - start).max(0.0), gain));
+            self.changes.push((
+                SlotChange {
+                    track: track.destination.track,
+                    scene: track.slots[index].scene,
+                    frame_offset,
+                    started: capture.is_some(),
+                },
+                capture,
+            ));
         }
     }
 

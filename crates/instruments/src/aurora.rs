@@ -827,6 +827,10 @@ impl VoiceEngine for Aurora {
         }
     }
 
+    fn release_for_playback_seek(&mut self) {
+        self.stop_notes();
+    }
+
     fn reset(&mut self) {
         self.stop_notes();
         self.effects.reset();

@@ -148,8 +148,10 @@ fn tempo_placement() -> Result<(), NotaResult> {
         verify(window.is_some_and(|window| window.frames == 288_000 && window.origin == origin))?;
         feed(&mut engine, &vec![[0.25; 2]; frames])?;
         stop_take(&mut engine)?;
-        let track = row(&engine, track)?;
-        let clips = track["audioClips"].as_array().ok_or(NotaResult::Unknown)?;
+        let recorded = row(&engine, track)?;
+        let clips = recorded["audioClips"]
+            .as_array()
+            .ok_or(NotaResult::Unknown)?;
         let end_time = clips
             .iter()
             .filter_map(|clip| {
@@ -160,8 +162,21 @@ fn tempo_placement() -> Result<(), NotaResult> {
             .fold(0.0, f64::max);
         verify((engine.beat_at_seconds(end_time) - end).abs() < 1e-6)?;
         if start == 0.0 {
-            let takes = track["takes"].as_array().ok_or(NotaResult::Unknown)?;
+            let takes = recorded["takes"].as_array().ok_or(NotaResult::Unknown)?;
             verify(takes.len() == 2 && takes[0]["lengthFrames"] == 288_000)?;
+            let take_id = takes[0]["id"].as_i64().ok_or(NotaResult::Unknown)? as i32;
+            crate::clips::comp_take(&mut engine, track, take_id, 5.0, 6.0)?;
+            verify(
+                row(&engine, track)?["audioClips"]
+                    .as_array()
+                    .is_some_and(|clips| {
+                        clips.iter().any(|clip| {
+                            clip["startBeat"].as_f64() == Some(5.0)
+                                && clip["sourceOffsetFrames"].as_f64() == Some(144_000.0)
+                                && clip["takeId"].as_i64() == Some(i64::from(take_id))
+                        })
+                    }),
+            )?;
         } else {
             verify(clips[0]["startBeat"].as_f64() == Some(start))?;
         }

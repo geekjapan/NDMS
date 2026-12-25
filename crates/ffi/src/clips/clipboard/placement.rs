@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::super::arrangement::overwrite;
+use super::super::arrangement::{device_layout_matches, overwrite};
 use super::super::occurrence::{next_source_id, used_source_ids};
 use super::block::input;
 use super::*;
@@ -27,16 +27,6 @@ struct Transfer {
     end: f64,
     automation: Vec<Value>,
     layout_matches: bool,
-}
-
-fn layout_matches(a: &Value, b: &Value) -> bool {
-    a["instrument"]["kind"] == b["instrument"]["kind"]
-        && items(&a["devices"])
-            .iter()
-            .map(|device| &device["builtinKind"])
-            .eq(items(&b["devices"])
-                .iter()
-                .map(|device| &device["builtinKind"]))
 }
 
 fn prepare(
@@ -85,7 +75,7 @@ fn prepare(
                 }
             }
             let layout_matches =
-                source.track == destination || layout_matches(source.row(manifest), target);
+                source.track == destination || device_layout_matches(source.row(manifest), target);
             let automation =
                 if !locked && (source.track != destination || (start - old_start).abs() > 1e-9) {
                     capture_automation(source.row(manifest), old_start, old_end)?
@@ -117,6 +107,7 @@ fn relocate(
     mode: Mode,
 ) -> Result<(), NotaResult> {
     engine.clip_clipboard.last.clear();
+    engine.clip_clipboard.last_move_kept_device_automation = false;
     let transfers = prepare(engine, tracks, indices, destinations, starts, mode)?;
     if transfers.is_empty() {
         return Err(INVALID);
@@ -219,6 +210,14 @@ fn relocate(
         *value = manifest;
         Ok(())
     })?;
+    engine.clip_clipboard.last_move_kept_device_automation = mode == Mode::Move
+        && transfers.iter().any(|transfer| {
+            !transfer.layout_matches
+                && transfer
+                    .automation
+                    .iter()
+                    .any(|lane| !matches!(lane["target"].as_i64().unwrap_or(0), 0 | 1))
+        });
     engine.clip_clipboard.last = transfers
         .iter()
         .zip(indices)

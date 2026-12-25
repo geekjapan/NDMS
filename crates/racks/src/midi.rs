@@ -770,12 +770,13 @@ fn event_key(event: MidiEvent) -> (u32, u8) {
 fn priority(kind: MidiEventKind) -> u8 {
     match kind {
         MidiEventKind::AllNotesOff => 0,
-        MidiEventKind::NoteOff { .. } => 1,
+        MidiEventKind::NoteOff { .. }
+        | MidiEventKind::ArticulationAction(ndms_midi::ArticulationAction::KeyOff { .. }) => 1,
         MidiEventKind::ControlChange {
             controller: 64..=69,
             value: 0,
         } => 2,
-        MidiEventKind::Articulation { .. } => 3,
+        MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
         MidiEventKind::ControlChange { .. }
         | MidiEventKind::ProgramChange { .. }
         | MidiEventKind::PitchBend { .. }

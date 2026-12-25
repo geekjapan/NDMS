@@ -3,6 +3,7 @@
 mod aurora;
 mod bass;
 mod consort;
+pub mod diagnostics;
 mod dsp;
 mod flux;
 mod grain;
@@ -10,6 +11,7 @@ mod keys;
 mod monolith;
 mod mosaic;
 mod operator;
+mod pedals;
 mod pendulum;
 mod pentad;
 mod physical;
@@ -30,7 +32,7 @@ use std::sync::Arc;
 
 use ndms_effects::{ActionQueue, ActionSender, CompressorObserver, DeviceAction};
 use ndms_media::{Audio, MediaError};
-use ndms_midi::MidiEvent;
+use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
 use serde_json::Value;
 use thiserror::Error;
@@ -93,6 +95,9 @@ pub(crate) trait VoiceEngine: Send {
         self.render(output);
     }
     fn reset(&mut self);
+    fn release_for_playback_seek(&mut self) {
+        self.reset();
+    }
     fn tail_frames(&self) -> u64;
     fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
         None
@@ -195,6 +200,7 @@ register_instruments! {
 pub struct Instrument {
     device: Option<Box<dyn VoiceEngine>>,
     actions: Option<ActionQueue>,
+    pedals: pedals::Pedals,
 }
 
 enum StateSource<'a> {
@@ -249,6 +255,7 @@ impl Instrument {
         Ok(Self {
             device: Some(Box::new(sampler)),
             actions: None,
+            pedals: Default::default(),
         })
     }
 
@@ -267,6 +274,7 @@ impl Instrument {
                 root.clamp(0, 127),
             )?)),
             actions: None,
+            pedals: Default::default(),
         })
     }
 
@@ -290,6 +298,7 @@ impl Instrument {
             return Ok(Self {
                 device: None,
                 actions: None,
+                pedals: Default::default(),
             });
         }
         let index = REGISTRATIONS
@@ -316,6 +325,7 @@ impl Instrument {
         Ok(Self {
             device: Some(device),
             actions: None,
+            pedals: Default::default(),
         })
     }
 
@@ -343,15 +353,24 @@ impl Instrument {
         }
         let mut cursor = 0;
         for event in events {
+            if matches!(event.kind, MidiEventKind::ArticulationAction(_)) {
+                continue;
+            }
             let offset = event.frame_offset as usize;
             if offset > output.len() {
                 break;
+            }
+            if !self.pedals.deliver(*event) {
+                continue;
             }
             if offset > cursor {
                 device.render_with_key(&mut output[cursor..offset], key_range(cursor, offset));
                 cursor = offset;
             }
-            device.event(event);
+            device.event(&MidiEvent {
+                frame_offset: 0,
+                ..*event
+            });
         }
         if cursor < output.len() {
             let end = output.len();
@@ -387,11 +406,23 @@ impl Instrument {
     }
 
     pub fn reset(&mut self) {
+        self.pedals.clear();
         if let Some(actions) = &mut self.actions {
             actions.drain(|_| {});
         }
         if let Some(device) = &mut self.device {
             device.reset();
+        }
+    }
+
+    /// Releases notes when playback jumps, keeping the device’s running state where supported.
+    pub fn release_for_playback_seek(&mut self) {
+        self.pedals.clear();
+        if let Some(actions) = &mut self.actions {
+            actions.drain(|_| {});
+        }
+        if let Some(device) = &mut self.device {
+            device.release_for_playback_seek();
         }
     }
 

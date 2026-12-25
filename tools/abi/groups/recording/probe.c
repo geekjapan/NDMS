@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define CALL(name) puts("call " #name)
 #define NEAR(actual, expected) assert(fabs((actual) - (expected)) < 0.000001)
@@ -22,6 +23,197 @@ static int clips(NotaEngine *engine, int index) {
     NotaTrackInfo info;
     assert(nota_engine_get_track_info(engine, index, &info) == 1);
     return info.clip_count;
+}
+
+static void controller_capture(void) {
+    NotaEngine *e = nota_engine_create();
+    assert(e && nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
+    assert(nota_transport_set_bpm(e, 120) == NOTA_OK);
+    assert(nota_transport_set_loop(e, 1, 0, 1) == NOTA_OK);
+    int track = nota_engine_add_instrument_track(e);
+    assert(track > 0 && nota_track_set_armed(e, track, 1) == NOTA_OK);
+    assert(nota_transport_play(e) == NOTA_OK);
+    static float out[28800];
+    assert(nota_engine_render_offline_at(e, out, 1, 48000) == NOTA_OK);
+    assert(nota_engine_set_recording(e, 1) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, out, 4800, 48000) == NOTA_OK);
+    assert(nota_track_controller(e, track, 1, .3f) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, out, 4800, 48000) == NOTA_OK);
+    assert(nota_track_controller(e, track, 1, .4f) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, out, 14400, 48000) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, out, 14400, 48000) == NOTA_OK);
+    assert(nota_track_controller(e, track, 1, .9f) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, out, 2000, 48000) == NOTA_OK);
+    assert(nota_engine_set_recording(e, 0) == NOTA_OK);
+    NotaAutomationPoint points[16];
+    int n = nota_midi_clip_ctl_get(e, track, 0, 1, points, 16);
+    int earlier = 0, later = 0;
+    for (int i = 0; i < n; ++i) {
+        earlier |= points[i].beat < .25 && fabsf(points[i].value - .3f) < .012f;
+        later |= points[i].beat > .58 && points[i].beat < .63 && fabsf(points[i].value - .9f) < .012f;
+    }
+    assert(earlier && later);
+    CALL(nota_track_controller);
+    CALL(nota_midi_clip_ctl_get);
+    nota_engine_destroy(e);
+}
+
+static void session_unroll(void) {
+    NotaEngine *e = nota_engine_create();
+    assert(e && nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
+    assert(nota_engine_session_pass_selftest(NULL) == -1);
+    assert(nota_engine_session_pass_selftest(e) == 0);
+    CALL(nota_engine_session_pass_selftest);
+    assert(nota_audio_record_selftest(e) == 1);
+    CALL(nota_audio_record_selftest);
+    nota_engine_destroy(e);
+
+    e = nota_engine_create();
+    assert(e && nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
+    assert(nota_transport_set_bpm(e, 120) == NOTA_OK);
+    assert(nota_session_set_launch_quant(e, 0) == NOTA_OK);
+    int track = nota_engine_add_instrument_track(e);
+    assert(track > 0 && nota_session_add_midi_clip(e, track, 0, .25) == NOTA_OK);
+    NotaSessionClipProps props;
+    assert(nota_session_get_clip_props(e, track, 0, &props));
+    props.loop = 1;
+    props.velocity_amount = 1;
+    assert(nota_session_set_clip_props(e, track, 0, &props) == NOTA_OK);
+    NotaExprPoint expression[] = {{0,0,0},{0,.2f,2},{1,0,.2f},{1,.2f,.6f}};
+    int id = nota_note_expr_create(e, expression, 4);
+    assert(id > 0);
+    NotaNoteData input = {.pitch=60,.start_beat=0,.length_beats=.3,.velocity=.8f,.expr_id=id};
+    NotaAutomationPoint ramp[] = {{0,0,0},{.2,1,0}};
+    assert(nota_session_set_notes(e, track, 0, &input, 1) == NOTA_OK);
+    assert(nota_session_ctl_set(e, track, 0, 1, ramp, 2) == NOTA_OK);
+    assert(nota_session_launch_slot_vel(e, track, 0, .5f) == NOTA_OK);
+    static float out[14400];
+    assert(nota_engine_render_offline_at(e, out, 2400, 48000) == NOTA_OK);
+    assert(nota_engine_set_recording(e, 1) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, out, 7200, 48000) == NOTA_OK);
+    assert(nota_engine_poll(e) == NOTA_OK);
+    assert(nota_engine_set_recording(e, 0) == NOTA_OK);
+    NotaNoteData captured[4];
+    assert(nota_clip_get_notes(e, track, 0, captured, 4) == 2);
+    NEAR(captured[0].start_beat, 0);
+    NEAR(captured[0].length_beats, .2);
+    NEAR(captured[0].velocity, .4);
+    assert(captured[0].expr_id > 0 && captured[0].expr_id != id && captured[1].expr_id == id);
+    NotaExprPoint rebased[4];
+    assert(nota_note_expr_points(e, captured[0].expr_id, rebased, 4) == 4);
+    NEAR(rebased[0].beat, 0);
+    NEAR(rebased[0].value, 1);
+    NEAR(rebased[1].beat, .1);
+    NEAR(rebased[2].beat, 0);
+    NEAR(rebased[2].value, .4);
+    NEAR(captured[1].start_beat, .15);
+    NEAR(captured[1].length_beats, .15);
+    NotaAutomationPoint curve[16];
+    int n = nota_midi_clip_ctl_get(e, track, 0, 1, curve, 16);
+    assert(n >= 4);
+    NEAR(curve[0].value, .5);
+    int reset = 0;
+    for (int i = 0; i < n; ++i)
+        reset |= fabs(curve[i].beat - .15) < .00001 && curve[i].value == 0;
+    assert(reset);
+    nota_engine_destroy(e);
+}
+
+static void slot_switch_with_follow(void) {
+    NotaEngine *e = nota_engine_create();
+    assert(e && nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
+    assert(nota_transport_set_bpm(e, 120) == NOTA_OK);
+    assert(nota_session_set_launch_quant(e, 0) == NOTA_OK);
+    int track = nota_engine_add_instrument_track(e);
+    NotaNoteData note = {.pitch=60,.start_beat=0,.length_beats=.24,.velocity=.8f};
+    for (int i = 0; i < 3; ++i) {
+        assert(nota_session_add_midi_clip(e, track, i, .25) == NOTA_OK);
+        assert(nota_session_set_notes(e, track, i, &note, 1) == NOTA_OK);
+    }
+    NotaSessionClipProps properties;
+    assert(nota_session_get_clip_props(e, track, 1, &properties));
+    properties.loop = 1;
+    properties.legato = 1;
+    properties.velocity_amount = 1;
+    properties.follow_a = 4;
+    properties.chance_a = 100;
+    properties.follow_beats = .02;
+    assert(nota_session_set_clip_props(e, track, 1, &properties) == NOTA_OK);
+    assert(nota_session_launch_slot(e, track, 0) == NOTA_OK);
+    static float pcm[4800];
+    assert(nota_engine_render_offline_at(e, pcm, 240, 48000) == NOTA_OK);
+    assert(nota_engine_set_recording(e, 1) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, pcm, 240, 48000) == NOTA_OK);
+    assert(nota_session_launch_slot_vel(e, track, 1, .5f) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, pcm, 480, 48000) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, pcm, 544, 48000) == NOTA_OK);
+    assert(nota_engine_poll(e) == NOTA_OK);
+    NotaPassSpan spans[4];
+    assert(nota_engine_session_pass_spans(e, spans, 4) == 3);
+    assert(spans[1].slot == 1 && !spans[1].open);
+    NEAR(spans[1].startBeat, .02);
+    NEAR(spans[1].slotPos, .02);
+    NEAR(spans[1].endBeat, .04);
+    assert(nota_engine_set_recording(e, 0) == NOTA_OK);
+    NotaNoteData captured;
+    assert(nota_clip_get_notes(e, track, 1, &captured, 1) == 1);
+    NEAR(captured.start_beat, 0);
+    NEAR(captured.length_beats, .02);
+    NEAR(captured.velocity, .4);
+    nota_engine_destroy(e);
+}
+
+static void warped_session_audio(void) {
+    enum { N = 4800, BLOCK = 6000 };
+    NotaEngine *e = nota_engine_create();
+    assert(e && nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
+    assert(nota_transport_set_bpm(e, 120) == NOTA_OK);
+    assert(nota_session_set_launch_quant(e, 0) == NOTA_OK);
+    static float input[2 * N];
+    static float recorded[2 * BLOCK];
+    static float rendered[2 * BLOCK];
+    input[2 * 1200] = input[2 * 1200 + 1] = .8f;
+    int track = nota_engine_add_audio_track(e);
+    assert(track > 0);
+    assert(nota_track_paste_audio_frames(e, track, input, N, 4, "impulse") == 0);
+    assert(nota_clip_set_warp(e, track, 0, 1, 5) == NOTA_OK);
+    double source[] = {0,N};
+    double beats[] = {0,.4};
+    assert(nota_clip_set_warp_markers(e, track, 0, source, beats, 2) == NOTA_OK);
+    assert(nota_session_audio_from_arrangement(e, track, 0, 0) == NOTA_OK);
+    assert(nota_session_launch_slot(e, track, 0) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, recorded, 1200, 48000) == NOTA_OK);
+    assert(nota_engine_set_recording(e, 1) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, recorded, BLOCK, 48000) == NOTA_OK);
+    assert(nota_engine_poll(e) == NOTA_OK);
+    NotaPassSpan span;
+    assert(nota_engine_session_pass_spans(e, &span, 1) == 1 && span.warped);
+    assert(nota_engine_set_recording(e, 0) == NOTA_OK);
+    NotaAudioClipInfo landed;
+    assert(nota_track_get_audio_clip_info(e, track, 0, &landed));
+    assert(landed.warp_enabled && landed.warp_mode == 5);
+    NEAR(landed.start_beat, .05);
+    NEAR(landed.warp_play_start, .05);
+    NEAR(landed.warp_play_end, .30);
+    assert(nota_session_track_back_to_arrangement(e, track) == NOTA_OK);
+    assert(nota_transport_seek(e, .05) == NOTA_OK);
+    assert(nota_transport_play(e) == NOTA_OK);
+    assert(nota_engine_render_offline_at(e, rendered, BLOCK, 48000) == NOTA_OK);
+    double before = 0, after = 0;
+    int before_peak = 0, after_peak = 0;
+    for (int i = 0; i < BLOCK; ++i) {
+        double a = recorded[2 * i], b = rendered[2 * i];
+        before += a * a;
+        after += b * b;
+        if (fabs(a) > fabs(recorded[2 * before_peak])) before_peak = i;
+        if (fabs(b) > fabs(rendered[2 * after_peak])) after_peak = i;
+    }
+    fprintf(stderr, "warp impulse before=%d after=%d rms=%.8f/%.8f\n",
+        before_peak, after_peak, sqrt(before / BLOCK), sqrt(after / BLOCK));
+    assert(before > 0 && after > 0);
+    assert(abs(after_peak - before_peak) <= 1);
+    assert(fabs(sqrt(before / BLOCK) - sqrt(after / BLOCK)) < .0005);
+    nota_engine_destroy(e);
 }
 
 static void midi_capture(void) {
@@ -75,6 +267,10 @@ static void midi_capture(void) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     assert(nota_set_data_dir(argv[1]) == NOTA_OK);
+    controller_capture();
+    session_unroll();
+    slot_switch_with_follow();
+    warped_session_audio();
     midi_capture();
     assert(nota_engine_is_recording(NULL) == 0);
     assert(nota_engine_set_recording(NULL, 1) == NOTA_ERR_INVALID_ARG);

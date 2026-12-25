@@ -425,6 +425,13 @@ static void check_live_readback(NotaEngine *engine, const char *scratch) {
     assert(nota_rackdev_chain_device_scope(engine, track, audio, 0, compressor, envelope, 14) == 14);
     assert(envelope[0] > 0.0f && envelope[4] > 0.0f && envelope[8] == 48000.0f);
     assert(nota_rackdev_chain_device_gain_reduction(engine, track, audio, 0, compressor) == envelope[4]);
+    char live_text[512];
+    assert(nota_rackdev_chain_device_text(engine, track, audio, 0, compressor, 0,
+                                        live_text, sizeof(live_text)) > 0);
+    const char *gr = strstr(live_text, " - GR ");
+    float text_gain = 0.0f;
+    assert(gr && sscanf(gr, " - GR %f dB", &text_gain) == 1);
+    assert(text_gain > 0.0f && fabsf(text_gain - envelope[4]) <= 0.051f);
     float pan_scope[32];
     assert(nota_rackdev_chain_device_scope(engine, track, audio, 0, pan, pan_scope, 32) == 32);
     assert(fabsf(pan_scope[5]) > 0.001f && fabsf(pan_scope[5]) <= 1.0f && pan_scope[11] == 48000.0f);

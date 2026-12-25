@@ -635,3 +635,106 @@ fn hosted_effect_automation_uses_the_stable_parameter_and_exact_breakpoint() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires the explicitly approved self-built VST3 note instrument fixture"]
+fn hosted_rack_instruments_render_midi_at_direct_chain_and_nested_pad() {
+    use ndms_engine::{PreparedOfflineRackInstrument, StreamingPolicy};
+    use ndms_plugins::{BinaryFormat, StagedBinary};
+    use ndms_racks::{Chain, Child, HostedInstrumentAddress, Payload, RackKind, RackState};
+
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST3_INSTRUMENT").unwrap());
+    let approval = StagedBinary::stage(BinaryFormat::Vst3, &path)
+        .unwrap()
+        .approve();
+    let id: PluginId = "vst3:4e444d53544553544e4f544556335431".parse().unwrap();
+    let open = || PluginHost::open_binary(&worker(), id, &approval, RATE, TIMEOUT).unwrap();
+    let beat = |frame| f64::from(frame) / 24_000.0;
+
+    for nested in [false, true] {
+        let leaf = Child {
+            plugin_id: id.to_string(),
+            ..Child::default()
+        };
+        let mut rack = RackState::empty(RackKind::Instrument);
+        let instrument = if nested {
+            let mut drum = RackState::empty(RackKind::Drum);
+            drum.chains.push(Chain {
+                instrument: leaf,
+                trigger: 60,
+                ..Chain::default()
+            });
+            Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            }
+        } else {
+            leaf
+        };
+        rack.chains.push(Chain {
+            instrument,
+            ..Chain::default()
+        });
+        let (document, reference) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let document = document
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120},
+                "tracks": [{
+                    "type": 1, "volume": 1.0, "pan": 0.0,
+                    "instrument": {"kind": 3, "state": reference},
+                    "midiClips": [{"startBeat": 0, "lengthBeats": 1, "notes": [
+                        {"pitch": 60, "start": beat(13), "length": beat(56), "velocity": 1.0}
+                    ]}]
+                }]
+            }))
+            .unwrap();
+
+        assert!(Renderer::prepare(&document, RATE).is_err());
+        let prepare = |chain| {
+            HostedOfflineRenderer::prepare_with_rack_plugins(
+                &document,
+                RATE,
+                vec![],
+                vec![],
+                vec![
+                    PreparedOfflineRackInstrument::new(
+                        0,
+                        HostedInstrumentAddress {
+                            drum: nested.then_some(0),
+                            chain,
+                        },
+                        open(),
+                    )
+                    .unwrap(),
+                ],
+                &CustomPrograms::default(),
+                StreamingPolicy::Memory,
+            )
+        };
+        assert!(prepare(1).is_err());
+        let mut expected = None;
+        for partition in [11, 91, 128] {
+            let mut renderer = prepare(0).unwrap();
+            let mut main = [[0.0; 2]; 192];
+            let mut tap = [[0.0; 2]; 192];
+            for (main, tap) in main.chunks_mut(partition).zip(tap.chunks_mut(partition)) {
+                renderer.process_track_tap(main, 0, tap).unwrap();
+            }
+            assert_eq!(tap[..77], [[0.0; 2]; 77]);
+            assert!(
+                tap[77..133]
+                    .iter()
+                    .all(|frame| frame[0] > 0.0 && frame[1] > 0.0)
+            );
+            assert_eq!(tap[133..], [[0.0; 2]; 59]);
+            if let Some(previous) = expected {
+                assert_eq!(main, previous);
+            }
+            expected = Some(main);
+        }
+    }
+}

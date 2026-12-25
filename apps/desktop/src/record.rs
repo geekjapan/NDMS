@@ -285,7 +285,10 @@ impl Desktop {
                 .playback
                 .recording_session_loss()
                 .ok_or("The playback recording clock is unavailable.")?;
-            Capture::start_session(&root, origin, rate, frame, loss)?
+            let mut capture = Capture::start_session(&root, origin, rate, frame, loss)?;
+            self.playback.capture_active_session_slots()?;
+            capture.expect_session_snapshot();
+            capture
         } else {
             if self.playback.playing {
                 return Err("Stop playback before starting recording from the playhead.".into());

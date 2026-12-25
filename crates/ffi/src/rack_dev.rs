@@ -17,8 +17,9 @@ use crate::{
 };
 
 mod device;
-mod instrument;
+pub(crate) mod instrument;
 mod mosaic;
+pub(crate) mod plugin;
 mod transfer;
 type Result<T> = std::result::Result<T, NotaResult>;
 const INVALID: NotaResult = NotaResult::InvalidArg;

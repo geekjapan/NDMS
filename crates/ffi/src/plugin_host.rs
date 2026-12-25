@@ -14,8 +14,27 @@ use crate::guarded;
 mod catalog;
 mod device;
 mod parameter;
+mod rack_instrument;
 mod runtime;
+pub(crate) use device::normalized as normalized_stock_value;
 pub(crate) use runtime::Runtime;
+#[cfg(target_os = "macos")]
+pub(crate) use runtime::stock_diagnostic_host;
+
+pub(crate) fn stock_table_id() -> &'static str {
+    runtime::STOCK_ID
+}
+
+pub(crate) fn stock_catalog_effect(index: i32) -> bool {
+    catalog::entry(index)
+        .is_some_and(|entry| !entry.instrument && entry.identifier == runtime::STOCK_ID)
+}
+
+pub(crate) fn catalog_rack_instrument(index: i32) -> Option<ndms_plugins::PluginId> {
+    let entry = catalog::entry(index)?;
+    entry.instrument.then_some(())?;
+    entry.identifier.parse().ok()
+}
 
 const LOADING_FILE: &str = "plugin-loading.txt";
 const FROZEN_FILE: &str = "plugins-froze-nota.txt";

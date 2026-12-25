@@ -10,6 +10,7 @@ struct Key {
     id: u64,
     channel: u8,
     pitch: u8,
+    articulation: bool,
 }
 
 pub(super) struct MidiBlock {
@@ -46,15 +47,21 @@ impl MidiBlock {
             return false;
         }
         let mut note_id = None;
-        let data = match event.kind {
+        let (kind, articulation) = match event.kind {
+            MidiEventKind::ArticulationAction(action) => (action.as_midi(), true),
+            kind => (kind, false),
+        };
+        let data = match kind {
             MidiEventKind::NoteOn {
                 note_id: id,
                 pitch,
                 velocity,
             } if velocity > 0 => {
-                let index = if let Some(index) = self.key_index(id, channel, pitch) {
+                let index = if let Some(index) = self.key_index(id, channel, pitch, articulation) {
                     // Live key events can retrigger the same source ID before releasing it.
-                    if !self.append(offset, [0x80 | channel, pitch, 0], Some(index as i32)) {
+                    if !articulation
+                        && !self.append(offset, [0x80 | channel, pitch, 0], Some(index as i32))
+                    {
                         return false;
                     }
                     index
@@ -63,7 +70,12 @@ impl MidiBlock {
                 } else {
                     return false;
                 };
-                self.keys[index] = Some(Key { id, channel, pitch });
+                self.keys[index] = Some(Key {
+                    id,
+                    channel,
+                    pitch,
+                    articulation,
+                });
                 note_id = Some(index as i32);
                 [0x90 | channel, pitch, velocity]
             }
@@ -78,7 +90,10 @@ impl MidiBlock {
                 velocity,
             } => {
                 // A seek may encounter releases for notes that were never played in this host.
-                let Some(index) = self.key_index(id, channel, pitch) else {
+                let Some(index) = self.key_index(id, channel, pitch, articulation) else {
+                    if articulation {
+                        return self.append(offset, [0x80 | channel, pitch, velocity], None);
+                    }
                     return true;
                 };
                 self.keys[index] = None;
@@ -122,7 +137,9 @@ impl MidiBlock {
                 (value.clamp(0.0, 1.0) * 127.0).round() as u8,
             ],
             // The MIDI actions themselves are queued. The trigger has no wire encoding.
-            MidiEventKind::Articulation { .. } => return true,
+            MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => {
+                return true;
+            }
             // Bend and timbre expression need a per-note native route or a configured MPE zone.
             MidiEventKind::Expression { .. } => return true,
             MidiEventKind::PitchBend { .. } => return false,
@@ -130,9 +147,14 @@ impl MidiBlock {
         self.append(offset, data, note_id)
     }
 
-    fn key_index(&self, id: u64, channel: u8, pitch: u8) -> Option<usize> {
+    fn key_index(&self, id: u64, channel: u8, pitch: u8, articulation: bool) -> Option<usize> {
         self.keys.iter().position(|key| {
-            key.is_some_and(|key| key.id == id && key.channel == channel && key.pitch == pitch)
+            key.is_some_and(|key| {
+                key.id == id
+                    && key.channel == channel
+                    && key.pitch == pitch
+                    && key.articulation == articulation
+            })
         })
     }
 

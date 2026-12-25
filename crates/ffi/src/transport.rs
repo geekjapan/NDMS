@@ -6,6 +6,8 @@ mod click;
 mod mapping;
 mod presentation;
 mod sections;
+pub(crate) mod tempo;
+mod tempo_selftest;
 
 pub(crate) use click::{Runtime, render};
 pub(crate) use presentation::hide_snapshot;

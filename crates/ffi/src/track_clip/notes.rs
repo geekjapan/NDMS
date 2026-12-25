@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use ndms_recording::EXPRESSION_FIELDS;
 use serde_json::{Value, json};
 use std::ptr;
 
@@ -43,18 +44,30 @@ const _: () = {
     assert!(offset_of!(NotaExprPoint, value) == 8);
 };
 
-const EXPRESSION_FIELDS: [&str; 10] = [
-    "bend",
-    "pressure",
-    "slide",
-    "",
-    "bendRoute",
-    "liltVibrato",
-    "liltExpression",
-    "liltRelease",
-    "liltDrift",
-    "liltSettings",
-];
+pub(crate) fn expression_points(note: &Value) -> Vec<NotaExprPoint> {
+    EXPRESSION_FIELDS
+        .into_iter()
+        .enumerate()
+        .flat_map(|(dim, field)| {
+            note["mpe"][field]
+                .as_array()
+                .into_iter()
+                .flat_map(move |values| {
+                    flat_points(values).map(move |(beat, value)| NotaExprPoint {
+                        dim: dim as i32,
+                        beat: beat as f32,
+                        value: value as f32,
+                    })
+                })
+        })
+        .collect()
+}
+
+fn flat_points(values: &[Value]) -> impl Iterator<Item = (f64, f64)> + '_ {
+    values
+        .chunks_exact(2)
+        .filter_map(|pair| Some((pair[0].as_f64()?, pair[1].as_f64()?)))
+}
 
 pub(crate) fn decode_notes(e: &Engine, notes: &[NotaNoteData]) -> Result<Vec<Value>, NotaResult> {
     notes.iter().map(|n| {

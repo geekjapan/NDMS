@@ -9,6 +9,9 @@ use super::{exp_map, parameter_index};
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
 use std::f64::consts::TAU;
 
+mod observation;
+use observation::{Meter, SCOPE};
+
 const NAMES: [&str; 32] = [
     "Root",
     "Scale",
@@ -361,6 +364,7 @@ pub(super) struct Color {
     fade_length: usize,
     onset_pole: f32,
     refractory: usize,
+    meter: Option<Box<Meter>>,
 }
 
 impl Color {
@@ -398,6 +402,7 @@ impl Color {
             fade_length: (0.15 * rate).round() as usize,
             onset_pole: f64::from(pole(rate, 10.0)).powf((size / 4) as f64) as f32,
             refractory: (0.08 * rate).round() as usize / (size / 4),
+            meter: None,
         })
     }
 
@@ -419,6 +424,9 @@ impl Color {
         self.protection = Protection::new(self.rate);
         for path in &mut self.paths {
             path.reset(0);
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
         }
     }
 
@@ -507,6 +515,24 @@ impl Processor for Color {
         self.clear_history();
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::TruncatedWithMinimum {
+            size: SCOPE,
+            minimum: 2,
+        })
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter
+            .get_or_insert_with(|| Box::new(Meter::new(self.rate)));
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        if let Some(meter) = &self.meter {
+            meter.write(output, self.latency_frames());
+        }
+    }
+
     fn parameter_count(&self) -> u32 {
         NAMES.len() as u32
     }
@@ -578,11 +604,14 @@ impl Processor for Color {
             let current = &mut self.paths[self.current];
             let mut active = current.active();
             let mut weight = if active { 1.0 } else { 0.0 };
-            let mut wet = current.sample(bands.mid, delayed.mid, settings, self.position);
+            let (mut wet, mut tuned) =
+                current.sample(bands.mid, delayed.mid, settings, self.position);
             if self.fade > 0 {
                 let next = &mut self.paths[1 - self.current];
                 let fade = 1.0 - self.fade as f32 / self.fade_length as f32;
-                let next_wet = next.sample(bands.mid, delayed.mid, settings, self.position);
+                let (next_wet, next_tuned) =
+                    next.sample(bands.mid, delayed.mid, settings, self.position);
+                tuned = std::array::from_fn(|c| lerp(tuned[c], next_tuned[c], fade));
                 weight = lerp(weight, if next.active() { 1.0 } else { 0.0 }, fade);
                 if next.active() {
                     wet = if active {
@@ -603,6 +632,7 @@ impl Processor for Color {
             wet = self.crossovers.finish(wet);
             let output = OutputFrame {
                 dry: delayed.full,
+                tuned: std::array::from_fn(|c| tuned[c] + delayed_pre.tuned[c]),
                 wet,
                 effect,
                 sides: std::array::from_fn(|c| delayed.low[c] + delayed.high[c]),
@@ -647,6 +677,13 @@ impl Processor for Color {
             }
             if pre_ready && self.position.is_multiple_of(self.fft.hop) {
                 self.analyze();
+            }
+            if pre_ready && let Some(meter) = &mut self.meter {
+                meter.sample(
+                    output.dry,
+                    output.tuned.map(|sample| sample * values.mix * values.gain),
+                    self.gate.as_ref(),
+                );
             }
         }
     }

@@ -5,6 +5,9 @@
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor, db_gain};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
+mod observation;
+use observation::Scope;
+
 const GAIN: usize = 0;
 const BALANCE: usize = 1;
 const WIDTH: usize = 2;
@@ -48,6 +51,7 @@ pub(crate) fn prepare(
         meter: Meter::new(rate),
         limiter,
         quiet_frames: 0,
+        scope: None,
     }))
 }
 
@@ -76,6 +80,7 @@ struct Utility {
     meter: Meter,
     limiter: Option<Limiter>,
     quiet_frames: u64,
+    scope: Option<Box<Scope>>,
 }
 
 impl Processor for Utility {
@@ -87,6 +92,9 @@ impl Processor for Utility {
         self.gains = None;
         self.crossover = Crossover::default();
         self.meter.reset();
+        if let Some(scope) = &mut self.scope {
+            scope.reset();
+        }
         if let Some(limiter) = &mut self.limiter {
             limiter.reset();
         }
@@ -95,6 +103,99 @@ impl Processor for Utility {
 
     fn parameter_count(&self) -> u32 {
         DEFAULTS.len() as u32
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let channel = ["Stereo", "Left", "Right", "Swap"][p[CHANNEL_MODE].round() as usize];
+        let width = if p[WIDTH_MODE] >= 0.5 { "M/S" } else { "L/R" };
+        let mut text = format!("{channel} - {width} width {:.0} %", p[WIDTH]);
+        if p[MONO_BELOW] >= 0.5 {
+            let _ = write!(
+                text,
+                " - mono below {:.0} Hz ({} dB/oct)",
+                p[MONO_FREQ],
+                [6, 12, 24][p[MONO_SLOPE].round() as usize]
+            );
+        }
+        if p[BALANCE].abs() > 0.005 {
+            let side = if p[BALANCE] < 0.0 { "L" } else { "R" };
+            let _ = write!(text, " - balance {side} {:.0} %", p[BALANCE].abs() * 100.0);
+        }
+        for (parameter, label) in [
+            (INVERT_L, " - phase L inverted"),
+            (INVERT_R, " - phase R inverted"),
+            (MUTE, " - muted"),
+        ] {
+            if p[parameter] >= 0.5 {
+                text.push_str(label);
+            }
+        }
+        let _ = write!(text, " - gain {:+.1} dB", p[GAIN]);
+        if p[AUTO_MATCH] >= 0.5 {
+            let mode = p[METER].round() as usize;
+            let [name, unit] = [["LUFS-S", "LUFS"], ["Peak", "dBFS"], ["RMS", "dBFS"]][mode];
+            if p[MATCH_TO] >= 0.5 {
+                let _ = write!(text, " - auto match to {:.1} {unit} ({name})", p[TARGET]);
+            } else {
+                let _ = write!(text, " - auto match to the input ({name})");
+            }
+        }
+        if p[TP_LIMIT] >= 0.5 {
+            let _ = write!(text, " - true-peak limit {:.1} dBTP", p[TP_CEILING]);
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = crate::device_text::scope::<48>(observer)?;
+        let kind = ["LUFS-S", "Peak", "RMS"][self.params[METER].round() as usize];
+        let delta = if sc[16] > -119.0 && sc[17] > -119.0 {
+            sc[17] - sc[16]
+        } else {
+            0.0
+        };
+        let balance = if sc[20].abs() < 0.25 {
+            "L=R".into()
+        } else {
+            format!(
+                "{} +{:.1} dB",
+                if sc[20] > 0.0 { "L" } else { "R" },
+                sc[20].abs()
+            )
+        };
+        Some(format!(
+            "in {:.1} LUFS-S / {:.1} dBFS peak / {:.1} dBFS RMS - out {:.1} LUFS-S / {:.1} dBFS peak / {:.1} dBFS RMS - true peak {:.1} dBTP - {kind} delta {delta:+.1} dB - correlation {:+.2} - width {:.0} % - balance {balance} - auto match {:+.1} dB - limiter {:.1} dB",
+            sc[5], sc[9], sc[7], sc[6], sc[10], sc[8], sc[11], sc[4], sc[21], sc[14], sc[15]
+        ))
+    }
+
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Deferred)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(2)
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.scope
+            .get_or_insert_with(|| Box::new(Scope::new(self.rate, self.params)));
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        self.scope.as_deref().map(Scope::layers)
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
@@ -106,6 +207,9 @@ impl Processor for Utility {
         let value = clamp_param(index, value);
         if self.params[index] != value {
             self.params[index] = value;
+            if let Some(scope) = &self.scope {
+                scope.set_parameter(index, value);
+            }
             self.quiet_frames = 0;
         }
     }
@@ -124,7 +228,12 @@ impl Processor for Utility {
                     self.set_parameter(GAIN as u32, reference - before_gain);
                 }
             }
-            1 => self.meter.clear_windows(),
+            1 => {
+                self.meter.clear_windows();
+                if let Some(scope) = &mut self.scope {
+                    scope.reset();
+                }
+            }
             _ => return false,
         }
         self.quiet_frames = 0;
@@ -176,6 +285,9 @@ impl Processor for Utility {
             return;
         }
         let mut peak = 0.0_f32;
+        if let Some(scope) = &mut self.scope {
+            scope.begin();
+        }
         for frame in frames.iter_mut() {
             let [left, right] = match mode {
                 1 => [frame[0]; 2],
@@ -200,10 +312,20 @@ impl Processor for Utility {
                 .limiter
                 .as_mut()
                 .map_or((output, 1.0), |limiter| limiter.run(output, ceiling));
-            self.meter
+            let block = self
+                .meter
                 .measure(*frame, output, applied_gain, limiting, &p);
+            if let Some(scope) = &mut self.scope {
+                scope.sample(*frame, output, limiting);
+                if let Some([input, output]) = block {
+                    scope.complete(input, output, &self.meter);
+                }
+            }
             *frame = output;
             peak = peak.max(output[0].abs()).max(output[1].abs());
+        }
+        if let Some(scope) = &mut self.scope {
+            scope.end(frames.len(), &self.meter, &p);
         }
         self.quiet_frames = if silent && peak <= 1.0e-5 {
             self.quiet_frames.saturating_add(frames.len() as u64)
@@ -467,7 +589,7 @@ impl Meter {
         gain: f32,
         limiting: f32,
         params: &[f32; 18],
-    ) {
+    ) -> Option<[Level; 2]> {
         for (samples, filters, level) in [
             (input, &mut self.input_filters, &mut self.input),
             (output, &mut self.output_filters, &mut self.output),
@@ -484,7 +606,7 @@ impl Meter {
         self.minimum_limit = self.minimum_limit.min(limiting);
         self.frames += 1;
         if self.frames != self.block_frames {
-            return;
+            return None;
         }
         let count = self.frames as f64;
         let mut pre = Level::default();
@@ -496,6 +618,14 @@ impl Meter {
         }
         self.input.weighted /= count;
         self.input.energy /= 2.0 * count;
+        let actual = [
+            self.input,
+            Level {
+                weighted: self.output.weighted / count,
+                energy: self.output.energy / (2.0 * count),
+                peak: self.output.peak,
+            },
+        ];
         self.history[self.write] = [self.input, pre];
         self.fill = (self.fill + 1).min(self.history.len());
         self.write = (self.write + 1) % self.history.len();
@@ -521,6 +651,7 @@ impl Meter {
         self.frames = 0;
         self.gain_squared = 0.0;
         self.minimum_limit = 1.0;
+        Some(actual)
     }
 
     fn level(&self, channel: usize, mode: usize, blocks: usize) -> f32 {

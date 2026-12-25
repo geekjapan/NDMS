@@ -264,38 +264,46 @@ pub extern "C" fn nota_track_take_comp(
     a: f64,
     b: f64,
 ) -> NotaResult {
-    change(engine, |e| {
-        if !a.is_finite() || !b.is_finite() {
-            return Err(INVALID);
-        }
-        let index = e.track_index(track).ok_or(INVALID)?;
-        let row = &e.document().manifest()["tracks"][index];
-        let take = &row["takes"][take_index(row, id).ok_or(INVALID)?];
-        let sample = source_sample(e, take).ok_or(INVALID)?;
-        let origin = field(take, "originBeat", 0.0);
-        let offset = field(take, "sourceOffsetFrames", 0.0);
-        let length = take["lengthFrames"].as_i64().unwrap_or(0) as f64;
-        let rate = f64::from(sample.sample_rate());
-        let frame = |beat| {
-            (((e.seconds_at_beat(beat) - e.seconds_at_beat(origin)) * rate).round())
-                .clamp(offset, offset + length)
-        };
-        let from = frame(a.min(b));
-        let to = frame(a.max(b));
-        if to - from < 1.0 {
-            return Err(INVALID);
-        }
-        let start = take_beat(e, origin, from, rate);
-        let end = take_beat(e, origin, to, rate);
-        let mut next = overwrite(e, AUDIO, items(&row[AUDIO]), start, end)?;
-        next.push(
-            json!({"sample": take["sample"], "startBeat":start, "sourceOffsetFrames":from,
-            "lengthFrames":(to-from) as i64, "takeId":id, "gain":1, "active":true}),
-        );
-        e.edit_manifest(|manifest| {
-            manifest["tracks"][index][AUDIO] = Value::Array(next);
-            Ok(())
-        })
+    change(engine, |e| comp_take(e, track, id, a, b))
+}
+
+pub(crate) fn comp_take(
+    e: &mut Engine,
+    track: i32,
+    id: i32,
+    a: f64,
+    b: f64,
+) -> Result<(), NotaResult> {
+    if !a.is_finite() || !b.is_finite() {
+        return Err(INVALID);
+    }
+    let index = e.track_index(track).ok_or(INVALID)?;
+    let row = &e.document().manifest()["tracks"][index];
+    let take = &row["takes"][take_index(row, id).ok_or(INVALID)?];
+    let sample = source_sample(e, take).ok_or(INVALID)?;
+    let origin = field(take, "originBeat", 0.0);
+    let offset = field(take, "sourceOffsetFrames", 0.0);
+    let length = take["lengthFrames"].as_i64().unwrap_or(0) as f64;
+    let rate = f64::from(sample.sample_rate());
+    let frame = |beat| {
+        (((e.seconds_at_beat(beat) - e.seconds_at_beat(origin)) * rate).round())
+            .clamp(offset, offset + length)
+    };
+    let from = frame(a.min(b));
+    let to = frame(a.max(b));
+    if to - from < 1.0 {
+        return Err(INVALID);
+    }
+    let start = take_beat(e, origin, from, rate);
+    let end = take_beat(e, origin, to, rate);
+    let mut next = overwrite(e, AUDIO, items(&row[AUDIO]), start, end)?;
+    next.push(
+        json!({"sample": take["sample"], "startBeat":start, "sourceOffsetFrames":from,
+        "lengthFrames":(to-from) as i64, "takeId":id, "gain":1, "active":true}),
+    );
+    e.edit_manifest(|manifest| {
+        manifest["tracks"][index][AUDIO] = Value::Array(next);
+        Ok(())
     })
 }
 

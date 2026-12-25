@@ -79,6 +79,7 @@ pub enum PublishError {
 struct Graph {
     stamp: GraphStamp,
     renderer: Renderer,
+    preserve_beat: bool,
 }
 
 impl Graph {
@@ -309,23 +310,33 @@ impl<const N: usize> Mailbox<N> {
 }
 
 #[derive(Clone, Copy)]
+enum SeekPosition {
+    Frame(u64),
+    Beat(f64),
+}
+
+#[derive(Clone, Copy)]
 struct Intent {
     stamp: GraphStamp,
     seek_version: u64,
     stop_version: u64,
-    frame: u64,
+    position: SeekPosition,
     playing: bool,
 }
 
 impl Intent {
     fn words(self) -> [u64; 6] {
+        let (position, by_beat) = match self.position {
+            SeekPosition::Frame(frame) => (frame, false),
+            SeekPosition::Beat(beat) => (beat.to_bits(), true),
+        };
         [
             self.stamp.generation,
             self.stamp.revision,
             self.seek_version,
             self.stop_version,
-            self.frame,
-            self.playing.into(),
+            position,
+            u64::from(self.playing) | (u64::from(by_beat) << 1),
         ]
     }
 
@@ -335,8 +346,8 @@ impl Intent {
             revision,
             seek_version,
             stop_version,
-            frame,
-            playing,
+            position,
+            flags,
         ]: [u64; 6],
     ) -> Self {
         Self {
@@ -346,8 +357,12 @@ impl Intent {
             },
             seek_version,
             stop_version,
-            frame,
-            playing: playing != 0,
+            position: if flags & 2 == 0 {
+                SeekPosition::Frame(position)
+            } else {
+                SeekPosition::Beat(f64::from_bits(position))
+            },
+            playing: flags & 1 != 0,
         }
     }
 }
@@ -367,14 +382,18 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     // One extra slot for a panic payload and one for the active graph at shutdown.
     let (retired_out, retired_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY + 2);
     let (live_control, live_audio) = live_midi::connect(&renderer);
-    let graph = Graph { stamp, renderer };
+    let graph = Graph {
+        stamp,
+        renderer,
+        preserve_beat: false,
+    };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
     let intent = Intent {
         stamp,
         seek_version: 0,
         stop_version: 0,
-        frame: snapshot.position,
+        position: SeekPosition::Frame(snapshot.position),
         playing: false,
     };
     let shared = Arc::new(Shared {
@@ -428,6 +447,24 @@ impl Control {
     /// Queue a prepared graph. A new generation resets the transport. Rejected graphs are
     /// dropped here, and the caller can retry the same stamp with a newly prepared renderer.
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, false)
+    }
+
+    /// Install a different tempo map at the next block without moving the musical playhead.
+    pub fn publish_preserving_beat(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, true)
+    }
+
+    fn publish_graph(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        preserve_beat: bool,
+    ) -> Result<(), PublishError> {
         let receipts = renderer.controller_receipts();
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
@@ -436,7 +473,11 @@ impl Control {
         } else if renderer.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
         } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
-            slot.fill_from_iter([Box::new(Graph { stamp, renderer })]);
+            slot.fill_from_iter([Box::new(Graph {
+                stamp,
+                renderer,
+                preserve_beat,
+            })]);
             Ok(())
         } else {
             Err(PublishError::Full)
@@ -498,7 +539,16 @@ impl Control {
     }
 
     pub fn seek(&mut self, frame: u64) {
-        self.intent.frame = frame;
+        self.set_seek(SeekPosition::Frame(frame));
+    }
+
+    /// Resolve the requested beat after all queued graph changes at the callback boundary.
+    pub fn seek_beat(&mut self, beat: f64) {
+        self.set_seek(SeekPosition::Beat(beat));
+    }
+
+    fn set_seek(&mut self, position: SeekPosition) {
+        self.intent.position = position;
         self.intent.seek_version = self.intent.seek_version.wrapping_add(1);
         self.shared.intent.write(self.intent.words());
     }
@@ -617,6 +667,14 @@ impl Control {
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         self.submit_session(stamp, SessionCommand::StopAllSession)
+    }
+
+    /// Emit immutable start snapshots for all currently playing Session slots.
+    pub fn capture_active_slots(
+        &mut self,
+        stamp: GraphStamp,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::CaptureActiveSlots)
     }
 
     /// Request one track's slot state at the callback boundary.
@@ -841,7 +899,13 @@ impl AudioEndpoint {
             let current = self.active.as_ref().expect("active graph");
             let outgoing_position = current.renderer.position();
             let position = if current.stamp.generation == graph.stamp.generation {
-                outgoing_position
+                if graph.preserve_beat {
+                    graph
+                        .renderer
+                        .arrangement_frame_at(current.renderer.session_beat())
+                } else {
+                    outgoing_position
+                }
             } else {
                 self.playing = false;
                 0
@@ -867,9 +931,16 @@ impl AudioEndpoint {
         if intent.stamp.generation == active.generation {
             if self.seek_version != intent.seek_version {
                 if !self.run_renderer(|renderer, session, stamp| {
-                    renderer.seek_with_session_changes(intent.frame, |change| {
-                        session.transition(stamp, change)
-                    });
+                    let frame = match intent.position {
+                        SeekPosition::Frame(frame) => frame,
+                        SeekPosition::Beat(beat) => renderer.arrangement_frame_at(beat),
+                    };
+                    let emit = |change| session.transition(stamp, change);
+                    if arrangement_running && intent.playing {
+                        renderer.seek_while_playing(frame, emit);
+                    } else {
+                        renderer.seek_with_session_changes(frame, emit);
+                    }
                 }) {
                     return;
                 }

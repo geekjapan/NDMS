@@ -797,11 +797,7 @@ impl VoiceEngine for Rhythm {
                     self.trigger(index, velocity(volume));
                 }
             }
-            MidiEventKind::AllNotesOff => {
-                for pad in &mut self.pads {
-                    pad.voice.active = false;
-                }
-            }
+            MidiEventKind::AllNotesOff => self.release_for_playback_seek(),
             _ => {}
         }
     }
@@ -883,6 +879,12 @@ impl VoiceEngine for Rhythm {
             if self.playing {
                 self.beat += output.len() as f64 / self.samples_per_beat;
             }
+        }
+    }
+
+    fn release_for_playback_seek(&mut self) {
+        for pad in &mut self.pads {
+            pad.voice.active = false;
         }
     }
 

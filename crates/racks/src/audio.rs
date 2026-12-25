@@ -5,7 +5,10 @@
 use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidechain};
 use serde_json::json;
 
-use crate::{Child, MacroMapping, RackError, RackKind, RackReadback, RackState};
+use crate::{
+    Child, HostedEffect, HostedEffectAddress, HostedEffects, MacroMapping, RackError, RackKind,
+    RackReadback, RackState, hosted,
+};
 
 const MAX_BLOCK: usize = 16_384;
 const MAX_COMPENSATION: usize = 65_535;
@@ -48,6 +51,7 @@ struct PreparedChain {
 pub(crate) enum AudioChild {
     Bypassed,
     Effect(Effect),
+    Hosted(Box<dyn HostedEffect>),
 }
 
 struct Binding {
@@ -125,15 +129,35 @@ impl AudioRack {
     }
 
     pub fn prepare(state: &RackState, spec: PrepareSpec) -> Result<Self, RackError> {
-        if state.mappings.is_empty() {
-            return Self::prepare_applied(state, spec);
-        }
-        let mut state = state.clone();
-        state.apply_initial_macros()?;
-        Self::prepare_applied(&state, spec)
+        Self::prepare_with_hosted(state, spec, HostedEffects::new())
     }
 
-    fn prepare_applied(state: &RackState, spec: PrepareSpec) -> Result<Self, RackError> {
+    pub fn prepare_with_hosted(
+        state: &RackState,
+        spec: PrepareSpec,
+        mut hosts: HostedEffects,
+    ) -> Result<Self, RackError> {
+        let resolved;
+        let state = if state.mappings.is_empty() {
+            state
+        } else {
+            let mut macros = state.clone();
+            macros.apply_initial_macros()?;
+            resolved = macros;
+            &resolved
+        };
+        let rack = Self::prepare_applied(state, spec, &mut hosts)?;
+        if !hosts.is_empty() {
+            return Err(RackError::Invalid("unused hosted rack effect binding"));
+        }
+        Ok(rack)
+    }
+
+    fn prepare_applied(
+        state: &RackState,
+        spec: PrepareSpec,
+        hosts: &mut HostedEffects,
+    ) -> Result<Self, RackError> {
         if state.kind != RackKind::Audio || spec.sample_rate == 0 || spec.max_block == 0 {
             return Err(RackError::Invalid(
                 "audio rack kind or render specification",
@@ -161,7 +185,7 @@ impl AudioRack {
         let mut tail = 0u64;
         let mut timings = Vec::with_capacity(state.chains.len());
         let mut chains = Vec::with_capacity(state.chains.len());
-        for chain in &state.chains {
+        for (index, chain) in state.chains.iter().enumerate() {
             if !chain.gain.is_finite() || !chain.pan.is_finite() {
                 return Err(RackError::Invalid("non-finite audio rack chain control"));
             }
@@ -175,7 +199,19 @@ impl AudioRack {
             let devices = chain
                 .effects
                 .iter()
-                .map(|child| AudioChild::prepare(child, spec))
+                .enumerate()
+                .map(|(slot, child)| {
+                    AudioChild::prepare_hosted(
+                        child,
+                        spec,
+                        hosts,
+                        HostedEffectAddress {
+                            drum: None,
+                            chain: index,
+                            slot,
+                        },
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let active = !chain.mute && (!any_solo || chain.solo);
             let chain_latency = devices
@@ -378,8 +414,20 @@ impl AudioChild {
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
             Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),
-            Self::Bypassed => (None, None),
+            Self::Bypassed | Self::Hosted(_) => (None, None),
         }
+    }
+
+    pub(crate) fn prepare_hosted(
+        child: &Child,
+        spec: PrepareSpec,
+        hosts: &mut HostedEffects,
+        address: HostedEffectAddress,
+    ) -> Result<Self, RackError> {
+        if let Some(host) = hosted::take(hosts, address, child)? {
+            return Ok(Self::Hosted(host));
+        }
+        Self::prepare(child, spec)
     }
 
     pub(crate) fn prepare(child: &Child, spec: PrepareSpec) -> Result<Self, RackError> {
@@ -407,6 +455,7 @@ impl AudioChild {
         match self {
             Self::Bypassed => {}
             Self::Effect(effect) => effect.process(frames, ctx),
+            Self::Hosted(host) => host.process(frames, ctx),
         }
     }
 
@@ -414,12 +463,13 @@ impl AudioChild {
         match self {
             Self::Bypassed => 0,
             Self::Effect(effect) => effect.latency_frames(),
+            Self::Hosted(host) => host.latency_frames(),
         }
     }
 
     pub(crate) fn tail(&self) -> u64 {
         match self {
-            Self::Bypassed => 0,
+            Self::Bypassed | Self::Hosted(_) => 0,
             Self::Effect(effect) => effect.tail_frames(),
         }
     }
@@ -427,13 +477,14 @@ impl AudioChild {
     pub(crate) fn supports_parameter(&self, parameter: u32) -> bool {
         match self {
             Self::Bypassed => true,
+            Self::Hosted(_) => false,
             Self::Effect(effect) => effect.supports_parameter(parameter),
         }
     }
 
     pub(crate) fn set_parameter(&mut self, parameter: u32, value: f32) {
         match self {
-            Self::Bypassed => {}
+            Self::Bypassed | Self::Hosted(_) => {}
             Self::Effect(effect) => effect.set_parameter(parameter, value),
         }
     }
@@ -442,6 +493,7 @@ impl AudioChild {
         match self {
             Self::Bypassed => {}
             Self::Effect(effect) => effect.reset(),
+            Self::Hosted(host) => host.reset(),
         }
     }
 }

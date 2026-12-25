@@ -229,6 +229,57 @@ impl RepeatFilter {
 }
 
 impl Processor for BeatRepeat {
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let mode = ["Mix", "Insert", "Gate"][steps(p[13], 2)];
+        let interval = ["1/8", "1/4", "1/2", "1 bar", "2 bars", "4 bars"][steps(p[0], 5)];
+        let grid = steps(p[2], 5);
+        let name = ["1/4", "1/8", "1/16", "1/32"][if grid >= 4 { grid - 3 } else { grid }];
+        let tuplet = if grid >= 4 || p[17] >= 0.5 { "T" } else { "" };
+        let mut text = format!(
+            "{mode} - every {interval} - grid {name}{tuplet} - offset {}/16 - gate {}/16 - chance {:.0} %",
+            steps(p[1], 16) % 16,
+            steps(p[5], 16),
+            p[4] * 100.0
+        );
+        let variation = steps(p[3], 6);
+        if variation > 0 {
+            let _ = write!(text, " - variation +/-{variation} steps");
+        }
+        let _ = write!(text, " - pitch {:+.0} st", (f64::from(p[6]) - 0.5) * 24.0);
+        if p[7] > 0.001 {
+            let _ = write!(text, " (-{:.1} st per repeat)", p[7] * 6.0);
+        }
+        let _ = write!(
+            text,
+            " - decay {:.0} % - volume {:+.1} dB",
+            p[9] * 100.0,
+            (p[8] - 0.5) * 24.0
+        );
+        if p[10] >= 0.5 {
+            let kind = ["LP", "BP", "HP"][steps(p[18], 2)];
+            let frequency = crate::device_text::frequency(exp_map(p[11], 50.0, 18000.0));
+            let narrowing = if p[19] >= 0.5 { ", narrowing" } else { "" };
+            let _ = write!(
+                text,
+                " - {kind} filter {frequency}, {:.1} oct{narrowing}",
+                0.5 + p[12] * 3.0
+            );
+        }
+        let _ = write!(text, " - mix {:.0} %", p[14] * 100.0);
+        if p[15] >= 0.5 {
+            text.push_str(" - REPEAT held");
+        }
+        if p[16] >= 0.5 {
+            text.push_str(" - latch");
+        }
+        Some(text)
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let bar = if context.beats_per_bar.is_finite() && context.beats_per_bar > 0.0 {
             context.beats_per_bar

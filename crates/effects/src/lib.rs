@@ -9,6 +9,7 @@ mod color;
 #[path = "dynamics/compressor/observer.rs"]
 mod compressor_observer;
 mod delay;
+mod device_text;
 mod dynamics;
 mod eq;
 mod eq3;
@@ -141,6 +142,10 @@ pub trait Processor: Send {
 
     fn device_text(&self, _id: i32) -> Option<String> {
         None
+    }
+
+    fn device_text_observed(&self, id: i32, _observer: Option<&EffectObserver>) -> Option<String> {
+        self.device_text(id)
     }
 
     fn observed_layers(&self) -> Option<LayerWaves> {
@@ -467,7 +472,24 @@ impl Effect {
 
     /// Format a device-specific label or status on the control thread.
     pub fn device_text(&self, id: i32) -> Option<String> {
-        self.processor.as_deref()?.device_text(id)
+        self.device_text_observed(
+            id,
+            self.observation
+                .as_ref()
+                .map(observation::Observation::readback),
+        )
+    }
+
+    /// Format device text with a published observer from the matching live effect.
+    pub fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&EffectObserver>,
+    ) -> Option<String> {
+        self.processor
+            .as_deref()?
+            .device_text_observed(id, observer)
+            .or_else(|| device_text::reference(self.id?, id).map(str::to_owned))
     }
 
     pub fn save_state(&self) -> Option<Vec<u8>> {

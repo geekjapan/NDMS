@@ -547,11 +547,34 @@ impl MidiChain {
         input: &[MidiEvent],
         note_limit: usize,
         note_duration: impl Fn(u64) -> Option<f64>,
-        mut emit: impl FnMut(MidiEvent),
+        emit: impl FnMut(MidiEvent),
     ) {
+        self.process_limited_observed(
+            start_frame,
+            frames,
+            input,
+            note_limit,
+            note_duration,
+            emit,
+            |_| {},
+        );
+    }
+
+    /// Report each device whose actual note output for a segment is nonempty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_limited_observed(
+        &mut self,
+        start_frame: u64,
+        frames: u32,
+        input: &[MidiEvent],
+        note_limit: usize,
+        note_duration: impl Fn(u64) -> Option<f64>,
+        mut emit: impl FnMut(MidiEvent),
+        mut pulse: impl FnMut(usize),
+    ) -> bool {
         self.overflowed = false;
         if frames == 0 {
-            return;
+            return true;
         }
         if self.devices.is_empty() {
             input
@@ -559,7 +582,7 @@ impl MidiChain {
                 .copied()
                 .filter(|e| e.frame_offset < frames)
                 .for_each(emit);
-            return;
+            return true;
         }
         let mut limit = note_limit.min(MAX_BLOCK_NOTES);
         let mut start = 0;
@@ -579,6 +602,7 @@ impl MidiChain {
                     limit,
                     &note_duration,
                     &mut emit,
+                    &mut pulse,
                 );
             }
             if last_reset != Some(end) {
@@ -597,7 +621,9 @@ impl MidiChain {
             limit,
             &note_duration,
             &mut emit,
+            &mut pulse,
         );
+        !self.overflowed
     }
 
     /// Processes a block and returns whether every generated event fit the effect buffers.
@@ -624,6 +650,7 @@ impl MidiChain {
         limit: usize,
         note_duration: &impl Fn(u64) -> Option<f64>,
         emit: &mut impl FnMut(MidiEvent),
+        pulse: &mut impl FnMut(usize),
     ) -> usize {
         let beat = self.tempo.frame_to_beat(
             start_frame.saturating_add(u64::from(origin)),
@@ -655,7 +682,10 @@ impl MidiChain {
                 overflowed: &mut self.overflowed,
             },
         );
-        for device in rest {
+        if !self.a.is_empty() {
+            pulse(0);
+        }
+        for (index, device) in rest.iter_mut().enumerate() {
             self.b.clear();
             device.process(
                 block,
@@ -666,6 +696,9 @@ impl MidiChain {
                     overflowed: &mut self.overflowed,
                 },
             );
+            if !self.b.is_empty() {
+                pulse(index + 1);
+            }
             std::mem::swap(&mut self.a, &mut self.b);
         }
         self.order.clear();
@@ -700,12 +733,13 @@ impl MidiChain {
 fn event_priority(kind: MidiEventKind) -> u8 {
     match kind {
         MidiEventKind::AllNotesOff => 0,
-        MidiEventKind::NoteOff { .. } => 1,
+        MidiEventKind::NoteOff { .. }
+        | MidiEventKind::ArticulationAction(ndms_midi::ArticulationAction::KeyOff { .. }) => 1,
         MidiEventKind::ControlChange {
             controller: 64..=69,
             value: 0,
         } => 2,
-        MidiEventKind::Articulation { .. } => 3,
+        MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
         MidiEventKind::ControlChange { .. }
         | MidiEventKind::ProgramChange { .. }
         | MidiEventKind::PitchBend { .. }

@@ -245,6 +245,16 @@ impl Strip {
                 7 if self.kind == Kind::Instrument => {}
                 target @ (2 | 3) => {
                     let slot = setting(lane, "deviceIndex", -1)?;
+                    if target == 3
+                        && slot == -1
+                        && self.kind == Kind::Instrument
+                        && node["instrument"]["kind"]
+                            .as_i64()
+                            .is_some_and(|kind| kind >= 0)
+                    {
+                        // Hosted parameter data remains authored when its instrument is replaced.
+                        continue;
+                    }
                     if slot < 0 {
                         return unsupported(format!("{:?} instrument automation", self.id));
                     }

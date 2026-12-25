@@ -6,6 +6,9 @@ use super::{Biquad, Coeff, DcBlock, Ramp, exp_map, parameter_index, random, tanh
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
+mod observation;
+use observation::Meter;
+
 const DEFAULTS: [f32; 14] = [
     0.55, 0.35, 0.0, 0.15, 0.0, 0.0, 0.85, 1.0, 0.0, 0.5, 0.333, 0.0, 0.0, 0.0,
 ];
@@ -41,6 +44,7 @@ pub(super) struct Crush {
     seed: u32,
     quiet_frames: usize,
     feed_peak: f32,
+    meter: Option<Meter>,
 }
 
 impl Crush {
@@ -67,6 +71,7 @@ impl Crush {
             seed: 0xDEAD_BEEF,
             quiet_frames: 0,
             feed_peak: 0.0,
+            meter: None,
         }
     }
 }
@@ -88,11 +93,124 @@ fn shape(value: f32, mode: u8) -> f32 {
 
 impl Processor for Crush {
     fn reset(&mut self) {
+        let meter = self.meter.take();
         *self = Self::from_params(self.params, self.rate);
+        self.meter = meter;
+        if let Some(meter) = &mut self.meter {
+            meter.reset(true);
+        }
+    }
+
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Deferred)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(14)
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter
+            .get_or_insert_with(|| Meter::new(self.rate, self.params));
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        self.meter.as_ref().map(Meter::layers)
+    }
+
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        if id != 0 {
+            return false;
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.reset(false);
+        }
+        self.quiet_frames = 0;
+        true
     }
 
     fn parameter_count(&self) -> u32 {
         NAMES.len() as u32
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let mode = ["Digital", "Analog", "Fold"][(p[2] * 2.0).round() as usize];
+        let rate = exp_map(p[1], 500.0, self.rate * 0.48);
+        let mut text = format!(
+            "{mode} - {:.1} bit - rate {rate:.0} Hz (hold {:.1}) - drive {:+.1} dB - wet {:.0} %",
+            1.0 + p[0] * 23.0,
+            (self.rate / rate).max(1.0),
+            -12.0 + p[10] * 36.0,
+            p[7] * 100.0
+        );
+        for (name, amount) in ["dither", "jitter", "noise"]
+            .into_iter()
+            .zip(p[3..6].iter().copied())
+        {
+            if amount > 0.001 {
+                let _ = write!(text, " - {name} {:.0} %", amount * 100.0);
+            }
+        }
+        let _ = write!(
+            text,
+            " - post filter {:.0} Hz - output {:+.1} dB",
+            exp_map(p[6], 200.0, 20000.0),
+            (p[9] - 0.5) * 24.0
+        );
+        for (name, enabled) in [
+            (" - anti-alias", p[8]),
+            (" - auto gain", p[11]),
+            (" - DC filter", p[12]),
+        ] {
+            if enabled >= 0.5 {
+                text.push_str(name);
+            }
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{level, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<32>(observer)?;
+        let folds = if sc[18] == 2.0 {
+            format!(" - {} folds", sc[17] as i32)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "in {} dBFS peak / {} RMS - out {} dBFS peak / {} RMS - crest {:.1} dB - peaks since reset in {}, out {} - {:.1} bit ({:.0} levels, quantisation noise {:.0} dB) - {:.0} Hz of {:.0} (hold {:.1} samples, Nyquist {:.0} Hz) - added content (THD+N) {:.1} % - images above Nyquist {} dB - driven peak x{:.2}{folds} - auto gain {:+.1} dB - CPU {:.2} %",
+            level(sc[0]),
+            level(sc[2]),
+            level(sc[1]),
+            level(sc[3]),
+            sc[4],
+            level(sc[25]),
+            level(sc[24]),
+            sc[8],
+            sc[9],
+            sc[10],
+            sc[6],
+            sc[5],
+            sc[7],
+            sc[20],
+            sc[11] * 100.0,
+            level(sc[12]),
+            sc[16],
+            sc[13],
+            sc[14] * 100.0
+        ))
     }
 
     fn parameter_index(&self, key: &str) -> Option<u32> {
@@ -101,6 +219,9 @@ impl Processor for Crush {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         self.params[index as usize] = value.clamp(0.0, 1.0);
+        if let Some(meter) = &self.meter {
+            meter.set_parameter(index as usize, self.params[index as usize]);
+        }
         self.quiet_frames = 0;
         self.feed_peak = 0.0;
     }
@@ -145,6 +266,9 @@ impl Processor for Crush {
         self.output.begin(output_gain, frames.len());
         let mut peak = 0.0_f32;
         let mut feed = 0.0_f32;
+        if let Some(meter) = &mut self.meter {
+            meter.begin();
+        }
         for frame in frames.iter_mut() {
             let dry = *frame;
             for (c, dry_sample) in dry.into_iter().enumerate() {
@@ -185,7 +309,12 @@ impl Processor for Crush {
                 if silent {
                     feed = feed.max(sample.abs());
                 }
-                *sample = dry[c] * (1.0 - wet) + *sample * wet;
+            }
+            if let Some(meter) = &mut self.meter {
+                meter.sample(dry, drive_gain, value);
+            }
+            for (sample, dry) in value.iter_mut().zip(dry) {
+                *sample = dry * (1.0 - wet) + *sample * wet;
             }
             for (power, [left, right]) in self.power.iter_mut().zip([dry, value]) {
                 let squares =
@@ -206,6 +335,15 @@ impl Processor for Crush {
                 peak = peak.max(sample.abs());
                 sample
             });
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.end(
+                frames.len(),
+                peak,
+                drive_gain,
+                self.power,
+                self.compensation,
+            );
         }
         self.feed_peak = if feed > self.feed_peak {
             feed

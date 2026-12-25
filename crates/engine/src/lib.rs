@@ -6,9 +6,11 @@ pub mod custom;
 mod effect_observation;
 mod effects;
 pub use effect_observation::{ActionSender, EffectId, EffectObserver, EffectReadback};
+mod external_midi;
 #[cfg(unix)]
 mod hosted;
 mod instrument;
+pub use external_midi::ExternalMidiOutput;
 mod live_midi;
 pub use live_midi::{
     ControllerReceipts, InstrumentReadback, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent,
@@ -22,16 +24,26 @@ mod modulation;
 pub use metronome::ClickDestination;
 mod parallel;
 pub use parallel::{
-    ParallelCancellation, ParallelOfflineRenderer, ParallelRenderError, ParallelWorkerStats,
+    AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,
+    AnticipativeStats, HybridCounters, HybridObserver, HybridStatistics, ParallelCancellation,
+    ParallelOfflineRenderer, ParallelRenderError, ParallelWorkerStats,
 };
 mod prepare;
 mod rack;
 mod rack_observation;
+mod routing_activity;
 pub use rack_observation::{RackAddress, RackObserver};
+pub use routing_activity::{
+    ActivityEndpoint, ActivityStripPlan, RoutingActivityPlan, RoutingActivityReadback,
+    RoutingActivityRequest, RoutingEndpointSerials,
+};
 mod session_playback;
 mod stereo_measure;
 pub use stereo_measure::{StereoMaster, StereoMeasure, StereoReadback};
 mod streaming;
+
+#[cfg(unix)]
+pub mod release_diagnostics;
 pub use streaming::{
     MAX_STREAMED_CLIPS, StreamingCancellation, StreamingObserver, StreamingPolicy, StreamingStats,
 };
@@ -62,7 +74,7 @@ type HostedInserts = ();
 #[cfg(unix)]
 pub use hosted::{
     HostedInsertError, HostedNode, HostedOfflineRenderer, HostedTelemetry, PreparedHostedInsert,
-    PreparedOfflineHostedInsert,
+    PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
 };
 use instrument::{MidiRender, PlayedInstrument, SessionClip};
 use ndms_instruments::InstrumentError;
@@ -75,7 +87,7 @@ use streaming::StreamConfig;
 use thiserror::Error;
 
 pub use session_playback::{
-    SceneClockChange, SceneError, SessionClock, SessionMeter, SessionTransition,
+    SceneClockChange, SceneError, SessionClock, SessionMeter, SessionTransition, SlotCapture,
 };
 
 #[derive(Debug, Error)]
@@ -177,6 +189,7 @@ pub struct Renderer {
     position: u64,
     duration: u64,
     tracks: Vec<TrackSource>,
+    hybrid: Option<parallel::HybridLease>,
     mixer: Mixer,
     effects: Effects,
     midi_cc: Vec<Vec<midi_effects::CcRoute>>,
@@ -195,6 +208,7 @@ pub struct Renderer {
     streams: Option<streaming::Streams>,
     streaming_observer: StreamingObserver,
     stereo: Option<Arc<StereoReadback>>,
+    routing_activity: Option<routing_activity::RoutingRenderActivity>,
 }
 
 impl fmt::Debug for Renderer {
@@ -595,11 +609,17 @@ impl Renderer {
         mut monitor: Option<&mut MonitorSource<'_>>,
     ) {
         self.custom_fault = false;
+        if let Some(activity) = &mut self.routing_activity {
+            activity.begin(output.len(), self.sample_rate);
+        }
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
         if self.modulation.is_none()
             && (preview || (self.metronome.is_none() && !self.loop_armed && !player))
         {
             self.render_span(output, cue, (tap, meter), preview, monitor);
+            if let Some(activity) = &self.routing_activity {
+                activity.block().finish(output);
+            }
             if let Some(stereo) = &self.stereo {
                 stereo.observe_internal_master(output, self.sample_rate);
             }
@@ -631,6 +651,7 @@ impl Renderer {
                 && !self.faulted()
                 && let Some(midi) = &mut self.midi
             {
+                midi.update_articulation_gates(&self.mixer);
                 self.faulted |= !midi.schedule(self.position, frames as u32, &mut emit);
             }
             let end = cursor + frames;
@@ -670,6 +691,9 @@ impl Renderer {
         {
             *level = modulation::rms(output);
         }
+        if let Some(activity) = &self.routing_activity {
+            activity.block().finish(output);
+        }
         if let Some(stereo) = &self.stereo {
             stereo.observe_internal_master(output, self.sample_rate);
         }
@@ -707,8 +731,10 @@ impl Renderer {
                 custom_fault,
                 arrangement_running,
                 session_audio,
+                routing_activity,
                 ..
             } = self;
+            let activity = routing_activity.as_ref().map(|activity| activity.block());
             let mut insert_fault = false;
             let (mut levels, mut midi_signals) =
                 modulation.as_mut().map_or((None, None), |modulation| {
@@ -727,7 +753,7 @@ impl Renderer {
                 .map(|metronome| {
                     metronome.render(start, output.len(), tempo, clocks, session_meter)
                 });
-            mixer.process_keyed_sources(
+            mixer.process_observed_keyed_sources(
                 start,
                 output,
                 (cue.as_deref_mut(), click),
@@ -749,7 +775,7 @@ impl Renderer {
                                     *sample_rate,
                                     index,
                                     start,
-                                    (frames, key),
+                                    (frames, key, activity),
                                 );
                                 *faulted |= events.is_none();
                                 *custom_fault |= instrument.custom_faulted();
@@ -785,21 +811,39 @@ impl Renderer {
                         NodeId::Master => &[],
                     };
                     insert_fault |= effects.process(id, start, frames, key, params, routes);
+                    if let (Some(activity), Some(slot)) = (activity, id.slot) {
+                        activity.audio_effect(
+                            id.node,
+                            slot,
+                            frames,
+                            key.connected.then_some(key.frames),
+                        );
+                    }
                 },
-                (tap, |node, start, frames| {
-                    if let NodeId::Track(index) = node
-                        && let Some(stereo) = stereo
-                    {
-                        stereo.observe_track(index, frames, *sample_rate);
-                    }
-                    if let NodeId::Track(index) = node
-                        && let Some(levels) = levels.as_deref_mut()
-                        && let Some(level) = levels[index].as_mut()
-                    {
-                        *level = modulation::rms(frames);
-                    }
-                    meter(node, start, frames);
-                }),
+                (
+                    tap,
+                    |node, start, frames| {
+                        if let NodeId::Track(index) = node
+                            && let Some(stereo) = stereo
+                        {
+                            stereo.observe_track(index, frames, *sample_rate);
+                        }
+                        if let NodeId::Track(index) = node
+                            && let Some(levels) = levels.as_deref_mut()
+                            && let Some(level) = levels[index].as_mut()
+                        {
+                            *level = modulation::rms(frames);
+                        }
+                        meter(node, start, frames);
+                    },
+                    |node, frames| {
+                        if let Some(activity) = activity
+                            && node != NodeId::Master
+                        {
+                            activity.audio_boundary(node, frames);
+                        }
+                    },
+                ),
             );
             *custom_fault |= insert_fault;
         }
@@ -972,12 +1016,31 @@ impl Renderer {
     }
 
     pub fn seek_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
+        self.seek_inner(frame, false, emit);
+    }
+
+    pub fn seek_while_playing(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
+        self.seek_inner(frame, true, emit);
+    }
+
+    fn seek_inner(&mut self, frame: u64, rolling: bool, emit: impl FnMut(SessionTransition)) {
         if let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
         self.mixer.reset();
         self.effects.reset();
-        self.reset_instruments(frame);
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                if rolling {
+                    source.release_for_playback_seek();
+                } else {
+                    source.reset();
+                }
+            }
+        }
+        if let Some(midi) = &mut self.midi {
+            midi.seek(frame);
+        }
         if let Some(modulation) = &mut self.modulation {
             modulation.reset();
         }
@@ -997,6 +1060,9 @@ impl Renderer {
         self.custom_fault = false;
         self.arrangement_running = true;
         self.position = frame;
+        if let Some(hybrid) = &self.hybrid {
+            hybrid.seek(frame);
+        }
         if self.streams.is_some() {
             for clip in self.arrangement_audio_clips() {
                 if let Some((pages, window)) =
@@ -1121,6 +1187,12 @@ impl Renderer {
     }
 
     fn check_offline_hosting(&self) -> Result<(), RenderError> {
+        if self.hybrid.is_some() {
+            return Err(RenderError::Unsupported {
+                location: "Offline output".into(),
+                feature: "an anticipative device graph".into(),
+            });
+        }
         #[cfg(unix)]
         if self.effects.has_realtime_hosted()
             || self.tracks.iter().any(|source| {
@@ -1313,6 +1385,7 @@ impl Renderer {
 enum TrackSource {
     Clips(Vec<Clip>),
     ParallelAudio(parallel::Block),
+    HybridClip(parallel::HybridClip),
     Frozen { audio: Arc<Audio>, latency: usize },
     Instrument(Box<PlayedInstrument>),
     Silent,
@@ -1321,13 +1394,9 @@ enum TrackSource {
 impl TrackSource {
     fn process_audio(&self, start: u64, frames: &mut [Frame]) {
         match self {
-            Self::Clips(clips) => {
-                let end = start.saturating_add(frames.len() as u64);
-                for clip in clips {
-                    clip.mix(frames, start..end);
-                }
-            }
+            Self::Clips(clips) => parallel::mix_clips(clips, start, frames),
             Self::ParallelAudio(block) => block.copy_to(start, frames),
+            Self::HybridClip(source) => source.render(start, frames),
             Self::Frozen { audio, .. } => {
                 if let Ok(start) = usize::try_from(start)
                     && let Some(source) = audio.frames.get(start..)

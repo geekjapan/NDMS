@@ -3,7 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod commit;
+mod controller;
 pub(crate) mod monitor;
+mod performance;
 mod self_test;
 pub(crate) mod session;
 
@@ -61,6 +63,7 @@ struct MidiLane {
     track: i32,
     held: Vec<NotaRecordHeldNote>,
     notes: Vec<TimedNote>,
+    controllers: Vec<controller::Captured>,
 }
 
 struct TimedNote {
@@ -78,7 +81,7 @@ struct Take {
     loop_window: Option<LoopWindow>,
     audio: Vec<AudioLane>,
     midi: Vec<MidiLane>,
-    spans: Vec<NotaPassSpan>,
+    spans: Vec<performance::Span>,
     blocks: VecDeque<Block>,
     pending_frames: usize,
     slots: Vec<session::SlotTake>,
@@ -252,6 +255,7 @@ fn select_lanes(
                     track,
                     held: Vec::new(),
                     notes: Vec::new(),
+                    controllers: Vec::new(),
                 });
             }
             continue;
@@ -329,22 +333,21 @@ fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
             .cached_renderer()
             .map_or(0, |r| r.session_track_count())
         {
-            let Some(scene) = engine.cached_renderer().and_then(|r| r.active_slot(index)) else {
+            let Some((scene, position, gain)) = engine
+                .cached_renderer()
+                .and_then(|r| r.active_slot_capture(index, engine.frame()))
+            else {
                 continue;
             };
             let Some(track) = engine.track_id(index) else {
                 continue;
             };
-            let local_beat = engine
-                .cached_renderer()
-                .and_then(|renderer| renderer.active_slot_position(index))
-                .unwrap_or(0.0);
             add_span(
                 &mut take,
                 track,
                 scene as i32,
                 start,
-                local_beat,
+                (position, gain),
                 slot_warped(engine, index, scene),
             );
         }
@@ -382,12 +385,7 @@ fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
             }
         }
     }
-    for span in &mut take.spans {
-        if span.open != 0 {
-            span.end_beat = end;
-            span.open = 0;
-        }
-    }
+    performance::close_all(&mut take.spans, end);
     let rollback = take.started_transport.then_some(take.return_to);
     if let Err(error) = commit::place(engine, &take, true, None) {
         engine.recording.take = Some(take);
@@ -607,6 +605,7 @@ pub(crate) fn record_midi(
     {
         for lane in &mut take.midi {
             lane.notes.retain(|note| note.pass >= take.pass);
+            lane.controllers.retain(|point| point.pass >= take.pass);
         }
         take.replace_triggered = true;
     }
@@ -635,17 +634,18 @@ pub(crate) fn record_midi(
     }
 }
 
+pub(crate) use controller::{controller_fold_selftest, record_control};
+
 pub(crate) fn advance_arrangement(
     engine: &mut Engine,
     first_frame: u64,
     frames: usize,
     replace: bool,
 ) {
-    let Some(take) = engine
-        .recording
-        .take
-        .as_mut()
-        .filter(|take| take.slots.is_empty() && !take.midi.is_empty())
+    let Some(take) =
+        engine.recording.take.as_mut().filter(|take| {
+            take.slots.is_empty() && (!take.midi.is_empty() || !take.spans.is_empty())
+        })
     else {
         return;
     };
@@ -666,6 +666,7 @@ pub(crate) fn advance_arrangement(
     let wraps = 1 + (elapsed - end) / window.frames as u64;
     let loop_end = take.beat_after_frames(window.beat, window.frames);
     for _ in 0..wraps {
+        performance::rollover(&mut take.spans, window.beat, loop_end);
         for lane in &mut take.midi {
             for note in &mut lane.held {
                 if loop_end - note.start_beat >= 1.0 / 64.0 {
@@ -684,7 +685,14 @@ pub(crate) fn advance_arrangement(
     }
 }
 
-fn add_span(take: &mut Take, track: i32, slot: i32, beat: f64, position: f64, warped: bool) {
+fn add_span(
+    take: &mut Take,
+    track: i32,
+    slot: i32,
+    beat: f64,
+    (position, gain): (f64, f32),
+    warped: bool,
+) {
     if !take.slots.is_empty()
         || take
             .audio
@@ -693,15 +701,21 @@ fn add_span(take: &mut Take, track: i32, slot: i32, beat: f64, position: f64, wa
     {
         return;
     }
-    take.spans.push(NotaPassSpan {
-        track_id: track,
-        slot,
-        start_beat: beat,
-        end_beat: beat,
-        slot_pos: position,
-        open: 1,
-        warped: i32::from(warped),
-    });
+    performance::begin(
+        &mut take.spans,
+        performance::Span {
+            wire: NotaPassSpan {
+                track_id: track,
+                slot,
+                start_beat: beat,
+                end_beat: beat,
+                slot_pos: position,
+                open: 1,
+                warped: i32::from(warped),
+            },
+            gain,
+        },
+    );
 }
 
 fn slot_warped(engine: &Engine, index: usize, scene: usize) -> bool {
@@ -720,19 +734,26 @@ pub(crate) fn session_transition(engine: &mut Engine, event: &SessionTransition)
         return;
     };
     let warped = slot_warped(engine, event.track, event.scene);
+    let phase_and_gain = event
+        .capture
+        .map_or((0.0, 1.0), |capture| (capture.phase(), capture.gain()));
     let Some(take) = &mut engine.recording.take else {
         return;
     };
     let beat = take.tempo.frame_to_beat(event.frame, take.rate);
     if event.started {
-        add_span(take, track, event.scene as i32, beat, 0.0, warped);
-    } else if let Some(span) =
-        take.spans.iter_mut().rev().find(|span| {
-            span.track_id == track && span.open != 0 && span.slot == event.scene as i32
-        })
-    {
-        span.end_beat = beat;
-        span.open = 0;
+        add_span(
+            take,
+            track,
+            event.scene as i32,
+            beat,
+            phase_and_gain,
+            warped,
+        );
+    } else {
+        performance::close_matching(&mut take.spans, beat, |span| {
+            span.track_id == track && span.slot == event.scene as i32
+        });
     }
 }
 
@@ -1181,7 +1202,7 @@ pub unsafe extern "C" fn nota_engine_session_pass_spans(
             for (index, mut span) in take
                 .spans
                 .iter()
-                .copied()
+                .map(|span| span.wire)
                 .take(cap.max(0) as usize)
                 .enumerate()
             {

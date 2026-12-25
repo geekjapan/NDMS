@@ -159,18 +159,7 @@ impl View {
         };
 
         let test = if input > 0.004 { input.min(1.0) } else { 0.5 };
-        let samples = std::array::from_fn::<_, 128, _>(|index| {
-            curve(test * (TAU * index as f64 / 128.0).sin() as f32)
-        });
-        let harmonics = std::array::from_fn::<_, 7, _>(|harmonic| {
-            let [mut real, mut imag] = [0.0; 2];
-            for (index, &sample) in samples.iter().enumerate() {
-                let (sin, cos) = (TAU * ((harmonic + 1) * index) as f64 / 128.0).sin_cos();
-                real += f64::from(sample) * cos;
-                imag += f64::from(sample) * sin;
-            }
-            real.hypot(imag) / 64.0
-        });
+        let harmonics = crate::color::harmonics::amplitudes::<128, 7>(curve, test);
         let base = harmonics[0];
         let thd = if base > 1e-9 {
             harmonics[1..].iter().map(|h| h * h).sum::<f64>().sqrt() / base

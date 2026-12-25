@@ -243,6 +243,89 @@ impl State {
 }
 
 impl Processor for AutoFilter {
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let kind = ["LP", "BP", "HP", "Notch"][selector(p[2], 3)];
+        let slope = if p[3] >= 0.5 { 24 } else { 12 };
+        let circuit = if p[18] >= 0.5 { " analog" } else { "" };
+        let hz = crate::device_text::frequency(exp_map(p[0], 30.0, 18_000.0));
+        let mut text = format!(
+            "{kind} {slope} dB/oct{circuit} - {hz} - Q {:.2}",
+            0.5 + p[1] * 14.5
+        );
+        let target = ["Freq", "Reso", "Freq+Reso"][selector(p[21], 2)];
+        if p[15] >= 0.5 && (p[5] - 0.5).abs() > 0.004 {
+            let hold = if p[8] < 0.5 {
+                String::new()
+            } else if p[22] >= 0.995 {
+                ", hold inf".into()
+            } else {
+                format!(", hold {:.0} ms", 400.0 * p[22] * p[22])
+            };
+            let _ = write!(
+                text,
+                " - ENV -> {target} {:+.0} % ({:.1} / {:.1} ms{hold})",
+                (p[5] - 0.5) * 200.0,
+                exp_map(p[6], 0.1, 500.0),
+                exp_map(p[7], 1.0, 2000.0)
+            );
+        }
+        if p[16] >= 0.5 && p[9] > 0.004 {
+            let wave = ["Sine", "Tri", "Saw", "Square", "S&H"][selector(p[11], 4)];
+            let rate = if p[19] >= 0.5 {
+                ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"][selector(p[10], 7)]
+                    .to_owned()
+            } else {
+                format!("{:.2} Hz", exp_map(p[10], 0.01, 40.0))
+            };
+            let retrigger = if p[25] >= 0.5 { " retrig" } else { "" };
+            let _ = write!(
+                text,
+                " - LFO {wave} {rate} -> {target} {:.0} %{retrigger}",
+                p[9] * 100.0
+            );
+        }
+        if p[13] > 0.004 {
+            let _ = write!(text, " - drive {:.0} %", p[13] * 100.0);
+        }
+        let _ = write!(text, " - mix {:.0} %", p[14] * 100.0);
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{frequency, peak_db, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<16>(observer)?;
+        let hz = exp_map(sc[0], 30.0, 18_000.0);
+        let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+        let note = midi.round() as i32;
+        let name = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ][note.rem_euclid(12) as usize];
+        let hold = if sc[12] > 0.5 { " (held)" } else { "" };
+        Some(format!(
+            "cutoff {} ({name}{} {:+.0} ct) - reso {:.0} % - env {:.1} dB{hold} - lfo {:+.2} phase {:.0} deg - onsets {:.0}",
+            frequency(hz),
+            note / 12 - 1,
+            (midi - f64::from(note)) * 100.0,
+            sc[2] * 100.0,
+            peak_db(sc[3]),
+            sc[4],
+            sc[5].max(0.0) * 360.0,
+            sc[11]
+        ))
+    }
+
     fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
         if frames.is_empty() {
             return;

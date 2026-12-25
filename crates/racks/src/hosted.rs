@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeMap;
+
+use ndms_effects::{Frame, ProcessContext};
+
+use crate::{Child, RackError};
+
+/// Address of an audio effect within an already validated rack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HostedEffectAddress {
+    pub drum: Option<usize>,
+    pub chain: usize,
+    pub slot: usize,
+}
+
+/// An explicitly prepared plugin backend for one chain insert.
+/// The caller chooses a worker appropriate for the render mode.
+pub trait HostedEffect: Send {
+    fn identifier(&self) -> &str;
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
+    fn latency_frames(&self) -> usize;
+    fn reset(&mut self);
+}
+
+pub type HostedEffects = BTreeMap<HostedEffectAddress, Box<dyn HostedEffect>>;
+
+pub(crate) fn take(
+    hosts: &mut HostedEffects,
+    address: HostedEffectAddress,
+    child: &Child,
+) -> Result<Option<Box<dyn HostedEffect>>, RackError> {
+    let Some(host) = hosts.remove(&address) else {
+        return Ok(None);
+    };
+    if child.bypassed || child.kind != -1 || child.plugin_id != host.identifier() {
+        return Err(RackError::Invalid(
+            "hosted effect binding does not match rack child",
+        ));
+    }
+    Ok(Some(host))
+}
+
+/// Address of a hosted instrument at a playable chain or drum pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HostedInstrumentAddress {
+    pub drum: Option<usize>,
+    pub chain: usize,
+}
+
+pub trait HostedInstrument: Send {
+    fn identifier(&self) -> &str;
+    fn process(
+        &mut self,
+        frames: &mut [Frame],
+        events: &[ndms_midi::MidiEvent],
+        context: ProcessContext<'_>,
+    );
+    fn latency_frames(&self) -> usize;
+    fn reset(&mut self);
+}
+
+pub type HostedInstruments = BTreeMap<HostedInstrumentAddress, Box<dyn HostedInstrument>>;
+
+#[derive(Default)]
+pub struct RackHosts {
+    pub effects: HostedEffects,
+    pub instruments: HostedInstruments,
+}

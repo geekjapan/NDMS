@@ -72,6 +72,46 @@ impl Compressor {
 }
 
 impl Processor for Compressor {
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let character = ["Clean", "Glue", "Punch", "Opto", "FET"][p[12].round() as usize];
+        let detector = ["peak", "RMS", "auto"][p[8].round() as usize];
+        let range = if p[11] >= 47.5 {
+            "off".into()
+        } else {
+            format!("{:.0} dB", p[11])
+        };
+        let release = if p[9] >= 0.5 { " (auto)" } else { "" };
+        let mut observed = [0.0; 14];
+        if let Some(observer) = observer {
+            observer.read_scope(&mut observed);
+        } else if let Some(telemetry) = &self.telemetry {
+            telemetry.observer().read(&mut observed);
+        }
+        let external = if observed[12] > 0.5 {
+            " - external key"
+        } else {
+            ""
+        };
+        let unlinked = if p[20] >= 0.5 { "" } else { " - unlinked" };
+        let listen = if p[15] >= 0.5 {
+            " - LISTEN (key only)"
+        } else {
+            ""
+        };
+        Some(format!(
+            "{character} - threshold {:.1} dB - {:.1}:1 - knee {:.1} dB - attack {:.1} ms / release {:.0} ms{release} - {detector} - range {range} - mix {:.0} % - GR {:.1} dB{external}{unlinked}{listen}",
+            p[0], p[1], p[5], p[2], p[3], p[6], observed[4]
+        ))
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;

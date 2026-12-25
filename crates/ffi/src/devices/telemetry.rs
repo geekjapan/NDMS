@@ -143,11 +143,18 @@ pub unsafe extern "C" fn nota_device_text(
     capacity: i32,
 ) -> i32 {
     access(handle, 0, 0, |engine| {
-        let text = authored_effect(engine, track, index, |kind| {
-            kind == CHAMBER || (id == 0 && matches!(builtin_id(kind), Some("auto-pan" | "vocoder")))
-        })
-        .and_then(|effect| effect.device_text(id))
-        .unwrap_or_default();
+        let text = authored_effect(engine, track, index, |kind| builtin_id(kind).is_some())
+            .and_then(|effect| {
+                let observer = effect_id(engine, track, index).and_then(|effect_id| {
+                    if engine.runtime.running() {
+                        engine.runtime.effect_observer(effect_id)
+                    } else {
+                        engine.cached_renderer()?.effect_observer(effect_id)
+                    }
+                });
+                effect.device_text_observed(id, observer)
+            })
+            .unwrap_or_default();
         if !output.is_null() && capacity > 0 {
             let count = text.len().min(capacity as usize - 1);
             unsafe {

@@ -282,12 +282,35 @@ impl Mixer {
         &mut self,
         start_frame: u64,
         main: &mut [Frame],
+        cue_aux: (Option<&mut [Frame]>, Option<AuxInput<'_>>),
+        source: impl FnMut(usize, u64, &mut [Frame], Option<InstrumentKey<'_>>),
+        effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        (before, after): (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
+    ) {
+        self.process_observed_keyed_sources(
+            start_frame,
+            main,
+            cue_aux,
+            source,
+            effects,
+            (before, after, |_, _| {}),
+        );
+    }
+
+    pub fn process_observed_keyed_sources(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
         (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
         mut source: impl FnMut(usize, u64, &mut [Frame], Option<InstrumentKey<'_>>),
         mut effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
-        (mut before, mut after): (
+        (mut before, mut after, mut boundary): (
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, &[Frame]),
         ),
     ) {
         if let Some(output) = cue.as_ref() {
@@ -331,7 +354,7 @@ impl Mixer {
                 } = &mut rest[0];
                 let buffer = &mut buffer[..block.len()];
                 buffer.fill([0.0; 2]);
-                if let graph::Operation::Source(Some(track)) = operation {
+                if let graph::Operation::Source(Some(track), _) = operation {
                     let input = key
                         .as_mut()
                         .map(|key| key.instrument_key(ready, block.len()));
@@ -363,7 +386,7 @@ impl Mixer {
                     }
                 }
                 match operation {
-                    graph::Operation::Source(_) => {}
+                    graph::Operation::Source(_, node) => boundary(*node, buffer),
                     graph::Operation::Effect { id, lanes } => {
                         let sidechain = match key {
                             Some(key) => key.render(&ready[key.from].buffer[..block.len()]),
@@ -460,6 +483,11 @@ impl Mixer {
                 key.reset();
             }
         }
+    }
+
+    /// Whether the graph's mute and solo gates allow this track to sound.
+    pub fn track_audible(&self, track: usize) -> bool {
+        self.graph.track_audible(track)
     }
 
     /// Cumulative latency present at the track's post-insert tap.

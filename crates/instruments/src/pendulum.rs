@@ -525,6 +525,10 @@ impl VoiceEngine for Pendulum {
         }
     }
 
+    fn release_for_playback_seek(&mut self) {
+        self.stop();
+    }
+
     fn reset(&mut self) {
         self.stop();
         self.balls = initial_balls();

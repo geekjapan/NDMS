@@ -4,7 +4,7 @@ use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::json;
 
-use crate::{MidiEvent, MidiEventKind, MidiTimeline};
+use crate::{ArticulationAction, MidiEvent, MidiEventKind, MidiTimeline};
 
 fn example() -> MidiTimeline {
     let document = ProjectDocument::new();
@@ -48,10 +48,14 @@ fn switches(events: &[(u64, MidiEvent)], key: u8) -> Vec<(u64, bool, u8)> {
     events
         .iter()
         .filter_map(|(frame, event)| match event.kind {
-            MidiEventKind::NoteOn { pitch, .. } if pitch == key => {
+            MidiEventKind::ArticulationAction(ArticulationAction::KeyOn { pitch, .. })
+                if pitch == key =>
+            {
                 Some((*frame, true, event.channel))
             }
-            MidiEventKind::NoteOff { pitch, .. } if pitch == key => {
+            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, .. })
+                if pitch == key =>
+            {
                 Some((*frame, false, event.channel))
             }
             _ => None,
@@ -63,7 +67,7 @@ fn switches(events: &[(u64, MidiEvent)], key: u8) -> Vec<(u64, bool, u8)> {
 fn overlapping_clips_reselect_latches_and_share_keys_across_articulations() {
     let timeline = example();
     let mut arrangement = Vec::new();
-    timeline.arrangement_events(0, 3000, |mut event| {
+    timeline.arrangement_track_events(0, 0, 3000, |mut event| {
         let frame = u64::from(event.frame_offset);
         event.frame_offset = 0;
         arrangement.push((frame, event));
@@ -83,18 +87,18 @@ fn overlapping_clips_reselect_latches_and_share_keys_across_articulations() {
     );
     assert!(matches!(
         arrangement[1].1.kind,
-        MidiEventKind::NoteOn { pitch: 24, .. }
+        MidiEventKind::ArticulationAction(ArticulationAction::KeyOn { pitch: 24, .. })
     ));
     assert_eq!(
         arrangement[2].1.kind,
-        MidiEventKind::ControlChange {
+        MidiEventKind::ArticulationAction(ArticulationAction::Control {
             controller: 58,
             value: 81
-        }
+        })
     );
     assert_eq!(
         arrangement[3].1.kind,
-        MidiEventKind::ProgramChange { program: 12 }
+        MidiEventKind::ArticulationAction(ArticulationAction::Program { program: 12 })
     );
     assert!(matches!(
         arrangement[4].1.kind,
@@ -144,11 +148,21 @@ fn loop_seam_releases_indexed_keys_before_the_new_latch() {
     assert_eq!(switches(&events, 24), [(1000, true, 0)]);
     let release = events
         .iter()
-        .position(|(_, event)| matches!(event.kind, MidiEventKind::NoteOff { pitch: 30, .. }))
+        .position(|(_, event)| {
+            matches!(
+                event.kind,
+                MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch: 30, .. })
+            )
+        })
         .unwrap();
     let press = events
         .iter()
-        .position(|(_, event)| matches!(event.kind, MidiEventKind::NoteOn { pitch: 24, .. }))
+        .position(|(_, event)| {
+            matches!(
+                event.kind,
+                MidiEventKind::ArticulationAction(ArticulationAction::KeyOn { pitch: 24, .. })
+            )
+        })
         .unwrap();
     assert!(release < press);
 }
@@ -174,4 +188,48 @@ fn switching_from_indexed_playback_transfers_each_switch_hold_without_repressing
         })
         .unwrap();
     assert_eq!(switches(&events, 24), [(20, false, 0)]);
+}
+
+#[test]
+fn muting_flushes_the_switch_without_restarting_the_session_slot() {
+    let empty = ProjectDocument::new();
+    let mut manifest = empty.manifest().clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["session"] = json!({"launchQuant":0});
+    manifest["tracks"] = json!([{
+        "type": 1,
+        "articulationMap": {
+            "format":"nota-articulation-map","version":1,"articulations":[
+                {"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":100}]},
+                {"id":2,"trigger":"momentary","actions":[{"kind":"keyswitch","data1":24,"data2":100}]}
+            ]
+        },
+        "sessionSlots":[{"scene":0,"lengthBeats":4.0,"notes":[
+            {"start":0.0,"length":1.0,"pitch":60,"articulation":1},
+            {"start":0.046875,"length":1.0,"pitch":61,"articulation":2}
+        ]}]
+    }]);
+    let document = empty.with_manifest(manifest).unwrap();
+    let timeline =
+        MidiTimeline::prepare(&document, &TempoMap::constant(120.0).unwrap(), 48_000).unwrap();
+    let mut player = timeline.new_player();
+    player.queue_slot(&timeline, 0, 0).unwrap();
+    let mut events = Vec::new();
+    for (start, frames, audible) in [(0, 512, true), (512, 256, false), (768, 512, true)] {
+        player.set_articulation_enabled(0, audible);
+        player
+            .process(&timeline, frames, |event| {
+                events.push((start + u64::from(event.frame_offset), event));
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        switches(&events, 24),
+        [(0, true, 0), (512, false, 0), (1125, true, 0)]
+    );
+    assert!(
+        player
+            .active_slot_position(&timeline, 0)
+            .is_some_and(|beat| (beat - 1280.0 / 24_000.0).abs() < 1e-9)
+    );
 }

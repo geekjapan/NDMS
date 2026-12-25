@@ -489,7 +489,8 @@ fn session_commits_only_uncancelled_scene_and_returns_to_chased_arrangement() {
             track: 0,
             scene: 0,
             frame: 24_000,
-            started: true
+            started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         }]
     );
     assert!(main.iter().any(|sample| *sample != [0.0; 2]));
@@ -505,7 +506,8 @@ fn session_commits_only_uncancelled_scene_and_returns_to_chased_arrangement() {
             track: 0,
             scene: 0,
             frame: 24_128,
-            started: false
+            started: false,
+            capture: None,
         }
     );
     assert_eq!(renderer.session_bpm(), 60.0);
@@ -536,13 +538,15 @@ fn slot_queue_seek_and_cancel_have_exact_transition_frames() {
                 track: 0,
                 scene: 0,
                 frame: 0,
-                started: true
+                started: true,
+                capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
             },
             SessionTransition {
                 track: 0,
                 scene: 0,
                 frame: 128,
-                started: false
+                started: false,
+                capture: None,
             },
         ]
     );
@@ -646,7 +650,8 @@ fn audio_session_repeats_local_pcm_and_stops_when_launched_from_stopped() {
             track: 0,
             scene: 0,
             frame: 0,
-            started: true
+            started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         }
     );
     assert_eq!(renderer.active_slot(0), Some(0));
@@ -661,7 +666,8 @@ fn audio_session_repeats_local_pcm_and_stops_when_launched_from_stopped() {
             track: 0,
             scene: 0,
             frame: 1_500,
-            started: false
+            started: false,
+            capture: None,
         })
     );
 }
@@ -777,7 +783,8 @@ fn meters_and_session_transitions_share_one_render_pass() {
             track: 0,
             scene: 0,
             frame: 0,
-            started: true
+            started: true,
+            capture: Some(ndms_engine::SlotCapture::new(0.0, 1.0)),
         }]
     );
     let peak = main
@@ -911,7 +918,8 @@ fn track_return_cancels_its_launch_without_stopping_other_tracks() {
             track: 0,
             scene: 0,
             frame: 80,
-            started: false
+            started: false,
+            capture: None,
         }]
     );
 
@@ -923,7 +931,8 @@ fn track_return_cancels_its_launch_without_stopping_other_tracks() {
             track: 1,
             scene: 0,
             frame: 81,
-            started: false
+            started: false,
+            capture: None,
         }
     );
     assert!(renderer.arrangement_active());
@@ -977,7 +986,8 @@ fn persisted_launch_velocity_scales_only_the_audio_slot_and_quantizes_scene_stop
             track: 0,
             scene: 0,
             frame: 750,
-            started: false
+            started: false,
+            capture: None,
         }]
     );
     assert!(tail[480..].iter().all(|frame| *frame == [0.0; 2]));
@@ -1019,4 +1029,31 @@ fn scene_signature_runs_the_click_clock_and_keeps_authored_meter_lane_precedence
     assert!((overridden.frames[12_001][0] - 0.065_217_77).abs() < 1e-7);
     with_scene.return_to_arrangement();
     assert_eq!(with_scene.session_meter().unwrap().numerator, 7);
+}
+
+#[test]
+fn slot_capture_survives_follow_in_the_same_render_callback() {
+    let session = midi_session_project(false);
+    let mut manifest = session.manifest().clone();
+    manifest["session"] = json!({"launchQuant": 0.0});
+    manifest["tracks"][0]["sessionSlots"] = json!([
+        {"scene":0,"lengthBeats":0.25,"loop":true,"notes":[]},
+        {"scene":1,"lengthBeats":0.25,"loop":true,"legato":true,"velocityAmount":1.0,
+         "followA":3,"chanceA":100,"followBeats":0.004,"notes":[]}
+    ]);
+    let project = session.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&project, RATE).unwrap();
+    renderer.queue_slot(0, 0).unwrap();
+    renderer.process_with_session_changes(&mut [[0.0; 2]; 240], |_| {});
+    renderer.queue_slot_with_velocity(0, 1, 0.5, true).unwrap();
+    let mut transitions = Vec::new();
+    renderer.process_with_session_changes(&mut [[0.0; 2]; 256], |event| transitions.push(event));
+    assert_eq!(renderer.active_slot(0), Some(0));
+    let superseded = transitions
+        .iter()
+        .find(|event| event.scene == 1 && event.started)
+        .unwrap();
+    let capture = superseded.capture.unwrap();
+    assert!((capture.phase() - 0.01).abs() < 1e-9);
+    assert_eq!(capture.gain(), 0.5);
 }

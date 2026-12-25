@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_midi::MidiError;
-pub use ndms_midi::{SceneClockChange, SessionClock, SessionMeter};
+pub use ndms_midi::{SceneClockChange, SessionClock, SessionMeter, SlotCapture};
 use thiserror::Error;
 
 use crate::{Renderer, TrackSource};
@@ -26,6 +26,7 @@ pub struct SessionTransition {
     pub scene: usize,
     pub frame: u64,
     pub started: bool,
+    pub capture: Option<SlotCapture>,
 }
 
 impl Renderer {
@@ -119,6 +120,7 @@ impl Renderer {
                 scene,
                 frame: self.position,
                 started: false,
+                capture: None,
             });
         }
         Ok(())
@@ -126,6 +128,11 @@ impl Renderer {
 
     pub fn active_slot_position(&self, track: usize) -> Option<f64> {
         self.midi.as_ref()?.active_slot_position(track)
+    }
+
+    /// Read the current slot's capture phase and launch gain at a renderer frame.
+    pub fn active_slot_capture(&self, track: usize, frame: u64) -> Option<(usize, f64, f32)> {
+        self.midi.as_ref()?.active_slot_capture(track, frame)
     }
 
     pub fn pending_scene(&self) -> Option<usize> {
@@ -273,6 +280,11 @@ impl Renderer {
             return midi.player.beat();
         }
         self.tempo.frame_to_beat(self.position, self.sample_rate)
+    }
+
+    /// Resolve an Arrangement beat against this graph's prepared clock.
+    pub fn arrangement_frame_at(&self, beat: f64) -> u64 {
+        self.tempo.beat_to_frame(beat, self.sample_rate)
     }
 
     /// The latest applied scene signature, if any. An authored meter lane leads DSP.

@@ -38,7 +38,7 @@ pub(crate) struct Stage {
 
 #[derive(Debug)]
 pub(crate) enum Operation {
-    Source(Option<usize>),
+    Source(Option<usize>, NodeId),
     Effect {
         id: EffectId,
         lanes: Vec<ParameterLane>,
@@ -465,7 +465,7 @@ impl Graph {
                 && (connections.own_solo[index] || strip.cue || !connections.solo[index]))
                 .then_some(index);
             let dry = builder.stage(
-                Operation::Source(dry_source),
+                Operation::Source(dry_source, strip.id),
                 dry_source.map_or(0, &mut source_latency),
             );
             if let Some(key) = strip.instrument_key.filter(|_| dry_source.is_some()) {
@@ -587,6 +587,12 @@ impl Graph {
         }
     }
 
+    pub fn track_audible(&self, track: usize) -> bool {
+        track < self.tracks.len() - 1
+            && matches!(&self.stages[self.tracks[track]].operation,
+                Operation::Fader(fader) if fader.meter_audible)
+    }
+
     pub fn track_latency(&self, track: usize) -> Option<usize> {
         (track < self.tracks.len() - 1).then(|| self.stages[self.tracks[track]].arrival)
     }
@@ -648,7 +654,7 @@ impl Builder {
             for input in &stage.inputs {
                 successors[input.from].push(to);
             }
-            if !matches!(stage.operation, Operation::Source(_))
+            if !matches!(stage.operation, Operation::Source(..))
                 && let Some(key) = &stage.key
             {
                 successors[key.from].push(to);
@@ -658,7 +664,7 @@ impl Builder {
         let mut visited = vec![false; self.stages.len()];
         let mut pending = Vec::with_capacity(self.stages.len());
         for (to, stage) in self.stages.iter_mut().enumerate() {
-            if matches!(stage.operation, Operation::Source(_))
+            if matches!(stage.operation, Operation::Source(..))
                 && let Some(key) = &mut stage.key
             {
                 if reachable(&successors, to, key.from, &mut visited, &mut pending) {
@@ -693,7 +699,7 @@ impl Builder {
         let mut stages: Vec<_> = self.stages.into_iter().map(Some).collect();
         for stage_index in order {
             let mut stage = stages[stage_index].take().unwrap();
-            let own_source = matches!(stage.operation, Operation::Source(Some(_)));
+            let own_source = matches!(stage.operation, Operation::Source(Some(_), _));
             let mut arrival = if own_source { stage.arrival } else { 0 };
             for input in &mut stage.inputs {
                 input.from = positions[input.from];
