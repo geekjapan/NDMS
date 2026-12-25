@@ -42,6 +42,10 @@ impl RemotePanel {
         self.capabilities = capabilities;
     }
 
+    pub(crate) fn suspend(&self) -> Vec<RemoteEvent> {
+        self.hub.suspend()
+    }
+
     pub(crate) fn stop(&mut self) {
         if self.running() {
             self.hub.stop();
@@ -107,7 +111,9 @@ impl RemotePanel {
             }
         });
         if self.running() && !self.capabilities.notes {
-            ui.label(theme::secondary("Live performance input is unavailable."));
+            ui.label(theme::secondary(
+                "Connect audio and select an instrument track to play notes.",
+            ));
         }
         ui.label(theme::strong("Paired clients", 14.0));
         let devices = self.hub.devices();
@@ -116,7 +122,7 @@ impl RemotePanel {
             ui.label(theme::secondary("No clients paired."));
         } else {
             ui.label(theme::secondary(
-                "Control grants playback and project-mixer edits.",
+                "Control grants transport, session launch, MIDI controller and mixer access.",
             ));
             ScrollArea::vertical()
                 .id_salt("remote-clients")

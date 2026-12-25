@@ -341,3 +341,152 @@ fn stopping_the_listener_releases_notes_and_invalidates_unconsumed_pairing_codes
     assert!(hub.active_pairing_code().is_none());
     assert!(hub.active_clients().is_empty());
 }
+
+#[test]
+fn pedal_ownership_panic_and_modal_suspension_are_ordered() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        notes: true,
+        cc: true,
+        ..Default::default()
+    });
+    let track = session.track_id(0).unwrap();
+    let mut first = Socket::open(addr);
+    let mut second = Socket::open(addr);
+    let pedal = |value: u8| json!({"t":"cc","id":track,"channel":1,"cc":64,"value":value});
+    let mut ids = Vec::new();
+    for client in [&mut first, &mut second] {
+        let id = client.pair(&hub)["id"].as_str().unwrap().to_owned();
+        assert!(hub.set_access(&id, Access::Control));
+        ids.push(id);
+        client.send(pedal(127));
+        client.received();
+    }
+    let mut pump = |hub: &mut RemoteHub| {
+        let mut events = Vec::new();
+        hub.tick(&mut session, &mut transport, |e| events.push(e.action));
+        events
+    };
+    assert_eq!(pump(&mut hub).len(), 2);
+    first.send(json!({"t":"panic"}));
+    first.received();
+    assert!(pump(&mut hub).is_empty());
+    second.send(pedal(0));
+    second.send(pedal(127));
+    second.received();
+    assert!(matches!(
+        &pump(&mut hub)[..],
+        [
+            HostAction::ControlChange {
+                cc: 64,
+                value: 0,
+                ..
+            },
+            HostAction::ControlChange {
+                cc: 64,
+                value: 127,
+                ..
+            }
+        ]
+    ));
+    assert!(hub.set_access(&ids[1], Access::PlayNotes));
+    assert!(matches!(
+        &pump(&mut hub)[..],
+        [HostAction::ControlChange {
+            cc: 64,
+            value: 0,
+            ..
+        }]
+    ));
+    first.send(pedal(127));
+    first.send(json!({"t":"on","p":60,"v":0.5}));
+    first.received();
+    assert_eq!(pump(&mut hub).len(), 2);
+    first.send(json!({"t":"on","p":61,"v":0.5}));
+    first.received();
+    let releases = hub.suspend();
+    assert!(matches!(
+        releases[0].action,
+        HostAction::NoteOff { pitch: 60, .. }
+    ));
+    assert!(matches!(
+        releases[1].action,
+        HostAction::ControlChange {
+            cc: 64,
+            value: 0,
+            ..
+        }
+    ));
+    assert!(hub.suspend().is_empty());
+    first.send(json!({"t":"on","p":62,"v":0.5}));
+    first.received();
+    assert!(pump(&mut hub).is_empty());
+    first.send(pedal(127));
+    first.received();
+    assert_eq!(pump(&mut hub).len(), 1);
+    assert!(hub.revoke(&ids[0]));
+    assert!(matches!(
+        &pump(&mut hub)[..],
+        [HostAction::ControlChange {
+            cc: 64,
+            value: 0,
+            ..
+        }]
+    ));
+    assert!(pump(&mut hub).is_empty());
+}
+
+#[test]
+fn remote_transport_edits_persist_and_undo_once_per_gesture() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let original = session.document().manifest()["transport"].clone();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        metronome: true,
+        transport_loop: true,
+        master_volume: true,
+        ..Default::default()
+    });
+    let mut phone = Socket::open(addr);
+    let identity = phone.pair(&hub);
+    assert!(hub.set_access(identity["id"].as_str().unwrap(), Access::Control));
+    for cmd in [
+        json!({"t":"loopRange","v":0.0,"v2":1.0,"on":true}),
+        json!({"t":"loopRange","v":2.0,"v2":1.0,"on":true}),
+        json!({"t":"met","on":true}),
+        json!({"t":"mvol","ph":1,"v":0.8}),
+        json!({"t":"mvol","ph":0,"v":0.6}),
+        json!({"t":"mvol","ph":2,"v":0.4}),
+    ] {
+        phone.send(cmd);
+    }
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(session.stamp().revision, 3);
+    let saved = &session.document().manifest()["transport"];
+    assert_eq!(saved["masterVolume"], 0.4);
+    assert_eq!(saved["metronomeOn"], true);
+    assert_eq!(saved["loopEnd"], 1.0);
+    assert_eq!(saved["loopOn"], true);
+    transport.play(false);
+    let mut clicks = 0;
+    transport.process_block(24_001, |block| clicks += block.clicks().count());
+    assert!(clicks >= 2);
+    assert_eq!(transport.song_frame(), 1);
+    for _ in 0..3 {
+        phone.send(json!({"t":"undo"}));
+        phone.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+    }
+    assert!(!session.can_undo());
+    assert_eq!(session.document().manifest()["transport"], original);
+    transport.process_block(24_000, |block| assert_eq!(block.clicks().count(), 0));
+    assert_eq!(transport.song_frame(), 24_001);
+}

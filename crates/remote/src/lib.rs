@@ -9,7 +9,7 @@ mod protocol;
 mod snapshot;
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard},
@@ -178,6 +178,7 @@ struct Core {
     connections: BTreeMap<u64, Peer>,
     next_connection: u64,
     queue: VecDeque<Queued>,
+    suspended: bool,
     generation: u64,
     catalog: snapshot::Catalog,
     flags: TransportFlags,
@@ -197,6 +198,7 @@ struct Peer {
     device: Option<String>,
     selection: ClientSettings,
     held: BTreeMap<u8, HeldNote>,
+    pedals: BTreeSet<(TrackId, u8, u8)>,
     gestures: HashMap<(TrackId, Fader), f64>,
     macro_gesture: Option<MacroGesture>,
     direct: mpsc::Sender<Value>,
@@ -251,6 +253,7 @@ impl RemoteHub {
                 connections: BTreeMap::new(),
                 next_connection: 1,
                 queue: VecDeque::new(),
+                suspended: false,
                 generation: 0,
                 catalog: snapshot::Catalog::default(),
                 flags: TransportFlags::default(),
@@ -368,6 +371,22 @@ impl RemoteHub {
         lock(&self.core).capabilities = capabilities;
     }
 
+    /// Release sounding notes and discard commands until the owner resumes with `tick`.
+    pub fn suspend(&self) -> Vec<RemoteEvent> {
+        let mut core = lock(&self.core);
+        core.suspended = true;
+        core.queue.clear();
+        let mut events = Vec::new();
+        let generation = core.generation;
+        for (&connection, peer) in &mut core.connections {
+            peer.release(connection, &mut events, |_, _| false);
+            peer.release_pedals(connection, generation, &mut events, |_| true);
+            peer.gestures.clear();
+            peer.macro_gesture = None;
+        }
+        events
+    }
+
     /// Sync the desktop's current selection for phones using "follow".
     pub fn set_selected_track(&self, track: Option<TrackId>) {
         lock(&self.core).selected_track = track;
@@ -428,6 +447,33 @@ fn lock(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
 }
 
 impl Peer {
+    fn release_pedals(
+        &mut self,
+        connection: u64,
+        generation: u64,
+        events: &mut Vec<RemoteEvent>,
+        release: impl Fn((TrackId, u8, u8)) -> bool,
+    ) {
+        self.pedals.retain(|&key| {
+            if release(key) {
+                let (track, channel, cc) = key;
+                events.push(RemoteEvent {
+                    connection,
+                    generation,
+                    action: HostAction::ControlChange {
+                        track,
+                        channel,
+                        cc,
+                        value: 0,
+                    },
+                });
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn close(&self, why: &'static str) {
         if !self.is_closed() {
             self.closed.send_replace(Some(why));
@@ -555,6 +601,9 @@ impl Core {
     }
 
     fn enqueue(&mut self, connection: u64, generation: u64, action: QueuedAction) -> bool {
+        if self.suspended {
+            return true;
+        }
         if self.queue.len() >= MAX_PENDING {
             return false;
         }
@@ -611,10 +660,12 @@ impl Core {
     ) -> Vec<RemoteEvent> {
         let mut events = Vec::new();
         let generation = session.stamp().generation;
+        let previous_generation = self.generation;
+        self.suspended = false;
         let project_changed = self.generation != generation;
+        self.flags = TransportFlags::from_manifest(session.document().manifest());
         if project_changed {
             self.generation = generation;
-            self.flags = TransportFlags::from_manifest(session.document().manifest());
             self.extras.clear();
         }
         if self.connections.is_empty() {
@@ -624,6 +675,20 @@ impl Core {
         self.catalog = snapshot::Catalog::from_session(session);
         for (&connection, peer) in &mut self.connections {
             let closed = peer.is_closed();
+            let clear_pedals = closed
+                || project_changed
+                || !self.capabilities.cc
+                || peer
+                    .device
+                    .as_deref()
+                    .and_then(|id| self.pairing.device(id))
+                    .is_none_or(|d| d.access != Access::Control);
+            peer.release_pedals(
+                connection,
+                previous_generation,
+                &mut events,
+                |(track, _, _)| clear_pedals || session.track_index(track).is_none(),
+            );
             peer.release(connection, &mut events, |_, track| {
                 !closed
                     && !project_changed
@@ -644,6 +709,12 @@ impl Core {
         }
         self.connections.retain(|_, peer| !peer.is_closed());
 
+        // A shared pedal stays down until the last peer releases it.
+        events.retain(|event| {
+            !matches!(event.action,
+            HostAction::ControlChange { track, channel, cc, .. }
+                if self.pedal_held((track, channel, cc)))
+        });
         while let Some(queued) = self.queue.pop_front() {
             if queued.generation != generation {
                 continue;
@@ -663,7 +734,10 @@ impl Core {
                         peer.release(connection, &mut events, |pitch, _| held.contains(&pitch))
                     }
                     QueuedAction::Command(Action::Panic) => {
-                        peer.release(connection, &mut events, |_, _| false)
+                        peer.release(connection, &mut events, |_, _| false);
+                        // The issuing peer is temporarily absent from self.connections.
+                        peer.pedals.retain(|&key| !self.pedal_held(key));
+                        peer.release_pedals(connection, generation, &mut events, |_| true);
                     }
                     QueuedAction::Command(action) => {
                         if !self.capabilities.supports(&action) {
@@ -688,6 +762,12 @@ impl Core {
         self.catalog.refresh_mixer(session);
         snapshot::push(self, session, transport, host);
         events
+    }
+
+    fn pedal_held(&self, key: (TrackId, u8, u8)) -> bool {
+        self.connections
+            .values()
+            .any(|peer| peer.pedals.contains(&key))
     }
 
     fn apply(
@@ -771,6 +851,20 @@ impl Core {
                 && value <= 127
                 && !matches!(cc, 6 | 38 | 96..=101 | 120..=255) =>
             {
+                if matches!(cc, 64 | 66 | 69) {
+                    let key = (id, channel, cc);
+                    if value >= 64 {
+                        if peer.pedals.len() >= MAX_HELD && !peer.pedals.contains(&key) {
+                            return None;
+                        }
+                        peer.pedals.insert(key);
+                    } else {
+                        peer.pedals.remove(&key);
+                        if self.pedal_held(key) {
+                            return None;
+                        }
+                    }
+                }
                 return Some(HostAction::ControlChange {
                     track: id,
                     channel,
@@ -788,32 +882,35 @@ impl Core {
                 return Some(HostAction::Stop);
             }
             A::Rec { on } => return Some(HostAction::Record { on }),
-            A::Loop { on } => {
-                let range = if on {
-                    Some(self.flags.range.clone()?)
-                } else {
-                    None
+            A::Loop { on } | A::LoopRange { on, .. } => {
+                let range = match action {
+                    A::LoopRange { v, v2, .. } if v2 > v.max(0.0) && v2 <= 1e8 => v.max(0.0)..v2,
+                    A::Loop { .. } => self.flags.range.clone()?,
+                    _ => return None,
                 };
-                transport.set_loop(range.clone()).ok()?;
+                let mut next = transport.clone();
+                next.set_loop(on.then_some(range.clone())).ok()?;
+                session
+                    .apply(
+                        session.stamp(),
+                        &[Command::SetLoop {
+                            enabled: on,
+                            start_beat: range.start,
+                            end_beat: range.end,
+                        }],
+                    )
+                    .ok()?;
+                *transport = next;
+                self.flags.range = Some(range.clone());
                 self.flags.loop_on = on;
                 return Some(HostAction::Loop {
-                    range: range.map(|range| (range.start, range.end)),
-                });
-            }
-            A::LoopRange { v, v2, on } => {
-                let start = v.max(0.0);
-                if v2 <= start || v2 > 1e8 {
-                    return None;
-                }
-                let range = on.then_some(start..v2);
-                transport.set_loop(range).ok()?;
-                self.flags.range = Some(start..v2);
-                self.flags.loop_on = on;
-                return Some(HostAction::Loop {
-                    range: on.then_some((start, v2)),
+                    range: on.then_some((range.start, range.end)),
                 });
             }
             A::Met { on } => {
+                session
+                    .apply(session.stamp(), &[Command::SetMetronome { enabled: on }])
+                    .ok()?;
                 transport.set_metronome(on);
                 self.flags.metronome = on;
                 return Some(HostAction::Metronome { on });
@@ -838,6 +935,11 @@ impl Core {
                 let before = session.document().manifest()["transport"]["bpm"].clone();
                 if session.undo(session.stamp()).is_ok() {
                     let manifest = session.document().manifest();
+                    self.flags = TransportFlags::from_manifest(manifest);
+                    transport.set_metronome(self.flags.metronome);
+                    transport
+                        .set_loop(self.flags.range.clone().filter(|_| self.flags.loop_on))
+                        .ok()?;
                     if manifest["transport"]["bpm"] != before
                         && let Ok(tempo) = TempoMap::from_manifest(manifest)
                     {
@@ -855,10 +957,16 @@ impl Core {
                 mixer_fader(peer, session, id, Fader::Pan, v.clamp(-1.0, 1.0), ph)
             }
             A::Mvol { v, ph } if ph <= 2 => {
-                return Some(HostAction::MasterVolume {
-                    value: v.clamp(0.0, 1.5),
-                    phase: ph,
-                });
+                let value = v.clamp(0.0, 1.5);
+                if ph == 2 {
+                    session
+                        .apply(
+                            session.stamp(),
+                            &[Command::SetMasterVolume { volume: value }],
+                        )
+                        .ok()?;
+                }
+                return Some(HostAction::MasterVolume { value, phase: ph });
             }
             A::Mute { id, on } => apply_edit(
                 session,

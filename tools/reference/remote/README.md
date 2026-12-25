@@ -1,0 +1,11 @@
+# P26 browser compatibility check
+
+Run `tools/reference/remote/run.sh /path/to/nota` from a Unix host with Rust, Node, npm, Python, Playwright and headless Chromium available. The checkout must contain Nota commit `ea4778c2d0b1048340542d955fdaec28642636e7`. The runner extracts the pinned web sources and theme files into temporary storage, builds them with the pinned npm lock, runs their native unit tests, and compiles a fixture against the current NDMS workspace crates.
+
+Set `REMOTE_NPM_CACHE` to a populated npm cache directory for an offline build. The runner copies the cache into its temporary directory. Alternatively set `REMOTE_NPM_FETCH=1` to fetch public dependencies without a user npm configuration. `PLAYWRIGHT_MODULE` can point to an existing Playwright package and `CHROMIUM_EXECUTABLE` can select an existing compatible Chromium installation. `REMOTE_CARGO_CACHE` optionally seeds the temporary target directory from an existing target directory.
+
+The runner builds the same Rust server source twice in a temporary crate. One build embeds the unmodified Svelte distribution and the other embeds the current NDMS assets. Both clients load over regular HTTP and use the actual server WebSocket on IPv4 loopback. The fixture delivers freshly generated pairing values to the browser harness over a separate private pipe and outputs only sanitized event metadata. The browser uses two fresh nonpersistent contexts per client build. Service workers, external asset requests and audio output are disabled for the probe. The temporary build and browser profiles are removed on normal completion.
+
+The check covers the pairing forms, individual note attack and release, play-only permission, owner authorization and restriction, shared transport state, overlapping notes from two peers, release on the selected peer's disconnection, and reconnection with its prior authorization. With two held notes, the pinned client runs its existing hidden-document release handler and the embedded client uses its Release notes button. The embedded client must send a panic packet. The fixture counts Rust host actions without opening MIDI hardware or rendering audio.
+
+This is a loopback browser compatibility result. Physical Safari and Android devices, LAN and USB paths, audio output, and end-to-end latency require separate verification.

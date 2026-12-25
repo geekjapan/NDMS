@@ -186,6 +186,7 @@ async fn connect(service: Service, mut socket: WebSocket) {
                 device: None,
                 selection: Default::default(),
                 held: BTreeMap::new(),
+                pedals: Default::default(),
                 gestures: HashMap::new(),
                 macro_gesture: None,
                 direct: send,

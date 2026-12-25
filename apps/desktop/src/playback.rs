@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod mcp;
+mod remote;
 
 use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]

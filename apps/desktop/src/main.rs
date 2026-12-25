@@ -1263,15 +1263,19 @@ impl Desktop {
         }
     }
 
+    fn suspend_remote(&mut self) {
+        let releases = self.remote.suspend();
+        if let Some(workspace) = &self.workspace {
+            for event in releases {
+                self.playback.remote_input(&workspace.session, &event);
+            }
+        }
+    }
+
     fn reset_connections(&mut self) {
         self.stop_mcp();
+        self.suspend_remote();
         self.remote.stop();
-        if let (Some(workspace), Some((_, _, clock))) =
-            (&mut self.workspace, &mut self.remote_clock)
-        {
-            let selected = workspace.selected_track();
-            self.remote.tick(&mut workspace.session, clock, selected);
-        }
         self.remote.reset();
         self.remote_clock = None;
         self.assistant.reset();
@@ -1288,13 +1292,11 @@ impl Desktop {
         if !draining
             && (self.modal.is_some() || self.after_export.is_some() || self.recording.capturing())
         {
+            self.suspend_remote();
             return;
         }
         self.remote
-            .set_host_capabilities(ndms_remote::HostCapabilities {
-                scenes: self.playback.studio_ready(&workspace.session),
-                ..Default::default()
-            });
+            .set_host_capabilities(self.playback.remote_capabilities(&workspace.session));
         let before = workspace.session.stamp();
         let selected = workspace.selected_track();
         let sample_rate = self
@@ -1314,6 +1316,7 @@ impl Desktop {
             .map(|clock| (before, sample_rate, clock));
         }
         let Some((_, _, clock)) = &mut self.remote_clock else {
+            self.suspend_remote();
             return;
         };
         if self.playback.playing {
@@ -1326,14 +1329,24 @@ impl Desktop {
         if workspace.session.stamp() != before {
             self.revision_changed(ctx);
         }
-        if draining {
-            return;
-        }
         for event in events
             .into_iter()
             .filter(|event| event.generation == before.generation)
         {
-            self.remote_event(ctx, event.action);
+            use ndms_remote::HostAction;
+            if matches!(
+                event.action,
+                HostAction::NoteOn { .. }
+                    | HostAction::NoteOff { .. }
+                    | HostAction::Expression { .. }
+                    | HostAction::ControlChange { .. }
+            ) {
+                if let Some(workspace) = &self.workspace {
+                    self.playback.remote_input(&workspace.session, &event);
+                }
+            } else if !draining {
+                self.remote_event(ctx, event.action);
+            }
         }
     }
 
@@ -1344,9 +1357,10 @@ impl Desktop {
             HostAction::Play if !self.playback.playing => self.dispatch(Action::PlayStop, ctx),
             HostAction::Stop => self.dispatch(Action::Stop, ctx),
             HostAction::Seek { beat } => self.dispatch(Action::Seek(beat), ctx),
-            HostAction::Tempo { bpm } => {
-                self.dispatch(Action::Commands(vec![Command::SetTempo { bpm }]), ctx)
-            }
+            HostAction::Tempo { .. }
+            | HostAction::Loop { .. }
+            | HostAction::Metronome { .. }
+            | HostAction::MasterVolume { .. } => {}
             HostAction::Scene { scene } => {
                 self.dispatch(Action::Studio(StudioPlayback::LaunchScene(scene)), ctx)
             }
@@ -1365,7 +1379,7 @@ impl Desktop {
                 self.dispatch(Action::Studio(StudioPlayback::CancelScene(scene)), ctx)
             }
             HostAction::StopAll => self.dispatch(Action::Studio(StudioPlayback::StopAll), ctx),
-            HostAction::Play | HostAction::NoteOff { .. } => {}
+            HostAction::Play => {}
             _ => self.error(
                 "Remote request unavailable",
                 "The current desktop audio path does not support this action.",
