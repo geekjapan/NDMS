@@ -7,6 +7,7 @@ mod assets;
 mod dsp;
 #[cfg(feature = "onnx")]
 mod onnx;
+mod output;
 mod pitch;
 mod similarity;
 mod stems;
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use assets::{AssetStatus, Model, Pin, RuntimePin, availability, runtime_pin};
 #[cfg(feature = "onnx")]
 pub use onnx::{OnnxRuntime, OnnxSession};
+pub use output::{OutputError, save_stems, save_transcription};
 pub use pitch::{Note, PitchControls, transcribe, transcribe_with};
 pub use similarity::{Candidate, Match, SampleKind, Timbre, rank_similar, timbre};
 pub use stems::{Stem, Stems, separate};

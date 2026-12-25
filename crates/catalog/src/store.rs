@@ -193,6 +193,11 @@ impl Store {
             if package.unavailable_reason().is_some() {
                 return Err(Error::Unavailable);
             }
+            if let Some(asset) = package.asset.as_ref()
+                && asset.inline.is_none()
+            {
+                catalog.source.asset(&asset.location)?;
+            }
             if let Some(installed) = previous.installed.iter().find(|item| &item.key == key) {
                 if !package.is_newer_than(&installed.version, &installed.sha256) {
                     return Err(Error::Invalid("Select a newer package version to update"));

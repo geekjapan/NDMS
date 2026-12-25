@@ -140,6 +140,13 @@ fn local_batch_rolls_back_and_reopens_with_bundled_fallback() {
         .find(|p| p.key.kind == Kind::Plugin)
         .unwrap();
     assert!(plugin.unavailable_reason().is_some());
+    let plugin_size = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some(7),
+        ("macos", "x86_64") => Some(6),
+        ("linux", "x86_64") => Some(5),
+        _ => None,
+    };
+    assert_eq!(plugin.size(), plugin_size);
     assert!(matches!(
         store.apply(
             store.plan_install(&first, &chosen).unwrap(),

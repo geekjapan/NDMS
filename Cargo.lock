@@ -2810,7 +2810,10 @@ name = "ndms-analysis"
 version = "0.1.0"
 dependencies = [
  "ndms-media",
+ "ndms-project",
+ "ndms-storage",
  "ort",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.24",
@@ -2863,6 +2866,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ndms-analysis",
  "ndms-engine",
  "ndms-export",
  "ndms-history",

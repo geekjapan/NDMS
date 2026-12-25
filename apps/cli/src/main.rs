@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod analysis;
 mod edit;
 
 use std::path::PathBuf;
@@ -41,6 +42,8 @@ impl Input {
 
 #[derive(Subcommand)]
 enum Operation {
+    /// Verify local models, transcribe an audio file, or separate four stems
+    Analyze(analysis::Options),
     /// List available audio and MIDI endpoints without starting playback or recording
     Devices,
     /// Create an empty project, or import WAV, FLAC, MP3 or a Standard MIDI File
@@ -175,6 +178,7 @@ fn inspect(doc: &ProjectDocument, include_manifest: bool) -> Value {
 
 fn main() -> Result<()> {
     let result = match Cli::parse().command {
+        Operation::Analyze(options) => options.run()?,
         Operation::Devices => serde_json::to_value(ndms_io::enumerate()?)?,
         Operation::New {
             target,

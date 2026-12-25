@@ -40,6 +40,8 @@ impl Stem {
 
 #[derive(Debug)]
 pub struct Stems {
+    pub source_sample_rate: u32,
+    pub source_frames: usize,
     pub tracks: [Audio; 4],
 }
 
@@ -64,6 +66,8 @@ pub fn separate(
         })
     };
     let mut result = Stems {
+        source_sample_rate: audio.sample_rate,
+        source_frames: audio.frames.len(),
         tracks: [
             allocate_stem()?,
             allocate_stem()?,

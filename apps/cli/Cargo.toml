@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+ndms-analysis = { path = "../../crates/analysis", features = ["onnx"] }
 ndms-engine = { path = "../../crates/engine" }
 ndms-export = { path = "../../crates/export" }
 ndms-history = { path = "../../crates/history" }
