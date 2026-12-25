@@ -202,6 +202,29 @@ fn destination_with_unicode_and_spaces_reopens_with_contained_references() {
 }
 
 #[test]
+fn large_manifest_is_complete_before_the_publish_sync() {
+    let root = tempdir().unwrap();
+    let source = project(
+        &root.path().join("original.nota"),
+        json!({"formatVersion": 39, "uid": UID, "extraProbe": "メモ".repeat(4096)}),
+    );
+    let mut expected = serde_json::to_vec_pretty(source.manifest()).unwrap();
+    expected.push(b'\n');
+    let synced = Cell::new(false);
+    let saved = save_as_with(&source, &root.path().join("copy.nota"), |file| {
+        assert_eq!(file.metadata()?.len(), expected.len() as u64);
+        synced.set(true);
+        file.sync_all()
+    })
+    .unwrap();
+    assert!(synced.get());
+    assert_eq!(
+        fs::read(saved.root().join("project.json")).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn storage_full_before_publish_leaves_source_unchanged_and_stage_removed() {
     let root = tempdir().unwrap();
     let source = legacy_source(&root, &["samples/sample-1.wav"]);

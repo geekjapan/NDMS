@@ -110,8 +110,11 @@ fn save_as_with(
 
     assets::prepare(document, &stage, &mut manifest)?;
     stage.write_manifest(|file| {
-        serde_json::to_writer_pretty(&mut *file, &manifest)?;
-        file.write_all(b"\n")
+        let mut writer = io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &manifest)?;
+        writer
+            .write_all(b"\n")
+            .and_then(|()| writer.flush())
             .map_err(|source| SaveError::io(stage.path(), source))
     })?;
     ProjectDocument::open(stage.path())?;
