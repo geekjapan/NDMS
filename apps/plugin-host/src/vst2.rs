@@ -177,6 +177,7 @@ impl Effect {
         }
         let name = self.string(OpCode::GetProductName, 0);
         Ok(PluginDescriptor {
+            instrument: false,
             id: PluginId::Vst2(id),
             name: if name.is_empty() {
                 format!("VST2 {id:08x}")

@@ -44,6 +44,25 @@ fn scanner_enumerates_and_probes_the_explicit_stock_component() {
 }
 
 #[test]
+fn metadata_matches_nota_before_applying_the_render_sample_rate() {
+    let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
+    for rate in [44_100, 48_000, 96_000] {
+        let mut host = PluginHost::open(worker, STOCK, rate, TIMEOUT).unwrap();
+        assert_eq!(host.info().sample_rate, rate);
+        let cutoff = host
+            .info()
+            .parameters
+            .iter()
+            .find(|parameter| parameter.id == CUTOFF)
+            .unwrap();
+        assert_eq!((cutoff.min, cutoff.max), (10.0, 21_829.5));
+        let value = cutoff.min + (cutoff.max - cutoff.min) * 0.01;
+        host.set_parameter(CUTOFF, value).unwrap();
+        assert!((host.parameter(CUTOFF).unwrap() - 228.195).abs() < 1e-4);
+    }
+}
+
+#[test]
 fn native_state_round_trips_across_workers_and_reproduces_the_impulse() {
     let mut original = host();
     original.set_parameter(CUTOFF, 350.0).unwrap();

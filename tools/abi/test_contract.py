@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import contract
+import extension_contract
 
 
 class ContractTests(unittest.TestCase):
@@ -161,6 +162,154 @@ Export {
         self.assertEqual(
             contract.coff_exports(listing), {"nota_first": "PE", "<ordinal:3>": "PE"}
         )
+
+    def extension_fixture(self):
+        names = extension_contract.SIGNATURES
+        exported = dict.fromkeys(self.functions.keys() | names.keys(), "T")
+        evidence = (
+            dict.fromkeys(self.functions, "pass"),
+            dict.fromkeys(contract.CLIENTS, set(self.functions)),
+            {"NotaEvent": self.one_layout},
+            True,
+        )
+        declarations = (
+            names,
+            extension_contract.FIELD_TYPES,
+            extension_contract.LAYOUT,
+        )
+        receipt = {
+            "schema_version": 1,
+            "library_sha256": "abc",
+            "target": "arm64-apple-darwin27.2.0",
+            "original_commit": contract.PIN,
+            "probe_sha256": contract.sha256(extension_contract.PROBE),
+            "calls": {name: {"allow": "pass", "deny": "pass"} for name in names},
+            "layout": extension_contract.LAYOUT,
+        }
+        return exported, evidence, declarations, receipt
+
+    def review_extension_fixture(self, exported, evidence, declarations, receipt):
+        extension = extension_contract.audit(
+            receipt, "abc", "arm64-apple-darwin27.2.0", exported, declarations
+        )
+        return contract.audit(
+            self.functions, self.imports, self.layouts, exported, evidence,
+            extension_report=extension,
+        )
+
+    def test_opt_in_does_not_change_default_exact_check_or_allow_sixth_export(self):
+        exported, evidence, declarations, receipt = self.extension_fixture()
+        base = contract.audit(
+            self.functions, self.imports, self.layouts, exported, evidence
+        )
+        self.assertFalse(base["complete"])
+        self.assertEqual(
+            base["unexpected"]["binary_exports"], sorted(extension_contract.SIGNATURES)
+        )
+        self.assertNotIn("ndms_extensions", base)
+        report = self.review_extension_fixture(
+            exported, evidence, declarations, receipt
+        )
+        self.assertTrue(report["complete"])
+        self.assertFalse(report["pinned_nota_exact_complete"])
+        self.assertEqual(report["summary"]["binary_exports"], len(exported))
+        self.assertEqual(report["functions"], base["functions"])
+        self.assertEqual(report["layouts"], base["layouts"])
+        exported["ndms_pluginhost_internal"] = "T"
+        report = self.review_extension_fixture(
+            exported, evidence, declarations, receipt
+        )
+        self.assertFalse(report["complete"])
+        self.assertTrue(report["ndms_extensions"]["complete"])
+        self.assertEqual(
+            report["unexpected"]["binary_exports"], ["ndms_pluginhost_internal"]
+        )
+
+    def test_extensions_require_all_exports_signatures_layout_and_both_c_branches(self):
+        exported, evidence, declarations, receipt = self.extension_fixture()
+        names, fields, layout = declarations
+        name = "ndms_pluginhost_allow_stock_au"
+        other_names = [
+            (exported | {name: "D"}, declarations, receipt),
+            (
+                {key: value for key, value in exported.items() if key != name},
+                declarations,
+                receipt,
+            ),
+            (exported, (names | {name: "void (void)"}, fields, layout), receipt),
+            (
+                exported,
+                (names | {"ndms_unused": "void (void)"}, fields, layout),
+                receipt,
+            ),
+            (exported, (names, fields, layout | {"size": 48}), receipt),
+            (exported, declarations, receipt | {"layout": None}),
+        ]
+        for operation in (
+            {},
+            {"allow": "pass"},
+            {"deny": "pass"},
+            {"allow": "fail", "deny": "pass"},
+            {"allow": "pass", "deny": "unsupported"},
+        ):
+            other_names.append(
+                (
+                    exported,
+                    declarations,
+                    receipt | {"calls": receipt["calls"] | {name: operation}},
+                )
+            )
+        for bad_exports, bad_declarations, bad_receipt in other_names:
+            with self.subTest(
+                exports=bad_exports.get(name),
+                signature=bad_declarations[0][name],
+                receipt=bad_receipt["calls"][name],
+            ):
+                report = self.review_extension_fixture(
+                    bad_exports, evidence, bad_declarations, bad_receipt
+                )
+                self.assertFalse(report["complete"])
+                self.assertFalse(report["ndms_extensions"]["complete"])
+                self.assertEqual(
+                    report["unexpected"]["binary_exports"],
+                    sorted(extension_contract.SIGNATURES.keys() & bad_exports.keys()),
+                )
+
+    def test_extension_evidence_is_bound_to_exact_target_digest_probe_and_revision(
+        self,
+    ):
+        exported, evidence, declarations, receipt = self.extension_fixture()
+        for field, wrong, message in (
+            ("library_sha256", "def", "SHA-256"),
+            ("target", "x86_64-apple-darwin27.2.0", "target"),
+            ("target", "arm64-apple-darwin", "target"),
+            ("probe_sha256", "def", "probe"),
+            ("original_commit", "different", "revision"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
+                self.review_extension_fixture(
+                    exported, evidence, declarations, receipt | {field: wrong}
+                )
+        with self.assertRaisesRegex(ValueError, "schema"):
+            self.review_extension_fixture(
+                exported,
+                evidence,
+                declarations,
+                {key: value for key, value in receipt.items() if key != "target"},
+            )
+
+    def test_extension_probe_receipts_reject_duplicate_or_unknown_operations(self):
+        name = "ndms_pluginhost_allow_stock_au"
+        for lines in (
+            f"allow {name}\nallow {name}\n",
+            "deny ndms_pluginhost_implicit\n",
+            f"skip {name}\n",
+        ):
+            with (
+                self.subTest(lines=lines),
+                self.assertRaisesRegex(ValueError, "receipt"),
+            ):
+                extension_contract.parse_receipts(lines)
 
     def test_clang_layout_must_include_every_field(self):
         ast = {

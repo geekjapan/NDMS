@@ -335,6 +335,15 @@ fn automation_locked(engine: &Engine) -> bool {
         .unwrap_or(false)
 }
 
+fn place_clip(clip: &mut Value, start: f64) {
+    if field(clip, "startBeat", 0.0) != start
+        && let Some(fields) = clip.as_object_mut()
+    {
+        fields.remove("retainedTiming");
+    }
+    clip["startBeat"] = json!(start);
+}
+
 fn move_placement(
     e: &mut Engine,
     from: i32,
@@ -356,12 +365,12 @@ fn move_placement(
     let destination = &manifest["tracks"][dest];
     let mut source_clips = items(&source[a.kind]).to_vec();
     let mut moved = source_clips.remove(a.index);
-    if !moved["retainedTiming"].is_null() || (a.track != dest && !moved["takeId"].is_null()) {
+    if a.track != dest && !moved["takeId"].is_null() {
         return Err(INVALID);
     }
     let old_start = field(&moved, "startBeat", 0.0);
     let old_end = clip_end(e, a.kind, &moved).ok_or(INVALID)?;
-    moved["startBeat"] = json!(start);
+    place_clip(&mut moved, start);
     let end = clip_end(e, a.kind, &moved).ok_or(INVALID)?;
     let mut landing = overwrite(
         e,
@@ -533,12 +542,9 @@ pub extern "C" fn nota_clip_duplicate(engine: *mut NotaEngine, track: i32, clip:
             let manifest = e.document().manifest();
             let row = a.row(manifest);
             let mut copy = a.get(e).clone();
-            if !copy["retainedTiming"].is_null() {
-                return Err(INVALID);
-            }
             let old_start = field(&copy, "startBeat", 0.0);
             let start = clip_end(e, a.kind, &copy).ok_or(INVALID)?;
-            copy["startBeat"] = json!(start);
+            place_clip(&mut copy, start);
             copy.as_object_mut().ok_or(INVALID)?.remove("clipSourceId");
             let end = clip_end(e, a.kind, &copy).ok_or(INVALID)?;
             let mut clips = overwrite(e, a.kind, items(&row[a.kind]), start, end)?;

@@ -249,12 +249,12 @@ def compare_capture(case, reference, rust, original_bypass=None, rust_bypass=Non
                    for side, path in (("original", reference), ("rust", rust))}
         repeat_deltas = {side: max(abs(a - b) for a, b in zip(original_pcm, repeated))
                          for side, repeated in repeats.items()}
+        second_delta = max(abs(a - b) for a, b in zip(repeats["original"], repeats["rust"]))
         evidence["repeated_cycle"] = {
             "status": "PASS" if max(repeat_deltas.values()) <= TOLERANCE else "FAIL",
             "max_abs_delta_vs_first_original_cycle": repeat_deltas,
-            "max_abs_delta_between_second_cycles": max(
-                abs(a - b) for a, b in zip(repeats["original"], repeats["rust"])
-            ),
+            "cross_engine_status": "PASS" if second_delta <= TOLERANCE else "FAIL",
+            "max_abs_delta_between_second_cycles": second_delta,
         }
     maximum = max(abs(a - b) for a, b in zip(original_pcm, rust_pcm))
     if maximum > TOLERANCE:

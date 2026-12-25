@@ -37,6 +37,7 @@ fn load_module(path: &Path) -> Result<Rc<Module>, PluginError> {
 
 fn descriptor(info: &plughost_core::PluginInfo) -> Result<PluginDescriptor, PluginError> {
     Ok(PluginDescriptor {
+        instrument: info.kind == PluginKind::Instrument,
         id: format!("vst3:{}", info.id.class_id()).parse()?,
         name: info.name.clone(),
         version: info.version.parse().unwrap_or_default(),

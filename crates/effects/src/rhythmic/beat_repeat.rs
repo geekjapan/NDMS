@@ -280,6 +280,47 @@ impl Processor for BeatRepeat {
         Some(text)
     }
 
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{frequency, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<32>(observer)?;
+        let state = ["idle", "capturing", "repeating"][(sc[3].round() as usize).min(2)];
+        let passes = if sc[5] > 0.5 {
+            (sc[5] as i32).to_string()
+        } else {
+            "held".into()
+        };
+        let transport = if sc[24] > 0.5 { "playing" } else { "stopped" };
+        let beats = if sc[10].abs() >= 1.0 {
+            format!("{:.2}", sc[10])
+        } else {
+            format!("{:.3}", sc[10])
+        };
+        let beats = beats.trim_end_matches('0').trim_end_matches('.');
+        Some(format!(
+            "{state} - pass {} of {passes} - slice {:.0} ms ({beats} beats) - repeat gain {:.2} - pitch {:+.1} st - filter {} {:.1} oct - in {:.1} dB - repeat {:.1} dB - out {:.1} dB - bar {:.0} beat {:.2} - {:.0} bursts, {:.0} skipped since reset - {transport}",
+            sc[4] as i32,
+            sc[11],
+            sc[19],
+            sc[20],
+            frequency(f64::from(sc[21])),
+            sc[22],
+            sc[0],
+            sc[1],
+            sc[2],
+            sc[13],
+            sc[14],
+            sc[23],
+            sc[29]
+        ))
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let bar = if context.beats_per_bar.is_finite() && context.beats_per_bar > 0.0 {
             context.beats_per_bar

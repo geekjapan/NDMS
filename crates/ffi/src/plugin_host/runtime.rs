@@ -83,7 +83,7 @@ impl TrustedWorker {
         ])
     }
 
-    fn check(&self) -> bool {
+    pub(super) fn check(&self) -> bool {
         Self::stamp(&self.path).is_ok_and(|stamp| stamp == self.stamp)
     }
 
@@ -224,6 +224,7 @@ pub(crate) struct Runtime {
     sleep: HashMap<u64, bool>,
     offline: Option<Offline>,
     rack_control: Option<RackControl>,
+    pub(super) rack_editors: super::rack_editor::Editors,
     pub(super) rack_instrument: super::rack_instrument::Permission,
 }
 
@@ -377,6 +378,7 @@ impl Runtime {
     }
 
     pub(super) fn refresh_rack_instrument(&mut self) {
+        self.rack_editors.discard_instruments();
         self.rack_control = None;
         self.invalidate();
     }
@@ -433,6 +435,18 @@ impl Runtime {
         self.nodes.len() + rack_keys(routing, tracks).count() + instrument_count >= MAX_NODES
     }
 
+    pub(super) fn validate_rack_editor(
+        &self,
+        target: super::rack_editor::Target,
+        id: PluginId,
+    ) -> bool {
+        if target.slot.is_some() {
+            id == PluginId::AppleLowPass && self.worker.as_ref().is_some_and(TrustedWorker::check)
+        } else {
+            self.rack_instrument.editor_worker_allowed(id)
+        }
+    }
+
     pub(crate) fn open_stock_rack(
         &self,
         rate: u32,
@@ -485,6 +499,7 @@ impl Runtime {
         &self,
         document: &ProjectDocument,
         rate: u32,
+        tracks: &[i32],
         rack: impl Iterator<Item = (NodeId, i32, i32, i32)>,
     ) -> Result<Vec<PreparedOfflineRackEffect>, NotaResult> {
         let mut effects = Vec::new();
@@ -532,8 +547,22 @@ impl Runtime {
             if child.kind != -1 || child.plugin_id != STOCK_ID || effects.len() >= MAX_NODES {
                 return Err(NotaResult::InvalidArg);
             }
-            let plugin =
+            let mut plugin =
                 self.open_stock_rack(rate, child.payload.bytes().ok_or(NotaResult::InvalidArg)?)?;
+            let track = match node {
+                NodeId::Master => MASTER_TRACK_ID,
+                NodeId::Track(index) => *tracks.get(index).ok_or(NotaResult::InvalidArg)?,
+            };
+            if self.rack_editors.effect_open(super::rack_editor::Target {
+                track,
+                host,
+                chain,
+                slot: Some(slot),
+            }) {
+                plugin
+                    .set_editor_hold(true)
+                    .map_err(|_| NotaResult::Unknown)?;
+            }
             effects.push(
                 PreparedOfflineRackEffect::new(node, rack_slot, address, plugin)
                     .map_err(|_| NotaResult::InvalidArg)?,
@@ -752,7 +781,7 @@ impl Runtime {
                 .with_manifest(manifest)
                 .map_err(|_| NotaResult::InvalidArg)?;
             let rack_effects = if has_rack {
-                self.prepare_rack_effects(&document, rate, rack_keys(routing, tracks))?
+                self.prepare_rack_effects(&document, rate, tracks, rack_keys(routing, tracks))?
             } else {
                 Vec::new()
             };
@@ -954,7 +983,8 @@ fn service(engine: &mut Engine) -> i32 {
     let current = keys(engine.document(), &engine.routing_identities, &tracks)
         .map(|(id, _, _)| id)
         .collect::<HashSet<_>>();
-    engine.hosted.service(&current)
+    let top = engine.hosted.service(&current);
+    top.saturating_add(super::rack_editor::service(engine))
 }
 
 #[unsafe(no_mangle)]

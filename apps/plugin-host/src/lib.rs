@@ -13,7 +13,13 @@ mod vst3;
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{env, io, path::Path, sync::mpsc, thread, time::Duration};
+    use std::{
+        env, io,
+        path::Path,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use ndms_plugins::{
         BLOCK_FRAMES, BinaryFormat, PluginError, PluginHost, PluginId, StagedBinary, probe,
@@ -212,13 +218,19 @@ mod macos {
         requests: mpsc::Receiver<Result<Option<Request>, PluginError>>,
         output: &mut impl io::Write,
     ) -> Result<bool, PluginError> {
+        // Run AppKit at display cadence, not once per 64-frame audio request.
+        const FRAME: Duration = Duration::from_millis(16);
+        let mut refresh = Instant::now();
         let mut editor_hold = false;
         loop {
             let request = if editor.has_window() {
-                editor.pump(unit);
-                match requests.recv_timeout(Duration::from_millis(3)) {
+                match requests.recv_timeout(refresh.saturating_duration_since(Instant::now())) {
                     Ok(request) => request?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        editor.pump(unit);
+                        refresh = Instant::now() + FRAME;
+                        continue;
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
                 }
             } else {
@@ -228,6 +240,7 @@ mod macos {
                 return Ok(false);
             };
             unit.set_editor_visible(editor_hold || editor.has_window());
+            let serviced = matches!(request, Request::OpenEditor | Request::ServiceEditor { .. });
             let result = match request {
                 Request::Process {
                     input,
@@ -294,6 +307,12 @@ mod macos {
             if !send(output, result)? {
                 // A failed native call may have changed the instance. Require a fresh worker.
                 return Ok(false);
+            }
+            if serviced {
+                refresh = Instant::now() + FRAME;
+            } else if editor.has_window() && Instant::now() >= refresh {
+                editor.pump(unit);
+                refresh = Instant::now() + FRAME;
             }
         }
     }

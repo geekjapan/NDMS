@@ -237,7 +237,7 @@ fn vst3_instrument_receives_timed_notes_and_automation() {
 #[test]
 #[ignore = "opens the explicitly approved self-built NDMS VST3 Cocoa editor"]
 fn vst3_native_cocoa_editor_resizes_keeps_typing_local_and_closes() {
-    use ndms_plugins::MidiEvent;
+    use ndms_plugins::{EditorKeyEvent, MidiEvent, PluginCommand, PluginControl};
 
     let path = std::env::var_os("NDMS_TEST_VST3_EDITOR").expect("self-built VST3 editor fixture");
     let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
@@ -263,6 +263,26 @@ fn vst3_native_cocoa_editor_resizes_keeps_typing_local_and_closes() {
         host.service_editor(&[65]).unwrap(),
         (Some(open.clone()), vec![])
     );
+    host.set_parameter(1, 0.25).unwrap();
+    let (typing, events) = host.service_editor(&[65]).unwrap();
+    assert!(typing.unwrap().text_input);
+    assert!(events.is_empty());
+    host.set_parameter(1, 0.75).unwrap();
+    let (playing, events) = host.service_editor(&[65]).unwrap();
+    assert!(!playing.unwrap().text_input);
+    assert_eq!(
+        events,
+        [
+            EditorKeyEvent {
+                token: 65,
+                down: true
+            },
+            EditorKeyEvent {
+                token: 65,
+                down: false
+            }
+        ],
+    );
     let first = host
         .process_with_midi(
             &[[0.0; 2]; BLOCK_FRAMES],
@@ -284,4 +304,62 @@ fn vst3_native_cocoa_editor_resizes_keeps_typing_local_and_closes() {
     assert_eq!((reopened.width, reopened.height), (420, 210));
     assert!(reopened.text_input);
     host.close().unwrap();
+
+    let (mut control, mut endpoint) = start_binary_playback_for_callback(
+        PlaybackConfig {
+            worker: worker.to_path_buf(),
+            id,
+            sample_rate: RATE,
+            initial_state: None,
+            timeout: TIMEOUT,
+        },
+        &approval,
+        BLOCK_FRAMES,
+    )
+    .unwrap();
+    let event = |control: &mut PluginControl| {
+        let start = Instant::now();
+        loop {
+            if let Some(event) = control.poll_event() {
+                return event;
+            }
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert!(matches!(event(&mut control), PluginEvent::Ready(info) if info.instrument));
+    control
+        .try_command(PluginCommand::ServiceEditor { claimed: vec![65] })
+        .unwrap();
+    assert!(
+        matches!(event(&mut control), PluginEvent::EditorKeys { window: None, events } if events.is_empty())
+    );
+    control.try_command(PluginCommand::OpenEditor).unwrap();
+    assert!(
+        matches!(event(&mut control), PluginEvent::EditorChanged(Some(info)) if info.text_input)
+    );
+    assert_eq!(endpoint.take_previous_block(), [[0.0; 2]; BLOCK_FRAMES]);
+    assert!(endpoint.submit_block_with_events(
+        &[[0.0; 2]; BLOCK_FRAMES],
+        &[],
+        &[MidiEvent {
+            frame_offset: 3,
+            data: [0x90, 60, 127],
+            note_id: Some(1)
+        }],
+    ));
+    thread::sleep(Duration::from_millis(32));
+    assert_eq!(endpoint.take_previous_block(), first);
+    assert_eq!(endpoint.underruns(), 0);
+    control.try_command(PluginCommand::CloseEditor).unwrap();
+    assert!(matches!(
+        event(&mut control),
+        PluginEvent::EditorChanged(None)
+    ));
+    control
+        .try_command(PluginCommand::ServiceEditor { claimed: vec![] })
+        .unwrap();
+    assert!(
+        matches!(event(&mut control), PluginEvent::EditorKeys { window: None, events } if events.is_empty())
+    );
 }

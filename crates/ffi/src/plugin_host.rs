@@ -14,6 +14,7 @@ use crate::guarded;
 mod catalog;
 mod device;
 mod parameter;
+pub(crate) mod rack_editor;
 mod rack_instrument;
 mod runtime;
 pub(crate) use device::normalized as normalized_stock_value;

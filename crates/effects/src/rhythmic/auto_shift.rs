@@ -684,6 +684,74 @@ impl Processor for AutoShift {
         Some(text)
     }
 
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use std::fmt::Write;
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let t = crate::device_text::scope::<32>(observer)?;
+        let names = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        let pitch = |midi: i32| format!("{}{}", names[midi.rem_euclid(12) as usize], midi / 12 - 1);
+        let mut text = if t[6] > 0.5 {
+            let note = t[0].round();
+            let mut text = format!(
+                "voiced - {} {:+.0} ct ({:.1} Hz, clarity {:.0} %)",
+                pitch(note as i32),
+                (t[0] - note) * 100.0,
+                t[5],
+                t[4] * 100.0
+            );
+            if t[1] > 0.5 {
+                let _ = write!(
+                    text,
+                    " - target {} - correcting {:+.0} ct",
+                    pitch(t[1].round() as i32),
+                    t[3]
+                );
+            } else {
+                text.push_str(" - no target");
+            }
+            text
+        } else if t[7] > 0.5 {
+            "sibilant".into()
+        } else {
+            "unvoiced".into()
+        };
+        let _ = write!(
+            text,
+            " - ratio {:.3} - in {:.1} dB - {:.0} % in scale over {:.1} s",
+            t[28],
+            t[29],
+            t[22] * 100.0,
+            t[23]
+        );
+        if t[16] >= 0.0 && t[19] >= 0.0 {
+            let key = |index: usize| names[(t[index] as usize) % 12];
+            let scale = |index: usize| if t[index] > 1.5 { "Minor" } else { "Major" };
+            let _ = write!(
+                text,
+                " - best {} {} {:.0} %, next {} {} {:.0} %",
+                key(16),
+                scale(17),
+                t[18] * 100.0,
+                key(19),
+                scale(20),
+                t[21] * 100.0
+            );
+        }
+        if t[15] > 0.5 {
+            text.push_str(" - LEARNING");
+        }
+        let _ = write!(text, " - latency {} smp", t[10] as i32);
+        Some(text)
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let mix = self.params[5];
         let tau = exp_map(self.params[3], 0.002, 0.30);

@@ -437,3 +437,75 @@ pub(crate) fn restore_instrument_state(
         Ok(bytes.to_vec())
     })
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rack_open_chain_device_editor(
+    e: *mut NotaEngine,
+    track: i32,
+    chain: i32,
+    slot: i32,
+) {
+    crate::plugin_host::rack_editor::open(
+        e,
+        crate::plugin_host::rack_editor::Target {
+            track,
+            host: -1,
+            chain,
+            slot: Some(slot),
+        },
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rackdev_open_chain_device_editor(
+    e: *mut NotaEngine,
+    track: i32,
+    host: i32,
+    chain: i32,
+    slot: i32,
+) {
+    crate::plugin_host::rack_editor::open(
+        e,
+        crate::plugin_host::rack_editor::Target {
+            track,
+            host,
+            chain,
+            slot: Some(slot),
+        },
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rack_open_chain_instrument_editor(
+    e: *mut NotaEngine,
+    track: i32,
+    chain: i32,
+) {
+    crate::plugin_host::rack_editor::open(
+        e,
+        crate::plugin_host::rack_editor::Target {
+            track,
+            host: -1,
+            chain,
+            slot: None,
+        },
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rackdev_open_chain_instrument_editor(
+    e: *mut NotaEngine,
+    track: i32,
+    host: i32,
+    chain: i32,
+) {
+    crate::plugin_host::rack_editor::open(
+        e,
+        crate::plugin_host::rack_editor::Target {
+            track,
+            host,
+            chain,
+            slot: None,
+        },
+    );
+}

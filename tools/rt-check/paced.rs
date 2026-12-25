@@ -14,6 +14,7 @@ pub const SAMPLES: usize = BLOCK * 2;
 pub const FRAMES: usize = 8192;
 const CYCLE_BLOCKS: usize = FRAMES / BLOCK;
 const TOLERANCE: f32 = 1e-6;
+const BLOCK_BYTES: usize = SAMPLES * size_of::<f32>();
 const NANOS: u128 = 1_000_000_000;
 
 #[repr(C)]
@@ -50,6 +51,8 @@ pub struct Args {
     pub seconds: u64,
     policy_receipt: Option<PathBuf>,
     capture: Option<PathBuf>,
+    capture_sequence: Option<PathBuf>,
+    sequence_reference: Option<PathBuf>,
 }
 
 impl Args {
@@ -67,6 +70,8 @@ impl Args {
             .expect("integer duration");
         let mut policy_receipt = None;
         let mut capture = None;
+        let mut capture_sequence = None;
+        let mut sequence_reference = None;
         let mut case = Case::P09;
         let mut variant = String::new();
         while let Some(flag) = args.next() {
@@ -74,6 +79,8 @@ impl Args {
             match flag.to_str().expect("UTF-8 option") {
                 "--mach-time-constraint" => policy_receipt = Some(value.into()),
                 "--capture-pcm" => capture = Some(value.into()),
+                "--capture-sequence" => capture_sequence = Some(value.into()),
+                "--sequence-reference" => sequence_reference = Some(value.into()),
                 "--variant" => variant = value.into_string().expect("UTF-8 variant"),
                 "--case" => {
                     case = match value.to_str().unwrap() {
@@ -91,6 +98,18 @@ impl Args {
             }
         }
         assert!(seconds > 0 && seconds <= 600);
+        assert!(
+            usize::from(capture.is_some())
+                + usize::from(capture_sequence.is_some())
+                + usize::from(sequence_reference.is_some())
+                <= 1
+        );
+        assert_eq!(
+            capture_sequence.is_some() || sequence_reference.is_some(),
+            case == Case::P17 && capture.is_none(),
+            "P17 timing requires an ordered reference PCM sequence"
+        );
+        assert!(capture_sequence.is_none() || policy_receipt.is_none());
         assert!(
             variant.is_empty()
                 || (capture.is_some()
@@ -110,6 +129,8 @@ impl Args {
             seconds,
             policy_receipt,
             capture,
+            capture_sequence,
+            sequence_reference,
         }
     }
 }
@@ -264,29 +285,68 @@ fn verify(
     (mismatches, max_delta)
 }
 
-fn capture_cycle(callback: &mut impl SoftwareCallback, path: &Path) {
+fn capture_blocks(callback: &mut impl SoftwareCallback, path: &Path, blocks: usize) {
     let mut file = BufWriter::new(File::create_new(path).expect("create capture PCM"));
     let mut output = [f32::NAN; SAMPLES];
-    assert_eq!(callback.rewind(), 0);
-    for _ in 0..CYCLE_BLOCKS {
+    let mut encoded = [0; BLOCK_BYTES];
+    for block in 0..blocks {
+        if block % CYCLE_BLOCKS == 0 {
+            assert_eq!(callback.rewind(), 0);
+        }
         output.fill(f32::NAN);
         assert_eq!(callback.process(&mut output), 0);
-        for sample in output {
+        for (sample, bytes) in output.into_iter().zip(encoded.chunks_exact_mut(4)) {
             assert!(
                 sample.is_finite() && sample.abs() < 1.0,
                 "invalid capture sample {sample}"
             );
-            file.write_all(&sample.to_le_bytes()).unwrap();
+            bytes.copy_from_slice(&sample.to_le_bytes());
         }
+        file.write_all(&encoded).unwrap();
     }
     file.flush().unwrap();
 }
 
+fn read_sequence(path: &Path, blocks: usize) -> Vec<f32> {
+    let mut file = File::open(path).expect("open ordered reference PCM");
+    let size = file.metadata().expect("reference PCM size").len();
+    assert_eq!(size % BLOCK_BYTES as u64, 0);
+    assert!(
+        size >= (blocks * BLOCK_BYTES) as u64,
+        "short ordered reference PCM"
+    );
+    let sample_count = blocks * SAMPLES;
+    let mut sequence = Vec::with_capacity(sample_count);
+    let mut buffer = [0; 64 * BLOCK_BYTES];
+    while sequence.len() < sample_count {
+        let bytes = ((sample_count - sequence.len()) * 4).min(buffer.len());
+        let chunk = &mut buffer[..bytes];
+        file.read_exact(chunk).expect("read ordered reference PCM");
+        sequence.extend(chunk.chunks_exact(4).map(|sample| {
+            let sample = f32::from_le_bytes(sample.try_into().unwrap());
+            assert!(
+                sample.is_finite() && sample.abs() < 1.0,
+                "invalid ordered reference PCM"
+            );
+            sample
+        }));
+    }
+    assert!(
+        sequence.iter().any(|sample| sample.abs() > 1e-4),
+        "silent ordered reference PCM"
+    );
+    sequence
+}
+
 pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Probe>) {
     if let Some(path) = &args.capture {
-        capture_cycle(&mut callback, path);
+        capture_blocks(&mut callback, path, CYCLE_BLOCKS);
         if args.case == Case::P17 && args.variant.is_empty() {
-            capture_cycle(&mut callback, &path.with_extension("repeat.f32le"));
+            capture_blocks(
+                &mut callback,
+                &path.with_extension("repeat.f32le"),
+                CYCLE_BLOCKS,
+            );
         }
         return;
     }
@@ -305,6 +365,11 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         assert_eq!(expected.iter().filter(|sample| **sample != 0.0).count(), 2);
     }
 
+    let blocks = ((u128::from(args.seconds) * u128::from(RATE)) / BLOCK as u128) as usize;
+    let sequence = args
+        .sequence_reference
+        .as_deref()
+        .map(|path| read_sequence(path, blocks));
     let mut output = [f32::NAN; SAMPLES];
     assert_eq!(callback.rewind(), 0);
     for (block, reference) in expected.chunks_exact(SAMPLES).enumerate() {
@@ -316,7 +381,10 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         );
     }
 
-    let blocks = ((u128::from(args.seconds) * u128::from(RATE)) / BLOCK as u128) as usize;
+    if let Some(path) = &args.capture_sequence {
+        capture_blocks(&mut callback, path, blocks);
+        return;
+    }
     let mut rows = Vec::with_capacity(blocks);
     let clock = Clock::new();
     let mut pcm_mismatches = 0;
@@ -373,7 +441,10 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
             ProbeCounts::default()
         };
 
-        let target = &expected[cycle_block * SAMPLES..][..SAMPLES];
+        let target = match &sequence {
+            Some(sequence) => &sequence[block * SAMPLES..][..SAMPLES],
+            None => &expected[cycle_block * SAMPLES..][..SAMPLES],
+        };
         let (mismatches, delta) = verify(
             &output,
             target,

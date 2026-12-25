@@ -87,7 +87,12 @@ fn descriptor(id: PluginId, component: AudioComponent) -> Result<PluginDescripto
     status("AudioComponentGetVersion", unsafe {
         AudioComponentGetVersion(component, NonNull::from(&mut version))
     })?;
-    Ok(PluginDescriptor { id, name, version })
+    Ok(PluginDescriptor {
+        id,
+        name,
+        version,
+        instrument: false,
+    })
 }
 
 pub fn scan() -> Result<Vec<PluginDescriptor>, PluginError> {
@@ -298,6 +303,47 @@ impl Unit {
         });
         // On an early return, dispose the unit before releasing its callback context.
         let instance = Instance(handle);
+        // Nota's AU wrapper captures the normalized parameter ranges before setting
+        // the render format. The Low Pass cutoff range follows the AU's sample rate.
+        let parameters = [
+            (kLowPassParam_CutoffFrequency, "Cutoff Frequency"),
+            (kLowPassParam_Resonance, "Resonance"),
+        ]
+        .into_iter()
+        .map(|(id, name)| {
+            let native: AudioUnitParameterInfo =
+                unsafe { instance.get(kAudioUnitProperty_ParameterInfo, id)? };
+            if native
+                .flags
+                .contains(AudioUnitParameterOptions::Flag_CFNameRelease)
+            {
+                if let Some(value) = NonNull::new(native.cfNameString.cast_mut()) {
+                    drop(unsafe { CFRetained::from_raw(value) });
+                }
+                if let Some(value) = NonNull::new(native.unitName.cast_mut()) {
+                    drop(unsafe { CFRetained::from_raw(value) });
+                }
+            }
+            if !native.flags.contains(
+                AudioUnitParameterOptions::Flag_IsReadable
+                    | AudioUnitParameterOptions::Flag_IsWritable,
+            ) || !native.minValue.is_finite()
+                || !native.maxValue.is_finite()
+                || !(native.minValue..=native.maxValue).contains(&native.defaultValue)
+            {
+                return Err(PluginError::Protocol(
+                    "invalid Audio Unit parameter metadata",
+                ));
+            }
+            Ok(ParameterInfo {
+                id,
+                name: name.to_owned(),
+                min: native.minValue,
+                max: native.maxValue,
+                default: native.defaultValue,
+            })
+        })
+        .collect::<Result<Vec<_>, PluginError>>()?;
         let format = AudioStreamBasicDescription {
             mSampleRate: f64::from(sample_rate),
             mFormatID: kAudioFormatLinearPCM,
@@ -339,45 +385,6 @@ impl Unit {
         if !(0.0..=f64::from(u32::MAX)).contains(&latency_frames) {
             return Err(PluginError::Protocol("invalid Audio Unit latency"));
         }
-        let parameters = [
-            (kLowPassParam_CutoffFrequency, "Cutoff Frequency"),
-            (kLowPassParam_Resonance, "Resonance"),
-        ]
-        .into_iter()
-        .map(|(id, name)| {
-            let native: AudioUnitParameterInfo =
-                unsafe { instance.get(kAudioUnitProperty_ParameterInfo, id)? };
-            if native
-                .flags
-                .contains(AudioUnitParameterOptions::Flag_CFNameRelease)
-            {
-                if let Some(value) = NonNull::new(native.cfNameString.cast_mut()) {
-                    drop(unsafe { CFRetained::from_raw(value) });
-                }
-                if let Some(value) = NonNull::new(native.unitName.cast_mut()) {
-                    drop(unsafe { CFRetained::from_raw(value) });
-                }
-            }
-            if !native.flags.contains(
-                AudioUnitParameterOptions::Flag_IsReadable
-                    | AudioUnitParameterOptions::Flag_IsWritable,
-            ) || !native.minValue.is_finite()
-                || !native.maxValue.is_finite()
-                || !(native.minValue..=native.maxValue).contains(&native.defaultValue)
-            {
-                return Err(PluginError::Protocol(
-                    "invalid Audio Unit parameter metadata",
-                ));
-            }
-            Ok(ParameterInfo {
-                id,
-                name: name.to_owned(),
-                min: native.minValue,
-                max: native.maxValue,
-                default: native.defaultValue,
-            })
-        })
-        .collect::<Result<Vec<_>, PluginError>>()?;
         let gestures = Gestures::new(instance.0, &parameters).ok();
         let tail = unsafe { instance.get::<f64>(kAudioUnitProperty_TailTime, 0) }.unwrap_or(0.0);
         let sleep_frames = if !tail.is_finite() || tail >= 1e6 {

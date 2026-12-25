@@ -49,6 +49,8 @@ struct Gain {
     controller_gain: AtomicU64,
     mode: AtomicI32,
     key: AtomicI32,
+    #[cfg(all(feature = "editor", target_os = "macos"))]
+    editor: editor::Controller,
 }
 
 impl Gain {
@@ -58,6 +60,8 @@ impl Gain {
             controller_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
             mode: AtomicI32::new(ProcessModes_::kRealtime as i32),
             key: AtomicI32::new(-1),
+            #[cfg(all(feature = "editor", target_os = "macos"))]
+            editor: editor::Controller::default(),
         }
     }
 
@@ -337,9 +341,25 @@ impl IEditControllerTrait for Gain {
         kNotImplemented
     }
     unsafe fn getParameterCount(&self) -> i32 {
-        1
+        if cfg!(all(feature = "editor", target_os = "macos")) {
+            2
+        } else {
+            1
+        }
     }
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        #[cfg(all(feature = "editor", target_os = "macos"))]
+        if index == 1
+            && let Some(info) = unsafe { info.as_mut() }
+        {
+            info.id = 1;
+            utf16(&mut info.title, "Owned window key probe");
+            utf16(&mut info.shortTitle, "Key probe");
+            info.stepCount = 0;
+            info.defaultNormalizedValue = 0.0;
+            info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
+            return kResultOk;
+        }
         if index != 0 || info.is_null() {
             return kInvalidArgument;
         }
@@ -364,10 +384,18 @@ impl IEditControllerTrait for Gain {
     unsafe fn plainParamToNormalized(&self, _: ParamID, value: f64) -> f64 {
         value
     }
-    unsafe fn getParamNormalized(&self, _: ParamID) -> f64 {
-        f64::from_bits(self.controller_gain.load(Ordering::Relaxed))
+    unsafe fn getParamNormalized(&self, id: ParamID) -> f64 {
+        if id == 0 {
+            f64::from_bits(self.controller_gain.load(Ordering::Relaxed))
+        } else {
+            0.0
+        }
     }
     unsafe fn setParamNormalized(&self, id: ParamID, value: f64) -> tresult {
+        #[cfg(all(feature = "editor", target_os = "macos"))]
+        if id == 1 {
+            return self.editor.post_probe_key(value < 0.5);
+        }
         if id != 0 || !(0.0..=1.0).contains(&value) {
             return kInvalidArgument;
         }
@@ -381,7 +409,7 @@ impl IEditControllerTrait for Gain {
     unsafe fn createView(&self, name: FIDString) -> *mut IPlugView {
         #[cfg(all(feature = "editor", target_os = "macos"))]
         if !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) } == c"editor" {
-            return editor::create();
+            return self.editor.create();
         }
         let _ = name;
         ptr::null_mut()

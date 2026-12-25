@@ -326,7 +326,9 @@ impl PluginHost {
             &Request::ServiceEditor {
                 claimed: claimed.to_vec(),
             },
-            Duration::from_millis(100),
+            // A visible AppKit window can spend the first turn negotiating its size.
+            // Keep the control deadline bounded by both two seconds and the caller's limit.
+            Duration::from_secs(2),
         )?
         else {
             return Err(PluginError::Protocol("expected native editor events"));

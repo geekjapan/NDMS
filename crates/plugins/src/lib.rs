@@ -136,6 +136,8 @@ impl From<PluginId> for String {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginDescriptor {
+    #[serde(default)]
+    pub instrument: bool,
     pub id: PluginId,
     pub name: String,
     pub version: u32,

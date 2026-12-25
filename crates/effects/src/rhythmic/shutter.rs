@@ -329,6 +329,49 @@ impl Processor for Shutter {
         Some(text)
     }
 
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{beat_count, scope};
+        use std::fmt::Write;
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<416>(observer)?;
+        let state =
+            ["closed", "attack", "open", "hold", "release"][(sc[5].round() as usize).min(4)];
+        let key = if sc[13] > 0.5 { "external" } else { "internal" };
+        let mut text = format!(
+            "{state} - gain {:.0} % - GR {:.1} dB (peak {:.1} dB) - in {:.1} dB - out {:.1} dB - detector {:.1} dB vs threshold {:.1} dB - open {:.0} % of {} s - {:.0} openings in the last bar ({:.0} since reset) - {key} key {:.1} dB - latency {:.0} smp",
+            sc[1] * 100.0,
+            sc[2],
+            sc[18],
+            sc[0],
+            sc[6],
+            sc[3],
+            sc[15],
+            sc[7] * 100.0,
+            beat_count(sc[20]),
+            sc[8],
+            sc[9],
+            sc[14],
+            sc[12]
+        );
+        if sc[412] > 0.0 {
+            let _ = write!(
+                text,
+                " - pattern step {}/{}, phase {:.2}, value {:.0} %",
+                sc[409] as i32 + 1,
+                sc[413] as i32,
+                sc[408],
+                sc[411] * 100.0
+            );
+        }
+        Some(text)
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.reduction = 0.0;
         let p = &self.params;

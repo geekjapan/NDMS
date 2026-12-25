@@ -23,3 +23,33 @@ python3 tools/abi/contract.py \
 ```
 
 監査は元版ヘッダー、C# のネイティブ宣言、動的ライブラリ、実行証拠を照合する。公開関数 1,264 件と構造体 53 件を出力する。終了値 1 は互換性の不足がある有効な監査結果を表す。終了値 2 は入力や検査自体の問題を表す。元版ヘッダーの別 OS・CPU 向け静的レイアウト検査は実クライアントでの試験と区別する。
+
+## NDMS の認可拡張を検査する
+
+既定の監査は固定版 Nota の公開 ABI と完全一致することを求める。NDMS の明示的な認可を使う macOS ビルドでは、次の 5 件を別の C プローブで検査する。
+
+| 公開関数 | 動作 |
+| --- | --- |
+| `ndms_pluginhost_allow_stock_au` | 現在のプロジェクトで Apple AULowpass のホスト実行を認可する |
+| `ndms_pluginhost_stage_rack_instrument` | 選択した VST3 を準備し、確認用のトークンとダイジェストを返す |
+| `ndms_pluginhost_approve_rack_instrument` | 同じエンジンで確認済みの選択を認可する |
+| `ndms_pluginhost_cancel_rack_instrument_selection` | 確認待ちの選択を取り消す |
+| `ndms_pluginhost_revoke_rack_instrument` | 認可とホストインスタンスを破棄する |
+
+[公開 C ヘッダー](../../crates/ffi/include/ndms/)を使う。指定するホストと VST3 は、このリポジトリからビルドした試験用のものを使う。VST3 を作るには、空のディレクトリを渡して `apps/plugin-host/tests/fixtures/build-macos.sh <directory> --instrument` を実行する。
+
+```bash
+extensions=$(mktemp -d)
+python3 tools/abi/extension_contract.py \
+  --source ../nota --library "$ndms_library" \
+  --worker "$ndms_plugin_host" --fixture "$fixture_dir/NDMS Note.vst3" \
+  --output "$extensions"
+
+python3 tools/abi/contract.py \
+  --source ../nota --library "$ndms_library" \
+  --evidence "$out/tested.json" \
+  --ndms-extension-evidence "$extensions/tested.json" \
+  --output "$out/report-with-extensions.json"
+```
+
+拡張の証跡はライブラリの SHA-256、コンパイラのターゲット、固定版 Nota のコミット、C プローブの SHA-256 に結び付く。監査は各関数の公開宣言、コードとしてのエクスポート、認可と拒否の結果、選択構造体のサイズ・整列・フィールド位置を照合する。5 件すべてが通過した場合に限り、その 5 件を拡張として報告する。他の公開名は引き続きエラーになる。元版の件数や C／.NET の判定基準は同じで、完全一致の結果は `pinned_nota_exact_complete` に残る。

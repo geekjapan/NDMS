@@ -45,6 +45,12 @@ impl Permission {
         Some(self.approved.as_ref()?.id)
     }
 
+    pub(super) fn editor_worker_allowed(&self, id: PluginId) -> bool {
+        self.approved
+            .as_ref()
+            .is_some_and(|grant| grant.id == id && grant.worker.check())
+    }
+
     pub(super) fn open(
         &self,
         id: PluginId,

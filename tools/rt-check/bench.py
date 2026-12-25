@@ -65,7 +65,7 @@ def run_tool(command, log_path):
         subprocess.run(command, env=isolated_env(), stdout=log, stderr=subprocess.STDOUT, check=True)
 
 
-def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
+def prepare(capture, work, case="p09", archive_revision=None, nota_source=None, archive_tree=None):
     if not work.is_dir() or work.is_symlink() or any(work.iterdir()):
         raise ValueError("prepare needs an existing empty work directory")
     work = work.resolve()
@@ -256,6 +256,11 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
         ndms_revision = archive_revision
     else:
         raise ValueError("prepare from an archive requires --ndms-archive-revision with the full SHA")
+    if archive_tree is not None and (
+        archive_revision is None or len(archive_tree) != 40
+        or any(digit not in "0123456789abcdef" for digit in archive_tree)
+    ):
+        raise ValueError("--ndms-archive-tree needs an archive revision and a full tree SHA")
     write_json(
         work / "setup.json",
         {
@@ -268,6 +273,7 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
             "ndms_git_head": ndms_revision,
             **({"case": case, "case_pcm_validation": case_receipt} if case != "p09" else {}),
             **({"ndms_archive_revision": archive_revision} if archive_revision else {}),
+            **({"ndms_archive_tree": archive_tree} if archive_tree else {}),
             **({"nota_header_hashes": header_hashes} if header_hashes else {}),
             "ndms_sources": {
                 str(path.relative_to(REPO)): digest(path)
@@ -302,13 +308,13 @@ def percentile99(values):
     return sorted(values)[(len(values) * 99 + 99) // 100 - 1]
 
 
-def summarize(rows, summary, seconds, traced, case_receipt=None):
+def summarize(rows, summary, seconds, traced, case_receipt=None, ordered_reference=False):
     expected_blocks = seconds * RATE // BLOCK
     expected_impulses = sum(
         (expected_blocks + CYCLE_BLOCKS - 1 - peak // BLOCK) // CYCLE_BLOCKS
         for peak in (257, 513)
     )
-    if case_receipt is not None:
+    if case_receipt is not None and not ordered_reference:
         counts = case_receipt["nonzero_samples_per_block"]
         cycles, partial = divmod(expected_blocks, CYCLE_BLOCKS)
         expected_impulses = cycles * sum(counts) + sum(counts[:partial])
@@ -317,7 +323,8 @@ def summarize(rows, summary, seconds, traced, case_receipt=None):
             len(rows) != expected_blocks,
             summary["blocks"] != expected_blocks,
             summary["pcm_samples"] != expected_blocks * BLOCK * 2,
-            summary["impulses"] != expected_impulses,
+            (not 0 < summary["impulses"] <= expected_blocks * BLOCK * 2 if ordered_reference
+             else summary["impulses"] != expected_impulses),
             summary["probe_enabled"] != traced,
             any(int(row["block"]) != index for index, row in enumerate(rows)),
         )
@@ -407,7 +414,8 @@ def component_phase(work, dest, side, env, component):
     return result
 
 
-def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", case_receipt=None):
+def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", case_receipt=None,
+          sequence_reference=None):
     dest.mkdir()
     rows_path = dest / "blocks.csv"
     stdout = dest / "stdout.log"
@@ -427,6 +435,8 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", cas
     command = [work / side, source, reference, rows_path, str(seconds)]
     if case != "p09":
         command.extend(["--case", case])
+    if sequence_reference is not None:
+        command.extend(["--sequence-reference", sequence_reference])
     result = {
         "side": side, "seconds": seconds, "path": dest.name,
         "traced": trace is not None, "status": "FAIL",
@@ -457,7 +467,7 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", cas
         summary = json.loads(output[-1])
         with rows_path.open(newline="") as stream:
             result.update(summarize(list(csv.DictReader(stream)), summary, seconds, trace is not None,
-                                    case_receipt))
+                                    case_receipt, sequence_reference is not None))
         keys = ["pcm_status", "process_status", "trace_status" if trace is not None else "schedule_status"]
         if case != "p09" and trace is not None:
             probe = json.loads(output[-2])
@@ -511,12 +521,39 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", cas
     return result
 
 
+def capture_sequence(work, dest, case, seconds):
+    stage = dest / "ordered-reference"
+    stage.mkdir()
+    data = stage / "nota-data"
+    data.mkdir()
+    reference = work / "captures/original-full.f32le"
+    output = stage / "original.f32le"
+    command = [work / "original", work / "source.nota", reference, stage / "unused.csv", str(seconds),
+               "--case", case, "--capture-sequence", output]
+    env = isolated_env()
+    env["NOTA_DATA_DIR"] = str(data)
+    with (stage / "stdout.log").open("xb") as out, (stage / "stderr.log").open("xb") as err:
+        subprocess.run(command, cwd=stage, env=env, stdout=out, stderr=err, timeout=seconds + 45,
+                       check=True)
+    blocks = seconds * RATE // BLOCK
+    size = blocks * BLOCK * 2 * 4
+    prefix = (work / "captures/original-full.repeat.f32le").read_bytes()
+    with output.open("rb") as stream:
+        if output.stat().st_size != size or stream.read(len(prefix)) != prefix:
+            raise ValueError("P17 ordered PCM size or independently captured second cycle differs")
+    return output, {
+        "path": str(output.relative_to(dest)), "sha256": digest(output), "bytes": size,
+        "seconds": seconds, "blocks": blocks, "discarded_warmup_blocks": CYCLE_BLOCKS,
+        "rewind_every_blocks": CYCLE_BLOCKS, "independent_second_cycle_exact": True,
+    }
+
+
 def run(work, seconds, trace_seconds, scheduler=None):
     setup = read_json(work / "setup.json")
     case = setup.get("case", "p09")
     case_receipt = setup.get("case_pcm_validation")
-    if case in cases.P17 and "repeated_cycle" not in (case_receipt or {}):
-        raise ValueError("prepare a new P17 work directory for the repeated-cycle preflight")
+    if case in cases.P17 and "cross_engine_status" not in (case_receipt or {}).get("repeated_cycle", {}):
+        raise ValueError("prepare a new P17 work directory for the ordered PCM oracle")
     if scheduler == MACH_POLICY and "tools/rt-check/policy.rs" not in setup["ndms_sources"]:
         raise ValueError("prepare new child binaries for the Mach time-constraint profile")
     inputs = {
@@ -548,17 +585,28 @@ def run(work, seconds, trace_seconds, scheduler=None):
         report["editor_cancellation_status"] = "NOT RUN"
     if scheduler is not None:
         report["scheduler_profile"] = scheduler
-    if case in cases.P17 and case_receipt["repeated_cycle"]["status"] != "PASS":
-        report.update(status="FAIL", blocked_before_timing="rewind did not reproduce reference PCM",
+    if case in cases.P17 and case_receipt["repeated_cycle"]["cross_engine_status"] != "PASS":
+        report.update(status="FAIL", blocked_before_timing="original and Rust disagree on second-cycle PCM",
                       allocation_status="NOT RUN")
         write_json(report_file, report)
         print(f"report {report_file}", flush=True)
         return False
     write_json(report_file, report)
     print(f"report {report_file}", flush=True)
+    sequence_reference = None
+    if case in cases.P17:
+        try:
+            sequence_reference, report["ordered_pcm_reference"] = capture_sequence(
+                work, dest, case, max(seconds, trace_seconds or 0)
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            report.update(status="FAIL", blocked_before_timing=str(error), allocation_status="NOT RUN")
+            write_json(report_file, report)
+            return False
+        write_json(report_file, report)
     for index, side in enumerate(ORDER, 1):
         report["phases"].append(phase(work, dest / f"{index:02}-{side}", side, seconds, scheduler=scheduler,
-                                      case=case, case_receipt=case_receipt))
+                                      case=case, case_receipt=case_receipt, sequence_reference=sequence_reference))
         write_json(report_file, report)
     if trace_seconds:
         trace = dest / "probe.dylib"
@@ -571,7 +619,7 @@ def run(work, seconds, trace_seconds, scheduler=None):
             )
             report["trace"] = phase(
                 work, dest / "05-rust-probe", "rust", trace_seconds, trace=trace, scheduler=scheduler,
-                case=case, case_receipt=case_receipt,
+                case=case, case_receipt=case_receipt, sequence_reference=sequence_reference,
             )
         except (OSError, subprocess.SubprocessError) as error:
             report["trace"] = {"status": "BLOCKED", "error": str(error)}
@@ -579,7 +627,7 @@ def run(work, seconds, trace_seconds, scheduler=None):
             if case != "p09":
                 report["original_trace"] = phase(
                     work, dest / "06-original-probe", "original", trace_seconds, trace=trace,
-                    scheduler=scheduler, case=case, case_receipt=case_receipt,
+                    scheduler=scheduler, case=case, case_receipt=case_receipt, sequence_reference=sequence_reference,
                 )
     if case != "p09":
         report["allocation_status"] = (
@@ -596,8 +644,17 @@ def run(work, seconds, trace_seconds, scheduler=None):
                     "runs": len(values), "median": statistics.median(values),
                     "min": min(values), "max": max(values),
                 }
+    sequence_intact = True
+    if sequence_reference is not None:
+        ordered = report["ordered_pcm_reference"]
+        try:
+            sequence_intact = digest(sequence_reference) == ordered["sha256"]
+        except OSError as error:
+            ordered["integrity_error"] = str(error)
+            sequence_intact = False
+        ordered["integrity_status"] = "PASS" if sequence_intact else "FAIL"
     report["status"] = "PASS" if (
-        all(item["status"] == "PASS" for item in report["phases"])
+        sequence_intact and all(item["status"] == "PASS" for item in report["phases"])
         and report["trace"]["status"] in {"PASS", "NOT RUN"}
         and (case == "p09" or (report["allocation_status"] == "PASS"
                               and report["original_trace"]["status"] == "PASS"))
@@ -624,6 +681,7 @@ def main():
     prep.add_argument("work", type=Path)
     prep.add_argument("--case", choices=cases.CASES, default="p09")
     prep.add_argument("--ndms-archive-revision", help="full commit SHA of a source-only git archive")
+    prep.add_argument("--ndms-archive-tree", help="full archived tree SHA when it differs from the base commit")
     prep.add_argument("--nota-source", type=Path, help="pinned Nota header checkout for P13 and P18 Utility")
     compare = subcommands.add_parser("run")
     compare.add_argument("work", type=Path)
@@ -632,7 +690,8 @@ def main():
     compare.add_argument("--scheduler", choices=(MACH_POLICY,), help="opt in to per-thread Mach scheduling")
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(args.capture, args.work.absolute(), args.case, args.ndms_archive_revision, args.nota_source)
+        prepare(args.capture, args.work.absolute(), args.case, args.ndms_archive_revision,
+                args.nota_source, args.ndms_archive_tree)
         return 0
     return 0 if run(args.work.resolve(), args.seconds, args.trace_seconds, args.scheduler) else 1
 

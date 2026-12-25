@@ -308,7 +308,9 @@ def read_evidence(path, digest, target):
     )
 
 
-def audit(functions, managed, layouts, binary_exports, evidence):
+def audit(
+    functions, managed, layouts, binary_exports, evidence, *, extension_report=None
+):
     symbols, clients, observed_layouts, bound = evidence
     declarations = {}
     for name, signature in sorted(functions.items()):
@@ -389,22 +391,35 @@ def audit(functions, managed, layouts, binary_exports, evidence):
             for status in ("pass", "mismatch", "not_run")
         },
     }
-    complete = (
+    pinned_requirements_met = (
         bound
-        and not any(unexpected.values())
         and summary["missing_managed_imports"] == 0
         and summary["exports"]["present"] == len(functions)
         and summary["runtime"]["pass"] == len(functions)
         and summary["layouts"]["pass"] == len(layouts)
     )
-    return {
-        "complete": complete,
+    exact_complete = pinned_requirements_met and not any(unexpected.values())
+    report = {
+        "complete": exact_complete,
         "evidence_bound_to_library_and_target": bound,
         "summary": summary,
         "unexpected": unexpected,
         "functions": declarations,
         "layouts": records,
     }
+    if extension_report is not None:
+        report["pinned_nota_exact_complete"] = exact_complete
+        report["ndms_extensions"] = extension_report
+        if extension_report["complete"]:
+            unexpected["binary_exports"] = sorted(
+                set(unexpected["binary_exports"]) - extension_report["functions"].keys()
+            )
+        report["complete"] = (
+            extension_report["complete"]
+            and pinned_requirements_met
+            and not any(unexpected.values())
+        )
+    return report
 
 
 def sha256(path):
@@ -429,6 +444,11 @@ def main(argv=None):
         help="JSON receipts from the C and unchanged .NET client probes",
     )
     parser.add_argument(
+        "--ndms-extension-evidence",
+        type=Path,
+        help="opt in to the five NDMS permission extensions using separate C receipts",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="write JSON report to this path instead of standard output",
@@ -445,14 +465,31 @@ def main(argv=None):
         target = target_key(triple)
         digest = sha256(args.library)
         evidence = read_evidence(args.evidence, digest, target)
-        functions, layouts = clang_contract(
-            pinned_header(args.source), args.clang, triple
-        )
+        header = pinned_header(args.source)
+        functions, layouts = clang_contract(header, args.clang, triple)
         managed = managed_imports(args.source)
         exported = exports(args.library, target, args.nm, args.coff_reader)
+        extension_report = None
+        if args.ndms_extension_evidence:
+            import extension_contract
+
+            receipt = json.loads(
+                args.ndms_extension_evidence.read_text(encoding="utf-8"),
+                object_pairs_hook=json_object,
+            )
+            extension_report = extension_contract.audit(
+                receipt,
+                digest,
+                triple,
+                exported,
+                extension_contract.declare(header, args.clang, triple),
+            )
+        report = audit(
+            functions, managed, layouts, exported, evidence,
+            extension_report=extension_report,
+        )
         if sha256(args.library) != digest:
             raise ValueError("library changed during the audit")
-        report = audit(functions, managed, layouts, exported, evidence)
         report.update(
             schema_version=1,
             pinned_revision=PIN,
@@ -462,7 +499,7 @@ def main(argv=None):
         )
         output = json.dumps(report, indent=2, sort_keys=True) + "\n"
         if args.output:
-            for path in (args.library, args.evidence):
+            for path in (args.library, args.evidence, args.ndms_extension_evidence):
                 if path is not None and (
                     args.output.resolve() == path.resolve()
                     or (args.output.exists() and args.output.samefile(path))
