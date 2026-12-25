@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod aurora;
+mod bass;
+mod consort;
+mod dsp;
+mod flux;
+mod grain;
+mod keys;
+mod monolith;
+mod mosaic;
+mod operator;
+mod pendulum;
+mod pentad;
+mod physical;
+mod rhythm;
+mod sampler;
+mod sampler_program;
+mod synth;
+mod twin;
+
+mod volt;
+
+use std::fs::File;
+use std::io::{self, Read};
+
+use ndms_media::{Audio, MediaError};
+use ndms_midi::MidiEvent;
+use ndms_project::{ProjectDocument, ProjectError};
+use serde_json::Value;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum InstrumentError {
+    #[error("invalid instrument: {0}")]
+    Invalid(&'static str),
+    #[error("unsupported instrument kind {0}")]
+    UnsupportedKind(i64),
+    #[error("unsupported instrument feature: {0}")]
+    Unsupported(&'static str),
+    #[error("instrument asset: {0}")]
+    Asset(#[from] ProjectError),
+    #[error("instrument state: {0}")]
+    StateIo(#[from] io::Error),
+    #[error("sampler audio: {0}")]
+    Media(#[from] MediaError),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Registration {
+    pub category: &'static str,
+    pub kind: i32,
+    pub slug: &'static str,
+    pub parameters: &'static [Parameter],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Parameter {
+    /// Index is the parameter's position in the registration's slice.
+    pub id: &'static str,
+    pub default: f32,
+    pub units: &'static str,
+}
+
+pub(crate) trait VoiceEngine: Send {
+    fn event(&mut self, event: &MidiEvent);
+    fn render(&mut self, output: &mut [[f32; 2]]);
+    fn reset(&mut self);
+    fn tail_frames(&self) -> u64;
+    fn plays_one_shot(&self) -> bool {
+        false
+    }
+    fn set_samples_per_beat(&mut self, _: f64) {}
+    fn set_transport(&mut self, _: f64, samples_per_beat: f64, _: bool) {
+        self.set_samples_per_beat(samples_per_beat);
+    }
+}
+
+type PrepareInstrument = fn(
+    &ProjectDocument,
+    &Value,
+    Option<&[u8]>,
+    u32,
+) -> Result<Box<dyn VoiceEngine>, InstrumentError>;
+
+macro_rules! register_instruments {
+    ($($module:ident::$instrument:ident),+ $(,)?) => {
+        pub const REGISTRATIONS: &[Registration] = &[$($module::REGISTRATION),+];
+        const PREPARE_INSTRUMENTS: &[PrepareInstrument] = &[$(
+            |doc, instrument, state, rate| {
+                Ok(Box::new($module::$instrument::prepare(doc, instrument, state, rate)?))
+            }
+        ),+];
+    };
+}
+
+register_instruments! {
+    synth::Synth,
+    sampler::Sampler,
+    physical::Physical,
+    aurora::Aurora,
+    volt::Volt,
+    bass::Bass,
+    pendulum::Pendulum,
+    operator::Operator,
+    grain::Grain,
+    flux::Flux,
+    rhythm::Rhythm,
+    monolith::Monolith,
+    pentad::Pentad,
+    consort::Consort,
+    keys::Keys,
+    mosaic::Mosaic,
+    twin::Twin,
+
+}
+
+pub struct Instrument {
+    device: Option<Box<dyn VoiceEngine>>,
+}
+
+enum StateSource<'a> {
+    Bundle,
+    Inline(Option<&'a [u8]>),
+}
+
+impl Instrument {
+    pub fn prepare(
+        doc: &ProjectDocument,
+        track: &Value,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        let instrument = track.get("instrument").unwrap_or(&Value::Null);
+        Self::prepare_device(doc, instrument, StateSource::Bundle, sample_rate)
+    }
+
+    /// Prepares an instrument from state bytes carried inside a rack state.
+    /// Pass the nested instrument object and the original device state bytes.
+    pub fn prepare_with_state(
+        doc: &ProjectDocument,
+        instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        Self::prepare_device(doc, instrument, StateSource::Inline(state), sample_rate)
+    }
+
+    /// Loads the PCM payload carried by a native rack's Sampler slot.
+    pub fn prepare_embedded_sampler(
+        audio: Audio,
+        root: u8,
+        loop_enabled: bool,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        if sample_rate == 0 {
+            return Err(InstrumentError::Invalid("zero sample rate"));
+        }
+        if audio.sample_rate == 0 {
+            return Err(MediaError::InvalidSampleRate(audio.sample_rate).into());
+        }
+        for (frame, samples) in audio.frames.iter().enumerate() {
+            for (channel, sample) in samples.iter().enumerate() {
+                if !sample.is_finite() {
+                    return Err(MediaError::NonFiniteSample { frame, channel }.into());
+                }
+            }
+        }
+        let manifest = serde_json::json!({"rootNote": root, "loop": loop_enabled});
+        let sampler = sampler::Sampler::with_sample(&manifest, Some(audio), state, sample_rate)?;
+        Ok(Self {
+            device: Some(Box::new(sampler)),
+        })
+    }
+
+    fn prepare_device(
+        doc: &ProjectDocument,
+        instrument: &Value,
+        state_source: StateSource<'_>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        if sample_rate == 0 {
+            return Err(InstrumentError::Invalid("zero sample rate"));
+        }
+        let kind = read_kind(instrument)?;
+        let bypassed = optional(instrument, "bypassed", Value::as_bool)?.unwrap_or(false);
+        if bypassed || kind == -2 {
+            return Ok(Self { device: None });
+        }
+        let index = REGISTRATIONS
+            .iter()
+            .position(|registration| i64::from(registration.kind) == kind)
+            .ok_or(InstrumentError::UnsupportedKind(kind))?;
+        let registration = &REGISTRATIONS[index];
+        if let Some(slug) = optional(instrument, "slug", Value::as_str)?
+            && slug != registration.slug
+        {
+            return Err(InstrumentError::Invalid(
+                "instrument kind and slug disagree",
+            ));
+        }
+        let loaded;
+        let state = match state_source {
+            StateSource::Bundle => {
+                loaded = load_state(doc, instrument)?;
+                loaded.as_deref()
+            }
+            StateSource::Inline(state) => state,
+        };
+        let device = PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?;
+        Ok(Self {
+            device: Some(device),
+        })
+    }
+
+    /// Renders ordered events for a single track. An event at the end of the block
+    /// takes effect on the next frame. The entire output buffer is overwritten.
+    pub fn process(&mut self, output: &mut [[f32; 2]], events: &[MidiEvent]) {
+        output.fill([0.0; 2]);
+        let Some(device) = &mut self.device else {
+            return;
+        };
+        let mut cursor = 0;
+        for event in events {
+            let offset = event.frame_offset as usize;
+            if offset > output.len() {
+                break;
+            }
+            if offset > cursor {
+                device.render(&mut output[cursor..offset]);
+                cursor = offset;
+            }
+            device.event(event);
+        }
+        if cursor < output.len() {
+            device.render(&mut output[cursor..]);
+        }
+    }
+
+    pub fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
+        if let Some(device) = &mut self.device {
+            device.set_samples_per_beat(samples_per_beat);
+        }
+    }
+
+    pub fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
+        if let Some(device) = &mut self.device {
+            device.set_transport(beat, samples_per_beat, playing);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(device) = &mut self.device {
+            device.reset();
+        }
+    }
+
+    /// Whether a drum pad can let this instrument finish after key-up.
+    pub fn plays_one_shot(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.plays_one_shot())
+    }
+
+    /// Upper bound at the prepared sample rate for a released voice.
+    pub fn tail_frames(&self) -> u64 {
+        self.device
+            .as_ref()
+            .map_or(0, |device| device.tail_frames())
+    }
+}
+
+/// Reads the effective controls from a Sampler DTO that has no binary state.
+/// The caller passes the nested `sampler` object. Asset resolution is independent.
+pub fn sampler_parameter_values(sampler: &Value) -> Result<Vec<f32>, InstrumentError> {
+    let has_sample =
+        optional(sampler, "sample", Value::as_str)?.is_some_and(|path| !path.is_empty());
+    sampler::legacy_parameter_values(sampler, has_sample).map(|values| values.to_vec())
+}
+
+/// Reads the normalized controls of a supported native float-state instrument.
+pub fn parameter_values(kind: i32, state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
+    let registration = float_state_registration(kind)?;
+    let mut values = registration
+        .parameters
+        .iter()
+        .map(|parameter| parameter.default)
+        .collect::<Vec<_>>();
+    if let Some(state) = state {
+        decode_params(state, &mut values, true)?;
+    }
+    Ok(values)
+}
+
+/// Resolves a project's instrument state and reads its normalized controls.
+/// Pass the nested instrument object from the manifest.
+pub fn read_parameter_values(
+    doc: &ProjectDocument,
+    instrument: &Value,
+) -> Result<Vec<f32>, InstrumentError> {
+    let kind = read_kind(instrument)?;
+    let kind = i32::try_from(kind).map_err(|_| InstrumentError::UnsupportedKind(kind))?;
+    float_state_registration(kind)?;
+    let state = load_state(doc, instrument)?;
+    parameter_values(kind, state.as_deref())
+}
+
+/// Edits one normalized control in Nota's native state. The original prefix is
+/// preserved byte for byte around the edit. Missing prefix entries use defaults.
+pub fn with_parameter_value(
+    kind: i32,
+    state: Option<&[u8]>,
+    index: usize,
+    value: f32,
+) -> Result<Vec<u8>, InstrumentError> {
+    if !(0.0..=1.0).contains(&value) {
+        return Err(InstrumentError::Invalid("parameter out of range"));
+    }
+    let values = parameter_values(kind, state)?;
+    if index >= values.len() {
+        return Err(InstrumentError::Invalid("parameter index"));
+    }
+    let mut output = state.unwrap_or_default().to_vec();
+    for default in values.iter().take(index + 1).skip(output.len() / 4) {
+        output.extend(default.to_le_bytes());
+    }
+    output[index * 4..(index + 1) * 4].copy_from_slice(&value.to_le_bytes());
+    Ok(output)
+}
+
+fn float_state_registration(kind: i32) -> Result<Registration, InstrumentError> {
+    match kind {
+        0 => Ok(synth::REGISTRATION),
+        6 => Ok(volt::REGISTRATION),
+        7 => Ok(bass::REGISTRATION),
+        _ => Err(InstrumentError::Unsupported(
+            "editing this instrument state",
+        )),
+    }
+}
+
+fn read_kind(instrument: &Value) -> Result<i64, InstrumentError> {
+    if !instrument.is_null() && !instrument.is_object() {
+        return Err(InstrumentError::Invalid("expected instrument object"));
+    }
+    Ok(optional(instrument, "kind", Value::as_i64)?.unwrap_or(0))
+}
+
+fn load_state(
+    doc: &ProjectDocument,
+    instrument: &Value,
+) -> Result<Option<Vec<u8>>, InstrumentError> {
+    optional(instrument, "state", Value::as_str)?
+        .filter(|value| !value.is_empty())
+        .map(|path| read_state(doc, path))
+        .transpose()
+}
+
+fn read_state(doc: &ProjectDocument, reference: &str) -> Result<Vec<u8>, InstrumentError> {
+    let normalized = reference.replace('\\', "/");
+    if !normalized.starts_with("plugin-states/") {
+        return Err(InstrumentError::Invalid(
+            "expected a bundle-relative plugin-states path",
+        ));
+    }
+    let path = doc.resolve_bundle_file(reference)?;
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(InstrumentError::Invalid(
+            "instrument state exceeds maximum size",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn optional<'a, T>(
+    value: &'a Value,
+    key: &'static str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<Option<T>, InstrumentError> {
+    match value.get(key).filter(|value| !value.is_null()) {
+        Some(value) => read(value).map(Some).ok_or(InstrumentError::Invalid(key)),
+        None => Ok(None),
+    }
+}
+
+fn normalized(value: f64) -> Result<f32, InstrumentError> {
+    if !value.is_finite() {
+        return Err(InstrumentError::Invalid("non-finite parameter"));
+    }
+    Ok(value.clamp(0.0, 1.0) as f32)
+}
+
+/// The old state holds an append-only prefix of normalized little-endian floats.
+fn decode_params(bytes: &[u8], values: &mut [f32], clamp: bool) -> Result<usize, InstrumentError> {
+    if !bytes.len().is_multiple_of(4) || bytes.len() / 4 > values.len() {
+        return Err(InstrumentError::Invalid("parameter state size"));
+    }
+    for (slot, bytes) in values.iter_mut().zip(bytes.chunks_exact(4)) {
+        let value = f32::from_le_bytes(bytes.try_into().unwrap());
+        if !clamp && !(0.0..=1.0).contains(&value) {
+            return Err(InstrumentError::Invalid("parameter out of range"));
+        }
+        *slot = normalized(value.into())?;
+    }
+    Ok(bytes.len() / 4)
+}

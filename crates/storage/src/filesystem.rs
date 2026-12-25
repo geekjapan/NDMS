@@ -137,7 +137,7 @@ impl<'a> Stage<'a> {
         {
             return Err(SaveError::InputChanged(source.to_owned()));
         }
-        sync_directory(&File::open(target).map_err(|error| SaveError::io(target, error))?)
+        crate::sync_staged_entry(&File::open(target).map_err(|error| SaveError::io(target, error))?)
             .map_err(|error| SaveError::io(target, error))
     }
 
@@ -253,7 +253,12 @@ impl<'a> Stage<'a> {
         ] {
             if path.is_dir() {
                 let directory = File::open(&path).map_err(|error| SaveError::io(&path, error))?;
-                sync_directory(&directory).map_err(|error| SaveError::io(&path, error))?;
+                if path == self.path() {
+                    sync_directory(&directory)
+                } else {
+                    crate::sync_staged_entry(&directory)
+                }
+                .map_err(|error| SaveError::io(&path, error))?;
             }
         }
         Ok(())

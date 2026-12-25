@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, RhythmMachine and RhythmVoiceDsp.
+
+use std::f64::consts::TAU;
+
+use ndms_effects::{Effect, ProcessContext};
+use ndms_media::Audio;
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+
+use crate::dsp::{tanh_precise, velocity, xorshift32};
+use crate::{InstrumentError, Parameter, Registration, VoiceEngine, optional};
+
+const PADS: usize = 8;
+const CHUNK: usize = 256;
+const STEPS: usize = 16;
+const BANKS: usize = 4;
+const PITCHES: [u8; PADS] = [36, 38, 39, 37, 42, 46, 45, 41];
+const SEED: u32 = 0x0123_4567;
+const SWING: usize = PADS * 7;
+const HUMANIZE: usize = SWING + 1;
+const ACCENT: usize = SWING + 2;
+const VOLUME: usize = SWING + 3;
+const REGION: usize = VOLUME + 1;
+const GLUE: usize = REGION + PADS * 3;
+const MACRO: usize = GLUE + 1;
+const BANK: usize = MACRO + 8;
+const BANK_SWITCH: usize = BANK + 1;
+const COUNT: usize = BANK_SWITCH + 1;
+
+const fn param(id: &'static str, default: f32, units: &'static str) -> Parameter {
+    Parameter { id, default, units }
+}
+
+macro_rules! pad_parameters {
+    ($($pad:literal: $tune:literal, $decay:literal);+ $(;)?) => {
+        &[
+            $(
+                param(concat!($pad, "_tune"), $tune, "frequency or sample pitch"),
+                param(concat!($pad, "_decay"), $decay, "exponential envelope time"),
+                param(concat!($pad, "_punch"), 0.5, "0–1 amount"),
+                param(concat!($pad, "_tone"), 0.5, "0–1 tone"),
+                param(concat!($pad, "_drive"), 0.15, "0–1 saturation"),
+                param(concat!($pad, "_level"), 0.8, "0–1 gain"),
+                param(concat!($pad, "_pan"), 0.5, "left to right"),
+            )+
+            param("swing", 0.0, "0–50% of a step"),
+            param("humanize", 0.0, "0–25% velocity deviation"),
+            param("accent", 0.7, "1–2 velocity gain"),
+            param("volume", 0.8, "0–1.2 gain"),
+            $(
+                param(concat!($pad, "_start"), 0.0, "fraction of sample"),
+                param(concat!($pad, "_length"), 1.0, "fraction of sample"),
+                param(concat!($pad, "_reverse"), 0.0, "forward, reverse"),
+            )+
+            param("glue", 0.0, "0–1 compression"),
+            param("macro1", 0.0, "normalized"),
+            param("macro2", 0.0, "normalized"),
+            param("macro3", 0.0, "normalized"),
+            param("macro4", 0.0, "normalized"),
+            param("macro5", 0.0, "normalized"),
+            param("macro6", 0.0, "normalized"),
+            param("macro7", 0.0, "normalized"),
+            param("macro8", 0.0, "normalized"),
+            param("bank", 0.0, "A–D"),
+            param("bank_switch", 0.0, "step, pattern"),
+        ]
+    };
+}
+
+const PARAMETERS: &[Parameter; COUNT] = pad_parameters! {
+    "v0": 0.22, 0.55;
+    "v1": 0.35, 0.5;
+    "v2": 0.35, 0.5;
+    "v3": 0.35, 0.5;
+    "v4": 0.35, 0.14;
+    "v5": 0.35, 0.5;
+    "v6": 0.35, 0.5;
+    "v7": 0.35, 0.5;
+};
+
+pub(crate) const REGISTRATION: Registration = Registration {
+    category: "instrument",
+    kind: 12,
+    slug: "rhythm",
+    parameters: PARAMETERS,
+};
+
+#[derive(Clone, Copy, Default)]
+struct Step {
+    on: bool,
+    velocity: u8,
+    accent: bool,
+}
+
+type Pattern = [[[Step; STEPS]; PADS]; BANKS];
+
+struct State {
+    values: [f32; COUNT],
+    pattern: Pattern,
+    samples: [bool; PADS],
+    effects: [Vec<Effect>; PADS],
+}
+
+impl State {
+    fn read(data: Option<&[u8]>, sample_rate: u32) -> Result<Self, InstrumentError> {
+        let mut state = Self {
+            values: PARAMETERS.map(|parameter| parameter.default),
+            pattern: [[[Step::default(); STEPS]; PADS]; BANKS],
+            samples: [false; PADS],
+            effects: std::array::from_fn(|_| Vec::new()),
+        };
+        let Some(data) = data else {
+            for step in (0..16).step_by(4) {
+                state.pattern[0][0][step] = Step {
+                    on: true,
+                    velocity: 200,
+                    accent: false,
+                };
+                state.pattern[0][4][step + 2] = Step {
+                    on: true,
+                    velocity: 150,
+                    accent: false,
+                };
+            }
+            return Ok(state);
+        };
+        let Some((tag, mut bytes)) = data.split_first_chunk::<4>() else {
+            return Err(InstrumentError::Invalid("Rhythm state header"));
+        };
+        let count = match tag {
+            b"RTH1" => REGION,
+            b"RTH2" => MACRO,
+            b"RTH3" => BANK,
+            b"RTH4" => COUNT,
+            _ => return Err(InstrumentError::Invalid("Rhythm state version")),
+        };
+        for value in &mut state.values[..count] {
+            let stored = f32::from_bits(word(&mut bytes)?);
+            if stored.is_finite() {
+                *value = stored.clamp(0.0, 1.0);
+            }
+        }
+        let selection = word(&mut bytes)?.to_le_bytes();
+        if count < COUNT {
+            state.values[BANK] = f32::from(selection[0].min(3)) / 3.0;
+        }
+        for step in state.pattern.iter_mut().flatten().flatten() {
+            let [on, velocity, accent] = *take::<3>(&mut bytes)?;
+            *step = Step {
+                on: on != 0,
+                velocity,
+                accent: accent != 0,
+            };
+        }
+        for sample in &mut state.samples {
+            if bytes.is_empty() || bytes.starts_with(b"RFX1") || bytes.starts_with(b"RMC1") {
+                break;
+            }
+            *sample = take::<1>(&mut bytes)?[0] == 1;
+        }
+        if bytes.starts_with(b"RFX1") {
+            word(&mut bytes)?;
+            for chain in &mut state.effects {
+                let count = take::<1>(&mut bytes)?[0];
+                if count > 8 {
+                    return Err(InstrumentError::Invalid("Rhythm pad effect count"));
+                }
+                for _ in 0..count {
+                    let kind = word(&mut bytes)?;
+                    let bypass = take::<1>(&mut bytes)?[0] != 0;
+                    let count = word(&mut bytes)? as usize;
+                    let length = count.saturating_mul(4);
+                    let (values, tail) = bytes
+                        .split_at_checked(length)
+                        .ok_or(InstrumentError::Invalid("Rhythm pad effect state"))?;
+                    bytes = tail;
+                    if !bypass {
+                        let defaults = ndms_effects::builtin_parameters(kind)
+                            .ok_or(InstrumentError::Unsupported("Rhythm pad effect identifier"))?;
+                        if count > defaults.len() {
+                            return Err(InstrumentError::Unsupported(
+                                "Rhythm pad effect parameter layout",
+                            ));
+                        }
+                        let params: Vec<f32> = values
+                            .chunks_exact(4)
+                            .zip(defaults)
+                            .map(|(bytes, parameter)| {
+                                let value = f32::from_le_bytes(bytes.try_into().unwrap());
+                                if value.is_finite() {
+                                    value
+                                } else {
+                                    parameter.default
+                                }
+                            })
+                            .collect();
+                        let effect = Effect::prepare(
+                            &json!({"builtinKind": kind, "params": params}),
+                            sample_rate,
+                            CHUNK,
+                        )
+                        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))?;
+                        if effect.latency_frames() != 0 {
+                            return Err(InstrumentError::Unsupported("Rhythm pad effect latency"));
+                        }
+                        chain.push(effect);
+                    }
+                }
+            }
+            skip_text(&mut bytes, 64)?;
+        }
+        if bytes.starts_with(b"RMC1") {
+            word(&mut bytes)?;
+            let count = word(&mut bytes)? as usize;
+            if count > 4096 {
+                return Err(InstrumentError::Invalid("Rhythm macro map count"));
+            }
+            bytes = bytes
+                .get(count * 28..)
+                .ok_or(InstrumentError::Invalid("Rhythm macro map state"))?;
+            for _ in 0..8 {
+                skip_text(&mut bytes, 32)?;
+            }
+        }
+        if !bytes.is_empty() {
+            return Err(InstrumentError::Invalid("Rhythm state trailing bytes"));
+        }
+        Ok(state)
+    }
+}
+
+fn take<'a, const N: usize>(bytes: &mut &'a [u8]) -> Result<&'a [u8; N], InstrumentError> {
+    let (head, tail) = bytes
+        .split_first_chunk()
+        .ok_or(InstrumentError::Invalid("truncated Rhythm state"))?;
+    *bytes = tail;
+    Ok(head)
+}
+
+fn word(bytes: &mut &[u8]) -> Result<u32, InstrumentError> {
+    Ok(u32::from_le_bytes(*take(bytes)?))
+}
+
+fn skip_text(bytes: &mut &[u8], limit: usize) -> Result<(), InstrumentError> {
+    let size = word(bytes)? as usize;
+    if size > limit {
+        return Err(InstrumentError::Invalid("Rhythm text size"));
+    }
+    *bytes = bytes
+        .get(size..)
+        .ok_or(InstrumentError::Invalid("Rhythm text state"))?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Voice {
+    active: bool,
+    velocity: f32,
+    phase: f64,
+    second_phase: f64,
+    env: f32,
+    noise_env: f32,
+    pitch_env: f32,
+    lowpass: [f32; 2],
+    highpass: f32,
+    previous: f32,
+    band: f32,
+    band_two: f32,
+    burst: u8,
+    burst_time: f32,
+    position: f64,
+}
+
+struct Sample {
+    audio: Audio,
+    rate: f64,
+    start: f64,
+    end: f64,
+    reverse: bool,
+}
+
+struct Pad {
+    voice: Voice,
+    sample: Option<Sample>,
+    punch: f32,
+    tone: f32,
+    drive: f32,
+    level: f32,
+    pan: [f32; 2],
+    phase_step: f64,
+    second_step: f64,
+    env_decay: f32,
+    secondary_decay: f32,
+}
+
+impl Pad {
+    fn prepare(
+        index: usize,
+        values: &[f32; COUNT],
+        sample: Option<Audio>,
+        sample_rate: f64,
+    ) -> Self {
+        let [tune, decay, punch, tone, drive, level, pan]: [f32; 7] =
+            values[index * 7..][..7].try_into().unwrap();
+        let [start, length, reverse]: [f32; 3] =
+            values[REGION + index * 3..][..3].try_into().unwrap();
+        let inverse_rate = 1.0 / sample_rate;
+        let sample = sample.map(|audio| {
+            let frames = audio.frames.len() as f64;
+            let start = f64::from(start) * frames;
+            let end = (start + f64::from(length) * frames).clamp(frames.min(start + 48.0), frames);
+            let rate = (f64::from(audio.sample_rate) / sample_rate)
+                * ((f64::from(tune) - 0.5) * 2.0).exp2();
+            Sample {
+                audio,
+                rate,
+                start,
+                end,
+                reverse: reverse >= 0.5,
+            }
+        });
+        let (hz, seconds, secondary) = if sample.is_some() {
+            (0.0, exp_map(decay, 0.05, 2.0), 0.0)
+        } else {
+            match index {
+                0 => (
+                    exp_map(tune, 30.0, 120.0),
+                    exp_map(decay, 0.06, 1.2),
+                    0.03 + 0.05 * tune,
+                ),
+                1 => (
+                    exp_map(tune, 140.0, 330.0),
+                    exp_map(decay, 0.05, 0.5) * (0.4 + 0.6 * (1.0 - punch)),
+                    0.02,
+                ),
+                2 => (
+                    exp_map(tune, 700.0, 1800.0),
+                    exp_map(decay, 0.05, 0.4),
+                    0.01,
+                ),
+                3 => (
+                    exp_map(tune, 900.0, 2600.0),
+                    exp_map(decay, 0.02, 0.12),
+                    0.0,
+                ),
+                4 => (exp_map(tune, 320.0, 900.0), exp_map(decay, 0.02, 0.16), 0.0),
+                5 => (exp_map(tune, 320.0, 900.0), exp_map(decay, 0.08, 0.7), 0.0),
+                6 => (
+                    exp_map(tune, 80.0, 300.0),
+                    exp_map(decay, 0.06, 1.2),
+                    0.03 + 0.05 * tune,
+                ),
+                _ => (exp_map(tune, 200.0, 1200.0), exp_map(decay, 0.05, 0.6), 0.0),
+            }
+        };
+        let pan = pan * 2.0 - 1.0;
+        let frequency = f64::from(hz) * inverse_rate;
+        let phase_step = if index == 3 {
+            let angle = f64::from(std::f32::consts::PI * hz) * inverse_rate;
+            (angle.min(std::f64::consts::PI * 0.49) as f32).tan().into()
+        } else if matches!(index, 0 | 6) {
+            f64::from(hz)
+        } else {
+            frequency
+        };
+        let second_step =
+            f64::from(hz * if index == 1 { 1.6 } else { 1.0 + tone * 2.5 }) * inverse_rate;
+        Self {
+            voice: Voice::default(),
+            sample,
+            punch,
+            tone,
+            drive,
+            level,
+            phase_step,
+            second_step,
+            pan: [1.0 - pan.max(0.0), 1.0 + pan.min(0.0)],
+            env_decay: decay_coef(seconds, sample_rate),
+            secondary_decay: decay_coef(secondary, sample_rate),
+        }
+    }
+
+    fn trigger(&mut self, velocity: f32) {
+        let voice = &mut self.voice;
+        voice.active = true;
+        voice.velocity = velocity;
+        voice.phase = 0.0;
+        voice.second_phase = 0.0;
+        voice.env = 1.0;
+        voice.noise_env = 1.0;
+        voice.pitch_env = 1.0;
+        voice.burst = 0;
+        voice.burst_time = 0.0;
+        voice.lowpass = [0.0; 2];
+        if let Some(sample) = &self.sample {
+            voice.position = if sample.reverse {
+                sample.start.max(sample.end - 1.0)
+            } else {
+                sample.start
+            };
+        }
+    }
+
+    fn tick(&mut self, index: usize, inverse_rate: f64, rng: &mut u32) -> [f32; 2] {
+        let voice = &mut self.voice;
+        if let Some(sample) = &self.sample {
+            let mut frame = sample
+                .audio
+                .frames
+                .get(voice.position as usize)
+                .copied()
+                .unwrap_or([0.0; 2]);
+            let remaining = if sample.reverse {
+                voice.position - sample.start
+            } else {
+                sample.end - voice.position
+            };
+            let fade = (remaining / (64.0 * sample.rate)).clamp(0.0, 1.0) as f32;
+            voice.position += if sample.reverse {
+                -sample.rate
+            } else {
+                sample.rate
+            };
+            voice.env *= self.env_decay;
+            voice.active = voice.env >= 1e-4
+                && if sample.reverse {
+                    voice.position >= sample.start
+                } else {
+                    voice.position < sample.end
+                };
+            for (channel, lowpass) in frame.iter_mut().zip(&mut voice.lowpass) {
+                *lowpass += (0.05 + self.tone * 0.95) * (*channel * fade - *lowpass);
+                *channel = if self.drive > 0.001 {
+                    tanh_precise(*lowpass * (1.0 + self.drive * 3.0))
+                } else {
+                    *lowpass
+                } * (voice.env * voice.velocity * self.level);
+            }
+            return frame;
+        }
+        let noise = |rng: &mut u32| xorshift32(rng) * 2.0 - 1.0;
+        let advance = |phase: &mut f64, step: f64| {
+            *phase += step;
+            if *phase >= 1.0 {
+                *phase -= 1.0;
+            }
+        };
+        let sine = |phase: f64| (TAU * phase).sin() as f32;
+        let signal = match index {
+            0 | 6 => {
+                let drop = if index == 0 { 3.0 } else { 2.0 };
+                let frequency = self.phase_step as f32 * (1.0 + voice.pitch_env * drop);
+                advance(&mut voice.phase, f64::from(frequency) * inverse_rate);
+                let click = if voice.env > 0.6 { noise(rng) } else { 0.0 } * self.punch * 0.6;
+                let s = tanh_precise((sine(voice.phase) + click) * (1.0 + self.drive * 4.0));
+                voice.pitch_env *= self.secondary_decay;
+                voice.env *= self.env_decay;
+                s * voice.env * voice.velocity
+            }
+            1 => {
+                advance(&mut voice.phase, self.phase_step);
+                advance(&mut voice.second_phase, self.second_step);
+                let body = 0.5 * (sine(voice.phase) + sine(voice.second_phase));
+                let n = noise(rng);
+                voice.highpass = 0.85 * (voice.highpass + n - voice.previous);
+                voice.previous = n;
+                let mix = (1.0 - self.tone) * body + self.tone * voice.highpass;
+                let mix = tanh_precise(mix * (1.0 + self.drive * 3.0));
+                voice.env *= self.env_decay;
+                voice.noise_env *= self.secondary_decay;
+                (mix * voice.env + n * voice.noise_env * self.punch * 0.5) * voice.velocity
+            }
+            2 => {
+                voice.burst_time -= inverse_rate as f32;
+                if voice.burst < 3 && voice.burst_time <= 0.0 {
+                    voice.env = 1.0;
+                    voice.burst += 1;
+                    voice.burst_time = 0.012;
+                }
+                let n = noise(rng);
+                voice.band += self.phase_step as f32 * (n - voice.band);
+                let s = tanh_precise(voice.band * (1.0 + self.drive * 3.0));
+                voice.env *= if voice.burst < 3 {
+                    self.secondary_decay
+                } else {
+                    self.env_decay
+                };
+                s * voice.env * voice.velocity * 2.0
+            }
+            3 => {
+                let n = noise(rng) + if voice.env > 0.7 { 1.0 } else { 0.0 };
+                let g = self.phase_step as f32;
+                let a = 1.0 / (1.0 + g * (g + 0.6));
+                let hp = (n - (0.6 + g) * voice.band - voice.band_two) * a;
+                let bp = g * hp + voice.band;
+                voice.band = g * hp + bp;
+                let lp = g * bp + voice.band_two;
+                voice.band_two = g * bp + lp;
+                voice.env *= self.env_decay;
+                tanh_precise(bp * (1.5 + self.drive * 3.0)) * voice.env * voice.velocity
+            }
+            4 | 5 => {
+                advance(&mut voice.phase, self.phase_step);
+                let mut metal = 0.0f32;
+                for ratio in [1.0f32, 1.34, 1.61, 1.93, 2.44, 2.77] {
+                    metal += if (voice.phase * f64::from(ratio)) % 1.0 < 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                }
+                metal *= 1.0 / 6.0;
+                let signal = (1.0 - self.tone) * metal + self.tone * noise(rng);
+                voice.highpass = 0.93 * (voice.highpass + signal - voice.previous);
+                voice.previous = signal;
+                voice.env *= self.env_decay;
+                tanh_precise(voice.highpass * (1.0 + self.drive * 2.0))
+                    * voice.env
+                    * voice.velocity
+                    * 0.7
+            }
+            _ => {
+                advance(&mut voice.phase, self.phase_step);
+                advance(&mut voice.second_phase, self.second_step);
+                let ring = sine(voice.phase) * sine(voice.second_phase);
+                let click = self.punch * noise(rng) * if voice.env > 0.7 { 0.5 } else { 0.0 };
+                let s = tanh_precise(ring * (1.0 + self.drive * 3.0) + click);
+                voice.env *= self.env_decay;
+                s * voice.env * voice.velocity
+            }
+        };
+        if voice.env < 1e-4 && voice.noise_env < 1e-4 {
+            voice.active = false;
+        }
+        [signal * self.level; 2]
+    }
+}
+
+fn exp_map(value: f32, low: f32, high: f32) -> f32 {
+    low * (high / low).powf(value)
+}
+
+fn decay_coef(seconds: f32, sample_rate: f64) -> f32 {
+    (-6.9077 / (seconds.max(1e-4) * sample_rate as f32)).exp()
+}
+
+pub(crate) struct Rhythm {
+    pads: [Pad; PADS],
+    effects: [Vec<Effect>; PADS],
+    effect_pads: [bool; PADS],
+    frame: u64,
+    pattern: Pattern,
+    bank: usize,
+    swing: f64,
+    humanize: f32,
+    accent: f32,
+    volume: f32,
+    glue: f32,
+    glue_coeffs: [f32; 3],
+    glue_reduction: f32,
+    glue_average: f32,
+    rate: f64,
+    samples_per_beat: f64,
+    beat: f64,
+    playing: bool,
+    last_step: Option<i64>,
+    armed: bool,
+    rng: u32,
+}
+
+impl Rhythm {
+    pub(crate) fn prepare(
+        doc: &ProjectDocument,
+        instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        let State {
+            values,
+            pattern,
+            mut samples,
+            effects,
+        } = State::read(state, sample_rate)?;
+        let mut sources: [Option<Audio>; PADS] = std::array::from_fn(|_| None);
+        if let Some(items) = optional(instrument, "voiceSamples", Value::as_array)? {
+            let mut seen = [false; PADS];
+            for item in items {
+                let index = optional(item, "voice", Value::as_u64)?
+                    .and_then(|index| (index < PADS as u64).then_some(index as usize))
+                    .ok_or(InstrumentError::Invalid("Rhythm pad index"))?;
+                if std::mem::replace(&mut seen[index], true) {
+                    return Err(InstrumentError::Invalid("duplicate Rhythm pad sample"));
+                }
+                let reference = optional(item, "sample", Value::as_str)?
+                    .filter(|sample| !sample.is_empty())
+                    .ok_or(InstrumentError::Invalid("Rhythm pad sample path"))?;
+                samples[index] = !optional(item, "synth", Value::as_bool)?.unwrap_or(false);
+                if samples[index] {
+                    let audio = Audio::read(&doc.resolve_sample(reference)?)?;
+                    if audio.frames.is_empty() || audio.sample_rate == 0 {
+                        return Err(InstrumentError::Invalid("empty Rhythm pad sample"));
+                    }
+                    sources[index] = Some(audio);
+                }
+            }
+        }
+        if samples
+            .iter()
+            .zip(&sources)
+            .any(|(on, source)| *on && source.is_none())
+        {
+            return Err(InstrumentError::Invalid("missing Rhythm pad sample"));
+        }
+        let rate = f64::from(sample_rate);
+        let pads =
+            std::array::from_fn(|index| Pad::prepare(index, &values, sources[index].take(), rate));
+        let glue_coeffs = [0.005, 0.150, 0.7].map(|seconds| (-1.0 / (seconds * rate as f32)).exp());
+        Ok(Self {
+            pads,
+            effect_pads: effects.each_ref().map(|chain| !chain.is_empty()),
+            effects,
+            frame: 0,
+            pattern,
+            bank: (values[BANK] * 3.0).round() as usize,
+            swing: f64::from(values[SWING]) * 0.5,
+            humanize: values[HUMANIZE],
+            accent: 1.0 + values[ACCENT],
+            volume: values[VOLUME] * 1.2,
+            glue: values[GLUE],
+            glue_coeffs,
+            glue_reduction: 0.0,
+            glue_average: 0.0,
+            rate,
+            samples_per_beat: rate * 0.5,
+            beat: 0.0,
+            playing: false,
+            last_step: None,
+            armed: true,
+            rng: SEED,
+        })
+    }
+
+    fn trigger(&mut self, index: usize, velocity: f32) {
+        self.pads[index].trigger(velocity);
+        if index == 4 {
+            self.pads[5].voice.active = false;
+        }
+    }
+
+    fn sequence(&mut self, beat: f64) {
+        let position = beat * 4.0;
+        let step = position.floor() as i64;
+        let column = step.rem_euclid(STEPS as i64) as usize;
+        if self.last_step != Some(step) {
+            self.last_step = Some(step);
+            self.armed = true;
+        }
+        let delay = if column % 2 == 1 { self.swing } else { 0.0 };
+        if !self.armed || position - position.floor() < delay {
+            return;
+        }
+        self.armed = false;
+        for index in 0..PADS {
+            let event = self.pattern[self.bank][index][column];
+            if !event.on {
+                continue;
+            }
+            let mut velocity = f32::from(event.velocity) / 255.0;
+            if event.accent {
+                velocity = (velocity * self.accent).min(1.0);
+            }
+            if self.humanize > 0.0 {
+                let jitter = (xorshift32(&mut self.rng) * 2.0 - 1.0) * self.humanize * 0.25;
+                velocity = (velocity + jitter).clamp(0.0, 1.0);
+            }
+            self.trigger(index, velocity);
+        }
+    }
+
+    fn compress(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let peak = frame[0].abs().max(frame[1].abs());
+        let level = if peak > 1e-6 {
+            20.0 * peak.log10()
+        } else {
+            -120.0
+        };
+        let threshold = -8.0 - self.glue * 16.0;
+        let ratio = 1.5 + self.glue * 2.5;
+        let target = (level - threshold).max(0.0) * (1.0 - 1.0 / ratio);
+        let [attack, release, average] = self.glue_coeffs;
+        let c = if target > self.glue_reduction {
+            attack
+        } else {
+            release
+        };
+        self.glue_reduction = target + c * (self.glue_reduction - target);
+        self.glue_average =
+            self.glue_reduction + average * (self.glue_average - self.glue_reduction);
+        let gain = 10.0f32.powf(
+            ((self.glue_average * 0.7).min(self.glue_reduction) - self.glue_reduction) * 0.05,
+        );
+        frame.map(|sample| sample * gain)
+    }
+}
+
+impl VoiceEngine for Rhythm {
+    fn event(&mut self, event: &MidiEvent) {
+        match event.kind {
+            MidiEventKind::NoteOn {
+                pitch,
+                velocity: volume,
+                ..
+            } if volume > 0 => {
+                if let Some(index) = PITCHES.iter().position(|&pad_pitch| pitch == pad_pitch) {
+                    self.trigger(index, velocity(volume));
+                }
+            }
+            MidiEventKind::AllNotesOff => {
+                for pad in &mut self.pads {
+                    pad.voice.active = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, output: &mut [[f32; 2]]) {
+        let inverse_rate = 1.0 / self.rate;
+        for output in output.chunks_mut(CHUNK) {
+            let mut pad_buffers = [[[0.0; 2]; CHUNK]; PADS];
+            let mut mix = [[0.0; 2]; CHUNK];
+            for (offset, mixed) in mix[..output.len()].iter_mut().enumerate() {
+                if self.playing {
+                    self.sequence(self.beat + offset as f64 / self.samples_per_beat);
+                }
+                for (index, pad) in self.pads.iter_mut().enumerate() {
+                    if pad.voice.active {
+                        let [l, r] = pad.tick(index, inverse_rate, &mut self.rng);
+                        if !l.is_finite() || !r.is_finite() {
+                            pad.voice.active = false;
+                            continue;
+                        }
+                        let destination = if self.effect_pads[index] {
+                            &mut pad_buffers[index][offset]
+                        } else {
+                            &mut *mixed
+                        };
+                        destination[0] += l * pad.pan[0];
+                        destination[1] += r * pad.pan[1];
+                    }
+                }
+            }
+            let context = ProcessContext {
+                start_frame: self.frame,
+                beat: if self.playing { self.beat } else { f64::NAN },
+                bpm: self.rate * 60.0 / self.samples_per_beat,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            };
+            for (chain, buffer) in self.effects.iter_mut().zip(&mut pad_buffers) {
+                if chain.is_empty() {
+                    continue;
+                }
+                for effect in chain {
+                    effect.process(&mut buffer[..output.len()], context);
+                }
+                for (mix, buffer) in mix[..output.len()].iter_mut().zip(buffer) {
+                    for (mixed, processed) in mix.iter_mut().zip(buffer) {
+                        if processed.is_finite() {
+                            *mixed += *processed;
+                        }
+                    }
+                }
+            }
+            for (frame, mut mixed) in output.iter_mut().zip(mix) {
+                if self.glue > 0.001 {
+                    mixed = self.compress(mixed);
+                }
+                frame[0] += mixed[0] * self.volume;
+                frame[1] += mixed[1] * self.volume;
+            }
+            self.frame = self.frame.saturating_add(output.len() as u64);
+            if self.playing {
+                self.beat += output.len() as f64 / self.samples_per_beat;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        for pad in &mut self.pads {
+            pad.voice = Voice::default();
+        }
+        self.effects.iter_mut().flatten().for_each(Effect::reset);
+        self.frame = 0;
+        self.beat = 0.0;
+        self.playing = false;
+        self.last_step = None;
+        self.armed = true;
+        self.rng = SEED;
+        self.glue_reduction = 0.0;
+        self.glue_average = 0.0;
+    }
+
+    fn tail_frames(&self) -> u64 {
+        // The pinned synth pads keep advancing their noise stream even after the volume decays.
+        // -120 dB bounds the audible decay without changing that shared stream.
+        self.pads
+            .iter()
+            .zip(&self.effects)
+            .map(|(pad, effects)| {
+                ((1e-6_f64.ln() / f64::from(pad.env_decay).ln()).ceil() as u64)
+                    .saturating_add((0.024 * self.rate).ceil() as u64)
+                    .saturating_add(
+                        effects
+                            .iter()
+                            .map(Effect::tail_frames)
+                            .fold(0, u64::saturating_add),
+                    )
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
+        if samples_per_beat.is_finite() && samples_per_beat > 0.0 {
+            self.samples_per_beat = samples_per_beat;
+        }
+    }
+
+    fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
+        self.set_samples_per_beat(samples_per_beat);
+        if !beat.is_finite() {
+            return;
+        }
+        self.beat = beat;
+        if playing {
+            self.frame = (beat * self.samples_per_beat).round() as u64;
+        }
+        self.playing = playing;
+    }
+}

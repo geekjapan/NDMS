@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+//! Non-destructive arrangement audio playback. Prepare on the control side and
+//! borrow the prepared clip during rendering.
+
+mod envelope;
+mod stretch;
+mod tempo;
+mod warp;
+
+use std::{ops::Range, sync::Arc};
+
+use envelope::Envelopes;
+use ndms_media::Audio;
+use ndms_transport::TempoMap;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use warp::WarpPlayback;
+
+pub use tempo::ClipTempo;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClipError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("unsupported {0}")]
+    Unsupported(&'static str),
+}
+
+#[derive(Debug)]
+pub struct Clip {
+    audio: Arc<Audio>,
+    range: Range<u64>,
+    gain: f32,
+    playback: Playback,
+    shape: Option<Shape>,
+    active: bool,
+}
+
+#[derive(Debug)]
+enum Playback {
+    Varispeed {
+        start: f64,
+        length: f64,
+        edge: f64,
+        source_offset: f64,
+        ratio: f64,
+        reverse_from: Option<f64>,
+        joined_edges: u8,
+        beat_extent: [f64; 2],
+    },
+    Warp(WarpPlayback),
+}
+
+#[derive(Debug)]
+struct Shape {
+    envelopes: Envelopes,
+    tempo: ClipTempo,
+    sample_rate: f64,
+    start_beat: f64,
+    length_beats: f64,
+}
+
+impl Clip {
+    /// Prepare a canonical audio clip using already-decoded shared PCM.
+    /// Inactive clips retain the legacy arrangement bounds and mix silence.
+    /// Resolve track-level joins before passing their effective `joinedEdges` mask.
+    pub fn prepare(
+        clip: &Value,
+        audio: Arc<Audio>,
+        sample_rate: u32,
+        tempo: &TempoMap,
+        active: bool,
+    ) -> Result<Self, ClipError> {
+        Self::prepare_with_clock(
+            clip,
+            audio,
+            sample_rate,
+            &ClipTempo::prepare(tempo)?,
+            active,
+        )
+    }
+
+    /// Prepare a clip using a clock compiled once for the arrangement.
+    pub fn prepare_with_clock(
+        clip: &Value,
+        audio: Arc<Audio>,
+        sample_rate: u32,
+        tempo: &ClipTempo,
+        active: bool,
+    ) -> Result<Self, ClipError> {
+        Self::prepare_with_source(clip, audio, 2, sample_rate, tempo, active)
+    }
+
+    /// Prepare using the source channel count reported by the decoder.
+    pub fn prepare_with_source(
+        clip: &Value,
+        audio: Arc<Audio>,
+        channels: u16,
+        sample_rate: u32,
+        tempo: &ClipTempo,
+        active: bool,
+    ) -> Result<Self, ClipError> {
+        if !clip.is_object() || sample_rate == 0 || audio.sample_rate == 0 {
+            return Err(invalid("expected a clip object and positive sample rates"));
+        }
+        if !matches!(channels, 1 | 2) {
+            return Err(invalid("expected mono or stereo clip audio"));
+        }
+        let source_offset = finite(clip, "sourceOffsetFrames", 0.0)?;
+        if source_offset < 0.0 {
+            return Err(invalid("has an invalid source offset"));
+        }
+        let available = audio.frames.len().saturating_sub(source_offset as usize);
+        let length_frames = setting::<i64>(clip, "lengthFrames", 0)?;
+        let source_length = if length_frames > 0 {
+            available.min(usize::try_from(length_frames).unwrap_or(usize::MAX))
+        } else {
+            available
+        };
+        let gain = sample_value(clip, "gain", 1.0)?;
+        let start_beat = finite(clip, "startBeat", 0.0)?;
+        let rate = f64::from(sample_rate);
+        let start = tempo.seconds_at(start_beat) * rate;
+        validate_frame(start)?;
+
+        if active {
+            for (present, name) in [
+                (
+                    !clip["loop"].is_null() || !clip["loopTiming"].is_null(),
+                    "clip looping",
+                ),
+                (!clip["retainedTiming"].is_null(), "retained clip timing"),
+            ] {
+                if present {
+                    return Err(ClipError::Unsupported(name));
+                }
+            }
+        }
+
+        let reversed = active && setting(clip, "reversed", false)?;
+        let warped = active && setting(clip, "warpEnabled", 0_i32)? != 0;
+        let (range, playback, length_beats) = if warped {
+            let (warp, range, length_beats) = WarpPlayback::prepare(
+                clip,
+                tempo,
+                start_beat,
+                sample_rate,
+                source_offset..source_offset + source_length as f64,
+                (&audio, channels),
+                reversed,
+            )?;
+            (range, Playback::Warp(warp), length_beats)
+        } else {
+            let pitch = if active {
+                sample_value(clip, "pitchSemitones", 0.0)?
+            } else {
+                0.0
+            };
+            let ratio = f64::from(audio.sample_rate) / rate * (f64::from(pitch) / 12.0).exp2();
+            if !ratio.is_finite() || ratio <= 0.0 {
+                return Err(invalid("pitch exceeds the supported playback rate"));
+            }
+            let length = source_length as f64 / ratio;
+            let end = start + length;
+            validate_frame(end)?;
+            let end_beat = tempo.beat_at(end / rate);
+            let joined_edges = if active {
+                setting::<u8>(clip, "joinedEdges", 0)?
+            } else {
+                0
+            };
+            if joined_edges > 3 {
+                return Err(invalid("joinedEdges must be between 0 and 3"));
+            }
+            (
+                start.ceil() as u64..end.ceil() as u64,
+                Playback::Varispeed {
+                    start,
+                    length,
+                    edge: (3.0 * rate / 1000.0).min(length * 0.5),
+                    source_offset,
+                    ratio,
+                    reverse_from: reversed.then_some(source_offset + source_length as f64 - 1.0),
+                    joined_edges,
+                    beat_extent: [start_beat, end_beat],
+                },
+                end_beat - start_beat,
+            )
+        };
+
+        let shape = if active {
+            Envelopes::prepare(clip)?.map(|envelopes| Shape {
+                envelopes,
+                tempo: tempo.clone(),
+                sample_rate: rate,
+                start_beat,
+                length_beats,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            audio,
+            range,
+            gain,
+            playback,
+            shape,
+            active,
+        })
+    }
+
+    pub fn end_frame(&self) -> u64 {
+        self.range.end
+    }
+
+    /// Unwarped start and end beats for control-side take-join resolution.
+    pub fn unwarped_beat_extent(&self) -> Option<Range<f64>> {
+        match self.playback {
+            Playback::Varispeed {
+                beat_extent: [head, tail],
+                ..
+            } => Some(head..tail),
+            Playback::Warp(_) => None,
+        }
+    }
+
+    /// Apply the effective joined-edge mask after comparing neighboring clips.
+    pub fn set_joined_edges(&mut self, bits: u8) {
+        if let Playback::Varispeed { joined_edges, .. } = &mut self.playback {
+            *joined_edges = bits & 3;
+        }
+    }
+
+    /// Add this clip to an existing block. The output slice starts at
+    /// `block.start` and mixing stops at its length or `block.end`, whichever comes first.
+    pub fn mix(&self, output: &mut [[f32; 2]], block: Range<u64>) {
+        let start = self.range.start.max(block.start);
+        let end = self
+            .range
+            .end
+            .min(block.end)
+            .min(block.start.saturating_add(output.len() as u64));
+        if !self.active || end <= start {
+            return;
+        }
+        let begin = (start - block.start) as usize;
+        let output = &mut output[begin..begin + (end - start) as usize];
+        match &self.playback {
+            &Playback::Varispeed {
+                start: clip_start,
+                length,
+                edge,
+                source_offset,
+                ratio,
+                reverse_from,
+                joined_edges,
+                ..
+            } => {
+                for (i, output) in output.iter_mut().enumerate() {
+                    let frame = start + i as u64;
+                    let elapsed = frame as f64 - clip_start;
+                    let source = match reverse_from {
+                        Some(head) => (head - elapsed * ratio).max(source_offset),
+                        None => source_offset + elapsed * ratio,
+                    };
+                    let fade = edge_gain(elapsed, length, edge, joined_edges);
+                    let sample = interpolate(&self.audio, source);
+                    let scaled = sample.map(|v| v * self.gain * fade);
+                    let shaped = self.apply_shape(scaled, frame);
+                    output[0] += shaped[0];
+                    output[1] += shaped[1];
+                }
+            }
+            Playback::Warp(warp) => {
+                for (i, output) in output.iter_mut().enumerate() {
+                    let frame = start + i as u64;
+                    let sample = warp.sample(&self.audio, frame);
+                    let shaped = self.apply_shape(sample, frame);
+                    output[0] += shaped[0] * self.gain;
+                    output[1] += shaped[1] * self.gain;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_shape(&self, mut sample: [f32; 2], frame: u64) -> [f32; 2] {
+        if let Some(shape) = &self.shape {
+            let beat = shape.tempo.beat_at(frame as f64 / shape.sample_rate) - shape.start_beat;
+            shape.envelopes.apply(&mut sample, beat, shape.length_beats);
+        }
+        sample
+    }
+}
+
+fn interpolate(audio: &Audio, source: f64) -> [f32; 2] {
+    // A reversed warp can interpolate the last in-bounds frame toward silence.
+    let index = source.floor() as i64;
+    let fraction = source - index as f64;
+    let fetch = |i: i64| audio.frames.get(i as usize).copied().unwrap_or([0.0; 2]);
+    let first = fetch(index);
+    let second = fetch(index.saturating_add(1));
+    std::array::from_fn(|channel| {
+        (f64::from(first[channel]) + f64::from(second[channel] - first[channel]) * fraction) as f32
+    })
+}
+
+fn edge_gain(elapsed: f64, length: f64, edge: f64, joined_edges: u8) -> f32 {
+    if edge <= 1.0 {
+        return 1.0;
+    }
+    let head = if joined_edges & 1 == 0 { elapsed } else { edge };
+    let tail = if joined_edges & 2 == 0 {
+        length - elapsed
+    } else {
+        edge
+    };
+    (head.min(tail) / edge).clamp(0.0, 1.0) as f32
+}
+
+fn invalid(message: impl Into<String>) -> ClipError {
+    ClipError::Invalid(message.into())
+}
+
+fn validate_frame(frame: f64) -> Result<(), ClipError> {
+    const MAX_EXACT_FRAME: f64 = (1_u64 << 53) as f64;
+    if frame.is_finite() && frame.abs() < MAX_EXACT_FRAME {
+        Ok(())
+    } else {
+        Err(invalid("exceeds the timeline frame range"))
+    }
+}
+
+fn setting<T: DeserializeOwned>(object: &Value, field: &str, default: T) -> Result<T, ClipError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => T::deserialize(value).map_err(|error| invalid(format!("{field}: {error}"))),
+    }
+}
+
+fn finite(object: &Value, field: &str, default: f64) -> Result<f64, ClipError> {
+    let value = setting(object, field, default)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(invalid(format!("{field} must be finite")))
+    }
+}
+
+fn sample_value(object: &Value, field: &str, default: f32) -> Result<f32, ClipError> {
+    let value = setting(object, field, default)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(invalid(format!("{field} must be finite")))
+    }
+}
+
+fn list<'a>(object: &'a Value, field: &str) -> Result<&'a [Value], ClipError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(values)) => Ok(values),
+        _ => Err(invalid(format!("{field} must be an array"))),
+    }
+}

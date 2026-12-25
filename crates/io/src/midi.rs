@@ -6,7 +6,7 @@ use serde::Serialize;
 #[cfg(target_os = "macos")]
 mod core_midi;
 #[cfg(target_os = "macos")]
-pub use core_midi::{MidiInput, MidiInputPoll, MidiOutput};
+pub use core_midi::{MidiInput, MidiOutput, midi_host_delta_frames, midi_host_time};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MidiPortInfo {
@@ -19,22 +19,41 @@ pub struct MidiInventory {
     pub backend: Option<&'static str>,
     pub inputs: Vec<MidiPortInfo>,
     pub outputs: Vec<MidiPortInfo>,
+    pub error: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) use core_midi::enumerate;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod midir_backend;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use midir_backend::enumerate;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use midir_backend::{MidiInput, MidiOutput, midi_host_delta_frames, midi_host_time};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub(crate) fn enumerate() -> Result<MidiInventory, IoError> {
     Ok(MidiInventory {
         backend: None,
         inputs: Vec::new(),
         outputs: Vec::new(),
+        error: None,
     })
 }
 
-/// One complete Universal MIDI Packet, with its original CoreMIDI host-clock timestamp.
-/// A zero timestamp sends immediately when passed to an output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MidiInputPoll {
+    Event(MidiEvent),
+    Empty,
+    /// Drop held input notes when continuity can no longer be guaranteed.
+    Overrun,
+    /// Drop held input notes and explicitly reopen the source after it returns.
+    Disconnected,
+}
+
+/// One complete Universal MIDI Packet with a CoreMIDI host-clock timestamp.
+/// Untimed input is stamped at receipt. A zero output timestamp sends immediately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MidiEvent {
     pub host_time: u64,

@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use ndms_session::{
+    AutomationPoint, AutomationTarget, ClipKind, ClipWarp, Command, DeviceKind, ProjectSession,
+    SessionError, TrackOutput, WarpMarker,
+};
+use serde_json::{Value, json};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ndms-session-edit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn session(tracks: Value) -> ProjectSession {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = tracks;
+    ProjectSession::new(doc.with_manifest(manifest).unwrap())
+}
+
+fn wav(path: &Path) {
+    let mut frames = vec![[0.; 2]; 48_000];
+    frames[0][0] = 1.;
+    Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+    .write_wav_with_channels(path, 1)
+    .unwrap();
+}
+
+#[test]
+fn scoped_import_and_geometry_are_undoable() {
+    let root = Scratch::new();
+    let selected = root.0.join("selected.wav");
+    let sibling = root.0.join("unrelated.wav");
+    wav(&selected);
+    wav(&sibling);
+    let mut session = session(json!([{"type":0}]));
+    let track = session.track_id(0).unwrap();
+    let before = session.stamp();
+    session
+        .import_audio_named(before, track, 1., &root.0, &selected, "Impulse")
+        .unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let original = &session.document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(original["name"], "Impulse");
+    let selected = selected.canonicalize().unwrap();
+    assert_eq!(
+        session
+            .document()
+            .resolve_sample(selected.to_str().unwrap())
+            .unwrap(),
+        selected
+    );
+    assert!(
+        session
+            .document()
+            .resolve_sample(sibling.to_str().unwrap())
+            .is_err()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session
+            .document()
+            .resolve_sample(selected.to_str().unwrap())
+            .is_err()
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.clip_id(track, ClipKind::Audio, 0), Some(clip));
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SplitAudioClip {
+                clip,
+                split_frame: 24_000,
+            }],
+        )
+        .unwrap();
+    let clips = &session.document().manifest()["tracks"][0]["audioClips"];
+    assert_eq!(clips[0]["joinedEdges"], 2);
+    assert_eq!(clips[1]["joinedEdges"], 1);
+    assert_eq!(clips[1]["startBeat"].as_f64(), Some(2.));
+    assert_eq!(clips[1]["sourceOffsetFrames"].as_f64(), Some(24_000.));
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetAudioClipTrim {
+                clip,
+                source_offset_frames: 0.,
+                length_frames: 30_000,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["lengthFrames"],
+        30_000
+    );
+    assert!(
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetAudioClipTrim {
+                    clip,
+                    source_offset_frames: 0.,
+                    length_frames: 49_000
+                }]
+            )
+            .is_err()
+    );
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetAudioClipWarp {
+                clip,
+                warp: Some(ClipWarp {
+                    beats: 2.,
+                    markers: vec![
+                        WarpMarker {
+                            beat: 0.,
+                            source_frame: 0.,
+                        },
+                        WarpMarker {
+                            beat: 2.,
+                            source_frame: 30_000.,
+                        },
+                    ],
+                }),
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["warpMode"],
+        5
+    );
+}
+
+#[test]
+fn device_move_tracks_bound_parameters_and_routing() {
+    let mut session = session(json!([
+        {"type":0,"devices":[{"builtinKind":4,"future":{"mystery":42}},{"builtinKind":1}],
+         "automation":[{"target":2,"deviceIndex":0,"paramIndex":0,"points":[{"beat":0,"value":0,"extra":77}]}],
+         "nestedSidechains":[{"host":0,"chain":0,"slot":1,"source":1}],
+         "midiEffects":[{"kind":0,"ccDestDevice":0,"ccDestParam":0}]},
+        {"type":0,"cvLinks":[{"targetTrack":0,"targetKind":0,"device":0}]}
+    ]));
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let baseline = session.document().manifest().clone();
+    let value = f64::from(ndms_effects::builtin_parameters(4).unwrap()[0].maximum);
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::MoveDevice {
+                    device: id,
+                    index: 1,
+                },
+                Command::SetDeviceParameter {
+                    device: id,
+                    index: 0,
+                    value,
+                },
+                Command::SetAutomationPoint {
+                    target: AutomationTarget::Device {
+                        device: id,
+                        param: 0,
+                    },
+                    beat: 1.,
+                    point: Some(AutomationPoint { value, curve: 0. }),
+                },
+            ],
+        )
+        .unwrap();
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 1), Some(id));
+    assert_eq!(tracks[0]["devices"][1]["future"]["mystery"], 42);
+    assert_eq!(tracks[0]["automation"][0]["deviceIndex"], 1);
+    assert_eq!(tracks[0]["automation"][0]["points"][0]["extra"], 77);
+    assert_eq!(
+        tracks[0]["automation"][0]["points"][1]["value"].as_f64(),
+        Some(value)
+    );
+    assert_eq!(tracks[0]["nestedSidechains"][0]["host"], 1);
+    assert_eq!(tracks[0]["midiEffects"][0]["ccDestDevice"], 1);
+    assert_eq!(tracks[1]["cvLinks"][0]["device"], 1);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &baseline);
+}
+
+#[test]
+fn native_instrument_bytes_survive_undo_redo_and_removal() {
+    let mut session = session(json!([{"type":1,"instrument":{"kind":0}}]));
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let bytes = ndms_instruments::with_parameter_value(0, None, 0, 0.25).unwrap();
+    session
+        .set_instrument_state(session.stamp(), track, &bytes)
+        .unwrap();
+    let reference = session.document().manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        fs::read(session.document().resolve_bundle_file(&reference).unwrap()).unwrap(),
+        bytes
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(session.document().resolve_bundle_file(&reference).is_err());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.device_id(track, DeviceKind::Instrument, 0),
+        Some(id)
+    );
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device: id,
+                index: 0,
+                value: 0.75,
+            }],
+        )
+        .unwrap();
+    let instrument = &session.document().manifest()["tracks"][0]["instrument"];
+    assert_eq!(
+        ndms_instruments::read_parameter_values(session.document(), instrument).unwrap()[0],
+        0.75
+    );
+    session
+        .apply(session.stamp(), &[Command::RemoveDevice { device: id }])
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["instrument"]["kind"],
+        -2
+    );
+    assert_eq!(session.device_id(track, DeviceKind::Instrument, 0), None);
+}
+
+#[test]
+fn invalid_routing_batch_keeps_prior_state() {
+    let mut session = session(json!([{"type":0},{"type":2,"returnIndex":0}]));
+    let a = session.track_id(0).unwrap();
+    let b = session.track_id(1).unwrap();
+    let stamp = session.stamp();
+    assert!(matches!(
+        session.apply(
+            stamp,
+            &[
+                Command::SetSend {
+                    track: a,
+                    bus: 0,
+                    value: 0.5
+                },
+                Command::SetTrackOutput {
+                    track: b,
+                    output: TrackOutput::Track { track: a }
+                },
+                Command::SetArmed {
+                    track: a,
+                    value: true
+                },
+            ]
+        ),
+        Err(SessionError::InvalidEdit(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.document().manifest()["tracks"][0]["sends"].is_null());
+    assert!(!session.can_undo());
+    session
+        .apply(
+            stamp,
+            &[
+                Command::SetSend {
+                    track: a,
+                    bus: 0,
+                    value: 0.5,
+                },
+                Command::SetSendPre {
+                    track: a,
+                    bus: 0,
+                    value: true,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["sendPre"],
+        json!([true])
+    );
+}
+
+#[test]
+fn adoption_proves_recording_append_and_preserves_prior_note_ids() {
+    let scratch = Scratch::new();
+    let mut session = session(json!([{"type":1,"name":"MIDI","midiClips":[{
+        "startBeat":0,"lengthBeats":4,"notes":[{"start":0,"length":0.5,"velocity":0.5,"pitch":60,"unknown":99}]
+    }]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let note = session.note_id(clip, 0).unwrap();
+    let old = session.document().manifest().clone();
+    let mut next = old.clone();
+    next["uid"] = json!("13f1f16e-43fa-4673-b1ba-4d6ae07c7779");
+    next["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(5.);
+    next["tracks"][0]["midiClips"][0]["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"start":4.,"length":0.25,"pitch":61}));
+    let bundle = scratch.0.join("recorded.nota");
+    fs::create_dir(&bundle).unwrap();
+    let source = bundle.join("project.json");
+    let mut altered = next.clone();
+    altered["tracks"][0]["midiClips"][0]["notes"][0]["unknown"] = json!(12);
+    fs::write(&source, serde_json::to_vec(&altered).unwrap()).unwrap();
+    let stamp = session.stamp();
+    assert!(
+        session
+            .commit_recorded_bundle(stamp, ProjectDocument::open(&bundle).unwrap())
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+    fs::write(&source, serde_json::to_vec(&next).unwrap()).unwrap();
+    session
+        .commit_recorded_bundle(stamp, ProjectDocument::open(&bundle).unwrap())
+        .unwrap();
+    assert!(!session.is_dirty());
+    assert_eq!(session.note_id(clip, 0), Some(note));
+    let recorded = session.note_id(clip, 1).unwrap();
+    assert_ne!(note, recorded);
+    session.undo(session.stamp()).unwrap();
+    assert!(session.is_dirty());
+    assert_eq!(session.note_id(clip, 0), Some(note));
+    assert_eq!(session.note_id(clip, 1), None);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.note_id(clip, 1), Some(recorded));
+}
+
+#[test]
+fn insert_device_and_edit_midi_curves_on_real_dto_fields() {
+    let mut session = session(json!([{"type":1,"instrument":{"kind":-2},"midiClips":[{
+        "startBeat":0,"lengthBeats":4,"notes":[{"start":0,"length":0.5,"velocity":0.5,"pitch":60}],
+        "controllers":[{"ctl":128,"beats":[0,2],"values":[0,0.25],"curves":[0,0.5],"unknown":true}]
+    }]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let note = session.note_id(clip, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Instrument,
+                    builtin_kind: 0,
+                    index: 0,
+                },
+                Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Midi,
+                    builtin_kind: 4,
+                    index: 0,
+                },
+                Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 4,
+                    index: 0,
+                },
+                Command::SetNotePitch { note, pitch: 61 },
+                Command::SetNoteVelocity {
+                    note,
+                    velocity: 0.75,
+                },
+                Command::SetNoteLength { note, length: 1. },
+                Command::SetControllerPoint {
+                    clip,
+                    controller: 128,
+                    beat: 1.,
+                    value: Some(-0.5),
+                },
+            ],
+        )
+        .unwrap();
+    let node = &session.document().manifest()["tracks"][0];
+    assert_eq!(node["instrument"]["kind"], 0);
+    assert_eq!(node["midiEffects"][0]["kind"], 4);
+    assert_eq!(node["devices"][0]["builtinKind"], 4);
+    assert_eq!(node["midiClips"][0]["notes"][0]["pitch"], 61);
+    assert_eq!(
+        node["midiClips"][0]["notes"][0]["velocity"].as_f64(),
+        Some(0.75)
+    );
+    assert_eq!(
+        node["midiClips"][0]["notes"][0]["length"].as_f64(),
+        Some(1.)
+    );
+    assert_eq!(
+        node["midiClips"][0]["controllers"][0]["values"],
+        json!([0, -0.5, 0.25])
+    );
+    assert_eq!(
+        node["midiClips"][0]["controllers"][0]["curves"],
+        json!([0, 0, 0.5])
+    );
+    assert_eq!(node["midiClips"][0]["controllers"][0]["unknown"], true);
+    let synth = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session
+            .device_id(track, DeviceKind::Instrument, 0)
+            .is_none()
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.device_id(track, DeviceKind::Instrument, 0),
+        Some(synth)
+    );
+}

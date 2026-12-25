@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+// Adapted from RackDevice.cpp and RackCore.h at Nota ea4778c2d0b1048340542d955fdaec28642636e7.
+
+use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidechain};
+use serde_json::json;
+
+use crate::{Child, MacroMapping, RackError, RackKind, RackState};
+
+const MAX_BLOCK: usize = 16_384;
+const MAX_COMPENSATION: usize = 65_535;
+const MACRO_IDS: [&str; 8] = [
+    "macro1", "macro2", "macro3", "macro4", "macro5", "macro6", "macro7", "macro8",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Parallel,
+    Series,
+    Select,
+}
+
+pub struct AudioRack {
+    chains: Vec<PreparedChain>,
+    mode: Mode,
+    volume: f32,
+    wet: f32,
+    selector: f32,
+    selector_follow: bool,
+    mappings: [Vec<Binding>; 8],
+    buffers: [Vec<Frame>; 3],
+    dry_delay: Compensation,
+    latency: usize,
+    tail: u64,
+    sample_rate: f64,
+}
+
+struct PreparedChain {
+    devices: Vec<AudioChild>,
+    gain: f32,
+    pan: f32,
+    active: bool,
+    zone: [f32; 2],
+    delay: Compensation,
+}
+
+pub(crate) enum AudioChild {
+    Bypassed,
+    Effect(Effect),
+}
+
+struct Binding {
+    target: Target,
+    mapping: MacroMapping,
+}
+
+enum Target {
+    Selector,
+    Gain(usize),
+    Pan(usize),
+    Parameter {
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    },
+}
+
+#[derive(Default)]
+struct Compensation {
+    ring: Vec<Frame>,
+    head: usize,
+    filled: usize,
+}
+
+impl Compensation {
+    fn new(frames: usize) -> Self {
+        Self {
+            ring: vec![[0.; 2]; frames.min(MAX_COMPENSATION)],
+            ..Self::default()
+        }
+    }
+
+    fn process(&mut self, frames: &mut [Frame]) {
+        if self.ring.is_empty() {
+            return;
+        }
+        for frame in frames {
+            let stored = std::mem::replace(&mut self.ring[self.head], *frame);
+            *frame = if self.filled == self.ring.len() {
+                stored
+            } else {
+                self.filled += 1;
+                [0.; 2]
+            };
+            self.head += 1;
+            if self.head == self.ring.len() {
+                self.head = 0;
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.filled = 0;
+    }
+}
+
+impl AudioRack {
+    pub fn prepare(state: &RackState, spec: PrepareSpec) -> Result<Self, RackError> {
+        if state.mappings.is_empty() {
+            return Self::prepare_applied(state, spec);
+        }
+        let mut state = state.clone();
+        state.apply_initial_macros()?;
+        Self::prepare_applied(&state, spec)
+    }
+
+    fn prepare_applied(state: &RackState, spec: PrepareSpec) -> Result<Self, RackError> {
+        if state.kind != RackKind::Audio || spec.sample_rate == 0 || spec.max_block == 0 {
+            return Err(RackError::Invalid(
+                "audio rack kind or render specification",
+            ));
+        }
+        let mode = match state.mode {
+            0 => Mode::Parallel,
+            1 => Mode::Series,
+            2 => Mode::Select,
+            _ => return Err(RackError::Invalid("audio rack mode")),
+        };
+        let cap = spec.max_block.min(MAX_BLOCK);
+        let spec = PrepareSpec {
+            max_block: cap,
+            ..spec
+        };
+        if ![state.volume, state.dry_wet, state.selector]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(RackError::Invalid("non-finite audio rack control"));
+        }
+        let any_solo = state.chains.iter().any(|chain| chain.solo);
+        let mut latency = 0usize;
+        let mut tail = 0u64;
+        let mut timings = Vec::with_capacity(state.chains.len());
+        let mut chains = Vec::with_capacity(state.chains.len());
+        for chain in &state.chains {
+            if !chain.gain.is_finite() || !chain.pan.is_finite() {
+                return Err(RackError::Invalid("non-finite audio rack chain control"));
+            }
+            if chain.instrument.kind != -1
+                || !chain.instrument.plugin_id.is_empty()
+                || chain.sampler.is_some()
+                || !chain.midi.is_empty()
+            {
+                return Err(RackError::Unsupported("non-audio child in audio rack"));
+            }
+            let devices = chain
+                .effects
+                .iter()
+                .map(|child| AudioChild::prepare(child, spec))
+                .collect::<Result<Vec<_>, _>>()?;
+            let active = !chain.mute && (!any_solo || chain.solo);
+            let chain_latency = devices
+                .iter()
+                .fold(0usize, |sum, dev| sum.saturating_add(dev.latency()));
+            let chain_tail = devices.iter().fold(chain_latency as u64, |sum, dev| {
+                sum.saturating_add(dev.tail())
+            });
+            if mode == Mode::Series {
+                if active {
+                    latency = latency.saturating_add(chain_latency);
+                    tail = tail.saturating_add(chain_tail);
+                }
+            } else {
+                latency = latency.max(chain_latency);
+            }
+            timings.push((chain_latency, chain_tail));
+            chains.push(PreparedChain {
+                devices,
+                gain: chain.gain,
+                pan: chain.pan,
+                active,
+                // Audio Select keeps the legacy velocity-zone slots in v9+ blobs.
+                zone: chain.velocity.map(|edge| edge as f32 / 127.),
+                delay: Compensation::default(),
+            });
+        }
+        if !state.pdc {
+            latency = 0;
+        }
+        if mode != Mode::Series {
+            for (chain, (chain_latency, chain_tail)) in chains.iter_mut().zip(timings) {
+                let delay = latency.saturating_sub(chain_latency);
+                chain.delay = Compensation::new(delay);
+                if chain.active {
+                    tail = tail.max(chain_tail.saturating_add(delay.min(MAX_COMPENSATION) as u64));
+                }
+            }
+        }
+        let bindings = make_bindings(&chains, &state.mappings)?;
+        Ok(Self {
+            chains,
+            mode,
+            volume: state.volume,
+            wet: state.dry_wet,
+            selector: state.selector,
+            selector_follow: state.selector_follow,
+            mappings: bindings,
+            buffers: std::array::from_fn(|_| vec![[0.; 2]; cap]),
+            dry_delay: Compensation::new(latency),
+            latency,
+            tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
+            sample_rate: f64::from(spec.sample_rate),
+        })
+    }
+
+    /// The resolver receives the chain and effect slot of the requested leaf.
+    /// Returned key audio uses the same frame range as the input to this method.
+    pub fn process_with_sidechains<'a>(
+        &mut self,
+        frames: &mut [Frame],
+        context: ProcessContext<'a>,
+        mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+    ) {
+        if self.chains.is_empty() {
+            return;
+        }
+        let cap = self.buffers[0].len();
+        for (i, frames) in frames.chunks_mut(cap).enumerate() {
+            let offset = i * cap;
+            let ctx = ProcessContext {
+                start_frame: context.start_frame.saturating_add(offset as u64),
+                beat: context.beat + offset as f64 * context.bpm / (self.sample_rate * 60.),
+                sidechain: None,
+                ..context
+            };
+            self.process_chunk(frames, ctx, offset, &mut sidechain);
+        }
+    }
+
+    fn process_chunk<'a>(
+        &mut self,
+        frames: &mut [Frame],
+        ctx: ProcessContext<'a>,
+        offset: usize,
+        sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+    ) {
+        let count = frames.len();
+        let [input, sum, scratch] = &mut self.buffers;
+        let (input, sum, scratch) = (
+            &mut input[..count],
+            &mut sum[..count],
+            &mut scratch[..count],
+        );
+        input.copy_from_slice(frames);
+        if self.mode == Mode::Series {
+            sum.copy_from_slice(input);
+            for (index, chain) in self.chains.iter_mut().enumerate() {
+                if chain.active {
+                    chain.render(index, sum, ctx, offset, sidechain);
+                    for sample in sum.iter_mut().flatten() {
+                        *sample *= chain.gain;
+                    }
+                }
+            }
+        } else {
+            let selector = if self.mode == Mode::Select && self.selector_follow {
+                level_selector(input)
+            } else {
+                self.selector
+            };
+            sum.fill([0.; 2]);
+            for (index, chain) in self.chains.iter_mut().enumerate() {
+                if !chain.active
+                    || (self.mode == Mode::Select
+                        && (selector < chain.zone[0] || selector > chain.zone[1]))
+                {
+                    chain.delay.invalidate();
+                    continue;
+                }
+                scratch.copy_from_slice(input);
+                chain.render(index, scratch, ctx, offset, sidechain);
+                chain.delay.process(scratch);
+                let left = chain.gain * (1. - chain.pan.max(0.));
+                let right = chain.gain * (1. + chain.pan.min(0.));
+                for (sum, source) in sum.iter_mut().zip(scratch.iter()) {
+                    sum[0] += source[0] * left;
+                    sum[1] += source[1] * right;
+                }
+            }
+        }
+        self.dry_delay.process(input);
+        let dry = 1. - self.wet;
+        for ((out, input), sum) in frames.iter_mut().zip(input).zip(sum) {
+            for ch in 0..2 {
+                out[ch] = (input[ch] * dry + sum[ch] * self.wet) * self.volume;
+            }
+        }
+    }
+}
+
+impl PreparedChain {
+    fn render<'a>(
+        &mut self,
+        chain: usize,
+        frames: &mut [Frame],
+        ctx: ProcessContext<'a>,
+        offset: usize,
+        sidechain: &mut impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+    ) {
+        for (slot, device) in self.devices.iter_mut().enumerate() {
+            if matches!(device, AudioChild::Bypassed) {
+                continue;
+            }
+            let sidechain = sidechain(&[(chain, slot)]).and_then(|key| {
+                key.frames
+                    .get(offset..offset + frames.len())
+                    .map(|frames| Sidechain { frames, ..key })
+            });
+            device.process(frames, ProcessContext { sidechain, ..ctx });
+        }
+    }
+}
+
+impl AudioChild {
+    pub(crate) fn prepare(child: &Child, spec: PrepareSpec) -> Result<Self, RackError> {
+        if child.kind == 5 || child.payload.rack().is_some() {
+            return Err(RackError::Unsupported("rack in an effect chain"));
+        }
+        if child.bypassed {
+            return Ok(Self::Bypassed);
+        }
+        if child.kind < 0 || !child.plugin_id.is_empty() {
+            return Err(RackError::Unsupported("hosted effect in audio rack"));
+        }
+        let dto = json!({ "builtinKind": child.kind, "params": child.params });
+        let effect = Effect::prepare_with_state(
+            &dto,
+            child.payload.bytes().filter(|bytes| !bytes.is_empty()),
+            spec.sample_rate,
+            spec.max_block,
+        )
+        .map_err(RackError::Effect)?;
+        Ok(Self::Effect(effect))
+    }
+
+    pub(crate) fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
+        match self {
+            Self::Bypassed => {}
+            Self::Effect(effect) => effect.process(frames, ctx),
+        }
+    }
+
+    pub(crate) fn latency(&self) -> usize {
+        match self {
+            Self::Bypassed => 0,
+            Self::Effect(effect) => effect.latency_frames(),
+        }
+    }
+
+    pub(crate) fn tail(&self) -> u64 {
+        match self {
+            Self::Bypassed => 0,
+            Self::Effect(effect) => effect.tail_frames(),
+        }
+    }
+
+    pub(crate) fn supports_parameter(&self, parameter: u32) -> bool {
+        match self {
+            Self::Bypassed => true,
+            Self::Effect(effect) => effect.supports_parameter(parameter),
+        }
+    }
+
+    pub(crate) fn set_parameter(&mut self, parameter: u32, value: f32) {
+        match self {
+            Self::Bypassed => {}
+            Self::Effect(effect) => effect.set_parameter(parameter, value),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        match self {
+            Self::Bypassed => {}
+            Self::Effect(effect) => effect.reset(),
+        }
+    }
+}
+
+fn make_bindings(
+    chains: &[PreparedChain],
+    mappings: &[MacroMapping],
+) -> Result<[Vec<Binding>; 8], RackError> {
+    let mut bindings: [Vec<Binding>; 8] = std::array::from_fn(|_| Vec::new());
+    for mapping in mappings {
+        let bucket = bindings
+            .get_mut(mapping.macro_index as usize)
+            .ok_or(RackError::Invalid("audio rack macro index"))?;
+        if !(mapping.max - mapping.min).is_finite() {
+            return Err(RackError::Invalid("audio rack macro range"));
+        }
+        let chain = mapping.chain as usize;
+        let target = match (mapping.device, mapping.parameter) {
+            (-3, 0) => Target::Selector,
+            (-2, 0) if chain < chains.len() => Target::Gain(chain),
+            (-2, 1) if chain < chains.len() => Target::Pan(chain),
+            (d, p) if d >= 0 && p >= 0 => {
+                let (slot, parameter) = (d as usize, p as u32);
+                let device = chains
+                    .get(chain)
+                    .and_then(|c| c.devices.get(slot))
+                    .ok_or(RackError::Invalid("audio rack macro child reference"))?;
+                if !device.supports_parameter(parameter) {
+                    return Err(RackError::Unsupported("audio rack macro child parameter"));
+                }
+                Target::Parameter {
+                    chain,
+                    slot,
+                    parameter,
+                }
+            }
+            _ => return Err(RackError::Unsupported("audio rack macro target")),
+        };
+        bucket.push(Binding {
+            target,
+            mapping: *mapping,
+        });
+    }
+    Ok(bindings)
+}
+
+fn level_selector(input: &[Frame]) -> f32 {
+    let power = input
+        .iter()
+        .flatten()
+        .map(|sample| f64::from(*sample).powi(2))
+        .sum::<f64>();
+    let rms = (power / (input.len() * 2) as f64).sqrt();
+    let db = if rms > 1e-6 { 20. * rms.log10() } else { -60. };
+    ((db + 48.) / 48.).clamp(0., 1.) as f32
+}
+
+impl Processor for AudioRack {
+    fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
+        self.process_with_sidechains(frames, ctx, |_| None);
+    }
+
+    fn reset(&mut self) {
+        self.dry_delay.invalidate();
+        for chain in &mut self.chains {
+            chain.delay.invalidate();
+            chain.devices.iter_mut().for_each(AudioChild::reset);
+        }
+    }
+
+    fn parameter_count(&self) -> u32 {
+        MACRO_IDS.len() as u32
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        MACRO_IDS
+            .iter()
+            .position(|id| *id == key)
+            .map(|index| index as u32)
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        let Some(bindings) = self.mappings.get(index as usize) else {
+            return;
+        };
+        if !value.is_finite() {
+            return;
+        }
+        for binding in bindings {
+            let value = binding.mapping.value(value);
+            match binding.target {
+                Target::Selector => self.selector = value.clamp(0., 1.),
+                Target::Gain(chain) => self.chains[chain].gain = value.clamp(0., 4.),
+                Target::Pan(chain) => self.chains[chain].pan = value.clamp(-1., 1.),
+                Target::Parameter {
+                    chain,
+                    slot,
+                    parameter,
+                } => {
+                    self.chains[chain].devices[slot].set_parameter(parameter, value);
+                }
+            }
+        }
+    }
+
+    fn latency_frames(&self) -> usize {
+        self.latency
+    }
+
+    fn tail_frames(&self) -> u64 {
+        self.tail
+    }
+}

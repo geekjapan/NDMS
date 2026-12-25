@@ -91,3 +91,116 @@ fn p04_processing_budget_and_no_allocations() {
     assert!(max <= Duration::from_millis(20));
     assert!(max_delta <= 1e-6);
 }
+
+#[test]
+#[ignore = "run explicitly in release mode to measure P11 routing and mixing"]
+fn p11_mixer_budget_and_no_allocations() {
+    use serde_json::json;
+
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 128;
+    const DRAWS: usize = 256;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota");
+    let document = ProjectDocument::open(&fixture).unwrap();
+    let mut manifest = document.manifest().clone();
+    let mut leaf = manifest["tracks"][0].clone();
+    leaf["volume"] = json!(0.025);
+    leaf["sends"] = json!([0.1, 0.1, 0.1, 0.1]);
+    let mut tracks = vec![leaf; 32];
+    tracks.extend((0..4).map(|bus| json!({"type":2, "returnIndex":bus})));
+    manifest["tracks"] = json!(tracks);
+    let document = document.with_manifest(manifest).unwrap();
+
+    let start = Instant::now();
+    let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+    let prepare = start.elapsed();
+    let mut output = [[0.0; 2]; BLOCK];
+    let mut times = [Duration::ZERO; DRAWS];
+    let mut expected = None;
+    for time in &mut times {
+        renderer.seek(200);
+        COUNTS.set((0, 0));
+        let start = Instant::now();
+        black_box(&mut renderer).process(black_box(&mut output));
+        *time = start.elapsed();
+        assert_eq!(COUNTS.get(), (0, 0));
+        assert!(output.iter().flatten().all(|sample| sample.is_finite()));
+        let expected = expected.get_or_insert(output);
+        assert_eq!(expected, &output);
+        let peak = 0.5
+            * 0.025
+            * std::f32::consts::FRAC_1_SQRT_2
+            * 32.0
+            * (1.0 + 4.0 * 0.1 * std::f32::consts::FRAC_1_SQRT_2);
+        assert!((output[57][0] - peak).abs() < 1e-6);
+    }
+    assert!(
+        prepare <= Duration::from_millis(20),
+        "prepare took {prepare:?}"
+    );
+    println!("P11 prepared 32 tracks and 4 returns in {prepare:?}");
+    check_p99("P11 mix", &mut times);
+}
+
+#[test]
+#[ignore = "run explicitly in release mode to measure P13 MIDI FX and Synth"]
+fn p13_sixteen_voice_budget_and_no_allocations() {
+    use serde_json::{Value, json};
+
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 128;
+    const DRAWS: usize = 320;
+
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    let notes: Vec<Value> = (0..DRAWS)
+        .flat_map(|block| {
+            (48..64).map(move |pitch| {
+                json!({
+                    "pitch":pitch,
+                    "start":(block * BLOCK) as f64 / 24_000.0,
+                    "length":64.0 / 24_000.0,
+                    "velocity":0.75
+                })
+            })
+        })
+        .collect();
+    manifest["tracks"] = json!([{
+        "type":1,
+        "volume":0.25,
+        "midiEffects":[{"kind":4, "params":[1,0.75,0,0,2,1,0,0,0]}],
+        "midiClips":[{
+            "startBeat":0,
+            "lengthBeats":(DRAWS * BLOCK) as f64 / 24_000.0,
+            "notes":notes
+        }]
+    }]);
+    let document = document.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+    let mut output = [[0.0; 2]; BLOCK];
+    let mut times = [Duration::ZERO; DRAWS];
+    for time in &mut times {
+        COUNTS.set((0, 0));
+        let start = Instant::now();
+        black_box(&mut renderer).process(black_box(&mut output));
+        *time = start.elapsed();
+        assert_eq!(COUNTS.get(), (0, 0));
+        assert!(!renderer.faulted());
+        assert!(output.iter().flatten().all(|sample| sample.is_finite()));
+        assert!(output.iter().flatten().any(|sample| sample.abs() > 1e-5));
+    }
+    check_p99("P13 MIDI FX + Synth", &mut times);
+}
+
+fn check_p99(label: &str, times: &mut [Duration]) {
+    times.sort_unstable();
+    let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+    let max = times[times.len() - 1];
+    println!(
+        "{label}: {} blocks, p99 {p99:?}, max {max:?}, zero allocations or frees",
+        times.len()
+    );
+    assert!(p99 <= Duration::from_micros(2_130));
+    assert!(max <= Duration::from_micros(2_666));
+}

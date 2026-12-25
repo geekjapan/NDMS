@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use ndms_effects::ProcessContext;
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use ndms_racks::{Chain, Child, InstrumentRack, MacroMapping, Payload, RackKind, RackState};
+use ndms_transport::TempoMap;
+
+const RATE: u32 = 48_000;
+const LEGACY: &[u8] = include_bytes!("instrument/instrument-v8.bin");
+const CURRENT: &[u8] = include_bytes!("instrument/instrument-v11.bin");
+const DRUM: &[u8] = include_bytes!("instrument/drum-v11.bin");
+
+struct Allocator;
+
+thread_local! {
+    static CALLBACK: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn count() {
+    let _ = CALLBACK.try_with(|value| {
+        if let Some(current) = value.get() {
+            value.set(Some(current + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        count();
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Allocator = Allocator;
+
+fn no_allocations(callback: impl FnOnce()) {
+    CALLBACK.set(Some(0));
+    callback();
+    assert_eq!(CALLBACK.replace(None), Some(0));
+}
+
+fn midi(frame_offset: u32, kind: MidiEventKind) -> MidiEvent {
+    MidiEvent {
+        frame_offset,
+        kind,
+        track: 0,
+        role: 0,
+        channel: 0,
+    }
+}
+
+fn note(at: u32, pitch: u8, velocity: u8) -> MidiEvent {
+    let note_id = u64::from(pitch);
+    midi(
+        at,
+        if velocity == 0 {
+            MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity,
+            }
+        } else {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            }
+        },
+    )
+}
+
+fn prepare(state: &RackState, max_block: usize) -> InstrumentRack {
+    let project = ProjectDocument::new();
+    let tempo = TempoMap::from_manifest(project.manifest()).unwrap();
+    InstrumentRack::prepare(&project, state, RATE, max_block, &tempo).unwrap()
+}
+
+fn context(start_frame: u64) -> ProcessContext<'static> {
+    ProcessContext {
+        start_frame,
+        beat: start_frame as f64 / 24_000.0,
+        bpm: 120.0,
+        beats_per_bar: 4.0,
+        sidechain: None,
+    }
+}
+
+fn compare(frames: &[[f32; 2]], expected: &[u8]) {
+    assert_eq!(frames.len() * 8, expected.len());
+    let max = frames
+        .iter()
+        .flatten()
+        .zip(expected.chunks_exact(4))
+        .map(|(&actual, bytes)| {
+            let expected = f32::from_le_bytes(bytes.try_into().unwrap());
+            assert!(actual.is_finite());
+            (actual - expected).abs()
+        })
+        .fold(0.0, f32::max);
+    assert!(max <= 2e-6, "peak sample error {max:e}");
+    eprintln!("peak sample error {max:e}");
+}
+
+#[test]
+fn restores_native_key_split_macro_pan_and_levels() {
+    let state = RackState::decode(RackKind::Instrument, CURRENT).unwrap();
+    assert_eq!(state.encode().unwrap(), CURRENT);
+    let mut instrument = prepare(&state, 128);
+    let notes = [
+        note(17, 59, 100),
+        note(81, 60, 91),
+        note(217, 59, 0),
+        note(217, 60, 0),
+    ];
+    let mut frames = [[0.0; 2]; 512];
+    no_allocations(|| instrument.process(&mut frames, &notes, context(0)));
+    assert!(frames[..17].iter().all(|frame| *frame == [0.0; 2]));
+    assert!(frames[17..81].iter().any(|frame| frame[0] != 0.0));
+    assert!(frames[..81].iter().all(|frame| frame[1] == 0.0));
+    assert!(frames[81..].iter().any(|frame| frame[1] != 0.0));
+    compare(&frames, include_bytes!("instrument/instrument-v11.f32le"));
+}
+
+#[test]
+fn restores_nested_drum_pcm_note_off_and_pad_choke() {
+    let state = RackState::decode(RackKind::Instrument, DRUM).unwrap();
+    assert_eq!(state.encode().unwrap(), DRUM);
+    let drums = state.chains[0].instrument.payload.rack().unwrap();
+    assert_eq!(drums.kind, RackKind::Drum);
+    assert_eq!(drums.chains[0].sampler.as_ref().unwrap().samples.len(), 512);
+    assert_eq!(
+        drums.chains[1].sampler.as_ref().unwrap().samples.len(),
+        1024
+    );
+
+    let mut rack = prepare(&state, 512);
+    let notes = [
+        note(5, 36, 100),
+        note(8, 36, 0),
+        note(72, 38, 91),
+        note(76, 38, 0),
+    ];
+    let mut frames = [[0.0; 2]; 512];
+    no_allocations(|| rack.process(&mut frames, &notes, context(0)));
+    assert_ne!(frames[42], [0.0; 2], "pad keeps playing after note-off");
+    assert_eq!(frames[94], [0.0; 2], "next pad chokes the first pad");
+    assert_ne!(
+        frames[109], [0.0; 2],
+        "second pad keeps playing after note-off"
+    );
+    compare(&frames, include_bytes!("instrument/drum-v11.f32le"));
+    no_allocations(|| rack.reset());
+}
+
+#[test]
+fn muted_pad_retains_independent_pre_and_post_keys() {
+    let state = RackState::decode(RackKind::Instrument, DRUM).unwrap();
+    let mut drums = state.chains[0].instrument.payload.rack().unwrap().clone();
+    drums.chains[0].mute = true;
+    let mut rack = prepare(&drums, 128);
+    rack.enable_part_tap(0).unwrap();
+    rack.enable_part_tap(1).unwrap();
+    let mut frames = [[0.0; 2]; 128];
+    no_allocations(|| rack.process(&mut frames, &[note(5, 36, 100)], context(0)));
+    assert_eq!(frames, [[0.0; 2]; 128]);
+    let pre = rack.part_output(0, true).unwrap();
+    let post = rack.part_output(0, false).unwrap();
+    assert_eq!(pre[5][0], pre[5][1]);
+    assert!(post[42][1].abs() < pre[42][1].abs());
+    assert_eq!(rack.part_output(1, true).unwrap(), &[[0.0; 2]; 128]);
+}
+
+#[test]
+fn restores_legacy_fixture_without_mutating_chain_copies() {
+    let mut state = RackState::decode(RackKind::Instrument, LEGACY).unwrap();
+    assert_eq!(state.version, 8);
+    assert_eq!(state.chains.len(), 3);
+    assert_eq!(state.chains[0].name, "Low");
+    assert!(state.chains[1].mute && state.chains[2].solo);
+    assert_eq!(state.chains[2].velocity, [96, 127]);
+    assert_eq!(state.macro_names[0], "Bright");
+    assert_eq!(state.mappings.len(), 4);
+    let original = state.clone();
+    assert_eq!(state.move_chain(0, 2).unwrap(), [Some(2), Some(0), Some(1)]);
+    assert_eq!(state.chains[2].name, "Low");
+    assert_eq!(state.mappings[0].chain, 2);
+    state.move_chain(2, 0).unwrap();
+    assert_eq!(state, original);
+    assert_eq!(state.duplicate_chain(0).unwrap(), 1);
+    assert_eq!(
+        state
+            .mappings
+            .iter()
+            .filter(|mapping| mapping.chain == 1)
+            .count(),
+        2
+    );
+    state.chains[1].name = "Copy".into();
+    state.chains[1].effects[0].params[0] = -8.0;
+    assert_eq!(state.chains[0].name, "Low");
+    assert_ne!(
+        state.chains[0].effects[0].params[0],
+        state.chains[1].effects[0].params[0]
+    );
+    let saved = state.encode().unwrap();
+    state.version = 11;
+    assert_eq!(
+        RackState::decode(RackKind::Instrument, &saved).unwrap(),
+        state
+    );
+}
+
+#[test]
+fn archived_v8_fixture_routes_to_solo_chain() {
+    let state = RackState::decode(RackKind::Instrument, LEGACY).unwrap();
+    let mut rack = prepare(&state, 512);
+    let mut frames = [[0.0; 2]; 512];
+    rack.process(
+        &mut frames,
+        &[note(17, 60, 100), note(217, 60, 0)],
+        context(0),
+    );
+    compare(&frames, include_bytes!("instrument/instrument-v8.f32le"));
+}
+
+#[test]
+fn detects_v1_v2_invalid_lengths_and_forbidden_placement() {
+    for version in [1u32, 2] {
+        let mut state = b"NRK1".to_vec();
+        state.extend(version.to_le_bytes());
+        state.extend([0; 36]); // 8 macros and no mappings
+        state.extend(1u32.to_le_bytes());
+        state.extend(1f32.to_le_bytes());
+        state.extend([0; 6]); // pan, mute and solo
+        if version == 2 {
+            state.extend(36i32.to_le_bytes());
+        }
+        state.extend((-1i32).to_le_bytes());
+        state.extend([0; 8]); // empty instrument state and no effects
+        let parsed = RackState::decode(RackKind::Drum, &state).unwrap();
+        assert_eq!(parsed.chains[0].trigger, if version == 2 { 36 } else { -1 });
+    }
+    for len in 0..CURRENT.len() {
+        assert!(RackState::decode(RackKind::Instrument, &CURRENT[..len]).is_err());
+    }
+    let mut huge = CURRENT.to_vec();
+    huge[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(RackState::decode(RackKind::Instrument, &huge).is_err());
+    let child = Child {
+        kind: 4,
+        payload: Payload::Rack(Box::new(RackState::empty(RackKind::Drum))),
+        ..Child::default()
+    };
+    let mut forbidden = RackState::empty(RackKind::Drum);
+    forbidden.chains.push(Chain {
+        instrument: child,
+        ..Chain::default()
+    });
+    assert!(forbidden.encode().is_err());
+}
+
+#[test]
+fn children_move_and_copy_with_independent_macro_slots() {
+    let mut rack = RackState::empty(RackKind::Instrument);
+    let a = Child {
+        kind: 4,
+        params: vec![0.25],
+        ..Child::default()
+    };
+    let b = Child {
+        kind: 0,
+        params: vec![0.75],
+        ..Child::default()
+    };
+    rack.chains.push(Chain {
+        effects: vec![a.clone(), b.clone()],
+        midi: vec![b.clone(), a.clone()],
+        ..Chain::default()
+    });
+    for device in [0, 1, -1000, -1001] {
+        rack.mappings.push(MacroMapping {
+            macro_index: 0,
+            chain: 0,
+            device,
+            parameter: 0,
+            min: 0.0,
+            max: 1.0,
+            curve: 0,
+        });
+    }
+    assert_eq!(rack.move_child(0, false, 0, 1).unwrap(), [Some(1), Some(0)]);
+    assert_eq!(rack.move_child(0, true, 0, 1).unwrap(), [Some(1), Some(0)]);
+    assert_eq!(rack.chains[0].effects, [b.clone(), a.clone()]);
+    assert_eq!(rack.chains[0].midi, [a.clone(), b.clone()]);
+    rack.duplicate_child(0, false, 0, 0).unwrap();
+    rack.duplicate_child(0, true, 1, 2).unwrap();
+    assert_eq!(rack.chains[0].effects, [b.clone(), b.clone(), a.clone()]);
+    assert_eq!(rack.chains[0].midi, [a, b.clone(), b]);
+    assert_eq!(
+        rack.mappings
+            .iter()
+            .map(|item| item.device)
+            .collect::<Vec<_>>(),
+        [2, 1, -1001, -1000, 0, -1002]
+    );
+    let before = rack.clone();
+    assert!(rack.duplicate_child(0, true, 4, 0).is_err());
+    assert_eq!(rack, before);
+}

@@ -72,7 +72,18 @@ pub fn save_as(
     document: &ProjectDocument,
     destination: &Path,
 ) -> Result<ProjectDocument, SaveError> {
-    save_as_with(document, destination, fs::File::sync_all)
+    save_as_with(document, destination, sync_staged_entry)
+}
+
+/// Flush one entry in an unpublished bundle. The caller must still sync the
+/// finished bundle before publishing it and the destination directory afterwards.
+pub fn sync_staged_entry(file: &fs::File) -> io::Result<()> {
+    // On Apple platforms sync_all asks for a drive-wide cache flush. Reserve
+    // those barriers for publication instead of repeating them per history object.
+    #[cfg(target_vendor = "apple")]
+    return rustix::fs::fsync(file).map_err(Into::into);
+    #[cfg(not(target_vendor = "apple"))]
+    file.sync_all()
 }
 
 fn save_as_with(

@@ -13,13 +13,17 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ndms-engine = { path = "../../crates/engine" }
+ndms-export = { path = "../../crates/export" }
 ndms-history = { path = "../../crates/history" }
-ndms-media = { path = "../../crates/media" }
+ndms-import = { path = "../../crates/import" }
+ndms-io = { path = "../../crates/io" }
 ndms-project = { path = "../../crates/project" }
 ndms-session = { path = "../../crates/session" }
+ndms-smf = { path = "../../crates/smf" }
 ndms-storage = { path = "../../crates/storage" }
 ndms-transport = { path = "../../crates/transport" }
 serde_json = "1"
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
+ndms-media = { path = "../../crates/media" }

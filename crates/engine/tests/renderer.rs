@@ -273,10 +273,10 @@ fn mixes_plain_tracks_and_respects_master_gain_mute_and_solo() {
 
 #[test]
 fn unsupported_devices_and_missing_samples_fail_preparation() {
-    let active = variant(|m| m["tracks"][0]["devices"] = json!([{"builtinKind": 4}]));
+    let active = variant(|m| m["tracks"][0]["devices"] = json!([{"builtinKind": 99}]));
     let error = Renderer::prepare(&active, RATE).unwrap_err();
     assert!(matches!(error, RenderError::Unsupported { .. }));
-    assert!(error.to_string().contains("Utility"));
+    assert!(error.to_string().contains("99"));
 
     let bypassed = variant(|m| {
         m["tracks"][0]["devices"] = json!([{"builtinKind": 4, "bypassed": true}]);
@@ -314,4 +314,354 @@ fn silent_empty_renderer_validates_rate_and_block_size() {
     renderer.process(&mut output);
     assert_eq!(output, [[0.0; 2]; 3]);
     assert_eq!(renderer.position(), u64::MAX);
+}
+
+#[test]
+fn routes_audio_into_group_prefader_return_and_independent_cue() {
+    let doc = variant(|manifest| {
+        let tracks = manifest["tracks"].as_array_mut().unwrap();
+        tracks[0]["groupId"] = json!(1);
+        tracks[0]["volume"] = json!(0);
+        tracks[0]["sends"] = json!([1]);
+        tracks[0]["sendPre"] = json!([true]);
+        tracks[0]["cue"] = json!(true);
+        tracks.push(json!({"type": 3, "volume": 0.5}));
+        tracks.push(json!({"type": 2, "returnIndex": 0, "pan": -1}));
+    });
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(renderer.main_latency(), 0);
+    assert_eq!(renderer.cue_latency(), 0);
+    let mut main = [[f32::NAN; 2]; 1_024];
+    let mut cue = [[f32::NAN; 2]; 1_024];
+    renderer.process_with_cue(&mut main, &mut cue).unwrap();
+    let mut expected_cue = [[0.0; 2]; 1_024];
+    let mut expected_main = expected_cue;
+    expected_main[257][0] = 0.5;
+    expected_cue[257][0] = 0.5;
+    expected_cue[513][1] = -0.25;
+    assert_pcm(&main, &expected_main);
+    assert_pcm(&cue, &expected_cue);
+}
+
+#[test]
+fn tap_and_frozen_override_keep_faders_and_routing() {
+    use ndms_engine::{MixTarget, NodeId};
+    use ndms_media::Audio;
+    use std::sync::Arc;
+
+    let mut renderer = Renderer::prepare(&reference(), RATE).unwrap();
+    let mut main = [[0.0; 2]; 1_024];
+    let mut tap = [[0.0; 2]; 1_024];
+    renderer.process_track_tap(&mut main, 0, &mut tap).unwrap();
+    assert_pcm(&main, &golden()[..1_024]);
+    assert_eq!(tap[257], [0.5, 0.0]);
+    assert_eq!(tap[513], [0.0, -0.25]);
+
+    let original = variant(|manifest| {
+        manifest["tracks"][0]["devices"] = json!([{"builtinKind": 99}]);
+        manifest["tracks"][0]["mainOutput"] = json!(-1);
+        manifest["tracks"][0]["cue"] = json!(true);
+    });
+    let audio = Arc::new(Audio {
+        frames: tap.to_vec(),
+        sample_rate: RATE,
+    });
+    let mut renderer = Renderer::prepare_frozen(&original, RATE, 0, Arc::clone(&audio)).unwrap();
+    let mut cue = [[0.0; 2]; 1_024];
+    renderer.process_with_cue(&mut main, &mut cue).unwrap();
+    assert_eq!(main, [[0.0; 2]; 1_024]);
+    assert_eq!(cue, tap);
+    assert_eq!(renderer.duration_frames(), 1_024);
+
+    let mut renderer = Renderer::prepare_frozen(&reference(), RATE, 0, audio).unwrap();
+    let target = MixTarget::Volume(NodeId::Track(0));
+    renderer.set_mix_override(target, 0.0).unwrap();
+    renderer.process(&mut main);
+    assert_eq!(main, [[0.0; 2]; 1_024]);
+    renderer.resume_mix_automation(target).unwrap();
+    renderer.seek(0);
+    renderer.process(&mut main);
+    assert_pcm(&main, &golden()[..1_024]);
+}
+
+#[test]
+fn arrangement_note_passes_through_midi_effect_to_pinned_synth() {
+    let folder = tempfile::tempdir().unwrap();
+    let project = folder.path().join("synth.nota");
+    fs::create_dir_all(project.join("plugin-states")).unwrap();
+    fs::write(
+        project.join("plugin-states/synth.bin"),
+        include_bytes!("../../instruments/tests/reference/synth.bin"),
+    )
+    .unwrap();
+    let manifest = json!({
+        "formatVersion": 39,
+        "tracks": [{
+            "type": 1,
+            "pan": 0,
+            "volume": 1,
+            "midiEffects": [{"kind": 4, "params": [1,90.0/126.0,0,0,2,1,0,0,0]}],
+            "instrument": {"kind": 0, "state": "plugin-states/synth.bin"},
+            "midiClips": [{
+                "startBeat": 0,
+                "lengthBeats": 1024.0/24_000.0,
+                "notes": [{"pitch": 69, "start": 17.0/24_000.0, "length": 256.0/24_000.0, "velocity": 1}]
+            }]
+        }]
+    });
+    fs::write(project.join("project.json"), manifest.to_string()).unwrap();
+    let document = ProjectDocument::open(&project).unwrap();
+    let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+    let native = include_bytes!("../../instruments/tests/reference/synth.f32le");
+    let expected: Vec<_> = native
+        .chunks_exact(8)
+        .map(|frame| {
+            [
+                f32::from_le_bytes(frame[..4].try_into().unwrap()),
+                f32::from_le_bytes(frame[4..].try_into().unwrap()),
+            ]
+        })
+        .collect();
+    let expected_main: Vec<_> = expected
+        .iter()
+        .map(|frame| frame.map(|sample| sample * std::f32::consts::FRAC_1_SQRT_2))
+        .collect();
+    for block_size in [64, 127, 512] {
+        renderer.seek(0);
+        let mut tap = vec![[0.0; 2]; expected.len()];
+        let mut main = vec![[0.0; 2]; expected.len()];
+        for (tap, main) in tap.chunks_mut(block_size).zip(main.chunks_mut(block_size)) {
+            renderer.process_track_tap(main, 0, tap).unwrap();
+        }
+        assert_pcm(&tap, &expected);
+        assert_pcm(&main, &expected_main);
+    }
+}
+
+fn midi_session_project(with_loop: bool) -> ProjectDocument {
+    let empty = ProjectDocument::new();
+    empty.with_manifest(json!({
+        "formatVersion": 39,
+        "transport": {"bpm": 120, "loopOn": with_loop, "loopStart":120.0/24_000.0, "loopEnd":240.0/24_000.0},
+        "sceneCount": 2,
+        "session": {"launchQuant": 1, "follow": false, "scenes": [
+            {"index":0,"tempo":60}, {"index":1,"tempo":90}
+        ]},
+        "tracks": [{
+            "type": 1,
+            "midiClips": [{"startBeat":0,"lengthBeats":2,"notes":[
+                {"pitch":60,"start":0,"length":1.5,"velocity":0.7}
+            ]}],
+            "sessionSlots": [{"scene":0,"lengthBeats":1,"loop":true,"notes":[
+                {"pitch":69,"start":0,"length":0.25,"velocity":0.7}
+            ]}, {"scene":1,"lengthBeats":1,"loop":true,"notes":[
+                {"pitch":73,"start":0,"length":0.25,"velocity":0.7}
+            ]}]
+        }]
+    })).unwrap()
+}
+
+#[test]
+fn session_commits_only_uncancelled_scene_and_returns_to_chased_arrangement() {
+    use ndms_engine::{SceneError, SessionTransition};
+
+    let mut renderer = Renderer::prepare(&midi_session_project(false), RATE).unwrap();
+    renderer.process(&mut [[0.0; 2]; 64]);
+    assert_eq!(renderer.queue_scene(0).unwrap(), 24_000);
+    assert_eq!(renderer.pending_scene_frame(), Some(24_000));
+    assert_eq!(renderer.queue_scene(9), Err(SceneError::InvalidScene(9)));
+    assert_eq!(renderer.pending_scene(), Some(0));
+    assert!(renderer.cancel_scene());
+
+    let mut transitions = Vec::new();
+    renderer.process_with_session_changes(&mut vec![[0.0; 2]; 23_936], |x| transitions.push(x));
+    assert!(transitions.is_empty());
+    assert_eq!(renderer.session_bpm(), 120.0);
+    assert_eq!(renderer.queue_scene(0).unwrap(), 24_000);
+    let mut main = [[0.0; 2]; 128];
+    renderer.process_with_session_changes(&mut main, |x| transitions.push(x));
+    assert_eq!(renderer.active_scene(), Some(0));
+    assert_eq!(renderer.active_slot(0), Some(0));
+    assert_eq!(renderer.session_bpm(), 60.0);
+    assert_eq!(
+        transitions,
+        [SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 24_000,
+            started: true
+        }]
+    );
+    assert!(main.iter().any(|sample| *sample != [0.0; 2]));
+
+    renderer.return_to_arrangement_with_session_changes(|x| transitions.push(x));
+    assert_eq!(renderer.active_slot(0), None);
+    assert_eq!(renderer.active_scene(), None);
+    renderer.process_with_session_changes(&mut main, |x| transitions.push(x));
+    assert_eq!(transitions.len(), 2);
+    assert_eq!(
+        transitions[1],
+        SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 24_128,
+            started: false
+        }
+    );
+    assert_eq!(renderer.session_bpm(), 60.0);
+    assert!(main.iter().any(|sample| *sample != [0.0; 2]));
+}
+
+#[test]
+fn slot_queue_seek_and_cancel_have_exact_transition_frames() {
+    use ndms_engine::SessionTransition;
+
+    let mut renderer = Renderer::prepare(&midi_session_project(false), RATE).unwrap();
+    let mut transitions = Vec::new();
+    assert_eq!(renderer.queue_slot(0, 1).unwrap(), 0);
+    assert_eq!(renderer.pending_slot(0), Some(1));
+    assert!(renderer.cancel_slot(0));
+    assert_eq!(renderer.queue_slot(0, 0).unwrap(), 0);
+    let mut block = [[0.0; 2]; 128];
+    renderer.process_with_session_changes(&mut block, |x| transitions.push(x));
+    assert_eq!(renderer.active_slot(0), Some(0));
+    assert_eq!(renderer.session_bpm(), 120.0);
+    renderer.seek_with_session_changes(10_000, |x| transitions.push(x));
+    assert_eq!(renderer.active_slot(0), None);
+    renderer.process_with_session_changes(&mut block, |x| transitions.push(x));
+    assert_eq!(
+        transitions,
+        [
+            SessionTransition {
+                track: 0,
+                scene: 0,
+                frame: 0,
+                started: true
+            },
+            SessionTransition {
+                track: 0,
+                scene: 0,
+                frame: 128,
+                started: false
+            },
+        ]
+    );
+    assert!(block.iter().any(|sample| *sample != [0.0; 2]));
+
+    renderer.seek(40_000);
+    renderer.process(&mut block);
+    assert_eq!(block, [[0.0; 2]; 128]);
+}
+
+#[test]
+fn arrangement_loop_restarts_crossing_notes_without_partition_drift() {
+    use ndms_engine::SceneError;
+    let doc = midi_session_project(true);
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(renderer.queue_scene(0), Err(SceneError::IncompatibleClock));
+    let mut joined = [[0.0; 2]; 600];
+    renderer.process(&mut joined);
+    assert_eq!(renderer.position(), 120);
+    assert_eq!(joined[240..360], joined[360..480]);
+    assert!(joined[240..360].iter().any(|&frame| frame != [0.0; 2]));
+
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let mut partitioned = [[0.0; 2]; 600];
+    for block in partitioned.chunks_mut(53) {
+        renderer.process(block);
+    }
+    assert_eq!(joined, partitioned);
+    renderer.seek(250);
+    renderer.process(&mut partitioned[..20]);
+    assert_eq!(renderer.position(), 270);
+}
+
+#[test]
+fn authored_split_join_plays_only_when_active_edges_still_meet() {
+    use ndms_media::Audio;
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("split.nota");
+    fs::create_dir_all(bundle.join("samples")).unwrap();
+    let mut source = vec![[0.0; 2]; 2_000];
+    source[1_000] = [0.5, 0.0];
+    Audio {
+        sample_rate: RATE,
+        frames: source,
+    }
+    .write_wav(&bundle.join("samples/split.wav"))
+    .unwrap();
+    let manifest = json!({
+        "formatVersion": 39,
+        "tracks": [{"pan":-1, "audioClips":[
+            {"sample":"samples/split.wav", "lengthFrames":1000, "joinedEdges":2},
+            {"sample":"samples/split.wav", "sourceOffsetFrames":1000, "startBeat":1000.0/24_000.0, "joinedEdges":1}
+        ]}]
+    });
+    fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    let doc = ProjectDocument::open(&bundle).unwrap();
+
+    let render = |doc: &ProjectDocument| {
+        Renderer::prepare(doc, RATE)
+            .unwrap()
+            .render(1_100, 127)
+            .unwrap()
+    };
+    assert_eq!(render(&doc).frames[1_000], [0.5, 0.0]);
+    for property in [("active", json!(false)), ("lengthFrames", json!(900))] {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["audioClips"][0][property.0] = property.1;
+        let changed = doc.with_manifest(manifest).unwrap();
+        assert_eq!(render(&changed).frames[1_000], [0.0; 2]);
+    }
+}
+
+#[test]
+fn audio_session_repeats_local_pcm_and_stops_when_launched_from_stopped() {
+    use ndms_engine::SessionTransition;
+
+    let doc = variant(|manifest| {
+        manifest["session"]["launchQuant"] = json!(0);
+        let track = &mut manifest["tracks"][0];
+        let clip = track["audioClips"][0].clone();
+        track["sessionSlots"] =
+            json!([{"scene":0, "loop":true, "lengthBeats":0.03125, "audio":clip}]);
+    });
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    assert!(renderer.session_audio_available());
+    assert_eq!(
+        renderer.queue_slot_with_arrangement(0, 0, false).unwrap(),
+        0
+    );
+    let mut output = [[0.0; 2]; 1_500];
+    let mut events = Vec::new();
+    for block in output.chunks_mut(127) {
+        renderer.process_with_session_changes(block, |event| events.push(event));
+    }
+    let golden = golden();
+    assert_pcm(&output[..750], &golden[..750]);
+    assert_pcm(&output[750..], &golden[..750]);
+    assert_eq!(
+        events[0],
+        SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 0,
+            started: true
+        }
+    );
+    assert_eq!(renderer.active_slot(0), Some(0));
+    assert_eq!(renderer.stop_slot(0).unwrap(), 1_500);
+    let mut next = [[1.0; 2]; 64];
+    renderer.process_with_session_changes(&mut next, |event| events.push(event));
+    assert_eq!(next, [[0.0; 2]; 64]);
+    assert_eq!(renderer.active_slot(0), None);
+    assert_eq!(
+        events.last(),
+        Some(&SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 1_500,
+            started: false
+        })
+    );
 }

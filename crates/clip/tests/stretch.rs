@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::Arc;
+
+use ndms_clip::{Clip, ClipTempo};
+use ndms_media::Audio;
+use ndms_transport::TempoMap;
+use serde_json::json;
+
+fn calibration(sample_rate: u32, seconds: u32) -> Arc<Audio> {
+    let frames = (0..sample_rate * seconds)
+        .map(|frame| {
+            let phase = std::f64::consts::TAU * 400.0 * f64::from(frame) / f64::from(sample_rate);
+            let tone = (10_000.0 * phase.sin()).round() as f32 / 32_768.0;
+            let impulse = if frame == sample_rate / 2 || frame == 2 * sample_rate {
+                14_000.0 / 32_768.0
+            } else {
+                0.0
+            };
+            [tone, impulse]
+        })
+        .collect();
+    Arc::new(Audio {
+        sample_rate,
+        frames,
+    })
+}
+
+#[test]
+fn stretch_modes_match_reference_duration_and_transient_positions() {
+    // Fixed Nota ea4778c2, prepared with final warp trims and rendered at 48 kHz.
+    let native_peaks = [
+        [
+            (3220, 15587),
+            (3226, 15596),
+            (3230, 75447),
+            (3227, 15598),
+            (3182, 75531),
+        ],
+        [
+            (3561, 20386),
+            (3566, 20369),
+            (3437, 20493),
+            (3567, 20390),
+            (3567, 20390),
+        ],
+    ];
+    let native_rms = [
+        [0.01601029, 0.01603379, 0.01606174, 0.01619647, 0.01182878],
+        [0.01719543, 0.01726389, 0.01745361, 0.01745424, 0.01274592],
+    ];
+    let native_pitch_hz = [
+        [535.71, 534.28, 534.06, 533.65, 533.83],
+        [535.99, 534.39, 534.12, 533.69, 533.90],
+    ];
+    let audio = calibration(48_000, 3);
+    let mut shape = json!({
+        "startBeat": 0.047,
+        "sourceOffsetFrames": 359.25,
+        "lengthFrames": 138000,
+        "gain": 0.8,
+        "pitchSemitones": 5,
+        "warpEnabled": 1,
+        "warpPlayStart": 0.2,
+        "warpPlayEnd": 4.0,
+        "warpMarkers": [
+            {"src": 300, "beat": 0}, {"src": 24000, "beat": 0.8},
+            {"src": 96000, "beat": 3.3}, {"src": 143999, "beat": 5.0}
+        ],
+        "adsr": {
+            "attack": 0.11, "decay": 0.2, "release": 0.07, "sustain": 0.4,
+            "attackCurve": 0.7, "decayCurve": -0.6, "releaseCurve": 0.27
+        },
+        "volumeEnvelope": [{"beat": 0, "value": 0.4, "curve": 0.5}, {"beat": 0.15, "value": 0.8}],
+        "panEnvelope": [{"beat": 0, "value": -0.8, "curve": -0.2}, {"beat": 0.12, "value": 0.6}]
+    });
+    let flat = TempoMap::constant(120.0).unwrap();
+    let mapped = TempoMap::from_manifest(&json!({"master":{"automation":[{"target":6,"points":[
+        {"beat":0.0,"value":110.0,"curve":0.05},
+        {"beat":2.0,"value":90.0,"curve":-0.1},
+        {"beat":5.1,"value":150.0}
+    ]}]}}))
+    .unwrap();
+
+    for (row, (tempo, end)) in [(&flat, 92_328), (&mapped, 109_797)]
+        .into_iter()
+        .enumerate()
+    {
+        let clock = ClipTempo::prepare(tempo).unwrap();
+        shape["reversed"] = json!(row == 1);
+        for mode in 0..5 {
+            shape["warpMode"] = json!(mode);
+            let clip =
+                Clip::prepare_with_source(&shape, Arc::clone(&audio), 2, 48_000, &clock, true)
+                    .unwrap();
+            assert_eq!(clip.end_frame(), end);
+            let mut pcm = vec![[0.0; 2]; 150_016];
+            for (block, buffer) in pcm.chunks_mut(257).enumerate() {
+                let start = (block * 257) as u64;
+                clip.mix(buffer, start..start + buffer.len() as u64);
+            }
+            let peak = |channel: usize| {
+                pcm.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1[channel].abs().total_cmp(&b.1[channel].abs()))
+                    .unwrap()
+                    .0
+            };
+            let (left, right) = native_peaks[row][mode];
+            assert!(
+                peak(0).abs_diff(left) <= 2,
+                "mode {mode}, row {row}: left peak {}",
+                peak(0)
+            );
+            assert!(
+                peak(1).abs_diff(right) <= 2,
+                "mode {mode}, row {row}: right peak {}",
+                peak(1)
+            );
+            let rms = (pcm.iter().map(|v| f64::from(v[0]).powi(2)).sum::<f64>()
+                / (2.0 * pcm.len() as f64))
+                .sqrt();
+            assert!((rms - native_rms[row][mode]).abs() < 1e-5);
+            let crossing = |(i, pair): (usize, &[[f32; 2]])| {
+                let a = f64::from(pair[0][0]);
+                let b = f64::from(pair[1][0]);
+                (a < 0.0 && b >= 0.0).then(|| i as f64 - a / (b - a))
+            };
+            let crossings = pcm[48_000..72_001]
+                .windows(2)
+                .enumerate()
+                .filter_map(crossing)
+                .collect::<Vec<_>>();
+            let hz = 48_000.0 * (crossings.len() - 1) as f64
+                / (crossings.last().unwrap() - crossings.first().unwrap());
+            assert!((hz - native_pitch_hz[row][mode]).abs() < 0.1);
+            if row == 1 && mode == 1 {
+                // The pinned and Rust FFTs differ around this short transient.
+                let native = -0.034_896_67;
+                let actual = pcm[94_553][1] * std::f32::consts::FRAC_1_SQRT_2;
+                assert!(
+                    (actual - native).abs() <= 0.061,
+                    "Tones transient: {actual}"
+                );
+            }
+            assert!(pcm[end as usize..].iter().all(|frame| *frame == [0.0; 2]));
+        }
+    }
+}
+
+#[test]
+fn mixed_source_rates_and_mono_survive_extreme_stretch_and_direct_seek() {
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let clock = ClipTempo::prepare(&tempo).unwrap();
+    let clip = json!({
+        "warpEnabled": 1,
+        "warpMode": 4,
+        "warpBeats": 2.0,
+        "lengthFrames": 6000,
+    });
+    for source_rate in [44_100, 48_000] {
+        let audio = calibration(source_rate, 1);
+        let first =
+            Clip::prepare_with_source(&clip, Arc::clone(&audio), 1, 96_000, &clock, true).unwrap();
+        let second = Clip::prepare_with_source(&clip, audio, 1, 96_000, &clock, true).unwrap();
+        assert_eq!(first.end_frame(), 96_000);
+        assert_eq!(second.end_frame(), 96_000);
+        let mut a = [[0.0; 2]; 129];
+        let mut b = [[0.0; 2]; 129];
+        first.mix(&mut a, 33_333..33_462);
+        second.mix(&mut b, 33_333..33_462);
+        assert_eq!(a, b);
+        assert!(a.iter().all(|frame| frame[0] == frame[1]));
+        assert!(a.iter().flatten().any(|v| v.abs() > 1e-3));
+    }
+}

@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod session;
+
 use std::any::Any;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -10,6 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use ndms_engine::Renderer;
 use rtrb::{Consumer, Producer, RingBuffer};
+use session::{Command as SessionCommand, SessionAudio, SessionControl};
+
+pub use session::{
+    SessionEvent, SessionEventKind, SessionOutcome, SessionReceipt, SessionRequestId,
+    SessionSubmitError,
+};
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
 const SCRATCH_FRAMES: usize = 128;
@@ -31,6 +39,16 @@ pub struct Snapshot {
     pub rejected: u64,
     /// A panic stopped the endpoint. Rebuild the endpoint to resume.
     pub faulted: bool,
+    /// A renderer capacity failure muted the graph. Seek or publish a new graph to recover.
+    pub render_faulted: bool,
+    pub closed: bool,
+    pub pending_scene: Option<usize>,
+    pub active_scene: Option<usize>,
+    pub pending_scene_frame: Option<u64>,
+    pub session_audio_available: bool,
+    pub session_beat: f64,
+    pub session_bpm: f64,
+    pub session_event_loss: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -50,8 +68,110 @@ struct Graph {
     renderer: Renderer,
 }
 
+impl Graph {
+    fn snapshot(&self, peak: [f32; 2], playing: bool, faulted: bool) -> Snapshot {
+        let renderer = &self.renderer;
+        let render_faulted = renderer.faulted();
+        let session_valid = !faulted && !render_faulted;
+        Snapshot {
+            stamp: self.stamp,
+            position: renderer.position(),
+            sample_rate: renderer.sample_rate(),
+            playing,
+            peak,
+            rejected: 0,
+            faulted,
+            render_faulted,
+            closed: false,
+            pending_scene: if session_valid {
+                renderer.pending_scene()
+            } else {
+                None
+            },
+            active_scene: if session_valid {
+                renderer.active_scene()
+            } else {
+                None
+            },
+            pending_scene_frame: if session_valid {
+                renderer.pending_scene_frame()
+            } else {
+                None
+            },
+            session_audio_available: session_valid && renderer.session_audio_available(),
+            session_beat: if session_valid {
+                renderer.session_beat()
+            } else {
+                0.0
+            },
+            session_bpm: if session_valid {
+                renderer.session_bpm()
+            } else {
+                0.0
+            },
+            session_event_loss: 0,
+        }
+    }
+}
+
+impl Snapshot {
+    fn words(self) -> [u64; 11] {
+        let flags = u64::from(self.playing)
+            | (u64::from(self.faulted) << 1)
+            | (u64::from(self.pending_scene.is_some()) << 2)
+            | (u64::from(self.active_scene.is_some()) << 3)
+            | (u64::from(self.pending_scene_frame.is_some()) << 4)
+            | (u64::from(self.render_faulted) << 5)
+            | (u64::from(self.session_audio_available) << 6);
+        [
+            self.stamp.generation,
+            self.stamp.revision,
+            self.position,
+            self.peak[0].to_bits().into(),
+            self.peak[1].to_bits().into(),
+            flags,
+            self.pending_scene.unwrap_or_default() as u64,
+            self.active_scene.unwrap_or_default() as u64,
+            self.pending_scene_frame.unwrap_or_default(),
+            self.session_beat.to_bits(),
+            self.session_bpm.to_bits(),
+        ]
+    }
+
+    fn update_from_words(&mut self, words: [u64; 11]) {
+        let [
+            generation,
+            revision,
+            position,
+            left,
+            right,
+            flags,
+            pending,
+            active,
+            deadline,
+            beat,
+            bpm,
+        ] = words;
+        self.stamp = GraphStamp {
+            generation,
+            revision,
+        };
+        self.position = position;
+        self.peak = [f32::from_bits(left as u32), f32::from_bits(right as u32)];
+        self.playing = flags & 1 != 0;
+        self.faulted = flags & 2 != 0;
+        self.render_faulted = flags & 32 != 0;
+        self.session_audio_available = flags & 64 != 0;
+        self.pending_scene = (flags & 4 != 0).then_some(pending as usize);
+        self.active_scene = (flags & 8 != 0).then_some(active as usize);
+        self.pending_scene_frame = (flags & 16 != 0).then_some(deadline);
+        self.session_beat = f64::from_bits(beat);
+        self.session_bpm = f64::from_bits(bpm);
+    }
+}
+
 enum Retired {
-    Graph(Graph),
+    Graph(Box<Graph>),
     Panic(Box<dyn Any + Send>),
 }
 
@@ -90,28 +210,54 @@ impl<const N: usize> Mailbox<N> {
 
 #[derive(Clone, Copy)]
 struct Intent {
-    generation: u64,
+    stamp: GraphStamp,
     seek_version: u64,
+    stop_version: u64,
     frame: u64,
     playing: bool,
 }
 
 impl Intent {
-    fn words(self) -> [u64; 4] {
+    fn words(self) -> [u64; 6] {
         [
-            self.generation,
+            self.stamp.generation,
+            self.stamp.revision,
             self.seek_version,
+            self.stop_version,
             self.frame,
             self.playing.into(),
         ]
     }
+
+    fn from_words(
+        [
+            generation,
+            revision,
+            seek_version,
+            stop_version,
+            frame,
+            playing,
+        ]: [u64; 6],
+    ) -> Self {
+        Self {
+            stamp: GraphStamp {
+                generation,
+                revision,
+            },
+            seek_version,
+            stop_version,
+            frame,
+            playing: playing != 0,
+        }
+    }
 }
 
 struct Shared {
-    intent: Mailbox<4>,
-    snapshot: Mailbox<7>,
+    intent: Mailbox<6>,
+    snapshot: Mailbox<11>,
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
+    session_closed: AtomicBool,
 }
 
 /// Keep the control handle alive until the audio stream has been dropped, then reclaim on
@@ -120,45 +266,42 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let (pending_out, pending_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY);
     // One extra slot for a panic payload and one for the active graph at shutdown.
     let (retired_out, retired_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY + 2);
-    let position = renderer.position();
-    let sample_rate = renderer.sample_rate();
+    let graph = Graph { stamp, renderer };
+    let snapshot = graph.snapshot([0.0; 2], false, false);
+    let (session_control, session_audio) = session::connect();
     let intent = Intent {
-        generation: stamp.generation,
+        stamp,
         seek_version: 0,
-        frame: position,
+        stop_version: 0,
+        frame: snapshot.position,
         playing: false,
     };
     let shared = Arc::new(Shared {
         intent: Mailbox::new(intent.words()),
-        snapshot: Mailbox::new([stamp.generation, stamp.revision, position, 0, 0, 0, 0]),
+        snapshot: Mailbox::new(snapshot.words()),
         control_alive: AtomicBool::new(true),
         accepting_graphs: AtomicBool::new(true),
+        session_closed: AtomicBool::new(false),
     });
     (
         Control {
             pending: pending_out,
             retired: retired_in,
+            session: session_control,
             shared: Arc::clone(&shared),
-            last_published: stamp,
             intent,
             rejected: 0,
-            sample_rate,
-            cached: Cell::new(Snapshot {
-                stamp,
-                position,
-                sample_rate,
-                playing: false,
-                peak: [0.0; 2],
-                rejected: 0,
-                faulted: false,
-            }),
+            sample_rate: snapshot.sample_rate,
+            cached: Cell::new(snapshot),
         },
         AudioEndpoint {
             pending: pending_in,
             retired: retired_out,
-            active: Some(Graph { stamp, renderer }),
+            session: session_audio,
+            active: Some(Box::new(graph)),
             shared,
             seek_version: 0,
+            stop_version: 0,
             playing: false,
             faulted: false,
         },
@@ -167,10 +310,10 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
 
 /// The single producer. Prepare renderers, publish edits and reclaim graphs on this thread.
 pub struct Control {
-    pending: Producer<Graph>,
+    pending: Producer<Box<Graph>>,
     retired: Consumer<Retired>,
+    session: SessionControl,
     shared: Arc<Shared>,
-    last_published: GraphStamp,
     intent: Intent,
     rejected: u64,
     sample_rate: u32,
@@ -183,22 +326,25 @@ impl Control {
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
-        } else if stamp <= self.last_published {
+        } else if stamp <= self.intent.stamp {
             Err(PublishError::Stale)
         } else if renderer.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
+        } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
+            slot.fill_from_iter([Box::new(Graph { stamp, renderer })]);
+            Ok(())
         } else {
-            self.pending
-                .push(Graph { stamp, renderer })
-                .map_err(|_| PublishError::Full)
+            Err(PublishError::Full)
         };
 
         match result {
             Ok(()) => {
-                self.last_published = stamp;
-                if stamp.generation != self.intent.generation {
-                    self.intent.generation = stamp.generation;
+                let changed_generation = stamp.generation != self.intent.stamp.generation;
+                self.intent.stamp = stamp;
+                if changed_generation {
                     self.stop();
+                } else {
+                    self.shared.intent.write(self.intent.words());
                 }
             }
             Err(_) => self.rejected = self.rejected.saturating_add(1),
@@ -214,6 +360,7 @@ impl Control {
     /// Stop and rewind at the next block boundary, even when the graph queue is full.
     pub fn stop(&mut self) {
         self.intent.playing = false;
+        self.intent.stop_version = self.intent.stop_version.wrapping_add(1);
         self.seek(0);
     }
 
@@ -223,36 +370,128 @@ impl Control {
         self.shared.intent.write(self.intent.words());
     }
 
+    pub fn queue_scene(
+        &mut self,
+        stamp: GraphStamp,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::QueueScene(scene))
+    }
+
+    pub fn cancel_scene(
+        &mut self,
+        stamp: GraphStamp,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::CancelScene)
+    }
+
+    pub fn return_to_arrangement(
+        &mut self,
+        stamp: GraphStamp,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::ReturnToArrangement)
+    }
+
+    pub fn queue_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::QueueSlot { track, scene })
+    }
+
+    pub fn cancel_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::CancelSlot(track))
+    }
+
+    pub fn release_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::ReleaseSlot { track, scene })
+    }
+
+    pub fn stop_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::StopSlot(track))
+    }
+
+    /// Request one track's slot state at the callback boundary.
+    pub fn read_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::ReadSlot(track))
+    }
+
+    fn submit_session(
+        &mut self,
+        stamp: GraphStamp,
+        command: SessionCommand,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if !self.shared.accepting_graphs.load(Acquire) {
+            return Err(SessionSubmitError::Closed);
+        }
+        if stamp != self.intent.stamp {
+            return Err(SessionSubmitError::Stale);
+        }
+        self.session
+            .submit(stamp, self.intent.seek_version, command)
+    }
+
+    /// Every accepted request produces one receipt. Drain receipts to make room for new requests.
+    pub fn poll_session_receipt(&mut self) -> Option<SessionReceipt> {
+        self.session
+            .receipt(self.shared.session_closed.load(Acquire))
+    }
+
+    pub fn poll_session_event(&mut self) -> Option<SessionEvent> {
+        self.session.event()
+    }
+
+    /// A nonzero increase means the event stream lost transitions or discontinuities.
+    pub fn session_event_loss(&self) -> u64 {
+        self.session.event_loss()
+    }
+
+    pub fn snapshot_for(&self, stamp: GraphStamp) -> Option<Snapshot> {
+        let snapshot = self.snapshot();
+        (self.intent.stamp == stamp && snapshot.stamp == stamp && !snapshot.closed)
+            .then_some(snapshot)
+    }
+
     /// Return the latest complete audio block, or the previous one during an update.
     pub fn snapshot(&self) -> Snapshot {
         let mut snapshot = self.cached.get();
-        if let Some(
-            [
-                generation,
-                revision,
-                position,
-                left,
-                right,
-                playing,
-                faulted,
-            ],
-        ) = self.shared.snapshot.read()
-        {
-            snapshot = Snapshot {
-                stamp: GraphStamp {
-                    generation,
-                    revision,
-                },
-                position,
-                sample_rate: self.sample_rate,
-                playing: playing != 0,
-                peak: [f32::from_bits(left as u32), f32::from_bits(right as u32)],
-                rejected: self.rejected,
-                faulted: faulted != 0,
-            };
+        let closed = self.shared.session_closed.load(Acquire);
+        if let Some(words) = self.shared.snapshot.read() {
+            snapshot.update_from_words(words);
             self.cached.set(snapshot);
         }
+        snapshot.closed = closed;
+        if closed {
+            snapshot.playing = false;
+            snapshot.peak = [0.0; 2];
+            snapshot.pending_scene = None;
+            snapshot.active_scene = None;
+            snapshot.pending_scene_frame = None;
+            snapshot.session_audio_available = false;
+            snapshot.session_beat = 0.0;
+            snapshot.session_bpm = 0.0;
+        }
         snapshot.rejected = self.rejected;
+        snapshot.session_event_loss = self.session.event_loss();
         snapshot
     }
 
@@ -280,11 +519,13 @@ impl Drop for Control {
 
 /// Single consumer owned by the audio callback. Move it to the device before playback.
 pub struct AudioEndpoint {
-    pending: Consumer<Graph>,
+    pending: Consumer<Box<Graph>>,
     retired: Producer<Retired>,
-    active: Option<Graph>,
+    session: SessionAudio,
+    active: Option<Box<Graph>>,
     shared: Arc<Shared>,
     seek_version: u64,
+    stop_version: u64,
     playing: bool,
     faulted: bool,
 }
@@ -307,21 +548,54 @@ impl AudioEndpoint {
         &mut self,
         output: &mut [T],
         channels: usize,
+        convert: impl FnMut(f32) -> T,
+    ) {
+        self.process_device(output, channels, convert, None);
+    }
+
+    /// The hook sees the stereo mix before device conversion, including while transport is stopped.
+    /// It runs on the callback thread and must avoid blocking, allocation, and deallocation.
+    pub fn process_interleaved_with_monitor<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        convert: impl FnMut(f32) -> T,
+        mut monitor: impl FnMut(GraphStamp, u64, bool, &mut [[f32; 2]]),
+    ) {
+        self.process_device(output, channels, convert, Some(&mut monitor));
+    }
+
+    fn process_device<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
         mut convert: impl FnMut(f32) -> T,
+        mut monitor: Option<&mut MonitorHook<'_>>,
     ) {
         self.begin_block();
         let silence = convert(0.0);
         let mut peak = [0.0; 2];
 
-        if self.playing && channels != 0 {
+        if channels != 0
+            && !self.faulted
+            && (self.playing || (monitor.is_some() && self.shared.control_alive.load(Acquire)))
+        {
             let mut scratch = [[0.0; 2]; SCRATCH_FRAMES];
             for chunk in output.chunks_mut(channels.saturating_mul(SCRATCH_FRAMES)) {
                 let frames = &mut scratch[..chunk.len() / channels];
+                let graph = self.active.as_ref().expect("active graph");
+                let (stamp, position) = (graph.stamp, graph.renderer.position());
                 self.render_frames(frames, &mut peak);
                 if self.faulted {
                     output.fill(silence);
                     peak = [0.0; 2];
                     break;
+                }
+                if !frames.is_empty()
+                    && let Some(hook) = monitor.as_deref_mut()
+                {
+                    hook(stamp, position, self.playing, frames);
+                    sanitize_and_measure(frames, &mut [0.0; 2]);
                 }
                 let mut interleaved = chunk.chunks_exact_mut(channels);
                 for ([left, right], device_frame) in frames.iter().zip(&mut interleaved) {
@@ -346,6 +620,8 @@ impl AudioEndpoint {
             self.playing = false;
             return;
         }
+        // Acquire the request tail before reading the transport intent that precedes those requests.
+        let requests = self.session.count();
         for _ in 0..GRAPH_QUEUE_CAPACITY {
             if self.retired.slots() <= 2 {
                 break;
@@ -357,37 +633,95 @@ impl AudioEndpoint {
                 break;
             };
             let current = self.active.as_ref().expect("active graph");
+            let outgoing_position = current.renderer.position();
             let position = if current.stamp.generation == graph.stamp.generation {
-                current.renderer.position()
+                outgoing_position
             } else {
                 self.playing = false;
                 0
             };
+            self.session.event(
+                current.stamp,
+                SessionEventKind::GraphReplaced {
+                    next: graph.stamp,
+                    frame: outgoing_position,
+                },
+            );
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
-            if !self.run_renderer(|renderer| renderer.seek(position)) {
+            if !self.run_renderer(|renderer, _, _| renderer.seek(position)) {
                 return;
             }
         }
 
-        let current_generation = self.active.as_ref().expect("active graph").stamp.generation;
-        if let Some([generation, seek_version, frame, playing]) = self.shared.intent.read() {
-            if generation == current_generation {
-                if self.seek_version != seek_version {
-                    if !self.run_renderer(|renderer| renderer.seek(frame)) {
-                        return;
-                    }
-                    self.seek_version = seek_version;
+        let Some(intent) = self.shared.intent.read().map(Intent::from_words) else {
+            return;
+        };
+        let arrangement_running = self.playing && self.stop_version == intent.stop_version;
+        let active = self.active.as_ref().expect("active graph").stamp;
+        if intent.stamp.generation == active.generation {
+            if self.seek_version != intent.seek_version {
+                if !self.run_renderer(|renderer, session, stamp| {
+                    renderer.seek_with_session_changes(intent.frame, |change| {
+                        session.transition(stamp, change)
+                    });
+                }) {
+                    return;
                 }
-                self.playing = playing != 0;
-            } else if generation > current_generation {
-                // The previous project waits in silence while the new graph is queued.
-                self.playing = false;
+                self.seek_version = intent.seek_version;
+            }
+            self.stop_version = intent.stop_version;
+            self.playing = intent.playing;
+        } else if intent.stamp.generation > active.generation {
+            // The previous project waits in silence while the new graph is queued.
+            self.playing = false;
+        }
+
+        for _ in 0..requests {
+            let Some(request) = self
+                .session
+                .next(|request| request.stamp < intent.stamp || request.stamp <= active)
+            else {
+                break;
+            };
+            let outcome = if request.stamp != active || request.stamp != intent.stamp {
+                SessionOutcome::Stale
+            } else if request.seek_version != intent.seek_version {
+                SessionOutcome::Superseded
+            } else if self
+                .active
+                .as_ref()
+                .expect("active graph")
+                .renderer
+                .faulted()
+            {
+                SessionOutcome::RendererFaulted
+            } else {
+                let mut outcome = SessionOutcome::Closed;
+                self.run_renderer(|renderer, session, stamp| {
+                    outcome = session.apply(renderer, stamp, request.command, arrangement_running);
+                });
+                outcome
+            };
+            self.session.acknowledge(request, outcome);
+            if self.faulted {
+                break;
             }
         }
     }
 
     fn render_frames(&mut self, frames: &mut [[f32; 2]], peak: &mut [f32; 2]) {
-        if !self.playing || !self.run_renderer(|renderer| renderer.process(frames)) {
+        if !self.playing
+            || !self.run_renderer(|renderer, session, stamp| {
+                let position = renderer.position();
+                let faulted = renderer.faulted();
+                renderer.process_with_session_changes(frames, |change| {
+                    session.transition(stamp, change)
+                });
+                if !faulted && renderer.faulted() {
+                    session.render_fault(stamp, position);
+                }
+            })
+        {
             frames.fill([0.0; 2]);
             return;
         }
@@ -395,16 +729,20 @@ impl AudioEndpoint {
         sanitize_and_measure(frames, peak);
     }
 
-    fn run_renderer(&mut self, run: impl FnOnce(&mut Renderer)) -> bool {
+    fn run_renderer(
+        &mut self,
+        run: impl FnOnce(&mut Renderer, &mut SessionAudio, GraphStamp),
+    ) -> bool {
         let graph = self.active.as_mut().expect("active graph");
         let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(&mut graph.renderer);
+            run(&mut graph.renderer, &mut self.session, graph.stamp);
         })) else {
             return true;
         };
 
         self.faulted = true;
         self.playing = false;
+        self.session.note_loss();
         self.shared.accepting_graphs.store(false, Release);
         // The exchange loop leaves a slot for this payload and another for teardown.
         self.retired
@@ -414,19 +752,31 @@ impl AudioEndpoint {
         false
     }
 
-    fn end_block(&self, peak: [f32; 2]) {
+    fn end_block(&mut self, peak: [f32; 2]) {
         let graph = self.active.as_ref().expect("active graph");
-        self.shared.snapshot.write([
-            graph.stamp.generation,
-            graph.stamp.revision,
-            graph.renderer.position(),
-            peak[0].to_bits().into(),
-            peak[1].to_bits().into(),
-            self.playing.into(),
-            self.faulted.into(),
-        ]);
+        self.shared
+            .snapshot
+            .write(graph.snapshot(peak, self.playing, self.faulted).words());
+        if self.faulted {
+            self.close_session();
+        }
+    }
+
+    fn close_session(&mut self) {
+        if !self.shared.session_closed.load(Acquire) {
+            let graph = self.active.as_ref().expect("active graph");
+            self.session.event(
+                graph.stamp,
+                SessionEventKind::Closed {
+                    frame: graph.renderer.position(),
+                },
+            );
+            self.shared.session_closed.store(true, Release);
+        }
     }
 }
+
+type MonitorHook<'a> = dyn FnMut(GraphStamp, u64, bool, &mut [[f32; 2]]) + 'a;
 
 fn sanitize_and_measure(frames: &mut [[f32; 2]], peak: &mut [f32; 2]) {
     for frame in frames {
@@ -441,11 +791,12 @@ fn sanitize_and_measure(frames: &mut [[f32; 2]], peak: &mut [f32; 2]) {
 
 impl Drop for AudioEndpoint {
     fn drop(&mut self) {
+        self.shared.accepting_graphs.store(false, Release);
+        self.close_session();
         self.retired
             .write_chunk_uninit(1)
             .expect("reserved graph teardown slot")
             .fill_from_iter(self.active.take().map(Retired::Graph));
-        self.shared.accepting_graphs.store(false, Release);
     }
 }
 
@@ -484,13 +835,14 @@ mod tests {
             connect(Renderer::prepare(&document, 48_000).unwrap(), stamp);
         let dropped = Arc::new(AtomicBool::new(false));
         let payload = PanicPayload(Arc::clone(&dropped));
-        assert!(!audio.run_renderer(|_| std::panic::panic_any(payload)));
+        assert!(!audio.run_renderer(|_, _, _| std::panic::panic_any(payload)));
         assert!(!dropped.load(Acquire));
         control.play();
         let mut output = [[1.0; 2]; 128];
         audio.process(&mut output);
         assert_eq!(output, [[0.0; 2]; 128]);
         assert!(control.snapshot().faulted);
+        assert_eq!(control.snapshot().session_event_loss, 1);
         assert!(!control.snapshot().playing);
         assert_eq!(
             control.publish(

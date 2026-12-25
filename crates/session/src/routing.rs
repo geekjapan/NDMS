@@ -4,8 +4,9 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::SessionError;
-use crate::edit::object;
+use crate::edit::{Candidate, list, object, set_bool, set_number, validate_number};
+use crate::identity::items;
+use crate::{Command, RecordInput, SessionError, TrackOutput};
 
 const RETURNS: usize = 4;
 const SEND_AUTOMATION: u64 = 5;
@@ -197,23 +198,18 @@ pub(crate) fn remove_return(
     }
     for track in tracks {
         let track = object(track, "track")?;
-        if let Some(sends) = track.get_mut("sends").filter(|value| !value.is_null()) {
-            let sends = sends
-                .as_array_mut()
-                .ok_or(SessionError::MalformedField("sends"))?;
-            let mut moved = [const { Value::Null }; RETURNS];
-            for (old, new) in remap.iter().enumerate() {
-                if let Some(new) = *new {
-                    moved[new] = sends.get(old).cloned().unwrap_or(json!(0));
+        for (key, default) in [("sends", json!(0)), ("sendPre", json!(false))] {
+            if let Some(slots) = track.get_mut(key).filter(|value| !value.is_null()) {
+                let slots = slots
+                    .as_array_mut()
+                    .ok_or(SessionError::MalformedField(key))?;
+                let mut moved = vec![default.clone(); slots.len().max(count).min(RETURNS)];
+                for (old, new) in remap.iter().enumerate() {
+                    if let (Some(new), Some(value)) = (*new, slots.get(old)) {
+                        moved[new] = value.clone();
+                    }
                 }
-            }
-            let new_len = sends.len().max(count);
-            sends.resize(new_len, json!(0));
-            for i in 0..sends.len().min(RETURNS) {
-                sends[i] = std::mem::replace(&mut moved[i], json!(0));
-                if sends[i].is_null() {
-                    sends[i] = json!(0);
-                }
+                slots.splice(..slots.len().min(RETURNS), moved);
             }
         }
         if let Some(automation) = track.get_mut("automation").filter(|value| !value.is_null()) {
@@ -237,4 +233,313 @@ pub(crate) fn remove_return(
         }
     }
     Ok(())
+}
+
+pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
+    use Command::*;
+    match command {
+        SetTrackOutput { track, output } => {
+            let index = match output {
+                TrackOutput::Default => None,
+                TrackOutput::Disconnected => Some(-1),
+                TrackOutput::Master => Some(-2),
+                TrackOutput::Track { track: destination } => {
+                    Some(edit.track_index(*destination)? as i64)
+                }
+            };
+            let node = object(edit.track_mut(*track)?, "track")?;
+            if let Some(index) = index {
+                node.insert("mainOutput".into(), json!(index));
+            } else if !node.get("mainOutput").is_none_or(Value::is_null) {
+                node.remove("mainOutput");
+            }
+            edit.validate_audio_routes = true;
+        }
+        SetTrackGroup { track, group } => {
+            let group = group
+                .map(|group| {
+                    let index = edit.track_index(group)?;
+                    if edit.manifest["tracks"][index]["type"].as_u64() != Some(3) {
+                        return Err(SessionError::InvalidEdit("parent must be a group"));
+                    }
+                    Ok(index as i64)
+                })
+                .transpose()?
+                .unwrap_or(-1);
+            let node = edit.track_mut(*track)?;
+            if group >= 0 && node["type"].as_u64() == Some(2) {
+                return Err(SessionError::InvalidEdit(
+                    "return track cannot belong to a group",
+                ));
+            }
+            if node["groupId"].as_i64().unwrap_or(-1) != group {
+                object(node, "track")?.insert("groupId".into(), json!(group));
+            }
+            edit.validate_audio_routes = true;
+        }
+        SetTrackMidiSources { track, sources } => {
+            let mut indexes = Vec::with_capacity(sources.len());
+            for source in sources {
+                let index = edit.track_index(*source)?;
+                if indexes.contains(&index) {
+                    return Err(SessionError::InvalidEdit(
+                        "internal MIDI sources must be distinct",
+                    ));
+                }
+                indexes.push(index);
+            }
+            let node = edit.track_mut(*track)?;
+            if node["type"].as_u64() != Some(1) {
+                return Err(SessionError::InvalidEdit(
+                    "internal MIDI input requires an instrument track",
+                ));
+            }
+            if midi_sources(node)?.ne(indexes.iter().copied()) {
+                let node = object(node, "track")?;
+                node.insert("midiFromTracks".into(), json!(indexes));
+                node.insert(
+                    "midiFrom".into(),
+                    indexes.first().map_or(json!(-1), |index| json!(index)),
+                );
+            }
+            edit.validate_midi_routes = true;
+        }
+        SetTrackRecordInput { track, input } => {
+            let source = match input {
+                RecordInput::Hardware { first, width } => {
+                    if *first == 0
+                        || !matches!(*width, 1 | 2)
+                        || first.checked_add(u16::from(*width) - 1).is_none()
+                    {
+                        return Err(SessionError::InvalidEdit(
+                            "invalid hardware input channel or width",
+                        ));
+                    }
+                    0
+                }
+                RecordInput::Master => -1,
+                RecordInput::Track { track: source } => {
+                    if source == track {
+                        return Err(SessionError::InvalidEdit(
+                            "recording input cannot route to itself",
+                        ));
+                    }
+                    edit.track_index(*source)? as i64 + 2
+                }
+            };
+            let node = edit.track_mut(*track)?;
+            if node["type"].as_u64().unwrap_or(0) != 0 {
+                return Err(SessionError::InvalidEdit(
+                    "audio input requires audio track",
+                ));
+            }
+            if node["recordInput"].as_i64().unwrap_or(0) != source {
+                object(node, "track")?.insert("recordInput".into(), json!(source));
+            }
+            if let RecordInput::Hardware { first, width } = input {
+                let node = object(node, "track")?;
+                node.insert("inputFirst".into(), json!(first));
+                node.insert("inputWidth".into(), json!(width));
+                let legacy = match (*first, *width) {
+                    (1, 2) => Some(0),
+                    (1, 1) => Some(1),
+                    (2, 1) => Some(2),
+                    _ => None,
+                };
+                if let Some(legacy) = legacy {
+                    node.insert("inputChannels".into(), json!(legacy));
+                } else {
+                    node.remove("inputChannels");
+                }
+            }
+        }
+        SetSend { track, bus, value } => {
+            validate_number(*value, 0., 2., "send level must be between 0 and 2")?;
+            check_bus(edit, *bus)?;
+            set_slot(
+                edit.track_mut(*track)?,
+                "sends",
+                *bus,
+                json!(value),
+                json!(0),
+            )?;
+            edit.validate_audio_routes = true;
+        }
+        SetSendPre { track, bus, value } => {
+            check_bus(edit, *bus)?;
+            set_slot(
+                edit.track_mut(*track)?,
+                "sendPre",
+                *bus,
+                json!(value),
+                json!(false),
+            )?;
+        }
+        SetCue { track, value } => set_bool(edit.track_mut(*track)?, "cue", *value)?,
+        SetCueVolume { value } => {
+            validate_number(*value, 0., 2., "cue volume must be between 0 and 2")?;
+            let node = object(&mut edit.manifest, "project")?
+                .entry("mixer")
+                .or_insert_with(|| json!({}));
+            if node.is_null() {
+                *node = json!({});
+            }
+            set_number(node, "cueVolume", *value, 1.)?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+pub(crate) fn check_bus(edit: &Candidate<'_>, bus: u8) -> Result<(), SessionError> {
+    let count = items(&edit.manifest["tracks"])
+        .iter()
+        .filter(|track| track["type"].as_u64() == Some(2))
+        .count();
+    if usize::from(bus) >= RETURNS.min(count) {
+        return Err(SessionError::InvalidEdit(
+            "no return track for this send bus",
+        ));
+    }
+    Ok(())
+}
+
+fn set_slot(
+    node: &mut Value,
+    key: &'static str,
+    index: u8,
+    value: Value,
+    default: Value,
+) -> Result<(), SessionError> {
+    let index = usize::from(index);
+    let current = items(&node[key]).get(index).unwrap_or(&default);
+    let equal = current == &value
+        || current
+            .as_f64()
+            .zip(value.as_f64())
+            .is_some_and(|(current, new)| current == new);
+    if !equal {
+        let array = list(node, key)?;
+        if array.len() <= index {
+            array.resize(index + 1, default);
+        }
+        array[index] = value;
+    }
+    Ok(())
+}
+
+fn midi_sources(node: &Value) -> Result<impl Iterator<Item = usize> + '_, SessionError> {
+    let sources = if node["midiFromTracks"].is_null() {
+        node["midiFrom"]
+            .as_u64()
+            .into_iter()
+            .map(|source| source as usize)
+            .collect::<Vec<_>>()
+    } else {
+        let values = node["midiFromTracks"]
+            .as_array()
+            .ok_or(SessionError::MalformedField("midiFromTracks"))?;
+        values
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|source| usize::try_from(source).ok())
+                    .ok_or(SessionError::MalformedField("midiFromTracks"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(sources.into_iter())
+}
+
+pub(crate) fn validate_midi(manifest: &Value) -> Result<(), SessionError> {
+    let tracks = items(&manifest["tracks"]);
+    let edges = tracks
+        .iter()
+        .map(|node| Ok::<_, SessionError>(midi_sources(node)?.collect::<Vec<_>>()))
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_dag(&edges, "internal MIDI routing has a cycle or missing track")
+}
+
+pub(crate) fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
+    let tracks = items(&manifest["tracks"]);
+    let returns = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node["type"].as_u64() == Some(2))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut main = Vec::with_capacity(tracks.len());
+    let mut groups = Vec::with_capacity(tracks.len());
+    for node in tracks {
+        let group = node["groupId"].as_u64().map(|index| index as usize);
+        groups.push(group.into_iter().collect());
+        let destination = if node["mainOutput"].is_null() {
+            group
+        } else {
+            node["mainOutput"].as_u64().map(|index| index as usize)
+        };
+        let mut edges: Vec<_> = destination.into_iter().collect();
+        for (bus, &index) in returns.iter().take(RETURNS).enumerate() {
+            let custom_gain = items(&node["sends"])
+                .get(bus)
+                .and_then(Value::as_f64)
+                .is_some_and(|level| level != 0.);
+            let automated = items(&node["automation"]).iter().any(|lane| {
+                lane["target"].as_u64() == Some(SEND_AUTOMATION)
+                    && lane["deviceIndex"].as_u64() == Some(bus as u64)
+                    && items(&lane["points"])
+                        .iter()
+                        .any(|point| point["value"].as_f64().is_some_and(|gain| gain != 0.))
+            });
+            if custom_gain || automated {
+                edges.push(index);
+            }
+        }
+        main.push(edges);
+    }
+    for (target, node) in tracks.iter().enumerate() {
+        for device in items(&node["devices"]) {
+            if let Some(source) = device["sidechainSource"]
+                .as_u64()
+                .map(|index| index as usize)
+            {
+                main.get_mut(source)
+                    .ok_or(SessionError::InvalidEdit("missing sidechain track"))?
+                    .push(target);
+            }
+        }
+    }
+    validate_dag(&groups, "group membership has a cycle or missing track")?;
+    validate_dag(&main, "audio routing has a cycle or missing track")
+}
+
+fn validate_dag(edges: &[Vec<usize>], message: &'static str) -> Result<(), SessionError> {
+    let mut inbound = vec![0_usize; edges.len()];
+    for &destination in edges.iter().flatten() {
+        *inbound
+            .get_mut(destination)
+            .ok_or(SessionError::InvalidEdit(message))? += 1;
+    }
+    let mut ready: Vec<_> = inbound
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n == 0)
+        .map(|(i, _)| i)
+        .collect();
+    let mut processed = 0;
+    while let Some(source) = ready.pop() {
+        processed += 1;
+        for &destination in &edges[source] {
+            inbound[destination] -= 1;
+            if inbound[destination] == 0 {
+                ready.push(destination);
+            }
+        }
+    }
+    if processed == edges.len() {
+        Ok(())
+    } else {
+        Err(SessionError::InvalidEdit(message))
+    }
 }

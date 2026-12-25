@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Adapted from GrainSynth.cpp and GrainSynth.h at ea4778c2d0b1048340542d955fdaec28642636e7.
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use ndms_media::Audio;
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+
+use crate::dsp::{
+    Adsr, Envelope, FilterCoefficients, FilterState, Stage, exp_map, pitch_ratio, rate,
+    sin_phase_fast, steps, velocity, voice_slot, xorshift32,
+};
+use crate::{
+    InstrumentError, Parameter, Registration, VoiceEngine, decode_params, normalized, optional,
+};
+
+pub(crate) const REGISTRATION: Registration = Registration {
+    category: "instrument",
+    kind: 10,
+    slug: "grain",
+    parameters: &PARAMETERS,
+};
+
+const PARAMETERS: [Parameter; 23] = [
+    Parameter {
+        id: "position",
+        default: 0.3,
+        units: "fraction",
+    },
+    Parameter {
+        id: "scan",
+        default: 0.5,
+        units: "rate",
+    },
+    Parameter {
+        id: "spray",
+        default: 0.15,
+        units: "fraction",
+    },
+    Parameter {
+        id: "grainsize",
+        default: 0.42,
+        units: "seconds",
+    },
+    Parameter {
+        id: "density",
+        default: 0.6,
+        units: "overlap",
+    },
+    Parameter {
+        id: "coarse",
+        default: 0.5,
+        units: "semitones",
+    },
+    Parameter {
+        id: "fine",
+        default: 0.5,
+        units: "semitones",
+    },
+    Parameter {
+        id: "spread",
+        default: 0.4,
+        units: "fraction",
+    },
+    Parameter {
+        id: "posrand",
+        default: 0.12,
+        units: "fraction",
+    },
+    Parameter {
+        id: "pitchrand",
+        default: 0.0,
+        units: "semitones",
+    },
+    Parameter {
+        id: "panrand",
+        default: 0.3,
+        units: "fraction",
+    },
+    Parameter {
+        id: "scanmode",
+        default: 0.5,
+        units: "enum",
+    },
+    Parameter {
+        id: "filtype",
+        default: 0.0,
+        units: "enum",
+    },
+    Parameter {
+        id: "filfreq",
+        default: 0.9,
+        units: "Hz",
+    },
+    Parameter {
+        id: "filreso",
+        default: 0.1,
+        units: "fraction",
+    },
+    Parameter {
+        id: "attack",
+        default: 0.06,
+        units: "seconds",
+    },
+    Parameter {
+        id: "decay",
+        default: 0.3,
+        units: "seconds",
+    },
+    Parameter {
+        id: "sustain",
+        default: 0.85,
+        units: "gain",
+    },
+    Parameter {
+        id: "release",
+        default: 0.4,
+        units: "seconds",
+    },
+    Parameter {
+        id: "volume",
+        default: 0.8,
+        units: "gain",
+    },
+    Parameter {
+        id: "pan",
+        default: 0.5,
+        units: "pan",
+    },
+    Parameter {
+        id: "grainshape",
+        default: 0.0,
+        units: "enum",
+    },
+    Parameter {
+        id: "drywet",
+        default: 1.0,
+        units: "fraction",
+    },
+];
+
+const SEED: u32 = 0x1234567;
+
+#[derive(Clone, Copy, Default)]
+struct CloudGrain {
+    active: bool,
+    position: f64,
+    age: f64,
+    rate: f64,
+    pan: [f32; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    pitch: u8,
+    velocity: f32,
+    sequence: u64,
+    env: Envelope,
+    base: f64,
+    scan_offset: f64,
+    dry_position: f64,
+    semitones: f64,
+    dry_rate: f64,
+    clock: f64,
+    filter: [FilterState; 2],
+    grains: [CloudGrain; 12],
+}
+
+pub(crate) struct Grain {
+    audio: Audio,
+    root: i32,
+    position: f64,
+    scan_mode: usize,
+    scan_rate: f64,
+    spray: f64,
+    duration: f64,
+    interval: f64,
+    semitones: f64,
+    random_pitch: f64,
+    random_pan: f64,
+    source_ratio: f64,
+    dry_end: f64,
+    dry_fade: f64,
+    env: Adsr,
+    filter: FilterCoefficients,
+    filter_mode: usize,
+    grain_shape: usize,
+    dry: bool,
+    wet: bool,
+    dry_gain: f32,
+    wet_gain: f32,
+    volume: f64,
+    pan: [f64; 2],
+    voices: [Voice; 8],
+    pedal_channels: u16,
+    pedal_keys: [bool; 128],
+    sequence: u64,
+    rng: u32,
+}
+
+impl Grain {
+    pub(crate) fn prepare(
+        doc: &ProjectDocument,
+        instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        let sampler = &instrument["sampler"];
+        if !sampler.is_null() && !sampler.is_object() {
+            return Err(InstrumentError::Invalid("grain sampler data"));
+        }
+        let mut params = PARAMETERS.map(|parameter| parameter.default);
+        if let Some(state) = state {
+            decode_params(state, &mut params, true)?;
+        }
+        if let Some(values) = optional(sampler, "params", Value::as_array)? {
+            if values.len() > params.len() {
+                return Err(InstrumentError::Unsupported("grain parameter count"));
+            }
+            for (parameter, value) in params.iter_mut().zip(values) {
+                *parameter = normalized(
+                    value
+                        .as_f64()
+                        .ok_or(InstrumentError::Invalid("grain parameter"))?,
+                )?;
+            }
+        }
+        let root = optional(sampler, "rootNote", Value::as_i64)?
+            .unwrap_or(60)
+            .clamp(0, 127) as i32;
+        let audio =
+            match optional(sampler, "sample", Value::as_str)?.filter(|path| !path.is_empty()) {
+                Some(path) => Audio::read(&doc.resolve_sample(path)?)?,
+                None => default_sample(sample_rate)?,
+            };
+        if audio.frames.is_empty() {
+            return Err(InstrumentError::Invalid("grain sample is empty"));
+        }
+        let [
+            position,
+            scan,
+            spray,
+            size,
+            density,
+            coarse,
+            fine,
+            spread,
+            pos_rand,
+            pitch_rand,
+            pan_rand,
+            scan_mode,
+            filter_type,
+            filter_freq,
+            filter_res,
+            attack,
+            decay,
+            sustain,
+            release,
+            volume,
+            pan,
+            grain_shape,
+            wet,
+        ] = params;
+        let sr = f64::from(sample_rate);
+        let source_ratio = f64::from(audio.sample_rate) / sr;
+        let length = audio.frames.len() as f64;
+        let duration = (exp_map(size, 0.004, 0.4) * sr).max(64.0);
+        let overlap = 1.0 + f64::from(density) * 7.0;
+        let theta = f64::from(pan) * FRAC_PI_2;
+        Ok(Self {
+            audio,
+            root,
+            position: f64::from(position),
+            scan_mode: steps(scan_mode, 2.0),
+            scan_rate: (f64::from(scan) - 0.5) * 8.0 * source_ratio,
+            spray: (f64::from(spray) + f64::from(pos_rand)) * 0.25 * length,
+            duration,
+            interval: (duration / overlap).max(16.0),
+            semitones: (f64::from(coarse) - 0.5) * 48.0 + (f64::from(fine) - 0.5) * 2.0,
+            random_pitch: f64::from(pitch_rand) * 12.0,
+            random_pan: (f64::from(spread) + f64::from(pan_rand)) * 0.5,
+            source_ratio,
+            dry_end: (length - 1.0).max(1.0),
+            dry_fade: (0.004 * source_ratio * sr).max(1.0),
+            env: Adsr {
+                attack: rate(attack, 0.001, 3.0, sr),
+                decay: rate(decay, 0.002, 4.0, sr),
+                sustain,
+                release: rate(release, 0.003, 6.0, sr),
+                bends: [0.0; 3],
+            },
+            filter: FilterCoefficients::new(
+                exp_map(filter_freq, 60.0, 18000.0),
+                sr,
+                2.0 - 1.9 * f64::from(filter_res),
+            ),
+            filter_mode: steps(filter_type, 2.0) + 1,
+            grain_shape: steps(grain_shape, 3.0),
+            dry: f64::from(wet) < 1.0 - 1e-4,
+            wet: f64::from(wet) > 1e-4,
+            dry_gain: ((1.0 - f64::from(wet)) * 0.5) as f32,
+            wet_gain: (1.0 / overlap.sqrt()) as f32 * wet,
+            volume: f64::from(volume),
+            pan: [theta.cos(), theta.sin()],
+            voices: [Voice::default(); 8],
+            pedal_channels: 0,
+            pedal_keys: [false; 128],
+            sequence: 0,
+            rng: SEED,
+        })
+    }
+
+    fn note_on(&mut self, pitch: u8, value: u8) {
+        let slot = voice_slot(&self.voices, |voice| voice.env);
+        let pos = if self.scan_mode == 2 {
+            (self.position + (f64::from(pitch) - 60.0) / 36.0).clamp(0.0, 1.0)
+        } else {
+            self.position
+        };
+        let base = pos * self.audio.frames.len() as f64;
+        let semitones = if self.scan_mode == 2 {
+            self.semitones
+        } else {
+            f64::from(i32::from(pitch) - self.root) + self.semitones
+        };
+        self.sequence = self.sequence.wrapping_add(1);
+        let mut voice = Voice {
+            pitch,
+            velocity: velocity(value),
+            sequence: self.sequence,
+            base,
+            dry_position: base,
+            semitones,
+            dry_rate: pitch_ratio(semitones) * self.source_ratio,
+            ..Voice::default()
+        };
+        voice.env.start();
+        self.voices[slot] = voice;
+    }
+
+    fn note_off(&mut self, pitch: u8) {
+        if let Some(voice) = self
+            .voices
+            .iter_mut()
+            .filter(|voice| voice.pitch == pitch && voice.env.playing())
+            .min_by_key(|voice| voice.sequence)
+        {
+            voice.env.release();
+        }
+    }
+}
+
+impl VoiceEngine for Grain {
+    fn event(&mut self, event: &MidiEvent) {
+        match event.kind {
+            MidiEventKind::NoteOn {
+                pitch, velocity: 0, ..
+            }
+            | MidiEventKind::NoteOff { pitch, .. }
+                if pitch < 128 =>
+            {
+                if self.pedal_channels != 0 {
+                    self.pedal_keys[usize::from(pitch)] = true;
+                } else {
+                    self.note_off(pitch);
+                }
+            }
+            MidiEventKind::NoteOn {
+                pitch, velocity, ..
+            } if pitch < 128 => {
+                if std::mem::take(&mut self.pedal_keys[usize::from(pitch)]) {
+                    self.note_off(pitch);
+                }
+                self.note_on(pitch, velocity);
+            }
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            } => {
+                let channel = 1 << event.channel.min(15);
+                if value >= 64 {
+                    self.pedal_channels |= channel;
+                } else {
+                    self.pedal_channels &= !channel;
+                    if self.pedal_channels == 0 {
+                        for pitch in 0..128 {
+                            if std::mem::take(&mut self.pedal_keys[pitch]) {
+                                self.note_off(pitch as u8);
+                            }
+                        }
+                    }
+                }
+            }
+            MidiEventKind::AllNotesOff
+            | MidiEventKind::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => {
+                self.voices.fill(Voice::default());
+                self.pedal_channels = 0;
+                self.pedal_keys.fill(false);
+            }
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, output: &mut [[f32; 2]]) {
+        let length = self.audio.frames.len() as f64;
+        if self
+            .voices
+            .iter()
+            .all(|voice| voice.env.stage == Stage::Off)
+        {
+            return;
+        }
+        for frame in output {
+            let mut mix = [0.0_f32; 2];
+            for voice in &mut self.voices {
+                voice.env.tick(&self.env);
+                if voice.env.stage == Stage::Off {
+                    continue;
+                }
+                if self.scan_mode == 0 {
+                    voice.scan_offset = (voice.scan_offset + self.scan_rate).rem_euclid(length);
+                }
+                let read_position = (voice.base + voice.scan_offset).rem_euclid(length);
+                let mut dry = [0.0; 2];
+                if self.dry {
+                    let fade = (voice.dry_position / self.dry_fade)
+                        .min((self.dry_end - voice.dry_position) / self.dry_fade)
+                        .min(1.0) as f32;
+                    dry = linear_sample(&self.audio, voice.dry_position, true)
+                        .map(|sample| sample * fade);
+                    voice.dry_position += voice.dry_rate;
+                    if voice.dry_position >= self.dry_end {
+                        voice.dry_position %= self.dry_end;
+                    }
+                }
+                voice.clock += 1.0;
+                if self.wet && voice.clock >= self.interval {
+                    voice.clock -= self.interval;
+                    if let Some(grain) = voice.grains.iter_mut().find(|grain| !grain.active) {
+                        let position = read_position
+                            + self.spray * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0);
+                        let semitones = voice.semitones
+                            + self.random_pitch
+                                * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0);
+                        let pan = (0.5
+                            + self.random_pan * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0))
+                            .clamp(0.0, 1.0)
+                            * FRAC_PI_2;
+                        *grain = CloudGrain {
+                            active: true,
+                            position: position.clamp(0.0, (length - 2.0).max(0.0)),
+                            age: 0.0,
+                            rate: pitch_ratio(semitones) * self.source_ratio,
+                            pan: [pan.cos() as f32, pan.sin() as f32],
+                        };
+                    }
+                }
+                let mut cloud = [0.0; 2];
+                for grain in voice.grains.iter_mut().filter(|grain| grain.active) {
+                    let position = grain.position + grain.age * grain.rate;
+                    if position >= length - 1.0 {
+                        grain.active = false;
+                        continue;
+                    }
+                    let window = grain_window(self.grain_shape, grain.age / self.duration);
+                    let sample = linear_sample(&self.audio, position, false);
+                    for channel in 0..2 {
+                        cloud[channel] += sample[channel] * window * grain.pan[channel];
+                    }
+                    grain.age += 1.0;
+                    grain.active = grain.age < self.duration;
+                }
+                if !self.wet {
+                    voice.clock = voice.clock.min(self.interval);
+                }
+                let gain = voice.env.level * voice.velocity;
+                for channel in 0..2 {
+                    let sample = cloud[channel] * self.wet_gain + dry[channel] * self.dry_gain;
+                    mix[channel] += self.filter.tick(
+                        &mut voice.filter[channel],
+                        f64::from(sample),
+                        self.filter_mode,
+                    ) as f32
+                        * gain;
+                }
+            }
+            for channel in 0..2 {
+                frame[channel] +=
+                    (f64::from(mix[channel]) * self.pan[channel] * self.volume * 2.4) as f32;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.voices.fill(Voice::default());
+        self.pedal_channels = 0;
+        self.pedal_keys.fill(false);
+        self.sequence = 0;
+        self.rng = SEED;
+    }
+
+    fn tail_frames(&self) -> u64 {
+        self.env.tail_frames()
+    }
+}
+
+fn linear_sample(audio: &Audio, position: f64, clamp_next: bool) -> [f32; 2] {
+    let i = position as usize;
+    let fraction = (position - i as f64) as f32;
+    let a = audio.frames.get(i).copied().unwrap_or_default();
+    let b = if clamp_next {
+        audio.frames[(i + 1).min(audio.frames.len() - 1)]
+    } else {
+        audio.frames[i + 1]
+    };
+    std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * fraction)
+}
+
+fn grain_window(shape: usize, phase: f64) -> f32 {
+    match shape {
+        1 => (-((phase - 0.5) * 4.0).powi(2)).exp() as f32,
+        2 if phase < 0.25 => 0.5 - 0.5 * sin_phase_fast((phase * 2.0) as f32 + 0.25),
+        2 if phase > 0.75 => 0.5 - 0.5 * sin_phase_fast(((1.0 - phase) * 2.0) as f32 + 0.25),
+        2 => 1.0,
+        3 => (1.0 - (phase * 2.0 - 1.0).abs()) as f32,
+        _ => 0.5 - 0.5 * sin_phase_fast(phase as f32 + 0.25),
+    }
+}
+
+fn default_sample(sample_rate: u32) -> Result<Audio, InstrumentError> {
+    if !(1..=768_000).contains(&sample_rate) {
+        return Err(InstrumentError::Invalid("grain sample rate"));
+    }
+    let sr = f64::from(sample_rate);
+    let frames = (0..(1.6 * sr) as usize)
+        .map(|frame| {
+            let time = frame as f64 / sr;
+            let mut sample = 0.0;
+            for harmonic in 1..=6 {
+                let k = f64::from(harmonic);
+                let detune = 1.0 + 0.002 * (TAU * 0.3 * time * k).sin();
+                sample += (TAU * 110.0 * k * detune * time).sin() / k;
+            }
+            let env = if time < 0.05 {
+                0.5 - 0.5 * (2.0 * PI * (frame as f64 / (0.05 * sr))).cos()
+            } else {
+                1.0
+            };
+            [(sample * 0.16 * env) as f32; 2]
+        })
+        .collect();
+    Ok(Audio {
+        sample_rate,
+        frames,
+    })
+}

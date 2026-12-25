@@ -1,0 +1,19 @@
+[package]
+name = "ndms-racks"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+ndms-effects = { path = "../effects" }
+ndms-instruments = { path = "../instruments" }
+ndms-media = { path = "../media" }
+ndms-midi = { path = "../midi" }
+ndms-midi-effects = { path = "../midi-effects" }
+ndms-project = { path = "../project" }
+ndms-transport = { path = "../transport" }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

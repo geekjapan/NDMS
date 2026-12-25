@@ -1,0 +1,1048 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Adapted from Mosaic.cpp and Mosaic.h at ea4778c2d0b1048340542d955fdaec28642636e7.
+
+mod program;
+mod soundfont;
+
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+
+use crate::dsp::{
+    Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, exp_map,
+    expression_coeff, pitch_ratio, rate, steps, velocity, wheel,
+};
+use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
+
+use self::program::{LoopMode, Program};
+
+pub(crate) const REGISTRATION: Registration = Registration {
+    category: "instrument",
+    kind: 17,
+    slug: "mosaic",
+    parameters: &PARAMETERS,
+};
+
+const PARAMETERS: [Parameter; 34] = [
+    Parameter {
+        id: "volume",
+        default: 1.0,
+        units: "gain",
+    },
+    Parameter {
+        id: "pan",
+        default: 0.5,
+        units: "pan",
+    },
+    Parameter {
+        id: "transpose",
+        default: 0.5,
+        units: "semitones",
+    },
+    Parameter {
+        id: "detune",
+        default: 0.5,
+        units: "semitones",
+    },
+    Parameter {
+        id: "attack",
+        default: 0.0,
+        units: "seconds",
+    },
+    Parameter {
+        id: "decay",
+        default: 0.3,
+        units: "seconds",
+    },
+    Parameter {
+        id: "sustain",
+        default: 1.0,
+        units: "gain",
+    },
+    Parameter {
+        id: "release",
+        default: 0.3,
+        units: "seconds",
+    },
+    Parameter {
+        id: "filtertype",
+        default: 0.0,
+        units: "enum",
+    },
+    Parameter {
+        id: "cutoff",
+        default: 1.0,
+        units: "Hz",
+    },
+    Parameter {
+        id: "resonance",
+        default: 0.0,
+        units: "fraction",
+    },
+    Parameter {
+        id: "voicemode",
+        default: 0.0,
+        units: "enum",
+    },
+    Parameter {
+        id: "keytrack",
+        default: 0.0,
+        units: "fraction",
+    },
+    Parameter {
+        id: "velamount",
+        default: 0.7,
+        units: "fraction",
+    },
+    Parameter {
+        id: "glide",
+        default: 0.0,
+        units: "seconds",
+    },
+    Parameter {
+        id: "pitchtrack",
+        default: 1.0,
+        units: "fraction",
+    },
+    Parameter {
+        id: "envcutoff",
+        default: 0.0,
+        units: "toggle",
+    },
+    Parameter {
+        id: "envamount",
+        default: 0.75,
+        units: "octaves",
+    },
+    Parameter {
+        id: "output",
+        default: 0.79,
+        units: "gain",
+    },
+    Parameter {
+        id: "polyphony",
+        default: 2.0 / 3.0,
+        units: "voices",
+    },
+    Parameter {
+        id: "perkey",
+        default: 1.0 / 3.0,
+        units: "voices",
+    },
+    Parameter {
+        id: "oldfade",
+        default: 0.565_412,
+        units: "seconds",
+    },
+    Parameter {
+        id: "relon",
+        default: 1.0,
+        units: "toggle",
+    },
+    Parameter {
+        id: "relvol",
+        default: 27.0 / 42.0,
+        units: "dB",
+    },
+    Parameter {
+        id: "rellen",
+        default: 0.25,
+        units: "dB",
+    },
+    Parameter {
+        id: "velcurve",
+        default: 0.5,
+        units: "curve",
+    },
+    Parameter {
+        id: "pedal",
+        default: 1.0,
+        units: "toggle",
+    },
+    Parameter {
+        id: "bendrange",
+        default: 2.0 / 24.0,
+        units: "semitones",
+    },
+    Parameter {
+        id: "mpepressure",
+        default: 0.5,
+        units: "fraction",
+    },
+    Parameter {
+        id: "mpeslide",
+        default: 0.5,
+        units: "fraction",
+    },
+    Parameter {
+        id: "view",
+        default: 0.0,
+        units: "enum",
+    },
+    Parameter {
+        id: "dcurve",
+        default: 0.5,
+        units: "curve",
+    },
+    Parameter {
+        id: "rcurve",
+        default: 0.5,
+        units: "curve",
+    },
+    Parameter {
+        id: "envexp",
+        default: 0.0,
+        units: "toggle",
+    },
+];
+
+const POOL: usize = 160;
+const GROUPS: usize = 512;
+const CONTROL_FRAMES: usize = 16;
+const SEED: u32 = 0x2545f491;
+
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    active: bool,
+    held: bool,
+    sustained: bool,
+    release_zone: bool,
+    pitch: u8,
+    root: i32,
+    zone: usize,
+    strike: u64,
+    age: u64,
+    position: f64,
+    note: f64,
+    tune: f64,
+    end: f64,
+    loop_mode: LoopMode,
+    loop_start: f64,
+    loop_end: f64,
+    crossfade: f64,
+    direction: f64,
+    level: f32,
+    pan: [f32; 2],
+    peak: f32,
+    kill: usize,
+    kill_len: usize,
+    filter: [FilterState; 2],
+    env: Envelope,
+    expression: Expression,
+}
+
+impl Voice {
+    fn fade(&mut self, frames: usize) {
+        if self.kill == 0 {
+            self.kill = frames;
+            self.kill_len = frames;
+            self.held = false;
+            self.sustained = false;
+        }
+    }
+
+    fn rank(self) -> usize {
+        if self.held {
+            2
+        } else {
+            usize::from(self.sustained)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Note {
+    pressed: bool,
+    pedal: bool,
+    at: u64,
+    velocity: f32,
+}
+
+struct Settings {
+    sample_rate: f64,
+    envelope: Adsr,
+    volume: f32,
+    pan: f64,
+    pitch_shift: f64,
+    pitch_track: f64,
+    glide: f64,
+    voice_mode: usize,
+    polyphony: usize,
+    per_key: usize,
+    old_fade: usize,
+    release_enabled: bool,
+    release_volume: f64,
+    release_length: f64,
+    vel_amount: f64,
+    vel_exponent: f64,
+    pedal: bool,
+    bend_range: f32,
+    pressure: f32,
+    slide: f64,
+    cutoff: f64,
+    filter_type: usize,
+    filter_key_track: f64,
+    filter_env: f64,
+    filter_k: f64,
+}
+
+impl Settings {
+    fn new(params: [f32; PARAMETERS.len()], sample_rate: u32) -> Self {
+        let [
+            volume,
+            pan,
+            transpose,
+            detune,
+            attack,
+            decay,
+            sustain,
+            release,
+            filter_type,
+            cutoff,
+            resonance,
+            voice_mode,
+            key_track,
+            vel_amount,
+            glide,
+            pitch_track,
+            env_cutoff,
+            env_amount,
+            output,
+            polyphony,
+            per_key,
+            old_fade,
+            rel_on,
+            rel_vol,
+            rel_len,
+            vel_curve,
+            pedal,
+            bend_range,
+            pressure,
+            slide,
+            _view,
+            dcurve,
+            rcurve,
+            env_exp,
+        ] = params;
+        let sr = f64::from(sample_rate);
+        let exp = if env_exp >= 0.5 { 0.6 } else { 0.0 };
+        let glide_sec = exp_map(glide, 0.001, 2.0);
+        Self {
+            sample_rate: sr,
+            envelope: Adsr {
+                attack: rate(attack, 0.0005, 4.0, sr),
+                decay: rate(decay, 0.002, 6.0, sr),
+                sustain,
+                release: rate(release, 0.002, 6.0, sr),
+                bends: [
+                    exp,
+                    ((dcurve - 0.5) * 2.0 + exp).clamp(-1.0, 1.0),
+                    ((rcurve - 0.5) * 2.0 + exp).clamp(-1.0, 1.0),
+                ],
+            },
+            volume: volume * output,
+            pan: f64::from(pan) * 2.0 - 1.0,
+            pitch_shift: (f64::from(transpose) - 0.5) * 48.0 + (f64::from(detune) - 0.5),
+            pitch_track: f64::from(pitch_track),
+            glide: if glide <= 0.001 {
+                1.0
+            } else {
+                1.0 - (-(CONTROL_FRAMES as f64) / (glide_sec * sr)).exp()
+            },
+            voice_mode: steps(voice_mode, 2.0),
+            polyphony: [16, 32, 64, 128][steps(polyphony, 3.0)],
+            per_key: 1 + steps(per_key, 3.0),
+            old_fade: (exp_map(old_fade, 0.001, 0.2) * sr).max(1.0) as usize,
+            release_enabled: rel_on >= 0.5,
+            release_volume: -36.0 + f64::from(rel_vol) * 42.0,
+            release_length: -24.0 * f64::from(rel_len),
+            vel_amount: f64::from(vel_amount),
+            vel_exponent: 4.0_f64.powf(f64::from((vel_curve - 0.5) * 2.0)),
+            pedal: pedal >= 0.5,
+            bend_range: (bend_range * 24.0).round(),
+            pressure,
+            slide: (f64::from(slide) - 0.5) * 8.0,
+            cutoff: exp_map(cutoff, 20.0, 20000.0),
+            filter_type: steps(filter_type, 3.0),
+            filter_key_track: f64::from(key_track),
+            filter_env: if env_cutoff > 0.5 {
+                (f64::from(env_amount) - 0.5) * 12.0
+            } else {
+                0.0
+            },
+            filter_k: 2.0 - 1.9 * f64::from(resonance),
+        }
+    }
+}
+
+pub(crate) struct Mosaic {
+    program: Program,
+    settings: Settings,
+    voices: [Voice; POOL],
+    notes: [Note; 128],
+    held: Held<16>,
+    last_pitch: Option<u8>,
+    clock: u64,
+    strikes: u64,
+    serial: u64,
+    rng: u32,
+    rr_step: [usize; GROUPS],
+    global_expression: [f32; 3],
+    cc64: bool,
+    pedal_down: bool,
+    tail: u64,
+}
+
+impl Mosaic {
+    pub(crate) fn prepare(
+        doc: &ProjectDocument,
+        _: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        let mut params = PARAMETERS.map(|parameter| parameter.default);
+        let program = if let Some(state) = state {
+            let (parameters, text) = read_state(state)?;
+            decode_params(parameters, &mut params, true)?;
+            Program::read(doc, text)?
+        } else {
+            Program::default()
+        };
+        let settings = Settings::new(params, sample_rate);
+        let mut tail = if program.zones.is_empty() {
+            0
+        } else {
+            settings.envelope.tail_frames()
+        };
+        if settings.release_enabled {
+            for zone in program.zones.iter().filter(|zone| zone.release) {
+                let sample = &program.samples[zone.file];
+                let group = program.groups[zone.group];
+                let slowest = f64::from(i32::from(zone.keys[0]) - zone.root) * settings.pitch_track
+                    + settings.pitch_shift
+                    + f64::from(zone.tune + group.tune) / 100.0
+                    - f64::from(settings.bend_range);
+                let rate =
+                    pitch_ratio(slowest) * f64::from(sample.sample_rate) / settings.sample_rate;
+                let frames = if zone.end > 0.0 {
+                    (zone
+                        .end
+                        .max(zone.start + 1.0)
+                        .min(sample.frames.len() as f64)
+                        - zone.start)
+                        .max(1.0)
+                } else {
+                    (sample.frames.len() as f64 - zone.start).max(1.0)
+                };
+                tail = tail.max((frames / rate).ceil() as u64);
+            }
+        }
+        Ok(Self {
+            program,
+            settings,
+            voices: [Voice::default(); POOL],
+            notes: [Note::default(); 128],
+            held: Held::default(),
+            last_pitch: None,
+            clock: 0,
+            strikes: 0,
+            serial: 0,
+            rng: SEED,
+            rr_step: [0; GROUPS],
+            global_expression: [0.0; 3],
+            cc64: false,
+            pedal_down: false,
+            tail,
+        })
+    }
+
+    fn note_on(&mut self, pitch: u8, velocity: f32) {
+        self.notes[pitch as usize] = Note {
+            pressed: true,
+            at: self.clock,
+            velocity,
+            pedal: self.notes[pitch as usize].pedal,
+        };
+        let from = self.last_pitch.replace(pitch).unwrap_or(pitch);
+        let glide = self.settings.glide < 1.0;
+        match self.settings.voice_mode {
+            1 => {
+                self.held.push(
+                    Key {
+                        pitch,
+                        ..Key::default()
+                    },
+                    true,
+                );
+                if glide {
+                    let mut legato = false;
+                    for voice in &mut self.voices {
+                        if voice.active && voice.held && !voice.release_zone && voice.kill == 0 {
+                            voice.pitch = pitch;
+                            legato = true;
+                        }
+                    }
+                    if legato {
+                        return;
+                    }
+                }
+                for voice in &mut self.voices {
+                    if voice.active && !voice.release_zone {
+                        voice.fade(self.settings.old_fade);
+                    }
+                }
+            }
+            2 => {
+                let frames = (self.settings.sample_rate * 0.004).max(1.0) as usize;
+                for voice in &mut self.voices {
+                    if voice.active {
+                        voice.fade(frames);
+                    }
+                }
+            }
+            _ => self.limit_per_key(pitch),
+        }
+        self.spawn(
+            pitch,
+            velocity,
+            false,
+            1.0,
+            if glide { from } else { pitch },
+        );
+    }
+
+    fn note_off(&mut self, pitch: u8) {
+        if self.settings.voice_mode == 1 {
+            let was_top = self.held.last().is_some_and(|key| key.pitch == pitch);
+            self.held.remove(Key {
+                pitch,
+                ..Key::default()
+            });
+            if was_top
+                && self.settings.glide < 1.0
+                && let Some(back) = self.held.last()
+            {
+                let mut legato = false;
+                for voice in &mut self.voices {
+                    if voice.active
+                        && voice.held
+                        && voice.pitch == pitch
+                        && voice.kill == 0
+                        && !voice.release_zone
+                    {
+                        voice.pitch = back.pitch;
+                        legato = true;
+                    }
+                }
+                if legato {
+                    self.last_pitch = Some(back.pitch);
+                    return;
+                }
+            }
+        }
+        for voice in &mut self.voices {
+            if voice.active && voice.pitch == pitch && voice.held && !voice.release_zone {
+                voice.held = false;
+                if self.pedal_down {
+                    voice.sustained = true;
+                } else {
+                    voice.env.release();
+                }
+            }
+        }
+        let note = &mut self.notes[pitch as usize];
+        if note.pressed {
+            note.pressed = false;
+            if self.pedal_down {
+                note.pedal = true;
+            } else {
+                self.release_trigger(pitch);
+            }
+        }
+    }
+
+    fn release_trigger(&mut self, pitch: u8) {
+        if !self.settings.release_enabled
+            || !self
+                .program
+                .zones
+                .iter()
+                .any(|zone| zone.release && (zone.keys[0]..=zone.keys[1]).contains(&pitch))
+        {
+            return;
+        }
+        let note = self.notes[pitch as usize];
+        let held_seconds = self.clock.saturating_sub(note.at) as f64 / self.settings.sample_rate;
+        let db = self.settings.release_volume
+            + self.settings.release_length * (held_seconds / 2.0).min(1.0);
+        self.spawn(
+            pitch,
+            note.velocity,
+            true,
+            10.0_f64.powf(db / 20.0) as f32,
+            pitch,
+        );
+    }
+
+    fn limit_per_key(&mut self, pitch: u8) {
+        let mut strikes = [0; POOL];
+        let mut count = 0;
+        for voice in &self.voices {
+            if voice.active
+                && voice.pitch == pitch
+                && voice.kill == 0
+                && !voice.release_zone
+                && !strikes[..count].contains(&voice.strike)
+            {
+                strikes[count] = voice.strike;
+                count += 1;
+            }
+        }
+        strikes[..count].sort_unstable();
+        for &strike in &strikes[..(count + 1).saturating_sub(self.settings.per_key)] {
+            for voice in &mut self.voices {
+                if voice.active && voice.strike == strike {
+                    voice.fade(self.settings.old_fade);
+                }
+            }
+        }
+    }
+
+    fn free_voice(&mut self) -> &mut Voice {
+        let mut live = 0;
+        let mut free = None;
+        let mut victim: Option<usize> = None;
+        let mut quietest = 0;
+        for (index, voice) in self.voices.iter().enumerate() {
+            if !voice.active {
+                free = free.or(Some(index));
+                continue;
+            }
+            if voice.peak < self.voices[quietest].peak {
+                quietest = index;
+            }
+            if voice.kill == 0 {
+                live += 1;
+                if victim.is_none_or(|index| {
+                    let old = &self.voices[index];
+                    if voice.rank() != old.rank() {
+                        voice.rank() < old.rank()
+                    } else if (voice.peak - old.peak).abs() > 1e-4 {
+                        voice.peak < old.peak
+                    } else {
+                        voice.age < old.age
+                    }
+                }) {
+                    victim = Some(index);
+                }
+            }
+        }
+        if live >= self.settings.polyphony
+            && let Some(victim) = victim
+        {
+            self.voices[victim].fade(self.settings.old_fade);
+        }
+        &mut self.voices[free.unwrap_or(quietest)]
+    }
+
+    fn spawn(&mut self, pitch: u8, vel: f32, release: bool, release_gain: f32, from: u8) {
+        self.strikes = self.strikes.wrapping_add(1);
+        let strike = self.strikes;
+        let vel7 = (vel * 127.0).round().clamp(0.0, 127.0) as u8;
+        let random = next_random(&mut self.rng) as f32 / 16_777_216.0;
+        let mut step = [0; GROUPS];
+        for zone in &self.program.zones {
+            if !zone.matches(pitch, vel7, release) || zone.group >= GROUPS || step[zone.group] != 0
+            {
+                continue;
+            }
+            let group = self.program.groups[zone.group];
+            let previous = self.rr_step[zone.group];
+            let mut next = if group.steps == 1 || group.round_robin == 0 {
+                previous % group.steps + 1
+            } else {
+                next_random(&mut self.rng) as usize % group.steps + 1
+            };
+            if group.round_robin == 2 && next == previous {
+                next = next % group.steps + 1;
+            }
+            self.rr_step[zone.group] = next;
+            step[zone.group] = next;
+        }
+        let velocity_gain =
+            (self.settings.vel_amount * f64::from(vel).powf(self.settings.vel_exponent) + 1.0
+                - self.settings.vel_amount) as f32;
+        for index in 0..self.program.zones.len() {
+            let zone = self.program.zones[index];
+            if !zone.matches(pitch, vel7, release) {
+                continue;
+            }
+            let group = self.program.groups[zone.group];
+            if group.steps > 1 && zone.group < GROUPS && zone.step != step[zone.group] {
+                continue;
+            }
+            if (zone.random[0] > 0.0 || zone.random[1] < 1.0)
+                && !(zone.random[0]..zone.random[1]).contains(&random)
+            {
+                continue;
+            }
+            let gain = fade_gain(pitch, zone.key_fade) * fade_gain(vel7, zone.velocity_fade);
+            if gain <= 0.0 {
+                continue;
+            }
+            if zone.exclusive != 0 {
+                for voice in &mut self.voices {
+                    let sounding = &self.program.zones[voice.zone];
+                    if voice.active && sounding.off_by == zone.exclusive {
+                        if sounding.off_normal {
+                            voice.held = false;
+                            voice.sustained = false;
+                            voice.env.release();
+                        } else {
+                            voice.fade((self.settings.sample_rate * 0.006).max(1.0) as usize);
+                        }
+                    }
+                }
+            }
+            let sample = &self.program.samples[zone.file];
+            let length = sample.frames.len() as f64;
+            let start = zone.start.clamp(0.0, length - 1.0);
+            let end = if zone.end > 0.0 {
+                zone.end.clamp(start + 1.0, length)
+            } else {
+                length
+            };
+            let loop_start = if zone.loop_start >= 0.0 {
+                zone.loop_start.clamp(start, end - 1.0)
+            } else {
+                start
+            };
+            let loop_end = if zone.loop_end > 0.0 {
+                zone.loop_end.clamp(loop_start + 1.0, end)
+            } else {
+                end
+            };
+            let crossfade = (f64::from(zone.crossfade) * f64::from(sample.sample_rate))
+                .min((loop_end - loop_start) * 0.5);
+            let level = 10.0_f64.powf(f64::from(zone.gain_db + group.gain_db) / 20.0) as f32
+                * gain
+                * velocity_gain
+                * release_gain;
+            let angle =
+                ((self.settings.pan + f64::from(zone.pan)).clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
+            let mut env = Envelope::default();
+            env.start();
+            env.level = if release { 1.0 } else { 0.0 };
+            self.serial = self.serial.wrapping_add(1);
+            let voice = Voice {
+                active: true,
+                held: !release,
+                release_zone: release,
+                pitch,
+                root: zone.root,
+                zone: index,
+                strike,
+                age: self.serial,
+                position: start,
+                note: f64::from(if release { pitch } else { from }),
+                tune: f64::from((zone.tune + group.tune) / 100.0),
+                end,
+                loop_mode: zone.loop_mode,
+                loop_start,
+                loop_end,
+                crossfade,
+                direction: 1.0,
+                level,
+                pan: [angle.cos() as f32, angle.sin() as f32],
+                peak: level,
+                env,
+                expression: Expression::new(self.global_expression),
+                ..Voice::default()
+            };
+            *self.free_voice() = voice;
+        }
+    }
+
+    fn update_pedal(&mut self) {
+        let pedal = self.settings.pedal && self.cc64;
+        if self.pedal_down && !pedal {
+            self.pedal_down = false;
+            for voice in &mut self.voices {
+                if voice.active && voice.sustained {
+                    voice.sustained = false;
+                    voice.env.release();
+                }
+            }
+            for pitch in 0..128 {
+                if std::mem::take(&mut self.notes[pitch].pedal) {
+                    self.release_trigger(pitch as u8);
+                }
+            }
+        }
+        self.pedal_down = pedal;
+    }
+
+    fn all_notes_off(&mut self) {
+        self.voices.fill(Voice::default());
+        self.held = Held::default();
+        self.cc64 = false;
+        self.pedal_down = false;
+        self.global_expression = [0.0; 3];
+        self.notes.fill(Note::default());
+    }
+
+    fn note_expression(&mut self, pitch: u8, dimension: ExpressionDimension, value: f32) {
+        for voice in &mut self.voices {
+            if voice.active && voice.pitch == pitch && voice.held {
+                voice
+                    .expression
+                    .set(dimension, value, self.global_expression);
+            }
+        }
+    }
+}
+
+impl VoiceEngine for Mosaic {
+    fn event(&mut self, event: &MidiEvent) {
+        match event.kind {
+            MidiEventKind::NoteOn {
+                pitch, velocity: 0, ..
+            }
+            | MidiEventKind::NoteOff { pitch, .. }
+                if pitch < 128 =>
+            {
+                self.note_off(pitch)
+            }
+            MidiEventKind::NoteOn {
+                pitch,
+                velocity: value,
+                ..
+            } if pitch < 128 => self.note_on(pitch, velocity(value)),
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            } => self.cc64 = value >= 64,
+            MidiEventKind::ControlChange {
+                controller: 74,
+                value,
+            } => self.global_expression[2] = velocity(value) - 0.5,
+            MidiEventKind::PitchBend { value } => {
+                self.global_expression[0] = wheel(value) * self.settings.bend_range
+            }
+            MidiEventKind::ChannelPressure { value } => self.global_expression[1] = velocity(value),
+            MidiEventKind::PolyPressure { pitch, value } => {
+                self.note_expression(pitch, ExpressionDimension::Pressure, velocity(value))
+            }
+            MidiEventKind::Expression {
+                pitch,
+                dimension,
+                value,
+                ..
+            } => self.note_expression(pitch, dimension, value),
+            MidiEventKind::AllNotesOff
+            | MidiEventKind::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => self.all_notes_off(),
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, output: &mut [[f32; 2]]) {
+        self.update_pedal();
+        let config = &self.settings;
+        let sr = config.sample_rate;
+        let expression_coefficient = expression_coeff(sr);
+        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            let audio = &self.program.samples[self.program.zones[voice.zone].file];
+            let source_ratio = f64::from(audio.sample_rate) / sr;
+            let loop_length = voice.loop_end - voice.loop_start;
+            let mut increment = 0.0;
+            let mut filter = FilterCoefficients::default();
+            for (index, frame) in output.iter_mut().enumerate() {
+                voice
+                    .expression
+                    .tick(self.global_expression, expression_coefficient);
+                if index % CONTROL_FRAMES == 0 {
+                    let pitch = f64::from(voice.pitch);
+                    voice.note += (pitch - voice.note) * config.glide;
+                    if (pitch - voice.note).abs() < 1e-4 {
+                        voice.note = pitch;
+                    }
+                    let semitones = (voice.note - f64::from(voice.root)) * config.pitch_track
+                        + config.pitch_shift
+                        + voice.tune
+                        + voice.expression.bend();
+                    increment = pitch_ratio(semitones) * source_ratio;
+                    if config.filter_type != 0 {
+                        let octaves = config.filter_key_track * (voice.note - 60.0) / 12.0
+                            + config.filter_env * f64::from(voice.env.level)
+                            + config.slide * f64::from(voice.expression.slide());
+                        let cutoff = (config.cutoff * 2.0_f64.powf(octaves)).max(20.0);
+                        filter = FilterCoefficients::new(cutoff, sr, config.filter_k);
+                    }
+                }
+                if !voice.release_zone {
+                    voice.env.tick(&config.envelope);
+                    if voice.env.stage == Stage::Off {
+                        voice.active = false;
+                        break;
+                    }
+                }
+                let mut fade = 1.0;
+                if voice.kill > 0 {
+                    fade = voice.kill as f32 / voice.kill_len as f32;
+                    voice.kill -= 1;
+                    if voice.kill == 0 {
+                        voice.active = false;
+                        break;
+                    }
+                }
+                let mut sample = hermite(&audio.frames, voice.position);
+                if voice.loop_mode == LoopMode::Forward
+                    && voice.crossfade > 1.0
+                    && voice.direction > 0.0
+                    && voice.position > voice.loop_end - voice.crossfade
+                {
+                    let t = (voice.position - (voice.loop_end - voice.crossfade)) / voice.crossfade;
+                    let head = hermite(&audio.frames, voice.position - loop_length);
+                    for channel in 0..2 {
+                        sample[channel] = (f64::from(sample[channel]) * (1.0 - t)
+                            + f64::from(head[channel]) * t)
+                            as f32;
+                    }
+                }
+                if config.filter_type != 0 {
+                    for (channel, sample) in sample.iter_mut().enumerate() {
+                        *sample = filter.tick(
+                            &mut voice.filter[channel],
+                            f64::from(*sample),
+                            config.filter_type,
+                        ) as f32;
+                    }
+                }
+                let pressure = 1.0 + voice.expression.pressure() * (config.pressure * 2.0);
+                let amp = voice.env.level * voice.level * config.volume * fade * pressure;
+                for channel in 0..2 {
+                    frame[channel] += sample[channel] * amp * voice.pan[channel];
+                }
+                voice.peak = (voice.peak * 0.9995).max((sample[0] * amp).abs());
+                voice.position += increment * voice.direction;
+                match (voice.loop_mode, voice.release_zone) {
+                    (LoopMode::Forward, false) => {
+                        if voice.position >= voice.loop_end {
+                            voice.position -= loop_length;
+                        }
+                    }
+                    (LoopMode::PingPong, false) => {
+                        if voice.position >= voice.loop_end {
+                            voice.position = voice.loop_end - (voice.position - voice.loop_end);
+                            voice.direction = -1.0;
+                        } else if voice.position <= voice.loop_start && voice.direction < 0.0 {
+                            voice.position = voice.loop_start + (voice.loop_start - voice.position);
+                            voice.direction = 1.0;
+                        }
+                    }
+                    _ => {
+                        if voice.position >= voice.end {
+                            voice.active = false;
+                            break;
+                        }
+                        let left = (voice.end - voice.position) / increment.max(1e-9);
+                        if left < 96.0 && voice.kill == 0 {
+                            voice.kill = left.max(1.0) as usize;
+                            voice.kill_len = voice.kill;
+                        }
+                    }
+                }
+            }
+        }
+        self.clock = self.clock.saturating_add(output.len() as u64);
+    }
+
+    fn reset(&mut self) {
+        self.all_notes_off();
+        self.last_pitch = None;
+        self.clock = 0;
+        self.strikes = 0;
+        self.serial = 0;
+        self.rng = SEED;
+        self.rr_step.fill(0);
+    }
+
+    fn tail_frames(&self) -> u64 {
+        self.tail
+    }
+}
+
+fn read_state(state: &[u8]) -> Result<(&[u8], &str), InstrumentError> {
+    const INVALID: InstrumentError = InstrumentError::Invalid("Mosaic state");
+    let Some((header, rest)) = state.split_at_checked(12) else {
+        return Err(INVALID);
+    };
+    if &header[..4] != b"MOSC" {
+        return Err(INVALID);
+    }
+    if header[4..8] != 1_u32.to_le_bytes() {
+        return Err(InstrumentError::Unsupported("Mosaic state version"));
+    }
+    let count = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
+    if count > PARAMETERS.len() {
+        return Err(InstrumentError::Unsupported("Mosaic parameter count"));
+    }
+    let Some((parameters, rest)) = rest.split_at_checked(count * 4) else {
+        return Err(INVALID);
+    };
+    let Some((size, text)) = rest.split_at_checked(4) else {
+        return Err(INVALID);
+    };
+    if u32::from_le_bytes(size.try_into().unwrap()) as usize != text.len() {
+        return Err(INVALID);
+    }
+    let text = std::str::from_utf8(text).map_err(|_| INVALID)?;
+    Ok((parameters, text))
+}
+
+fn next_random(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    *state >> 8
+}
+
+fn fade_gain(value: u8, [in_low, in_high, out_low, out_high]: [i32; 4]) -> f32 {
+    let x = i32::from(value);
+    let mut gain = 1.0;
+    if in_low >= 0 && in_high > in_low {
+        if x <= in_low {
+            return 0.0;
+        }
+        if x < in_high {
+            gain *= (FRAC_PI_2 * f64::from(x - in_low) / f64::from(in_high - in_low)).sin();
+        }
+    }
+    if out_low >= 0 && out_high > out_low {
+        if x >= out_high {
+            return 0.0;
+        }
+        if x > out_low {
+            gain *= (FRAC_PI_2 * f64::from(x - out_low) / f64::from(out_high - out_low)).cos();
+        }
+    }
+    gain as f32
+}
+
+fn hermite(frames: &[[f32; 2]], position: f64) -> [f32; 2] {
+    let index = position.floor() as i64;
+    let t = (position - index as f64) as f32;
+    let at = |index: i64| frames.get(index as usize).copied().unwrap_or_default();
+    let [a, b, c, d] = [at(index - 1), at(index), at(index + 1), at(index + 2)];
+    std::array::from_fn(|channel| {
+        let (a, b, c, d) = (a[channel], b[channel], c[channel], d[channel]);
+        let c1 = 0.5 * (c - a);
+        let c2 = a - 2.5 * b + 2.0 * c - 0.5 * d;
+        let c3 = 0.5 * (d - a) + 1.5 * (b - c);
+        ((c3 * t + c2) * t + c1) * t + b
+    })
+}

@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-instruments"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+ndms-effects = { path = "../effects" }
+
+ndms-media = { path = "../media" }
+ndms-midi = { path = "../midi" }
+ndms-project = { path = "../project" }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

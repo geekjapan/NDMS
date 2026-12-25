@@ -239,7 +239,7 @@ pub(crate) fn publish_bundle(stage: &Path, destination: &Path) -> Result<(), His
     sync_dir(destination.parent().expect("destination has parent"))
 }
 
-pub(crate) fn copy_file(root: &Path, relative: &Path, to: &Path) -> Result<(), HistoryError> {
+fn copy_file(root: &Path, relative: &Path, to: &Path) -> Result<(), HistoryError> {
     let mut source = required_file(root, relative)?;
     let mut target = File::create_new(to).map_err(|e| io_at(to, e))?;
     let metadata = source
@@ -252,7 +252,7 @@ pub(crate) fn copy_file(root: &Path, relative: &Path, to: &Path) -> Result<(), H
     if written != metadata.len() || current.modified().ok() != metadata.modified().ok() {
         return Err(HistoryError::Changed(root.join(relative)));
     }
-    target.sync_all().map_err(|e| io_at(to, e))
+    ndms_storage::sync_staged_entry(&target).map_err(|e| io_at(to, e))
 }
 
 pub(crate) fn copy_tree(
@@ -275,7 +275,11 @@ pub(crate) fn copy_tree(
         let name = entry.map_err(|e| io_at(&source, e))?.file_name();
         copy_tree(root, &relative.join(&name), &to.join(name), depth + 1)?;
     }
-    sync_dir(to)
+    #[cfg(unix)]
+    File::open(to)
+        .and_then(|directory| ndms_storage::sync_staged_entry(&directory))
+        .map_err(|e| io_at(to, e))?;
+    Ok(())
 }
 
 #[cfg(test)]

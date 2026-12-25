@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{MidiEvent, MidiInventory, MidiPortInfo, word_count};
+use super::{MidiEvent, MidiInputPoll, MidiInventory, MidiPortInfo, word_count};
 use crate::IoError;
 use block2::RcBlock;
 use crossbeam_queue::ArrayQueue;
@@ -19,12 +19,40 @@ use std::{
     ptr::{NonNull, addr_of, null, null_mut},
     slice,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
 
 const EVENT_CAPACITY: usize = 1024;
+
+/// Monotonic host timestamp with the CoreMIDI and CoreAudio timebase.
+pub fn midi_host_time() -> u64 {
+    unsafe { mach2::mach_time::mach_absolute_time() }
+}
+
+/// Translate a host-clock interval to signed frames, rounded to the nearest frame.
+pub fn midi_host_delta_frames(origin: u64, event: u64, sample_rate: u32) -> Result<i64, IoError> {
+    use mach2::mach_time::{mach_timebase_info, mach_timebase_info_data_t};
+    static TIMEBASE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    if sample_rate == 0 {
+        return Err(IoError::ZeroSetting {
+            setting: "sample rate",
+        });
+    }
+    let (numerator, denominator) = TIMEBASE
+        .get_or_init(|| {
+            let mut info = mach_timebase_info_data_t { numer: 0, denom: 0 };
+            let status = unsafe { mach_timebase_info(&mut info) };
+            (status == 0 && info.numer != 0 && info.denom != 0).then_some((info.numer, info.denom))
+        })
+        .ok_or(IoError::HostTimebaseUnavailable)?;
+    let numerator =
+        u128::from(origin.abs_diff(event)) * u128::from(numerator) * u128::from(sample_rate);
+    let denominator = u128::from(denominator) * 1_000_000_000;
+    let frames = ((numerator + denominator / 2) / denominator).min(i64::MAX as u128) as i64;
+    Ok(if event < origin { -frames } else { frames })
+}
 
 fn check(operation: &'static str, status: i32) -> Result<(), IoError> {
     if status == 0 {
@@ -131,6 +159,7 @@ pub(crate) fn enumerate() -> Result<MidiInventory, IoError> {
         backend: Some("CoreMIDI"),
         inputs: Direction::Input.ports(),
         outputs: Direction::Output.ports(),
+        error: None,
     })
 }
 
@@ -201,16 +230,6 @@ impl Events {
             }
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MidiInputPoll {
-    Event(MidiEvent),
-    Empty,
-    /// Drop held input notes when continuity can no longer be guaranteed.
-    Overrun,
-    /// Drop held input notes and explicitly reopen the source after it returns.
-    Disconnected,
 }
 
 /// Source opened as MIDI 1.0 Universal MIDI Packets. CoreMIDI translates newer protocols.
@@ -287,6 +306,11 @@ unsafe fn receive_list(list: NonNull<MIDIEventList>, receiver: &Events) {
     for index in 0..count {
         // The packed header can be aligned to four bytes even though timestamps are u64.
         let timestamp = unsafe { addr_of!((*packet).timeStamp).read_unaligned() };
+        let timestamp = if timestamp == 0 {
+            midi_host_time()
+        } else {
+            timestamp
+        };
         let width = unsafe { addr_of!((*packet).wordCount).read_unaligned() } as usize;
         let words = unsafe { addr_of!((*packet).words).cast::<u32>() };
         if !receiver.push_packet(timestamp, unsafe { slice::from_raw_parts(words, width) }) {
@@ -379,6 +403,41 @@ mod tests {
         assert_eq!(events.queue.pop(), MidiEvent::new(10, &[message1]).ok());
         assert_eq!(events.queue.pop(), MidiEvent::new(20, &[message2]).ok());
         assert!(events.queue.is_empty());
+    }
+
+    #[test]
+    fn untimed_input_is_stamped_at_receipt() {
+        let mut list = MIDIEventList {
+            protocol: MIDIProtocolID::Protocol_1_0,
+            numPackets: 1,
+            packet: [MIDIEventPacket {
+                timeStamp: 0,
+                wordCount: 1,
+                words: [0; 64],
+            }],
+        };
+        list.packet[0].words[0] = 0x2094_407f;
+        let events = Events::new();
+        let before = midi_host_time();
+        unsafe { receive_list(NonNull::from(&mut list), &events) };
+        let event = events.queue.pop().unwrap();
+        assert!((before..=midi_host_time()).contains(&event.host_time));
+        assert_eq!(event.words(), &[0x2094_407f]);
+    }
+
+    #[test]
+    fn host_clock_conversion_is_signed_and_accepts_real_timebase() {
+        let origin = midi_host_time();
+        assert_ne!(origin, 0);
+        assert_eq!(midi_host_delta_frames(origin, origin, 48_000).unwrap(), 0);
+        let later = origin + 100_000_000;
+        let frames = midi_host_delta_frames(origin, later, 48_000).unwrap();
+        assert!(frames > 0);
+        assert_eq!(
+            midi_host_delta_frames(later, origin, 48_000).unwrap(),
+            -frames
+        );
+        assert!(midi_host_delta_frames(origin, later, 0).is_err());
     }
 
     #[test]

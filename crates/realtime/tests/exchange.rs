@@ -6,9 +6,12 @@ use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ndms_engine::Renderer;
+use ndms_engine::{Renderer, SceneError, SessionTransition};
 use ndms_project::ProjectDocument;
-use ndms_realtime::{GraphStamp, PublishError, connect};
+use ndms_realtime::{
+    GraphStamp, PublishError, SessionEventKind, SessionOutcome, SessionSubmitError, connect,
+};
+use serde_json::json;
 
 const RATE: u32 = 48_000;
 const FIRST: GraphStamp = GraphStamp {
@@ -29,6 +32,429 @@ fn silent() -> Renderer {
 
 fn revision(revision: u64) -> GraphStamp {
     GraphStamp { revision, ..FIRST }
+}
+
+fn session_renderer() -> Renderer {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "sceneCount": 2,
+            "transport": { "bpm": 120 },
+            "session": { "launchQuant": 0.01, "scenes": [{ "index": 1, "tempo": 90 }] },
+            "tracks": [{
+                "type": 1,
+                "instrument": { "kind": 0 },
+                "sessionSlots": [
+                    { "scene": 0, "lengthBeats": 1, "notes": [{ "pitch": 60, "length": 0.5 }] },
+                    { "scene": 1, "launchMode": 1, "lengthBeats": 1, "notes": [{ "pitch": 64, "length": 0.5 }] }
+                ]
+            }]
+        }))
+        .unwrap();
+    Renderer::prepare(&document, RATE).unwrap()
+}
+
+#[test]
+fn session_receipts_and_transitions_report_actual_callback_state() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    control.play();
+    audio.process(&mut [[0.0; 2]; 1]);
+
+    let launch = control.queue_scene(FIRST, 0).unwrap();
+    assert!(control.poll_session_receipt().is_none());
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 64])),
+        (0, 0)
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, launch);
+    assert_eq!(receipt.stamp, FIRST);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::Queued {
+            scene: 0,
+            frame: 240
+        }
+    );
+    assert_eq!(control.snapshot().pending_scene, Some(0));
+    assert_eq!(control.snapshot().pending_scene_frame, Some(240));
+
+    let cancel = control.cancel_scene(FIRST).unwrap();
+    let launch = control.queue_scene(FIRST, 1).unwrap();
+    let slot = control.read_slot(FIRST, 0).unwrap();
+    audio.process(&mut []);
+    let cancel_receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(cancel_receipt.id, cancel);
+    assert_eq!(
+        cancel_receipt.outcome,
+        SessionOutcome::Canceled { was_pending: true }
+    );
+    let launch_receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(launch_receipt.id, launch);
+    assert_eq!(
+        launch_receipt.outcome,
+        SessionOutcome::Queued {
+            scene: 1,
+            frame: 240
+        }
+    );
+    let slot_receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(slot_receipt.id, slot);
+    assert_eq!(
+        slot_receipt.outcome,
+        SessionOutcome::SlotState {
+            track: 0,
+            pending: Some(1),
+            active: None,
+            frame: 65,
+        }
+    );
+    assert_eq!(control.snapshot().session_bpm, 120.0);
+
+    let mut block = [[0.0; 2]; 192];
+    assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+    let event = control.poll_session_event().unwrap();
+    assert_eq!(event.stamp, FIRST);
+    assert_eq!(
+        event.kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 1,
+            frame: 240,
+            started: true,
+        })
+    );
+    assert!(block[176..].iter().flatten().any(|sample| *sample != 0.0));
+    assert_eq!(control.snapshot().active_scene, Some(1));
+    assert_eq!(control.snapshot().session_bpm, 90.0);
+    assert!(control.poll_session_event().is_none());
+
+    let returned = control.return_to_arrangement(FIRST).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, returned);
+    assert_eq!(receipt.outcome, SessionOutcome::ReturnedToArrangement);
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 1,
+            frame: 257,
+            started: false,
+        })
+    );
+    assert_eq!(control.snapshot().active_scene, None);
+    assert_eq!(control.snapshot().session_event_loss, 0);
+}
+
+#[test]
+fn launch_from_stopped_leaves_arrangement_silent_until_return() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["session"]["launchQuant"] = json!(0.02);
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type": 1,
+        "instrument": { "kind": 0 },
+        "sessionSlots": [
+            { "scene": 0, "lengthBeats": 1, "notes": [{ "pitch": 60, "length": 0.5 }] }
+        ]
+    }));
+    let document = source.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&document, RATE).unwrap(), FIRST);
+    control.seek(1);
+    audio.process(&mut []);
+    control.queue_scene(FIRST, 0).unwrap();
+    control.play();
+    let mut output = [[0.0; 2]; 512];
+    audio.process(&mut output);
+    assert_eq!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::Queued {
+            scene: 0,
+            frame: 480
+        }
+    );
+    assert!(output[..479].iter().all(|frame| *frame == [0.0; 2]));
+    assert!(output[480..].iter().flatten().any(|sample| *sample != 0.0));
+    assert_eq!(control.snapshot().active_scene, Some(0));
+
+    control.return_to_arrangement(FIRST).unwrap();
+    let mut returned = [[0.0; 2]; 4];
+    audio.process(&mut returned);
+    assert!(returned[0][1] < 0.0);
+    assert_eq!(control.snapshot().active_scene, None);
+}
+
+#[test]
+fn slot_release_and_stop_reach_their_acknowledged_frames() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    control.play();
+    audio.process(&mut [[0.0; 2]; 1]);
+    let queued = control.queue_slot(FIRST, 0, 1).unwrap();
+    audio.process(&mut [[0.0; 2]; 256]);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, queued);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 1,
+            frame: 240
+        }
+    );
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 1,
+            frame: 240,
+            started: true,
+        })
+    );
+
+    let release = control.release_slot(FIRST, 0, 1).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 256])),
+        (0, 0)
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, release);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SlotReleased {
+            track: 0,
+            scene: 1,
+            frame: Some(480)
+        }
+    );
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 1,
+            frame: 480,
+            started: false,
+        })
+    );
+
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    audio.process(&mut [[0.0; 2]; 256]);
+    assert_eq!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 0,
+            frame: 720
+        }
+    );
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 720,
+            started: true,
+        })
+    );
+
+    let stopped = control.stop_slot(FIRST, 0).unwrap();
+    audio.process(&mut [[0.0; 2]; 256]);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, stopped);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SlotStopped {
+            track: 0,
+            frame: 960
+        }
+    );
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 960,
+            started: false,
+        })
+    );
+    assert!(control.poll_session_event().is_none());
+}
+
+#[test]
+fn audio_slot_capability_and_pcm_follow_the_active_graph_stamp() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    manifest["session"]["launchQuant"] = json!(0);
+    let clip = manifest["tracks"][0]["audioClips"][0].clone();
+    manifest["tracks"][0]["sessionSlots"] =
+        json!([{ "scene": 0, "lengthBeats": 0.03125, "loop": true, "audio": clip }]);
+    let document = source.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&document, RATE).unwrap(), FIRST);
+    assert!(control.snapshot_for(FIRST).unwrap().session_audio_available);
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    control.play();
+    let mut output = [[0.0; 2]; 1500];
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert_eq!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 0,
+            frame: 0,
+        }
+    );
+    assert!(output[257][0] > 0.0 && output[513][1] < 0.0);
+    assert_eq!(output[..750], output[750..]);
+
+    control.publish(revision(1), silent()).unwrap();
+    assert!(control.snapshot_for(FIRST).is_none());
+    audio.process(&mut []);
+    assert!(
+        !control
+            .snapshot_for(revision(1))
+            .unwrap()
+            .session_audio_available
+    );
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 0,
+            started: true,
+        })
+    );
+    let exchange = control.poll_session_event().unwrap();
+    assert_eq!(exchange.stamp, FIRST);
+    assert_eq!(
+        exchange.kind,
+        SessionEventKind::GraphReplaced {
+            next: revision(1),
+            frame: 1500
+        }
+    );
+}
+
+#[test]
+fn session_queue_defers_future_graph_and_rejects_superseded_requests() {
+    let (mut control, mut audio) = connect(silent(), FIRST);
+    for number in 1..=4 {
+        control.publish(revision(number), silent()).unwrap();
+    }
+    audio.process(&mut []);
+    let old = control.queue_scene(revision(4), 0).unwrap();
+    control.publish(revision(5), session_renderer()).unwrap();
+    assert_eq!(
+        control.queue_scene(revision(4), 0),
+        Err(SessionSubmitError::Stale)
+    );
+    assert!(control.snapshot_for(revision(4)).is_none());
+    let pending = control.queue_scene(revision(5), 0).unwrap();
+    audio.process(&mut []);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, old);
+    assert_eq!(receipt.outcome, SessionOutcome::Stale);
+    assert!(control.poll_session_receipt().is_none());
+    assert_eq!(control.snapshot().stamp, revision(4));
+
+    assert_eq!(control.reclaim(), 4);
+    control.stop();
+    let valid = control.queue_scene(revision(5), 1).unwrap();
+    audio.process(&mut []);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, pending);
+    assert_eq!(receipt.outcome, SessionOutcome::Superseded);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, valid);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::Queued { scene: 1, frame: 0 }
+    );
+    assert_eq!(control.snapshot().pending_scene, Some(1));
+    assert!(!control.snapshot().playing);
+}
+
+#[test]
+fn session_receipts_expose_engine_errors_backpressure_and_close() {
+    let (mut control, mut audio) = connect(silent(), FIRST);
+    let requests: Vec<_> = (0..8)
+        .map(|_| control.queue_scene(FIRST, 0).unwrap())
+        .collect();
+    assert_eq!(control.cancel_scene(FIRST), Err(SessionSubmitError::Full));
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert_eq!(control.cancel_scene(FIRST), Err(SessionSubmitError::Full));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, requests[0]);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::Rejected(SceneError::Unavailable)
+    );
+    let waiting = control.cancel_scene(FIRST).unwrap();
+    assert_eq!(memory_operations(|| drop(audio)), (0, 0));
+    for id in requests.into_iter().skip(1) {
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, id);
+        assert_eq!(
+            receipt.outcome,
+            SessionOutcome::Rejected(SceneError::Unavailable)
+        );
+    }
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, waiting);
+    assert_eq!(receipt.outcome, SessionOutcome::Closed);
+    assert!(control.poll_session_receipt().is_none());
+    assert!(control.snapshot().closed);
+    assert_eq!(control.cancel_scene(FIRST), Err(SessionSubmitError::Closed));
+}
+
+#[test]
+fn lost_session_markers_are_counted_and_leave_a_sequence_gap() {
+    let (mut control, mut audio) = connect(silent(), FIRST);
+    for number in 1..=130 {
+        control.publish(revision(number), silent()).unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+        assert_eq!(control.reclaim(), 1);
+    }
+    assert_eq!(control.session_event_loss(), 2);
+    assert_eq!(control.snapshot().session_event_loss, 2);
+    let mut last = 0;
+    while let Some(event) = control.poll_session_event() {
+        last = event.sequence;
+    }
+    assert_eq!(last, 128);
+    drop(audio);
+    let closed = control.poll_session_event().unwrap();
+    assert_eq!(closed.sequence, 131);
+    assert_eq!(closed.stamp, revision(130));
+    assert_eq!(closed.kind, SessionEventKind::Closed { frame: 0 });
+}
+
+#[test]
+fn monitor_receives_premonitor_stereo_even_with_transport_stopped() {
+    let (control, mut audio) = connect(silent(), FIRST);
+    let mut output = [0.0; 512];
+    let mut samples = 0;
+    let mut invalid = false;
+    assert_eq!(
+        memory_operations(|| audio.process_interleaved_with_monitor(
+            &mut output,
+            2,
+            |sample| sample,
+            |stamp, position, playing, frames| {
+                invalid |= stamp != FIRST || position != 0 || playing;
+                invalid |= frames.iter().any(|frame| *frame != [0.0; 2]);
+                samples += frames.len();
+                frames.fill([0.25, f32::NAN]);
+            }
+        )),
+        (0, 0)
+    );
+    assert!(!invalid);
+    assert_eq!(samples, 256);
+    assert!(output.chunks_exact(2).all(|frame| frame == [0.25, 0.0]));
+    assert_eq!(control.snapshot().position, 0);
+    assert_eq!(control.snapshot().peak, [0.0; 2]);
 }
 
 #[test]

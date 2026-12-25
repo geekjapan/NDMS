@@ -13,10 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-unsafe extern "C" {
-    fn mach_absolute_time() -> u64;
-}
-
 struct VirtualEndpoint(MIDIEndpointRef);
 
 impl VirtualEndpoint {
@@ -126,7 +122,7 @@ fn private_coremidi_loopback_preserves_events_and_reports_loss() -> Result<(), B
     let mut held = BTreeSet::new();
     let mut sent = Vec::new();
     for word in [0x2093_4050, 0x2098_4160, 0x2083_4000] {
-        let event = MidiEvent::new(unsafe { mach_absolute_time() }, &[word])?;
+        let event = MidiEvent::new(midi_host_time(), &[word])?;
         output.send(event)?;
         sent.push(event);
     }
@@ -148,7 +144,7 @@ fn private_coremidi_loopback_preserves_events_and_reports_loss() -> Result<(), B
     assert!(held.is_empty());
     assert_eq!(input.poll(), MidiInputPoll::Empty);
 
-    let event = MidiEvent::new(unsafe { mach_absolute_time() }, &[0x2094_407f])?;
+    let event = MidiEvent::new(midi_host_time(), &[0x2094_407f])?;
     output.send(event)?;
     let received = next(&mut input);
     assert_eq!(received, MidiInputPoll::Event(event));

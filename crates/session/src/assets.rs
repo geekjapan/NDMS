@@ -23,8 +23,16 @@ pub(crate) struct Rebase {
 
 impl Rebase {
     pub fn new(current: &ProjectDocument, saved: ProjectDocument) -> Result<Self, SessionError> {
+        let baseline = saved.manifest().clone();
+        Self::from_baseline(current, saved, baseline)
+    }
+
+    pub(crate) fn from_baseline(
+        current: &ProjectDocument,
+        saved: ProjectDocument,
+        mut after: Value,
+    ) -> Result<Self, SessionError> {
         let mut before = current.manifest().clone();
-        let mut after = saved.manifest().clone();
         let existing_uid = before["uid"].as_str().filter(|uid| !uid.is_empty());
         if existing_uid.is_some() && before["uid"] != after["uid"] {
             return Err(SessionError::SavedDocumentMismatch);
@@ -94,7 +102,10 @@ impl Rebase {
                 path.clone_from(next);
             }
         });
-        Ok(self.base.with_manifest(manifest)?)
+        Ok(self
+            .base
+            .with_ephemeral_assets_from(document)?
+            .with_manifest(manifest)?)
     }
 
     pub fn finish(self) -> ProjectDocument {

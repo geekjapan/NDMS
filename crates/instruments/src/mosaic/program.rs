@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Adapted from MosaicProgram.cpp and MosaicProgram.h at ea4778c2d0b1048340542d955fdaec28642636e7.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+
+use crate::InstrumentError;
+
+use super::soundfont::SoundFont;
+
+#[derive(Clone, Copy)]
+pub(super) struct Group {
+    pub gain_db: f32,
+    pub tune: f32,
+    pub round_robin: usize,
+    pub steps: usize,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum LoopMode {
+    #[default]
+    Off,
+    Forward,
+    PingPong,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Zone {
+    pub file: usize,
+    pub group: usize,
+    pub root: i32,
+    pub keys: [u8; 2],
+    pub velocities: [u8; 2],
+    pub tune: f32,
+    pub gain_db: f32,
+    pub pan: f32,
+    pub start: f64,
+    pub end: f64,
+    pub loop_mode: LoopMode,
+    pub loop_start: f64,
+    pub loop_end: f64,
+    pub crossfade: f32,
+    pub step: usize,
+    pub random: [f32; 2],
+    pub key_fade: [i32; 4],
+    pub velocity_fade: [i32; 4],
+    pub release: bool,
+    pub exclusive: i32,
+    pub off_by: i32,
+    pub off_normal: bool,
+}
+
+impl Zone {
+    pub fn matches(self, pitch: u8, velocity: u8, release: bool) -> bool {
+        self.release == release
+            && (self.keys[0]..=self.keys[1]).contains(&pitch)
+            && (self.velocities[0]..=self.velocities[1]).contains(&velocity)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Program {
+    pub samples: Vec<Arc<Audio>>,
+    pub groups: Vec<Group>,
+    pub zones: Vec<Zone>,
+}
+
+impl Program {
+    pub fn read(doc: &ProjectDocument, text: &str) -> Result<Self, InstrumentError> {
+        let mut program = Self::default();
+        let mut references = Vec::new();
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let Some(record) = fields.next() else {
+                continue;
+            };
+            let values = |key: &str, default: f64| {
+                let value = fields
+                    .clone()
+                    .filter_map(|field| field.split_once('='))
+                    .find(|&(name, _)| name == key)
+                    .map(|(_, value)| value);
+                match value {
+                    None => Ok(default),
+                    Some(value) => value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|value| value.is_finite())
+                        .ok_or(InstrumentError::Invalid("Mosaic numeric field")),
+                }
+            };
+            let float = |key, default| {
+                let value = values(key, default)? as f32;
+                value
+                    .is_finite()
+                    .then_some(value)
+                    .ok_or(InstrumentError::Invalid("Mosaic numeric field"))
+            };
+            let int =
+                |key, default| -> Result<i32, InstrumentError> { Ok(values(key, default)? as i32) };
+            let range = |lo, hi| -> Result<[u8; 2], InstrumentError> {
+                let mut range = [
+                    int(lo, 0.0)?.clamp(0, 127) as u8,
+                    int(hi, 127.0)?.clamp(0, 127) as u8,
+                ];
+                range.sort_unstable();
+                Ok(range)
+            };
+            match record {
+                "file" => {
+                    let reference = fields
+                        .clone()
+                        .next()
+                        .ok_or(InstrumentError::Invalid("Mosaic sample reference"))?;
+                    let sample = int("sf2", -1.0)?;
+                    references.push((
+                        unescape(reference)?,
+                        sample,
+                        values("pre", 0.0)?.max(0.0) as u64,
+                        values("post", 0.0)?.max(0.0) as u64,
+                    ));
+                }
+                "group" => program.groups.push(Group {
+                    gain_db: float("gain", 0.0)?,
+                    tune: float("tune", 0.0)?,
+                    round_robin: int("rr", 0.0)?.clamp(0, 2) as usize,
+                    steps: int("seq", 1.0)?.clamp(1, 64) as usize,
+                }),
+                "zone" => {
+                    let file = usize::try_from(int("f", -1.0)?)
+                        .map_err(|_| InstrumentError::Invalid("Mosaic zone sample index"))?;
+                    program.zones.push(Zone {
+                        file,
+                        group: int("g", 0.0)?.max(0) as usize,
+                        root: int("root", 60.0)?.clamp(0, 127),
+                        keys: range("klo", "khi")?,
+                        velocities: range("vlo", "vhi")?,
+                        tune: float("tune", 0.0)?,
+                        gain_db: float("gain", 0.0)?,
+                        pan: float("pan", 0.0)?.clamp(-1.0, 1.0),
+                        start: values("s", 0.0)?.max(0.0),
+                        end: values("e", -1.0)?,
+                        loop_mode: match int("lm", 0.0)?.clamp(0, 2) {
+                            1 => LoopMode::Forward,
+                            2 => LoopMode::PingPong,
+                            _ => LoopMode::Off,
+                        },
+                        loop_start: values("ls", -1.0)?,
+                        loop_end: values("le", -1.0)?,
+                        crossfade: float("xf", 0.0)?.clamp(0.0, 2.0),
+                        step: int("seq", 1.0)?.max(1) as usize,
+                        random: [float("rlo", 0.0)?, float("rhi", 1.0)?],
+                        key_fade: [
+                            int("xkil", -1.0)?,
+                            int("xkih", -1.0)?,
+                            int("xkol", -1.0)?,
+                            int("xkoh", -1.0)?,
+                        ],
+                        velocity_fade: [
+                            int("xvil", -1.0)?,
+                            int("xvih", -1.0)?,
+                            int("xvol", -1.0)?,
+                            int("xvoh", -1.0)?,
+                        ],
+                        release: values("trig", 0.0)? >= 0.5,
+                        exclusive: int("excl", 0.0)?,
+                        off_by: int("off", 0.0)?,
+                        off_normal: values("om", 0.0)? >= 0.5,
+                    });
+                }
+                "mosaic" => {
+                    if fields.next() != Some("1") {
+                        return Err(InstrumentError::Unsupported("Mosaic program version"));
+                    }
+                }
+                "name" | "source" | "pidx" | "pack" | "ccs" | "report" | "rign" => {}
+                _ => return Err(InstrumentError::Unsupported("Mosaic program record")),
+            }
+        }
+        if program.groups.is_empty() {
+            program.groups.push(Group {
+                gain_db: 0.0,
+                tune: 0.0,
+                round_robin: 0,
+                steps: 1,
+            });
+        }
+        for zone in &mut program.zones {
+            if zone.file >= references.len() {
+                return Err(InstrumentError::Invalid("Mosaic zone sample index"));
+            }
+            zone.group = zone.group.min(program.groups.len() - 1);
+            let group = program.groups[zone.group];
+            let gain = group.gain_db + zone.gain_db;
+            let tune = group.tune + zone.tune;
+            if !(-200.0..=96.0).contains(&gain) || !(-25_600.0..=25_600.0).contains(&tune) {
+                return Err(InstrumentError::Invalid("Mosaic zone gain or tuning"));
+            }
+        }
+        let mut sources = BTreeMap::new();
+        let mut fonts = BTreeMap::new();
+        for (reference, index, pre, post) in references {
+            let path =
+                doc.resolve_sample(reference.strip_prefix("samples:").unwrap_or(&reference))?;
+            let key = (path.clone(), index, pre, post);
+            let sample = match sources.get(&key) {
+                Some(sample) => Arc::clone(sample),
+                None => {
+                    let sample = if index < 0 {
+                        Audio::read(&path)?
+                    } else {
+                        if !fonts.contains_key(&path) {
+                            fonts.insert(path.clone(), SoundFont::open(&path)?);
+                        }
+                        fonts
+                            .get_mut(&path)
+                            .unwrap()
+                            .sample(index as u64, pre, post)?
+                    };
+                    if sample.frames.is_empty() {
+                        return Err(InstrumentError::Invalid("Mosaic sample is empty"));
+                    }
+                    let sample = Arc::new(sample);
+                    sources.insert(key, Arc::clone(&sample));
+                    sample
+                }
+            };
+            program.samples.push(sample);
+        }
+        Ok(program)
+    }
+}
+
+fn unescape(reference: &str) -> Result<String, InstrumentError> {
+    let hex = |byte: u8| (byte as char).to_digit(16).map(|value| value as u8);
+    let mut bytes = reference.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    while let [byte, rest @ ..] = bytes {
+        if let [b'%', hi, lo, remaining @ ..] = bytes
+            && let (Some(hi), Some(lo)) = (hex(*hi), hex(*lo))
+        {
+            output.push(hi * 16 + lo);
+            bytes = remaining;
+        } else {
+            output.push(*byte);
+            bytes = rest;
+        }
+    }
+    String::from_utf8(output).map_err(|_| InstrumentError::Invalid("Mosaic sample path encoding"))
+}

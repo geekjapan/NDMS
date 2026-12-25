@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ClipId, NoteId, TrackId};
+use crate::{ClipId, DeviceId, NoteId, TrackId};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +70,72 @@ impl ExpressionDimension {
             Self::Pressure | Self::Slide => (0., 1.),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipLoop {
+    pub begin: f64,
+    pub end: f64,
+    pub offset: f64,
+    pub duration: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipWarp {
+    pub beats: f64,
+    pub markers: Vec<WarpMarker>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarpMarker {
+    pub beat: f64,
+    pub source_frame: f64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TrackOutput {
+    Default,
+    Disconnected,
+    Master,
+    Track { track: TrackId },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecordInput {
+    Hardware { first: u16, width: u8 },
+    Master,
+    Track { track: TrackId },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Audio,
+    Midi,
+    Instrument,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationPoint {
+    pub value: f64,
+    pub curve: f64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AutomationTarget {
+    Volume { track: TrackId },
+    Pan { track: TrackId },
+    Send { track: TrackId, bus: u8 },
+    Device { device: DeviceId, param: usize },
+    MasterVolume,
+    Tempo,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -158,5 +224,140 @@ pub enum Command {
         note: NoteId,
         dimension: ExpressionDimension,
         points: Vec<[f64; 2]>,
+    },
+    SetArmed {
+        track: TrackId,
+        value: bool,
+    },
+    SetInputMonitor {
+        track: TrackId,
+        value: bool,
+    },
+    SetNotePitch {
+        note: NoteId,
+        pitch: u8,
+    },
+    SetNoteVelocity {
+        note: NoteId,
+        velocity: f64,
+    },
+    SetNoteLength {
+        note: NoteId,
+        length: f64,
+    },
+    SetNoteArticulation {
+        note: NoteId,
+        articulation: Option<u32>,
+    },
+    SetClipGain {
+        clip: ClipId,
+        gain: f64,
+    },
+    SetClipReversed {
+        clip: ClipId,
+        reversed: bool,
+    },
+    SetClipActive {
+        clip: ClipId,
+        active: bool,
+    },
+    SetClipLoop {
+        clip: ClipId,
+        loop_region: Option<ClipLoop>,
+    },
+    ResizeMidiClip {
+        clip: ClipId,
+        length_beats: f64,
+    },
+    SetAudioClipTrim {
+        clip: ClipId,
+        source_offset_frames: f64,
+        length_frames: u64,
+    },
+    SplitAudioClip {
+        clip: ClipId,
+        split_frame: u64,
+    },
+    SetAudioClipWarp {
+        clip: ClipId,
+        warp: Option<ClipWarp>,
+    },
+    SelectAudioTake {
+        track: TrackId,
+        take_id: i32,
+    },
+    SetTrackOutput {
+        track: TrackId,
+        output: TrackOutput,
+    },
+    SetTrackGroup {
+        track: TrackId,
+        group: Option<TrackId>,
+    },
+    SetTrackMidiSources {
+        track: TrackId,
+        sources: Vec<TrackId>,
+    },
+    SetTrackRecordInput {
+        track: TrackId,
+        input: RecordInput,
+    },
+    SetSend {
+        track: TrackId,
+        bus: u8,
+        value: f64,
+    },
+    SetSendPre {
+        track: TrackId,
+        bus: u8,
+        value: bool,
+    },
+    SetCue {
+        track: TrackId,
+        value: bool,
+    },
+    SetCueVolume {
+        value: f64,
+    },
+    InsertDevice {
+        track: TrackId,
+        kind: DeviceKind,
+        builtin_kind: i32,
+        index: usize,
+    },
+    MoveDevice {
+        device: DeviceId,
+        index: usize,
+    },
+    RemoveDevice {
+        device: DeviceId,
+    },
+    SetDeviceParameter {
+        device: DeviceId,
+        index: usize,
+        value: f64,
+    },
+    SetDeviceBypass {
+        device: DeviceId,
+        bypassed: bool,
+    },
+    SetDeviceSidechain {
+        device: DeviceId,
+        source: Option<TrackId>,
+    },
+    SetSamplerSample {
+        device: DeviceId,
+        sample: String,
+    },
+    SetAutomationPoint {
+        target: AutomationTarget,
+        beat: f64,
+        point: Option<AutomationPoint>,
+    },
+    SetControllerPoint {
+        clip: ClipId,
+        controller: u16,
+        beat: f64,
+        value: Option<f64>,
     },
 }

@@ -88,43 +88,37 @@ impl Destination {
         };
         Ok(inspect(&saved, false))
     }
-}
 
-pub fn create(wav: Option<PathBuf>) -> Result<ProjectSession> {
-    let doc = ProjectDocument::new();
-    let Some(path) = wav else {
-        return Ok(ProjectSession::new(doc));
-    };
-    let path = path
-        .canonicalize()
-        .with_context(|| format!("could not open {}", path.display()))?;
-    let parent = path.parent().context("expected a WAV file")?;
-    let name = path
-        .file_stem()
-        .context("expected a WAV file")?
-        .to_string_lossy()
-        .into_owned();
-    let sample = path
-        .to_str()
-        .context("Nota requires a UTF-8 sample path")?
-        .to_owned();
-    let doc = doc.with_asset_roots(&[parent.to_path_buf()])?;
-    let mut session = ProjectSession::new(doc);
-    session.apply(
-        session.stamp(),
-        &[Command::CreateTrack {
-            kind: TrackKind::Audio,
-            name,
-        }],
-    )?;
-    let track = session.track_id(0).context("new track missing")?;
-    session.apply(
-        session.stamp(),
-        &[Command::CreateAudioClip {
+    pub fn create(self, audio: Option<PathBuf>) -> Result<Value> {
+        let doc = ProjectDocument::new();
+        let Some(path) = audio else {
+            return self.write(ProjectSession::new(doc));
+        };
+        let staging = tempfile::tempdir()?;
+        let staged = ndms_import::stage_import(&path, staging.path())
+            .with_context(|| format!("could not import {}", path.display()))?;
+        let name = path
+            .file_stem()
+            .context("expected an audio file")?
+            .to_string_lossy()
+            .into_owned();
+        let mut session = ProjectSession::new(doc);
+        session.apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: name.clone(),
+            }],
+        )?;
+        let track = session.track_id(0).context("new track missing")?;
+        session.import_audio_named(
+            session.stamp(),
             track,
-            start_beat: 0.,
-            sample,
-        }],
-    )?;
-    Ok(session)
+            0.,
+            staging.path(),
+            &staged.wav_path,
+            &name,
+        )?;
+        self.write(session)
+    }
 }

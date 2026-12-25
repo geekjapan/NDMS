@@ -1,0 +1,1134 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, Twin and TwinMod.
+
+mod effects;
+mod parameters;
+mod sequence;
+mod voice;
+
+use std::ops::Range;
+
+use ndms_effects::ProcessContext;
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+
+use crate::dsp::{Held, Key, Sustain, exp2_fast, expression_coeff, steps, velocity, wheel};
+use crate::pentad::dsp::{Decimator, STEEP, hash32};
+use crate::{InstrumentError, VoiceEngine};
+
+use effects::{FxControls, Inserts};
+pub(crate) use parameters::REGISTRATION;
+use parameters::{
+    DESTINATIONS, Global, MACROS, PartParam, ROUTE_START, ROUTES, SIDE, SIDE_HEAD, SideParam,
+    Values, part_index, read_state, side_index, stepped,
+};
+use sequence::{Event as SequenceEvent, Sequence};
+use voice::{
+    CONTROL, Controls, EnvParams, Lfo, LfoParams, Note, OscParams, VOICES, Voice, VoiceFrame,
+};
+
+fn time(value: f32, low: f64, high: f64) -> f32 {
+    (low * f64::from(exp2_fast((f64::from(value) * (high / low).log2()) as f32))) as f32
+}
+
+fn optional_time(value: f32, low: f64, high: f64) -> f32 {
+    if value < 0.002 {
+        0.0
+    } else {
+        time(value, low, high)
+    }
+}
+
+type MotionValues = [Option<(usize, f32)>; 4];
+
+struct Patch {
+    index: usize,
+    fixed: [f32; 8],
+    macros: [f32; MACROS],
+    sides: [[f32; SIDE]; 2],
+    routes: Vec<Route>,
+}
+
+#[derive(Clone, Copy)]
+struct Route {
+    source: usize,
+    destination: usize,
+    depth: [f32; 2],
+}
+
+impl Route {
+    fn amount(self, morph: f32, value: f32) -> f32 {
+        let [a, b] = self.depth;
+        let depth = if morph <= 0.0 {
+            a
+        } else if morph >= 1.0 {
+            b
+        } else {
+            a + (b - a) * morph
+        };
+        depth * value
+    }
+}
+
+impl Patch {
+    fn new(values: &Values, part: usize) -> Self {
+        let start = part_index(part);
+        let sides: [[f32; SIDE]; 2] = std::array::from_fn(|side| {
+            let start = side_index(part, side);
+            values[start..][..SIDE].try_into().unwrap()
+        });
+        let mut routes = Vec::new();
+        for idx in 0..ROUTES {
+            let src = steps(values[start + ROUTE_START + idx * 2], 63.0);
+            let dst = steps(values[start + ROUTE_START + idx * 2 + 1], 255.0);
+            let depth = sides
+                .each_ref()
+                .map(|side| (side[SIDE_HEAD + idx] - 0.5) * 2.0);
+            if (1..29).contains(&src)
+                && (1..6 + DESTINATIONS.len()).contains(&dst)
+                && depth != [0.0; 2]
+            {
+                routes.push(Route {
+                    source: src,
+                    destination: dst,
+                    depth,
+                });
+            }
+        }
+        Self {
+            index: part,
+            fixed: values[start..][..8].try_into().unwrap(),
+            macros: values[start + 8..][..MACROS].try_into().unwrap(),
+            sides,
+            routes,
+        }
+    }
+
+    fn eval(
+        &self,
+        morph: f32,
+        tempo: f64,
+        rate: f64,
+        offsets: &[f32; SIDE],
+        motion: &MotionValues,
+    ) -> Controls {
+        use SideParam::*;
+        let side = |parameter: SideParam| {
+            let index = parameter.index();
+            let side_value = |side: usize| {
+                let target = side_index(self.index, side) + index;
+                motion
+                    .iter()
+                    .flatten()
+                    .find(|&&(index, _)| index == target)
+                    .map_or(self.sides[side][index], |&(_, value)| value)
+            };
+            let a = side_value(0);
+            let b = side_value(1);
+            let value = if morph <= 0.0 || (stepped(index) && morph < 0.5) {
+                a
+            } else if morph >= 1.0 || stepped(index) {
+                b
+            } else {
+                a + (b - a) * morph
+            };
+            (value + offsets[index]).clamp(0.0, 1.0)
+        };
+        let part = |parameter: PartParam| self.fixed[parameter as usize];
+        let oscs = [
+            [O1Wave, O1Pw, O1Metal, O1Coarse, O1Fine, O1Level, O1Bal],
+            [O2Wave, O2Pw, O2Metal, O2Coarse, O2Fine, O2Level, O2Bal],
+        ]
+        .map(|params| {
+            let [wave, pw, metal, coarse, fine, level, balance] = params.map(side);
+            OscParams {
+                semitones: steps(coarse, 48.0) as f32 - 24.0 + (fine - 0.5),
+                shape: wave,
+                duty: 0.05 + 0.9 * pw,
+                metal,
+                level,
+                balance,
+            }
+        });
+        let envs = [
+            [
+                FEnvA, FEnvD, FEnvS, FEnvR, FEnvVel, FDCurve, FRCurve, FEnvExp,
+            ],
+            [
+                AEnvA, AEnvD, AEnvS, AEnvR, AEnvVel, ADCurve, ARCurve, AEnvExp,
+            ],
+            [
+                MEnvA, MEnvD, MEnvS, MEnvR, MEnvVel, MDCurve, MRCurve, MEnvExp,
+            ],
+        ]
+        .map(|params| {
+            let [attack, decay, sustain, release, velocity, dec, rel, exp] = params.map(side);
+            EnvParams {
+                attack: time(attack, 0.0005, 10.0),
+                decay: time(decay, 0.003, 15.0),
+                sustain,
+                release: time(release, 0.003, 15.0),
+                velocity,
+                shape: [dec, rel, exp],
+                curve: 0.5,
+                looping: false,
+            }
+        });
+        let [mut filter_env, mut amp_env, mut mod_env] = envs;
+        filter_env.curve = side(FEnvCurve);
+        amp_env.curve = side(AEnvCurve);
+        mod_env.looping = side(MEnvLoop) >= 0.5;
+        let mut lfos = [
+            [
+                Lfo1Shape, Lfo1Rate, Lfo1Sync, Lfo1Div, Lfo1Mode, Lfo1Retrig, Lfo1Fade, Lfo1Amt,
+            ],
+            [
+                Lfo2Shape, Lfo2Rate, Lfo2Sync, Lfo2Div, Lfo2Mode, Lfo2Retrig, Lfo2Fade, Lfo2Amt,
+            ],
+            [
+                Lfo3Shape, Lfo3Rate, Lfo3Sync, Lfo3Div, Lfo3Mode, Lfo3Retrig, Lfo3Fade, Lfo3Amt,
+            ],
+        ]
+        .map(|params| {
+            let [shape, frequency, sync, division, mode, retrig, fade, amount] = params.map(side);
+            let beats = [
+                32.0,
+                16.0,
+                8.0,
+                4.0,
+                2.0,
+                1.5,
+                1.0,
+                0.75,
+                2.0 / 3.0,
+                0.5,
+                1.0 / 3.0,
+                0.25,
+                1.0 / 6.0,
+                0.125,
+            ];
+            let hz = if sync >= 0.5 && tempo > 1.0 {
+                (rate / (tempo * beats[steps(division, 13.0)])) as f32
+            } else {
+                time(frequency, 0.02, 40.0)
+            };
+            LfoParams {
+                hz,
+                amount,
+                fade: optional_time(fade, 0.01, 10.0),
+                shape: steps(shape, 5.0),
+                global: mode >= 0.5,
+                retrigger: retrig >= 0.5,
+                symmetry: 0.5,
+                curve: 1.0,
+            }
+        });
+        lfos[2].symmetry = side(Lfo3Sym).clamp(0.02, 0.98);
+        lfos[2].curve = ((side(Lfo3Curve) - 0.5) * 4.0).exp2();
+        let cutoff = |value: f32| 4.321_928 + value * 9.965_784;
+        let env_amount = |value: f32| (value - 0.5) * 16.0;
+        let fm21 = side(Fm21);
+        let fm_filter = side(FmFilt);
+        let volume = part(PartParam::Vol);
+        Controls {
+            fx: FxControls {
+                enable: part(PartParam::FxOn) >= 0.5,
+                modulation: side(ModFxOn) >= 0.5,
+                mod_type: steps(side(ModFxType), 3.0),
+                delay: side(DlyOn) >= 0.5,
+                reverb: side(RevOn) >= 0.5,
+                mod_parameters: [side(ModFxRate), side(ModFxDepth), side(ModFxMix)],
+                delay_parameters: [
+                    side(DlyTime),
+                    side(DlySync),
+                    side(DlyDiv),
+                    side(DlyFb),
+                    side(DlyPingPong),
+                    side(DlyMix),
+                ],
+                reverb_parameters: [side(RevSize), side(RevDamp), side(RevMix)],
+            },
+            oscs,
+            lfos,
+            sync: side(Sync) >= 0.5,
+            osc_two_low: side(O2Lo) >= 0.5,
+            fm21: 4.0 * fm21 * fm21,
+            fm_filter: 6.0 * fm_filter * fm_filter,
+            noise: [side(NoiseLevel), side(NoiseColor), side(NoiseBal)],
+            mm: [
+                cutoff(side(MmCut)),
+                side(MmRes),
+                side(MmMode),
+                side(MmKey),
+                env_amount(side(MmEnv)),
+            ],
+            ladder: [
+                cutoff(side(LdCut)),
+                side(LdRes),
+                side(LdKey),
+                env_amount(side(LdEnv)),
+            ],
+            ladder_12: side(LdSlope) < 0.5,
+            route: side(Route),
+            brute: side(Brute),
+            drive: side(Drive),
+            envs: [filter_env, amp_env, mod_env],
+            mod_delay: optional_time(side(MEnvDly), 0.001, 5.0),
+            vibrato: side(VibAmt),
+            matrix_vibrato: 0.0,
+            drift: side(Drift),
+            detune: side(UniDetune),
+            spread: side(Spread),
+            spread_mode: steps(side(SpreadMode), 2.0),
+            mode: steps(part(PartParam::VoiceMode), 3.0),
+            glide: optional_time(part(PartParam::Glide), 0.005, 5.0),
+            glide_legato: part(PartParam::GlideLegato) >= 0.5,
+            octave: (steps(part(PartParam::Octave), 4.0) as f32 - 2.0) * 12.0,
+            gain: 2.0 * volume * volume,
+            pan: (part(PartParam::Pan) - 0.5) * 2.0,
+        }
+    }
+
+    fn morph(&self, motion: &MotionValues) -> f32 {
+        let index = PartParam::Morph as usize;
+        motion
+            .iter()
+            .rev()
+            .flatten()
+            .find(|&&(target, _)| target == part_index(self.index) + index)
+            .map_or(self.fixed[index], |&(_, value)| value)
+    }
+
+    fn modulate(
+        &self,
+        source: impl Fn(usize) -> f32,
+        rate: f64,
+        tempo: f64,
+        current: Controls,
+        motion: &MotionValues,
+    ) -> Controls {
+        let morph = self.morph(motion);
+        let mut shift = 0.0;
+        for route in &self.routes {
+            if route.destination == 1 {
+                shift += route.amount(morph, source(route.source));
+            }
+        }
+        let morphed = (morph + shift).clamp(0.0, 1.0);
+        let mut offsets = [0.0; SIDE];
+        let mut pitches = [0.0; 2];
+        let mut vibrato = 0.0;
+        let mut changed = shift != 0.0;
+        for route in &self.routes {
+            if route.destination == 1 {
+                continue;
+            }
+            let amount = route.amount(morphed, source(route.source));
+            if amount == 0.0 {
+                continue;
+            }
+            changed = true;
+            match route.destination {
+                2 => {
+                    pitches[0] += amount * 24.0;
+                    pitches[1] += amount * 24.0;
+                }
+                3 => pitches[0] += amount * 24.0,
+                4 => pitches[1] += amount * 24.0,
+                5 => vibrato += amount,
+                index => offsets[DESTINATIONS[index - 6].index()] += amount,
+            }
+        }
+        if !changed {
+            return current;
+        }
+        let mut controls = self.eval(morphed, tempo, rate, &offsets, motion);
+        for (oscillator, pitch) in controls.oscs.iter_mut().zip(pitches) {
+            oscillator.semitones += pitch;
+        }
+        controls.matrix_vibrato = vibrato;
+        controls
+    }
+
+    fn prepare_fx(&self, sample_rate: u32, active: bool) -> Result<Inserts, InstrumentError> {
+        let mut enabled = [false; 5];
+        if active && self.fixed[PartParam::FxOn as usize] >= 0.5 {
+            for morph in [0.0, 1.0] {
+                let control =
+                    self.eval(morph, 0.0, f64::from(sample_rate), &[0.0; SIDE], &[None; 4]);
+                for (prepared, enabled_on_side) in enabled.iter_mut().zip(control.fx.enabled()) {
+                    *prepared |= enabled_on_side;
+                }
+            }
+        }
+        Inserts::prepare(enabled, sample_rate)
+    }
+}
+
+struct Part {
+    patch: Patch,
+    held: Held<128>,
+    global_lfos: [Lfo; 3],
+    vibrato: [f32; CONTROL],
+    controls: Controls,
+    neutral_controls: Controls,
+    decimator: [Decimator<12>; 2],
+    fx: Inserts,
+    held_fx: Option<FxControls>,
+}
+
+impl Part {
+    fn new(
+        patch: Patch,
+        part: usize,
+        tempo: f64,
+        rate: f64,
+        layout: usize,
+    ) -> Result<Self, InstrumentError> {
+        let fx = patch.prepare_fx(rate as u32, part == 0 || layout != 0)?;
+        let controls = patch.eval(
+            patch.morph(&[None; 4]),
+            tempo,
+            rate,
+            &[0.0; SIDE],
+            &[None; 4],
+        );
+        Ok(Self {
+            fx,
+            held_fx: None,
+            patch,
+            held: Held::default(),
+            global_lfos: std::array::from_fn(|lfo| {
+                Lfo::new(hash32(0xa5a5 + (lfo + 3 * part) as u32))
+            }),
+            vibrato: [0.0; CONTROL],
+            controls,
+            neutral_controls: controls,
+            decimator: [Decimator::default(); 2],
+        })
+    }
+
+    fn reset(&mut self, part: usize) {
+        self.held = Held::default();
+        self.global_lfos =
+            std::array::from_fn(|lfo| Lfo::new(hash32(0xa5a5 + (lfo + 3 * part) as u32)));
+        self.decimator = [Decimator::default(); 2];
+        self.fx.reset();
+        self.held_fx = None;
+    }
+
+    fn global_source(
+        &self,
+        source: usize,
+        pad: [f32; 3],
+        wheel: f32,
+        mod_wheel: f32,
+        sequence: [f32; 2],
+    ) -> f32 {
+        match source {
+            1..=3 => {
+                let lfo = source - 1;
+                self.global_lfos[lfo].value
+                    * self.global_lfos[lfo].fade
+                    * self.neutral_controls.lfos[lfo].amount
+            }
+            13 => mod_wheel,
+            14 => wheel,
+            15 => (pad[0] - 0.5) * 2.0,
+            16 => (pad[1] - 0.5) * 2.0,
+            17 => pad[2],
+            19..=26 => self.patch.macros[source - 19],
+            27..=28 => sequence[source - 27],
+            _ => 0.0,
+        }
+    }
+}
+
+pub(crate) struct Twin {
+    parts: [Part; 2],
+    voices: [Voice; VOICES],
+    sustain: Sustain,
+    sequence: Option<Sequence>,
+    layout: usize,
+    split: u8,
+    cap: usize,
+    share: usize,
+    pad: [f32; 3],
+    bend_range: f32,
+    wheel: f32,
+    mod_wheel: f32,
+    pressure: f32,
+    slide: f32,
+    samples_per_beat: f64,
+    rate: f64,
+    oversampling: usize,
+    fade_length: usize,
+    expression_coefficient: f32,
+    order: u64,
+    clock: usize,
+    initialized: bool,
+    playing: bool,
+    transport_frame: f64,
+}
+
+impl Twin {
+    pub(crate) fn prepare(
+        _doc: &ProjectDocument,
+        _instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        let (values, patterns) = read_state(state)?;
+        let global = |i: Global| values[i as usize];
+        let sequence = (global(Global::GSeqOn) >= 0.5).then(|| Sequence::new(&values, patterns));
+        let layout = steps(global(Global::GMode), 2.0);
+        let cap = 4 + steps(global(Global::GVoices), 8.0);
+        let share = (2 + 2 * steps(global(Global::GShare), 4.0)).clamp(2, cap - 2);
+        let rate = f64::from(sample_rate);
+        let samples_per_beat = rate * 0.5;
+        let parts = [
+            Part::new(Patch::new(&values, 0), 0, samples_per_beat, rate, layout)?,
+            Part::new(Patch::new(&values, 1), 1, samples_per_beat, rate, layout)?,
+        ];
+        let voices = std::array::from_fn(|index| {
+            Voice::new(
+                index,
+                parts[usize::from(layout != 0 && index >= share)].controls,
+            )
+        });
+        Ok(Self {
+            parts,
+            voices,
+            sustain: Sustain::default(),
+            sequence,
+            layout,
+            cap,
+            share,
+            split: steps(global(Global::GSplitKey), 127.0) as u8,
+            pad: [
+                global(Global::GPadX),
+                global(Global::GPadY),
+                global(Global::GPadZ),
+            ],
+            bend_range: [2.0, 5.0, 12.0, 24.0][steps(global(Global::GBendRange), 3.0)],
+            wheel: 0.0,
+            mod_wheel: 0.0,
+            pressure: 0.0,
+            slide: 0.0,
+            samples_per_beat,
+            rate,
+            oversampling: if rate >= 88000.0 { 1 } else { 2 },
+            fade_length: ((rate * 0.004) as usize).max(1),
+            expression_coefficient: expression_coeff(rate),
+            order: 0,
+            clock: 0,
+            initialized: false,
+            playing: false,
+            transport_frame: 0.0,
+        })
+    }
+
+    fn slice(&self, part: usize) -> Range<usize> {
+        match (self.layout, part) {
+            (0, 0) => 0..self.cap,
+            (0, _) => self.cap..self.cap,
+            (_, 0) => 0..self.share,
+            (_, _) => self.share..self.cap,
+        }
+    }
+
+    fn global_expression(&self) -> [f32; 3] {
+        [self.wheel * self.bend_range, self.pressure, self.slide]
+    }
+
+    fn start(&mut self, index: usize, part: usize, note: Note) {
+        let slice = self.slice(part);
+        let first = slice
+            .into_iter()
+            .all(|other| other == index || !self.voices[other].gate);
+        let controls = self.parts[part].controls;
+        if first {
+            for (lfo, params) in self.parts[part].global_lfos.iter_mut().zip(controls.lfos) {
+                if params.global && params.retrigger {
+                    lfo.phase = 0.0;
+                }
+                if params.global && params.fade > 0.0 {
+                    lfo.fade = 0.0;
+                }
+            }
+        }
+        self.order = self.order.wrapping_add(1);
+        let expression = self.global_expression();
+        self.voices[index].start(index, note, self.order, controls, self.rate, expression);
+    }
+
+    fn note_on(&mut self, key: Key, velocity: f32) {
+        if key.pitch > 127 {
+            return;
+        }
+        if !self.initialized {
+            self.update();
+        }
+        if let Some(sequence) = &mut self.sequence
+            && sequence.press(key.pitch, velocity, self.playing, self.samples_per_beat)
+        {
+            return;
+        }
+        let parts = match self.layout {
+            1 => 0..2,
+            2 if key.pitch >= self.split => 1..2,
+            _ => 0..1,
+        };
+        for part in parts {
+            let slice = self.slice(part);
+            let held = self.parts[part].held.last().is_some();
+            self.parts[part].held.push(key, true);
+            let ctl = self.parts[part].controls;
+            let glide = ctl.glide > 0.0 && (!ctl.glide_legato || held);
+            let mut note = Note {
+                key,
+                velocity,
+                stack: 0,
+                stack_len: 1,
+                glide,
+                expressions: [None; 3],
+                sequence: false,
+            };
+            if ctl.mode == 0 {
+                let same = slice.clone().find(|&i| {
+                    let voice = &self.voices[i];
+                    voice.gate
+                        && !voice.sequence
+                        && voice.note.pitch == key.pitch
+                        && voice.pending.is_none()
+                });
+                self.allocate(part, note, same);
+                continue;
+            }
+            let length = if ctl.mode == 3 { slice.len() } else { 1 };
+            note.stack_len = length;
+            for stack in 0..length {
+                let index = slice.start + stack;
+                if !held || ctl.mode == 1 {
+                    note.stack = stack;
+                    self.start(index, part, note);
+                } else {
+                    self.voices[index].tune(key, glide);
+                }
+            }
+        }
+    }
+
+    fn allocate(&mut self, part: usize, note: Note, same: Option<usize>) {
+        let slice = self.slice(part);
+        let index = same
+            .or_else(|| {
+                slice
+                    .clone()
+                    .filter(|&i| self.voices[i].pending.is_none())
+                    .min_by_key(|&i| {
+                        (
+                            self.voices[i].active,
+                            self.voices[i].gate,
+                            self.voices[i].order,
+                        )
+                    })
+            })
+            .unwrap_or(slice.start);
+        if same.is_none() && (self.voices[index].gate || self.voices[index].pending.is_some()) {
+            self.voices[index].pending = Some(note);
+            self.voices[index].fade = self.fade_length;
+            self.voices[index].gate = false;
+        } else {
+            self.start(index, part, note);
+        }
+    }
+
+    fn sequence_events(&mut self, now: f64) {
+        let Some(sequence) = &mut self.sequence else {
+            return;
+        };
+        let mut events = [None; 64];
+        let count = sequence.service(now, self.samples_per_beat, self.playing, &mut events);
+        let target = sequence.target;
+        let parts = match (self.layout, target) {
+            (0, _) | (_, 0) => 0..1,
+            (_, 1) => 1..2,
+            _ => 0..2,
+        };
+        for event in events[..count].iter().flatten() {
+            match *event {
+                SequenceEvent::On(pitch, velocity, held) => {
+                    let key = Key {
+                        id: u64::MAX - u64::from(pitch),
+                        pitch,
+                        channel: 0,
+                    };
+                    let mut note = Note {
+                        key,
+                        velocity,
+                        stack: 0,
+                        stack_len: 1,
+                        glide: false,
+                        expressions: [None; 3],
+                        sequence: true,
+                    };
+                    for part in parts.clone() {
+                        let slice = self.slice(part);
+                        let controls = self.parts[part].controls;
+                        if controls.mode == 0 {
+                            self.allocate(part, note, None);
+                            continue;
+                        }
+                        let length = if controls.mode == 3 { slice.len() } else { 1 };
+                        let legato = held > 1 && controls.mode != 1;
+                        note.stack_len = length;
+                        note.glide = controls.glide > 0.0;
+                        for stack in 0..length {
+                            let index = slice.start + stack;
+                            if legato && self.voices[index].gate {
+                                self.voices[index].tune(key, note.glide);
+                                self.voices[index].sequence = true;
+                            } else {
+                                note.stack = stack;
+                                self.start(index, part, note);
+                            }
+                        }
+                    }
+                }
+                SequenceEvent::Off(pitch) => {
+                    for voice in &mut self.voices {
+                        if voice.gate && voice.sequence && voice.note.pitch == pitch {
+                            voice.release(0.0);
+                        }
+                        if voice
+                            .pending
+                            .is_some_and(|note| note.sequence && note.key.pitch == pitch)
+                        {
+                            voice.pending = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn note_off(&mut self, key: Key, velocity: f32) {
+        if self
+            .sequence
+            .as_mut()
+            .is_some_and(|sequence| sequence.release(key.pitch))
+        {
+            return;
+        }
+        for part in 0..2 {
+            let slice = self.slice(part);
+            let held = self.parts[part].held.remove(key);
+            let ctl = self.parts[part].controls;
+            if ctl.mode == 0 {
+                for voice in &mut self.voices[slice] {
+                    if voice.gate && !voice.sequence && voice.note == key {
+                        voice.release(velocity);
+                    }
+                    if voice
+                        .pending
+                        .is_some_and(|note| !note.sequence && note.key == key)
+                    {
+                        voice.pending = None;
+                    }
+                }
+            } else if held {
+                let fallback = self.parts[part].held.last();
+                for voice in &mut self.voices[slice] {
+                    if voice.gate && !voice.sequence && voice.note == key {
+                        if let Some(key) = fallback {
+                            voice.tune(key, ctl.glide > 0.0);
+                        } else {
+                            voice.release(velocity);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn express(&mut self, pitch: u8, key: Option<u64>, dimension: ExpressionDimension, value: f32) {
+        let global = self.global_expression();
+        for voice in &mut self.voices {
+            let matches = |note: Key| note.pitch == pitch && key.is_none_or(|id| note.id == id);
+            if voice.gate && !voice.sequence && matches(voice.note) {
+                voice.expr.set(dimension, value, global);
+            }
+            if let Some(note) = &mut voice.pending
+                && !note.sequence
+                && matches(note.key)
+            {
+                let index = match dimension {
+                    ExpressionDimension::Pitch => 0,
+                    ExpressionDimension::Pressure => 1,
+                    ExpressionDimension::Timbre => 2,
+                };
+                note.expressions[index] = Some(value);
+            }
+        }
+    }
+
+    fn update(&mut self) {
+        self.initialized = true;
+        let rate = self.rate;
+        let tempo = self.samples_per_beat;
+        let (mut pad, wheel, mod_wheel) = (self.pad, self.wheel, self.mod_wheel);
+        let (motion, sequence_values) =
+            self.sequence
+                .as_ref()
+                .map_or(([None; 4], [0.0; 2]), |sequence| {
+                    (
+                        sequence.overrides(self.transport_frame, self.playing),
+                        [f32::from(sequence.gate), sequence.step_value],
+                    )
+                });
+        for &(target, value) in motion.iter().flatten() {
+            let target = target.wrapping_sub(Global::GPadX as usize);
+            if target < pad.len() {
+                pad[target] = value;
+            }
+        }
+        for part_index in 0..if self.layout == 0 { 1 } else { 2 } {
+            let slice = self.slice(part_index);
+            let part = &mut self.parts[part_index];
+            let base = part.patch.eval(
+                part.patch.morph(&motion),
+                tempo,
+                rate,
+                &[0.0; SIDE],
+                &motion,
+            );
+            part.neutral_controls = base;
+            part.controls = part.patch.modulate(
+                |src| {
+                    if (1..=3).contains(&src) && !base.lfos[src - 1].global {
+                        0.0
+                    } else {
+                        part.global_source(src, pad, wheel, mod_wheel, sequence_values)
+                    }
+                },
+                rate,
+                tempo,
+                base,
+                &motion,
+            );
+            for (lfo, params) in part.global_lfos.iter_mut().zip(part.controls.lfos) {
+                if params.global {
+                    lfo.fade(rate, CONTROL, params.fade);
+                }
+            }
+            for lfo in 1..3 {
+                let params = part.controls.lfos[lfo];
+                if params.global {
+                    part.global_lfos[lfo].step(rate, CONTROL, params);
+                }
+            }
+            let mut newest = None;
+            for voice in &mut self.voices[slice] {
+                if !voice.active {
+                    continue;
+                }
+                for lfo in 1..3 {
+                    let params = voice.controls.lfos[lfo];
+                    if !params.global {
+                        voice.lfos[lfo].step(rate, CONTROL, params);
+                    }
+                    voice.lfos[lfo].fade(rate, CONTROL, params.fade);
+                }
+                let controls = part.patch.modulate(
+                    |src| match src {
+                        1..=3 if !part.controls.lfos[src - 1].global => {
+                            let i = src - 1;
+                            voice.lfos[i].value * voice.lfos[i].fade * voice.controls.lfos[i].amount
+                        }
+                        4 => voice.envs[0].level,
+                        5 => voice.envs[1].level,
+                        6 => {
+                            voice.envs[2].level
+                                * (1.0 - voice.controls.envs[2].velocity * (1.0 - voice.velocity))
+                        }
+                        7 => voice.velocity,
+                        8 => voice.release_velocity,
+                        9 => ((f32::from(voice.note.pitch) - 60.0) / 60.0).clamp(-1.0, 1.0),
+                        10 => voice.expr.pressure(),
+                        11 => voice.expr.slide(),
+                        12 => (voice.expr.bend() as f32 / 24.0).clamp(-1.0, 1.0),
+                        18 => voice.random,
+                        _ => part.global_source(src, pad, wheel, mod_wheel, sequence_values),
+                    },
+                    rate,
+                    tempo,
+                    base,
+                    &motion,
+                );
+                voice.configure(controls, rate, false);
+                if newest.is_none_or(|(order, _)| voice.order > order) {
+                    newest = Some((voice.order, controls.fx));
+                }
+            }
+            let mut fx = part.controls.fx;
+            // A per-voice route targeted at an insert follows the latest sounding note and holds
+            // the parameter through its echo or reverb tail.
+            let mod_fx_target = part.patch.routes.iter().any(|route| {
+                let src = route.source;
+                let per_voice = match src {
+                    1..=3 => !part.controls.lfos[src - 1].global,
+                    4..=12 | 18 => true,
+                    _ => false,
+                };
+                per_voice
+                    && route.destination >= 6
+                    && matches!(
+                        DESTINATIONS[route.destination - 6],
+                        SideParam::ModFxRate
+                            | SideParam::ModFxDepth
+                            | SideParam::ModFxMix
+                            | SideParam::DlyTime
+                            | SideParam::DlyFb
+                            | SideParam::DlyMix
+                            | SideParam::RevSize
+                            | SideParam::RevDamp
+                            | SideParam::RevMix
+                    )
+            });
+            if let Some((_, voice_fx)) = newest {
+                part.held_fx = Some(voice_fx);
+            }
+            if mod_fx_target && let Some(held) = part.held_fx {
+                fx.mod_parameters = held.mod_parameters;
+                fx.delay_parameters = held.delay_parameters;
+                fx.reverb_parameters = held.reverb_parameters;
+            }
+            part.fx.update(fx);
+            let params = part.controls.lfos[0];
+            if params.global {
+                for value in &mut part.vibrato {
+                    *value = part.global_lfos[0].step(rate, 1, params);
+                }
+            }
+        }
+    }
+}
+
+impl VoiceEngine for Twin {
+    fn event(&mut self, event: &MidiEvent) {
+        let key = |id, pitch| Key {
+            id,
+            pitch,
+            channel: event.channel,
+        };
+        match event.kind {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity: value,
+            } if value > 0 => {
+                let key = key(note_id, pitch);
+                self.sustain.forget(key);
+                self.note_on(key, velocity(value));
+            }
+            MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity: value,
+            } => {
+                let key = key(note_id, pitch);
+                if !self.sustain.defer(key) {
+                    self.note_off(key, velocity(value));
+                }
+            }
+            MidiEventKind::NoteOn { note_id, pitch, .. } => {
+                let key = key(note_id, pitch);
+                if !self.sustain.defer(key) {
+                    self.note_off(key, 0.0);
+                }
+            }
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            } => {
+                self.sustain.pedal(event.channel, value);
+                while let Some(key) = self.sustain.release_next() {
+                    self.note_off(key, 0.0);
+                }
+            }
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value,
+            } => self.mod_wheel = velocity(value),
+            MidiEventKind::ControlChange {
+                controller: 74,
+                value,
+            } => self.slide = velocity(value) - 0.5,
+            MidiEventKind::PitchBend { value } => self.wheel = wheel(value),
+            MidiEventKind::ChannelPressure { value } => self.pressure = velocity(value),
+            MidiEventKind::PolyPressure { pitch, value } => {
+                self.express(pitch, None, ExpressionDimension::Pressure, velocity(value))
+            }
+            MidiEventKind::Expression {
+                note_id,
+                pitch,
+                dimension,
+                value,
+            } => self.express(pitch, Some(note_id), dimension, value),
+            MidiEventKind::AllNotesOff => self.reset(),
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, output: &mut [[f32; 2]]) {
+        let voice_frame = VoiceFrame {
+            rate: self.rate,
+            oversampling: self.oversampling,
+            global: self.global_expression(),
+            expression_coeff: self.expression_coefficient,
+            mod_wheel: self.mod_wheel,
+        };
+        let parts = if self.layout == 0 { 1 } else { 2 };
+        let mut cursor = 0;
+        while cursor < output.len() {
+            if self.clock == 0 {
+                self.update();
+            }
+            let count = (CONTROL - self.clock).min(output.len() - cursor);
+            let mut part_buffers = [[[0.0; 2]; CONTROL]; 2];
+            for frame in 0..count {
+                if self.sequence.is_some() {
+                    self.sequence_events(self.transport_frame + frame as f64);
+                }
+                for (part, part_buffer) in part_buffers.iter_mut().enumerate().take(parts) {
+                    let mut mix = [[0.0; 2]; 2];
+                    for index in self.slice(part) {
+                        if !self.voices[index].active {
+                            continue;
+                        }
+                        let fade = if self.voices[index].fade > 0 {
+                            self.voices[index].fade -= 1;
+                            if self.voices[index].fade == 0 {
+                                if let Some(note) = self.voices[index].pending.take() {
+                                    self.voices[index]
+                                        .envs
+                                        .iter_mut()
+                                        .for_each(|env| env.level = 0.0);
+                                    self.start(index, part, note);
+                                } else {
+                                    self.voices[index].active = false;
+                                    self.voices[index].gate = false;
+                                    self.voices[index].envs =
+                                        std::array::from_fn(|_| voice::Env::default());
+                                    continue;
+                                }
+                            }
+                            if self.voices[index].fade == 0 {
+                                1.0
+                            } else {
+                                self.voices[index].fade as f32 * (1.0 / self.fade_length as f32)
+                            }
+                        } else {
+                            1.0
+                        };
+                        let lfo = self.parts[part].vibrato[self.clock];
+                        let signal = self.voices[index].tick(voice_frame, fade, lfo);
+                        for (sum, signal) in mix.iter_mut().zip(signal) {
+                            sum[0] += signal[0];
+                            sum[1] += signal[1];
+                        }
+                    }
+                    for (channel, output) in part_buffer[frame].iter_mut().enumerate() {
+                        let signal = if self.oversampling == 2 {
+                            self.parts[part].decimator[channel].tick(
+                                mix[0][channel],
+                                mix[1][channel],
+                                &STEEP,
+                            )
+                        } else {
+                            mix[0][channel]
+                        };
+                        *output = signal * 0.353;
+                    }
+                }
+
+                self.clock = (self.clock + 1) % CONTROL;
+            }
+            let context = ProcessContext {
+                start_frame: self.transport_frame as u64,
+                beat: f64::NAN, // Twin's internal modulators are free running.
+                bpm: self.rate * 60.0 / self.samples_per_beat,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            };
+            let destination = &mut output[cursor..cursor + count];
+            for (part, buffer) in self.parts.iter_mut().zip(&mut part_buffers).take(parts) {
+                part.fx.process(&mut buffer[..count], context);
+                for (output, sample) in destination.iter_mut().zip(buffer) {
+                    output[0] += sample[0];
+                    output[1] += sample[1];
+                }
+            }
+            cursor += count;
+            self.transport_frame += count as f64;
+        }
+    }
+
+    fn reset(&mut self) {
+        let cap = self.share;
+        let split = self.layout != 0;
+        self.voices = std::array::from_fn(|i| {
+            Voice::new(i, self.parts[usize::from(split && i >= cap)].controls)
+        });
+        self.parts[0].reset(0);
+        self.parts[1].reset(1);
+        self.sustain = Sustain::default();
+        if let Some(sequence) = &mut self.sequence {
+            sequence.reset();
+        }
+        self.wheel = 0.0;
+        self.mod_wheel = 0.0;
+        self.pressure = 0.0;
+        self.slide = 0.0;
+        self.clock = 0;
+        self.order = 0;
+        self.initialized = false;
+    }
+
+    fn tail_frames(&self) -> u64 {
+        // A release routed through the matrix can reach the full 15 s mapping.
+        ((self.rate * 24.0).ceil() as u64).saturating_add(
+            self.parts
+                .iter()
+                .map(|part| part.fx.tail_frames())
+                .max()
+                .unwrap_or(0),
+        )
+    }
+
+    fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
+        if samples_per_beat.is_finite() && samples_per_beat > 0.0 {
+            self.samples_per_beat = samples_per_beat;
+        }
+    }
+
+    fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
+        self.set_samples_per_beat(samples_per_beat);
+        if !beat.is_finite() {
+            return;
+        }
+        let frame = (beat * self.samples_per_beat).round();
+        let jumped = playing && self.playing && (frame - self.transport_frame).abs() > 2.0;
+        if (jumped || (playing && !self.playing)) && self.voices.iter().all(|voice| !voice.active) {
+            self.reset();
+        }
+        if let Some(sequence) = &mut self.sequence {
+            sequence.transport(self.playing, playing, jumped);
+        }
+        self.transport_frame = frame;
+        self.playing = playing;
+    }
+}

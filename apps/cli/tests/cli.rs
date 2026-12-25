@@ -249,3 +249,112 @@ fn recover_reopens_an_interrupted_session_without_consuming_recovery() {
     );
     assert_eq!(report, success(cli("recover").arg(&root)));
 }
+
+#[test]
+fn compressed_formats_and_stems_can_be_reimported_without_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    for format in ["pcm24", "flac16", "flac24", "mp3"] {
+        let out = dir.path().join(format!("信号-{format}"));
+        let mut export = ndms("render");
+        export
+            .arg(&out)
+            .args(["--format", format, "--normalize", "--block-size", "113"]);
+        if format == "flac16" {
+            export.arg("--dither");
+        }
+        let rendered = success(&mut export);
+        assert_eq!(rendered["frames"], 4800);
+        assert!(rendered["gain"].as_f64().unwrap() > 1.);
+        let saved = dir.path().join(format!("{format}.nota"));
+        let project = success(cli("new").arg(&saved).arg("--audio").arg(&out));
+        assert_eq!(project["tracks"][0]["name"], format!("信号-{format}"));
+        fs::remove_file(&out).unwrap();
+        let stems = dir.path().join(format!("stems-{format}"));
+        let mut command = cli("render");
+        command.arg(&saved).arg(&stems).arg("--stems");
+        let report = success(&mut command);
+        assert_eq!(report["frames"], 4800);
+        let stem = PathBuf::from(report["files"][0].as_str().unwrap());
+        assert_eq!(stem.parent(), Some(stems.as_path()));
+        let before = fs::read(&stem).unwrap();
+        assert!(
+            Audio::read(&stem)
+                .unwrap()
+                .frames
+                .iter()
+                .any(|frame| frame[0].abs() > 0.1)
+        );
+        assert!(!command.output().unwrap().status.success());
+        assert_eq!(fs::read(&stem).unwrap(), before);
+    }
+}
+
+#[test]
+fn export_tail_and_raw_range_preserve_position_and_unsupported_options_publish_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("one.f32le");
+    let report = success(ndms("render").arg(&raw).args([
+        "--format",
+        "f32le",
+        "--start-frame",
+        "257",
+        "--frames",
+        "1",
+        "--one-bar-tail",
+    ]));
+    assert_eq!(report["frames"], 96001);
+    let data = fs::read(&raw).unwrap();
+    let expected = include_bytes!("../../../tests/reference/offline128.f32le");
+    assert_eq!(&data[..8], &expected[257 * 8..258 * 8]);
+    assert_eq!(data.len(), 96001 * 8);
+    let missing = dir.path().join("bad");
+    for args in [
+        vec!["--dither", "--format", "mp3"],
+        vec!["--format", "mp3", "--rate", "96000"],
+    ] {
+        assert!(
+            !ndms("render")
+                .arg(&missing)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!missing.exists());
+    }
+}
+
+#[test]
+fn standard_midi_file_is_a_playable_independent_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let midi = dir.path().join("打鍵.mid");
+    // A single A4 test pulse on channel 3, one quarter at 96 PPQ.
+    let data = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk\x00\x00\x00\x0c\x00\x92\x45\x60\x60\x82\x45\x00\x00\xff\x2f\x00";
+    fs::write(&midi, data).unwrap();
+    let saved = dir.path().join("portable.nota");
+    let mut command = cli("new");
+    command.arg(&saved).arg("--midi").arg(&midi);
+    assert!(
+        !command
+            .arg("--audio")
+            .arg(fixture())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!saved.exists());
+    let report = success(cli("new").arg(&saved).arg("--midi").arg(&midi));
+    assert_eq!(report["tracks"][0]["midi_clips"], 1);
+    fs::remove_file(midi).unwrap();
+    let out = dir.path().join("note.wav");
+    success(
+        cli("render")
+            .arg(&saved)
+            .arg(&out)
+            .args(["--frames", "4096"]),
+    );
+    let audio = Audio::read(&out).unwrap();
+    assert!(audio.frames.iter().any(|[l, r]| l.abs() + r.abs() > 0.001));
+}

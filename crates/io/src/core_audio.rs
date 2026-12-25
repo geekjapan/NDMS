@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::{
-    AudioDeviceInfo, Counters, IoError, OutputConfig, OutputProblem, OutputSettings, backend_error,
-    verify_setting, write_output,
+    AudioDeviceInfo, Counters, IoError, MonitorEndpoint, OutputConfig, OutputProblem,
+    OutputSettings, backend_error, verify_setting, write_output,
 };
 use coreaudio::audio_unit::{
     AudioUnit, Element, IOType, Scope,
@@ -67,7 +67,7 @@ unsafe fn property<T: Copy>(device: u32, selector: u32, scope: u32) -> Option<T>
     }
 }
 
-fn string_property(device: u32, selector: u32) -> Option<String> {
+pub(crate) fn string_property(device: u32, selector: u32) -> Option<String> {
     let raw =
         unsafe { property::<*mut CFString>(device, selector, kAudioObjectPropertyScopeGlobal) }?;
     // CoreAudio transfers a retained CFString for the device name and UID.
@@ -75,7 +75,18 @@ fn string_property(device: u32, selector: u32) -> Option<String> {
     Some(owned.to_string())
 }
 
-fn sample_rate(device: u32) -> Option<u32> {
+pub(crate) fn is_alive(device: u32) -> bool {
+    unsafe {
+        property::<u32>(
+            device,
+            kAudioDevicePropertyDeviceIsAlive,
+            kAudioObjectPropertyScopeGlobal,
+        )
+    }
+    .is_some_and(|alive| alive != 0)
+}
+
+pub(crate) fn sample_rate(device: u32) -> Option<u32> {
     let rate = unsafe {
         property::<f64>(
             device,
@@ -86,7 +97,7 @@ fn sample_rate(device: u32) -> Option<u32> {
     (rate >= 1.0 && rate <= f64::from(u32::MAX) && rate.fract() == 0.0).then_some(rate as u32)
 }
 
-fn buffer_frames(device: u32) -> Option<u32> {
+pub(crate) fn buffer_frames(device: u32) -> Option<u32> {
     unsafe {
         property::<u32>(
             device,
@@ -97,14 +108,13 @@ fn buffer_frames(device: u32) -> Option<u32> {
     .filter(|frames| *frames != 0)
 }
 
-fn output_latency_frames(device: u32, buffer: Option<u32>) -> Option<u32> {
-    let scope = kAudioObjectPropertyScopeOutput;
+pub(crate) fn latency_frames(device: u32, scope: u32, buffer: Option<u32>) -> Option<u32> {
     let device_latency = unsafe { property::<u32>(device, kAudioDevicePropertyLatency, scope) }?;
     let safety = unsafe { property::<u32>(device, kAudioDevicePropertySafetyOffset, scope) }?;
     buffer?.checked_add(device_latency)?.checked_add(safety)
 }
 
-fn channels(device: u32, scope: u32) -> Option<u16> {
+pub(crate) fn channels(device: u32, scope: u32) -> Option<u16> {
     let mut address = address(kAudioDevicePropertyStreamConfiguration, scope);
     let mut bytes = 0;
     let status = unsafe {
@@ -160,11 +170,11 @@ fn channels(device: u32, scope: u32) -> Option<u16> {
         })
 }
 
-fn id(device: u32) -> Option<String> {
+pub(crate) fn id(device: u32) -> Option<String> {
     string_property(device, kAudioDevicePropertyDeviceUID).map(|uid| format!("coreaudio:{uid}"))
 }
 
-fn device_ids() -> Result<Vec<u32>, IoError> {
+pub(crate) fn device_ids() -> Result<Vec<u32>, IoError> {
     get_audio_device_ids().map_err(|error| backend_error("enumeration", error))
 }
 
@@ -239,7 +249,11 @@ impl Device {
                 channels,
                 pair: settings.pair,
                 buffer_frames,
-                latency_frames: output_latency_frames(device, buffer_frames),
+                latency_frames: latency_frames(
+                    device,
+                    kAudioObjectPropertyScopeOutput,
+                    buffer_frames,
+                ),
                 sample_format: "f32".into(),
             },
         ))
@@ -250,6 +264,7 @@ impl Device {
         mut config: OutputConfig,
         endpoint: AudioEndpoint,
         counters: Arc<Counters>,
+        monitor: MonitorEndpoint,
     ) -> Result<(Stream, OutputConfig), IoError> {
         let mut stream = Stream {
             unit: AudioUnit::new_uninitialized(IOType::HalOutput)
@@ -258,6 +273,7 @@ impl Device {
                 endpoint,
                 config: config.clone(),
                 counters,
+                monitor,
             })),
             device: self.id,
             expected_rate: config.sample_rate,
@@ -318,7 +334,11 @@ impl Device {
             return Err(IoError::UnsupportedOutputConfig);
         }
         config.buffer_frames = buffer_frames(self.id);
-        config.latency_frames = output_latency_frames(self.id, config.buffer_frames);
+        config.latency_frames = latency_frames(
+            self.id,
+            kAudioObjectPropertyScopeOutput,
+            config.buffer_frames,
+        );
         verify_setting("buffer frames", self.requested_buffer, config.buffer_frames)?;
         if stream.problem().is_some() {
             return Err(IoError::AudioDeviceUnavailable(config.device_id));
@@ -342,14 +362,7 @@ pub(crate) struct Stream {
 
 impl Stream {
     pub(crate) fn problem(&self) -> Option<OutputProblem> {
-        let alive = unsafe {
-            property::<u32>(
-                self.device,
-                kAudioDevicePropertyDeviceIsAlive,
-                kAudioObjectPropertyScopeGlobal,
-            )
-        };
-        if alive.is_none_or(|alive| alive == 0) {
+        if !is_alive(self.device) {
             return Some(OutputProblem::DeviceUnavailable);
         }
         if sample_rate(self.device) != Some(self.expected_rate)
@@ -366,6 +379,7 @@ struct Callback {
     endpoint: AudioEndpoint,
     config: OutputConfig,
     counters: Arc<Counters>,
+    monitor: MonitorEndpoint,
 }
 
 unsafe extern "C-unwind" fn render_callback(
@@ -408,6 +422,7 @@ unsafe extern "C-unwind" fn render_callback(
         output,
         &context.config,
         &context.counters,
+        &mut context.monitor,
         |sample| sample,
     );
     0

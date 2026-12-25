@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_media::Audio;
+use ndms_transport::TempoMap;
+use serde_json::{Value, json};
+
+use crate::edit::{Candidate, list, object, set_number, validate_number, validate_span};
+use crate::identity::{ClipPosition, items};
+use crate::{ClipId, ClipKind, ClipLoop, ClipWarp, Command, SessionError};
+
+pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
+    use Command::*;
+    match command {
+        SetClipGain { clip, gain } => {
+            validate_number(
+                *gain,
+                0.,
+                f64::from(f32::MAX),
+                "clip gain must be finite and nonnegative",
+            )?;
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            set_number(edit.clip_mut(pos)?, "gain", *gain, 1.)?;
+        }
+        SetClipReversed { clip, reversed } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            let clip = edit.clip_mut(pos)?;
+            if clip["reversed"].as_bool().unwrap_or(false) != *reversed {
+                ensure_simple(clip, &["retainedTiming", "takeId"])?;
+                object(clip, "audio clip")?.insert("reversed".into(), json!(reversed));
+            }
+        }
+        SetClipActive { clip, active } => {
+            let pos = edit.clip_position(*clip)?;
+            let clip = edit.clip_mut(pos)?;
+            if clip["active"].as_bool().unwrap_or(true) != *active {
+                object(clip, "clip")?.insert("active".into(), json!(active));
+            }
+        }
+        SetClipLoop { clip, loop_region } => {
+            let pos = edit.clip_position(*clip)?;
+            set_loop(edit.clip_mut(pos)?, pos.kind, *loop_region)?;
+        }
+        ResizeMidiClip { clip, length_beats } => {
+            let pos = position(edit, *clip, ClipKind::Midi)?;
+            let clip = edit.clip_mut(pos)?;
+            validate_span(clip["startBeat"].as_f64().unwrap_or(0.), *length_beats)?;
+            if clip["loop"].is_null()
+                && items(&clip["notes"]).iter().any(|note| {
+                    note["start"].as_f64().unwrap_or(0.) + note["length"].as_f64().unwrap_or(0.)
+                        > *length_beats
+                })
+            {
+                return Err(SessionError::InvalidEdit(
+                    "new clip length would conceal notes",
+                ));
+            }
+            set_number(clip, "lengthBeats", *length_beats, 0.)?;
+        }
+        SetAudioClipTrim {
+            clip,
+            source_offset_frames,
+            length_frames,
+        } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            let geometry = audio_geometry(edit, pos)?;
+            let clip = edit.clip_mut(pos)?;
+            ensure_source_geometry_editable(clip)?;
+            check_region(*source_offset_frames, *length_frames, geometry.frames)?;
+            set_number(clip, "sourceOffsetFrames", *source_offset_frames, 0.)?;
+            set_length(clip, *length_frames)?;
+        }
+        SplitAudioClip { clip, split_frame } => split(edit, *clip, *split_frame)?,
+        SetAudioClipWarp { clip, warp } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            let geometry = warp
+                .as_ref()
+                .map(|_| audio_geometry(edit, pos))
+                .transpose()?;
+            set_warp(
+                edit.clip_mut(pos)?,
+                warp.as_ref(),
+                geometry.map(|geo| geo.frames),
+            )?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn position(
+    edit: &Candidate<'_>,
+    clip: ClipId,
+    kind: ClipKind,
+) -> Result<ClipPosition, SessionError> {
+    let pos = edit.clip_position(clip)?;
+    if pos.kind != kind {
+        return Err(SessionError::InvalidEdit("clip has the wrong media kind"));
+    }
+    Ok(pos)
+}
+
+fn set_loop(
+    clip: &mut Value,
+    kind: ClipKind,
+    settings: Option<ClipLoop>,
+) -> Result<(), SessionError> {
+    if let Some(settings) = settings {
+        ensure_simple(clip, &["loopTiming", "retainedTiming", "takeId"])?;
+        validate_span(settings.begin, settings.end - settings.begin)?;
+        validate_number(
+            settings.offset,
+            0.,
+            f64::MAX,
+            "clip loop offset must be finite and nonnegative",
+        )?;
+        if let Some(duration) = settings.duration {
+            validate_span(0., duration)?;
+        } else if kind == ClipKind::Audio {
+            return Err(SessionError::InvalidEdit("audio loops need a duration"));
+        }
+        let clip = object(clip, "clip")?;
+        let region = clip.entry("loop").or_insert_with(|| json!({}));
+        if region.is_null() {
+            *region = json!({});
+        }
+        set_number(region, "begin", settings.begin, 0.)?;
+        set_number(region, "end", settings.end, 0.)?;
+        set_number(region, "offset", settings.offset, 0.)?;
+        if let Some(duration) = settings.duration {
+            set_number(region, "duration", duration, 0.)?;
+        } else {
+            object(region, "clip loop")?.remove("duration");
+        }
+    } else {
+        ensure_simple(clip, &["loopTiming"])?;
+        if let Some(region) = clip.get("loop").filter(|region| !region.is_null()) {
+            let region = region
+                .as_object()
+                .ok_or(SessionError::MalformedField("loop"))?;
+            if region
+                .keys()
+                .any(|key| !matches!(key.as_str(), "begin" | "end" | "offset" | "duration"))
+            {
+                return Err(SessionError::InvalidEdit(
+                    "cannot remove loop with unknown settings",
+                ));
+            }
+        }
+        if !clip["loop"].is_null() {
+            object(clip, "clip")?.remove("loop");
+        }
+    }
+    Ok(())
+}
+
+struct AudioGeometry {
+    frames: u64,
+    sample_rate: u32,
+}
+
+fn audio_geometry(edit: &Candidate<'_>, pos: ClipPosition) -> Result<AudioGeometry, SessionError> {
+    let sample = edit.clip(pos)["sample"]
+        .as_str()
+        .ok_or(SessionError::MalformedField("sample"))?;
+    let path = edit.document.resolve_sample(sample)?;
+    let audio = Audio::read(&path)?;
+    if audio.frames.is_empty() {
+        return Err(SessionError::InvalidEdit("audio file contains no frames"));
+    }
+    Ok(AudioGeometry {
+        frames: audio.frames.len() as u64,
+        sample_rate: audio.sample_rate,
+    })
+}
+
+fn ensure_simple(clip: &Value, fields: &[&str]) -> Result<(), SessionError> {
+    if fields.iter().any(|field| !clip[*field].is_null()) {
+        return Err(SessionError::InvalidEdit(
+            "this edit would invalidate existing clip timing or take references",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_source_geometry_editable(clip: &Value) -> Result<(), SessionError> {
+    ensure_simple(
+        clip,
+        &[
+            "loop",
+            "loopTiming",
+            "retainedTiming",
+            "takeId",
+            "volumeEnvelope",
+            "panEnvelope",
+            "adsr",
+        ],
+    )?;
+    if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+        return Err(SessionError::InvalidEdit(
+            "trim and split source frames only for unwarped clips",
+        ));
+    }
+    Ok(())
+}
+
+fn check_region(offset: f64, length: u64, available: u64) -> Result<(), SessionError> {
+    if !offset.is_finite()
+        || offset < 0.
+        || offset >= available as f64
+        || length > i64::MAX as u64
+        || offset + length as f64 > available as f64
+    {
+        return Err(SessionError::InvalidEdit(
+            "source trim must stay within the audio file",
+        ));
+    }
+    Ok(())
+}
+
+fn set_length(clip: &mut Value, length: u64) -> Result<(), SessionError> {
+    if clip["lengthFrames"].as_u64().unwrap_or(0) != length {
+        object(clip, "audio clip")?.insert("lengthFrames".into(), json!(length));
+    }
+    Ok(())
+}
+
+fn split(edit: &mut Candidate<'_>, id: ClipId, split_frame: u64) -> Result<(), SessionError> {
+    let pos = position(edit, id, ClipKind::Audio)?;
+    let original = edit.clip(pos);
+    ensure_source_geometry_editable(original)?;
+    if original["reversed"].as_bool().unwrap_or(false) {
+        return Err(SessionError::InvalidEdit(
+            "reverse the clip back before splitting",
+        ));
+    }
+    let geometry = audio_geometry(edit, pos)?;
+    let offset = original["sourceOffsetFrames"].as_f64().unwrap_or(0.);
+    let length = original["lengthFrames"].as_u64().unwrap_or(0);
+    check_region(offset, length, geometry.frames)?;
+    let length = if length == 0 {
+        geometry.frames - offset.ceil() as u64
+    } else {
+        length
+    };
+    if split_frame == 0 || split_frame >= length {
+        return Err(SessionError::InvalidEdit("split must be inside the clip"));
+    }
+    let start = original["startBeat"].as_f64().unwrap_or(0.);
+    let pitch = original["pitchSemitones"].as_f64().unwrap_or(0.);
+    let map = TempoMap::from_manifest(&edit.manifest)?;
+    let elapsed = split_frame as f64 / f64::from(geometry.sample_rate) / (pitch / 12.).exp2();
+    let beat = map.beat_at_seconds(map.seconds_at(start) + elapsed);
+    if !beat.is_finite() || beat <= start {
+        return Err(SessionError::InvalidEdit(
+            "split does not produce a positive clip span",
+        ));
+    }
+    let mut right = original.clone();
+    right["startBeat"] = json!(beat);
+    right["sourceOffsetFrames"] = json!(offset + split_frame as f64);
+    right["lengthFrames"] = json!(length - split_frame);
+    let edges = original["joinedEdges"].as_u64().unwrap_or(0);
+    right["joinedEdges"] = json!(1 | (edges & 2));
+    object(&mut right, "audio clip")?.remove("clipSourceId");
+    let left = edit.clip_mut(pos)?;
+    left["lengthFrames"] = json!(split_frame);
+    left["joinedEdges"] = json!(2 | (edges & 1));
+    object(left, "audio clip")?.remove("clipSourceId");
+    edit.insert_clip(pos.track, ClipKind::Audio, right)
+}
+
+fn set_warp(
+    clip: &mut Value,
+    warp: Option<&ClipWarp>,
+    source_frames: Option<u64>,
+) -> Result<(), SessionError> {
+    let Some(warp) = warp else {
+        if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+            object(clip, "audio clip")?.insert("warpEnabled".into(), json!(0));
+        }
+        return Ok(());
+    };
+    ensure_simple(clip, &["loop", "loopTiming", "retainedTiming", "takeId"])?;
+    validate_span(0., warp.beats)?;
+    let maximum = source_frames.expect("enabled warp validates the sample") as f64;
+    let valid_pair = |pair: &[crate::WarpMarker]| {
+        pair[0].beat < pair[1].beat && pair[0].source_frame < pair[1].source_frame
+    };
+    if !warp.markers.is_empty()
+        && (warp.markers.len() < 2
+            || warp.markers.first().is_none_or(|marker| marker.beat != 0.)
+            || warp
+                .markers
+                .last()
+                .is_none_or(|marker| marker.beat != warp.beats)
+            || !warp.markers.windows(2).all(valid_pair)
+            || warp.markers.iter().any(|mark| {
+                !mark.source_frame.is_finite()
+                    || mark.source_frame < 0.
+                    || mark.source_frame > maximum
+            }))
+    {
+        return Err(SessionError::InvalidEdit(
+            "warp markers must strictly increase from beat zero within the sample",
+        ));
+    }
+    let old_markers = items(&clip["warpMarkers"]);
+    if old_markers.iter().any(|marker| {
+        marker.as_object().is_none_or(|marker| {
+            marker
+                .keys()
+                .any(|key| !matches!(key.as_str(), "beat" | "src"))
+        })
+    }) {
+        return Err(SessionError::InvalidEdit(
+            "cannot replace warp markers with unknown settings",
+        ));
+    }
+    let data = object(clip, "audio clip")?;
+    data.insert("warpEnabled".into(), json!(1));
+    data.insert("warpMode".into(), json!(5));
+    data.insert("warpBeats".into(), json!(warp.beats));
+    if !warp.markers.is_empty() || data.contains_key("warpMarkers") {
+        data.insert(
+            "warpMarkers".into(),
+            Value::Array(
+                warp.markers
+                    .iter()
+                    .map(|m| json!({"beat":m.beat,"src":m.source_frame}))
+                    .collect(),
+            ),
+        );
+    }
+    if data
+        .get("warpPlayEnd")
+        .and_then(Value::as_f64)
+        .is_some_and(|end| end > warp.beats)
+    {
+        return Err(SessionError::InvalidEdit(
+            "warp length would invalidate its retained trim",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn select_take(track: &mut Value, selected: i32) -> Result<(), SessionError> {
+    let takes = items(&track["takes"]);
+    let take = takes
+        .iter()
+        .find(|take| take["id"].as_i64() == Some(i64::from(selected)))
+        .ok_or(SessionError::InvalidEdit("take is not on this track"))?;
+    let group = take["group"]
+        .as_i64()
+        .ok_or(SessionError::MalformedField("take.group"))?;
+    let ids: Vec<_> = takes
+        .iter()
+        .filter(|take| take["group"].as_i64() == Some(group))
+        .filter_map(|take| take["id"].as_i64())
+        .collect();
+    let take = take.clone();
+    let mut active = list(track, "audioClips")?
+        .iter_mut()
+        .filter(|clip| clip["takeId"].as_i64().is_some_and(|id| ids.contains(&id)));
+    let clip = active
+        .next()
+        .ok_or(SessionError::InvalidEdit("take has no active section"))?;
+    if active.next().is_some() || clip["joinedEdges"].as_u64().unwrap_or(0) != 0 {
+        return Err(SessionError::InvalidEdit("take has a comp already"));
+    }
+    ensure_simple(clip, &["retainedTiming", "loop", "loopTiming"])?;
+    let clip = object(clip, "audio clip")?;
+    for (clip_key, take_key) in [
+        ("takeId", "id"),
+        ("sample", "sample"),
+        ("startBeat", "originBeat"),
+        ("sourceOffsetFrames", "sourceOffsetFrames"),
+        ("lengthFrames", "lengthFrames"),
+    ] {
+        let value = take
+            .get(take_key)
+            .ok_or(SessionError::MalformedField("take"))?;
+        clip.insert(clip_key.into(), value.clone());
+    }
+    Ok(())
+}

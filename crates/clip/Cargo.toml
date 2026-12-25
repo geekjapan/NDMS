@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-clip"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+audio-stretch = "=0.1.0"
+ndms-media = { path = "../media" }
+ndms-transport = { path = "../transport" }
+serde = "1"
+serde_json = "1"
+thiserror = "2"

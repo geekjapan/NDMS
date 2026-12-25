@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, TwinSeq.
+
+use crate::InstrumentError;
+use crate::dsp::steps;
+use crate::pentad::dsp::hash32;
+
+use super::parameters::{Global, Values, from_legacy};
+
+const STEPS: usize = 64;
+const NOTES: usize = 6;
+const LANES: usize = 4;
+const UNSET: u16 = u16::MAX;
+const TIE: u8 = 101;
+
+#[derive(Clone, Copy)]
+struct Step {
+    notes: [u8; NOTES],
+    count: usize,
+    velocity: f32,
+    gate: u8,
+}
+
+impl Default for Step {
+    fn default() -> Self {
+        Self {
+            notes: [0; NOTES],
+            count: 0,
+            velocity: 100.0 / 127.0,
+            gate: 50,
+        }
+    }
+}
+
+struct Lane {
+    target: Option<usize>,
+    smooth: bool,
+    values: [u16; STEPS],
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self {
+            target: None,
+            smooth: false,
+            values: [UNSET; STEPS],
+        }
+    }
+}
+
+struct Pattern {
+    length: usize,
+    steps: [Step; STEPS],
+    lanes: [Lane; LANES],
+}
+
+impl Default for Pattern {
+    fn default() -> Self {
+        Self {
+            length: 16,
+            steps: [Step::default(); STEPS],
+            lanes: std::array::from_fn(|_| Lane::default()),
+        }
+    }
+}
+
+pub(super) struct Patterns([Pattern; 8]);
+
+impl Patterns {
+    pub(super) fn read(bytes: Option<&[u8]>, legacy: bool) -> Result<Self, InstrumentError> {
+        let mut patterns = Self(std::array::from_fn(|_| Pattern::default()));
+        let Some(bytes) = bytes else {
+            return Ok(patterns);
+        };
+        if bytes.len() != 4 + 8 * (1 + STEPS * 9 + LANES * (3 + 2 * STEPS))
+            || !bytes.starts_with(b"TWP1")
+        {
+            return Err(InstrumentError::Invalid("Twin pattern state"));
+        }
+        let mut bytes = &bytes[4..];
+        for pattern in &mut patterns.0 {
+            pattern.length = usize::from(bytes[0].clamp(1, STEPS as u8));
+            bytes = &bytes[1..];
+            for step in &mut pattern.steps {
+                step.count = usize::from(bytes[0]).min(NOTES);
+                step.notes = bytes[1..7].try_into().unwrap();
+                step.notes
+                    .iter_mut()
+                    .for_each(|note| *note = (*note).min(127));
+                step.velocity = f32::from(bytes[7].clamp(1, 127)) / 127.0;
+                step.gate = bytes[8].clamp(1, TIE);
+                bytes = &bytes[9..];
+            }
+            for lane in &mut pattern.lanes {
+                lane.target = usize::try_from(i16::from_le_bytes([bytes[0], bytes[1]]))
+                    .ok()
+                    .map(|index| {
+                        if legacy && index < super::parameters::LEGACY_COUNT {
+                            from_legacy(index)
+                        } else {
+                            index
+                        }
+                    });
+                lane.smooth = bytes[2] != 0;
+                bytes = &bytes[3..];
+                for value in &mut lane.values {
+                    *value = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    bytes = &bytes[2..];
+                }
+            }
+        }
+        Ok(patterns)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Motion {
+    target: usize,
+    from: f32,
+    to: f32,
+    onset: f64,
+    duration: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Event {
+    On(u8, f32, usize),
+    Off(u8),
+}
+
+#[derive(Clone, Copy)]
+struct Sounding {
+    pitch: u8,
+    off: f64,
+    tie: bool,
+}
+
+pub(super) struct Sequence {
+    patterns: Patterns,
+    arp: bool,
+    latch: bool,
+    transpose: bool,
+    active_pattern: usize,
+    pub(super) target: usize,
+    step_beats: f64,
+    swing: f64,
+    arp_mode: usize,
+    octaves: i64,
+    arp_gate: f64,
+    keys: [Option<u8>; 32],
+    key_count: usize,
+    key_down: [bool; 128],
+    arp_velocity: f32,
+    transposed: i16,
+    arp_start: i64,
+    running: bool,
+    resync: bool,
+    free: bool,
+    free_time: f64,
+    next_step: i64,
+    sounding: [Option<Sounding>; 32],
+    motion: [Option<Motion>; LANES],
+    pub(super) step_value: f32,
+    pub(super) gate: bool,
+}
+
+impl Sequence {
+    pub(super) fn new(values: &Values, patterns: Patterns) -> Self {
+        let read = |parameter: Global| values[parameter as usize];
+        let arp = read(Global::GSeqKind) >= 0.5;
+        Self {
+            patterns,
+            arp,
+            latch: read(if arp {
+                Global::GArpHold
+            } else {
+                Global::GSeqLatch
+            }) >= 0.5,
+            transpose: read(Global::GSeqTranspose) >= 0.5,
+            active_pattern: steps(read(Global::GSeqPattern), 7.0),
+            target: steps(read(Global::GSeqTarget), 2.0),
+            step_beats: [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125]
+                [steps(read(Global::GSeqRate), 5.0)],
+            swing: f64::from(read(Global::GSeqSwing)) * 0.5,
+            arp_mode: steps(read(Global::GArpMode), 5.0),
+            octaves: 1 + steps(read(Global::GArpOct), 3.0) as i64,
+            arp_gate: f64::from(read(Global::GArpGate)).max(0.05),
+            keys: [None; 32],
+            key_count: 0,
+            key_down: [false; 128],
+            arp_velocity: 0.8,
+            transposed: 0,
+            arp_start: 0,
+            running: false,
+            resync: true,
+            free: false,
+            free_time: 0.0,
+            next_step: 0,
+            sounding: [None; 32],
+            motion: [None; LANES],
+            step_value: 0.0,
+            gate: false,
+        }
+    }
+
+    pub(super) fn press(&mut self, pitch: u8, velocity: f32, playing: bool, tempo: f64) -> bool {
+        if tempo <= 1.0 || pitch > 127 {
+            return false;
+        }
+        if !playing && !self.free {
+            self.free = true;
+            self.free_time = 0.0;
+            self.resync = true;
+            self.running = false;
+            self.key_count = 0;
+            self.keys.fill(None);
+            self.arp_start = 0;
+        }
+        if self.arp {
+            if self.latch && !self.key_down.contains(&true) {
+                self.key_count = 0;
+                self.keys.fill(None);
+            }
+            if self.key_count == 0 {
+                self.arp_start = if playing || self.running {
+                    self.next_step
+                } else {
+                    0
+                };
+            }
+            if self.key_count < self.keys.len() {
+                self.keys[self.key_count] = Some(pitch);
+                self.key_count += 1;
+            }
+            self.arp_velocity = velocity;
+        } else if self.transpose || !playing {
+            let pattern = &self.patterns.0[self.active_pattern];
+            let root = pattern.steps[..pattern.length]
+                .iter()
+                .find(|step| step.count > 0)
+                .map_or(60, |step| step.notes[0]);
+            self.transposed = if self.transpose {
+                i16::from(pitch) - i16::from(root)
+            } else {
+                0
+            };
+        } else {
+            return false;
+        }
+        self.key_down[usize::from(pitch)] = true;
+        true
+    }
+
+    pub(super) fn release(&mut self, pitch: u8) -> bool {
+        let Some(key) = self.key_down.get_mut(usize::from(pitch)) else {
+            return false;
+        };
+        if !std::mem::take(key) {
+            return false;
+        }
+        if self.arp && !self.latch {
+            let mut next = 0;
+            for index in 0..self.key_count {
+                let key = self.keys[index];
+                if key != Some(pitch) {
+                    self.keys[next] = key;
+                    next += 1;
+                }
+            }
+            self.keys[next..].fill(None);
+            self.key_count = next;
+        }
+        if !self.latch && !self.key_down.contains(&true) {
+            self.transposed = 0;
+            self.free = false;
+        }
+        true
+    }
+
+    pub(super) fn transport(&mut self, was_playing: bool, playing: bool, jumped: bool) {
+        self.resync |= jumped || was_playing != playing;
+        if was_playing && !playing {
+            self.free = self.key_down.contains(&true);
+            self.free_time = 0.0;
+        } else if playing {
+            self.free = false;
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.keys.fill(None);
+        self.key_count = 0;
+        self.key_down.fill(false);
+        self.transposed = 0;
+        self.arp_start = 0;
+        self.running = false;
+        self.resync = true;
+        self.free = false;
+        self.free_time = 0.0;
+        self.next_step = 0;
+        self.sounding.fill(None);
+        self.motion.fill(None);
+        self.step_value = 0.0;
+        self.gate = false;
+    }
+
+    pub(super) fn overrides(&self, now: f64, playing: bool) -> [Option<(usize, f32)>; LANES] {
+        let now = if playing { now } else { self.free_time };
+        if !self.running {
+            return [None; LANES];
+        }
+        self.motion.map(|value| {
+            value.map(|motion| {
+                let position = ((now - motion.onset) / motion.duration).clamp(0.0, 1.0) as f32;
+                (
+                    motion.target,
+                    motion.from + (motion.to - motion.from) * position,
+                )
+            })
+        })
+    }
+
+    fn onset(&self, step: i64, tempo: f64) -> f64 {
+        let swing = if step % 2 != 0 {
+            self.swing * self.step_beats
+        } else {
+            0.0
+        };
+        ((step as f64 * self.step_beats + swing) * tempo - 1e-6).ceil()
+    }
+
+    pub(super) fn service(
+        &mut self,
+        now: f64,
+        tempo: f64,
+        playing: bool,
+        events: &mut [Option<Event>; 64],
+    ) -> usize {
+        let mut count = 0;
+        let mut emit = |event| {
+            if count < events.len() {
+                events[count] = Some(event);
+                count += 1;
+            }
+        };
+        let active = tempo > 1.0 && (playing || self.free);
+        if self.resync || !active {
+            for note in &mut self.sounding {
+                if let Some(note) = note.take() {
+                    emit(Event::Off(note.pitch));
+                }
+            }
+        }
+        if !active {
+            self.running = false;
+            self.motion.fill(None);
+            self.gate = false;
+            return count;
+        }
+        let now = if playing { now } else { self.free_time };
+        if self.resync || !self.running {
+            self.next_step = (now / tempo / self.step_beats - 1e-9).ceil() as i64;
+            if self.onset(self.next_step, tempo) < now {
+                self.next_step = self.next_step.saturating_add(1);
+            }
+            self.resync = false;
+            self.running = true;
+        }
+        if !playing {
+            self.free_time += 1.0;
+        }
+        for note in &mut self.sounding {
+            if let Some(playing) = note
+                && !playing.tie
+                && playing.off <= now
+            {
+                emit(Event::Off(playing.pitch));
+                *note = None;
+            }
+        }
+        let onset = self.onset(self.next_step, tempo);
+        if onset <= now {
+            self.fire(onset, tempo, &mut emit);
+            self.next_step = self.next_step.saturating_add(1);
+        }
+        self.gate = self.sounding.iter().any(Option::is_some);
+        count
+    }
+
+    fn fire(&mut self, onset: f64, tempo: f64, mut emit: impl FnMut(Event)) {
+        let duration = self.step_beats * tempo;
+        let mut step = if self.arp {
+            self.motion.fill(None);
+            self.step_value = 0.0;
+            self.arp_step()
+        } else {
+            let pattern = &self.patterns.0[self.active_pattern];
+            let step_index = self.next_step.rem_euclid(pattern.length as i64) as usize;
+            self.step_value = step_index as f32 / (pattern.length - 1).max(1) as f32;
+            self.motion = std::array::from_fn(|index| {
+                let lane = &pattern.lanes[index];
+                let target = lane.target?;
+                let value = lane.values[step_index];
+                if value == UNSET {
+                    return None;
+                }
+                let next = lane.values[(step_index + 1) % pattern.length];
+                let from = f32::from(value) / 65534.0;
+                let to = if !lane.smooth || next == UNSET {
+                    from
+                } else {
+                    f32::from(next) / 65534.0
+                };
+                Some(Motion {
+                    target,
+                    from,
+                    to,
+                    onset,
+                    duration,
+                })
+            });
+            let mut step = pattern.steps[step_index];
+            for note in &mut step.notes[..step.count] {
+                *note = (i16::from(*note) + self.transposed).clamp(0, 127) as u8;
+            }
+            step
+        };
+        let tie = step.gate == TIE;
+        let gate = if self.arp {
+            self.arp_gate
+        } else if tie {
+            1.0
+        } else {
+            f64::from(step.gate) * 0.01
+        };
+        let off = onset + gate * duration;
+        let notes = &mut step.notes[..step.count];
+        for slot in &mut self.sounding {
+            let Some(sounding) = slot else { continue };
+            let again = notes.contains(&sounding.pitch);
+            if sounding.tie && again {
+                notes
+                    .iter_mut()
+                    .filter(|pitch| **pitch == sounding.pitch)
+                    .for_each(|pitch| *pitch = u8::MAX);
+                sounding.off = off;
+                sounding.tie = tie;
+            } else if sounding.tie || sounding.off <= onset || again {
+                emit(Event::Off(sounding.pitch));
+                *slot = None;
+            }
+        }
+        let mut sounding = self.sounding.iter().flatten().count();
+        for &pitch in notes.iter().filter(|&&pitch| pitch <= 127) {
+            if let Some(slot) = self.sounding.iter_mut().find(|note| note.is_none()) {
+                *slot = Some(Sounding { pitch, off, tie });
+                emit(Event::On(pitch, step.velocity, sounding));
+                sounding += 1;
+            }
+        }
+    }
+
+    fn arp_step(&self) -> Step {
+        let mut step = Step {
+            velocity: self.arp_velocity,
+            ..Step::default()
+        };
+        let n = self.key_count as i64;
+        if n == 0 {
+            return step;
+        }
+        let mut held = self.keys.map(|key| key.unwrap_or(0));
+        if self.arp_mode != 4 {
+            held[..self.key_count].sort_unstable();
+        }
+        let index = self.next_step - self.arp_start;
+        let length = n * self.octaves;
+        let at = |index: i64, octave: i64| {
+            (i64::from(held[index as usize]) + 12 * octave).min(127) as u8
+        };
+        if self.arp_mode == 5 {
+            let octave = index.rem_euclid(self.octaves);
+            step.count = self.key_count.min(NOTES);
+            for idx in 0..step.count {
+                step.notes[idx] = at(idx as i64, octave);
+            }
+        } else {
+            let index = match self.arp_mode {
+                1 => length - 1 - index.rem_euclid(length),
+                2 => {
+                    let cycle = (2 * length - 2).max(1);
+                    let phase = index.rem_euclid(cycle);
+                    if phase < length { phase } else { cycle - phase }
+                }
+                3 => i64::from(hash32(0x5eed ^ (index as u32).wrapping_mul(0x9e37_79b9))) % length,
+                _ => index.rem_euclid(length),
+            };
+            step.count = 1;
+            step.notes[0] = at(index % n, index / n);
+        }
+        step
+    }
+}

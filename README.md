@@ -21,11 +21,14 @@ cargo build --release --locked -p ndms-cli
 target/release/ndms inspect tests/reference/source.nota
 target/release/ndms time tests/reference/source.nota --beat 1 --rate 48000
 target/release/ndms render tests/reference/source.nota test.wav --frames 8192
+target/release/ndms render tests/reference/source.nota test.flac --format flac24 --normalize
+target/release/ndms render tests/reference/source.nota stems --stems --format pcm16 --dither
+target/release/ndms devices
 ```
 
 `inspect --manifest` で変換後の文書を確認できます。バンドル外の音源は `--sample-root` に指定したディレクトリ内だけを検索します。`time` はゼロ起点の拍、小節、フレームを変換します。
 
-`render` の既定は 48 kHz ステレオの float32 WAV です。`--format pcm16` は整数 WAV、`--format f32le` はヘッダーのない生 PCM を出力します。`--frames` 省略時はアレンジの末尾まで出力します。既存ファイルへの上書き、欠損した音源や未対応の処理を含むレンダーはエラーになります。
+`render` の既定は 48 kHz ステレオの float32 WAV です。`--format` に `pcm16`、`pcm24`、`flac16`、`flac24`、`mp3`、ヘッダーなしの `f32le` を指定できます。MP3 の出力レートは 44.1 kHz と 48 kHz に対応します。16 bit の整数形式には `--dither` を指定できます。ステム出力の `--normalize` ではミックス全体から求めた同じゲインを使います。`--one-bar-tail` は終端を 1 小節延ばします。`--frames` 省略時はアレンジの末尾まで出力します。既存ファイルへの上書き、欠損した音源や未対応の処理を含むレンダーはエラーになります。
 
 ## 編集結果を新しいバンドルに保存する
 
@@ -34,6 +37,8 @@ target/release/ndms new First.nota --wav tests/reference/impulse.wav --volume 0.
 target/release/ndms save-as First.nota Mix.nota --track 0 --name "信号" --volume 0.25 --pan -0.2 --version-note "音量調整"
 target/release/ndms history Mix.nota
 ```
+
+`new --audio` は WAV、FLAC、MP3 を検査し、取り込み元を変更せずに曲へ複製します。`--wav` は同じ操作の別名です。`new 曲名.nota --midi 入力.mid` は Standard MIDI File からテンポ、拍子、ノートとチャンネルを読み取ります。SMPTE 時間や小節の途中での拍子変更など、再現できない指定はエラーになります。
 
 トラックは 0 から数えます。音量、パン、ミュート、ソロ、名前、テンポの変更をまとめて検証します。`--version-note` を指定すると複製に版を記録します。`ndms checkout Mix.nota <版ID> Restored.nota` でその版から編集を再開できます。`ndms recover <復旧用ディレクトリ>` で異常終了時のデータを確認し、末尾に保存先を追加すると別のバンドルに復元できます。
 
@@ -58,6 +63,8 @@ done
 
 ### 追加の検証
 
+- [編集・保存・復元の交互測定](tools/history-check/README.md) は固定版の .NET と Rust の結果を同じ合成素材で照合します。
+- [ワープの比較記録](crates/clip/tests/warp-reference.md) に、ピーク位置、長さ、波形の残差、キャッシュの上限を記載しています。
 - [一定周期での音声処理と待機の調査](tools/rt-check/README.md) は実機の入出力と分けて計測します。
 - `ndms-plugin-scan` と `ndms-plugin-host` は macOS 標準の Apple AULowpass を別プロセスで調べます。現時点の検証範囲は明示的に選んだ機種の 64 フレーム処理、ブロック先頭の変更、状態の往復です。
 - `ndms-script-host` は macOS で検証中の JavaScript 隔離プロセスです。元版のすべてのスクリプト API や制限値には対応していません。

@@ -7,10 +7,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ndms_engine::Renderer;
-use ndms_media::{Audio, OutputFormat};
+use ndms_export::{ExportFormat, ExportOptions, export_mix, export_stems};
 use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
 
 #[derive(Parser)]
 #[command(
@@ -40,12 +41,16 @@ impl Input {
 
 #[derive(Subcommand)]
 enum Operation {
-    /// Create an empty project or import one WAV into a new project
+    /// List available audio and MIDI endpoints without starting playback or recording
+    Devices,
+    /// Create an empty project, or import WAV, FLAC, MP3 or a Standard MIDI File
     New {
         #[command(flatten)]
         target: edit::Destination,
-        #[arg(long)]
-        wav: Option<PathBuf>,
+        #[arg(long, visible_alias = "wav")]
+        audio: Option<PathBuf>,
+        #[arg(long, conflicts_with = "audio")]
+        midi: Option<PathBuf>,
     },
     /// Apply mixer/tempo edits as one transaction and save to a new bundle
     SaveAs {
@@ -104,6 +109,18 @@ enum Operation {
         block_size: u32,
         #[arg(long, value_enum, default_value_t = Format::Wav)]
         format: Format,
+        /// Write separate stems to a new directory
+        #[arg(long)]
+        stems: bool,
+        /// Normalize using the true peak of the complete mix
+        #[arg(long)]
+        normalize: bool,
+        /// Add one bar after the end of the selected range
+        #[arg(long)]
+        one_bar_tail: bool,
+        /// Apply dither during 16-bit conversion
+        #[arg(long)]
+        dither: bool,
     },
 }
 
@@ -114,6 +131,14 @@ enum Format {
     /// Signed 16-bit integer WAV
     #[value(name = "pcm16")]
     Pcm16,
+    #[value(name = "pcm24")]
+    Pcm24,
+    #[value(name = "flac16")]
+    Flac16,
+    #[value(name = "flac24")]
+    Flac24,
+    #[value(name = "mp3")]
+    Mp3,
     /// Headerless interleaved little-endian float32
     #[value(name = "f32le")]
     F32le,
@@ -150,7 +175,20 @@ fn inspect(doc: &ProjectDocument, include_manifest: bool) -> Value {
 
 fn main() -> Result<()> {
     let result = match Cli::parse().command {
-        Operation::New { target, wav } => target.write(edit::create(wav)?)?,
+        Operation::Devices => serde_json::to_value(ndms_io::enumerate()?)?,
+        Operation::New {
+            target,
+            audio,
+            midi,
+        } => {
+            if let Some(file) = midi {
+                target.write(ndms_session::ProjectSession::new(ndms_smf::import_smf(
+                    &file,
+                )?))?
+            } else {
+                target.create(audio)?
+            }
+        }
         Operation::SaveAs { input, target } => {
             target.write(ndms_session::ProjectSession::new(input.open()?))?
         }
@@ -219,37 +257,55 @@ fn main() -> Result<()> {
             frames,
             block_size,
             format,
+            stems,
+            normalize,
+            one_bar_tail,
+            dither,
         } => {
             let doc = input.open()?;
-            let mut renderer = Renderer::prepare(&doc, rate)?;
-            let frames =
-                frames.unwrap_or_else(|| renderer.duration_frames().saturating_sub(start_frame));
-            ensure!(frames > 0, "empty render range");
-            start_frame
-                .checked_add(frames)
-                .context("render range overflow")?;
-            let count = usize::try_from(frames)?;
-            count.checked_mul(8).context("output size overflow")?;
-            renderer.seek(start_frame);
-            let mut block = vec![[0.0; 2]; count.min(block_size as usize)];
-            let samples = (0..count).map(|index| {
-                let offset = index % block.len();
-                if offset == 0 {
-                    let len = block.len().min(count - index);
-                    renderer.process(&mut block[..len]);
+            let range = match frames {
+                Some(count) => {
+                    ensure!(count > 0, "empty render range");
+                    Some(
+                        start_frame
+                            ..start_frame
+                                .checked_add(count)
+                                .context("render range overflow")?,
+                    )
                 }
-                block[offset]
-            });
-            let encoding = match format {
-                Format::Wav => OutputFormat::Wav,
-                Format::Pcm16 => OutputFormat::Pcm16,
-                Format::F32le => OutputFormat::F32le,
+                None if start_frame == 0 => None,
+                None => Some(start_frame..Renderer::prepare(&doc, rate)?.duration_frames()),
             };
-            Audio::write_frames(&output, rate, count, encoding, samples)
+            let format = match format {
+                Format::Wav => ExportFormat::WavF32,
+                Format::Pcm16 => ExportFormat::Wav16,
+                Format::Pcm24 => ExportFormat::Wav24,
+                Format::Flac16 => ExportFormat::Flac16,
+                Format::Flac24 => ExportFormat::Flac24,
+                Format::Mp3 => ExportFormat::Mp3,
+                Format::F32le => ExportFormat::F32le,
+            };
+            ensure!(
+                !dither || matches!(format, ExportFormat::Wav16 | ExportFormat::Flac16),
+                "dither requires pcm16 or flac16"
+            );
+            let options = ExportOptions {
+                format,
+                range,
+                sample_rate: rate,
+                one_bar_tail,
+                dither,
+                normalize,
+                block_size: block_size as usize,
+                ..Default::default()
+            };
+            let export = if stems { export_stems } else { export_mix };
+            let report = export(&doc, &output, &options, &AtomicBool::new(false))
                 .with_context(|| format!("could not create {}", output.display()))?;
             json!({
-                "frames":frames, "start_frame":start_frame, "sample_rate":rate,
+                "frames":report.frames, "start_frame":start_frame, "sample_rate":rate,
                 "channels":2, "block_size":block_size, "warnings":doc.warnings(),
+                "gain":report.gain, "files":report.files,
             })
         }
     };

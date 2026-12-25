@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::{MidiEvent, MidiInputPoll, MidiInventory, MidiPortInfo};
+use crate::IoError;
+use midir::{
+    MidiInput as NativeInput, MidiInputConnection, MidiInputPort, MidiOutput as NativeOutput,
+    MidiOutputConnection, MidiOutputPort,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+const CAPACITY: usize = 1024;
+const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(target_os = "linux")]
+const BACKEND: &str = "ALSA MIDI";
+#[cfg(target_os = "windows")]
+const BACKEND: &str = "WinMM";
+
+/// Process-monotonic timestamp in nanoseconds, shared by CPAL and MIDI input.
+pub fn midi_host_time() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
+    const PREROLL_NS: u64 = 3_600_000_000_000;
+    (elapsed.as_nanos().min(u128::from(u64::MAX - PREROLL_NS)) as u64) + PREROLL_NS
+}
+
+pub fn midi_host_delta_frames(origin: u64, event: u64, sample_rate: u32) -> Result<i64, IoError> {
+    if sample_rate == 0 {
+        return Err(IoError::ZeroSetting {
+            setting: "sample rate",
+        });
+    }
+    let frames = (u128::from(origin.abs_diff(event)) * u128::from(sample_rate) + 500_000_000)
+        / 1_000_000_000;
+    let frames = frames.min(i64::MAX as u128) as i64;
+    Ok(if event < origin { -frames } else { frames })
+}
+
+fn backend_error(operation: &'static str, error: impl std::fmt::Display) -> IoError {
+    IoError::PortableMidiBackend {
+        operation,
+        detail: error.to_string(),
+    }
+}
+
+fn port_id(native_id: &str) -> i32 {
+    native_id.bytes().fold(0x811c9dc5u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
+    }) as i32
+}
+
+fn port_list<P>(
+    ports: Vec<P>,
+    id: impl Fn(&P) -> String,
+    name: impl Fn(&P) -> Option<String>,
+) -> Vec<MidiPortInfo> {
+    let mut result: Vec<_> = ports
+        .iter()
+        .filter_map(|port| {
+            Some(MidiPortInfo {
+                id: port_id(&id(port)),
+                name: name(port)?,
+            })
+        })
+        .collect();
+    result.sort_unstable_by_key(|port| port.id);
+    let duplicates: Vec<_> = result
+        .windows(2)
+        .filter(|pair| pair[0].id == pair[1].id)
+        .map(|pair| pair[0].id)
+        .collect();
+    result.retain(|port| duplicates.binary_search(&port.id).is_err());
+    result
+}
+
+pub(crate) fn enumerate() -> Result<MidiInventory, IoError> {
+    let (input, output) = (
+        NativeInput::new("NDMS Inventory"),
+        NativeOutput::new("NDMS Inventory"),
+    );
+    let error = input
+        .as_ref()
+        .err()
+        .map(ToString::to_string)
+        .or_else(|| output.as_ref().err().map(ToString::to_string));
+    let inputs = input
+        .map(|input| {
+            port_list(input.ports(), MidiInputPort::id, |port| {
+                input.port_name(port).ok()
+            })
+        })
+        .unwrap_or_default();
+    let outputs = output
+        .map(|output| {
+            port_list(output.ports(), MidiOutputPort::id, |port| {
+                output.port_name(port).ok()
+            })
+        })
+        .unwrap_or_default();
+    Ok(MidiInventory {
+        backend: Some(BACKEND),
+        inputs,
+        outputs,
+        error,
+    })
+}
+
+fn select_port<P>(ports: Vec<P>, requested: i32, id: impl Fn(&P) -> String) -> Result<P, IoError> {
+    let mut matches = ports
+        .into_iter()
+        .filter(|port| port_id(&id(port)) == requested);
+    let port = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .ok_or(IoError::MidiPortUnavailable(requested))?;
+    Ok(port)
+}
+
+#[derive(Default)]
+struct MidiClock {
+    anchor: Option<(u64, u64)>,
+    last: u64,
+}
+
+impl MidiClock {
+    fn observe(&mut self, backend_us: u64, receipt_ns: u64) -> u64 {
+        if backend_us == 0 {
+            self.last = self.last.max(receipt_ns);
+            return self.last;
+        }
+        let (device_start, host_start) = *self.anchor.get_or_insert((backend_us, receipt_ns));
+        let Some(delta) = backend_us.checked_sub(device_start) else {
+            self.anchor = Some((backend_us, receipt_ns));
+            self.last = receipt_ns.max(self.last);
+            return self.last;
+        };
+        self.last = host_start
+            .saturating_add(delta.saturating_mul(1000))
+            .min(receipt_ns)
+            .max(self.last);
+        self.last
+    }
+}
+
+fn data_count(status: u8) -> Option<usize> {
+    match status {
+        0x80..=0xbf | 0xe0..=0xef | 0xf2 => Some(2),
+        0xc0..=0xdf | 0xf1 | 0xf3 => Some(1),
+        0xf6 | 0xf8 | 0xfa..=0xfc | 0xfe..=0xff => Some(0),
+        _ => None,
+    }
+}
+
+fn encode(timestamp: u64, message: &[u8]) -> Option<MidiEvent> {
+    let (&status, data) = message.split_first()?;
+    if data_count(status)? != data.len() || data.iter().any(|value| *value >= 0x80) {
+        return None;
+    }
+    let header = if status < 0xf0 { 0x20 } else { 0x10 };
+    let word = u32::from_be_bytes([
+        header,
+        status,
+        data.first().copied().unwrap_or(0),
+        data.get(1).copied().unwrap_or(0),
+    ]);
+    MidiEvent::new(timestamp, &[word]).ok()
+}
+
+fn decode(event: MidiEvent) -> Result<([u8; 3], usize), IoError> {
+    let [word] = event.words() else {
+        return Err(IoError::MidiUnsupportedMessage);
+    };
+    let [header, status, first, second] = word.to_be_bytes();
+    let expected = if status < 0xf0 { 0x20 } else { 0x10 };
+    let Some(count) = data_count(status).filter(|_| header == expected) else {
+        return Err(IoError::MidiUnsupportedMessage);
+    };
+    let data = [status, first, second];
+    if data[1..=count].iter().any(|byte| *byte >= 0x80) {
+        return Err(IoError::InvalidMidiEvent);
+    }
+    Ok((data, count + 1))
+}
+
+pub struct MidiInput {
+    connection: Option<MidiInputConnection<Producer<MidiEvent>>>,
+    receiver: Consumer<MidiEvent>,
+    loss: Arc<AtomicBool>,
+    probe: NativeInput,
+    native_id: String,
+    name: String,
+    last_probe: Instant,
+}
+
+impl MidiInput {
+    pub fn open(id: i32) -> Result<Self, IoError> {
+        let mut input = NativeInput::new("NDMS Input")
+            .map_err(|error| backend_error("initialize input", error))?;
+        input.ignore(midir::Ignore::None);
+        let port = select_port(input.ports(), id, MidiInputPort::id)?;
+        let name = input
+            .port_name(&port)
+            .map_err(|error| backend_error("read input name", error))?;
+        let native_id = port.id();
+        let probe = NativeInput::new("NDMS Discovery")
+            .map_err(|error| backend_error("initialize input probe", error))?;
+        let (sender, receiver) = RingBuffer::new(CAPACITY);
+        let loss = Arc::new(AtomicBool::new(false));
+        let drop_notice = Arc::clone(&loss);
+        let _ = midi_host_time();
+        let mut clock = MidiClock::default();
+        let connection = input
+            .connect(
+                &port,
+                "NDMS",
+                move |timestamp, message, sender| {
+                    let stamp = clock.observe(timestamp, midi_host_time());
+                    if encode(stamp, message).is_none_or(|event| sender.push(event).is_err()) {
+                        drop_notice.store(true, Relaxed);
+                    }
+                },
+                sender,
+            )
+            .map_err(|error| backend_error("connect input", error.kind()))?;
+        Ok(Self {
+            connection: Some(connection),
+            receiver,
+            loss,
+            probe,
+            native_id,
+            name,
+            last_probe: Instant::now(),
+        })
+    }
+
+    pub fn poll(&mut self) -> MidiInputPoll {
+        if self.connection.is_none() {
+            return MidiInputPoll::Disconnected;
+        }
+        if self.last_probe.elapsed() >= PROBE_INTERVAL {
+            self.last_probe = Instant::now();
+            let present = self.probe.ports().iter().any(|port| {
+                port.id() == self.native_id
+                    && self.probe.port_name(port).ok().as_ref() == Some(&self.name)
+            });
+            if !present {
+                drop(self.connection.take());
+                self.clear();
+                return MidiInputPoll::Disconnected;
+            }
+        }
+        if self.loss.swap(false, Relaxed) {
+            self.clear();
+            return MidiInputPoll::Overrun;
+        }
+        self.receiver
+            .pop()
+            .map_or(MidiInputPoll::Empty, MidiInputPoll::Event)
+    }
+
+    fn clear(&mut self) {
+        for _ in 0..CAPACITY {
+            if self.receiver.pop().is_err() {
+                break;
+            }
+        }
+    }
+}
+
+pub struct MidiOutput {
+    connection: MidiOutputConnection,
+    probe: NativeOutput,
+    native_id: String,
+    name: String,
+    id: i32,
+}
+
+impl MidiOutput {
+    pub fn open(id: i32) -> Result<Self, IoError> {
+        let output = NativeOutput::new("NDMS Output")
+            .map_err(|error| backend_error("initialize output", error))?;
+        let port = select_port(output.ports(), id, MidiOutputPort::id)?;
+        let name = output
+            .port_name(&port)
+            .map_err(|error| backend_error("read output name", error))?;
+        let native_id = port.id();
+        let probe = NativeOutput::new("NDMS Discovery")
+            .map_err(|error| backend_error("initialize output probe", error))?;
+        let connection = output
+            .connect(&port, "NDMS")
+            .map_err(|error| backend_error("connect output", error.kind()))?;
+        Ok(Self {
+            connection,
+            probe,
+            native_id,
+            name,
+            id,
+        })
+    }
+
+    pub fn send(&mut self, event: MidiEvent) -> Result<(), IoError> {
+        if event.host_time > midi_host_time() {
+            return Err(IoError::MidiScheduledOutputUnsupported);
+        }
+        let (bytes, count) = decode(event)?;
+        if !self.probe.ports().iter().any(|port| {
+            port.id() == self.native_id
+                && self.probe.port_name(port).ok().as_ref() == Some(&self.name)
+        }) {
+            return Err(IoError::MidiPortUnavailable(self.id));
+        }
+        self.connection
+            .send(&bytes[..count])
+            .map_err(|error| backend_error("send output event", error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi1_short_messages_round_trip_and_keep_channels() {
+        for bytes in [
+            &[0x93, 0x40, 0x7f][..],
+            &[0xb8, 0x01, 0x01],
+            &[0xc7, 0x04],
+            &[0xf8],
+        ] {
+            let event = encode(123, bytes).unwrap();
+            let (data, len) = decode(event).unwrap();
+            assert_eq!(&data[..len], bytes);
+            assert_eq!(event.host_time, 123);
+        }
+        assert!(encode(0, &[0x90, 0x80, 0x7f]).is_none());
+        assert!(encode(0, &[0xf0, 0xf7]).is_none());
+    }
+
+    #[test]
+    fn midi_intervals_keep_native_order_with_receipt_clock_alignment() {
+        let mut clock = MidiClock::default();
+        assert_eq!(clock.observe(0, 9_000_000), 9_000_000);
+        assert_eq!(clock.observe(10, 10_000_000), 10_000_000);
+        assert_eq!(clock.observe(1010, 11_500_000), 11_000_000);
+        assert_eq!(clock.observe(2010, 12_200_000), 12_000_000);
+        assert_eq!(clock.observe(5, 13_000_000), 13_000_000);
+        assert_eq!(
+            midi_host_delta_frames(0, 1_000_000_000, 48_000).unwrap(),
+            48_000
+        );
+    }
+}

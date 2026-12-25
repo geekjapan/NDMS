@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+fn event(kind: MidiEventKind) -> MidiEvent {
+    MidiEvent {
+        frame_offset: 0,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind,
+    }
+}
+
+fn on(pitch: u8) -> MidiEvent {
+    event(MidiEventKind::NoteOn {
+        note_id: u64::from(pitch),
+        pitch,
+        velocity: 91,
+    })
+}
+
+fn off(pitch: u8) -> MidiEvent {
+    event(MidiEventKind::NoteOff {
+        note_id: u64::from(pitch),
+        pitch,
+        velocity: 0,
+    })
+}
+
+fn capture(synth: &mut Pentad, block: usize) -> [[f32; 2]; 1024] {
+    let mut frames = [[0.0; 2]; 1024];
+    synth.render(&mut frames[..17]);
+    synth.event(&on(69));
+    for chunk in frames[17..273].chunks_mut(block) {
+        synth.render(chunk);
+    }
+    synth.event(&off(69));
+    for chunk in frames[273..].chunks_mut(block) {
+        synth.render(chunk);
+    }
+    frames
+}
+
+#[test]
+fn pentad_matches_nota_presets_across_rates() {
+    let doc = ProjectDocument::new();
+    let factory = include_bytes!("reference/pentad0.bin");
+    assert_eq!(
+        *factory,
+        PARAMETERS
+            .map(|param| param.default.to_le_bytes())
+            .as_flattened(),
+    );
+    for (index, (state, expected)) in [
+        (factory, include_bytes!("reference/pentad0.f32le")),
+        (
+            include_bytes!("reference/pentad1.bin"),
+            include_bytes!("reference/pentad1.f32le"),
+        ),
+        (
+            include_bytes!("reference/pentad2.bin"),
+            include_bytes!("reference/pentad2.f32le"),
+        ),
+        (
+            include_bytes!("reference/pentad3.bin"),
+            include_bytes!("reference/pentad3.f32le"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rate = if index == 3 { 96_000 } else { 48_000 };
+        let mut synth = Pentad::prepare(&doc, &Value::Null, Some(state), rate).unwrap();
+        if index == 3 {
+            synth.set_transport(3.125, 48_000.0, true);
+        }
+        let actual = capture(&mut synth, 1024);
+        let max_error = expected
+            .chunks_exact(4)
+            .zip(actual.as_flattened())
+            .map(|(expected, actual)| {
+                assert!(actual.is_finite());
+                (f32::from_le_bytes(expected.try_into().unwrap()) - actual).abs()
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_error < 2e-5,
+            "scenario {index}, maximum sample error {max_error}"
+        );
+    }
+}
+
+#[test]
+fn pentad_legacy_parameter_bounds_block_size_and_reset() {
+    let doc = ProjectDocument::new();
+    let factory = include_bytes!("reference/pentad0.bin");
+    let make = |state: Option<&[u8]>, rate| Pentad::prepare(&doc, &Value::Null, state, rate);
+    let mut a = make(Some(&factory[..76 * 4]), 48_000).unwrap();
+    let mut b = make(None, 48_000).unwrap();
+    let expected = capture(&mut a, 21);
+    assert_eq!(expected, capture(&mut b, 1024));
+    b.reset();
+    assert_eq!(expected, capture(&mut b, 64));
+    assert!(make(Some(&[0]), 48_000).is_err());
+    assert!(make(Some(&f32::INFINITY.to_le_bytes()), 48_000).is_err());
+    let mut extreme = make(
+        Some(&1.5_f32.to_le_bytes().repeat(PARAMETERS.len())),
+        192_000,
+    )
+    .unwrap();
+    assert_eq!(extreme.parameter(Param::Tune), 1.0);
+    assert!(
+        capture(&mut extreme, 1)
+            .as_flattened()
+            .iter()
+            .all(|sample| sample.is_finite())
+    );
+}
+
+#[test]
+fn pentad_poly_allocation_sustain_and_transport_jump() {
+    let doc = ProjectDocument::new();
+    let mut params = PARAMETERS.map(|parameter| parameter.default);
+    params[Param::Alloc as usize] = 1.0;
+    let params = params.map(f32::to_le_bytes);
+    let mut synth =
+        Pentad::prepare(&doc, &Value::Null, Some(params.as_flattened()), 48_000).unwrap();
+    let pedal = |value| {
+        event(MidiEventKind::ControlChange {
+            controller: 64,
+            value,
+        })
+    };
+    synth.set_transport(0.0, 24_000.0, true);
+    for pitch in 60..66 {
+        synth.event(&on(pitch));
+    }
+    assert_eq!(synth.voices[0].pending.unwrap().0.pitch, 65);
+    synth.render(&mut [[0.0; 2]; 192]);
+    assert_eq!(synth.voices[0].note.pitch, 65);
+    assert!(synth.voices[..5].iter().all(|voice| voice.gate));
+    synth.event(&pedal(127));
+    synth.event(&off(65));
+    assert!(synth.voices[0].gate);
+    synth.event(&pedal(0));
+    assert!(!synth.voices[0].gate);
+    synth.set_transport(4.0, 24_000.0, true);
+    let mut frames = [[0.0; 2]; 192];
+    synth.render(&mut frames);
+    assert_eq!(frames, [[0.0; 2]; 192]);
+}

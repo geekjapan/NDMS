@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// DSP adapted from instruments/wavetable/WavetableSynth.{cpp,h} at Nota ea4778c2.
+
+mod fx;
+mod params;
+mod table;
+
+use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
+
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+
+use crate::dsp::{
+    Adsr, Envelope, Expression, Held, Key, Stage, VOICES, exp_map, expression_coeff,
+    note_frequency, phase_wrap, pitch_ratio, rate, sin_phase_fast, steps, velocity, voice_slot,
+    wheel,
+};
+use crate::{InstrumentError, Registration, VoiceEngine};
+
+use self::fx::Effects;
+use self::params::{MACRO_BASE, MATRIX_BASE, PARAMETERS, Param, Param::*, Params};
+use self::table::{Table, builtin_morph, builtins};
+
+pub(crate) const REGISTRATION: Registration = Registration {
+    category: "instrument",
+    kind: 5,
+    slug: "aurora",
+    parameters: &PARAMETERS,
+};
+
+const UNISON: usize = 7;
+const RNG_SEED: u32 = 0x51ed_270b;
+const IDLE_SAMPLES: usize = 16_384;
+const SYNC_BEATS: [f64; 8] = [0.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
+
+#[derive(Clone, Copy, Default)]
+struct Integrator {
+    one: f64,
+    two: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Svf {
+    a1: f64,
+    a2: f64,
+    a3: f64,
+    k: f64,
+}
+
+impl Svf {
+    fn new(cutoff: f64, resonance: f64, sample_rate: f64) -> Self {
+        let k = (2.0 - 1.94 * resonance.clamp(0.0, 1.0)).clamp(0.06, 2.0);
+        let g = (PI * cutoff.max(20.0).min(sample_rate * 0.49) / sample_rate).tan();
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        Self {
+            a1,
+            a2,
+            a3: g * a2,
+            k,
+        }
+    }
+
+    fn tick(self, state: &mut Integrator, input: f64, kind: usize) -> f64 {
+        let v3 = input - state.two;
+        let v1 = self.a1 * state.one + self.a2 * v3;
+        let v2 = state.two + self.a2 * state.one + self.a3 * v3;
+        state.one = 2.0 * v1 - state.one;
+        state.two = 2.0 * v2 - state.two;
+        match kind {
+            1 => input - self.k * v1 - v2,
+            2 => v1,
+            3 => input - self.k * v1,
+            4 => input + v1 * (2.0 - self.k),
+            _ => v2,
+        }
+    }
+}
+
+struct Filter {
+    kind: usize,
+    slope: bool,
+    cutoff: f64,
+    resonance: f64,
+    env: f64,
+    lfo: f64,
+    key: f64,
+}
+
+impl Filter {
+    fn tick(&self, coefficients: Svf, state: &mut [Integrator; 2], input: f64) -> f64 {
+        let output = coefficients.tick(&mut state[0], input, self.kind);
+        if self.slope {
+            coefficients.tick(&mut state[1], output, self.kind)
+        } else {
+            output
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    key: Key,
+    frequency: f64,
+    octave_offset: f64,
+    random: f64,
+    velocity: f32,
+    envelope: [Envelope; 2],
+    phase: [[f64; UNISON]; 2],
+    sub_phase: f64,
+    expression: Expression,
+    filter_coefficients: [Svf; 2],
+    filter_state: [[[Integrator; 2]; 2]; 2],
+    frames_until_mod: u8,
+}
+
+impl Voice {
+    fn retune(&mut self, key: Key) {
+        self.key = key;
+        self.frequency = note_frequency(key.pitch);
+        self.octave_offset = (f64::from(key.pitch) - 60.0) / 12.0;
+    }
+
+    fn release(&mut self) {
+        self.envelope.iter_mut().for_each(Envelope::release);
+    }
+}
+
+struct Oscillator {
+    level: f32,
+    bank: usize,
+    position: f32,
+    warp: f64,
+    warp_mode: usize,
+    ratio: f64,
+    table: Option<Arc<Table>>,
+}
+
+impl Oscillator {
+    fn tick(
+        &self,
+        phases: &mut [f64; UNISON],
+        increment: f64,
+        position: f32,
+        config: &Patch,
+        tables: &[f32],
+    ) -> [f32; 2] {
+        if self.level <= 1e-5 {
+            return [0.0; 2];
+        }
+        let morph = if let Some(custom) = &self.table {
+            let bias = match self.warp_mode {
+                1 => 1.0 + 7.0 * self.warp,
+                2 => 1.0 + 3.0 * self.warp,
+                _ => 1.0,
+            };
+            custom.morph(position, increment.abs() * config.max_detune * bias)
+        } else {
+            builtin_morph(tables, self.bank, position)
+        };
+        let mut l = 0.0_f32;
+        let mut r = 0.0_f32;
+        for (u, phase) in phases[..config.unison_count].iter_mut().enumerate() {
+            let read = warp_phase(*phase, self.warp_mode, self.warp);
+            let mut sample = morph.read(read);
+            if self.warp_mode == 4 {
+                sample = sin_phase_fast((1.0 + self.warp as f32 * 3.0) * sample * 0.25);
+            }
+            l += sample * config.unison_pan[u][0];
+            r += sample * config.unison_pan[u][1];
+            *phase = phase_wrap(*phase + increment * config.detune[u]);
+        }
+        l *= config.unison_norm;
+        r *= config.unison_norm;
+        [(l + r) * 0.5 * self.level, (l - r) * 0.5 * self.level]
+    }
+}
+
+fn warp_phase(phase: f64, mode: usize, amount: f64) -> f64 {
+    let split = match mode {
+        1 => return phase_wrap(phase * (1.0 + amount * 3.0)),
+        2 => (0.5 + (amount - 0.5) * 0.9).clamp(0.05, 0.95),
+        3 => 0.05 + amount * 0.9,
+        _ => return phase,
+    };
+    if phase < split {
+        0.5 * phase / split
+    } else {
+        0.5 + 0.5 * (phase - split) / (1.0 - split)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Lfo {
+    phase: f64,
+    cycle: i64,
+    hold: f32,
+    salt: u64,
+    hz: f64,
+    beats: f64,
+    shape: usize,
+    depth: f32,
+}
+
+impl Lfo {
+    fn new(salt: u64, hz: f64, beats: f64, shape: usize, depth: f32) -> Self {
+        Self {
+            phase: 0.0,
+            cycle: 0,
+            hold: hold_value(0, salt),
+            salt,
+            hz,
+            beats,
+            shape,
+            depth,
+        }
+    }
+
+    fn anchor(&mut self, cycles: f64) {
+        self.phase = cycles - cycles.floor();
+        self.cycle = cycles.floor() as i64;
+        self.hold = hold_value(self.cycle, self.salt);
+    }
+
+    fn increment(&self, sample_rate: f64, samples_per_beat: f64) -> f64 {
+        if self.beats > 0.0 && samples_per_beat > 0.0 {
+            1.0 / (self.beats * samples_per_beat)
+        } else {
+            self.hz / sample_rate
+        }
+    }
+
+    fn tick(&mut self, increment: f64) -> f64 {
+        if self.phase >= 1.0 {
+            let cycles = self.phase.floor();
+            self.phase -= cycles;
+            self.cycle = self.cycle.saturating_add(cycles as i64);
+            self.hold = hold_value(self.cycle, self.salt);
+        }
+        let phase = self.phase;
+        self.phase += increment;
+        let y = match self.shape {
+            1 => {
+                if phase < 0.5 {
+                    4.0 * phase - 1.0
+                } else {
+                    3.0 - 4.0 * phase
+                }
+            }
+            2 => {
+                if phase < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            3 => f64::from(self.hold),
+            _ => (TAU * phase).sin(),
+        };
+        y * f64::from(self.depth)
+    }
+}
+
+fn hold_value(cycle: i64, salt: u64) -> f32 {
+    let mut z = (cycle as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(salt)
+        .wrapping_add(0x632b_e59b_d9b4_e019);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    ((z >> 40) as f64 / 8_388_608.0 - 1.0) as f32
+}
+
+#[derive(Default)]
+struct Transport {
+    beat: f64,
+    samples_per_beat: f64,
+    playing: bool,
+    reanchor: bool,
+}
+
+struct Patch {
+    sample_rate: f64,
+    oscillator: [Oscillator; 2],
+    sub_level: f32,
+    sub_ratio: f64,
+    sub_wave: usize,
+    unison_count: usize,
+    unison_norm: f32,
+    stereo_unison: bool,
+    detune: [f64; UNISON],
+    max_detune: f64,
+    unison_pan: [[f32; 2]; UNISON],
+    filter: [Filter; 2],
+    route: [usize; 3],
+    series: bool,
+    envelope: [Adsr; 2],
+    macro_bus: [f64; 7],
+    matrix: Vec<(usize, usize, f64)>,
+    bend: f64,
+    bend_range: f32,
+    expression_coefficient: f32,
+    mono: bool,
+}
+
+pub(crate) struct Aurora {
+    patch: Patch,
+    tables: &'static [f32],
+    voices: [Voice; VOICES],
+    held: Held<32>,
+    sustain: crate::dsp::Sustain,
+    effects: Effects,
+    lfo: [Lfo; 2],
+    transport: Transport,
+    global: [f32; 3],
+    mod_wheel: f32,
+    initial_mod_wheel: f32,
+    rng: u32,
+    quiet_frames: usize,
+}
+
+impl Aurora {
+    pub(crate) fn prepare(
+        doc: &ProjectDocument,
+        instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        let sample_rate = f64::from(sample_rate);
+        let (bytes, [table1, table2]) = table::load(doc, instrument, state.unwrap_or_default())?;
+        let p = Params::decode(bytes)?;
+        let mut macros = [0.0; 12];
+        for &[value, destination, amount] in p.0[MACRO_BASE..Bend as usize].as_chunks::<3>().0 {
+            let amount = f64::from(value) * (f64::from(amount) - 0.5) * 2.0;
+            if amount.abs() > 1e-4 {
+                macros[steps(destination, 11.0)] += amount;
+            }
+        }
+        let mut matrix = Vec::new();
+        for (index, &value) in p.0[MATRIX_BASE..MACRO_BASE].iter().enumerate() {
+            let amount = (f64::from(value) - 0.5) * 2.0;
+            if amount.abs() > 1e-4 {
+                matrix.push((index / 7, index % 7, amount));
+            }
+        }
+        let unison_count = 1 + steps(p[Unison], 6.0);
+        let unison_detune = (f64::from(p[UniDetune]) + macros[8]).clamp(0.0, 1.0) * 50.0;
+        let unison_x = |i| {
+            if unison_count > 1 {
+                (i as f64 / (unison_count - 1) as f64 - 0.5) * 2.0
+            } else {
+                0.0
+            }
+        };
+        let detune = std::array::from_fn(|i| (unison_x(i) * unison_detune / 1200.0).exp2());
+        let unison_pan = std::array::from_fn(|i| {
+            let pan = (unison_x(i) as f32 * p[UniSpread] + 1.0) * 0.125;
+            [sin_phase_fast(pan + 0.25), sin_phase_fast(pan)]
+        });
+        let pitch = |oct, semi, detune| {
+            let octave = ((f64::from(p[oct]) - 0.5) * 6.0).round();
+            let semitone = ((f64::from(p[semi]) - 0.5) * 24.0).round();
+            let cents = (f64::from(p[detune]) - 0.5) * 100.0;
+            (octave + semitone / 12.0 + cents / 1200.0).exp2()
+        };
+        let bend_range = (1.0_f32 + p[BendRange] * 11.0).round();
+        let envelope = |[a, d, s, r, dc, rc, exp]: [Param; 7]| {
+            let bend = if p[exp] >= 0.5 { 0.6 } else { 0.0 };
+            Adsr {
+                attack: rate(p[a], 0.001, 2.0, sample_rate),
+                decay: rate(p[d], 0.002, 3.0, sample_rate),
+                sustain: p[s],
+                release: rate(p[r], 0.002, 4.0, sample_rate),
+                bends: [
+                    bend,
+                    ((p[dc] - 0.5) * 2.0 + bend).clamp(-1.0, 1.0),
+                    ((p[rc] - 0.5) * 2.0 + bend).clamp(-1.0, 1.0),
+                ],
+            }
+        };
+        let filter = |[kind, slope, cutoff, reso, env, lfo, key]: [Param; 7]| Filter {
+            kind: steps(p[kind], 4.0),
+            slope: p[slope] > 0.5,
+            cutoff: exp_map(p[cutoff], 20.0, 18_000.0).log2().exp2(),
+            resonance: f64::from(p[reso]),
+            env: (f64::from(p[env]) - 0.5) * 2.0,
+            lfo: (f64::from(p[lfo]) - 0.5) * 2.0,
+            key: f64::from(p[key]),
+        };
+        let lfo = |salt, hz, beats, shape, depth| {
+            Lfo::new(
+                salt,
+                exp_map(p[hz], 0.05, 20.0),
+                SYNC_BEATS[steps(p[beats], 7.0)],
+                steps(p[shape], 3.0),
+                p[depth],
+            )
+        };
+        let patch = Patch {
+            sample_rate,
+            oscillator: [
+                Oscillator {
+                    level: if p[Osc1On] > 0.5 { p[Osc1Level] } else { 0.0 },
+                    bank: steps(p[Table], 3.0),
+                    position: p[Position],
+                    warp: (f64::from(p[Warp]) + macros[1]).clamp(0.0, 1.0),
+                    warp_mode: steps(p[Osc1WarpMode], 4.0),
+                    ratio: pitch(Osc1Oct, Osc1Semi, Osc1Detune),
+                    table: table1,
+                },
+                Oscillator {
+                    level: if p[Osc2On] > 0.5 {
+                        (f64::from(p[Osc2Level]) + macros[3]).clamp(0.0, 2.0) as f32
+                    } else {
+                        0.0
+                    },
+                    bank: steps(p[Osc2Table], 3.0),
+                    position: p[Osc2Position],
+                    warp: (f64::from(p[Osc2Warp]) + macros[1]).clamp(0.0, 1.0),
+                    warp_mode: steps(p[Osc2WarpMode], 4.0),
+                    ratio: pitch(Osc2Oct, Osc2Semi, Osc2Detune),
+                    table: table2,
+                },
+            ],
+            sub_level: (f64::from(p[SubLevel]) + macros[5]).clamp(0.0, 2.0) as f32,
+            sub_ratio: f64::from(((p[SubOct] - 0.5) * 4.0).round() - 1.0).exp2(),
+            sub_wave: steps(p[SubWave], 2.0),
+            unison_count,
+            unison_norm: std::f32::consts::SQRT_2 / (unison_count as f32).sqrt(),
+            stereo_unison: unison_count > 1 && p[UniSpread] > 1e-6,
+            detune,
+            max_detune: detune[..unison_count].iter().copied().fold(1.0, f64::max),
+            unison_pan,
+            filter: [
+                filter([
+                    Fil1Type, Fil1Slope, Cutoff, Resonance, Fil1Env, Fil1Lfo, Fil1Key,
+                ]),
+                filter([
+                    Fil2Type, Fil2Slope, Fil2Freq, Fil2Reso, Fil2Env, Fil2Lfo, Fil2Key,
+                ]),
+            ],
+            route: [RouteOsc1, RouteOsc2, RouteSub].map(|id| steps(p[id], 3.0)),
+            series: p[FilSeries] > 0.5,
+            envelope: [
+                envelope([Attack, Decay, Sustain, Release, DCurve, RCurve, EnvExp]),
+                envelope([
+                    Env2Attack,
+                    Env2Decay,
+                    Env2Sustain,
+                    Env2Release,
+                    E2DCurve,
+                    E2RCurve,
+                    E2EnvExp,
+                ]),
+            ],
+            macro_bus: [0, 2, 4, 6, 7, 9, 11].map(|i| macros[i]),
+            matrix,
+            bend: pitch_ratio((f64::from(p[Bend]) - 0.5) * 2.0 * f64::from(bend_range)),
+            bend_range,
+            expression_coefficient: expression_coeff(sample_rate),
+            mono: p[MonoMode] > 0.5,
+        };
+        Ok(Self {
+            patch,
+            tables: builtins(),
+            voices: [Voice::default(); VOICES],
+            held: Held::default(),
+            sustain: crate::dsp::Sustain::default(),
+            effects: Effects::new(&p, macros[10], sample_rate),
+            lfo: [
+                lfo(1, Lfo1Rate, Lfo1Sync, Lfo1Shape, Lfo1Depth),
+                lfo(2, Lfo2Rate, Lfo2Sync, Lfo2Shape, Lfo2Depth),
+            ],
+            transport: Transport::default(),
+            global: [0.0; 3],
+            mod_wheel: p[ModWheel],
+            initial_mod_wheel: p[ModWheel],
+            rng: RNG_SEED,
+            quiet_frames: 0,
+        })
+    }
+
+    fn note_on(&mut self, key: Key, value: u8) {
+        self.quiet_frames = 0;
+        while let Some(released) = self.sustain.take_for_pitch(key.pitch) {
+            self.release(released);
+        }
+        let slot = if self.patch.mono {
+            0
+        } else {
+            voice_slot(&self.voices, |voice| voice.envelope[0])
+        };
+        let voice = &mut self.voices[slot];
+        let legato =
+            self.patch.mono && self.held.last().is_some() && voice.envelope[0].stage != Stage::Off;
+        if self.patch.mono {
+            self.held.push(key, true);
+        } else {
+            self.sustain.forget(voice.key);
+        }
+        voice.retune(key);
+        voice.velocity = velocity(value);
+        voice.expression = Expression::new(self.global);
+        voice.random = random(&mut self.rng) * 2.0 - 1.0;
+        if !legato {
+            voice.envelope = [Envelope::default(); 2];
+            voice.envelope.iter_mut().for_each(Envelope::start);
+            voice.filter_state = Default::default();
+            voice.sub_phase = 0.0;
+            for u in 0..UNISON {
+                for phases in &mut voice.phase {
+                    phases[u] = random(&mut self.rng);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, key: Key) {
+        if self.patch.mono {
+            let held = self.held.remove(key);
+            let voice = &mut self.voices[0];
+            if held && let Some(current) = self.held.last() {
+                voice.retune(current);
+                return;
+            }
+            if held || voice.key == key {
+                voice.release();
+            }
+        } else {
+            for voice in &mut self.voices {
+                if voice.envelope[0].playing() && voice.key == key {
+                    voice.release();
+                }
+            }
+        }
+    }
+
+    fn stop_notes(&mut self) {
+        self.held = Held::default();
+        self.sustain = crate::dsp::Sustain::default();
+        self.voices.fill(Voice::default());
+        self.global = [0.0; 3];
+        self.quiet_frames = 0;
+    }
+}
+
+fn random(state: &mut u32) -> f64 {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    f64::from(*state >> 8) / 16_777_216.0
+}
+
+impl Patch {
+    fn filter_pair(&self, voice: &mut Voice, input: [f32; 3], lane: usize) -> f64 {
+        let mut bus = [0.0; 3];
+        for (&route, sample) in self.route.iter().zip(input.map(f64::from)) {
+            match route {
+                0 | 1 => bus[route] += sample,
+                2 => {
+                    bus[0] += sample;
+                    bus[1] += sample;
+                }
+                _ => bus[2] += sample,
+            }
+        }
+        let [state1, state2] = &mut voice.filter_state[lane];
+        let [coeff1, coeff2] = voice.filter_coefficients;
+        if self.series {
+            let first = self.filter[0].tick(coeff1, state1, bus[0] + bus[1]);
+            self.filter[1].tick(coeff2, state2, first) + bus[2]
+        } else {
+            self.filter[0].tick(coeff1, state1, bus[0])
+                + self.filter[1].tick(coeff2, state2, bus[1])
+                + bus[2]
+        }
+    }
+
+    fn voice_sample(
+        &self,
+        voice: &mut Voice,
+        lfo: [f64; 2],
+        global: [f32; 3],
+        mod_wheel: f32,
+        tables: &[f32],
+    ) -> [f32; 2] {
+        let [amp, aux] = &mut voice.envelope;
+        amp.tick(&self.envelope[0]);
+        if amp.stage == Stage::Off {
+            return [0.0; 2];
+        }
+        aux.tick(&self.envelope[1]);
+        let mut bus = self.macro_bus;
+        let sources = [
+            f64::from(amp.level),
+            f64::from(aux.level),
+            lfo[0],
+            lfo[1],
+            f64::from(voice.velocity),
+            (voice.octave_offset / 4.0).clamp(-1.0, 1.0),
+            f64::from(mod_wheel),
+            voice.random,
+        ];
+        for &(from, to, amount) in &self.matrix {
+            bus[to] += sources[from] * amount;
+        }
+
+        voice.expression.tick(global, self.expression_coefficient);
+        let pressure = voice.expression.pressure();
+        let position = voice.expression.slide() * 0.5;
+        let base = voice.frequency
+            * (1.0 / self.sample_rate)
+            * (bus[0] * 2.0).exp2()
+            * self.bend
+            * pitch_ratio(voice.expression.bend());
+        let inc = [
+            base * self.oscillator[0].ratio,
+            base * self.oscillator[1].ratio * (bus[1] * 2.0).exp2(),
+        ];
+        let position =
+            |i: usize| (self.oscillator[i].position + bus[2] as f32 + position).clamp(0.0, 1.0);
+        let mut oscillators = [[0.0; 2]; 2];
+        for i in 0..2 {
+            oscillators[i] =
+                self.oscillator[i].tick(&mut voice.phase[i], inc[i], position(i), self, tables);
+        }
+        let mut sub = 0.0;
+        if self.sub_level > 1e-5 {
+            let ph = voice.sub_phase;
+            sub = match self.sub_wave {
+                1 => {
+                    if ph < 0.5 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                2 => (4.0 * (ph - 0.5).abs() - 1.0) as f32,
+                _ => (TAU * ph).sin() as f32,
+            } * self.sub_level;
+            voice.sub_phase = phase_wrap(ph + inc[0] * self.sub_ratio);
+        }
+        if voice.frames_until_mod == 0 {
+            voice.frames_until_mod = 16;
+            for (i, filter) in self.filter.iter().enumerate() {
+                let cutoff_mod = bus[3] * 4.0 + f64::from(pressure) * 2.0;
+                let octaves = filter.env * 4.0 * f64::from(aux.level)
+                    + filter.key * voice.octave_offset
+                    + filter.lfo * 2.0 * lfo[i]
+                    + cutoff_mod;
+                voice.filter_coefficients[i] = Svf::new(
+                    filter.cutoff * octaves.exp2(),
+                    filter.resonance + bus[4],
+                    self.sample_rate,
+                );
+            }
+        }
+        voice.frames_until_mod -= 1;
+        let amplitude = amp.level * voice.velocity * (1.0 + bus[5] as f32) * (1.0 + 0.5 * pressure);
+
+        let mid = self.filter_pair(voice, [oscillators[0][0], oscillators[1][0], sub], 0);
+        let side = if self.stereo_unison {
+            self.filter_pair(voice, [oscillators[0][1], oscillators[1][1], 0.0], 1)
+        } else {
+            0.0
+        };
+        let pan = bus[6].clamp(-1.0, 1.0) as f32;
+        [
+            ((mid + side) as f32 * amplitude) * (1.0 - pan.max(0.0)),
+            ((mid - side) as f32 * amplitude) * (1.0 + pan.min(0.0)),
+        ]
+    }
+}
+
+impl VoiceEngine for Aurora {
+    fn event(&mut self, event: &MidiEvent) {
+        let key = |id, pitch| Key {
+            id,
+            pitch,
+            channel: event.channel,
+        };
+        match event.kind {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            } if velocity != 0 => self.note_on(key(note_id, pitch), velocity),
+            MidiEventKind::NoteOn { note_id, pitch, .. }
+            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
+                let key = key(note_id, pitch);
+                self.quiet_frames = 0;
+                if !self.sustain.defer(key) {
+                    self.release(key);
+                }
+            }
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            } => {
+                self.sustain.pedal(event.channel, value);
+                while let Some(key) = self.sustain.release_next() {
+                    self.release(key);
+                }
+            }
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value,
+            } => {
+                self.mod_wheel = velocity(value);
+            }
+            MidiEventKind::ControlChange {
+                controller: 74,
+                value,
+            } => {
+                self.global[2] = velocity(value) - 0.5;
+            }
+            MidiEventKind::PitchBend { value } => {
+                self.global[0] = wheel(value) * self.patch.bend_range;
+            }
+            MidiEventKind::ChannelPressure { value } => {
+                self.global[1] = velocity(value);
+            }
+            MidiEventKind::PolyPressure { pitch, value } => {
+                for voice in &mut self.voices {
+                    if voice.key.pitch == pitch
+                        && voice.key.channel == event.channel
+                        && voice.envelope[0].playing()
+                    {
+                        voice.expression.set(
+                            ExpressionDimension::Pressure,
+                            velocity(value),
+                            self.global,
+                        );
+                    }
+                }
+            }
+            MidiEventKind::Expression {
+                note_id,
+                pitch,
+                dimension,
+                value,
+            } => {
+                for voice in &mut self.voices {
+                    if voice.key == key(note_id, pitch) && voice.envelope[0].playing() {
+                        voice.expression.set(dimension, value, self.global);
+                    }
+                }
+            }
+            MidiEventKind::AllNotesOff
+            | MidiEventKind::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => self.stop_notes(),
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, output: &mut [[f32; 2]]) {
+        let spb = self.transport.samples_per_beat;
+        let beat = self.transport.beat;
+        if spb > 0.0 {
+            self.transport.beat += output.len() as f64 / spb;
+        }
+        if self.quiet_frames == IDLE_SAMPLES {
+            self.transport.reanchor |= self.transport.playing;
+            return;
+        }
+        let increment = self
+            .lfo
+            .map(|lfo| lfo.increment(self.patch.sample_rate, spb));
+        for (lfo, increment) in self.lfo.iter_mut().zip(increment) {
+            if self.transport.playing && lfo.beats > 0.0 {
+                lfo.anchor(beat / lfo.beats);
+            } else if self.transport.reanchor {
+                lfo.anchor(increment * beat * spb);
+            }
+        }
+        if self.transport.reanchor {
+            self.effects.anchor(beat * spb);
+            self.transport.reanchor = false;
+        }
+        for frame in output {
+            let lfo = [
+                self.lfo[0].tick(increment[0]),
+                self.lfo[1].tick(increment[1]),
+            ];
+            let mut mix = [0.0; 2];
+            let mut active = false;
+            for voice in &mut self.voices {
+                if voice.envelope[0].stage != Stage::Off {
+                    let sample = self.patch.voice_sample(
+                        voice,
+                        lfo,
+                        self.global,
+                        self.mod_wheel,
+                        self.tables,
+                    );
+                    mix[0] += sample[0];
+                    mix[1] += sample[1];
+                    active |= voice.envelope[0].stage != Stage::Off;
+                }
+            }
+            let signal = self.effects.tick(mix);
+            for (out, signal) in frame.iter_mut().zip(signal) {
+                *out += signal;
+            }
+            if active || signal[0].abs().max(signal[1].abs()) > 1e-5 {
+                self.quiet_frames = 0;
+            } else {
+                self.quiet_frames += 1;
+                if self.quiet_frames == IDLE_SAMPLES {
+                    self.transport.reanchor |= self.transport.playing;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stop_notes();
+        self.effects.reset();
+        self.transport = Transport::default();
+        for lfo in &mut self.lfo {
+            lfo.anchor(0.0);
+        }
+        self.rng = RNG_SEED;
+        self.mod_wheel = self.initial_mod_wheel;
+    }
+
+    fn tail_frames(&self) -> u64 {
+        self.patch.envelope[0]
+            .tail_frames()
+            .saturating_add(self.effects.tail_frames())
+    }
+
+    fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
+        if samples_per_beat.is_finite() && samples_per_beat > 0.0 {
+            self.transport.samples_per_beat = samples_per_beat;
+        }
+    }
+
+    fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
+        self.set_samples_per_beat(samples_per_beat);
+        if beat.is_finite() && samples_per_beat.is_finite() && samples_per_beat > 0.0 {
+            if playing
+                && (!self.transport.playing
+                    || (beat - self.transport.beat).abs() * samples_per_beat > 2.0)
+            {
+                self.transport.reanchor = true;
+            }
+            self.transport.beat = beat;
+            self.transport.playing = playing;
+        }
+    }
+}

@@ -19,7 +19,10 @@ fn staged_state_survives_version_and_recovery_roundtrips() {
     let version_path = root.path().join("version.nota");
     let versioned = save_version(&doc, &version_path, Some("device changed")).unwrap();
     let graph = read_history(&version_path).unwrap();
-    assert_eq!(graph.versions.last().unwrap().binaries, [state.clone()]);
+    assert_eq!(
+        graph.versions.last().unwrap().binaries,
+        std::slice::from_ref(&state)
+    );
     let checked = checkout_version(
         &version_path,
         graph.head.as_ref().unwrap(),

@@ -1,0 +1,1296 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+// Consort synthesis, control mappings and voice assignment from Nota ea4778c2.
+
+mod analog;
+mod delay;
+mod sequence;
+mod voice;
+
+use std::f32::consts::{PI, TAU};
+
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+
+use crate::dsp::{exp_map, exp2_fast, steps, velocity, wheel};
+use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
+use analog::{Decimator, Noise};
+use delay::Delay;
+use sequence::Sequence;
+use voice::Voice;
+
+const VOICES: usize = 16;
+const OSCILLATORS: usize = 4;
+const BASE_COUNT: usize = 75;
+const PARAM_COUNT: usize = 151;
+const SOURCES: usize = 21;
+const DESTINATIONS: usize = 23;
+
+const SRC_LFO: usize = 1;
+const SRC_ENV: usize = 2;
+const SRC_OSC: usize = 4;
+const SRC_NOISE: usize = 8;
+const SRC_FILTER: usize = 9;
+const SRC_SEQ_PITCH: usize = 10;
+const SRC_SEQ_GATE: usize = 11;
+const SRC_CLOCK: usize = 12;
+const SRC_KEY: usize = 13;
+const SRC_KEY_GATE: usize = 14;
+const SRC_VELOCITY: usize = 15;
+const SRC_AFTERTOUCH: usize = 16;
+const SRC_WHEEL: usize = 17;
+const SRC_ATTEN: usize = 18;
+
+const DST_LFO_RATE: usize = 1;
+const DST_GATE: usize = 2;
+const DST_PITCH: usize = 4;
+const DST_OSC: usize = 5;
+const DST_PWM: usize = 9;
+const DST_CUT: usize = 10;
+const DST_RESONANCE: usize = 12;
+const DST_FILTER_IN: usize = 13;
+const DST_VCA_CV: usize = 14;
+const DST_VCA_IN: usize = 15;
+const DST_DELAY: usize = 16;
+const DST_EXT_IN: usize = 19;
+const DST_ATTEN: usize = 20;
+
+macro_rules! parameters {
+    ($($field:ident: $default:expr;)*) => {
+        const BASE: [Parameter; BASE_COUNT + 6] = [$(
+            Parameter { id: stringify!($field), default: $default, units: "normalized" }
+        ),*];
+
+        struct Params { $($field: f32,)* }
+        impl Params {
+            fn read(values: [f32; BASE_COUNT + 6]) -> Self {
+                let [$($field),*] = values;
+                Self { $($field),* }
+            }
+        }
+    };
+}
+
+parameters! {
+    tune: 0.5;
+    bend: 0.5;
+    modwheel: 0.0;
+    aftertouch: 0.0;
+    bendrange: 1.0 / 11.0;
+    volume: 0.6;
+    oversample: 0.5;
+    voicemode: 1.0;
+    truepoly: 0.0;
+    multitrig: 1.0;
+    unison: 1.0;
+    drift: 0.25;
+    glide: 0.0;
+    glidetype: 1.0;
+    glidegated: 0.0;
+    velvca: 0.0;
+    atcut: 0.0;
+    o1oct: 0.5;
+    o1wave: 1.0 / 3.0;
+    o2oct: 0.5;
+    o2freq: 0.5 + 0.05 / 14.0;
+    o2wave: 1.0 / 3.0;
+    o2sync: 0.0;
+    o3oct: 0.5;
+    o3freq: 0.5 - 0.04 / 14.0;
+    o3wave: 1.0 / 3.0;
+    o4oct: 0.5;
+    o4freq: 0.5 + 0.08 / 14.0;
+    o4wave: 1.0 / 3.0;
+    o4sync: 0.0;
+    pw: 0.4;
+    mix1: 0.75;
+    mix2: 0.75;
+    mix3: 0.75;
+    mix4: 0.75;
+    mixnoise: 0.0;
+    mixext: 0.0;
+    noisecolor: 0.0;
+    mixdrive: 0.0;
+    filtmode: 0.5;
+    cutoff: 0.55;
+    reso: 0.15;
+    spacing: 0.5 + 0.5 / 6.0;
+    fenvamt: 0.66;
+    kbdtrk: 0.5;
+    basscomp: 0.0;
+    fattack: 0.0;
+    fdecay: 0.45;
+    fsustain: 0.4;
+    frelease: 0.4;
+    aattack: 0.0;
+    adecay: 0.45;
+    asustain: 0.85;
+    arelease: 0.35;
+    lfowave: 0.0;
+    lforate: 0.5;
+    lfosync: 0.0;
+    lfopitch: 0.5;
+    lfocut: 0.0;
+    lfopwm: 0.0;
+    lfodest: 0.0;
+    dlytime: 0.62;
+    dlyspacing: 0.5 + 0.13;
+    dlyfb: 0.35;
+    dlymix: 0.0;
+    dlyping: 1.0;
+    dlydigital: 0.0;
+    seqmode: 0.0;
+    seqrate: 0.6;
+    seqswing: 0.0;
+    seqorder: 0.0;
+    seqlatch: 0.0;
+    seqlen: 1.0;
+    seqratchet: 0.5;
+    arpoct: 0.0;
+    fdcurve: 0.5;
+    frcurve: 0.5;
+    fenvexp: 1.0;
+    adcurve: 0.5;
+    arcurve: 0.5;
+    aenvexp: 1.0;
+}
+
+const SEQ_TYPES: [Parameter; 16] = [
+    Parameter {
+        id: "st1",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st2",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st3",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st4",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st5",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st6",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st7",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st8",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st9",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st10",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st11",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st12",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st13",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st14",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st15",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+    Parameter {
+        id: "st16",
+        default: 0.0,
+        units: "note, ratchet, tie, rest",
+    },
+];
+const SEQ_PITCHES: [Parameter; 16] = [
+    Parameter {
+        id: "sp1",
+        default: 0.5 + 0.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp2",
+        default: 0.5 + 0.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp3",
+        default: 0.5 + 12.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp4",
+        default: 0.5 + 0.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp5",
+        default: 0.5 + 7.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp6",
+        default: 0.5 + 0.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp7",
+        default: 0.5 + 12.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp8",
+        default: 0.5 + 3.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp9",
+        default: 0.5 + 0.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp10",
+        default: 0.5 + 0.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp11",
+        default: 0.5 + 12.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp12",
+        default: 0.5 + 0.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp13",
+        default: 0.5 + 7.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp14",
+        default: 0.5 + 5.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp15",
+        default: 0.5 + 10.0 / 48.0,
+        units: "±24 semitones",
+    },
+    Parameter {
+        id: "sp16",
+        default: 0.5 + 12.0 / 48.0,
+        units: "±24 semitones",
+    },
+];
+const PATCH: [Parameter; 38] = [
+    Parameter {
+        id: "atten1",
+        default: 0.5,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "atten2",
+        default: 0.5,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c1src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c1dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c1amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c2src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c2dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c2amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c3src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c3dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c3amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c4src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c4dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c4amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c5src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c5dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c5amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c6src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c6dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c6amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c7src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c7dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c7amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c8src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c8dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c8amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c9src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c9dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c9amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c10src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c10dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c10amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c11src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c11dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c11amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+    Parameter {
+        id: "c12src",
+        default: 0.0,
+        units: "source jack",
+    },
+    Parameter {
+        id: "c12dst",
+        default: 0.0,
+        units: "destination jack",
+    },
+    Parameter {
+        id: "c12amt",
+        default: 0.75,
+        units: "bipolar depth",
+    },
+];
+
+const fn registrations() -> [Parameter; PARAM_COUNT] {
+    let mut result = [BASE[0]; PARAM_COUNT];
+    let mut i = 0;
+    while i < PARAM_COUNT {
+        result[i] = match i {
+            0..BASE_COUNT => BASE[i],
+            75..91 => SEQ_TYPES[i - 75],
+            91..107 => SEQ_PITCHES[i - 91],
+            107..145 => PATCH[i - 107],
+            _ => BASE[i - 145 + BASE_COUNT],
+        };
+        i += 1;
+    }
+    result
+}
+
+const PARAMETERS: [Parameter; PARAM_COUNT] = registrations();
+
+pub(crate) const REGISTRATION: Registration = Registration {
+    category: "instrument",
+    kind: 15,
+    slug: "consort",
+    parameters: &PARAMETERS,
+};
+
+#[derive(Clone, Copy)]
+struct Cable {
+    source: usize,
+    destination: usize,
+    depth: f32,
+}
+
+struct Patch {
+    global: Vec<Cable>,
+    local: Vec<Cable>,
+    patched: [bool; DESTINATIONS],
+    atten: [f32; 2],
+}
+
+impl Patch {
+    fn new(values: &[f32]) -> Result<Self, InstrumentError> {
+        let depth = |value: f32| (value - 0.5) * 2.0;
+        let mut result = Self {
+            global: Vec::new(),
+            local: Vec::new(),
+            patched: [false; DESTINATIONS],
+            atten: [depth(values[0]), depth(values[1])],
+        };
+        for cable in values[2..].chunks_exact(3) {
+            let source = steps(cable[0], 63.0);
+            let destination = steps(cable[1], 63.0);
+            if source == 0 || destination == 0 {
+                continue;
+            }
+            if source >= SOURCES || destination >= DESTINATIONS {
+                return Err(InstrumentError::Unsupported("Consort patch jack"));
+            }
+            let scale = match destination {
+                DST_LFO_RATE => 4.0,
+                DST_PITCH..DST_PWM => 60.0,
+                DST_PWM => 0.45,
+                DST_CUT..DST_RESONANCE => 5.0,
+                DST_DELAY => 2.0,
+                _ => 1.0,
+            };
+            let depth = depth(cable[2]);
+            let entry = Cable {
+                source,
+                destination,
+                depth: depth * depth.abs() * scale,
+            };
+            result.patched[destination] = true;
+            if destination == DST_LFO_RATE || (DST_DELAY..DST_DELAY + 3).contains(&destination) {
+                result.global.push(entry);
+            } else {
+                result.local.push(entry);
+            }
+        }
+        Ok(result)
+    }
+}
+
+struct FrameControl {
+    sources: [f32; SOURCES],
+    pitch: f32,
+    lfo_pitch: f32,
+    vibrato: f32,
+    cut: f32,
+    resonance: f32,
+    spacing: f32,
+    fenv: f32,
+    mix: [f32; OSCILLATORS],
+    noise: f32,
+    external: f32,
+    duty: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    pitch: Option<u8>,
+    doubled: bool,
+}
+
+struct Lfo {
+    phase: f64,
+    random: Noise,
+    endpoints: [f32; 2],
+    last: f32,
+}
+
+impl Default for Lfo {
+    fn default() -> Self {
+        Self {
+            phase: 0.0,
+            random: Noise(0x5a5a_5a5a),
+            endpoints: [0.0; 2],
+            last: 0.0,
+        }
+    }
+}
+
+impl Lfo {
+    fn tick(&mut self, increment: f64, waveform: usize) -> f32 {
+        let phase = self.phase as f32;
+        let [a, b] = self.endpoints;
+        self.last = match waveform {
+            0 => (phase * TAU).sin(),
+            1 => 2.0 * phase - 1.0,
+            2 => 1.0 - 2.0 * phase,
+            3 => {
+                if phase < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            4 => b,
+            _ => a + (b - a) * (0.5 - 0.5 * (phase * PI).cos()),
+        };
+        self.phase += increment;
+        if self.phase >= 1.0 {
+            self.phase = self.phase.fract();
+            self.endpoints = [b, self.random.bipolar()];
+        }
+        self.last
+    }
+}
+
+pub(crate) struct Consort {
+    params: Params,
+    circuit: voice::Circuit,
+    voices: [Voice; VOICES],
+    held: sequence::Pitches,
+    pedal_channels: u16,
+    deferred: u128,
+    slots: [Slot; OSCILLATORS],
+    slot_count: usize,
+    rotate: usize,
+    order: u64,
+    focus: usize,
+    patch: Patch,
+    sequence: Sequence,
+    clock_length: usize,
+    transport_beat: f64,
+    transport_frames: u64,
+    samples_per_beat: f64,
+    transport_known: bool,
+    playing: bool,
+    bend: f32,
+    bend_target: f32,
+    wheel: f32,
+    wheel_target: f32,
+    pressure: f32,
+    pressure_target: f32,
+    smoothing: f32,
+    lfo: Lfo,
+    noise: Noise,
+    noise_last: f32,
+    pink: [f32; 3],
+    decimator: Decimator,
+    delay: Option<Delay>,
+}
+
+impl Consort {
+    pub(crate) fn prepare(
+        _doc: &ProjectDocument,
+        _instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        let mut values = PARAMETERS.map(|param| param.default);
+        if let Some(bytes) = state {
+            decode_params(bytes, &mut values, true)?;
+        }
+        let p = Params::read(std::array::from_fn(|i| {
+            if i < BASE_COUNT {
+                values[i]
+            } else {
+                values[i + 70]
+            }
+        }));
+        let sr = f64::from(sample_rate);
+        let slot_count = [1, 2, 4][steps(p.voicemode, 2.0)];
+        let patch = Patch::new(&values[107..145])?;
+        let delay_enabled = p.dlymix > 0.0 || patch.patched[DST_DELAY + 2];
+        let sequence = Sequence::new(&p, &values[75..91], &values[91..107]);
+        let mut synth = Self {
+            circuit: voice::Circuit::new(&p, sr),
+            voices: std::array::from_fn(|_| Voice::default()),
+            held: sequence::Pitches::default(),
+            pedal_channels: 0,
+            deferred: 0,
+            slots: [Slot::default(); OSCILLATORS],
+            slot_count,
+            rotate: 0,
+            order: 0,
+            focus: 0,
+            patch,
+            sequence,
+            clock_length: ((0.005 * sr) as usize).max(1),
+            transport_beat: 0.0,
+            transport_frames: 0,
+            samples_per_beat: sr * 0.5,
+            transport_known: false,
+            playing: false,
+            bend: p.bend,
+            bend_target: p.bend,
+            wheel: p.modwheel,
+            wheel_target: p.modwheel,
+            pressure: p.aftertouch,
+            pressure_target: p.aftertouch,
+            smoothing: 1.0 - (-1.0 / (0.02 * sr)).exp() as f32,
+            lfo: Lfo::default(),
+            noise: Noise(0xa5a5_a5a5),
+            noise_last: 0.0,
+            pink: [0.0; 3],
+            decimator: Decimator::default(),
+            delay: delay_enabled.then(|| {
+                Delay::new(
+                    sr,
+                    exp_map(p.dlytime, 0.02, 1.5) as f32,
+                    p.dlyspacing - 0.5,
+                    p.dlydigital > 0.5,
+                    p.dlyping > 0.5,
+                )
+            }),
+            params: p,
+        };
+        synth.seed_voices();
+        Ok(synth)
+    }
+
+    fn seed_voices(&mut self) {
+        for (index, voice) in self.voices.iter_mut().enumerate() {
+            voice.seed(index);
+        }
+    }
+
+    fn clear_playback(&mut self) {
+        self.held.clear();
+        self.sequence.clear();
+        self.pedal_channels = 0;
+        self.deferred = 0;
+        self.slots.fill(Slot::default());
+        self.rotate = 0;
+    }
+
+    fn assign_slots(&mut self, legato: bool) {
+        let held = self.held.notes();
+        let wanted = &held[held.len().saturating_sub(self.slot_count)..];
+        let mut slots = [Slot::default(); OSCILLATORS];
+        let mut used = [false; OSCILLATORS];
+        for (new, existing) in slots[..self.slot_count].iter_mut().zip(&self.slots) {
+            if !existing.doubled
+                && let Some(index) = wanted
+                    .iter()
+                    .position(|&pitch| Some(pitch) == existing.pitch)
+            {
+                *new = *existing;
+                used[index] = true;
+            }
+        }
+        for (&pitch, used) in wanted.iter().zip(used) {
+            if used {
+                continue;
+            }
+            for i in 0..self.slot_count {
+                let index = (self.rotate + i) % self.slot_count;
+                if slots[index].pitch.is_none() {
+                    slots[index].pitch = Some(pitch);
+                    self.rotate = (index + 1) % self.slot_count;
+                    break;
+                }
+            }
+        }
+        if self.circuit.unison && !wanted.is_empty() {
+            for (i, slot) in slots[..self.slot_count]
+                .iter_mut()
+                .filter(|slot| slot.pitch.is_none())
+                .enumerate()
+            {
+                *slot = Slot {
+                    pitch: Some(wanted[wanted.len() - 1 - i % wanted.len()]),
+                    doubled: true,
+                };
+            }
+        }
+        self.slots = slots;
+        let glide = self.allow_glide(legato);
+        let pitches = std::array::from_fn(|i| self.slots[i * self.slot_count / OSCILLATORS].pitch);
+        let voice = &mut self.voices[0];
+        for (target, pitch) in voice.targets.iter_mut().zip(pitches) {
+            target.assign(
+                pitch,
+                glide,
+                self.circuit.glide_samples,
+                self.circuit.glide_mode,
+            );
+        }
+        voice.set_detune(&self.circuit, pitches);
+    }
+
+    fn allow_glide(&self, legato: bool) -> bool {
+        self.circuit.glide_samples > 0.0 && (self.params.glidegated < 0.5 || legato)
+    }
+
+    fn play_on(&mut self, note: u8, velocity: f32) {
+        let legato = !self.held.notes().is_empty();
+        self.held.push(note);
+        if self.params.truepoly <= 0.5 {
+            self.order = self.order.wrapping_add(1);
+            self.focus = 0;
+            self.assign_slots(legato);
+            let voice = &mut self.voices[0];
+            voice.note = note;
+            voice.velocity = velocity;
+            voice.order = self.order;
+            voice.gate = true;
+            voice.retrigger |= !legato || self.params.multitrig > 0.5;
+            if !voice.active {
+                voice.wake(self.circuit.duty);
+            }
+            return;
+        }
+        let glide = self.allow_glide(legato);
+        if let Some(index) = self.voices.iter().position(|voice| {
+            voice.active && voice.gate && voice.note == note && voice.pending.is_none()
+        }) {
+            start_poly(
+                &mut self.voices[index],
+                &self.circuit,
+                &mut self.order,
+                note,
+                velocity,
+                glide,
+            );
+            self.focus = index;
+            return;
+        }
+        let index = self
+            .voices
+            .iter()
+            .enumerate()
+            .filter(|(_, voice)| voice.pending.is_none())
+            .min_by_key(|(_, voice)| (voice.active, voice.gate, voice.order))
+            .map_or(0, |(index, _)| index);
+        let voice = &mut self.voices[index];
+        if voice.gate || voice.pending.is_some() {
+            voice.pending = Some((note, velocity, glide));
+            voice.fade = self.circuit.steal_frames;
+            voice.gate = false;
+        } else {
+            start_poly(voice, &self.circuit, &mut self.order, note, velocity, glide);
+            self.focus = index;
+        }
+    }
+
+    fn play_off(&mut self, note: u8) {
+        let removed = self.held.remove(note);
+        if self.params.truepoly > 0.5 {
+            for voice in &mut self.voices {
+                if voice.gate && voice.note == note {
+                    voice.release();
+                }
+                if voice.pending.is_some_and(|pending| pending.0 == note) {
+                    voice.pending = None;
+                }
+            }
+        } else if removed {
+            if let Some(&last) = self.held.notes().last() {
+                self.voices[0].note = last;
+                self.assign_slots(true);
+            } else {
+                self.voices[0].release();
+            }
+        }
+    }
+
+    fn sequenced_note_off(&mut self) {
+        if let Some(note) = self.sequence.played.take() {
+            self.play_off(note);
+        }
+        self.sequence.gate = false;
+    }
+
+    fn key_off(&mut self, note: u8) {
+        if self.sequence.mode == 0 {
+            self.play_off(note);
+        } else if self.sequence.note_off(note) {
+            self.sequenced_note_off();
+        }
+    }
+
+    fn current_beat(&self) -> f64 {
+        self.transport_beat + self.transport_frames as f64 / self.samples_per_beat
+    }
+
+    fn globals(&self, lfo: f32) -> [f32; SOURCES] {
+        let mut sources = [0.0; SOURCES];
+        sources[SRC_LFO] = lfo;
+        sources[SRC_WHEEL] = self.wheel;
+        sources[SRC_AFTERTOUCH] = self.pressure;
+        sources[SRC_CLOCK] = f32::from(self.sequence.clock > 0);
+        sources[SRC_SEQ_GATE] = f32::from(self.sequence.gate);
+        if self.sequence.running() {
+            sources[SRC_SEQ_PITCH] = self.sequence.cv_pitch;
+        }
+        sources
+    }
+
+    fn sequence_tick(&mut self) {
+        if self.sequence.mode == 0 {
+            return;
+        }
+        let beat = if self.playing {
+            self.current_beat()
+        } else {
+            self.sequence.internal_beat
+        };
+        match self.sequence.service(beat, self.clock_length) {
+            Some(sequence::Command::Play(pitch, velocity)) => {
+                self.sequenced_note_off();
+                self.play_on(pitch, velocity);
+                self.sequence.played = Some(pitch);
+                self.sequence.gate = true;
+            }
+            Some(sequence::Command::Release) => self.sequenced_note_off(),
+            None => {}
+        }
+    }
+}
+
+fn start_poly(
+    voice: &mut Voice,
+    cfg: &voice::Circuit,
+    order: &mut u64,
+    note: u8,
+    velocity: f32,
+    glide: bool,
+) {
+    *order = order.wrapping_add(1);
+    voice.note = note;
+    voice.velocity = velocity;
+    voice.order = *order;
+    voice.gate = true;
+    voice.retrigger = true;
+    for target in &mut voice.targets {
+        target.assign(Some(note), glide, cfg.glide_samples, cfg.glide_mode);
+        target.gain = 1.0;
+    }
+    voice.set_detune(cfg, [Some(note); OSCILLATORS]);
+    if !voice.active {
+        voice.wake(cfg.duty);
+    }
+}
+
+impl VoiceEngine for Consort {
+    fn event(&mut self, event: &MidiEvent) {
+        match event.kind {
+            MidiEventKind::NoteOn {
+                pitch, velocity: v, ..
+            } if pitch < 128 && v > 0 => {
+                self.deferred &= !(1 << pitch);
+                if self.sequence.mode == 0 {
+                    self.play_on(pitch, velocity(v));
+                } else {
+                    self.sequence.note_on(pitch, velocity(v));
+                }
+            }
+            MidiEventKind::NoteOff { pitch, .. }
+            | MidiEventKind::NoteOn {
+                pitch, velocity: 0, ..
+            } if pitch < 128 => {
+                if self.pedal_channels != 0 {
+                    self.deferred |= 1 << pitch;
+                } else {
+                    self.key_off(pitch);
+                }
+            }
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            } => {
+                let mask = 1 << event.channel.min(15);
+                if value >= 64 {
+                    self.pedal_channels |= mask;
+                } else {
+                    self.pedal_channels &= !mask;
+                    if self.pedal_channels == 0 {
+                        let mut deferred = std::mem::take(&mut self.deferred);
+                        while deferred != 0 {
+                            self.key_off(deferred.trailing_zeros() as u8);
+                            deferred &= deferred - 1;
+                        }
+                    }
+                }
+            }
+            MidiEventKind::AllNotesOff => {
+                for voice in &mut self.voices {
+                    voice.clear();
+                }
+                self.clear_playback();
+            }
+            MidiEventKind::PitchBend { value } => self.bend_target = 0.5 + wheel(value) * 0.5,
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value,
+            } => self.wheel_target = velocity(value),
+            MidiEventKind::ChannelPressure { value } => self.pressure_target = velocity(value),
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, output: &mut [[f32; 2]]) {
+        let sr = self.circuit.sample_rate;
+        let [bend_range, waveform] = [
+            1 + steps(self.params.bendrange, 11.0),
+            steps(self.params.lfowave, 5.0),
+        ];
+        let sync = self.params.lfosync > 0.5 && self.transport_known;
+        let division = lfo_division(self.params.lforate);
+        let lfo_increment = if sync {
+            1.0 / (division * self.samples_per_beat)
+        } else {
+            f64::from(exp_map(self.params.lforate, 0.05, 30.0) as f32) / sr
+        };
+        let lfo_depth = (self.params.lfopitch - 0.5) * 2.0;
+        let lfo_depth = lfo_depth * lfo_depth.abs() * 12.0;
+        let mix = [
+            self.params.mix1,
+            self.params.mix2,
+            self.params.mix3,
+            self.params.mix4,
+        ];
+        let os = self.circuit.os;
+        let poly = self.params.truepoly > 0.5;
+        let voices = if poly { VOICES } else { 1 };
+        let volume = 4.0 * self.params.volume * self.params.volume;
+        for frames in output.chunks_mut(64) {
+            if let Some(delay) = &mut self.delay {
+                delay.update_bandwidth();
+            }
+            for output in frames {
+                self.sequence_tick();
+                self.bend += (self.bend_target - self.bend) * self.smoothing;
+                self.wheel += (self.wheel_target - self.wheel) * self.smoothing;
+                self.pressure += (self.pressure_target - self.pressure) * self.smoothing;
+                let mut global_patch = [0.0; 4];
+                if !self.patch.global.is_empty() {
+                    let mut sources = self.globals(self.lfo.last);
+                    self.voices[self.focus].sources(
+                        &mut sources,
+                        self.patch.atten,
+                        self.noise_last,
+                    );
+                    for cable in &self.patch.global {
+                        let slot = if cable.destination == DST_LFO_RATE {
+                            0
+                        } else {
+                            cable.destination - DST_DELAY + 1
+                        };
+                        global_patch[slot] += cable.depth * sources[cable.source];
+                    }
+                }
+                let lfo = self.lfo.tick(
+                    lfo_increment * f64::from(exp2_fast(global_patch[0].clamp(-8.0, 8.0))),
+                    waveform,
+                );
+                let sources = self.globals(lfo);
+                self.sequence.clock = self.sequence.clock.saturating_sub(1);
+                let control = FrameControl {
+                    sources,
+                    pitch: (self.params.tune - 0.5) * 4.0
+                        + (self.bend - 0.5) * 2.0 * bend_range as f32,
+                    lfo_pitch: lfo * (lfo_depth + self.wheel * 0.5),
+                    vibrato: lfo * self.wheel * 0.5,
+                    cut: 20.0_f32.log2()
+                        + self.params.cutoff * (1000.0_f32.log2())
+                        + lfo * self.params.lfocut * self.params.lfocut * 4.0
+                        + if self.params.atcut > 0.5 {
+                            2.0 * self.pressure
+                        } else {
+                            0.0
+                        },
+                    resonance: self.params.reso * 4.3,
+                    spacing: (self.params.spacing - 0.5) * 6.0,
+                    fenv: (self.params.fenvamt - 0.5) * 14.0,
+                    mix,
+                    noise: self.params.mixnoise,
+                    external: self.params.mixext,
+                    duty: self.circuit.duty - lfo * (self.params.lfopwm * 0.45) * 0.5,
+                };
+                let mut oversampled = [[0.0; 2]; 4];
+                let mut noise = [0.0; 4];
+                for value in &mut noise[..os] {
+                    let white = self.noise.bipolar();
+                    *value = if self.params.noisecolor > 0.5 {
+                        self.pink[0] = 0.99765 * self.pink[0] + white * 0.0990460;
+                        self.pink[1] = 0.96300 * self.pink[1] + white * 0.2965164;
+                        self.pink[2] = 0.57000 * self.pink[2] + white * 1.0526913;
+                        (self.pink.iter().sum::<f32>() + white * 0.1848) * 0.3
+                    } else {
+                        white
+                    };
+                }
+                self.noise_last = noise[os - 1];
+                for (index, voice) in self.voices[..voices]
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, voice)| voice.active)
+                {
+                    let mut fade = 1.0;
+                    if voice.fade > 0 {
+                        voice.fade -= 1;
+                        fade = voice.fade as f32 / self.circuit.steal_frames as f32;
+                        if voice.fade == 0 {
+                            if let Some((pitch, velocity, glide)) = voice.pending.take() {
+                                voice.clear_envelopes();
+                                start_poly(
+                                    voice,
+                                    &self.circuit,
+                                    &mut self.order,
+                                    pitch,
+                                    velocity,
+                                    glide,
+                                );
+                                self.focus = index;
+                            } else {
+                                voice.active = false;
+                                voice.release();
+                                voice.clear_envelopes();
+                                continue;
+                            }
+                        }
+                    }
+                    voice.tick(
+                        &self.circuit,
+                        &control,
+                        &self.patch,
+                        &noise[..os],
+                        &mut oversampled[..os],
+                        fade,
+                    );
+                }
+                let dry = self.decimator.tick(&oversampled[..os]);
+                let wet = self.delay.as_mut().map_or(dry, |delay| {
+                    delay.tick(
+                        dry,
+                        global_patch[1],
+                        (self.params.dlyfb + global_patch[2]).clamp(0.0, 1.05),
+                        (self.params.dlymix + global_patch[3]).clamp(0.0, 1.0),
+                    )
+                });
+                for (out, sample) in output.iter_mut().zip(wet) {
+                    let sample = sample * volume;
+                    if sample.is_finite() {
+                        *out += sample;
+                    }
+                }
+                if !self.playing {
+                    self.sequence.internal_beat += self.samples_per_beat.recip();
+                }
+                self.transport_frames = self.transport_frames.saturating_add(1);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.seed_voices();
+        self.clear_playback();
+        self.sequence.reset();
+        self.order = 0;
+        self.focus = 0;
+        self.transport_beat = 0.0;
+        self.transport_frames = 0;
+        self.playing = false;
+        self.bend = self.params.bend;
+        self.bend_target = self.bend;
+        self.wheel = self.params.modwheel;
+        self.wheel_target = self.wheel;
+        self.pressure = self.params.aftertouch;
+        self.pressure_target = self.pressure;
+        self.lfo = Lfo::default();
+        self.noise = Noise(0xa5a5_a5a5);
+        self.noise_last = 0.0;
+        self.pink = [0.0; 3];
+        self.decimator = Decimator::default();
+        if let Some(delay) = &mut self.delay {
+            delay.reset();
+        }
+    }
+
+    fn tail_frames(&self) -> u64 {
+        let mut tail = self.circuit.contours[1].tail();
+        if self.params.dlymix > 0.0 || self.patch.patched[DST_DELAY + 2] {
+            let repeats = if self.params.dlyfb >= 0.999 || self.patch.patched[DST_DELAY + 1] {
+                30.0
+            } else if self.params.dlyfb > 0.0 {
+                (1e-5_f64.ln() / f64::from(self.params.dlyfb).ln())
+                    .ceil()
+                    .min(30.0)
+            } else {
+                1.0
+            };
+            tail = tail.saturating_add((2.0 * self.circuit.sample_rate * repeats) as u64);
+        }
+        tail.saturating_add(16_384)
+    }
+
+    fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
+        if samples_per_beat.is_finite() && samples_per_beat > 1.0 {
+            self.samples_per_beat = samples_per_beat;
+            self.transport_known = true;
+        }
+    }
+
+    fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {
+        let previous = self.current_beat();
+        self.set_samples_per_beat(samples_per_beat);
+        if !beat.is_finite() {
+            return;
+        }
+        if (playing && self.playing && (previous - beat).abs() * self.samples_per_beat > 2.0)
+            || (playing
+                && !self.playing
+                && !self.voices.iter().any(|voice| voice.active)
+                && !self.sequence.running())
+        {
+            self.reset();
+        }
+        if self.playing != playing {
+            self.sequence.next_time = f64::NEG_INFINITY;
+        }
+        self.playing = playing;
+        self.transport_beat = beat;
+        self.transport_frames = 0;
+        if playing && self.params.lfosync > 0.5 && self.transport_known {
+            self.lfo.phase = (beat / lfo_division(self.params.lforate)).rem_euclid(1.0);
+        }
+    }
+}
+
+fn lfo_division(rate: f32) -> f64 {
+    [
+        32.,
+        16.,
+        8.,
+        4.,
+        2.,
+        1.5,
+        1.,
+        0.75,
+        2. / 3.,
+        0.5,
+        1. / 3.,
+        0.25,
+        1. / 6.,
+        0.125,
+    ][steps(rate, 13.0)]
+}

@@ -1,0 +1,809 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Adapted from PhysicalSynth.cpp and PhysicalSynth.h at Nota ea4778c2d0b1048340542d955fdaec28642636e7.
+
+use std::f64::consts::TAU;
+
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+
+use crate::dsp::{
+    Adsr, Envelope, Expression, FilterCoefficients, FilterState, Key, Stage, Sustain, exp_map,
+    expression_coeff, pitch_ratio, steps, subtractive_env, velocity, wheel, xorshift32,
+};
+use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
+
+const SEED: u32 = 0x2545_F491;
+const RELEASE_FLOOR: f32 = 1e-10;
+const MODES: usize = 16;
+const VOICES: usize = 8;
+
+const PARAMETERS: [Parameter; 41] = [
+    Parameter {
+        id: "malletvol",
+        default: 0.85,
+        units: "0–1 gain",
+    },
+    Parameter {
+        id: "malletstiff",
+        default: 0.45,
+        units: "10–0.4 ms contact, exponential",
+    },
+    Parameter {
+        id: "malletnoise",
+        default: 0.1,
+        units: "0–1 noise",
+    },
+    Parameter {
+        id: "malletcolor",
+        default: 0.4,
+        units: "dark to bright",
+    },
+    Parameter {
+        id: "noisevol",
+        default: 0.0,
+        units: "0–1 gain",
+    },
+    Parameter {
+        id: "noiseenv",
+        default: 0.5,
+        units: "−3 to +3 octaves",
+    },
+    Parameter {
+        id: "noisetype",
+        default: 0.0,
+        units: "low-pass, band-pass, high-pass",
+    },
+    Parameter {
+        id: "noisefreq",
+        default: 0.5,
+        units: "60–12000 Hz, exponential",
+    },
+    Parameter {
+        id: "noisereso",
+        default: 0.2,
+        units: "0–1 resonance",
+    },
+    Parameter {
+        id: "noisea",
+        default: 0.0,
+        units: "0.001–2 s, exponential",
+    },
+    Parameter {
+        id: "noised",
+        default: 0.3,
+        units: "0.002–4 s, exponential",
+    },
+    Parameter {
+        id: "noises",
+        default: 0.0,
+        units: "0–1 gain",
+    },
+    Parameter {
+        id: "noiser",
+        default: 0.25,
+        units: "0.002–5 s, exponential",
+    },
+    Parameter {
+        id: "r1type",
+        default: 0.2,
+        units: "beam, marimba, string, membrane, plate, pipe",
+    },
+    Parameter {
+        id: "r1decay",
+        default: 0.5,
+        units: "0.04–18 s, exponential",
+    },
+    Parameter {
+        id: "r1material",
+        default: 0.5,
+        units: "metal to damped",
+    },
+    Parameter {
+        id: "r1bright",
+        default: 0.6,
+        units: "dark to bright",
+    },
+    Parameter {
+        id: "r1inharm",
+        default: 0.0,
+        units: "0–4% stretch per partial",
+    },
+    Parameter {
+        id: "r1ratio",
+        default: 0.5,
+        units: "0.5–1.5 spacing exponent",
+    },
+    Parameter {
+        id: "r1hit",
+        default: 0.25,
+        units: "strike position",
+    },
+    Parameter {
+        id: "r1tune",
+        default: 0.5,
+        units: "−2 to +2 octaves",
+    },
+    Parameter {
+        id: "r2on",
+        default: 0.0,
+        units: "off, on",
+    },
+    Parameter {
+        id: "r2type",
+        default: 0.0,
+        units: "beam, marimba, string, membrane, plate, pipe",
+    },
+    Parameter {
+        id: "r2decay",
+        default: 0.5,
+        units: "0.04–18 s, exponential",
+    },
+    Parameter {
+        id: "r2material",
+        default: 0.5,
+        units: "metal to damped",
+    },
+    Parameter {
+        id: "r2bright",
+        default: 0.5,
+        units: "dark to bright",
+    },
+    Parameter {
+        id: "r2inharm",
+        default: 0.0,
+        units: "0–4% stretch per partial",
+    },
+    Parameter {
+        id: "r2ratio",
+        default: 0.5,
+        units: "0.5–1.5 spacing exponent",
+    },
+    Parameter {
+        id: "r2hit",
+        default: 0.3,
+        units: "strike position",
+    },
+    Parameter {
+        id: "r2tune",
+        default: 0.5,
+        units: "−2 to +2 octaves",
+    },
+    Parameter {
+        id: "structure",
+        default: 1.0,
+        units: "serial, parallel",
+    },
+    Parameter {
+        id: "tune",
+        default: 0.5,
+        units: "−24 to +24 semitones",
+    },
+    Parameter {
+        id: "fine",
+        default: 0.5,
+        units: "−100 to +100 cents",
+    },
+    Parameter {
+        id: "noteoff",
+        default: 0.3,
+        units: "4–0.006 s, exponential",
+    },
+    Parameter {
+        id: "pan",
+        default: 0.5,
+        units: "left to right",
+    },
+    Parameter {
+        id: "volume",
+        default: 0.8,
+        units: "0–0.4 gain",
+    },
+    Parameter {
+        id: "mono",
+        default: 0.0,
+        units: "poly, mono",
+    },
+    Parameter {
+        id: "resmix",
+        default: 0.5,
+        units: "resonator 1 to 2",
+    },
+    Parameter {
+        id: "noisedcurve",
+        default: 0.5,
+        units: "−1 to +1 bend",
+    },
+    Parameter {
+        id: "noisercurve",
+        default: 0.5,
+        units: "−1 to +1 bend",
+    },
+    Parameter {
+        id: "noiseenvexp",
+        default: 0.0,
+        units: "linear, exponential",
+    },
+];
+
+pub(crate) const REGISTRATION: Registration = Registration {
+    category: "instrument",
+    kind: 2,
+    slug: "physical",
+    parameters: &PARAMETERS,
+};
+
+#[derive(Clone, Copy, Default)]
+struct Mode {
+    feedback: [f64; 2],
+    input: [f64; 2],
+    history: [f64; 2],
+    angle: f64,
+    radius: f64,
+    amplitude: f64,
+}
+
+#[derive(Default)]
+struct Bank {
+    modes: [Mode; MODES],
+    bow_gain: f32,
+}
+
+struct Body {
+    ratios: [f64; MODES],
+    ring: [f64; MODES],
+    amplitude: [f64; MODES],
+    tuning: f64,
+}
+
+impl Body {
+    fn new(
+        [
+            kind,
+            decay,
+            material,
+            bright,
+            inharmonic,
+            spacing,
+            hit,
+            tuning,
+        ]: [f32; 8],
+    ) -> Self {
+        let kind = steps(kind, 5.0);
+        let decay = exp_map(decay, 0.04, 18.0);
+        let material = exp_map(material, 1.0, 0.45);
+        let brightness = exp_map(bright, 0.55, 1.0);
+        let stretch = f64::from(inharmonic) * 0.04;
+        let spacing = 0.5 + f64::from(spacing);
+        let hit = std::f64::consts::PI * (0.02 + 0.96 * f64::from(hit));
+        Self {
+            ratios: std::array::from_fn(|i| {
+                (partial_ratio(kind, i) * (1.0 + stretch * i as f64)).powf(spacing)
+            }),
+            ring: std::array::from_fn(|i| (decay * material.powi(i as i32)).max(0.01)),
+            amplitude: std::array::from_fn(|i| {
+                brightness.powi(i as i32) * (0.3 + 0.7 * ((i + 1) as f64 * hit).sin().abs())
+            }),
+            tuning: ((f64::from(tuning) - 0.5) * 4.0).exp2(),
+        }
+    }
+
+    fn strike(&self, frequency: f64, rate: f64) -> Bank {
+        let fundamental = frequency * self.tuning;
+        let mut bank = Bank::default();
+        for (i, mode) in bank.modes.iter_mut().enumerate() {
+            let frequency = fundamental * self.ratios[i];
+            if frequency >= rate * 0.49 {
+                continue;
+            }
+            let radius = (-1.0 / (self.ring[i] * rate)).exp();
+            let angle = TAU * frequency / rate;
+            let amplitude = self.amplitude[i];
+            *mode = Mode {
+                feedback: [2.0 * radius * angle.cos(), radius * radius],
+                input: [
+                    amplitude * angle.sin(),
+                    amplitude * (1.0 - radius) * 2.0 * angle.sin(),
+                ],
+                history: [0.0; 2],
+                angle,
+                radius,
+                amplitude,
+            };
+            if i == 0 {
+                bank.bow_gain = (2.0 * (1.0 - radius).sqrt()) as f32;
+            }
+        }
+        bank
+    }
+}
+
+impl Bank {
+    fn retune(&mut self, pitch: f64, damping: f64) {
+        let limit = std::f64::consts::PI * 0.98;
+        for mode in &mut self.modes {
+            if mode.amplitude == 0.0 {
+                continue;
+            }
+            let angle = mode.angle * pitch;
+            let radius = mode.radius.powf(damping);
+            mode.feedback = if angle < limit {
+                [2.0 * radius * angle.cos(), radius * radius]
+            } else {
+                [0.0; 2]
+            };
+            mode.input[1] = mode.amplitude * (1.0 - radius) * 2.0 * angle.min(limit).sin();
+        }
+    }
+
+    fn tick(&mut self, input: f32, serial: bool) -> f32 {
+        let mut sum = 0.0;
+        let input = f64::from(input);
+        for mode in &mut self.modes {
+            let [previous, older] = mode.history;
+            let [a1, a2] = mode.feedback;
+            let sample = mode.input[usize::from(serial)] * input + a1 * previous - a2 * older;
+            mode.history = [sample, previous];
+            sum += sample;
+        }
+        sum as f32
+    }
+}
+
+fn partial_ratio(kind: usize, index: usize) -> f64 {
+    const BEAM: [f64; MODES] = [
+        1.0, 2.7565, 5.4039, 8.9330, 13.3443, 18.6379, 24.8137, 31.8718, 39.8122, 48.6349, 58.3399,
+        68.9272, 80.3968, 92.7487, 105.983, 120.099,
+    ];
+    const MARIMBA: [f64; MODES] = [
+        1.0, 3.984, 9.531, 17.65, 28.10, 41.0, 56.4, 74.3, 94.7, 117.6, 143.0, 170.9, 201.3, 234.2,
+        269.6, 307.5,
+    ];
+    const MEMBRANE: [f64; MODES] = [
+        1.0, 1.5933, 2.1355, 2.2954, 2.6531, 2.9173, 3.1555, 3.5001, 3.5985, 3.6521, 3.8452,
+        4.0602, 4.1057, 4.2323, 4.6018, 4.8321,
+    ];
+    match kind {
+        0 => BEAM[index],
+        1 => MARIMBA[index],
+        2 => (index + 1) as f64,
+        3 => MEMBRANE[index],
+        4 => ((index + 1) as f64).sqrt(),
+        _ => (2 * index + 1) as f64,
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Strike {
+    #[default]
+    Silent,
+    Held,
+    Released,
+    Choked,
+}
+
+#[derive(Default)]
+struct Voice {
+    key: Key,
+    strike: Strike,
+    velocity: f32,
+    peak: f32,
+    release: f32,
+    mallet: f32,
+    mallet_lp: f32,
+    first: bool,
+    burst: Envelope,
+    noise_filter: FilterState,
+    banks: [Bank; 2],
+    expression: Expression,
+    retune_age: u8,
+    tuned: [f32; 2],
+    bow_lp: f32,
+}
+
+pub(crate) struct Physical {
+    rate: f64,
+    tune: f64,
+    mono: bool,
+    bodies: [Body; 2],
+    serial: bool,
+    second_body: bool,
+    mix: [f32; 2],
+    pan: [f32; 2],
+    volume: f32,
+    release: f32,
+    choke: f32,
+    mallet: [f32; 5],
+    burst: Adsr,
+    noise_volume: f32,
+    noise_env_depth: f64,
+    noise_mode: usize,
+    noise_cutoff: f64,
+    noise_resonance: f64,
+    expression: [f32; 3],
+    expression_coeff: f32,
+    voices: [Voice; VOICES],
+    sustain: Sustain,
+    rng: u32,
+}
+
+impl Physical {
+    pub(crate) fn prepare(
+        _doc: &ProjectDocument,
+        _instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        let mut params = PARAMETERS.map(|parameter| parameter.default);
+        if let Some(bytes) = state {
+            decode_params(bytes, &mut params, true)?;
+        }
+        let [
+            mallet_gain,
+            stiffness,
+            mallet_noise,
+            mallet_color,
+            noise_volume,
+            noise_env,
+            noise_type,
+            noise_freq,
+            noise_res,
+            a,
+            d,
+            s,
+            r,
+            r1_type,
+            r1_decay,
+            r1_material,
+            r1_bright,
+            r1_inharm,
+            r1_ratio,
+            r1_hit,
+            r1_tune,
+            second_body,
+            r2_type,
+            r2_decay,
+            r2_material,
+            r2_bright,
+            r2_inharm,
+            r2_ratio,
+            r2_hit,
+            r2_tune,
+            structure,
+            tune,
+            fine,
+            off,
+            pan,
+            volume,
+            mono,
+            mix,
+            decay_shape,
+            release_shape,
+            exp_shape,
+        ] = params;
+        let rate = f64::from(sample_rate);
+        let contact = exp_map(1.0 - stiffness, 0.0004, 0.010) * rate;
+        let release_seconds = exp_map(1.0 - off, 0.006, 4.0);
+        let pan_angle = ((pan - 0.5) * 2.0 + 1.0) * 0.25 * std::f32::consts::PI;
+        let coefficient = |seconds: f64| {
+            // Keep the decay moving even when rounding at exceptionally high sample rates.
+            ((-1.0 / (seconds * rate)).exp() as f32).min(1.0f32.next_down())
+        };
+        let serial = structure < 0.5;
+        Ok(Self {
+            rate,
+            tune: (f64::from(tune) - 0.5) * 48.0 + (f64::from(fine) - 0.5) * 2.0,
+            mono: mono >= 0.5,
+            bodies: [
+                Body::new([
+                    r1_type,
+                    r1_decay,
+                    r1_material,
+                    r1_bright,
+                    r1_inharm,
+                    r1_ratio,
+                    r1_hit,
+                    r1_tune,
+                ]),
+                Body::new([
+                    r2_type,
+                    r2_decay,
+                    r2_material,
+                    r2_bright,
+                    r2_inharm,
+                    r2_ratio,
+                    r2_hit,
+                    r2_tune,
+                ]),
+            ],
+            serial,
+            second_body: second_body >= 0.5,
+            mix: [
+                (2.0 * (1.0 - mix)).min(1.0),
+                (2.0 * mix).min(1.0) * if serial { 4.0 } else { 1.0 },
+            ],
+            pan: [pan_angle.cos(), pan_angle.sin()],
+            volume,
+            release: coefficient(release_seconds),
+            choke: coefficient(0.004),
+            mallet: [
+                mallet_gain,
+                mallet_noise,
+                mallet_color,
+                (0.05 + 0.9 * stiffness).clamp(0.02, 0.999),
+                (-1.0 / contact.max(1.0)).exp() as f32,
+            ],
+            burst: subtractive_env([a, d, s, r], [decay_shape, release_shape, exp_shape], rate),
+            noise_volume,
+            noise_env_depth: f64::from((noise_env - 0.5) * 2.0) * 3.0,
+            noise_mode: [1, 3, 2][steps(noise_type, 2.0)],
+            noise_cutoff: exp_map(noise_freq, 60.0, 12000.0),
+            noise_resonance: (2.0 - 1.9 * f64::from(noise_res)).clamp(0.05, 2.0),
+            expression: [0.0; 3],
+            expression_coeff: expression_coeff(rate),
+            voices: std::array::from_fn(|_| Voice::default()),
+            sustain: Sustain::default(),
+            rng: SEED,
+        })
+    }
+
+    fn note_on(&mut self, key: Key, vel: u8) {
+        if let Some(released) = self.sustain.take_for_pitch(key.pitch) {
+            self.release(released);
+        }
+        self.sustain.forget(key);
+        if self.mono {
+            for voice in &mut self.voices {
+                if voice.strike != Strike::Silent {
+                    voice.strike = Strike::Choked;
+                }
+            }
+        }
+        let index = self
+            .voices
+            .iter()
+            .position(|voice| voice.strike == Strike::Silent)
+            .unwrap_or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a.peak.total_cmp(&b.peak))
+                    .expect("fixed voice pool")
+                    .0
+            });
+        let fundamental = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0 + self.tune);
+        let mut burst = Envelope::default();
+        if self.noise_volume > 0.0001 {
+            burst.start();
+        }
+        let velocity = velocity(vel);
+        self.voices[index] = Voice {
+            key,
+            strike: Strike::Held,
+            velocity,
+            peak: velocity,
+            release: 1.0,
+            mallet: f32::from(self.mallet[0] > 0.0001),
+            first: true,
+            burst,
+            banks: [
+                self.bodies[0].strike(fundamental, self.rate),
+                if self.second_body {
+                    self.bodies[1].strike(fundamental, self.rate)
+                } else {
+                    Bank::default()
+                },
+            ],
+            expression: Expression::new(self.expression),
+            ..Voice::default()
+        };
+    }
+
+    fn release(&mut self, key: Key) {
+        for voice in &mut self.voices {
+            if voice.key == key && voice.strike == Strike::Held {
+                voice.strike = Strike::Released;
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        for voice in &mut self.voices {
+            voice.strike = Strike::Silent;
+        }
+        self.sustain = Sustain::default();
+        self.expression = [0.0; 3];
+    }
+}
+
+impl VoiceEngine for Physical {
+    fn event(&mut self, event: &MidiEvent) {
+        let channel = event.channel.min(15);
+        let key = |id, pitch| Key { id, pitch, channel };
+        match event.kind {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity: 0,
+            }
+            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
+                let key = key(note_id, pitch);
+                if !self.sustain.defer(key) {
+                    self.release(key);
+                }
+            }
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            } => self.note_on(key(note_id, pitch), velocity),
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            } => {
+                self.sustain.pedal(channel, value);
+                while let Some(released) = self.sustain.release_next() {
+                    self.release(released);
+                }
+            }
+            MidiEventKind::ControlChange {
+                controller: 120 | 123,
+                ..
+            }
+            | MidiEventKind::AllNotesOff => self.stop(),
+            MidiEventKind::PitchBend { value } => self.expression[0] = wheel(value) * 2.0,
+            MidiEventKind::ChannelPressure { value } => self.expression[1] = velocity(value),
+            MidiEventKind::ControlChange {
+                controller: 74,
+                value,
+            } => self.expression[2] = velocity(value) - 0.5,
+            MidiEventKind::PolyPressure { pitch, value } => {
+                for voice in &mut self.voices {
+                    if voice.strike == Strike::Held
+                        && voice.key.pitch == pitch
+                        && voice.key.channel == channel
+                    {
+                        voice.expression.set(
+                            ExpressionDimension::Pressure,
+                            velocity(value),
+                            self.expression,
+                        );
+                    }
+                }
+            }
+            MidiEventKind::Expression {
+                note_id,
+                pitch,
+                dimension,
+                value,
+            } => {
+                for voice in &mut self.voices {
+                    if voice.strike == Strike::Held && voice.key == key(note_id, pitch) {
+                        voice.expression.set(dimension, value, self.expression);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, output: &mut [[f32; 2]]) {
+        let [
+            mallet_gain,
+            mallet_noise,
+            mallet_color,
+            mallet_cut,
+            mallet_decay,
+        ] = self.mallet;
+        let rng = &mut self.rng;
+        let mut noise = || xorshift32(rng) * 2.0 - 1.0;
+        let nyquist = self.rate * 0.49;
+
+        for frame in output {
+            let mut mono = 0.0;
+            for voice in &mut self.voices {
+                if voice.strike == Strike::Silent {
+                    continue;
+                }
+                voice
+                    .expression
+                    .tick(self.expression, self.expression_coeff);
+                if voice.retune_age == 0 {
+                    voice.retune_age = 32;
+                    let bend = voice.expression.bend() as f32;
+                    let slide = voice.expression.slide();
+                    let [previous_bend, previous_slide] = voice.tuned;
+                    if (bend - previous_bend).abs() > 0.002
+                        || (slide - previous_slide).abs() > 0.004
+                    {
+                        voice.tuned = [bend, slide];
+                        let pitch = (f64::from(bend) / 12.0).exp2();
+                        let damping = (-f64::from(slide)).exp2();
+                        voice.banks[0].retune(pitch, damping);
+                        if self.second_body {
+                            voice.banks[1].retune(pitch, damping);
+                        }
+                    }
+                }
+                voice.retune_age -= 1;
+                let mut exciter = 0.0;
+                if voice.mallet >= 1e-4 {
+                    let raw = f32::from(voice.first) + mallet_noise * noise();
+                    voice.first = false;
+                    voice.mallet_lp += mallet_cut * (raw - voice.mallet_lp);
+                    let strike = voice.mallet_lp + mallet_color * (raw - voice.mallet_lp);
+                    exciter += strike * voice.mallet * mallet_gain;
+                    voice.mallet *= mallet_decay;
+                }
+                if voice.burst.stage != Stage::Off {
+                    voice.burst.tick(&self.burst);
+                    if voice.burst.stage == Stage::Sustain && self.burst.sustain <= 1e-4 {
+                        voice.burst = Envelope::default();
+                    }
+                    let cutoff = (self.noise_cutoff
+                        * (self.noise_env_depth * f64::from(voice.burst.level)).exp2())
+                    .max(20.0)
+                    .min(nyquist);
+                    let filter = FilterCoefficients::new(cutoff, self.rate, self.noise_resonance);
+                    let sample =
+                        filter.tick(&mut voice.noise_filter, f64::from(noise()), self.noise_mode)
+                            as f32;
+                    exciter += sample * voice.burst.level * self.noise_volume;
+                }
+                let pressure = voice.expression.pressure();
+                if pressure > 1e-4 {
+                    voice.bow_lp += 0.15 * (noise() - voice.bow_lp);
+                    exciter += voice.bow_lp * pressure * pressure * voice.banks[0].bow_gain;
+                }
+
+                let first = voice.banks[0].tick(exciter, false);
+                let mut sample = if self.second_body {
+                    let input = if self.serial { first } else { exciter };
+                    self.mix[0] * first + self.mix[1] * voice.banks[1].tick(input, self.serial)
+                } else {
+                    first
+                };
+                if matches!(voice.strike, Strike::Choked | Strike::Released) {
+                    sample *= voice.release;
+                    let (coefficient, floor) = if voice.strike == Strike::Choked {
+                        (self.choke, 1e-4)
+                    } else {
+                        (self.release, RELEASE_FLOOR)
+                    };
+                    voice.release *= coefficient;
+                    if voice.release < floor {
+                        voice.strike = Strike::Silent;
+                        continue;
+                    }
+                }
+                let sample = sample * voice.velocity * (1.0 + 0.5 * pressure);
+                mono += sample;
+                voice.peak = (voice.peak * 0.99997).max(sample.abs());
+                if voice.peak < 8e-5
+                    && voice.mallet < 1e-4
+                    && voice.burst.stage == Stage::Off
+                    && (voice.strike == Strike::Released || pressure <= 1e-4)
+                {
+                    voice.strike = Strike::Silent;
+                }
+            }
+            let sample = mono * self.volume * 0.4;
+            frame[0] += sample * self.pan[0];
+            frame[1] += sample * self.pan[1];
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stop();
+        self.rng = SEED;
+    }
+
+    fn tail_frames(&self) -> u64 {
+        // The noise exciter may sustain after note-off. Bound the tail using the smallest
+        // release gain that is rendered and allow for one rounding error per multiply.
+        let coefficient = f64::from(self.release) + f64::from(f32::EPSILON) * 0.5;
+        let coefficient = coefficient.min(f64::from(1.0f32.next_down()));
+        ((f64::from(RELEASE_FLOOR).ln() / coefficient.ln()).ceil() as u64).saturating_add(2)
+    }
+}

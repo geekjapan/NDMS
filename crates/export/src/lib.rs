@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Offline render and stem export behavior adapted from Nota.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+mod codec;
+mod peak;
+mod publish;
+mod streaming;
+mod track;
+
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ndms_engine::{RenderError, Renderer};
+use ndms_project::{ProjectDocument, ProjectError};
+use ndms_transport::{MeterMap, TempoMap, TimeError};
+use serde_json::{Value, json};
+use tempfile::{Builder, NamedTempFile};
+use thiserror::Error;
+
+use codec::Output;
+use peak::TruePeak;
+pub use streaming::StreamingEncoder;
+pub use track::{FrozenTrack, bounce_range, freeze_track};
+
+type Frame = [f32; 2];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportFormat {
+    F32le,
+    WavF32,
+    Wav16,
+    Wav24,
+    Flac16,
+    Flac24,
+    Mp3,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::F32le => "f32le",
+            Self::WavF32 | Self::Wav16 | Self::Wav24 => "wav",
+            Self::Flac16 | Self::Flac24 => "flac",
+            Self::Mp3 => "mp3",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportOptions {
+    pub format: ExportFormat,
+    pub sample_rate: u32,
+    /// Half-open range in frames at the export rate. Defaults to the full arrangement.
+    pub range: Option<Range<u64>>,
+    pub one_bar_tail: bool,
+    pub normalize: bool,
+    pub dither: bool,
+    pub mp3_bitrate_kbps: u16,
+    pub block_size: usize,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::WavF32,
+            sample_rate: 48_000,
+            range: None,
+            one_bar_tail: false,
+            normalize: false,
+            dither: false,
+            mp3_bitrate_kbps: 320,
+            block_size: 256,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ExportReport {
+    pub frames: u64,
+    pub gain: f32,
+    pub files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Error)]
+pub enum ExportError {
+    #[error("export was cancelled")]
+    Cancelled,
+    #[error("invalid export: {0}")]
+    Invalid(&'static str),
+    #[error("export destination already exists: {0}")]
+    DestinationExists(PathBuf),
+    #[error("audio encoding failed: {0}")]
+    Encoding(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Project(#[from] ProjectError),
+    #[error(transparent)]
+    Render(#[from] RenderError),
+    #[error(transparent)]
+    Timeline(#[from] TimeError),
+}
+
+/// Uses a fresh renderer so the playback device and playhead are unaffected.
+pub fn export_mix(
+    doc: &ProjectDocument,
+    destination: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
+) -> Result<ExportReport, ExportError> {
+    let parent = publish::destination_parent(destination, cancel)?;
+    let mut render = Offline::new(doc, options, cancel)?;
+    let mut stage = NamedTempFile::new_in(parent)?;
+    let gain = if options.normalize {
+        render.normalized(stage.as_file_mut(), parent)?
+    } else {
+        render.encode(stage.as_file_mut(), 1.0)?;
+        1.0
+    };
+    stage.as_file().sync_all()?;
+    check_cancel(cancel)?;
+    stage
+        .into_temp_path()
+        .persist_noclobber(destination)
+        .map_err(|error| publish::destination_error(destination, error.error))?;
+    Ok(ExportReport {
+        frames: render.len(),
+        gain,
+        files: vec![destination.to_owned()],
+    })
+}
+
+/// Each source is rendered through the same group, return and master path as the mix.
+/// The complete stem set is published to a new directory in one operation.
+pub fn export_stems(
+    doc: &ProjectDocument,
+    destination: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
+) -> Result<ExportReport, ExportError> {
+    let parent = publish::destination_parent(destination, cancel)?;
+    let mut mix = Offline::new(doc, options, cancel)?;
+    let stem_options = ExportOptions {
+        range: Some(mix.range.clone()),
+        one_bar_tail: false,
+        ..options.clone()
+    };
+    let tracks = doc.manifest()["tracks"]
+        .as_array()
+        .ok_or(ExportError::Invalid("tracks must be an array"))?;
+    let stems: Vec<_> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| matches!(track["type"].as_i64().unwrap_or(0), 0 | 1))
+        .collect();
+    if stems.is_empty() {
+        return Err(ExportError::Invalid(
+            "there are no audio or instrument tracks",
+        ));
+    }
+    let gain = if options.normalize { mix.scan()? } else { 1.0 };
+    let frames = mix.len();
+    drop(mix);
+
+    let stage = Builder::new().prefix(".ndms-stems-").tempdir_in(parent)?;
+    let mut files = Vec::with_capacity(stems.len());
+    for (index, track) in stems {
+        check_cancel(cancel)?;
+        let mut manifest = doc.manifest().clone();
+        let tracks = manifest["tracks"].as_array_mut().expect("validated tracks");
+        for (track_index, track) in tracks.iter_mut().enumerate() {
+            if index != track_index && matches!(track["type"].as_i64().unwrap_or(0), 0 | 1) {
+                clear_track_sources(track);
+            }
+        }
+        let isolated = doc.with_manifest(manifest)?;
+        let name = format!(
+            "{:02} {} {}.{}",
+            files.len() + 1,
+            if track["type"].as_i64() == Some(1) {
+                "Inst"
+            } else {
+                "Audio"
+            },
+            track["id"].as_i64().unwrap_or(index as i64),
+            options.format.extension()
+        );
+        let mut file = File::create_new(stage.path().join(&name))?;
+        let mut render = Offline::new(&isolated, &stem_options, cancel)?;
+        render.encode(&mut file, gain)?;
+        file.sync_all()?;
+        files.push(destination.join(name));
+    }
+    check_cancel(cancel)?;
+    publish::directory(stage.path(), destination)
+        .map_err(|error| publish::destination_error(destination, error))?;
+    let _ = stage.keep();
+    Ok(ExportReport {
+        frames,
+        gain,
+        files,
+    })
+}
+
+fn clear_track_sources(track: &mut Value) {
+    for key in ["audioClips", "midiClips", "takes", "sessionSlots"] {
+        if track.get(key).is_some() {
+            track[key] = json!([]);
+        }
+    }
+}
+
+struct Offline<'a> {
+    renderer: Renderer,
+    range: Range<u64>,
+    block: Vec<Frame>,
+    options: &'a ExportOptions,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> Offline<'a> {
+    fn new(
+        doc: &ProjectDocument,
+        options: &'a ExportOptions,
+        cancel: &'a AtomicBool,
+    ) -> Result<Self, ExportError> {
+        check_cancel(cancel)?;
+        if options.block_size == 0 || options.block_size > 65_536 {
+            return Err(ExportError::Invalid("block size must be in 1..=65536"));
+        }
+        let transport = &doc.manifest()["transport"];
+        let renderer = if ["loopOn", "metronomeOn"]
+            .into_iter()
+            .any(|key| transport[key] == true)
+        {
+            let mut manifest = doc.manifest().clone();
+            manifest["transport"]["loopOn"] = json!(false);
+            manifest["transport"]["metronomeOn"] = json!(false);
+            Renderer::prepare(&doc.with_manifest(manifest)?, options.sample_rate)?
+        } else {
+            Renderer::prepare(doc, options.sample_rate)?
+        };
+        let mut range = options
+            .range
+            .clone()
+            .unwrap_or(0..renderer.duration_frames());
+        if range.end < range.start {
+            return Err(ExportError::Invalid("range ends before it starts"));
+        }
+        const MAX_EXACT_FRAME: u64 = 1 << 53;
+        if options.one_bar_tail {
+            let tempo = TempoMap::from_manifest(doc.manifest())?;
+            let meter = MeterMap::from_manifest(doc.manifest())?;
+            let end = tempo.frame_to_beat(range.end, options.sample_rate);
+            let marker_beat =
+                tempo.beat_at_seconds((range.end as f64 + 0.5) / f64::from(options.sample_rate));
+            let marker = meter.at_beat(marker_beat).marker;
+            range.end = tempo.beat_to_frame(end + marker.beats_per_bar(), options.sample_rate);
+        }
+        if range.end >= MAX_EXACT_FRAME || range.end < range.start {
+            return Err(ExportError::Invalid("range exceeds the timeline limit"));
+        }
+        if range.is_empty() {
+            return Err(ExportError::Invalid("export range is empty"));
+        }
+        Ok(Self {
+            renderer,
+            range,
+            block: vec![[0.0; 2]; options.block_size],
+            options,
+            cancel,
+        })
+    }
+
+    fn len(&self) -> u64 {
+        self.range.end - self.range.start
+    }
+
+    fn render(
+        &mut self,
+        mut write: impl FnMut(&[Frame]) -> Result<(), ExportError>,
+    ) -> Result<(), ExportError> {
+        self.render_blocks(|renderer, frames| {
+            process_checked(renderer, frames)?;
+            write(frames)
+        })
+    }
+
+    fn render_blocks(
+        &mut self,
+        mut process: impl FnMut(&mut Renderer, &mut [Frame]) -> Result<(), ExportError>,
+    ) -> Result<(), ExportError> {
+        // MIDI voices and DSP state must be the same as playback through the range start.
+        while self.renderer.position() < self.range.start {
+            check_cancel(self.cancel)?;
+            let count = (self.range.start - self.renderer.position()).min(self.block.len() as u64);
+            process_checked(&mut self.renderer, &mut self.block[..count as usize])?;
+        }
+        while self.renderer.position() < self.range.end {
+            check_cancel(self.cancel)?;
+            let count = (self.range.end - self.renderer.position()).min(self.block.len() as u64);
+            let block = &mut self.block[..count as usize];
+            process(&mut self.renderer, block)?;
+        }
+        check_cancel(self.cancel)
+    }
+
+    fn encode(&mut self, file: &mut File, gain: f32) -> Result<(), ExportError> {
+        let mut encoder = Output::new(|| Ok(file), self.options, self.len(), gain)?;
+        self.render(|frames| encoder.write(frames))?;
+        encoder.finish()
+    }
+
+    fn scan(&mut self) -> Result<f32, ExportError> {
+        let mut peak = TruePeak::default();
+        self.render(|frames| {
+            peak.feed(frames);
+            Ok(())
+        })?;
+        Ok(peak.gain())
+    }
+
+    fn normalized(&mut self, file: &mut File, parent: &Path) -> Result<f32, ExportError> {
+        let mut pcm = tempfile::tempfile_in(parent)?;
+        let mut buffer = BufWriter::new(&mut pcm);
+        let mut peak = TruePeak::default();
+        self.render(|frames| {
+            peak.feed(frames);
+            for &sample in frames.as_flattened() {
+                buffer.write_all(&sample.to_le_bytes())?;
+            }
+            Ok(())
+        })?;
+        buffer.flush()?;
+        drop(buffer);
+        pcm.rewind()?;
+        let gain = peak.gain();
+        let mut read = BufReader::new(pcm);
+        let mut encoder = Output::new(|| Ok(file), self.options, self.len(), gain)?;
+        let mut remaining = self.len();
+        while remaining > 0 {
+            check_cancel(self.cancel)?;
+            let count = remaining.min(self.block.len() as u64);
+            let block = &mut self.block[..count as usize];
+            let mut bytes = [0; 4];
+            for sample in block.as_flattened_mut() {
+                read.read_exact(&mut bytes)?;
+                *sample = f32::from_le_bytes(bytes);
+            }
+            encoder.write(block)?;
+            remaining -= count;
+        }
+        encoder.finish()?;
+        Ok(gain)
+    }
+}
+
+fn process_checked(renderer: &mut Renderer, frames: &mut [Frame]) -> Result<(), ExportError> {
+    renderer.process(frames);
+    if renderer.faulted() {
+        return Err(RenderError::MidiCapacity.into());
+    }
+    Ok(())
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), ExportError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(ExportError::Cancelled)
+    } else {
+        Ok(())
+    }
+}

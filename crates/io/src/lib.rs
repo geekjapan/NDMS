@@ -4,7 +4,15 @@
 mod core_audio;
 #[cfg(not(target_os = "macos"))]
 mod cpal_audio;
+mod input;
 mod midi;
+mod monitor;
+pub use input::{
+    Input, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor, InputProblem,
+    InputRoute, InputStatus,
+};
+pub use monitor::OutputMonitor;
+use monitor::{MonitorControl, MonitorEndpoint};
 
 #[cfg(target_os = "macos")]
 use core_audio as audio;
@@ -24,13 +32,35 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum IoError {
+    #[error("native audio input is unavailable on this platform")]
+    InputUnsupported,
+    #[error("macOS microphone capture requires a packaged app with NSMicrophoneUsageDescription")]
+    InputUsageDescriptionMissing,
+    #[error("the operating system denied audio input access")]
+    InputPermissionDenied,
+    #[error("the input device configuration changed; select it again")]
+    InputConfigurationChanged,
+    #[error("the device supplied an unsupported input PCM format")]
+    UnsupportedInputConfig,
+    #[error("the device supplied an unsupported input buffer capacity")]
+    InputBufferSize,
+    #[error("selected device exposes no input channels")]
+    NoInputChannels,
+    #[error("input requires between one and 256 recording routes")]
+    InvalidInputRoutes,
+    #[error("input channel {channel} is outside a {channels}-channel stream")]
+    InputChannelOutOfRange { channel: u16, channels: u16 },
+    #[error("the output monitor command queue is full")]
+    MonitorBusy,
+    #[error("monitor gain must be finite and between zero and one")]
+    InvalidMonitorGain,
     #[error("no default audio output device")]
     NoDefaultOutput,
     #[error("audio device {0} is unavailable")]
     AudioDeviceUnavailable(String),
     #[error("invalid audio device ID {0:?}")]
     InvalidAudioDeviceId(String),
-    #[error("left and right require different output channels")]
+    #[error("left and right require different channels")]
     DuplicateChannels,
     #[error("output channels {pair:?} are outside a {channels}-channel stream")]
     ChannelOutOfRange { pair: ChannelPair, channels: u16 },
@@ -58,8 +88,19 @@ pub enum IoError {
         operation: &'static str,
         status: i32,
     },
+    #[error("MIDI {operation} failed: {detail}")]
+    PortableMidiBackend {
+        operation: &'static str,
+        detail: String,
+    },
+    #[error("the MIDI backend cannot transmit this packet type")]
+    MidiUnsupportedMessage,
+    #[error("the MIDI backend cannot schedule future output")]
+    MidiScheduledOutputUnsupported,
     #[error("MIDI port {0} is unavailable")]
     MidiPortUnavailable(i32),
+    #[error("macOS host timebase is unavailable")]
+    HostTimebaseUnavailable,
     #[error("MIDI event must contain one complete Universal MIDI Packet")]
     InvalidMidiEvent,
 }
@@ -229,6 +270,7 @@ pub struct Output {
     // The native stream owns the callback and must dispose it before Control.
     stream: Option<audio::Stream>,
     control: Control,
+    monitor: MonitorControl,
     config: OutputConfig,
     counters: Arc<Counters>,
 }
@@ -278,13 +320,26 @@ impl Output {
     ) -> Result<Self, IoError> {
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
         let counters = Arc::new(Counters::default());
-        let (stream, config) = device.start(config, endpoint, Arc::clone(&counters))?;
+        let (monitor, monitor_endpoint) = monitor::connect();
+        let (stream, config) =
+            device.start(config, endpoint, Arc::clone(&counters), monitor_endpoint)?;
         Ok(Self {
             stream: Some(stream),
             control,
+            monitor,
             config,
             counters,
         })
+    }
+
+    /// Attach a monitor only after explicit user opt-in. Detaching takes effect at the next callback.
+    pub fn set_monitor(&mut self, monitor: Option<OutputMonitor>) -> Result<(), IoError> {
+        if self.stream.is_none() {
+            return Err(IoError::AudioDeviceUnavailable(
+                self.config.device_id.clone(),
+            ));
+        }
+        self.monitor.set(monitor)
     }
 
     pub fn control(&mut self) -> &mut Control {
@@ -366,6 +421,7 @@ fn write_output<T: Copy>(
     output: &mut [T],
     config: &OutputConfig,
     counters: &Counters,
+    monitor: &mut MonitorEndpoint,
     convert: impl Fn(f32) -> T,
 ) {
     let channels = usize::from(config.channels);
@@ -375,7 +431,19 @@ fn write_output<T: Copy>(
         output.fill(silence);
         return;
     }
-    endpoint.process_interleaved_with(output, channels, |sample| convert(normalized(sample)));
+    monitor.refresh();
+    if let Some(active) = &mut monitor.active {
+        endpoint.process_interleaved_with_monitor(
+            output,
+            channels,
+            |sample| convert(normalized(sample)),
+            |_, _, _, frames| {
+                active.sink.mix(active.generation, frames, active.gain);
+            },
+        );
+    } else {
+        endpoint.process_interleaved_with(output, channels, |sample| convert(normalized(sample)));
+    }
     if config.pair != ChannelPair::default() {
         route_pair(output, channels, config.pair, silence);
     }

@@ -3,6 +3,7 @@
 
 use ndms_project::ProjectDocument;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 
 use crate::identity::{ClipIdentity, ClipPosition, Identities, TrackIdentity, items};
 use crate::{
@@ -11,22 +12,32 @@ use crate::{
 };
 
 pub(crate) struct Candidate<'a> {
-    document: &'a ProjectDocument,
-    manifest: Value,
-    ids: Identities,
+    pub(crate) document: Cow<'a, ProjectDocument>,
+    pub(crate) manifest: Value,
+    pub(crate) ids: Identities,
+    pub(crate) validate_audio_routes: bool,
+    pub(crate) validate_midi_routes: bool,
 }
 
 impl<'a> Candidate<'a> {
     pub fn new(document: &'a ProjectDocument, ids: &Identities) -> Self {
         Self {
-            document,
+            document: Cow::Borrowed(document),
             manifest: document.manifest().clone(),
             ids: ids.clone(),
+            validate_audio_routes: false,
+            validate_midi_routes: false,
         }
     }
 
-    pub fn finish(self) -> (Value, Identities) {
-        (self.manifest, self.ids)
+    pub fn finish(self) -> Result<(Cow<'a, ProjectDocument>, Value, Identities), SessionError> {
+        if self.validate_audio_routes {
+            routing::validate_audio(&self.manifest)?;
+        }
+        if self.validate_midi_routes {
+            routing::validate_midi(&self.manifest)?;
+        }
+        Ok((self.document, self.manifest, self.ids))
     }
 
     pub fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
@@ -39,6 +50,24 @@ impl<'a> Candidate<'a> {
             SetPan { track, value } => {
                 validate_number(*value, -1., 1., "pan must be between -1 and 1")?;
                 set_number(self.track_mut(*track)?, "pan", *value, 0.)?;
+            }
+            SetArmed { track, value } => {
+                let node = self.track_mut(*track)?;
+                if *value && !matches!(node["type"].as_u64().unwrap_or(0), 0 | 1) {
+                    return Err(SessionError::InvalidEdit(
+                        "only audio or instrument tracks can arm",
+                    ));
+                }
+                set_bool(node, "armed", *value)?;
+            }
+            SetInputMonitor { track, value } => {
+                let node = self.track_mut(*track)?;
+                if *value && node["type"].as_u64().unwrap_or(0) != 0 {
+                    return Err(SessionError::InvalidEdit(
+                        "audio monitoring requires an audio track",
+                    ));
+                }
+                set_bool(node, "monitor", *value)?;
             }
             SetMute { track, value } => set_mute(self.track_mut(*track)?, *value)?,
             SetSolo { track, value } => set_solo(self.track_mut(*track)?, *value)?,
@@ -150,6 +179,129 @@ impl<'a> Candidate<'a> {
                 let (position, index) = self.note_position(*note)?;
                 self.edit_notes(position, NoteEdit::Delete { index })?;
             }
+            SetNotePitch { note, pitch } => {
+                if *pitch > 127 {
+                    return Err(SessionError::InvalidEdit(
+                        "MIDI pitch must be between 0 and 127",
+                    ));
+                }
+                let (position, index) = self.note_position(*note)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::Field {
+                        index,
+                        key: "pitch",
+                        value: json!(pitch),
+                    },
+                )?;
+            }
+            SetNoteVelocity { note, velocity } => {
+                validate_number(*velocity, 0., 1., "note velocity must be between 0 and 1")?;
+                let (position, index) = self.note_position(*note)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::Field {
+                        index,
+                        key: "velocity",
+                        value: json!(velocity),
+                    },
+                )?;
+            }
+            SetNoteLength { note, length } => {
+                let (position, index) = self.note_position(*note)?;
+                let current = &self.clip(position)["notes"][index];
+                validate_span(current["start"].as_f64().unwrap_or(0.), *length)?;
+                if current["mpe"].as_object().is_some_and(|mpe| {
+                    mpe.iter().any(|(field, points)| {
+                        matches!(
+                            field.as_str(),
+                            "bend"
+                                | "pressure"
+                                | "slide"
+                                | "bendRoute"
+                                | "liltVibrato"
+                                | "liltExpression"
+                                | "liltRelease"
+                                | "liltDrift"
+                        ) && items(points)
+                            .iter()
+                            .step_by(2)
+                            .any(|beat| beat.as_f64().is_some_and(|beat| beat > *length))
+                    })
+                }) {
+                    return Err(SessionError::InvalidEdit(
+                        "note would end before its expression points",
+                    ));
+                }
+                self.edit_notes(
+                    position,
+                    NoteEdit::Field {
+                        index,
+                        key: "length",
+                        value: json!(length),
+                    },
+                )?;
+            }
+            SetNoteArticulation { note, articulation } => {
+                let (position, index) = self.note_position(*note)?;
+                let track = &self.manifest["tracks"][position.track];
+                if articulation.is_some_and(|id| {
+                    id == 0
+                        || id > u16::MAX as u32
+                        || !items(&track["articulationMap"]["articulations"])
+                            .iter()
+                            .any(|item| item["id"].as_u64() == Some(u64::from(id)))
+                }) {
+                    return Err(SessionError::InvalidEdit(
+                        "articulation is not on the note's track",
+                    ));
+                }
+                self.edit_notes(
+                    position,
+                    NoteEdit::Field {
+                        index,
+                        key: "articulation",
+                        value: json!(articulation),
+                    },
+                )?;
+            }
+            SelectAudioTake { track, take_id } => {
+                crate::clip_edit::select_take(self.track_mut(*track)?, *take_id)?
+            }
+            SetClipGain { .. }
+            | SetClipReversed { .. }
+            | SetClipActive { .. }
+            | SetClipLoop { .. }
+            | ResizeMidiClip { .. }
+            | SetAudioClipTrim { .. }
+            | SplitAudioClip { .. }
+            | SetAudioClipWarp { .. } => crate::clip_edit::apply(self, command)?,
+            SetTrackOutput { .. }
+            | SetTrackGroup { .. }
+            | SetTrackMidiSources { .. }
+            | SetTrackRecordInput { .. }
+            | SetSend { .. }
+            | SetSendPre { .. }
+            | SetCue { .. }
+            | SetCueVolume { .. } => routing::apply(self, command)?,
+            InsertDevice { .. }
+            | MoveDevice { .. }
+            | RemoveDevice { .. }
+            | SetDeviceParameter { .. }
+            | SetDeviceBypass { .. }
+            | SetDeviceSidechain { .. }
+            | SetSamplerSample { .. } => crate::device::apply(self, command)?,
+            SetAutomationPoint {
+                target,
+                beat,
+                point,
+            } => crate::curves::automation(self, *target, *beat, *point)?,
+            SetControllerPoint {
+                clip,
+                controller,
+                beat,
+                value,
+            } => crate::curves::controller(self, *clip, *controller, *beat, *value)?,
             SetNoteExpression {
                 note,
                 dimension,
@@ -171,13 +323,13 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
-    fn track_index(&self, id: TrackId) -> Result<usize, SessionError> {
+    pub(crate) fn track_index(&self, id: TrackId) -> Result<usize, SessionError> {
         self.ids
             .track_index(id)
             .ok_or(SessionError::UnknownTrack(id))
     }
 
-    fn track_mut(&mut self, id: TrackId) -> Result<&mut Value, SessionError> {
+    pub(crate) fn track_mut(&mut self, id: TrackId) -> Result<&mut Value, SessionError> {
         let index = self.track_index(id)?;
         self.tracks_mut()?
             .get_mut(index)
@@ -265,7 +417,7 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
-    fn clip_position(&self, id: ClipId) -> Result<ClipPosition, SessionError> {
+    pub(crate) fn clip_position(&self, id: ClipId) -> Result<ClipPosition, SessionError> {
         self.ids
             .clip_position(id)
             .ok_or(SessionError::UnknownClip(id))
@@ -277,11 +429,11 @@ impl<'a> Candidate<'a> {
             .ok_or(SessionError::UnknownNote(id))
     }
 
-    fn clip(&self, position: ClipPosition) -> &Value {
+    pub(crate) fn clip(&self, position: ClipPosition) -> &Value {
         &self.tracks()[position.track][position.kind.field()][position.index]
     }
 
-    fn clip_mut(&mut self, position: ClipPosition) -> Result<&mut Value, SessionError> {
+    pub(crate) fn clip_mut(&mut self, position: ClipPosition) -> Result<&mut Value, SessionError> {
         list(
             &mut self.tracks_mut()?[position.track],
             position.kind.field(),
@@ -300,7 +452,7 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
-    fn insert_clip(
+    pub(crate) fn insert_clip(
         &mut self,
         track: usize,
         kind: ClipKind,
@@ -512,7 +664,7 @@ fn same_note(left: &Value, right: &Value) -> bool {
     .all(|field| left[field] == right[field])
 }
 
-fn validate_name(name: &str) -> Result<(), SessionError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), SessionError> {
     if name.trim().is_empty() || name.contains('\0') {
         return Err(SessionError::InvalidEdit(
             "track name must have visible text and no NUL",
@@ -521,7 +673,7 @@ fn validate_name(name: &str) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn validate_number(
+pub(crate) fn validate_number(
     number: f64,
     min: f64,
     max: f64,
@@ -534,7 +686,7 @@ fn validate_number(
     }
 }
 
-fn validate_position(start: f64) -> Result<(), SessionError> {
+pub(crate) fn validate_position(start: f64) -> Result<(), SessionError> {
     validate_number(
         start,
         0.,
@@ -543,7 +695,7 @@ fn validate_position(start: f64) -> Result<(), SessionError> {
     )
 }
 
-fn validate_span(start: f64, length: f64) -> Result<(), SessionError> {
+pub(crate) fn validate_span(start: f64, length: f64) -> Result<(), SessionError> {
     validate_position(start)?;
     if length <= 0. || !(start + length).is_finite() {
         return Err(SessionError::InvalidEdit(
@@ -580,6 +732,11 @@ fn validate_expression(
 }
 
 enum NoteEdit<'a> {
+    Field {
+        index: usize,
+        key: &'static str,
+        value: Value,
+    },
     Append(Value),
     Move {
         index: usize,
@@ -610,6 +767,7 @@ impl NoteEdit<'_> {
         match self {
             Self::Append(_) => None,
             Self::Move { index, .. }
+            | Self::Field { index, .. }
             | Self::Duplicate { index, .. }
             | Self::Delete { index }
             | Self::Expression { index, .. } => Some(*index),
@@ -618,6 +776,24 @@ impl NoteEdit<'_> {
 
     fn apply(&self, notes: &mut Vec<Value>) -> Result<NoteIdentityChange, SessionError> {
         match *self {
+            Self::Field {
+                index,
+                key,
+                ref value,
+            } => {
+                let note = object(&mut notes[index], "note")?;
+                if value.is_null() {
+                    note.remove(key);
+                } else if !note.get(key).is_some_and(|old| {
+                    old == value
+                        || old
+                            .as_f64()
+                            .is_some_and(|number| value.as_f64() == Some(number))
+                }) {
+                    note.insert(key.into(), value.clone());
+                }
+                Ok(NoteIdentityChange::Keep)
+            }
             Self::Append(ref note) => {
                 notes.push(note.clone());
                 Ok(NoteIdentityChange::Append)
@@ -744,7 +920,7 @@ pub(crate) fn list<'a>(
         .ok_or(SessionError::MalformedField(field))
 }
 
-fn set_number(
+pub(crate) fn set_number(
     value: &mut Value,
     field: &'static str,
     number: f64,
@@ -757,7 +933,11 @@ fn set_number(
     Ok(())
 }
 
-fn set_bool(value: &mut Value, field: &'static str, flag: bool) -> Result<(), SessionError> {
+pub(crate) fn set_bool(
+    value: &mut Value,
+    field: &'static str,
+    flag: bool,
+) -> Result<(), SessionError> {
     let object = object(value, field)?;
     if object.get(field).map_or(Some(false), Value::as_bool) != Some(flag) {
         object.insert(field.into(), json!(flag));

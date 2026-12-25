@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod assets;
+mod clip_edit;
 mod command;
+mod curves;
+mod device;
 mod edit;
 mod identity;
+mod recording;
 mod routing;
 
-pub use command::{ClipKind, Command, ExpressionDimension, TrackKind};
-pub use identity::{ClipId, NoteId, TrackId};
+pub use command::{
+    AutomationPoint, AutomationTarget, ClipKind, ClipLoop, ClipWarp, Command, DeviceKind,
+    ExpressionDimension, RecordInput, TrackKind, TrackOutput, WarpMarker,
+};
+pub use identity::{ClipId, DeviceId, NoteId, TrackId};
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 
 use identity::{Identities, next_id};
@@ -34,6 +42,8 @@ pub enum SessionError {
     UnknownTrack(TrackId),
     #[error("clip {0:?} is not in this session")]
     UnknownClip(ClipId),
+    #[error("device {0:?} is not in this session")]
+    UnknownDevice(DeviceId),
     #[error("note {0:?} is not in this session")]
     UnknownNote(NoteId),
     #[error("invalid edit: {0}")]
@@ -48,6 +58,16 @@ pub enum SessionError {
     RevisionExhausted,
     #[error("saved project does not match the current project")]
     SavedDocumentMismatch,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    MidiEffect(#[from] ndms_midi_effects::MidiEffectError),
+    #[error(transparent)]
+    Instrument(#[from] ndms_instruments::InstrumentError),
+    #[error(transparent)]
+    Media(#[from] ndms_media::MediaError),
+    #[error(transparent)]
+    Time(#[from] ndms_transport::TimeError),
     #[error(transparent)]
     Project(#[from] ProjectError),
 }
@@ -123,6 +143,11 @@ impl ProjectSession {
         Some(self.current.ids.0[track].clips(kind).get(index)?.id)
     }
 
+    pub fn device_id(&self, track: TrackId, kind: DeviceKind, index: usize) -> Option<DeviceId> {
+        let track = self.track_index(track)?;
+        self.current.ids.0[track].devices(kind).get(index).copied()
+    }
+
     pub fn note_id(&self, clip: ClipId, index: usize) -> Option<NoteId> {
         let position = self.current.ids.clip_position(clip)?;
         self.current.ids.clip(position).notes.get(index).copied()
@@ -161,6 +186,41 @@ impl ProjectSession {
         Ok(())
     }
 
+    /// Adopt a saved recording as one undoable edit after proving existing object identities.
+    pub fn commit_recorded_bundle(
+        &mut self,
+        expected: Stamp,
+        document: ProjectDocument,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        let revision = self.next_revision()?;
+        let (baseline, ids) = recording::inspect(self.document(), &document, &self.current.ids)?;
+        let rebase = assets::Rebase::from_baseline(self.document(), document, baseline)?;
+        let mut undo = self
+            .undo
+            .iter()
+            .chain(std::iter::once(&self.current))
+            .map(|snapshot| {
+                Ok::<_, SessionError>(Snapshot {
+                    document: Arc::new(rebase.apply(&snapshot.document)?),
+                    ids: snapshot.ids.clone(),
+                })
+            })
+            .collect::<Result<VecDeque<_>, _>>()?;
+        if undo.len() > UNDO_LIMIT {
+            undo.pop_front();
+        }
+        self.current = Snapshot {
+            document: Arc::new(rebase.finish()),
+            ids: Arc::new(ids),
+        };
+        self.undo = undo;
+        self.redo.clear();
+        self.mark_saved();
+        self.stamp.revision = revision;
+        Ok(self.stamp)
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -176,19 +236,34 @@ impl ProjectSession {
         commands: &[Command],
     ) -> Result<EditPreview, SessionError> {
         self.check_stamp(expected)?;
-        let snapshot = if commands.is_empty() {
+        self.build_preview(
+            expected,
+            |candidate| {
+                commands
+                    .iter()
+                    .try_for_each(|command| candidate.apply(command))
+            },
+            commands.is_empty(),
+        )
+    }
+
+    fn build_preview(
+        &self,
+        expected: Stamp,
+        change: impl FnOnce(&mut edit::Candidate<'_>) -> Result<(), SessionError>,
+        empty: bool,
+    ) -> Result<EditPreview, SessionError> {
+        let snapshot = if empty {
             self.current.clone()
         } else {
             let mut candidate = edit::Candidate::new(self.document(), &self.current.ids);
-            for command in commands {
-                candidate.apply(command)?;
-            }
-            let (manifest, ids) = candidate.finish();
+            change(&mut candidate)?;
+            let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document().manifest() && ids == *self.current.ids {
                 self.current.clone()
             } else {
                 Snapshot {
-                    document: Arc::new(self.document().with_manifest(manifest)?),
+                    document: Arc::new(base.with_manifest(manifest)?),
                     ids: Arc::new(ids),
                 }
             }
@@ -197,6 +272,92 @@ impl ProjectSession {
             stamp: expected,
             snapshot,
         })
+    }
+
+    pub fn import_audio(
+        &mut self,
+        expected: Stamp,
+        track: TrackId,
+        start_beat: f64,
+        staging_root: &Path,
+        wav_path: &Path,
+    ) -> Result<Stamp, SessionError> {
+        self.import_selected_audio(expected, track, start_beat, staging_root, wav_path, None)
+    }
+
+    pub fn import_audio_named(
+        &mut self,
+        expected: Stamp,
+        track: TrackId,
+        start_beat: f64,
+        staging_root: &Path,
+        wav_path: &Path,
+        name: &str,
+    ) -> Result<Stamp, SessionError> {
+        self.import_selected_audio(
+            expected,
+            track,
+            start_beat,
+            staging_root,
+            wav_path,
+            Some(name),
+        )
+    }
+
+    fn import_selected_audio(
+        &mut self,
+        expected: Stamp,
+        track: TrackId,
+        start_beat: f64,
+        staging_root: &Path,
+        wav_path: &Path,
+        name: Option<&str>,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        edit::validate_position(start_beat)?;
+        if let Some(name) = name {
+            edit::validate_name(name)?;
+        }
+        let preview = self.build_preview(expected, |candidate| {
+            let track = candidate.track_index(track)?;
+            let approved = candidate.document.with_sample_file(staging_root, wav_path)?;
+            let absolute = if wav_path.is_absolute() { wav_path.to_owned() } else { staging_root.join(wav_path) }.canonicalize()?;
+            let (_, path) = approved.sample_files().find(|(_, file)| *file == absolute)
+                .ok_or(SessionError::InvalidEdit("staged audio grant changed during import"))?;
+            let sample = path.to_str().ok_or(SessionError::InvalidEdit("staged audio path is not UTF-8"))?.to_owned();
+            let asset = ndms_media::Audio::read(&approved.resolve_sample(&sample)?)?;
+            if asset.frames.is_empty() {
+                return Err(SessionError::InvalidEdit("staged audio contains no frames"));
+            }
+            candidate.document = std::borrow::Cow::Owned(approved);
+            let mut clip = serde_json::json!({"sample":sample,"startBeat":start_beat,"active":true,"lengthFrames":0,"sourceOffsetFrames":0,"gain":1});
+            if let Some(name) = name {
+                clip["name"] = serde_json::json!(name);
+            }
+            candidate.insert_clip(track, ClipKind::Audio, clip)
+        }, false)?;
+        self.commit_preview(preview)
+    }
+
+    pub fn set_instrument_state(
+        &mut self,
+        expected: Stamp,
+        track: TrackId,
+        bytes: &[u8],
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        let device = self
+            .device_id(track, DeviceKind::Instrument, 0)
+            .ok_or(SessionError::InvalidEdit("track has no instrument"))?;
+        let preview = self.build_preview(
+            expected,
+            |candidate| {
+                let position = device::position(candidate, device)?;
+                device::set_native_state(candidate, position, bytes)
+            },
+            false,
+        )?;
+        self.commit_preview(preview)
     }
 
     pub fn commit_preview(&mut self, preview: EditPreview) -> Result<Stamp, SessionError> {

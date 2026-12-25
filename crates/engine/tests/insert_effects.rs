@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::fs;
+
+use ndms_engine::{RenderError, Renderer};
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+type Frame = [f32; 2];
+const RATE: u32 = 48_000;
+
+struct CountingAllocator;
+
+thread_local! {
+    static HEAP_OPS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn count_heap_op() {
+    let _ = HEAP_OPS.try_with(|ops| {
+        if let Some(n) = ops.get() {
+            ops.set(Some(n + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_heap_op();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count_heap_op();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn bundle(manifest: Value, samples: &[(&str, &[Frame])]) -> (TempDir, ProjectDocument) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("synthetic.nota");
+    fs::create_dir_all(root.join("samples")).unwrap();
+    for &(name, frames) in samples {
+        Audio {
+            sample_rate: RATE,
+            frames: frames.to_vec(),
+        }
+        .write_wav(&root.join("samples").join(name))
+        .unwrap();
+    }
+    fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+    let doc = ProjectDocument::open(&root).unwrap();
+    (dir, doc)
+}
+
+fn compare_paths(doc: &ProjectDocument, frames: usize) -> Vec<Frame> {
+    let mut engine = Renderer::prepare(doc, RATE).unwrap();
+    let offline = engine.render(frames, 128).unwrap().frames;
+    engine.seek(0);
+    let mut realtime = vec![[f32::NAN; 2]; frames];
+    HEAP_OPS.set(Some(0));
+    for block in realtime.chunks_mut(257) {
+        engine.process(block);
+    }
+    let heap_ops = HEAP_OPS.replace(None);
+    assert_eq!(heap_ops, Some(0));
+    assert_eq!(engine.position(), frames as u64);
+    assert!(!engine.faulted());
+    for (index, (live, offline)) in realtime.iter().zip(&offline).enumerate() {
+        assert_eq!(live, offline, "PCM differs at frame {index}");
+    }
+    offline
+}
+
+#[test]
+fn serial_track_and_master_inserts_align_the_unprocessed_path() {
+    let mut signal = [[0.0; 2]; 1024];
+    signal[23] = [0.25, -0.125];
+    let clip = json!([{"sample":"samples/synthetic.wav","startBeat":0}]);
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":clip,"devices":[
+                    {"builtinKind":4,"params":[0,0,100,0,120,0,0,1,0]},
+                    {"builtinKind":1,"params":[-18,1,10,120,0,6,100,2]}
+                ]},
+                {"audioClips":clip}
+            ],
+            "master":{"devices":[
+                {"builtinKind":14,"params":[0,0,120,0,0,1]},
+                {"builtinKind":4,"params":[0,0,100,0,120,0,0,0,1]}
+            ]}
+        }),
+        &[("synthetic.wav", &signal)],
+    );
+    let engine = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(engine.main_latency(), 144);
+    assert_eq!(engine.duration_frames(), 1168);
+    let output = compare_paths(&doc, 1200);
+    let mut manifest = doc.manifest().clone();
+    for track in 0..2 {
+        manifest["tracks"][track]["devices"] = json!([]);
+    }
+    manifest["master"]["devices"] = json!([]);
+    let dry = doc.with_manifest(manifest).unwrap();
+    let dry_pcm = compare_paths(&dry, 1024);
+    assert!(dry_pcm[23][1] < 0.0);
+    assert_eq!(output[23 + 144], [0.0, -dry_pcm[23][1]]);
+    assert!(
+        output
+            .iter()
+            .enumerate()
+            .all(|(index, &frame)| index == 23 + 144 || frame == [0.0; 2])
+    );
+}
+
+#[test]
+fn a_pre_insert_detector_hears_a_key_muted_by_its_own_inserts() {
+    let source = [[0.05; 2]; 4096];
+    let mut key = [[0.0; 2]; 4096];
+    key[777..2800].fill([0.8; 2]);
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {
+                    "audioClips":[{"sample":"samples/program.wav","startBeat":0}],
+                    "devices":[{"builtinKind":1,"params":[-35,8,0.1,20,0,0,100,1],
+                        "sidechainSource":1,"sidechainTapPre":true,"sidechainGain":-3}]
+                },
+                {
+                    "mainOutput":-1,
+                    "audioClips":[{"sample":"samples/key.wav","startBeat":0}],
+                    "devices":[{"builtinKind":4,"params":[0,0,100,0,120,0,1]}]
+                }
+            ]
+        }),
+        &[("program.wav", &source), ("key.wav", &key)],
+    );
+    let keyed = compare_paths(&doc, 4200);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"][0]["sidechainTapPre"] = json!(false);
+    let after_insert = doc.with_manifest(manifest).unwrap();
+    let unkeyed = compare_paths(&after_insert, 4200);
+    assert_eq!(
+        keyed
+            .iter()
+            .zip(&unkeyed)
+            .position(|(keyed, unkeyed)| keyed != unkeyed),
+        Some(777),
+    );
+    assert!(keyed[1024][0] < unkeyed[1024][0] / 10.0);
+    assert_eq!(unkeyed[1024], [0.05 * std::f32::consts::FRAC_1_SQRT_2; 2]);
+    assert!(keyed[3900][0] > keyed[1024][0] * 2.0);
+}
+
+#[test]
+fn insert_automation_follows_fixed_grid_and_exact_breakpoints() {
+    let input = [[0.25, -0.125]; 512];
+    let point = |frame, value| json!({"beat":f64::from(frame) / 24_000.0,"value":value});
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/level.wav","startBeat":0}],
+                "devices":[{"builtinKind":4}],
+                "automation":[
+                    {"target":2,"deviceIndex":0,"paramIndex":7,
+                        "points":[point(0,0),point(200,1)]},
+                    {"target":2,"deviceIndex":0,"paramIndex":8,
+                        "points":[point(0,0),point(93,0),point(93,1)]}
+                ]
+            }]
+        }),
+        &[("level.wav", &input)],
+    );
+    let output = compare_paths(&doc, 512);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["automation"] = json!([]);
+    let dry = doc.with_manifest(manifest).unwrap();
+    let dry_pcm = compare_paths(&dry, 512);
+    assert!(dry_pcm[92][0] > 0.1);
+    assert_eq!(output[92], dry_pcm[92]);
+    assert_eq!(output[93], [dry_pcm[93][0], -dry_pcm[93][1]]);
+    assert_eq!(output[127], [dry_pcm[127][0], -dry_pcm[127][1]]);
+    assert_eq!(output[128], [-dry_pcm[128][0], -dry_pcm[128][1]]);
+
+    let mut seek = Renderer::prepare(&doc, RATE).unwrap();
+    seek.seek(93);
+    let mut slot = [[0.0; 2]; 37];
+    seek.process(&mut slot);
+    assert_eq!(slot, output[93..130]);
+}
+
+#[test]
+fn prepare_rejects_missing_state_unknown_devices_and_structural_automation() {
+    for (device, extra, expected) in [
+        (json!({"builtinKind":5}), json!([]), "effect-rack"),
+        (
+            json!({"builtinKind":-1,"pluginId":"synthetic.unsupported.fx"}),
+            json!([]),
+            "synthetic.unsupported.fx",
+        ),
+        (
+            json!({"builtinKind":13,"state":"plugin-states/missing.bin"}),
+            json!([]),
+            "missing.bin",
+        ),
+        (
+            json!({"builtinKind":4,"sidechainSource":1}),
+            json!([]),
+            "utility sidechain",
+        ),
+        (
+            json!({"builtinKind":1}),
+            json!([{"target":2,"deviceIndex":0,"paramIndex":7,"points":[{"beat":0,"value":3}]}]),
+            "parameter 7 automation",
+        ),
+    ] {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"devices":[device],"automation":extra}, {}]
+            }))
+            .unwrap();
+        let error = Renderer::prepare(&doc, RATE).unwrap_err();
+        assert!(matches!(
+            error,
+            RenderError::Unsupported { .. } | RenderError::InvalidSetting(_)
+        ));
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    let bypassed = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "tracks":[{"devices":[{"builtinKind":-1,"bypassed":true,"state":"plugin-states/missing.bin"}]}]
+    })).unwrap();
+    let mut engine = Renderer::prepare(&bypassed, RATE).unwrap();
+    assert_eq!(engine.render(64, 16).unwrap().frames, [[0.0; 2]; 64]);
+}
+
+#[test]
+fn saved_dynamic_eq_annotations_load_through_the_prepared_bundle() {
+    let source = [[0.05; 2]; 512];
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{"audioClips":[{"sample":"samples/tap.wav","startBeat":0}],
+                       "devices":[{"builtinKind":13}]}]
+        }),
+        &[("tap.wav", &source)],
+    );
+    let mut payload = b"NEQ1".to_vec();
+    payload.extend_from_slice(&[3, 0, b'A', b'i', b'r']);
+    payload.extend_from_slice(&[0; 30]);
+    let (annotated, reference) = doc.with_plugin_state(&payload).unwrap();
+    let mut manifest = annotated.manifest().clone();
+    manifest["tracks"][0]["devices"][0]["state"] = json!(reference);
+    let annotated = annotated.with_manifest(manifest).unwrap();
+    assert_eq!(compare_paths(&doc, 1024), compare_paths(&annotated, 1024));
+}
+
+#[test]
+fn synced_auto_pan_uses_the_new_tempo_inside_a_process_block() {
+    let input = [[0.25, 0.25]; 4096];
+    let change_beat = 1001.0 / 24_000.0;
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/level.wav","startBeat":0}],
+                "devices":[{"builtinKind":9,"params":[0.6,1,0.75,0,0,1,1,1]}]
+            }],
+            "master":{"automation":[{"target":6,"points":[
+                {"beat":0.0,"value":120.0},
+                {"beat":change_beat,"value":120.0},
+                {"beat":change_beat,"value":240.0}
+            ]}]}
+        }),
+        &[("level.wav", &input)],
+    );
+    let output = compare_paths(&doc, 4096);
+    let sustained = output[1000];
+    let first_engaged = output[1001..]
+        .iter()
+        .position(|&sample| sample != sustained);
+    assert_eq!(first_engaged.map(|offset| offset + 1001), Some(1251));
+    assert!(output[1298][0] < sustained[0] * 0.38);
+}
+
+#[test]
+fn session_slot_audio_reaches_the_same_insert_chain() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "sceneCount":1,
+            "session":{"launchQuant":0,"follow":false,"scenes":[{"index":0}]},
+            "tracks":[{
+                "type":1,
+                "sessionSlots":[{
+                    "scene":0,"lengthBeats":1,"loop":true,
+                    "notes":[{"pitch":60,"start":0,"length":0.25,"velocity":0.7}]
+                }]
+            }]
+        }))
+        .unwrap();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind":1,"params":[-18,1,10,120,0,6,100,2]}]);
+    let delayed = project.with_manifest(manifest).unwrap();
+    let render_slot = |doc: &ProjectDocument, block| {
+        let mut renderer = Renderer::prepare(doc, RATE).unwrap();
+        assert_eq!(renderer.queue_slot(0, 0).unwrap(), 0);
+        renderer.render(1024, block).unwrap().frames
+    };
+    let dry = render_slot(&project, 128);
+    let first = dry.iter().position(|&frame| frame != [0.0; 2]).unwrap();
+    let wet = render_slot(&delayed, 128);
+    assert_eq!(
+        wet.iter().position(|&frame| frame != [0.0; 2]),
+        Some(first + 96)
+    );
+    for (index, (&dry, &wet)) in dry.iter().zip(&wet[96..]).enumerate() {
+        assert_eq!(dry, wet, "Session insert differs at frame {index}");
+    }
+
+    let mut realtime = Renderer::prepare(&delayed, RATE).unwrap();
+    assert_eq!(realtime.queue_slot(0, 0).unwrap(), 0);
+    let mut pcm = [[0.0; 2]; 1024];
+    HEAP_OPS.set(Some(0));
+    for block in pcm.chunks_mut(128) {
+        realtime.process(block);
+    }
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    for (index, (&actual, &expected)) in pcm.iter().zip(&wet).enumerate() {
+        assert_eq!(actual, expected, "Session render differs at frame {index}");
+    }
+}

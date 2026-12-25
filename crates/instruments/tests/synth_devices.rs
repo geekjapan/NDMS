@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::fs;
+
+use ndms_instruments::{Instrument, REGISTRATIONS};
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::json;
+
+const RATE: u32 = 48_000;
+
+macro_rules! fixture {
+    ($name:literal) => {
+        (
+            include_bytes!(concat!("synth_devices/", $name, ".bin")).as_slice(),
+            include_bytes!(concat!("synth_devices/", $name, ".f32le")).as_slice(),
+        )
+    };
+}
+
+struct Counter;
+
+thread_local! { static RT_OPS: Cell<Option<usize>> = const { Cell::new(None) }; }
+
+impl Counter {
+    fn record() {
+        RT_OPS.with(|count| {
+            if let Some(value) = count.get() {
+                count.set(Some(value + 1));
+            }
+        });
+    }
+}
+
+unsafe impl GlobalAlloc for Counter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::record();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        Self::record();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counter = Counter;
+
+fn event(frame_offset: u32, kind: MidiEventKind) -> MidiEvent {
+    MidiEvent {
+        frame_offset,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind,
+    }
+}
+
+fn on(frame: u32, pitch: u8) -> MidiEvent {
+    event(
+        frame,
+        MidiEventKind::NoteOn {
+            note_id: u64::from(pitch),
+            pitch,
+            velocity: 91,
+        },
+    )
+}
+
+fn off(frame: u32, pitch: u8) -> MidiEvent {
+    event(
+        frame,
+        MidiEventKind::NoteOff {
+            note_id: u64::from(pitch),
+            pitch,
+            velocity: 0,
+        },
+    )
+}
+
+fn cc(frame: u32, controller: u8, value: u8) -> MidiEvent {
+    event(frame, MidiEventKind::ControlChange { controller, value })
+}
+
+fn prepare(kind: i32, ref_state: &[u8], version: i32, rate: u32) -> Instrument {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("plugin-states")).unwrap();
+    fs::write(temp.path().join("plugin-states/state.bin"), ref_state).unwrap();
+    let project = json!({"formatVersion":version,"tracks":[{"type":1,"instrument":{
+        "kind":kind,"state":"plugin-states/state.bin"
+    }}]});
+    fs::write(temp.path().join("project.json"), project.to_string()).unwrap();
+    let document = ProjectDocument::open(temp.path()).unwrap();
+    Instrument::prepare(&document, &document.manifest()["tracks"][0], rate).unwrap()
+}
+
+fn compare(
+    kind: i32,
+    slug: &str,
+    defaults: (&[u8], &[u8]),
+    alternate: (&[u8], &[u8]),
+    old_count: usize,
+    max_error: f32,
+) {
+    let registration = REGISTRATIONS
+        .iter()
+        .find(|registration| registration.kind == kind)
+        .unwrap();
+    assert_eq!(registration.slug, slug);
+    assert_eq!(registration.parameters.len() * 4, defaults.0.len());
+    for (parameter, bytes) in registration
+        .parameters
+        .iter()
+        .zip(defaults.0.chunks_exact(4))
+    {
+        assert_eq!(
+            parameter.default,
+            f32::from_le_bytes(bytes.try_into().unwrap()),
+            "{}",
+            parameter.id
+        );
+    }
+    let short = (&defaults.0[..old_count * 4], defaults.1);
+    for (revision, (state, reference)) in [(39, defaults), (23, short), (39, alternate)] {
+        let mut device = prepare(kind, state, revision, RATE);
+        let mut pcm = [[0.0; 2]; 1024];
+        device.process(&mut pcm, &[on(17, 57), off(273, 57)]);
+        let mut peak = 0.0_f32;
+        let mut mean = 0.0_f32;
+        for (sample, bytes) in pcm.iter().flatten().zip(reference.chunks_exact(4)) {
+            let expected = f32::from_le_bytes(bytes.try_into().unwrap());
+            assert!(sample.is_finite() && expected.is_finite());
+            peak = peak.max((*sample - expected).abs());
+            mean += (*sample - expected).powi(2);
+        }
+        eprintln!(
+            "{slug} v{revision} PCM max {peak:e} RMS {:e}",
+            (mean / 2048.0).sqrt()
+        );
+        assert!(peak <= max_error);
+        device.reset();
+        device.process(&mut pcm, &[on(17, 57), off(273, 57)]);
+        let initial = pcm;
+        device.reset();
+        device.process(&mut pcm, &[on(17, 57), off(273, 57)]);
+        assert_eq!(initial, pcm);
+    }
+}
+
+#[test]
+fn monolith_native() {
+    compare(
+        13,
+        "monolith",
+        fixture!("monolith"),
+        fixture!("monolith-alternate"),
+        52,
+        1e-5,
+    );
+}
+
+#[test]
+fn keys_native() {
+    compare(
+        16,
+        "keys",
+        fixture!("keys"),
+        fixture!("keys-alternate"),
+        35,
+        // Small voice-sum rounding differences accumulate in the 25 Hz float32 cabinet stage.
+        5e-5,
+    );
+}
+
+#[test]
+fn consort_native() {
+    compare(
+        15,
+        "consort",
+        fixture!("consort"),
+        fixture!("consort-alternate"),
+        145,
+        1e-5,
+    );
+}
+
+#[test]
+fn sustain_reset_voice_load_and_rate_change() {
+    for (kind, (state, _)) in [
+        (13, fixture!("monolith-alternate")),
+        (15, fixture!("consort-alternate")),
+        (16, fixture!("keys-alternate")),
+    ] {
+        for rate in [44_100, 96_000] {
+            let mut device = prepare(kind, state, 39, rate);
+            let mut output = [[0.0; 2]; 1024];
+            let notes: [MidiEvent; 32] =
+                std::array::from_fn(|index| on(index as u32, 48 + index as u8));
+            device.process(&mut output, &notes);
+            assert!(output.iter().flatten().any(|value| value.abs() > 1e-4));
+            assert!(output.iter().flatten().all(|value| value.is_finite()));
+            device.reset();
+            device.process(&mut output, &[]);
+            assert_eq!(output, [[0.0; 2]; 1024]);
+
+            device.reset();
+            let off = off(510, 57);
+            let mut lifted = [[0.0; 2]; 1024];
+            RT_OPS.with(|count| count.set(Some(0)));
+            device.process(&mut output, &[on(0, 57), cc(256, 64, 127), off]);
+            device.reset();
+            device.process(
+                &mut lifted,
+                &[on(0, 57), cc(256, 64, 127), off, cc(510, 64, 0)],
+            );
+            let operations = RT_OPS.with(|count| count.replace(None));
+            assert_eq!(operations, Some(0));
+            assert!(output[..510] == lifted[..510], "kind {kind} rate {rate}");
+            assert_ne!(output[510..], lifted[510..]);
+        }
+    }
+}
+
+#[test]
+fn consort_clock_and_delay_match_native() {
+    let (state, reference) = fixture!("consort-sequence");
+    let mut instrument = prepare(15, state, 39, RATE);
+    instrument.set_transport(0.0, 2048.0, true);
+    let mut output = [[0.0; 2]; 2048];
+    instrument.process(&mut output, &[on(17, 57), off(1017, 57)]);
+    let error = output
+        .iter()
+        .flatten()
+        .zip(reference.chunks_exact(4))
+        .map(|(sample, bytes)| (*sample - f32::from_le_bytes(bytes.try_into().unwrap())).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!("Consort sequencer and delay PCM max {error:e}");
+    assert!(error < 1e-5);
+    assert!(
+        output[1_600..]
+            .iter()
+            .flatten()
+            .any(|sample| sample.abs() > 1e-4)
+    );
+}
+
+#[test]
+#[ignore = "local release timing, run serially"]
+fn synth_devices_timing() {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    for (kind, name, (state, _)) in [
+        (13, "monolith", fixture!("monolith-alternate")),
+        (15, "consort", fixture!("consort-alternate")),
+        (16, "keys", fixture!("keys-alternate")),
+    ] {
+        let notes: [MidiEvent; 8] = std::array::from_fn(|index| on(0, 52 + index as u8));
+        let mut p99 = [Duration::ZERO; 5];
+        let mut elapsed_prepare = [Duration::ZERO; 5];
+        let mut misses = 0;
+        for trial in 0..5 {
+            let start = Instant::now();
+            let mut device = prepare(kind, state, 39, RATE);
+            elapsed_prepare[trial] = start.elapsed();
+            let mut output = [[0.0; 2]; 128];
+            device.process(&mut output, &notes);
+            let mut times = [Duration::ZERO; 320];
+            let mut peak = 0.0_f32;
+            for elapsed in &mut times {
+                let start = Instant::now();
+                device.process(black_box(&mut output), &[]);
+                *elapsed = start.elapsed();
+                let finite = output.iter().flatten().all(|v| v.is_finite());
+                assert!(finite);
+                peak = output
+                    .iter()
+                    .flatten()
+                    .map(|v| v.abs())
+                    .fold(peak, f32::max);
+                misses += usize::from(*elapsed > Duration::from_micros(2_130));
+            }
+            assert!(peak > 1e-4);
+            times.sort_unstable();
+            p99[trial] = times[316];
+        }
+        p99.sort_unstable();
+        elapsed_prepare.sort_unstable();
+        eprintln!(
+            "{name} 5x320 128-frame blocks, p99 {:?} ({:?} to {:?}), preset load {:?} ({:?} to {:?}), {} over 2.13ms",
+            p99[2],
+            p99[0],
+            p99[4],
+            elapsed_prepare[2],
+            elapsed_prepare[0],
+            elapsed_prepare[4],
+            misses
+        );
+    }
+}

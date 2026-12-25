@@ -12,3 +12,4 @@ thiserror = "2"
 
 [dev-dependencies]
 ndms-project = { path = "../project" }
+serde_json = "1"

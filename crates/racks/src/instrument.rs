@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+// Instrument and Drum Rack routing follows Nota ea4778c2d0b1048340542d955fdaec28642636e7.
+
+use ndms_effects::{Frame, PrepareSpec, ProcessContext, Sidechain};
+use ndms_instruments::Instrument;
+use ndms_media::Audio;
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
+use ndms_project::ProjectDocument;
+use ndms_transport::TempoMap;
+use serde_json::json;
+
+use crate::audio::AudioChild;
+use crate::midi::prepare_chain;
+use crate::{Chain, Child, RackError, RackKind, RackState};
+
+const MAX_BLOCK: usize = 16_384;
+const EVENT_CAPACITY: usize = MAX_BLOCK_NOTES * 4 + 1;
+const SEED: u32 = 0x9E37_79B9;
+type SidechainResolver<'audio, 'callback> =
+    dyn FnMut(&[(usize, usize)]) -> Option<Sidechain<'audio>> + 'callback;
+
+enum Source {
+    Instrument(Instrument),
+    Drum(Box<InstrumentRack>),
+}
+
+struct Pad {
+    trigger: u8,
+    group: i32,
+    tune: i32,
+    fall: f32,
+    gain: f32,
+    one_shot: bool,
+}
+
+struct Part {
+    pre: Vec<Frame>,
+    post: Vec<Frame>,
+}
+
+struct Branch {
+    source: Option<Source>,
+    effects: Vec<AudioChild>,
+    midi: Option<MidiChain>,
+    active: bool,
+    key: [i32; 2],
+    velocity: [i32; 2],
+    gains: [f32; 2],
+    pad: Option<Pad>,
+    part: Option<Part>,
+}
+
+pub struct InstrumentRack {
+    branches: Vec<Branch>,
+    scratch: Vec<Frame>,
+    pad_groups: [u128; 128],
+    volume: f32,
+    rate: u32,
+    drum_time: Option<DrumTime>,
+    mono: Option<Mono>,
+    timed_events: Vec<MidiEvent>,
+    mono_events: Vec<MidiEvent>,
+    drum_events: Vec<MidiEvent>,
+    routed: Vec<MidiEvent>,
+    played: Vec<MidiEvent>,
+    part_frames: usize,
+    latent: usize,
+    tail: u64,
+}
+
+struct DrumTime {
+    swing: f32,
+    humanize: f32,
+    rng: u32,
+}
+
+struct Mono {
+    pressed: Vec<MidiEvent>,
+    glide: u64,
+    remaining: u64,
+    bend: f32,
+}
+
+impl InstrumentRack {
+    pub fn prepare(
+        doc: &ProjectDocument,
+        state: &RackState,
+        sample_rate: u32,
+        max_block: usize,
+        tempo: &TempoMap,
+    ) -> Result<Self, RackError> {
+        let mut state = state.clone();
+        state.apply_initial_macros()?;
+        Self::prepare_applied(doc, &state, sample_rate, max_block, tempo, 0)
+    }
+
+    fn prepare_applied(
+        doc: &ProjectDocument,
+        state: &RackState,
+        sample_rate: u32,
+        max_block: usize,
+        tempo: &TempoMap,
+        depth: usize,
+    ) -> Result<Self, RackError> {
+        if !matches!(state.kind, RackKind::Instrument | RackKind::Drum)
+            || sample_rate == 0
+            || max_block == 0
+            || depth > 1
+            || state.chains.len() > 128
+            || ![state.volume, state.glide, state.swing, state.humanize]
+                .into_iter()
+                .all(f32::is_finite)
+        {
+            return Err(RackError::Invalid("instrument rack render configuration"));
+        }
+        let drum = state.kind == RackKind::Drum;
+        let max_block = max_block.min(MAX_BLOCK);
+        let spec = PrepareSpec {
+            sample_rate,
+            max_block,
+        };
+        let solo = state.chains.iter().any(|chain| chain.solo);
+        let mut branches = Vec::with_capacity(state.chains.len());
+        let mut pad_groups = [0; 128];
+        let mut tail = 0;
+        let mut latent = 0;
+        for (index, chain) in state.chains.iter().enumerate() {
+            if ![chain.gain, chain.pan, chain.decay]
+                .into_iter()
+                .all(f32::is_finite)
+                || !(-1..=127).contains(&chain.trigger)
+            {
+                return Err(RackError::Invalid("rack chain render controls"));
+            }
+            let source = prepare_source(doc, chain, spec, tempo, depth)?;
+            let one_shot =
+                matches!(&source, Some(Source::Instrument(leaf)) if leaf.plays_one_shot());
+            let pad = if drum && chain.trigger >= 0 {
+                if source.is_some() {
+                    pad_groups[chain.trigger as usize] |= 1_u128 << index;
+                }
+                let decay = f64::from(chain.decay.clamp(0.0, 1.0));
+                let fall = if decay >= 0.999 {
+                    1.0
+                } else {
+                    (-1.0 / (0.020 * 100_f64.powf(decay) * f64::from(sample_rate))).exp() as f32
+                };
+                Some(Pad {
+                    trigger: chain.trigger as u8,
+                    group: chain.choke_group,
+                    tune: chain.tune.clamp(-48, 48),
+                    fall,
+                    gain: 0.0,
+                    one_shot,
+                })
+            } else {
+                None
+            };
+            let midi = if chain.midi.is_empty() {
+                None
+            } else {
+                if drum || index >= 16 {
+                    return Err(RackError::Unsupported(
+                        "MIDI device placement in instrument rack",
+                    ));
+                }
+                Some(prepare_chain(chain, sample_rate, tempo)?)
+            };
+            let effects = chain
+                .effects
+                .iter()
+                .map(|child| AudioChild::prepare(child, spec))
+                .collect::<Result<Vec<_>, _>>()?;
+            let pan = chain.pan.clamp(-1.0, 1.0);
+            let gain = chain.gain.clamp(0.0, 4.0);
+            let source_tail = match &source {
+                Some(Source::Instrument(leaf)) => leaf.tail_frames(),
+                Some(Source::Drum(nested)) => nested.tail_frames(),
+                None => 0,
+            };
+            let source_latency = match &source {
+                Some(Source::Drum(nested)) => nested.latency_frames(),
+                _ => 0,
+            };
+            let insert_tail = effects
+                .iter()
+                .fold(source_tail, |sum, effect| sum.saturating_add(effect.tail()));
+            latent = latent.max(effects.iter().fold(source_latency, |latency, effect| {
+                latency.saturating_add(effect.latency())
+            }));
+            tail = tail.max(insert_tail);
+            branches.push(Branch {
+                source,
+                effects,
+                midi,
+                active: !chain.mute && (!solo || chain.solo),
+                key: chain.key,
+                velocity: chain.velocity,
+                gains: [gain * (1.0 - pan.max(0.0)), gain * (1.0 + pan.min(0.0))],
+                pad,
+                part: None,
+            });
+        }
+        Ok(Self {
+            branches,
+            scratch: vec![[0.0; 2]; max_block],
+            pad_groups,
+            volume: state.volume.clamp(0.0, 4.0),
+            rate: sample_rate,
+            drum_time: drum.then_some(DrumTime {
+                swing: state.swing.clamp(0.0, 1.0),
+                humanize: state.humanize.clamp(0.0, 1.0),
+                rng: SEED,
+            }),
+            mono: (state.mono && !drum).then(|| Mono {
+                pressed: Vec::with_capacity(128),
+                glide: (f64::from(state.glide.clamp(0.0, 1.0)) * 0.5 * f64::from(sample_rate))
+                    .round() as u64,
+                remaining: 0,
+                bend: 0.0,
+            }),
+            timed_events: Vec::with_capacity(EVENT_CAPACITY),
+            mono_events: Vec::with_capacity(EVENT_CAPACITY),
+            drum_events: Vec::with_capacity(EVENT_CAPACITY),
+            routed: Vec::with_capacity(EVENT_CAPACITY),
+            played: Vec::with_capacity(EVENT_CAPACITY),
+            part_frames: 0,
+            latent,
+            tail,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(mono) = &mut self.mono {
+            mono.pressed.clear();
+            mono.remaining = 0;
+        }
+        if let Some(drum) = &mut self.drum_time {
+            drum.rng = SEED;
+        }
+        self.part_frames = 0;
+        for branch in &mut self.branches {
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.reset(),
+                Some(Source::Drum(nested)) => nested.reset(),
+                None => {}
+            }
+            if let Some(pad) = &mut branch.pad {
+                pad.gain = 0.0;
+            }
+            if let Some(midi) = &mut branch.midi {
+                midi.reset();
+            }
+            for effect in &mut branch.effects {
+                effect.reset();
+            }
+        }
+    }
+
+    pub fn tail_frames(&self) -> u64 {
+        // Include delayed MIDI generated within an instrument chain after the last input note.
+        self.tail
+            .saturating_add(self.midi_tail_frames(0.0).unwrap_or(0))
+    }
+
+    pub fn midi_tail_frames(&self, max_note_beats: f64) -> Option<u64> {
+        let mut tail = 0;
+        for branch in &self.branches {
+            if let Some(midi) = &branch.midi {
+                tail = tail.max(midi.tail_frames(max_note_beats)?);
+            }
+        }
+        Some(tail)
+    }
+
+    pub fn latency_frames(&self) -> usize {
+        self.latent
+    }
+
+    /// Allocates a track's pre-insert and post-chain buffers for a requested pad or chain.
+    pub fn enable_part_tap(&mut self, chain: usize) -> Result<(), RackError> {
+        let branch = self
+            .branches
+            .get_mut(chain)
+            .ok_or(RackError::Invalid("rack tap chain"))?;
+        branch.part.get_or_insert_with(|| Part {
+            pre: vec![[0.0; 2]; self.scratch.len()],
+            post: vec![[0.0; 2]; self.scratch.len()],
+        });
+        Ok(())
+    }
+
+    pub fn part_output(&self, chain: usize, pre: bool) -> Option<&[Frame]> {
+        let part = self.branches.get(chain)?.part.as_ref()?;
+        Some(&(if pre { &part.pre } else { &part.post })[..self.part_frames])
+    }
+
+    pub fn process(
+        &mut self,
+        output: &mut [Frame],
+        events: &[MidiEvent],
+        context: ProcessContext<'_>,
+    ) {
+        self.process_with_sidechains(output, events, context, |_| None);
+    }
+
+    /// The resolver supplies independently routed insert keys indexed by chain and slot.
+    pub fn process_with_sidechains<'a>(
+        &mut self,
+        output: &mut [Frame],
+        events: &[MidiEvent],
+        context: ProcessContext<'a>,
+        mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+    ) {
+        let cap = self.scratch.len();
+        if output.len() <= cap {
+            self.block(output, events, context, &mut sidechain);
+            return;
+        }
+        let mut remaining = events;
+        let mut offset = 0;
+        let frames = output.len();
+        for chunk in output.chunks_mut(cap) {
+            let end = offset + chunk.len();
+            self.timed_events.clear();
+            let count = remaining.partition_point(|event| {
+                let frame = event.frame_offset as usize;
+                frame < end || (end == frames && frame == end)
+            });
+            self.timed_events
+                .extend(
+                    remaining[..count]
+                        .iter()
+                        .take(EVENT_CAPACITY)
+                        .map(|event| MidiEvent {
+                            frame_offset: event.frame_offset.saturating_sub(offset as u32),
+                            ..*event
+                        }),
+                );
+            let mut staged = std::mem::take(&mut self.timed_events);
+            let start = context.start_frame.saturating_add(offset as u64);
+            let sub = ProcessContext {
+                start_frame: start,
+                beat: context.beat + offset as f64 * context.bpm / (60.0 * f64::from(self.rate)),
+                ..context
+            };
+            self.block(chunk, &staged, sub, &mut |path| {
+                sidechain(path).and_then(|source| {
+                    Some(Sidechain {
+                        frames: source.frames.get(offset..end)?,
+                        ..source
+                    })
+                })
+            });
+            staged.clear();
+            self.timed_events = staged;
+            remaining = &remaining[count..];
+            offset = end;
+        }
+        self.part_frames = 0;
+    }
+
+    fn block<'a>(
+        &mut self,
+        output: &mut [Frame],
+        events: &[MidiEvent],
+        context: ProcessContext<'a>,
+        sidechain: &mut SidechainResolver<'a, '_>,
+    ) {
+        output.fill([0.0; 2]);
+        self.part_frames = output.len();
+        if output.is_empty() {
+            return;
+        }
+        let spb = f64::from(self.rate) * 60.0 / context.bpm;
+        let events = if let Some(drum) = &mut self.drum_time {
+            drum.events(
+                events,
+                &mut self.drum_events,
+                output.len(),
+                context.beat,
+                spb,
+            )
+        } else {
+            events
+        };
+        let plain_events = if let Some(mono) = &mut self.mono {
+            mono.events(events, &mut self.mono_events, output.len())
+        } else {
+            events
+        };
+        let scratch = &mut self.scratch[..output.len()];
+        let pads = &self.pad_groups;
+        let groups: [i32; 128] = std::array::from_fn(|index| {
+            self.branches
+                .get(index)
+                .and_then(|branch| branch.pad.as_ref())
+                .map_or(0, |pad| pad.group)
+        });
+        for (index, branch) in self.branches.iter_mut().enumerate() {
+            let Some(source) = &mut branch.source else {
+                continue;
+            };
+            self.routed.clear();
+            if let Some(pad) = &branch.pad {
+                route_pad(pad, pads, &groups, events, &mut self.routed);
+            } else if self.drum_time.is_none() {
+                let incoming = if branch.midi.is_some() {
+                    events
+                } else {
+                    plain_events
+                };
+                self.routed.extend(
+                    incoming
+                        .iter()
+                        .filter(|event| {
+                            note_on(event).is_none_or(|(pitch, velocity)| {
+                                contains(branch.key, pitch) && contains(branch.velocity, velocity)
+                            })
+                        })
+                        .take(EVENT_CAPACITY)
+                        .copied(),
+                );
+            }
+            let events = if let Some(midi) = &mut branch.midi {
+                self.played.clear();
+                midi.process(
+                    context.start_frame,
+                    output.len() as u32,
+                    &self.routed,
+                    |event| {
+                        if self.played.len() < EVENT_CAPACITY {
+                            self.played.push(event);
+                        }
+                    },
+                );
+                &self.played
+            } else {
+                &self.routed
+            };
+            match source {
+                Source::Instrument(leaf) => {
+                    leaf.set_transport(context.beat, spb, true);
+                    leaf.process(scratch, events);
+                }
+                Source::Drum(nested) => nested.process(scratch, events, context),
+            }
+            if let Some(part) = &mut branch.part {
+                part.pre[..scratch.len()].copy_from_slice(scratch);
+            }
+            if !branch.active && branch.part.is_none() && branch.pad.is_none() {
+                continue;
+            }
+            for (slot, effect) in branch.effects.iter_mut().enumerate() {
+                effect.process(
+                    scratch,
+                    ProcessContext {
+                        sidechain: sidechain(&[(index, slot)]),
+                        ..context
+                    },
+                );
+            }
+            if let Some(pad) = &mut branch.pad {
+                apply_decay(pad, events, scratch);
+            }
+            if let Some(part) = &mut branch.part {
+                for (out, input) in part.post.iter_mut().zip(scratch.iter()) {
+                    *out = [input[0] * branch.gains[0], input[1] * branch.gains[1]];
+                }
+            }
+            if branch.active {
+                let gains = branch.gains.map(|gain| gain * self.volume);
+                for (out, input) in output.iter_mut().zip(scratch.iter()) {
+                    out[0] += input[0] * gains[0];
+                    out[1] += input[1] * gains[1];
+                }
+            }
+        }
+    }
+}
+
+fn prepare_source(
+    doc: &ProjectDocument,
+    chain: &Chain,
+    spec: PrepareSpec,
+    tempo: &TempoMap,
+    depth: usize,
+) -> Result<Option<Source>, RackError> {
+    let Child {
+        kind,
+        plugin_id,
+        payload,
+        ..
+    } = &chain.instrument;
+    if *kind == -1 {
+        return if plugin_id.is_empty() {
+            Ok(None)
+        } else {
+            Err(RackError::Unsupported("hosted instrument in rack"))
+        };
+    }
+    if *kind == 4 {
+        if depth != 0 {
+            return Err(RackError::Invalid("rack nesting exceeds one level"));
+        }
+        let nested = payload
+            .rack()
+            .ok_or(RackError::Invalid("nested drum rack state"))?;
+        return Ok(Some(Source::Drum(Box::new(
+            InstrumentRack::prepare_applied(
+                doc,
+                nested,
+                spec.sample_rate,
+                spec.max_block,
+                tempo,
+                depth + 1,
+            )?,
+        ))));
+    }
+    let state = payload.bytes().filter(|bytes| !bytes.is_empty());
+    if *kind != 1 {
+        return Ok(Some(Source::Instrument(Instrument::prepare_with_state(
+            doc,
+            &json!({"kind": kind}),
+            state,
+            spec.sample_rate,
+        )?)));
+    }
+    let Some(sample) = chain
+        .sampler
+        .as_ref()
+        .filter(|sample| !sample.samples.is_empty())
+    else {
+        return Ok(None);
+    };
+    let sample_rate = sample.sample_rate.round();
+    if !(1.0..=f64::from(u32::MAX)).contains(&sample_rate) || !matches!(sample.channels, 1 | 2) {
+        return Err(RackError::Invalid("embedded sample format"));
+    }
+    let frames = sample
+        .samples
+        .chunks_exact(sample.channels as usize)
+        .map(|frame| [frame[0], *frame.get(1).unwrap_or(&frame[0])])
+        .collect();
+    let audio = Audio {
+        sample_rate: sample_rate as u32,
+        frames,
+    };
+    let root =
+        u8::try_from(sample.root).map_err(|_| RackError::Invalid("embedded sampler root note"))?;
+    Ok(Some(Source::Instrument(
+        Instrument::prepare_embedded_sampler(
+            audio,
+            root,
+            sample.loop_enabled,
+            state,
+            spec.sample_rate,
+        )?,
+    )))
+}
+
+fn contains([low, high]: [i32; 2], value: u8) -> bool {
+    (low..=high).contains(&i32::from(value))
+}
+
+fn note_on(event: &MidiEvent) -> Option<(u8, u8)> {
+    match event.kind {
+        MidiEventKind::NoteOn {
+            pitch, velocity, ..
+        } if pitch <= 127 && velocity != 0 => Some((pitch, velocity)),
+        _ => None,
+    }
+}
+
+fn route_pad(
+    pad: &Pad,
+    pads: &[u128; 128],
+    groups: &[i32; 128],
+    input: &[MidiEvent],
+    output: &mut Vec<MidiEvent>,
+) {
+    let mut last_hit = None;
+    for event in input.iter().take(EVENT_CAPACITY) {
+        let tuned = |pitch| (i32::from(pitch) + pad.tune).clamp(0, 127) as u8;
+        let kind = match event.kind {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            } if pitch == pad.trigger && velocity > 0 => {
+                last_hit = Some(event.frame_offset);
+                MidiEventKind::NoteOn {
+                    note_id,
+                    pitch: tuned(pitch),
+                    velocity,
+                }
+            }
+            MidiEventKind::NoteOn {
+                pitch, velocity, ..
+            } if velocity > 0 => {
+                let Some(mut candidates) = pads.get(pitch as usize).copied() else {
+                    continue;
+                };
+                let mut choked = false;
+                if pad.group > 0 && last_hit != Some(event.frame_offset) {
+                    while candidates != 0 {
+                        let index = candidates.trailing_zeros() as usize;
+                        candidates &= candidates - 1;
+                        if groups[index] == pad.group {
+                            choked = true;
+                            break;
+                        }
+                    }
+                }
+                if !choked {
+                    continue;
+                }
+                MidiEventKind::AllNotesOff
+            }
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity: 0,
+            } if pitch == pad.trigger && !pad.one_shot => MidiEventKind::NoteOff {
+                note_id,
+                pitch: tuned(pitch),
+                velocity: 0,
+            },
+            MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity,
+            } if pitch == pad.trigger && !pad.one_shot => MidiEventKind::NoteOff {
+                note_id,
+                pitch: tuned(pitch),
+                velocity,
+            },
+            MidiEventKind::AllNotesOff
+            | MidiEventKind::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => MidiEventKind::AllNotesOff,
+            _ => continue,
+        };
+        output.push(MidiEvent { kind, ..*event });
+    }
+}
+
+fn apply_decay(pad: &mut Pad, events: &[MidiEvent], output: &mut [Frame]) {
+    if pad.fall == 1.0 {
+        return;
+    }
+    let mut hits = events
+        .iter()
+        .filter(|event| note_on(event).is_some())
+        .peekable();
+    for (position, frame) in output.iter_mut().enumerate() {
+        while hits
+            .next_if(|event| event.frame_offset as usize == position)
+            .is_some()
+        {
+            pad.gain = 1.0;
+        }
+        frame[0] *= pad.gain;
+        frame[1] *= pad.gain;
+        pad.gain *= pad.fall;
+    }
+    if hits
+        .next_if(|event| event.frame_offset as usize == output.len())
+        .is_some()
+    {
+        pad.gain = 1.0;
+    }
+}
+
+impl DrumTime {
+    fn events<'a>(
+        &mut self,
+        input: &'a [MidiEvent],
+        output: &'a mut Vec<MidiEvent>,
+        frames: usize,
+        beat: f64,
+        spb: f64,
+    ) -> &'a [MidiEvent] {
+        if (self.swing == 0.0 && self.humanize == 0.0) || !spb.is_finite() || spb <= 0.0 {
+            return input;
+        }
+        output.clear();
+        let step_frames = spb * 0.25;
+        let mut jitter = 0.0;
+        let mut last = None;
+        for event in input.iter().take(MAX_BLOCK_NOTES) {
+            let mut event = *event;
+            if note_on(&event).is_some() {
+                let step =
+                    (beat * 4.0 + f64::from(event.frame_offset) / step_frames).round() as i64;
+                let swing = if step & 1 != 0 {
+                    f64::from(self.swing) * step_frames * 0.6
+                } else {
+                    0.0
+                };
+                if self.humanize > 0.0 && last != Some(event.frame_offset) {
+                    last = Some(event.frame_offset);
+                    self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    jitter = f64::from((self.rng >> 9) & 0xffff) / 65535.0
+                        * f64::from(self.humanize)
+                        * step_frames
+                        * 0.35;
+                }
+                event.frame_offset = event
+                    .frame_offset
+                    .saturating_add((swing + jitter).round() as u32)
+                    .min(frames.saturating_sub(1) as u32);
+            }
+            output.push(event);
+        }
+        output.sort_unstable_by_key(|event| {
+            (
+                event.frame_offset,
+                event_priority(event),
+                note_identity(event),
+            )
+        });
+        output
+    }
+}
+
+impl Mono {
+    fn events<'a>(
+        &mut self,
+        input: &[MidiEvent],
+        output: &'a mut Vec<MidiEvent>,
+        frames: usize,
+    ) -> &'a [MidiEvent] {
+        output.clear();
+        let mut cursor = 0;
+        for event in input.iter().take(MAX_BLOCK_NOTES) {
+            if event.frame_offset > frames as u32 {
+                break;
+            }
+            self.advance(cursor, event.frame_offset, output);
+            cursor = event.frame_offset;
+            let held = self.pressed.last().copied();
+            match event.kind {
+                MidiEventKind::NoteOn {
+                    pitch, velocity, ..
+                } if velocity != 0 && pitch <= 127 => {
+                    if let Some(index) = self
+                        .pressed
+                        .iter()
+                        .position(|other| note_pitch(other) == pitch)
+                    {
+                        self.pressed.remove(index);
+                    }
+                    if let Some(previous) = held {
+                        output.push(key_off(previous, cursor, 0));
+                    }
+                    self.pressed.push(*event);
+                    self.start(
+                        *event,
+                        held.map(|previous| note_pitch(&previous)),
+                        cursor,
+                        output,
+                    );
+                }
+                MidiEventKind::NoteOn {
+                    pitch, velocity: 0, ..
+                }
+                | MidiEventKind::NoteOff { pitch, .. } => {
+                    let Some(index) = self.pressed.iter().position(|other| {
+                        note_pitch(other) == pitch && note_identity(other) == note_identity(event)
+                    }) else {
+                        continue;
+                    };
+                    let was_sounding = index + 1 == self.pressed.len();
+                    let released = self.pressed.remove(index);
+                    if was_sounding {
+                        let velocity = match event.kind {
+                            MidiEventKind::NoteOff { velocity, .. } => velocity,
+                            _ => 0,
+                        };
+                        output.push(key_off(released, cursor, velocity));
+                        self.remaining = 0;
+                        if let Some(back) = self.pressed.last().copied() {
+                            self.start(back, Some(pitch), cursor, output);
+                        }
+                    }
+                }
+                MidiEventKind::AllNotesOff
+                | MidiEventKind::ControlChange {
+                    controller: 120 | 123,
+                    ..
+                } => {
+                    self.pressed.clear();
+                    self.remaining = 0;
+                    output.push(*event);
+                }
+                _ => output.push(*event),
+            }
+        }
+        self.advance(cursor, frames as u32, output);
+        output
+    }
+
+    fn start(
+        &mut self,
+        note: MidiEvent,
+        previous: Option<u8>,
+        frame: u32,
+        output: &mut Vec<MidiEvent>,
+    ) {
+        output.push(MidiEvent {
+            frame_offset: frame,
+            ..note
+        });
+        self.bend = previous.map_or(0.0, |pitch| f32::from(pitch) - f32::from(note_pitch(&note)));
+        self.remaining = if self.bend == 0.0 { 0 } else { self.glide };
+        if self.remaining > 0 {
+            output.push(pitch_bend(note, frame, self.bend));
+        }
+    }
+
+    fn advance(&mut self, from: u32, to: u32, output: &mut Vec<MidiEvent>) {
+        if from >= to || self.remaining == 0 {
+            return;
+        }
+        self.remaining = self.remaining.saturating_sub(u64::from(to - from));
+        if let Some(&sounding) = self.pressed.last() {
+            output.push(pitch_bend(
+                sounding,
+                from,
+                self.bend * (self.remaining as f32 / self.glide as f32),
+            ));
+        }
+    }
+}
+
+fn event_priority(event: &MidiEvent) -> u8 {
+    match event.kind {
+        MidiEventKind::AllNotesOff => 0,
+        MidiEventKind::NoteOff { .. } | MidiEventKind::NoteOn { velocity: 0, .. } => 1,
+        MidiEventKind::NoteOn { .. } => 3,
+        _ => 2,
+    }
+}
+
+fn note_identity(event: &MidiEvent) -> u64 {
+    match event.kind {
+        MidiEventKind::NoteOff { note_id, .. }
+        | MidiEventKind::NoteOn { note_id, .. }
+        | MidiEventKind::Expression { note_id, .. } => note_id,
+        _ => 0,
+    }
+}
+
+fn note_pitch(event: &MidiEvent) -> u8 {
+    match event.kind {
+        MidiEventKind::NoteOn { pitch, .. } | MidiEventKind::NoteOff { pitch, .. } => pitch,
+        _ => unreachable!("held entries are note events"),
+    }
+}
+
+fn key_off(event: MidiEvent, frame_offset: u32, velocity: u8) -> MidiEvent {
+    MidiEvent {
+        frame_offset,
+        kind: MidiEventKind::NoteOff {
+            note_id: note_identity(&event),
+            pitch: note_pitch(&event),
+            velocity,
+        },
+        ..event
+    }
+}
+
+fn pitch_bend(event: MidiEvent, frame_offset: u32, value: f32) -> MidiEvent {
+    MidiEvent {
+        frame_offset,
+        kind: MidiEventKind::Expression {
+            note_id: note_identity(&event),
+            pitch: note_pitch(&event),
+            dimension: ExpressionDimension::Pitch,
+            value,
+        },
+        ..event
+    }
+}

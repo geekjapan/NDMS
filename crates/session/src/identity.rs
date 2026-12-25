@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ClipKind;
+use crate::{ClipKind, DeviceKind};
 
 pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -29,6 +29,7 @@ macro_rules! identity {
 identity!(TrackId);
 identity!(ClipId);
 identity!(NoteId);
+identity!(DeviceId);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Identities(pub Vec<TrackIdentity>);
@@ -38,6 +39,9 @@ pub(crate) struct TrackIdentity {
     pub id: TrackId,
     pub midi: Vec<ClipIdentity>,
     pub audio: Vec<ClipIdentity>,
+    pub audio_devices: Vec<DeviceId>,
+    pub midi_devices: Vec<DeviceId>,
+    pub instrument: Option<DeviceId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,7 +57,29 @@ pub(crate) struct ClipPosition {
     pub index: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DevicePosition {
+    pub track: usize,
+    pub kind: DeviceKind,
+    pub index: usize,
+}
+
 impl Identities {
+    pub fn device_position(&self, id: DeviceId) -> Option<DevicePosition> {
+        for (track, identity) in self.0.iter().enumerate() {
+            for kind in [DeviceKind::Audio, DeviceKind::Midi, DeviceKind::Instrument] {
+                if let Some(index) = identity
+                    .devices(kind)
+                    .iter()
+                    .position(|device| *device == id)
+                {
+                    return Some(DevicePosition { track, kind, index });
+                }
+            }
+        }
+        None
+    }
+
     pub fn new(manifest: &Value) -> Self {
         Self(
             items(&manifest["tracks"])
@@ -106,9 +132,37 @@ impl Identities {
 }
 
 impl TrackIdentity {
+    pub fn devices(&self, kind: DeviceKind) -> &[DeviceId] {
+        match kind {
+            DeviceKind::Audio => &self.audio_devices,
+            DeviceKind::Midi => &self.midi_devices,
+            DeviceKind::Instrument => self.instrument.as_slice(),
+        }
+    }
+
+    pub fn device_chain_mut(&mut self, kind: DeviceKind) -> &mut Vec<DeviceId> {
+        match kind {
+            DeviceKind::Audio => &mut self.audio_devices,
+            DeviceKind::Midi => &mut self.midi_devices,
+            DeviceKind::Instrument => unreachable!("instrument has a single slot"),
+        }
+    }
+
     pub fn from_track(track: &Value) -> Self {
         Self {
             id: TrackId::new(),
+            audio_devices: items(&track["devices"])
+                .iter()
+                .map(|_| DeviceId::new())
+                .collect(),
+            midi_devices: items(&track["midiEffects"])
+                .iter()
+                .map(|_| DeviceId::new())
+                .collect(),
+            instrument: ((track["instrument"].is_object()
+                || track["instrument"].is_null() && track["type"].as_u64() == Some(1))
+                && track["instrument"]["kind"].as_i64() != Some(-2))
+            .then(DeviceId::new),
             midi: items(&track["midiClips"])
                 .iter()
                 .map(ClipIdentity::from_clip)

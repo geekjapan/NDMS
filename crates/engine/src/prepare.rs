@@ -2,98 +2,70 @@
 // Nota project field semantics adapted from ProjectModel and AudioClipState.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc};
 
+use crate::effects::Effects;
+use ndms_clip::{Clip, ClipError, ClipTempo};
+use ndms_instruments::Instrument;
 use ndms_media::Audio;
+use ndms_midi::MidiTimeline;
+use ndms_midi_effects::MidiChain;
+use ndms_mixer::Mixer;
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{Clip, Pan, PanLaw, RenderError, Renderer, Track};
+use crate::{
+    MIX_FRAMES, RenderError, Renderer, TrackSource,
+    instrument::{MidiRender, PlayedInstrument, SessionClip},
+};
 
-pub(crate) fn renderer(doc: &ProjectDocument, sample_rate: u32) -> Result<Renderer, RenderError> {
+pub(crate) fn renderer(
+    doc: &ProjectDocument,
+    sample_rate: u32,
+    mut frozen: Option<(usize, Arc<Audio>)>,
+) -> Result<Renderer, RenderError> {
     if sample_rate == 0 {
         return Err(RenderError::InvalidSampleRate);
     }
     let manifest = doc.manifest();
     let transport = &manifest["transport"];
-    let master = &manifest["master"];
     reject(
         "Transport",
-        [
-            (setting(transport, "loopOn", false)?, "arrangement looping"),
-            (setting(transport, "metronomeOn", false)?, "metronome"),
-        ],
+        [(setting(transport, "metronomeOn", false)?, "metronome")],
     )?;
-    reject_devices(master, "Master")?;
-    reject(
-        "Master",
-        [
-            (
-                !list(manifest, "masterVolumeAutomation")?.is_empty(),
-                "master volume automation",
-            ),
-            (!list(master, "cvLinks")?.is_empty(), "CV modulation"),
-            (has_automation(master, true)?, "automation"),
-        ],
-    )?;
-    let law = match manifest["mixer"]["panLaw"].as_str() {
-        Some("balance") => PanLaw::Balance,
-        Some("stereo") => PanLaw::Stereo,
-        None if manifest["mixer"]["panLaw"].is_null() => PanLaw::Balance,
-        _ => {
-            return Err(unsupported(
-                "Mixer",
-                format!("pan law {}", manifest["mixer"]["panLaw"]),
-            ));
-        }
-    };
     let tempo = TempoMap::from_manifest(manifest)?;
-    let master_pan = Pan::master(number(master, "pan", 0.0)?, law);
-    let master_gain = number(transport, "masterVolume", 1.0)?;
-
+    let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
-    let any_solo = tracks
-        .iter()
-        .any(|track| track["solo"].as_bool() == Some(true));
+    let mixer_doc = frozen
+        .as_ref()
+        .map(|(track, _)| without_frozen_inserts(doc, *track))
+        .transpose()?;
+
     let mut audio_by_path = HashMap::new();
-    let mut prepared = Vec::new();
+    let mut clip_tempo = None;
+    let mut prepared = Vec::with_capacity(tracks.len());
     let mut duration = 0;
+    let mut has_instruments = false;
+    let mut has_midi_effects = false;
 
     for (index, track) in tracks.iter().enumerate() {
         let location = match track["name"].as_str() {
             Some(name) if !name.is_empty() => format!("Track {} ({name})", index + 1),
             _ => format!("Track {}", index + 1),
         };
-        let track_type = setting(track, "type", 0)?;
-        if track_type != 0 {
-            let name = match track_type {
-                1 => "instrument track",
-                2 => "return track",
-                3 => "group track",
-                _ => "unknown track type",
-            };
-            return Err(unsupported(&location, format!("{name} ({track_type})")));
+        let track_type = setting::<i32>(track, "type", 0)?;
+        if frozen.as_ref().is_some_and(|(track, _)| *track == index) {
+            let (_, audio) = frozen.take().expect("selected frozen track");
+            let audio = frozen_audio(audio, sample_rate)?;
+            duration = duration.max(audio.frames.len() as u64);
+            prepared.push(TrackSource::Frozen(audio));
+            continue;
         }
-        reject_devices(track, &location)?;
         reject(
             &location,
             [
-                (setting(track, "groupId", -1)? != -1, "group routing"),
-                (
-                    !matches!(
-                        setting::<Option<i32>>(track, "mainOutput", None)?,
-                        None | Some(-2)
-                    ),
-                    "custom main routing",
-                ),
-                (
-                    setting::<Vec<f32>>(track, "sends", Vec::new())?
-                        .iter()
-                        .any(|&send| send != 0.0),
-                    "send routing",
-                ),
                 (setting(track, "monitor", false)?, "live input monitoring"),
                 (
                     track["frozenState"]
@@ -101,93 +73,397 @@ pub(crate) fn renderer(doc: &ProjectDocument, sample_rate: u32) -> Result<Render
                         .is_some_and(|state| !state.is_empty()),
                     "frozen audio",
                 ),
-                (!list(track, "cvLinks")?.is_empty(), "CV modulation"),
-                (has_automation(track, false)?, "automation"),
+                (
+                    setting(track, "midiFrom", -1)? >= 0
+                        || !list(track, "midiFromTracks")?.is_empty(),
+                    "internal MIDI routing",
+                ),
+                (
+                    !list(track, "nestedCcRoutes")?.is_empty(),
+                    "nested MIDI CC routing",
+                ),
+            ],
+        )?;
+        if track_type == 1 {
+            if !list(track, "audioClips")?.is_empty() {
+                return Err(unsupported(
+                    &location,
+                    "arrangement audio on an instrument track",
+                ));
+            }
+            let instrument = Instrument::prepare(doc, track, sample_rate).map_err(|source| {
+                RenderError::Instrument {
+                    location: location.clone(),
+                    source,
+                }
+            })?;
+            let chain = MidiChain::prepare(track, sample_rate, &tempo)
+                .map_err(|source| RenderError::MidiEffects { location, source })?;
+            has_instruments = true;
+            has_midi_effects |= !chain.is_empty();
+            let dynamic_sampler_clock =
+                tempo.has_tempo_lane() && track["instrument"]["kind"].as_i64() == Some(1);
+            prepared.push(TrackSource::Instrument(Box::new(PlayedInstrument {
+                instrument,
+                chain,
+                dynamic_sampler_clock,
+            })));
+            continue;
+        }
+        reject(
+            &location,
+            [
+                (
+                    !list(track, "midiClips")?.is_empty(),
+                    "MIDI clips on a non-instrument track",
+                ),
                 (
                     list(track, "midiEffects")?
                         .iter()
                         .any(|effect| effect["bypassed"].as_bool() != Some(true)),
-                    "MIDI effects",
-                ),
-                (
-                    list(track, "midiClips")?
-                        .iter()
-                        .any(|clip| clip["active"].as_bool() != Some(false)),
-                    "MIDI clips",
+                    "MIDI effects on a non-instrument track",
                 ),
             ],
         )?;
-        let volume = number(track, "volume", 1.0)?;
-        let pan = Pan::track(number(track, "pan", 0.0)?, volume, law);
-        let solo = setting(track, "solo", false)?;
-        let mute = setting(track, "mute", false)?;
-        let audible = (solo || (!any_solo && !mute)) && volume != 0.0;
         let mut clips = Vec::new();
-        for (clip_index, clip) in list(track, "audioClips")?.iter().enumerate() {
+        let authored_clips = list(track, "audioClips")?;
+        let groups = take_groups(track)?;
+        if !authored_clips.is_empty() && clip_tempo.is_none() {
+            clip_tempo =
+                Some(ClipTempo::prepare(&tempo).map_err(|error| clip_error("Transport", error))?);
+        }
+        for (clip_index, clip) in authored_clips.iter().enumerate() {
             let location = format!("{location}, audio clip {}", clip_index + 1);
             let active = setting(clip, "active", true)?;
-            let prepared = prepare_clip(
+            let mut prepared = prepare_clip(
                 doc,
                 clip,
                 sample_rate,
-                &tempo,
+                clip_tempo.as_ref().expect("audio clip clock was prepared"),
                 &location,
                 active,
                 &mut audio_by_path,
             )?;
-            duration = duration.max(prepared.range.end);
-            if active && audible && !prepared.range.is_empty() {
-                clips.push(prepared);
+            duration = duration.max(prepared.end_frame());
+            if active {
+                let joined = setting::<u8>(clip, "joinedEdges", 0)?;
+                prepared.set_joined_edges(0);
+                let group = clip["takeId"]
+                    .as_i64()
+                    .and_then(|id| groups.get(&id).copied());
+                clips.push(JoinedClip {
+                    clip: prepared,
+                    group,
+                    joined,
+                    effective: 0,
+                });
             }
         }
-        if !clips.is_empty() {
-            prepared.push(Track { clips, pan });
+        if track_type == 0 {
+            prepared.push(TrackSource::Clips(settle_joins(clips)));
+        } else if clips.is_empty() {
+            prepared.push(TrackSource::Silent);
+        } else {
+            return Err(unsupported(&location, "audio clips on a group or return"));
         }
+    }
+    if loop_window.is_some() && has_midi_effects {
+        return Err(unsupported(
+            "Transport",
+            "arrangement looping with MIDI effects",
+        ));
+    }
+    let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
+    let effects = Effects::prepare(routed_doc, &tempo, sample_rate, MIX_FRAMES)?;
+    let has_audio_slots = list(routed_doc.manifest(), "tracks")?.iter().any(|track| {
+        track["sessionSlots"]
+            .as_array()
+            .is_some_and(|slots| slots.iter().any(|slot| !slot["audio"].is_null()))
+    });
+    let allow_audio_session = has_audio_slots && !tempo.has_tempo_lane() && loop_window.is_none();
+    let scene_tempo = !tempo.has_tempo_lane()
+        && list(&manifest["session"], "scenes")?
+            .iter()
+            .any(|scene| scene["tempo"].as_f64().is_some_and(|tempo| tempo > 0.0));
+    let audio_clock = prepared.iter().any(|source| match source {
+        TrackSource::Clips(clips) => !clips.is_empty(),
+        TrackSource::Frozen(_) => true,
+        _ => false,
+    });
+    let mix_clock = tracks
+        .iter()
+        .chain(std::iter::once(&manifest["master"]))
+        .any(|owner| {
+            owner["automation"].as_array().is_some_and(|lanes| {
+                lanes.iter().any(|lane| {
+                    matches!(lane["target"].as_i64(), None | Some(0..=5))
+                        && lane["points"]
+                            .as_array()
+                            .is_some_and(|points| !points.is_empty())
+                })
+            })
+        })
+        || !list(manifest, "masterVolumeAutomation")?.is_empty();
+    let scene_meter = list(&manifest["session"], "scenes")?.iter().any(|scene| {
+        scene["sigNum"].as_i64().is_some_and(|value| value > 0)
+            && scene["sigDen"].as_i64().is_some_and(|value| value > 0)
+    });
+    let session_clock_conflict = scene_meter
+        || scene_tempo
+            && (audio_clock
+                || mix_clock
+                || has_midi_effects
+                || has_audio_slots
+                || !effects.is_empty());
+    let mut session_audio = None;
+    let midi = if has_instruments || allow_audio_session {
+        let timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
+        if allow_audio_session {
+            let clock = ClipTempo::prepare(&tempo).map_err(|error| clip_error("Session", error))?;
+            let mut by_track: Vec<Vec<SessionClip>> =
+                (0..tracks.len()).map(|_| Vec::new()).collect();
+            for slot in timeline.audio_slots() {
+                let parent = &routed_doc.manifest()["tracks"][slot.track]["sessionSlots"]
+                    [slot.manifest_slot_index];
+                let mut manifest = parent["audio"].clone();
+                let object = manifest.as_object_mut().ok_or_else(|| {
+                    RenderError::InvalidSetting("invalid Session audio clip".into())
+                })?;
+                object.insert("startBeat".into(), Value::from(0.0));
+                let location = format!("Track {}, Session slot {}", slot.track + 1, slot.scene + 1);
+                let active = setting(&manifest, "active", true)?;
+                let clip = prepare_clip(
+                    doc,
+                    &manifest,
+                    sample_rate,
+                    &clock,
+                    &location,
+                    active,
+                    &mut audio_by_path,
+                )?;
+                by_track[slot.track].push(SessionClip {
+                    scene: slot.scene,
+                    clip,
+                });
+            }
+            for slots in &mut by_track {
+                slots.sort_unstable_by_key(|slot| slot.scene);
+            }
+            session_audio = Some(by_track);
+        }
+        let timeline_end = timeline.duration_frames();
+        let max_note_beats = tempo.frame_to_beat(timeline_end, sample_rate);
+        let mut tail = 0;
+        for track in &prepared {
+            if let TrackSource::Instrument(source) = track {
+                let midi_tail = source
+                    .chain
+                    .tail_frames(max_note_beats)
+                    .ok_or_else(|| unsupported("Instrument", "unbounded MIDI effect tail"))?;
+                tail = tail.max(
+                    midi_tail
+                        .checked_add(source.instrument.tail_frames())
+                        .ok_or_else(|| {
+                            RenderError::InvalidSetting(
+                                "instrument tail exceeds the timeline".into(),
+                            )
+                        })?,
+                );
+            }
+        }
+        if timeline_end > 0 {
+            duration = duration.max(timeline_end.checked_add(tail).ok_or_else(|| {
+                RenderError::InvalidSetting("instrument duration exceeds the timeline".into())
+            })?);
+        }
+        Some(MidiRender::new(
+            timeline,
+            has_midi_effects,
+            allow_audio_session,
+        )?)
+    } else {
+        None
+    };
+    let mixer = Mixer::prepare_inserts(routed_doc, &tempo, sample_rate, MIX_FRAMES, |id| {
+        effects.latency(id)
+    })?;
+    if duration > 0 {
+        duration = duration
+            .checked_add(mixer.main_latency() as u64)
+            .and_then(|frames| frames.checked_add(effects.tail_frames()))
+            .ok_or_else(|| {
+                RenderError::InvalidSetting("insert tail exceeds the timeline".into())
+            })?;
     }
     Ok(Renderer {
         sample_rate,
         position: 0,
         duration,
         tracks: prepared,
-        master_pan,
-        master_gain,
+        mixer,
+        effects,
+        tempo,
+        midi,
+        faulted: false,
+        loop_armed: loop_window.is_some(),
+        loop_window,
+        arrangement_running: true,
+        session_audio,
+        blocked_audio_session: has_audio_slots && !allow_audio_session,
+        session_clock_conflict,
     })
+}
+
+fn loop_window(
+    transport: &Value,
+    tempo: &TempoMap,
+    rate: u32,
+) -> Result<Option<Range<u64>>, RenderError> {
+    if !setting(transport, "loopOn", false)? {
+        return Ok(None);
+    }
+    let start = setting::<f64>(transport, "loopStart", f64::NAN)?;
+    let end = setting::<f64>(transport, "loopEnd", f64::NAN)?;
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+        return Err(RenderError::Tempo(ndms_transport::TimeError::Loop));
+    }
+    let start = tempo.beat_to_frame(start, rate);
+    let end = tempo.beat_to_frame(end, rate);
+    if end <= start || end >= 1_u64 << 53 {
+        return Err(RenderError::Tempo(ndms_transport::TimeError::Loop));
+    }
+    Ok(Some(start..end))
+}
+
+fn without_frozen_inserts(
+    doc: &ProjectDocument,
+    index: usize,
+) -> Result<ProjectDocument, RenderError> {
+    let mut manifest = doc.manifest().clone();
+    let track = manifest
+        .get_mut("tracks")
+        .and_then(Value::as_array_mut)
+        .and_then(|tracks| tracks.get_mut(index))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| RenderError::InvalidSetting("invalid frozen track index".into()))?;
+    if !matches!(
+        track.get("type").and_then(Value::as_i64).unwrap_or(0),
+        0 | 1
+    ) {
+        return Err(unsupported("Frozen track", "group or return"));
+    }
+    if let Some(Value::Array(devices)) = track.get_mut("devices") {
+        for device in devices {
+            let device = device
+                .as_object_mut()
+                .ok_or_else(|| RenderError::InvalidSetting("invalid frozen device".into()))?;
+            device.insert("bypassed".into(), Value::Bool(true));
+        }
+    }
+    track.remove("instrument");
+    track.remove("midiClips");
+    track.remove("midiEffects");
+    track.remove("sessionSlots");
+    track.remove("nestedSidechains");
+    track.remove("nestedCcRoutes");
+    if let Some(Value::Array(lanes)) = track.get_mut("automation") {
+        lanes.retain(|lane| !matches!(lane["target"].as_i64(), Some(2 | 3 | 4 | 7)));
+    }
+    doc.with_manifest(manifest)
+        .map_err(|error| RenderError::InvalidSetting(error.to_string()))
+}
+
+fn frozen_audio(audio: Arc<Audio>, rate: u32) -> Result<Arc<Audio>, RenderError> {
+    if audio.sample_rate != rate {
+        return audio
+            .resample(rate)
+            .map(Arc::new)
+            .map_err(RenderError::FrozenAudio);
+    }
+    for (frame, samples) in audio.frames.iter().enumerate() {
+        for (channel, sample) in samples.iter().enumerate() {
+            if !sample.is_finite() {
+                return Err(RenderError::FrozenAudio(
+                    ndms_media::MediaError::NonFiniteSample { frame, channel },
+                ));
+            }
+        }
+    }
+    Ok(audio)
+}
+
+struct JoinedClip {
+    clip: Clip,
+    group: Option<i64>,
+    joined: u8,
+    effective: u8,
+}
+
+fn take_groups(track: &Value) -> Result<HashMap<i64, i64>, RenderError> {
+    Ok(list(track, "takes")?
+        .iter()
+        .filter_map(|take| {
+            let group = take["group"].as_i64().filter(|group| *group >= 0)?;
+            Some((take["id"].as_i64()?, group))
+        })
+        .collect())
+}
+
+fn settle_joins(mut clips: Vec<JoinedClip>) -> Vec<Clip> {
+    const EPSILON_BEATS: f64 = 1e-6;
+    if clips
+        .iter()
+        .any(|clip| clip.joined != 0 || clip.group.is_some())
+    {
+        let mut heads: Vec<_> = clips
+            .iter()
+            .enumerate()
+            .filter_map(|(index, clip)| {
+                clip.clip
+                    .unwarped_beat_extent()
+                    .map(|extent| (extent.start, index))
+            })
+            .collect();
+        heads.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+        for tail in 0..clips.len() {
+            let Some(extent) = clips[tail].clip.unwarped_beat_extent() else {
+                continue;
+            };
+            let first = heads.partition_point(|&(start, _)| start < extent.end - EPSILON_BEATS);
+            for &(start, head) in &heads[first..] {
+                if start > extent.end + EPSILON_BEATS {
+                    break;
+                }
+                if head != tail {
+                    let same_take =
+                        clips[tail].group.is_some() && clips[tail].group == clips[head].group;
+                    let kept = clips[tail].joined & 2 != 0 && clips[head].joined & 1 != 0;
+                    if same_take || kept {
+                        clips[tail].effective |= 2;
+                        clips[head].effective |= 1;
+                    }
+                }
+            }
+        }
+    }
+    clips
+        .into_iter()
+        .map(|mut clip| {
+            clip.clip.set_joined_edges(clip.effective);
+            clip.clip
+        })
+        .collect()
 }
 
 fn prepare_clip(
     doc: &ProjectDocument,
     clip: &Value,
     sample_rate: u32,
-    tempo: &TempoMap,
+    tempo: &ClipTempo,
     location: &str,
     active: bool,
-    cache: &mut HashMap<PathBuf, Arc<Audio>>,
+    cache: &mut HashMap<PathBuf, (Arc<Audio>, u16)>,
 ) -> Result<Clip, RenderError> {
-    if active {
-        reject(
-            location,
-            [
-                (setting(clip, "warpEnabled", 0)? != 0, "warp"),
-                (number(clip, "pitchSemitones", 0.0)? != 0.0, "pitch shift"),
-                (setting(clip, "reversed", false)?, "reverse playback"),
-                (
-                    !clip["loop"].is_null() || !clip["loopTiming"].is_null(),
-                    "clip looping",
-                ),
-                (!clip["retainedTiming"].is_null(), "retained clip timing"),
-                (!clip["adsr"].is_null(), "clip ADSR"),
-                (
-                    !list(clip, "volumeEnvelope")?.is_empty(),
-                    "clip volume envelope",
-                ),
-                (!list(clip, "panEnvelope")?.is_empty(), "clip pan envelope"),
-                (
-                    setting(clip, "joinedEdges", 0)? != 0 || !clip["takeId"].is_null(),
-                    "take joins",
-                ),
-            ],
-        )?;
-    }
     let reference = clip["sample"]
         .as_str()
         .filter(|sample| !sample.is_empty())
@@ -200,55 +476,29 @@ fn prepare_clip(
             reference: reference.into(),
             source,
         })?;
-    let audio = if let Some(audio) = cache.get(&path) {
-        Arc::clone(audio)
+    let (audio, channels) = if let Some((audio, channels)) = cache.get(&path) {
+        (Arc::clone(audio), *channels)
     } else {
-        let audio = Arc::new(
-            Audio::read(&path).map_err(|source| RenderError::SampleDecode {
+        let (audio, channels) =
+            Audio::read_with_channels(&path).map_err(|source| RenderError::SampleDecode {
                 reference: reference.into(),
                 source,
-            })?,
-        );
-        cache.insert(path, Arc::clone(&audio));
-        audio
+            })?;
+        let audio = Arc::new(audio);
+        cache.insert(path, (Arc::clone(&audio), channels));
+        (audio, channels)
     };
-    let start = tempo.seconds_at(setting(clip, "startBeat", 0.0)?) * f64::from(sample_rate);
-    let source_offset = setting::<f64>(clip, "sourceOffsetFrames", 0.0)?;
-    if !source_offset.is_finite() || source_offset < 0.0 {
-        return Err(RenderError::InvalidSetting(format!(
-            "{location} has an invalid source offset"
-        )));
+    Clip::prepare_with_source(clip, audio, channels, sample_rate, tempo, active)
+        .map_err(|error| clip_error(location, error))
+}
+
+fn clip_error(location: &str, error: ClipError) -> RenderError {
+    match error {
+        ClipError::Invalid(message) => {
+            RenderError::InvalidSetting(format!("{location}: {message}"))
+        }
+        ClipError::Unsupported(feature) => unsupported(location, feature),
     }
-    let available = audio.frames.len().saturating_sub(source_offset as usize);
-    let length_frames = setting::<i64>(clip, "lengthFrames", 0)?;
-    let source_length = if length_frames > 0 {
-        available.min(usize::try_from(length_frames).unwrap_or(usize::MAX))
-    } else {
-        available
-    };
-    let rate_ratio = f64::from(audio.sample_rate) / f64::from(sample_rate);
-    let length = source_length as f64 / rate_ratio;
-    let end = start + length;
-    const MAX_EXACT_FRAME: f64 = (1_u64 << 53) as f64;
-    if !start.is_finite()
-        || start.abs() >= MAX_EXACT_FRAME
-        || !end.is_finite()
-        || end >= MAX_EXACT_FRAME
-    {
-        return Err(RenderError::InvalidSetting(format!(
-            "{location} exceeds the timeline frame range"
-        )));
-    }
-    Ok(Clip {
-        audio,
-        range: start.ceil() as u64..end.ceil() as u64,
-        start,
-        length,
-        edge: (3.0 * f64::from(sample_rate) / 1000.0).min(length * 0.5),
-        source_offset,
-        rate_ratio,
-        gain: number(clip, "gain", 1.0)?,
-    })
 }
 
 fn setting<T: DeserializeOwned>(object: &Value, field: &str, default: T) -> Result<T, RenderError> {
@@ -256,17 +506,6 @@ fn setting<T: DeserializeOwned>(object: &Value, field: &str, default: T) -> Resu
         None | Some(Value::Null) => Ok(default),
         Some(value) => T::deserialize(value)
             .map_err(|error| RenderError::InvalidSetting(format!("{field}: {error}"))),
-    }
-}
-
-fn number(object: &Value, field: &str, default: f32) -> Result<f32, RenderError> {
-    let value = setting(object, field, default)?;
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(RenderError::InvalidSetting(format!(
-            "{field} must be finite"
-        )))
     }
 }
 
@@ -278,70 +517,6 @@ fn list<'a>(object: &'a Value, field: &str) -> Result<&'a [Value], RenderError> 
             "{field} must be an array"
         ))),
     }
-}
-
-fn has_automation(owner: &Value, allow_tempo: bool) -> Result<bool, RenderError> {
-    for lane in list(owner, "automation")? {
-        let has_points = !list(lane, "points")?.is_empty();
-        let supported = allow_tempo && lane["target"].as_i64() == Some(6);
-        if has_points && !supported {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn reject_devices(owner: &Value, location: &str) -> Result<(), RenderError> {
-    const BUILTINS: [&str; 31] = [
-        "EQ",
-        "Compressor",
-        "Reverb",
-        "Delay",
-        "Utility",
-        "Effect Rack",
-        "Amp",
-        "Auto Filter",
-        "Vintage",
-        "Auto Pan",
-        "Auto Shift",
-        "Beat Repeat",
-        "Crush",
-        "Dynamic EQ",
-        "Ceiling",
-        "Strata",
-        "EQ Three",
-        "Forge",
-        "Auto Gain",
-        "Shutter",
-        "Chamber",
-        "Prism",
-        "Lens",
-        "Flanger",
-        "Phaser",
-        "Chorus",
-        "Vocoder",
-        "Color",
-        "Custom Device",
-        "Fusion",
-        "Shifter",
-    ];
-    for device in list(owner, "devices")? {
-        if setting(device, "bypassed", false)? {
-            continue;
-        }
-        let kind = setting::<i64>(device, "builtinKind", 0)?;
-        let name = device["pluginId"]
-            .as_str()
-            .or_else(|| device["name"].as_str())
-            .filter(|name| !name.is_empty())
-            .or_else(|| BUILTINS.get(kind as usize).copied());
-        let feature = match name {
-            Some(name) => format!("device {name}"),
-            None => format!("device kind {kind}"),
-        };
-        return Err(unsupported(location, feature));
-    }
-    Ok(())
 }
 
 fn reject<const N: usize>(

@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use crate::{ChannelPair, IoError};
+use ndms_recording::{AudioInput, MonitorInput};
+use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "macos")]
+#[path = "input/core_audio.rs"]
+mod backend;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[path = "input/cpal.rs"]
+mod backend;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+mod capture;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputChannels {
+    Mono(u16),
+    Stereo(ChannelPair),
+}
+
+impl InputChannels {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    fn validate(self, channels: u16) -> Result<(), IoError> {
+        match self {
+            Self::Mono(channel) if channel >= channels => {
+                Err(IoError::InputChannelOutOfRange { channel, channels })
+            }
+            Self::Mono(_) => Ok(()),
+            Self::Stereo(pair) if pair.left.max(pair.right) >= channels => {
+                Err(IoError::InputChannelOutOfRange {
+                    channel: pair.left.max(pair.right),
+                    channels,
+                })
+            }
+            Self::Stereo(pair) if pair.left == pair.right => Err(IoError::DuplicateChannels),
+            Self::Stereo(_) => Ok(()),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    fn frame<T: Copy>(self, source: &[T], convert: impl Fn(T) -> f32) -> [f32; 2] {
+        match self {
+            Self::Mono(channel) => {
+                let sample = convert(source[usize::from(channel)]);
+                [sample, sample]
+            }
+            Self::Stereo(pair) => [
+                convert(source[usize::from(pair.left)]),
+                convert(source[usize::from(pair.right)]),
+            ],
+        }
+    }
+}
+
+pub struct InputRoute {
+    /// Zero-based physical channel selection, in recording-route order.
+    pub channels: InputChannels,
+    pub sink: AudioInput,
+}
+
+pub struct InputMonitor {
+    pub channels: InputChannels,
+    pub sink: MonitorInput,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InputConfig {
+    pub device_id: String,
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub buffer_frames: Option<u32>,
+    /// Device estimate in frames. Use calibrated values for round-trip compensation.
+    pub latency_frames: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct InputClock {
+    /// Raw recording timeline before latency compensation.
+    pub frame: u64,
+    /// Platform host clock in the same units as incoming MIDI timestamps.
+    pub host_time: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum InputProblem {
+    DeviceUnavailable = 1,
+    StreamInvalidated = 2,
+    CaptureClock = 3,
+    NativeRender = 4,
+    StartupTimeout = 5,
+    PermissionDenied = 6,
+    Overrun = 7,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct InputStatus {
+    /// First frame after the most recent native callback, including known device gaps.
+    pub next_frame: u64,
+    pub callbacks: u64,
+    pub callback_frames: Option<u32>,
+    pub latency_frames: Option<u32>,
+    pub device_lost_frames: u64,
+    pub monitor_dropped_frames: u64,
+    pub clock: Option<InputClock>,
+    pub problem: Option<InputProblem>,
+    pub native_error: Option<i32>,
+}
+
+pub struct InputDevice {
+    config: InputConfig,
+    #[cfg(target_os = "macos")]
+    native_id: u32,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    native: backend::Device,
+}
+
+impl InputDevice {
+    /// Inspects the specified device without creating an input stream or requesting permission.
+    pub fn select(device_id: &str) -> Result<Self, IoError> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            backend::select(device_id)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = device_id;
+            Err(IoError::InputUnsupported)
+        }
+    }
+
+    /// Request microphone permission after the user explicitly chooses Record.
+    /// The result may be delivered on a system dispatch queue.
+    pub fn request_permission(callback: impl FnOnce(Result<(), IoError>) + Send + 'static) {
+        #[cfg(target_os = "macos")]
+        backend::request_permission(callback);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        callback(Ok(()));
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        callback(Err(IoError::InputUnsupported));
+    }
+
+    pub fn config(&self) -> &InputConfig {
+        &self.config
+    }
+
+    /// Call only after the user explicitly starts recording. May trigger the system input prompt.
+    pub fn start(
+        self,
+        generation: u64,
+        start_frame: u64,
+        routes: Vec<InputRoute>,
+        monitor: Option<InputMonitor>,
+    ) -> Result<Input, IoError> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            backend::start(self, generation, start_frame, routes, monitor)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (generation, start_frame, routes, monitor);
+            Err(IoError::InputUnsupported)
+        }
+    }
+}
+
+pub struct Input {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    stream: backend::Stream,
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    unavailable: std::convert::Infallible,
+}
+
+impl Input {
+    pub fn status(&self) -> InputStatus {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.stream.status()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            match self.unavailable {}
+        }
+    }
+
+    /// Stop and release the native producer before finalizing the recorder.
+    pub fn stop(self) -> Result<InputStatus, IoError> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.stream.stop()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            match self.unavailable {}
+        }
+    }
+}

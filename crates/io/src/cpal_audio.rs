@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::{
-    AudioDeviceInfo, Counters, IoError, OutputConfig, OutputProblem, OutputSettings, backend_error,
-    verify_setting, write_output,
+    AudioDeviceInfo, Counters, IoError, MonitorEndpoint, OutputConfig, OutputProblem,
+    OutputSettings, backend_error, verify_setting, write_output,
 };
 use cpal::{
     BufferSize, DeviceId, ErrorKind, FromSample, I24, Sample, SampleFormat, SizedSample,
@@ -16,14 +16,26 @@ use std::{
 };
 
 pub(crate) fn enumerate() -> Result<Vec<AudioDeviceInfo>, IoError> {
-    let host = cpal::default_host();
-    let default_input = host.default_input_device().and_then(|dev| dev.id().ok());
-    let default_output = host.default_output_device().and_then(|dev| dev.id().ok());
-    let mut result = Vec::new();
-    for device in host
-        .devices()
-        .map_err(|error| backend_error("enumeration", error))?
+    let default = cpal::default_host();
+    let default_input = default.default_input_device().and_then(|dev| dev.id().ok());
+    let default_output = default
+        .default_output_device()
+        .and_then(|dev| dev.id().ok());
+    let primary = default.devices();
+    let secondary = cpal::available_hosts()
+        .into_iter()
+        .filter(|host| *host != default.id())
+        .filter_map(|host| cpal::host_from_id(host).ok()?.devices().ok())
+        .flatten();
+    let primary_error = primary.as_ref().err().cloned();
+    let mut devices = primary.into_iter().flatten().chain(secondary).peekable();
+    if devices.peek().is_none()
+        && let Some(error) = primary_error
     {
+        return Err(backend_error("enumeration", error));
+    }
+    let mut result = Vec::new();
+    for device in devices {
         let (Ok(id), Ok(description)) = (device.id(), device.description()) else {
             continue;
         };
@@ -164,11 +176,12 @@ impl Device {
         mut config: OutputConfig,
         endpoint: AudioEndpoint,
         counters: Arc<Counters>,
+        monitor: MonitorEndpoint,
     ) -> Result<(Stream, OutputConfig), IoError> {
         let shared_config = config.clone();
         macro_rules! build {
             ($sample:ty) => {
-                self.build::<$sample>(shared_config, endpoint, counters)
+                self.build::<$sample>(shared_config, endpoint, counters, monitor)
             };
         }
         let stream = match self.sample_format {
@@ -203,6 +216,7 @@ impl Device {
         config: OutputConfig,
         mut endpoint: AudioEndpoint,
         counters: Arc<Counters>,
+        mut monitor: MonitorEndpoint,
     ) -> Result<cpal::Stream, cpal::Error>
     where
         T: SizedSample + FromSample<f32>,
@@ -215,7 +229,14 @@ impl Device {
                 let delay = time.playback.saturating_duration_since(time.callback);
                 let frames = (delay.as_secs_f64() * f64::from(config.sample_rate)).round() as u32;
                 counters.latency_frames.store(frames, Relaxed);
-                write_output(&mut endpoint, output, &config, &counters, pcm_sample::<T>);
+                write_output(
+                    &mut endpoint,
+                    output,
+                    &config,
+                    &counters,
+                    &mut monitor,
+                    pcm_sample::<T>,
+                );
             },
             move |error| match error.kind() {
                 ErrorKind::Xrun | ErrorKind::RealtimeDenied => {

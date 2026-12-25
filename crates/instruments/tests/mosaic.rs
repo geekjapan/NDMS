@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod mosaic {
+    pub mod fixtures;
+}
+
+use std::fs;
+
+use ndms_instruments::{Instrument, InstrumentError, REGISTRATIONS};
+use ndms_midi::MidiEventKind;
+use serde_json::json;
+
+use mosaic::fixtures::{
+    RATE, compare, event, note_off, note_on, open, sample, track, without_allocations,
+};
+
+const LEGACY: &[u8] = include_bytes!("mosaic/legacy-state.bin");
+const SOUNDFONT: &[u8] = include_bytes!("mosaic/oracle.sf2");
+const SF2_PROGRAM: &str = "mosaic 1\nfile oracle.sf2 sf2=0 pre=2 post=3\nzone f=0 root=60 klo=60 khi=60 s=2 e=1024 lm=2 ls=200 le=700\n";
+
+fn state(parameters: &[f32], text: &str) -> Vec<u8> {
+    let mut bytes = b"MOSC".to_vec();
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend((parameters.len() as u32).to_le_bytes());
+    for parameter in parameters {
+        bytes.extend(parameter.to_le_bytes());
+    }
+    bytes.extend((text.len() as u32).to_le_bytes());
+    bytes.extend(text.as_bytes());
+    bytes
+}
+
+#[test]
+fn legacy_loop_release_and_soundfont_match_native() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let registration = REGISTRATIONS
+        .iter()
+        .find(|registration| registration.kind == 17)
+        .unwrap();
+    assert_eq!(registration.slug, "mosaic");
+    assert_eq!(registration.parameters.len(), 34);
+    assert_eq!(registration.parameters[33].id, "envexp");
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let doc = open(root, &instrument, LEGACY);
+    sample(&root.join("oracle.wav"));
+    let mut device = Instrument::prepare(&doc, &track(instrument.clone()), RATE).unwrap();
+    compare(
+        &mut device,
+        60,
+        include_bytes!("mosaic/mosaic-checkpoints.f32le"),
+    );
+
+    fs::write(root.join("oracle.sf2"), SOUNDFONT).unwrap();
+    let doc = open(root, &instrument, &state(&[], SF2_PROGRAM));
+    let mut device = Instrument::prepare(&doc, &track(instrument), RATE).unwrap();
+    let mut block = [[1.0; 2]; 256];
+    device.process(&mut block, &[note_on(59), note_on(61)]);
+    assert_eq!(block, [[0.0; 2]; 256]);
+    device.reset();
+    compare(
+        &mut device,
+        60,
+        include_bytes!("mosaic/mosaic-sf2-checkpoints.f32le"),
+    );
+}
+
+#[test]
+fn mosaic_layers_advance_round_robin_and_honor_pedal_and_reset() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let program = "mosaic 1\nfile samples:fixture%20mono.wav\ngroup seq=2\n\
+        zone f=0 seq=1 vlo=80 lm=1 pan=-1\nzone f=0 seq=2 vlo=80 lm=1 pan=1\n";
+    let mut params = REGISTRATIONS
+        .iter()
+        .find(|registration| registration.kind == 17)
+        .unwrap()
+        .parameters
+        .iter()
+        .map(|parameter| parameter.default)
+        .collect::<Vec<_>>();
+    params[7] = -1.0;
+    let doc = open(root, &instrument, &state(&params, program));
+    sample(&root.join("fixture mono.wav"));
+    let mut device = Instrument::prepare(&doc, &track(instrument), RATE).unwrap();
+    let mut first = [[0.0; 2]; 128];
+    let mut held = first;
+    let mut released = first;
+    let mut second = first;
+    let mut replay = first;
+    without_allocations(|| {
+        device.process(
+            &mut first,
+            &[
+                event(MidiEventKind::ControlChange {
+                    controller: 64,
+                    value: 127,
+                }),
+                note_on(60),
+            ],
+        );
+        device.process(&mut held, &[note_off(60)]);
+        device.process(
+            &mut released,
+            &[event(MidiEventKind::ControlChange {
+                controller: 64,
+                value: 0,
+            })],
+        );
+        device.process(&mut second, &[note_on(61)]);
+        device.reset();
+        device.process(&mut replay, &[note_on(60)]);
+    });
+    assert_eq!(first, replay);
+    assert!(first.iter().any(|frame| frame[0].abs() > 0.01));
+    assert!(held.iter().any(|frame| frame[0].abs() > 0.01));
+    assert!(first.iter().all(|frame| frame[1] == 0.0));
+    assert!(
+        released[100..]
+            .iter()
+            .flatten()
+            .all(|&sample| sample == 0.0)
+    );
+    assert!(second.iter().any(|frame| frame[1].abs() > 0.01));
+    assert!(second.iter().all(|frame| frame[0].abs() < 1e-7));
+    let notes = (0..=127).map(note_on).collect::<Vec<_>>();
+    without_allocations(|| {
+        device.process(&mut first, &notes);
+        assert!(first.iter().flatten().all(|sample| sample.is_finite()));
+        device.process(&mut first, &[event(MidiEventKind::AllNotesOff)]);
+    });
+    assert!(first.iter().flatten().all(|&sample| sample == 0.0));
+}
+
+#[test]
+fn mosaic_rejects_malformed_or_unavailable_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    for invalid in [
+        LEGACY[..LEGACY.len() - 1].to_vec(),
+        state(&[f32::NAN], ""),
+        state(&[], "mosaic 2\n"),
+        state(&[], "mosaic 1\nzone f=5\n"),
+    ] {
+        let doc = open(root, &instrument, &invalid);
+        assert!(matches!(
+            Instrument::prepare(&doc, &track(instrument.clone()), RATE),
+            Err(InstrumentError::Invalid(_) | InstrumentError::Unsupported(_))
+        ));
+    }
+    for program in [
+        "mosaic 1\nfile samples:../hidden.wav\nzone f=0\n",
+        "mosaic 1\nfile absent.wav\nzone f=0\n",
+    ] {
+        let doc = open(root, &instrument, &state(&[], program));
+        assert!(matches!(
+            Instrument::prepare(&doc, &track(instrument.clone()), RATE),
+            Err(InstrumentError::Asset(_))
+        ));
+    }
+    fs::write(root.join("oracle.sf2"), &SOUNDFONT[..120]).unwrap();
+    let doc = open(root, &instrument, &state(&[], SF2_PROGRAM));
+    assert!(matches!(
+        Instrument::prepare(&doc, &track(instrument), RATE),
+        Err(InstrumentError::Invalid(_))
+    ));
+}

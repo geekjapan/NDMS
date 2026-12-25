@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_midi::MidiError;
+use thiserror::Error;
+
+use crate::{Renderer, TrackSource};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum SceneError {
+    #[error("MIDI Session playback is unavailable for this graph")]
+    Unavailable,
+    #[error("scene {0} does not exist")]
+    InvalidScene(usize),
+    #[error("track {0} does not support MIDI Session slots")]
+    InvalidTrack(usize),
+    #[error("Session launch is incompatible with the current routing or transport clock")]
+    IncompatibleClock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionTransition {
+    pub track: usize,
+    pub scene: usize,
+    pub frame: u64,
+    pub started: bool,
+}
+
+impl Renderer {
+    pub fn queue_scene(&mut self, scene: usize) -> Result<u64, SceneError> {
+        self.queue_scene_with_arrangement(scene, true)
+    }
+
+    pub fn queue_scene_with_arrangement(
+        &mut self,
+        scene: usize,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        if self.faulted {
+            return Err(SceneError::Unavailable);
+        }
+        if self.blocked_audio_session || self.loop_window.is_some() || self.session_clock_conflict {
+            return Err(SceneError::IncompatibleClock);
+        }
+        let scheduled = self
+            .midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .queue_scene(self.position, scene, arrangement_running)?;
+        self.arrangement_running &= arrangement_running;
+        Ok(scheduled)
+    }
+
+    pub fn cancel_scene(&mut self) -> bool {
+        self.midi
+            .as_mut()
+            .is_some_and(|midi| midi.player.cancel_scene())
+    }
+
+    pub fn return_to_arrangement(&mut self) {
+        self.return_to_arrangement_with_session_changes(|_| {});
+    }
+
+    pub fn return_to_arrangement_with_session_changes(
+        &mut self,
+        emit: impl FnMut(SessionTransition),
+    ) {
+        self.arrangement_running = true;
+        if let Some(midi) = &mut self.midi
+            && midi.uses_player()
+        {
+            midi.emit_stops(self.position, self.tracks.len(), emit);
+            midi.player.return_to_arrangement();
+        }
+    }
+
+    pub fn pending_scene(&self) -> Option<usize> {
+        self.midi.as_ref()?.player.pending_scene()
+    }
+
+    pub fn pending_scene_frame(&self) -> Option<u64> {
+        self.midi.as_ref()?.player.pending_scene_frame()
+    }
+
+    pub fn pending_scene_launch_beat(&self) -> Option<f64> {
+        self.midi.as_ref()?.player.pending_scene_launch_beat()
+    }
+
+    pub fn active_scene(&self) -> Option<usize> {
+        self.midi.as_ref()?.player.active_scene()
+    }
+
+    pub fn session_audio_available(&self) -> bool {
+        self.session_audio.is_some() && !self.faulted
+    }
+
+    pub fn session_track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn queue_slot(&mut self, track: usize, scene: usize) -> Result<u64, SceneError> {
+        self.queue_slot_with_arrangement(track, scene, true)
+    }
+
+    pub fn queue_slot_with_arrangement(
+        &mut self,
+        track: usize,
+        scene: usize,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        self.validate_slot_track(track)?;
+        let scheduled = self
+            .midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .queue_slot(self.position, track, scene, arrangement_running)?;
+        self.arrangement_running &= arrangement_running;
+        Ok(scheduled)
+    }
+
+    pub fn release_slot(&mut self, track: usize, scene: usize) -> Result<Option<u64>, SceneError> {
+        self.validate_slot_track(track)?;
+        self.midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .release_slot(track, scene)
+    }
+
+    pub fn stop_slot(&mut self, track: usize) -> Result<u64, SceneError> {
+        self.validate_slot_track(track)?;
+        self.midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .stop_slot(self.position, track)
+    }
+
+    fn validate_slot_track(&self, track: usize) -> Result<(), SceneError> {
+        if self.faulted {
+            return Err(SceneError::Unavailable);
+        }
+        match self.tracks.get(track) {
+            Some(TrackSource::Instrument(_)) => {}
+            Some(TrackSource::Clips(_)) if self.session_audio_available() => {}
+            _ => return Err(SceneError::InvalidTrack(track)),
+        }
+        if self.loop_window.is_some() {
+            return Err(SceneError::IncompatibleClock);
+        }
+        Ok(())
+    }
+
+    pub fn cancel_slot(&mut self, track: usize) -> bool {
+        let Some(midi) = &mut self.midi else {
+            return false;
+        };
+        midi.player.cancel_slot(track)
+    }
+
+    pub fn pending_slot(&self, track: usize) -> Option<usize> {
+        self.midi.as_ref()?.player.pending_slot(track)
+    }
+
+    pub fn active_slot(&self, track: usize) -> Option<usize> {
+        self.midi.as_ref()?.active_slot(track)
+    }
+
+    pub fn session_beat(&self) -> f64 {
+        if let Some(midi) = &self.midi
+            && midi.uses_player()
+        {
+            return midi.player.beat();
+        }
+        self.tempo.frame_to_beat(self.position, self.sample_rate)
+    }
+
+    pub fn session_bpm(&self) -> f64 {
+        if let Some(midi) = &self.midi
+            && midi.uses_player()
+        {
+            return midi.player.bpm();
+        }
+        self.tempo.bpm_at(self.session_beat())
+    }
+}
+
+pub(crate) fn scene_error(error: MidiError) -> SceneError {
+    match error {
+        MidiError::Scene(scene) => SceneError::InvalidScene(scene),
+        MidiError::Track(track) | MidiError::SlotTrack(track) => SceneError::InvalidTrack(track),
+        _ => SceneError::Unavailable,
+    }
+}

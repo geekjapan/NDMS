@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+
+use ndms_project::ProjectDocument;
+use ndms_racks::links::{
+    LinkOwner, duplicate_chain, nested_cc_routes, nested_sidechains, remap_chains, validate,
+};
+use ndms_racks::{Chain, Child, Payload, RackError, RackKind, RackState};
+use serde_json::{Value, json};
+
+fn child(kind: i32) -> Child {
+    Child {
+        kind,
+        ..Child::default()
+    }
+}
+
+fn make_rack(kind: RackKind, chains: Vec<Chain>) -> RackState {
+    let mut rack = RackState::empty(kind);
+    rack.chains = chains;
+    rack
+}
+
+fn instrument_chain() -> Chain {
+    Chain {
+        instrument: child(0),
+        effects: vec![child(1)],
+        midi: vec![child(0)],
+        ..Chain::default()
+    }
+}
+
+fn project(manifest: &Value) -> (tempfile::TempDir, ProjectDocument) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("project.json"), manifest.to_string()).unwrap();
+    let document = ProjectDocument::open(dir.path()).unwrap();
+    (dir, document)
+}
+
+#[test]
+fn legacy_track_routes_and_v25_child_routes_resolve_after_reload() {
+    let legacy = json!({
+        "formatVersion":24,
+        "tracks":[
+            {"type":1,"instrument":{"kind":0},"devices":[{"builtinKind":1}],
+                "modulators":[{"id":17}],"cvLinks":[
+                    {"source":17,"targetTrack":1,"targetKind":1,"param":5},
+                    {"sourceKind":1,"sourceDevice":0,"sourceParam":1,"targetTrack":-1,"device":0,"param":2}
+                ]},
+            {"type":1,"instrument":{"kind":0}}
+        ]
+    });
+    let (_legacy_root, old) = project(&legacy);
+    assert_eq!(old.original_version(), 24);
+    validate(old.manifest(), |_, _| None).unwrap();
+
+    let v25 = json!({
+        "formatVersion":25,
+        "tracks":[
+            {"type":1,"instrument":{"kind":3},
+                "nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":1,"part":0,"tapPre":true,"gainDb":-3,"mix":0.25}],
+                "nestedCcRoutes":[{"host":-1,"chain":0,"index":0,"destDevice":-1,"destChain":0,"destSlot":0,"param":2,"depth":0.5}],
+                "cvLinks":[{"sourceKind":1,"sourceDevice":-1,"sourceChain":0,"sourceSlot":0,"sourceParam":1,
+                    "targetTrack":1,"targetKind":1,"device":-100000,"targetChain":0,"targetSlot":-1,"param":5}]},
+            {"type":1,"instrument":{"kind":3},
+                "modulators":[{"id":3}],"cvLinks":[{"source":3,"targetTrack":-2,"device":0,"param":0}]}
+        ],
+        "master":{"devices":[{"builtinKind":4}]}
+    });
+    let mut carrier = instrument_chain();
+    carrier.instrument.kind = 4;
+    carrier.instrument.payload = Payload::Rack(Box::new(make_rack(
+        RackKind::Drum,
+        vec![instrument_chain()],
+    )));
+    let racks = [
+        make_rack(RackKind::Instrument, vec![instrument_chain()]),
+        make_rack(RackKind::Instrument, vec![carrier]),
+    ];
+    let resolve = |owner, host| match (owner, host) {
+        (LinkOwner::Track(index), -1) => racks.get(index),
+        _ => None,
+    };
+    let (_dir, document) = project(&v25);
+    assert_eq!(document.original_version(), 25);
+    validate(document.manifest(), resolve).unwrap();
+    let (_copy_root, copied) = project(document.manifest());
+    validate(copied.manifest(), resolve).unwrap();
+    let bus = &copied.manifest()["tracks"][0];
+    let key = nested_sidechains(bus).unwrap()[0];
+    assert_eq!((key.host, key.source, key.part), (-1, Some(1), Some(0)));
+    assert!(key.tap_pre);
+    assert_eq!((key.gain_db, key.mix), (-3.0, 0.25));
+    let cc = nested_cc_routes(bus).unwrap()[0];
+    assert_eq!(
+        (cc.dest_device, cc.dest_chain, cc.param, cc.depth),
+        (-1, Some(0), 2, 0.5)
+    );
+}
+
+fn editable_manifest() -> Value {
+    json!({
+        "formatVersion":39,
+        "tracks":[
+            {"type":1,"instrument":{"kind":3},
+                "nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":1,"tag":"key"}],
+                "nestedCcRoutes":[
+                    {"host":-1,"chain":0,"index":0,"destDevice":-1,"destChain":0,"destSlot":0,"param":2,"depth":0.6},
+                    {"host":-1,"chain":0,"index":1,"destDevice":-1,"destChain":1,"destSlot":0,"param":2},
+                    {"host":-1,"chain":1,"index":0,"destDevice":-1,"destChain":0,"destSlot":0,"param":2}
+                ],
+                "midiEffects":[{"kind":0,"ccDestDevice":-1,"ccDestChain":1,"ccDestSlot":0,"ccDestParam":2}],
+                "cvLinks":[{"sourceKind":1,"sourceDevice":-1,"sourceChain":0,"sourceSlot":0,"sourceParam":1,
+                    "targetKind":1,"device":-1,"targetChain":1,"targetSlot":-1,"param":5}]},
+            {"type":1,"instrument":{"kind":0},
+                "devices":[{"builtinKind":1,"sidechainSource":0,"sidechainPart":1}],
+                "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":0,"part":1}],
+                "modulators":[{"id":8}],
+                "cvLinks":[{"source":8,"targetTrack":0,"targetKind":0,"device":-100001,"targetChain":1,"targetSlot":0,"param":3}]}
+        ],
+        "master":{"devices":[{"builtinKind":5}],"nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":0,"part":1}]}
+    })
+}
+
+#[test]
+fn duplicate_copies_keys_and_arp_routes_and_preserves_existing_cv_identity() {
+    let mut manifest = editable_manifest();
+    duplicate_chain(&mut manifest, LinkOwner::Track(0), -1, 0, 2).unwrap();
+    let owner = &manifest["tracks"][0];
+    assert_eq!(owner["nestedSidechains"].as_array().unwrap().len(), 2);
+    assert_eq!(owner["nestedSidechains"][0]["chain"], 0);
+    assert_eq!(owner["nestedSidechains"][1]["chain"], 1);
+    assert_eq!(owner["nestedSidechains"][1]["tag"], "key");
+    let routes = nested_cc_routes(owner).unwrap();
+    let addresses = routes
+        .iter()
+        .map(|route| (route.chain, route.index, route.dest_chain))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        addresses,
+        [
+            (0, 0, Some(0)),
+            (0, 1, Some(2)),
+            (2, 0, Some(0)),
+            (1, 0, Some(1)),
+            (1, 1, Some(2))
+        ]
+    );
+    assert_eq!(owner["cvLinks"].as_array().unwrap().len(), 1);
+    assert_eq!(owner["cvLinks"][0]["targetChain"], 2);
+    assert_eq!(owner["midiEffects"][0]["ccDestChain"], 2);
+    assert_eq!(manifest["tracks"][1]["devices"][0]["sidechainPart"], 2);
+    assert_eq!(manifest["tracks"][1]["nestedSidechains"][0]["part"], 2);
+    assert_eq!(manifest["master"]["nestedSidechains"][0]["part"], 2);
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["device"], -100002);
+    manifest["tracks"][0]["nestedSidechains"][1]["tag"] = json!("changed");
+    assert_eq!(manifest["tracks"][0]["nestedSidechains"][0]["tag"], "key");
+}
+
+#[test]
+fn remap_is_reversible_and_deleting_a_chain_disconnects_incoming_links() {
+    let mut manifest = editable_manifest();
+    let original = manifest.clone();
+    let owner = LinkOwner::Track(0);
+    remap_chains(&mut manifest, owner, -1, &[Some(1), Some(0)]).unwrap();
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["device"], -100000);
+    remap_chains(&mut manifest, owner, -1, &[Some(1), Some(0)]).unwrap();
+    assert_eq!(manifest, original);
+
+    remap_chains(&mut manifest, owner, -1, &[Some(0), None]).unwrap();
+    let rack_bus = &manifest["tracks"][0];
+    assert_eq!(rack_bus["cvLinks"], json!([]));
+    assert_eq!(rack_bus["nestedCcRoutes"].as_array().unwrap().len(), 1);
+    assert_eq!(rack_bus["midiEffects"][0]["ccDestDevice"], -1);
+    assert!(rack_bus["midiEffects"][0]["ccDestChain"].is_null());
+    let external = &manifest["tracks"][1];
+    assert_eq!(external["devices"][0]["sidechainSource"], -1);
+    assert_eq!(external["devices"][0]["sidechainPart"], -1);
+    assert_eq!(external["nestedSidechains"], json!([]));
+    assert_eq!(external["cvLinks"], json!([]));
+    assert_eq!(manifest["master"]["nestedSidechains"], json!([]));
+}
+
+#[test]
+fn validates_midi_host_parameter_bounds_and_atomic_failure() {
+    let audio = make_rack(
+        RackKind::Audio,
+        vec![Chain {
+            effects: vec![child(1)],
+            ..Chain::default()
+        }],
+    );
+    let midi = make_rack(
+        RackKind::Midi,
+        vec![Chain {
+            midi: vec![child(0)],
+            ..Chain::default()
+        }],
+    );
+    let mut manifest = json!({
+        "tracks":[{"type":1,"midiEffects":[{"kind":6}],"devices":[{"builtinKind":5}],
+            "nestedCcRoutes":[{"host":-1000,"chain":0,"index":0,"destDevice":0,"destChain":0,"destSlot":0,"param":0}]}]
+    });
+    let resolve = |owner, host| match (owner, host) {
+        (LinkOwner::Track(0), -1000) => Some(&midi),
+        (LinkOwner::Track(0), 0) => Some(&audio),
+        _ => None,
+    };
+    validate(&manifest, resolve).unwrap();
+    manifest["tracks"][0]["nestedCcRoutes"][0]["param"] = json!(10000);
+    assert!(matches!(
+        validate(&manifest, resolve),
+        Err(RackError::Invalid("rack link parameter index"))
+    ));
+    manifest["tracks"][0]["nestedCcRoutes"][0]["param"] = json!(0);
+    manifest["tracks"][0]["nestedCcRoutes"][0]["destSlot"] = json!(-1);
+    assert!(validate(&manifest, resolve).is_err());
+
+    let mut manifest = editable_manifest();
+    manifest["tracks"][1]["cvLinks"][0]["targetTrack"] = json!("bad");
+    let before = manifest.clone();
+    assert!(remap_chains(&mut manifest, LinkOwner::Track(0), -1, &[Some(1), Some(0)]).is_err());
+    assert!(duplicate_chain(&mut manifest, LinkOwner::Track(0), -1, 0, 2).is_err());
+    assert_eq!(manifest, before);
+}

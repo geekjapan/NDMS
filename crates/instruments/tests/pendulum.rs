@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#[path = "physical/support.rs"]
+mod support;
+
+use ndms_instruments::{InstrumentError, REGISTRATIONS};
+use ndms_midi::MidiEventKind;
+use support::{RATE, compare, data, event, no_allocations, note, pedal, prepare};
+
+const DEFAULT: &[u8] = include_bytes!("pendulum/default.bin");
+const CLUSTER: &[u8] = include_bytes!("pendulum/cluster.bin");
+
+#[test]
+fn matches_pinned_default_and_old_state() {
+    for (format, state) in [(39, DEFAULT), (23, &DEFAULT[..18 * 4])] {
+        let mut instrument = prepare(8, state, format, RATE).unwrap();
+        instrument.set_transport(0.0, 12000.0, true);
+        let mut frames = [[0.0; 2]; 4096];
+        instrument.process(&mut frames, &[note(17, 69, 91), note(3424, 69, 0)]);
+        assert!(frames[..2999].iter().all(|frame| *frame == [0.0; 2]));
+        assert_ne!(frames[2999], [0.0; 2]);
+        compare(&frames, include_bytes!("pendulum/default.f32le"));
+    }
+}
+
+#[test]
+fn matches_reverse_bounce_quantize_scale_fm_and_tempo_change() {
+    let mut instrument = prepare(8, CLUSTER, 39, RATE).unwrap();
+    instrument.set_transport(0.0, 512.0, true);
+    let mut frames = [[0.0; 2]; 4096];
+    no_allocations(|| {
+        instrument.process(
+            &mut frames[..1024],
+            &[
+                note(17, 69, 91),
+                note(17, 61, 127),
+                note(17, 62, 127),
+                note(17, 63, 127),
+                note(17, 67, 127),
+            ],
+        );
+        instrument.set_transport(2.0, 241.0, true);
+        instrument.process(
+            &mut frames[1024..],
+            &[69, 61, 62, 63, 67].map(|pitch| note(2400, pitch, 0)),
+        );
+    });
+    compare(&frames, include_bytes!("pendulum/cluster.f32le"));
+}
+
+#[test]
+fn accepts_bounds_holds_pedal_and_resets_repeatably() {
+    let parameters = REGISTRATIONS
+        .iter()
+        .find(|part| part.kind == 8)
+        .unwrap()
+        .parameters;
+    assert_eq!(parameters.len() * 4, DEFAULT.len());
+    for (value, expected) in parameters.iter().zip(DEFAULT.chunks_exact(4)) {
+        assert_eq!(value.default.to_le_bytes(), expected);
+    }
+    for state in [data([f32::NAN]), vec![0; 3], vec![0; DEFAULT.len() + 4]] {
+        assert!(matches!(
+            prepare(8, &state, 39, RATE),
+            Err(InstrumentError::Invalid(_))
+        ));
+    }
+
+    for sample_rate in [8_000, 96_000] {
+        let mut params = [2.0; 26];
+        params[21] = -1.0;
+        let mut instrument = prepare(8, &data(params), 39, sample_rate).unwrap();
+        instrument.set_samples_per_beat(64.0);
+        let mut first = [[0.0; 2]; 512];
+        let mut restored = first;
+        no_allocations(|| {
+            instrument.process(
+                &mut first,
+                &[note(0, 60, 111), pedal(1, 127), note(2, 60, 0)],
+            );
+            assert!(first.iter().flatten().all(|sample| sample.is_finite()));
+            assert!(first[..31].iter().all(|frame| *frame == [0.0; 2]));
+            assert_ne!(first[31], [0.0; 2]);
+            instrument.process(&mut restored, &[event(0, MidiEventKind::AllNotesOff)]);
+            assert_eq!(restored, [[0.0; 2]; 512]);
+            instrument.reset();
+            instrument.process(
+                &mut restored,
+                &[note(0, 60, 111), pedal(1, 127), note(2, 60, 0)],
+            );
+            assert_eq!(first, restored);
+        });
+    }
+}

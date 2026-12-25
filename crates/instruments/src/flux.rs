@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// DSP and state adapted from instruments/flux/FluxSynth.{cpp,h} at Nota ea4778c2.
+
+use std::f64::consts::TAU;
+
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+
+use crate::dsp::{
+    Adsr, Envelope, FilterCoefficients, FilterState, Key, Stage, Sustain, VOICES, glide,
+    note_frequency, phase_wrap, poly_blep, sin_phase_fast, steps, tanh_precise, velocity,
+    voice_slot, xorshift32,
+};
+use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params, optional};
+
+pub(crate) const REGISTRATION: Registration = Registration {
+    category: "instrument",
+    kind: 11,
+    slug: "flux",
+    parameters: &PARAMETERS,
+};
+
+const fn param(id: &'static str, default: f32) -> Parameter {
+    Parameter {
+        id,
+        default,
+        units: "normalized",
+    }
+}
+
+const PARAMETERS: [Parameter; 13] = [
+    param("vecx", 0.34),
+    param("vecy", 0.28),
+    param("listen", 0.72),
+    param("target", 1.0),
+    param("age", 0.30),
+    param("motion", 0.45),
+    param("motrate", 0.40),
+    param("filter", 0.62),
+    param("env", 0.55),
+    param("space", 0.40),
+    param("glide", 0.0),
+    param("tune", 0.5),
+    param("gain", 0.72),
+];
+
+const MOTION_BEATS: [f64; 6] = [4.0, 2.0, 1.0, 0.5, 1.0 / 3.0, 0.25];
+const CONTROL_FRAMES: usize = 64;
+const RNG_SEED: u32 = 0x9e37_79b9;
+const IDLE_SAMPLES: usize = 16_384;
+const RELEASE_THRESHOLD: f32 = 1.0e-5;
+
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    key: Key,
+    frequency: f64,
+    target: f64,
+    phase: [f64; 3],
+    env: Envelope,
+    velocity: f32,
+    detune: f32,
+    filter: FilterState,
+}
+
+struct Delay {
+    samples: Vec<f32>,
+    index: usize,
+}
+
+impl Delay {
+    fn new(sample_rate: f64, seconds: f64) -> Self {
+        let frames = ((seconds * sample_rate) as usize).max(1);
+        Self {
+            samples: vec![0.0; frames],
+            index: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.samples.fill(0.0);
+        self.index = 0;
+    }
+
+    fn tick(&mut self, input: f32, feedback: f32) -> f32 {
+        let out = self.samples[self.index];
+        self.samples[self.index] = input + out * feedback;
+        self.index = (self.index + 1) % self.samples.len();
+        out
+    }
+}
+
+struct Space {
+    comb: [[Delay; 2]; 2],
+    allpass: [Delay; 2],
+}
+
+impl Space {
+    fn new(sample_rate: f64) -> Self {
+        let delay = |seconds| Delay::new(sample_rate, seconds);
+        Self {
+            comb: [
+                [delay(0.0297), delay(0.0371)],
+                [delay(0.0411), delay(0.0437)],
+            ],
+            allpass: [delay(0.0050), delay(0.0057)],
+        }
+    }
+
+    fn clear(&mut self) {
+        for delay in self.comb.iter_mut().flatten().chain(&mut self.allpass) {
+            delay.clear();
+        }
+    }
+
+    fn tick(&mut self, input: f32) -> [f32; 2] {
+        std::array::from_fn(|i| {
+            let comb =
+                (self.comb[i][0].tick(input, 0.77) + self.comb[i][1].tick(input, 0.77)) * 0.5;
+            self.allpass[i].tick(comb, 0.7) - comb
+        })
+    }
+}
+
+struct World {
+    wave: f64,
+    sub: f64,
+    cutoff: f64,
+    resonance: f64,
+    drive: f64,
+    brightness: f64,
+    unison: f64,
+}
+
+impl World {
+    fn blend(x: f64, y: f64) -> Self {
+        const CORNERS: [[f64; 7]; 4] = [
+            [0.15, 0.45, 0.42, 0.12, 0.30, 0.20, 0.55],
+            [0.70, 0.08, 0.88, 0.30, 0.12, 0.95, 0.35],
+            [0.05, 0.70, 0.38, 0.62, 0.55, 0.10, 0.00],
+            [0.85, 0.20, 0.55, 0.22, 0.80, 0.55, 0.25],
+        ];
+        let weights = [(1.0 - x) * (1.0 - y), x * (1.0 - y), (1.0 - x) * y, x * y];
+        let [wave, sub, cutoff, resonance, drive, brightness, unison] =
+            std::array::from_fn(|i| (0..4).map(|j| CORNERS[j][i] * weights[j]).sum());
+        Self {
+            wave,
+            sub,
+            cutoff,
+            resonance,
+            drive,
+            brightness,
+            unison,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Timbre {
+    filter: FilterCoefficients,
+    drive: f64,
+    drive_normalization: f32,
+    morph: f64,
+    noise: f64,
+    sub: f32,
+    unison: f64,
+    detune: f64,
+    unison_normalization: f64,
+}
+
+pub(crate) struct Flux {
+    sample_rate: f64,
+    vector: [f64; 2],
+    age: f64,
+    motion: f64,
+    motion_beats: f64,
+    cutoff: f64,
+    amp: Adsr,
+    wet: f32,
+    glide: f64,
+    tuning: f64,
+    gain: f32,
+    voices: [Voice; VOICES],
+    sustain: Sustain,
+    space: Space,
+    samples_per_beat: f64,
+    motion_phase: f64,
+    drift_phase: f64,
+    last_frequency: f64,
+    rng: u32,
+    control_offset: usize,
+    timbre: Timbre,
+    quiet_frames: usize,
+}
+
+impl Flux {
+    pub(crate) fn prepare(
+        _: &ProjectDocument,
+        instrument: &Value,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        if optional(instrument, "sidechainSource", Value::as_i64)?.is_some_and(|v| v >= 0) {
+            return Err(InstrumentError::Unsupported("Flux React sidechain routing"));
+        }
+        let mut parameters = PARAMETERS.map(|p| p.default);
+        if let Some(bytes) = state {
+            decode_params(bytes, &mut parameters, true)?;
+        }
+        let [
+            x,
+            y,
+            _,
+            _,
+            age,
+            motion,
+            motion_rate,
+            filter,
+            env,
+            space,
+            glide_value,
+            tune,
+            gain,
+        ] = parameters.map(f64::from);
+        let sample_rate = f64::from(sample_rate);
+        let lerp = |from: f64, to: f64| from + (to - from) * env;
+        let rate = |seconds: f64| (1.0 / (seconds * sample_rate)) as f32;
+
+        Ok(Self {
+            sample_rate,
+            vector: [x, y],
+            age,
+            motion,
+            motion_beats: MOTION_BEATS[steps(motion_rate as f32, 5.0)],
+            cutoff: filter,
+            amp: Adsr {
+                attack: rate(lerp(0.60, 0.002)),
+                decay: rate(lerp(0.30, 0.16)),
+                sustain: lerp(0.85, 0.0) as f32,
+                release: rate(lerp(1.20, 0.22)),
+                bends: [0.0; 3],
+            },
+            wet: space as f32 * 0.6,
+            glide: glide(glide_value as f32, sample_rate),
+            tuning: ((tune - 0.5) * 100.0 / 1200.0).exp2(),
+            gain: (gain * 0.5) as f32,
+            voices: [Voice::default(); VOICES],
+            sustain: Sustain::default(),
+            space: Space::new(sample_rate),
+            samples_per_beat: 22_050.0,
+            motion_phase: 0.0,
+            drift_phase: 0.0,
+            last_frequency: 0.0,
+            rng: RNG_SEED,
+            control_offset: 0,
+            timbre: Timbre::default(),
+            quiet_frames: 0,
+        })
+    }
+
+    fn note_on(&mut self, key: Key, vel: u8) {
+        self.quiet_frames = 0;
+        while let Some(released) = self.sustain.take_for_pitch(key.pitch) {
+            self.release(released);
+        }
+        let slot = voice_slot(&self.voices, |voice| voice.env);
+        self.sustain.forget(self.voices[slot].key);
+        let target = note_frequency(key.pitch);
+        let frequency = if self.glide < 1.0 && self.last_frequency > 0.0 {
+            self.last_frequency
+        } else {
+            target
+        };
+        self.last_frequency = target;
+        let twin_phase = f64::from(xorshift32(&mut self.rng));
+        let detune = xorshift32(&mut self.rng) * 2.0 - 1.0;
+        xorshift32(&mut self.rng); // Keep the original noise sequence, including the unused pan draw.
+        self.voices[slot] = Voice {
+            key,
+            target,
+            frequency,
+            phase: [0.0, twin_phase, 0.0],
+            detune,
+            velocity: velocity(vel),
+            ..Voice::default()
+        };
+        self.voices[slot].env.start();
+    }
+
+    fn release(&mut self, key: Key) {
+        if let Some(voice) = self
+            .voices
+            .iter_mut()
+            .find(|v| v.key == key && v.env.playing())
+        {
+            voice.env.release();
+        }
+    }
+
+    fn update_timbre(&mut self) {
+        self.motion_phase = phase_wrap(
+            self.motion_phase
+                + CONTROL_FRAMES as f64 / (self.motion_beats * self.samples_per_beat).max(1.0),
+        );
+        let x = self.vector[0]
+            + self.motion * 0.14 * f64::from(sin_phase_fast(self.motion_phase as f32));
+        let y = self.vector[1]
+            + self.motion
+                * 0.14
+                * f64::from(sin_phase_fast((self.motion_phase * 0.5 + 1.2 / TAU) as f32));
+        let world = World::blend(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        let cutoff = (world.cutoff * 0.55 + (self.cutoff - 0.5) * 0.9 + world.brightness * 0.18)
+            .clamp(0.02, 0.99);
+        let hz = (50.0 * (18_000.0_f64 / 50.0).powf(cutoff))
+            .max(40.0)
+            .min(self.sample_rate * 0.47);
+        let resonance = (2.0 - 1.9 * world.resonance).clamp(0.10, 2.0);
+        let drive = 1.0 + world.drive * 7.0;
+        let unison = world.unison.clamp(0.0, 1.0);
+        self.timbre = Timbre {
+            filter: FilterCoefficients::new(hz, self.sample_rate, resonance),
+            drive,
+            drive_normalization: (1.0 / f64::from(tanh_precise(drive as f32))) as f32,
+            morph: (world.wave * 2.0).clamp(0.0, 1.0),
+            noise: ((world.wave - 0.5) * 2.0).clamp(0.0, 1.0),
+            sub: world.sub as f32,
+            unison,
+            detune: (unison * (7.0 + self.age * 8.0) / 1200.0).exp2(),
+            unison_normalization: 1.0 / (1.0 + unison * unison).sqrt(),
+        };
+    }
+}
+
+fn morph(phase: f64, increment: f64, mix: f64) -> f64 {
+    let saw = (2.0 * phase - 1.0) - poly_blep(phase, increment);
+    let square = if phase < 0.5 { 1.0 } else { -1.0 };
+    let square =
+        square + poly_blep(phase, increment) - poly_blep(phase_wrap(phase + 0.5), increment);
+    saw + (square - saw) * mix
+}
+
+impl VoiceEngine for Flux {
+    fn event(&mut self, event: &MidiEvent) {
+        let key = |id, pitch| Key {
+            id,
+            pitch,
+            channel: event.channel,
+        };
+        match event.kind {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            } if velocity != 0 => {
+                self.note_on(key(note_id, pitch), velocity);
+            }
+            MidiEventKind::NoteOn { note_id, pitch, .. }
+            | MidiEventKind::NoteOff { note_id, pitch, .. } => {
+                let key = key(note_id, pitch);
+                self.quiet_frames = 0;
+                if !self.sustain.defer(key) {
+                    self.release(key);
+                }
+            }
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            } => {
+                self.sustain.pedal(event.channel, value);
+                while let Some(key) = self.sustain.release_next() {
+                    self.release(key);
+                }
+            }
+            MidiEventKind::AllNotesOff
+            | MidiEventKind::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => {
+                self.sustain = Sustain::default();
+                self.voices.fill(Voice::default());
+                self.quiet_frames = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn render(&mut self, output: &mut [[f32; 2]]) {
+        let inverse_rate = 1.0 / self.sample_rate;
+        let hiss = (self.age * 0.0025) as f32;
+        for frame in output {
+            if self.control_offset == 0 {
+                self.update_timbre();
+            }
+            self.control_offset = (self.control_offset + 1) % CONTROL_FRAMES;
+            self.drift_phase = phase_wrap(self.drift_phase + 0.4 * inverse_rate);
+            if self.quiet_frames == IDLE_SAMPLES {
+                xorshift32(&mut self.rng);
+                xorshift32(&mut self.rng);
+                continue;
+            }
+            let drift = f64::from(sin_phase_fast(self.drift_phase as f32));
+            let mut mono = 0.0;
+            let mut active = false;
+            let t = &self.timbre;
+            for voice in &mut self.voices {
+                if voice.env.stage == Stage::Off {
+                    continue;
+                }
+                voice.env.tick(&self.amp);
+                if voice.env.stage == Stage::Off {
+                    continue;
+                }
+                active = true;
+                voice.frequency += (voice.target - voice.frequency) * self.glide;
+                let cents = self.age * (f64::from(voice.detune) * 6.0 + drift * 4.0);
+                let increment =
+                    voice.frequency * self.tuning * (cents / 1200.0).exp2() * inverse_rate;
+                let [main, twin, sub] = &mut voice.phase;
+                let mut tone = morph(*main, increment, t.morph);
+                if t.unison > 1e-3 {
+                    let increment = increment * t.detune;
+                    tone = (tone + morph(*twin, increment, t.morph) * t.unison)
+                        * t.unison_normalization;
+                    *twin = phase_wrap(*twin + increment);
+                }
+                tone = tone * (1.0 - t.noise)
+                    + f64::from(xorshift32(&mut self.rng) * 2.0 - 1.0) * t.noise;
+                *main = phase_wrap(*main + increment);
+                let sub_sample = (TAU * *sub).sin() * f64::from(t.sub);
+                *sub = phase_wrap(*sub + increment * 0.5);
+                let driven =
+                    tanh_precise(((tone + sub_sample) * t.drive) as f32) * t.drive_normalization;
+                let sample = t.filter.tick(&mut voice.filter, f64::from(driven), 1) as f32;
+                mono += sample * voice.env.level * (0.4 + 0.6 * voice.velocity);
+            }
+
+            let wet = self.space.tick(mono);
+            let mut peak = 0.0_f32;
+            for (out, wet) in frame.iter_mut().zip(wet) {
+                let dry = mono * (1.0 - self.wet * 0.5);
+                let hiss = (xorshift32(&mut self.rng) * 2.0 - 1.0) * hiss;
+                let sample = tanh_precise((dry + wet * self.wet + hiss) * self.gain);
+                *out += sample;
+                peak = peak.max(sample.abs());
+            }
+            if active || peak > RELEASE_THRESHOLD {
+                self.quiet_frames = 0;
+            } else {
+                self.quiet_frames += 1;
+                if self.quiet_frames == IDLE_SAMPLES {
+                    self.space.clear();
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.voices.fill(Voice::default());
+        self.sustain = Sustain::default();
+        self.space.clear();
+        self.rng = RNG_SEED;
+        self.motion_phase = 0.0;
+        self.drift_phase = 0.0;
+        self.last_frequency = 0.0;
+        self.control_offset = 0;
+        self.quiet_frames = 0;
+    }
+
+    fn tail_frames(&self) -> u64 {
+        // Age hiss is a continuous noise floor. This bound covers the finite voice and
+        // reverb decay to the native release threshold.
+        let reverb = if self.wet > 0.0 {
+            (self.sample_rate * 3.0).ceil() as u64
+        } else {
+            0
+        };
+        self.amp.tail_frames().saturating_add(reverb)
+    }
+
+    fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
+        if samples_per_beat.is_finite() && samples_per_beat > 0.0 {
+            self.samples_per_beat = samples_per_beat;
+        }
+    }
+}

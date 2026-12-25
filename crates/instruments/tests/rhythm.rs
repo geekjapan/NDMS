@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_instruments::{Instrument, InstrumentError, REGISTRATIONS};
+use ndms_media::Audio;
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+
+#[path = "rhythm/allocator.rs"]
+mod allocator;
+
+const STATE: &[u8] = include_bytes!("rhythm/rhythm.bin");
+const PCM: &[u8] = include_bytes!("rhythm/rhythm.f32le");
+const PADS: [u8; 8] = [36, 38, 39, 37, 42, 46, 45, 41];
+
+fn new(state: Option<&[u8]>, dto: Value, rate: u32) -> Result<Instrument, InstrumentError> {
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("test.nota");
+    std::fs::create_dir_all(bundle.join("plugin-states")).unwrap();
+    std::fs::write(
+        bundle.join("project.json"),
+        r#"{"formatVersion":39,"tracks":[]}"#,
+    )
+    .unwrap();
+    let mut instrument = json!({"kind": 12, "slug": "rhythm"});
+    if let Some(state) = state {
+        std::fs::write(bundle.join("plugin-states/rhythm.bin"), state).unwrap();
+        instrument["state"] = json!("plugin-states/rhythm.bin");
+    }
+    if !dto.is_null() {
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        let frames = include_bytes!("rhythm/impulses.f32le")
+            .chunks_exact(8)
+            .map(|bytes| {
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    f32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                ]
+            })
+            .collect();
+        Audio {
+            sample_rate: 48000,
+            frames,
+        }
+        .write_wav(&bundle.join("samples/synthetic.wav"))
+        .unwrap();
+        instrument["voiceSamples"] = dto;
+    }
+    let doc = ProjectDocument::open(&bundle).unwrap();
+    Instrument::prepare(&doc, &json!({"instrument": instrument}), rate)
+}
+
+fn note(frame_offset: u32, pitch: u8) -> MidiEvent {
+    MidiEvent {
+        frame_offset,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind: MidiEventKind::NoteOn {
+            note_id: u64::from(pitch),
+            pitch,
+            velocity: 91,
+        },
+    }
+}
+
+#[test]
+fn all_eight_pads_match_isolated_native_hits() {
+    for (index, pitch) in PADS.into_iter().enumerate() {
+        let mut instrument = new(Some(STATE), Value::Null, 48000).unwrap();
+        let mut frames = [[0.0; 2]; 1024];
+        instrument.process(&mut frames, &[note(17, pitch)]);
+        let comparison = PCM[index * 8192..][..8192]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()));
+        let (mut max, mut signal, mut residual) = (0.0f32, 0.0f64, 0.0f64);
+        for (&actual, expected) in frames.iter().flatten().zip(comparison) {
+            let error = f64::from(actual - expected);
+            max = max.max(error.abs() as f32);
+            residual += error * error;
+            signal += f64::from(expected).powi(2);
+        }
+        let relative_rms = (residual / signal).sqrt();
+        assert!(signal > 0.01);
+        assert!(
+            max < 3e-5 && relative_rms < 5e-5,
+            "pitch {pitch}, max {max}, relative RMS {relative_rms}"
+        );
+        eprintln!("pitch {pitch}, max {max}, relative RMS {relative_rms}");
+        instrument.reset();
+        let mut rerender = [[0.0; 2]; 1024];
+        instrument.process(&mut rerender[..128], &[note(17, pitch)]);
+        instrument.process(&mut rerender[128..], &[]);
+        assert_eq!(frames, rerender);
+    }
+}
+
+#[test]
+fn legacy_headers_recover_the_same_parameters_and_steps() {
+    let registration = REGISTRATIONS.iter().find(|r| r.kind == 12).unwrap();
+    assert_eq!(registration.parameters.len(), 95);
+    for (version, count) in [(1, 60), (2, 85), (3, 93)] {
+        let mut state = STATE[..4 + count * 4].to_vec();
+        state[3] = b'0' + version;
+        if version == 1 {
+            state.extend_from_slice(&STATE[4 + 95 * 4..4 + 95 * 4 + 1540]);
+        } else {
+            state.extend_from_slice(&STATE[4 + 95 * 4..]);
+        }
+        let mut legacy = new(Some(&state), Value::Null, 44100).unwrap();
+        let mut current = new(Some(STATE), Value::Null, 44100).unwrap();
+        legacy.set_transport(0.0, 22050.0, true);
+        current.set_transport(0.0, 22050.0, true);
+        let mut a = [[0.0; 2]; 512];
+        let mut b = [[0.0; 2]; 512];
+        legacy.process(&mut a, &[]);
+        current.process(&mut b, &[]);
+        assert_eq!(a, b);
+        assert!(a.iter().any(|sample| sample[0].abs() > 0.01));
+    }
+}
+
+#[test]
+fn pad_parameters_are_independent_and_closed_hat_chokes_open_hat() {
+    let mut state = STATE.to_vec();
+    state[4 + 7 * 4 + 5 * 4..][..4].copy_from_slice(&0.0f32.to_le_bytes());
+    let mut original = new(Some(STATE), Value::Null, 48000).unwrap();
+    let mut changed = new(Some(&state), Value::Null, 48000).unwrap();
+    let mut a = [[0.0; 2]; 128];
+    let mut b = [[0.0; 2]; 128];
+    original.process(&mut a, &[note(0, 36)]);
+    changed.process(&mut b, &[note(0, 36)]);
+    assert_eq!(a, b);
+    changed.reset();
+    changed.process(&mut b, &[note(0, 38)]);
+    assert!(b.iter().all(|frame| *frame == [0.0; 2]));
+    original.reset();
+    original.process(&mut a, &[note(0, 46), note(0, 42)]);
+    changed.reset();
+    changed.process(&mut b, &[note(0, 42)]);
+    assert_eq!(a, b);
+    original.process(
+        &mut a,
+        &[MidiEvent {
+            kind: MidiEventKind::AllNotesOff,
+            ..note(0, 42)
+        }],
+    );
+    assert!(a.iter().all(|sample| *sample == [0.0; 2]));
+}
+
+#[test]
+fn malformed_and_missing_pad_sources_are_errors() {
+    assert!(new(Some(&STATE[..1024]), Value::Null, 48000).is_err());
+    assert!(
+        new(
+            Some(STATE),
+            json!([{"voice":0,"sample":"samples/not-there.wav"}]),
+            48000
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn reverse_sample_and_pad_insert_match_native() {
+    let state = include_bytes!("rhythm/sample.bin");
+    let pcm = include_bytes!("rhythm/sample.f32le");
+    let dto = json!([{"voice":0,"sample":"samples/synthetic.wav"}]);
+    let mut rhythm = new(Some(state), dto, 48000).unwrap();
+    let mut frames = [[0.0; 2]; 512];
+    allocator::assert_no_heap(|| {
+        rhythm.process(&mut frames, &[note(17, 36)]);
+        rhythm.reset();
+    });
+    let max = frames
+        .iter()
+        .flatten()
+        .zip(pcm.chunks_exact(4))
+        .map(|(&actual, bytes)| (actual - f32::from_le_bytes(bytes.try_into().unwrap())).abs())
+        .fold(0.0, f32::max);
+    assert!(frames.iter().any(|sample| sample[0].abs() > 0.01));
+    eprintln!("Rhythm reverse sample with Utility, max {max}");
+    assert!(max < 3e-4, "reverse sample with Utility max {max}");
+}
