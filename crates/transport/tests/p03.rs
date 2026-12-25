@@ -93,11 +93,28 @@ fn same_beat_keeps_arriving_and_departing_values() {
         ]}
     });
     let tempo = TempoMap::from_manifest(&manifest).unwrap();
+    assert!(tempo.has_tempo_lane());
+    assert_eq!(tempo.change_beats().collect::<Vec<_>>(), [0.0, 4.0]);
     assert_eq!(tempo.bpm_at(4.0 - 1e-8), 100.0);
     assert_eq!(tempo.bpm_at(4.0), 140.0);
     assert_eq!(tempo.bpm_at(4.1), 140.0);
     assert_eq!(tempo.beat_to_frame(4.0, 48_000), 115_200);
     assert_eq!(tempo.beat_to_frame(5.0, 48_000), 135_771);
+}
+
+#[test]
+fn a_flat_tempo_lane_still_has_an_automation_origin() {
+    let fixed = TempoMap::constant(120.0).unwrap();
+    let automated = TempoMap::from_points(&[TempoPoint {
+        beat: 0.0,
+        bpm: 120.0,
+        curve: 0.0,
+    }])
+    .unwrap();
+    assert_eq!(fixed.change_beats().collect::<Vec<_>>(), [0.0]);
+    assert_eq!(automated.change_beats().collect::<Vec<_>>(), [0.0]);
+    assert!(!fixed.has_tempo_lane());
+    assert!(automated.has_tempo_lane());
 }
 
 #[test]

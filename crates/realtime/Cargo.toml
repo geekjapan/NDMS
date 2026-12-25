@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-realtime"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+ndms-engine = { path = "../engine" }
+rtrb = "0.4.1"
+thiserror = "2"
+
+[dev-dependencies]
+ndms-project = { path = "../project" }

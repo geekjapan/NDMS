@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Nota.Application" HintPath="$(NotaManagedDir)/Nota.Application.dll" />
+    <Reference Include="Nota.Engine" HintPath="$(NotaManagedDir)/Nota.Engine.dll" />
+    <Reference Include="Nota.Infrastructure" HintPath="$(NotaManagedDir)/Nota.Infrastructure.dll" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,766 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Mute/Solo semantics adapted from Track.Mixer.cs, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_project::ProjectDocument;
+use serde_json::{Map, Value, json};
+
+use crate::identity::{ClipIdentity, ClipPosition, Identities, TrackIdentity, items};
+use crate::{
+    ClipId, ClipKind, Command, ExpressionDimension, NoteId, SessionError, TrackId, TrackKind,
+    routing,
+};
+
+pub(crate) struct Candidate<'a> {
+    document: &'a ProjectDocument,
+    manifest: Value,
+    ids: Identities,
+}
+
+impl<'a> Candidate<'a> {
+    pub fn new(document: &'a ProjectDocument, ids: &Identities) -> Self {
+        Self {
+            document,
+            manifest: document.manifest().clone(),
+            ids: ids.clone(),
+        }
+    }
+
+    pub fn finish(self) -> (Value, Identities) {
+        (self.manifest, self.ids)
+    }
+
+    pub fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
+        use Command::*;
+        match command {
+            SetVolume { track, value } => {
+                validate_number(*value, 0., 1.5, "volume must be between 0 and 1.5")?;
+                set_number(self.track_mut(*track)?, "volume", *value, 1.)?;
+            }
+            SetPan { track, value } => {
+                validate_number(*value, -1., 1., "pan must be between -1 and 1")?;
+                set_number(self.track_mut(*track)?, "pan", *value, 0.)?;
+            }
+            SetMute { track, value } => set_mute(self.track_mut(*track)?, *value)?,
+            SetSolo { track, value } => set_solo(self.track_mut(*track)?, *value)?,
+            SetTempo { bpm } => {
+                validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
+                set_number(&mut self.manifest["transport"], "bpm", *bpm, 120.)?;
+            }
+            RenameTrack { track, name } => {
+                validate_name(name)?;
+                object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
+            }
+            CreateTrack { kind, name } => self.create_track(*kind, name)?,
+            MoveTrack { track, index } => self.move_track(*track, *index)?,
+            DeleteTrack { track } => self.delete_track(*track)?,
+            CreateMidiClip {
+                track,
+                start_beat,
+                length_beats,
+            } => {
+                validate_span(*start_beat, *length_beats)?;
+                let track = self.track_index(*track)?;
+                self.insert_clip(track, ClipKind::Midi, json!({
+                    "startBeat": start_beat, "lengthBeats": length_beats, "active": true, "notes": []
+                }))?;
+            }
+            CreateAudioClip {
+                track,
+                start_beat,
+                sample,
+            } => {
+                validate_position(*start_beat)?;
+                let track = self.track_index(*track)?;
+                self.document.resolve_sample(sample)?;
+                self.insert_clip(track, ClipKind::Audio, json!({
+                    "sample": sample, "startBeat": start_beat, "active": true, "lengthFrames": 0,
+                    "sourceOffsetFrames": 0, "gain": 1
+                }))?;
+            }
+            MoveClip {
+                clip,
+                track,
+                start_beat,
+            } => {
+                self.move_clip(*clip, *track, *start_beat)?;
+            }
+            DeleteClip { clip } => {
+                let position = self.clip_position(*clip)?;
+                self.remove_clip(position)?;
+            }
+            MakeClipUnique { clip } => {
+                let position = self.clip_position(*clip)?;
+                if source_id(self.clip(position))?.is_some() {
+                    object(self.clip_mut(position)?, "clip")?.remove("clipSourceId");
+                }
+            }
+            DuplicateClip {
+                clip,
+                track,
+                start_beat,
+                linked,
+            } => {
+                self.duplicate_clip(*clip, *track, *start_beat, *linked)?;
+            }
+            CreateNote {
+                clip,
+                pitch,
+                start,
+                length,
+                velocity,
+            } => {
+                validate_span(*start, *length)?;
+                validate_number(*velocity, 0., 1., "note velocity must be between 0 and 1")?;
+                if *pitch > 127 {
+                    return Err(SessionError::InvalidEdit(
+                        "MIDI pitch must be between 0 and 127",
+                    ));
+                }
+                let position = self.clip_position(*clip)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::Append(json!({
+                        "pitch": pitch, "start": start, "length": length, "velocity": velocity
+                    })),
+                )?;
+            }
+            MoveNote { note, start } => {
+                let (position, index) = self.note_position(*note)?;
+                validate_span(*start, note_length(&self.clip(position)["notes"][index])?)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::Move {
+                        index,
+                        start: *start,
+                    },
+                )?;
+            }
+            DuplicateNote { note, start } => {
+                let (position, index) = self.note_position(*note)?;
+                validate_span(*start, note_length(&self.clip(position)["notes"][index])?)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::Duplicate {
+                        index,
+                        start: *start,
+                    },
+                )?;
+            }
+            DeleteNote { note } => {
+                let (position, index) = self.note_position(*note)?;
+                self.edit_notes(position, NoteEdit::Delete { index })?;
+            }
+            SetNoteExpression {
+                note,
+                dimension,
+                points,
+            } => {
+                let (position, index) = self.note_position(*note)?;
+                let length = note_length(&self.clip(position)["notes"][index])?;
+                validate_expression(*dimension, points, length)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::Expression {
+                        index,
+                        dimension: *dimension,
+                        points,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn track_index(&self, id: TrackId) -> Result<usize, SessionError> {
+        self.ids
+            .track_index(id)
+            .ok_or(SessionError::UnknownTrack(id))
+    }
+
+    fn track_mut(&mut self, id: TrackId) -> Result<&mut Value, SessionError> {
+        let index = self.track_index(id)?;
+        self.tracks_mut()?
+            .get_mut(index)
+            .ok_or(SessionError::UnknownTrack(id))
+    }
+
+    fn tracks(&self) -> &[Value] {
+        items(&self.manifest["tracks"])
+    }
+
+    fn tracks_mut(&mut self) -> Result<&mut Vec<Value>, SessionError> {
+        list(&mut self.manifest, "tracks")
+    }
+
+    fn create_track(&mut self, kind: TrackKind, name: &str) -> Result<(), SessionError> {
+        validate_name(name)?;
+        let return_index = if kind == TrackKind::Return {
+            routing::next_return_slot(self.tracks())?
+        } else {
+            -1
+        };
+        let mut track = json!({
+            "type": kind.code(), "name": name, "volume": 1, "pan": 0, "mute": false,
+            "solo": false, "armed": false, "returnIndex": return_index, "groupId": -1,
+            "colorIndex": -1, "recordInput": 0, "monitor": false, "midiFrom": -1,
+            "sends": [0, 0, 0, 0], "midiEffects": [], "devices": [], "midiClips": [],
+            "audioClips": [], "sessionSlots": [], "automation": [], "modulators": [], "cvLinks": []
+        });
+        if kind == TrackKind::Audio {
+            track["inputChannels"] = json!(1);
+            track["inputFirst"] = json!(1);
+            track["inputWidth"] = json!(1);
+        } else if kind == TrackKind::Instrument {
+            track["instrument"] = json!({ "kind": 0 });
+        }
+        self.ids.0.push(TrackIdentity::from_track(&track));
+        self.tracks_mut()?.push(track);
+        Ok(())
+    }
+
+    fn move_track(&mut self, id: TrackId, destination: usize) -> Result<(), SessionError> {
+        let source = self.track_index(id)?;
+        let count = self.tracks().len();
+        if destination >= count {
+            return Err(SessionError::InvalidEdit(
+                "track destination index is out of bounds",
+            ));
+        }
+        if destination == source {
+            return Ok(());
+        }
+        if track_is_return(&self.tracks()[source]) {
+            return Err(SessionError::InvalidEdit(
+                "return tracks cannot be reordered",
+            ));
+        }
+        let mut order: Vec<_> = (0..count).collect();
+        move_item(&mut order, source, destination);
+        let mut positions = vec![None; count];
+        for (new, old) in order.into_iter().enumerate() {
+            positions[old] = Some(new);
+        }
+        routing::remap(&mut self.manifest, &positions)?;
+        move_item(self.tracks_mut()?, source, destination);
+        move_item(&mut self.ids.0, source, destination);
+        Ok(())
+    }
+
+    fn delete_track(&mut self, id: TrackId) -> Result<(), SessionError> {
+        let index = self.track_index(id)?;
+        let count = self.tracks().len();
+        let return_slot = self.tracks()[..index]
+            .iter()
+            .filter(|track| track_is_return(track))
+            .count();
+        let removed = self.tracks_mut()?.remove(index);
+        self.ids.0.remove(index);
+        let positions: Vec<_> = (0..count)
+            .map(|old| (old != index).then(|| if old < index { old } else { old - 1 }))
+            .collect();
+        routing::remap(&mut self.manifest, &positions)?;
+        if track_is_return(&removed) {
+            routing::remove_return(&mut self.manifest, &removed, return_slot)?;
+        }
+        Ok(())
+    }
+
+    fn clip_position(&self, id: ClipId) -> Result<ClipPosition, SessionError> {
+        self.ids
+            .clip_position(id)
+            .ok_or(SessionError::UnknownClip(id))
+    }
+
+    fn note_position(&self, id: NoteId) -> Result<(ClipPosition, usize), SessionError> {
+        self.ids
+            .note_position(id)
+            .ok_or(SessionError::UnknownNote(id))
+    }
+
+    fn clip(&self, position: ClipPosition) -> &Value {
+        &self.tracks()[position.track][position.kind.field()][position.index]
+    }
+
+    fn clip_mut(&mut self, position: ClipPosition) -> Result<&mut Value, SessionError> {
+        list(
+            &mut self.tracks_mut()?[position.track],
+            position.kind.field(),
+        )?
+        .get_mut(position.index)
+        .ok_or(SessionError::MalformedField(position.kind.field()))
+    }
+
+    fn clip_track(&self, track: usize, kind: ClipKind) -> Result<(), SessionError> {
+        let code = self.tracks()[track]["type"].as_u64().unwrap_or(0);
+        if code != u64::from(kind.track_kind().code()) {
+            return Err(SessionError::InvalidEdit(
+                "clip kind does not match destination track",
+            ));
+        }
+        Ok(())
+    }
+
+    fn insert_clip(
+        &mut self,
+        track: usize,
+        kind: ClipKind,
+        clip: Value,
+    ) -> Result<(), SessionError> {
+        self.clip_track(track, kind)?;
+        let identity = ClipIdentity::from_clip(&clip);
+        list(&mut self.tracks_mut()?[track], kind.field())?.push(clip);
+        self.ids.0[track].clips_mut(kind).push(identity);
+        Ok(())
+    }
+
+    fn remove_clip(
+        &mut self,
+        position: ClipPosition,
+    ) -> Result<(Value, ClipIdentity), SessionError> {
+        let clip = list(
+            &mut self.tracks_mut()?[position.track],
+            position.kind.field(),
+        )?
+        .remove(position.index);
+        let identity = self.ids.0[position.track]
+            .clips_mut(position.kind)
+            .remove(position.index);
+        Ok((clip, identity))
+    }
+
+    fn validate_placement(
+        &self,
+        source: ClipPosition,
+        destination: usize,
+        start: f64,
+    ) -> Result<(), SessionError> {
+        self.clip_track(destination, source.kind)?;
+        validate_position(start)?;
+        let clip = self.clip(source);
+        match source.kind {
+            ClipKind::Midi => {
+                let length = clip["lengthBeats"]
+                    .as_f64()
+                    .ok_or(SessionError::MalformedField("lengthBeats"))?;
+                validate_span(start, length)?;
+                if source.track != destination
+                    && items(&clip["notes"])
+                        .iter()
+                        .any(|note| note["articulation"].as_u64().is_some_and(|id| id != 0))
+                    && self.tracks()[source.track]["articulationMap"]
+                        != self.tracks()[destination]["articulationMap"]
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "destination track has a different articulation map",
+                    ));
+                }
+            }
+            ClipKind::Audio => {
+                if source.track != destination && !clip["takeId"].is_null() {
+                    return Err(SessionError::InvalidEdit(
+                        "audio take clips cannot change tracks",
+                    ));
+                }
+                if start != clip["startBeat"].as_f64().unwrap_or(0.)
+                    && !clip["retainedTiming"].is_null()
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "audio clips with retained timing cannot change beat",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn move_clip(&mut self, id: ClipId, track: TrackId, start: f64) -> Result<(), SessionError> {
+        let source = self.clip_position(id)?;
+        let destination = self.track_index(track)?;
+        self.validate_placement(source, destination, start)?;
+        if source.track == destination {
+            set_number(self.clip_mut(source)?, "startBeat", start, 0.)?;
+        } else {
+            let (mut clip, identity) = self.remove_clip(source)?;
+            set_number(&mut clip, "startBeat", start, 0.)?;
+            list(&mut self.tracks_mut()?[destination], source.kind.field())?.push(clip);
+            self.ids.0[destination]
+                .clips_mut(source.kind)
+                .push(identity);
+        }
+        Ok(())
+    }
+
+    fn duplicate_clip(
+        &mut self,
+        id: ClipId,
+        track: TrackId,
+        start: f64,
+        linked: bool,
+    ) -> Result<(), SessionError> {
+        let source = self.clip_position(id)?;
+        let destination = self.track_index(track)?;
+        self.validate_placement(source, destination, start)?;
+        let mut clip = self.clip(source).clone();
+        let existing_link = source_id(&clip)?;
+        if linked {
+            let group = existing_link.unwrap_or_else(|| self.new_clip_source());
+            object(self.clip_mut(source)?, "clip")?.insert("clipSourceId".into(), json!(group));
+            object(&mut clip, "clip")?.insert("clipSourceId".into(), json!(group));
+        } else {
+            object(&mut clip, "clip")?.remove("clipSourceId");
+        }
+        set_number(&mut clip, "startBeat", start, 0.)?;
+        self.insert_clip(destination, source.kind, clip)
+    }
+
+    fn new_clip_source(&self) -> u64 {
+        let used: std::collections::HashSet<_> = self
+            .tracks()
+            .iter()
+            .flat_map(|track| {
+                [ClipKind::Midi, ClipKind::Audio]
+                    .into_iter()
+                    .flat_map(|kind| items(&track[kind.field()]))
+            })
+            .filter_map(|clip| clip["clipSourceId"].as_u64())
+            .collect();
+        (1..)
+            .find(|id| !used.contains(id))
+            .expect("unused project clip source ID")
+    }
+
+    fn edit_notes(
+        &mut self,
+        position: ClipPosition,
+        edit: NoteEdit<'_>,
+    ) -> Result<(), SessionError> {
+        if position.kind != ClipKind::Midi {
+            return Err(SessionError::InvalidEdit("notes require a MIDI clip"));
+        }
+        let original = self.clip(position);
+        let mut peers = vec![position];
+        if let Some(group) = source_id(original)? {
+            for (track, value) in self.tracks().iter().enumerate() {
+                for (index, clip) in items(&value["midiClips"]).iter().enumerate() {
+                    let peer = ClipPosition {
+                        track,
+                        kind: ClipKind::Midi,
+                        index,
+                    };
+                    if peer != position && clip["clipSourceId"].as_u64() == Some(group) {
+                        let notes = items(&original["notes"]);
+                        let peer_notes = items(&clip["notes"]);
+                        if notes.len() != peer_notes.len()
+                            || edit
+                                .index()
+                                .is_some_and(|index| !same_note(&notes[index], &peer_notes[index]))
+                        {
+                            return Err(SessionError::InvalidEdit(
+                                "linked MIDI clips have different notes",
+                            ));
+                        }
+                        peers.push(peer);
+                    }
+                }
+            }
+        }
+        for peer in peers {
+            let change = edit.apply(list(self.clip_mut(peer)?, "notes")?)?;
+            match change {
+                NoteIdentityChange::Append => self.ids.clip_mut(peer).notes.push(NoteId::new()),
+                NoteIdentityChange::Delete(index) => {
+                    self.ids.clip_mut(peer).notes.remove(index);
+                }
+                NoteIdentityChange::Keep => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn track_is_return(track: &Value) -> bool {
+    track["type"].as_u64() == Some(u64::from(TrackKind::Return.code()))
+}
+
+fn move_item<T>(items: &mut Vec<T>, source: usize, destination: usize) {
+    let item = items.remove(source);
+    items.insert(destination, item);
+}
+
+fn source_id(clip: &Value) -> Result<Option<u64>, SessionError> {
+    let source = &clip["clipSourceId"];
+    if source.is_null() || source.as_u64() == Some(0) {
+        return Ok(None);
+    }
+    source
+        .as_u64()
+        .map(Some)
+        .ok_or(SessionError::MalformedField("clipSourceId"))
+}
+
+fn same_note(left: &Value, right: &Value) -> bool {
+    [
+        "pitch",
+        "start",
+        "length",
+        "velocity",
+        "mpe",
+        "articulation",
+        "muted",
+    ]
+    .into_iter()
+    .all(|field| left[field] == right[field])
+}
+
+fn validate_name(name: &str) -> Result<(), SessionError> {
+    if name.trim().is_empty() || name.contains('\0') {
+        return Err(SessionError::InvalidEdit(
+            "track name must have visible text and no NUL",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_number(
+    number: f64,
+    min: f64,
+    max: f64,
+    message: &'static str,
+) -> Result<(), SessionError> {
+    if (min..=max).contains(&number) {
+        Ok(())
+    } else {
+        Err(SessionError::InvalidEdit(message))
+    }
+}
+
+fn validate_position(start: f64) -> Result<(), SessionError> {
+    validate_number(
+        start,
+        0.,
+        f64::MAX,
+        "beat position must be finite and nonnegative",
+    )
+}
+
+fn validate_span(start: f64, length: f64) -> Result<(), SessionError> {
+    validate_position(start)?;
+    if length <= 0. || !(start + length).is_finite() {
+        return Err(SessionError::InvalidEdit(
+            "length must define a finite positive span",
+        ));
+    }
+    Ok(())
+}
+
+fn note_length(note: &Value) -> Result<f64, SessionError> {
+    note["length"]
+        .as_f64()
+        .ok_or(SessionError::MalformedField("note.length"))
+}
+
+fn validate_expression(
+    dimension: ExpressionDimension,
+    points: &[[f64; 2]],
+    length: f64,
+) -> Result<(), SessionError> {
+    let (min, max) = dimension.range();
+    let mut previous = 0.;
+    for &[beat, value] in points {
+        validate_number(
+            beat,
+            previous,
+            length,
+            "expression beats must be ordered and within the note",
+        )?;
+        validate_number(value, min, max, "expression value out of range")?;
+        previous = beat;
+    }
+    Ok(())
+}
+
+enum NoteEdit<'a> {
+    Append(Value),
+    Move {
+        index: usize,
+        start: f64,
+    },
+    Duplicate {
+        index: usize,
+        start: f64,
+    },
+    Delete {
+        index: usize,
+    },
+    Expression {
+        index: usize,
+        dimension: ExpressionDimension,
+        points: &'a [[f64; 2]],
+    },
+}
+
+enum NoteIdentityChange {
+    Keep,
+    Append,
+    Delete(usize),
+}
+
+impl NoteEdit<'_> {
+    fn index(&self) -> Option<usize> {
+        match self {
+            Self::Append(_) => None,
+            Self::Move { index, .. }
+            | Self::Duplicate { index, .. }
+            | Self::Delete { index }
+            | Self::Expression { index, .. } => Some(*index),
+        }
+    }
+
+    fn apply(&self, notes: &mut Vec<Value>) -> Result<NoteIdentityChange, SessionError> {
+        match *self {
+            Self::Append(ref note) => {
+                notes.push(note.clone());
+                Ok(NoteIdentityChange::Append)
+            }
+            Self::Move { index, start } => {
+                set_number(&mut notes[index], "start", start, 0.)?;
+                Ok(NoteIdentityChange::Keep)
+            }
+            Self::Duplicate { index, start } => {
+                let mut copy = notes[index].clone();
+                set_number(&mut copy, "start", start, 0.)?;
+                notes.push(copy);
+                Ok(NoteIdentityChange::Append)
+            }
+            Self::Delete { index } => {
+                notes.remove(index);
+                Ok(NoteIdentityChange::Delete(index))
+            }
+            Self::Expression {
+                index,
+                dimension,
+                points,
+            } => {
+                set_expression(&mut notes[index], dimension, points)?;
+                Ok(NoteIdentityChange::Keep)
+            }
+        }
+    }
+}
+
+fn set_expression(
+    note: &mut Value,
+    dimension: ExpressionDimension,
+    points: &[[f64; 2]],
+) -> Result<(), SessionError> {
+    let note = object(note, "note")?;
+    let field = dimension.field();
+    if points.is_empty() && note.get("mpe").is_none_or(Value::is_null) {
+        return Ok(());
+    }
+    let mpe = note.entry("mpe").or_insert_with(|| json!({}));
+    if mpe.is_null() {
+        *mpe = json!({});
+    }
+    let mpe = object(mpe, "mpe")?;
+    if points.is_empty() {
+        if mpe.remove(field).is_some() && mpe.is_empty() {
+            note.remove("mpe");
+        }
+    } else {
+        let flat: Vec<_> = points.iter().flatten().copied().collect();
+        let same = mpe.get(field).and_then(Value::as_array).is_some_and(|old| {
+            old.len() == flat.len()
+                && old
+                    .iter()
+                    .zip(&flat)
+                    .all(|(value, number)| value.as_f64() == Some(*number))
+        });
+        if !same {
+            mpe.insert(field.into(), json!(flat));
+        }
+    }
+    Ok(())
+}
+
+fn set_mute(track: &mut Value, on: bool) -> Result<(), SessionError> {
+    let solo = track["solo"].as_bool().unwrap_or(false);
+    if solo && !on {
+        return Ok(());
+    }
+    set_bool(track, "mute", on)?;
+    if on {
+        set_bool(track, "solo", false)?;
+    }
+    clear_saved_mute(track)
+}
+
+fn set_solo(track: &mut Value, on: bool) -> Result<(), SessionError> {
+    let was_solo = track["solo"].as_bool().unwrap_or(false);
+    if on == was_solo {
+        return Ok(());
+    }
+    let mute = track["mute"].as_bool().unwrap_or(false);
+    let saved = track["muteBeforeSolo"].as_bool().unwrap_or(false) || mute;
+    set_bool(track, "solo", on)?;
+    if on {
+        set_bool(track, "mute", false)?;
+        if mute {
+            set_bool(track, "muteBeforeSolo", true)?;
+        } else {
+            clear_saved_mute(track)?;
+        }
+    } else {
+        set_bool(track, "mute", saved)?;
+        clear_saved_mute(track)?;
+    }
+    Ok(())
+}
+
+fn clear_saved_mute(track: &mut Value) -> Result<(), SessionError> {
+    if track["muteBeforeSolo"].as_bool() == Some(true) {
+        object(track, "track")?.remove("muteBeforeSolo");
+    }
+    Ok(())
+}
+
+pub(crate) fn object<'a>(
+    value: &'a mut Value,
+    field: &'static str,
+) -> Result<&'a mut Map<String, Value>, SessionError> {
+    value
+        .as_object_mut()
+        .ok_or(SessionError::MalformedField(field))
+}
+
+pub(crate) fn list<'a>(
+    value: &'a mut Value,
+    field: &'static str,
+) -> Result<&'a mut Vec<Value>, SessionError> {
+    object(value, field)?
+        .entry(field)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or(SessionError::MalformedField(field))
+}
+
+fn set_number(
+    value: &mut Value,
+    field: &'static str,
+    number: f64,
+    default: f64,
+) -> Result<(), SessionError> {
+    let object = object(value, field)?;
+    if object.get(field).map_or(Some(default), Value::as_f64) != Some(number) {
+        object.insert(field.into(), json!(number));
+    }
+    Ok(())
+}
+
+fn set_bool(value: &mut Value, field: &'static str, flag: bool) -> Result<(), SessionError> {
+    let object = object(value, field)?;
+    if object.get(field).map_or(Some(false), Value::as_bool) != Some(flag) {
+        object.insert(field.into(), json!(flag));
+    }
+    Ok(())
+}

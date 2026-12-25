@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod edit;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +15,7 @@ use serde_json::{Value, json};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Inspect and render Nota projects with the NDMS Rust engine"
+    about = "Inspect, edit, save and render Nota projects with the NDMS Rust engine"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,6 +40,33 @@ impl Input {
 
 #[derive(Subcommand)]
 enum Operation {
+    /// Create an empty project or import one WAV into a new project
+    New {
+        #[command(flatten)]
+        target: edit::Destination,
+        #[arg(long)]
+        wav: Option<PathBuf>,
+    },
+    /// Apply mixer/tempo edits as one transaction and save to a new bundle
+    SaveAs {
+        #[command(flatten)]
+        input: Input,
+        #[command(flatten)]
+        target: edit::Destination,
+    },
+    /// Read all recorded versions, parents and the current head
+    History { bundle: PathBuf },
+    /// Restore one saved version into a new editable bundle
+    Checkout {
+        bundle: PathBuf,
+        version: String,
+        destination: PathBuf,
+    },
+    /// Inspect the last interrupted session, optionally restoring to a new path
+    Recover {
+        recovery_dir: PathBuf,
+        destination: Option<PathBuf>,
+    },
     /// Report import warnings, track names, levels and clip counts
     Inspect {
         #[command(flatten)]
@@ -121,6 +150,34 @@ fn inspect(doc: &ProjectDocument, include_manifest: bool) -> Value {
 
 fn main() -> Result<()> {
     let result = match Cli::parse().command {
+        Operation::New { target, wav } => target.write(edit::create(wav)?)?,
+        Operation::SaveAs { input, target } => {
+            target.write(ndms_session::ProjectSession::new(input.open()?))?
+        }
+        Operation::History { bundle } => {
+            serde_json::to_value(ndms_history::read_history(&bundle)?)?
+        }
+        Operation::Checkout {
+            bundle,
+            version,
+            destination,
+        } => inspect(
+            &ndms_history::checkout_version(&bundle, &version, &destination)?,
+            false,
+        ),
+        Operation::Recover {
+            recovery_dir,
+            destination,
+        } => {
+            let recovery = ndms_history::RecoveryStore::new(&recovery_dir)
+                .discover()?
+                .context("no interrupted session found")?;
+            if let Some(destination) = destination {
+                inspect(&recovery.restore(&destination)?, false)
+            } else {
+                json!({"original_path": recovery.original_path, "saved_at": recovery.saved_at})
+            }
+        }
         Operation::Inspect { input, manifest } => inspect(&input.open()?, manifest),
         Operation::Time {
             input,

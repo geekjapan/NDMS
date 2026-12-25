@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod fs;
+mod recovery;
+mod versions;
+
+pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
+pub use versions::{
+    HistoryIndex, Version, checkout_version, commit_version, read_history, save_version,
+};
+
+use std::io;
+use std::path::PathBuf;
+
+use ndms_project::ProjectError;
+use ndms_storage::SaveError;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum HistoryError {
+    #[error("history I/O at {path}: {source}")]
+    Io { path: PathBuf, source: io::Error },
+    #[error("unsafe history path: {0}")]
+    UnsafePath(PathBuf),
+    #[error("invalid history index: {0}")]
+    InvalidIndex(String),
+    #[error("invalid history object: {0}")]
+    InvalidObject(PathBuf),
+    #[error("history data exceeds its size limit: {0}")]
+    SizeLimit(PathBuf),
+    #[error("cannot restore unversioned project data at {path}: {reason}")]
+    UnversionedState { path: PathBuf, reason: &'static str },
+    #[error("project version {0} does not exist")]
+    UnknownVersion(String),
+    #[error("another process is using {0}")]
+    Busy(PathBuf),
+    #[error("history changed while the operation was preparing: {0}")]
+    Changed(PathBuf),
+    #[error("invalid recovery state: {0}")]
+    InvalidRecovery(String),
+    #[error(transparent)]
+    Project(#[from] ProjectError),
+    #[error(transparent)]
+    Save(#[from] SaveError),
+}

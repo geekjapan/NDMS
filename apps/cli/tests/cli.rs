@@ -114,3 +114,138 @@ fn partial_last_block_seek_and_no_overwrite() {
     success(ndms("render").arg(&pcm).args(["--format", "pcm16"]));
     assert_eq!(Audio::read(&pcm).unwrap().frames.len(), 4800);
 }
+
+fn cli(operation: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ndms"));
+    cmd.arg(operation);
+    cmd
+}
+
+#[test]
+fn save_as_reopens_unknown_metadata_and_keeps_source_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = fixture().join("project.json");
+    let before = fs::read(&original).unwrap();
+    let saved = dir.path().join("別名.nota");
+    let edited = success(ndms("save-as").arg(&saved).args([
+        "--volume",
+        "0.25",
+        "--pan",
+        "-0.5",
+        "--bpm",
+        "96",
+        "--name",
+        "テスト",
+        "--mute",
+        "false",
+    ]));
+    assert_eq!(edited["tracks"][0]["volume"], 0.25);
+    assert_eq!(edited["bpm"], 96.);
+    let after = success(cli("inspect").arg(&saved).arg("--manifest"));
+    assert_eq!(after["manifest"]["extraProbe"], 7);
+    assert_eq!(after["manifest"]["tracks"][0]["pan"], -0.5);
+    assert_eq!(after["tracks"][0]["name"], "テスト");
+    let prior_save = fs::read(saved.join("project.json")).unwrap();
+    assert!(
+        !ndms("save-as")
+            .arg(&saved)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(saved.join("project.json")).unwrap(), prior_save);
+    assert_eq!(fs::read(original).unwrap(), before);
+    let rejected = dir.path().join("invalid.nota");
+    for args in [
+        vec!["--volume", "2"],
+        vec!["--track", "4", "--name", "x"],
+        vec!["--bpm", "110", "--pan", "-3"],
+    ] {
+        assert!(
+            !ndms("save-as")
+                .arg(&rejected)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!rejected.exists());
+    }
+}
+
+#[test]
+fn import_audio_record_versions_and_checkout_to_independent_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("最初.nota");
+    let input = fixture().parent().unwrap().join("impulse.wav");
+    let first = success(cli("new").arg(&source).arg("--wav").arg(&input).args([
+        "--volume",
+        "0.5",
+        "--version-note",
+        "first",
+    ]));
+    assert_eq!(first["track_count"], 1);
+    let latest = dir.path().join("最新.nota");
+    success(cli("save-as").arg(&source).arg(&latest).args([
+        "--volume",
+        "0.125",
+        "--version-note",
+        "second",
+    ]));
+    let history = success(cli("history").arg(&latest));
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["id"], versions[1]["parent"]);
+    assert_eq!(history["head"], versions[1]["id"]);
+    let restored = dir.path().join("復元.nota");
+    let report = success(
+        cli("checkout")
+            .arg(&latest)
+            .arg(versions[0]["id"].as_str().unwrap())
+            .arg(&restored),
+    );
+    assert_eq!(report["tracks"][0]["volume"], 0.5);
+    assert_eq!(success(cli("history").arg(&latest)), history);
+    let pcm = dir.path().join("audio.pcm");
+    success(
+        cli("render")
+            .arg(&restored)
+            .arg(&pcm)
+            .args(["--frames", "8192", "--format", "f32le"]),
+    );
+    let actual = fs::read(pcm).unwrap();
+    let expected = include_bytes!("../../../tests/reference/offline128.f32le");
+    assert_eq!(actual.len(), expected.len());
+    assert!(
+        actual
+            .chunks_exact(4)
+            .zip(expected.chunks_exact(4))
+            .all(|(a, b)| {
+                (f32::from_le_bytes(a.try_into().unwrap())
+                    - f32::from_le_bytes(b.try_into().unwrap()))
+                .abs()
+                    <= 1e-6
+            })
+    );
+}
+
+#[test]
+fn recover_reopens_an_interrupted_session_without_consuming_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("recovery");
+    let doc = ndms_project::ProjectDocument::open(&fixture()).unwrap();
+    let store = ndms_history::RecoveryStore::new(&root);
+    let mut session = store.begin_session().unwrap();
+    session.autosave(&doc, Some(doc.root())).unwrap();
+    drop(session);
+    let report = success(cli("recover").arg(&root));
+    assert_eq!(report["original_path"], doc.root().to_str().unwrap());
+    let restored = dir.path().join("recovered.nota");
+    assert_eq!(
+        success(cli("recover").arg(&root).arg(&restored))["track_count"],
+        1
+    );
+    assert_eq!(report, success(cli("recover").arg(&root)));
+}

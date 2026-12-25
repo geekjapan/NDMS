@@ -3,8 +3,12 @@ resolver = "3"
 members = [
     "apps/cli",
     "crates/engine",
+    "crates/history",
     "crates/media",
     "crates/project",
+    "crates/realtime",
+    "crates/session",
+    "crates/storage",
     "crates/transport",
     "tools/check",
 ]

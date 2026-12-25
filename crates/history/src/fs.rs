@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+use std::fs::OpenOptions;
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use tempfile::TempDir;
+
+use crate::HistoryError;
+
+pub(crate) fn io_at(path: &Path, source: io::Error) -> HistoryError {
+    HistoryError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+pub(crate) fn real_dir(path: &Path) -> Result<PathBuf, HistoryError> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| io_at(path, e))?;
+    if !metadata.is_dir() {
+        return Err(HistoryError::UnsafePath(path.to_owned()));
+    }
+    path.canonicalize().map_err(|e| io_at(path, e))
+}
+
+pub(crate) fn checked_metadata(
+    root: &Path,
+    relative: &Path,
+) -> Result<Option<Metadata>, HistoryError> {
+    let mut path = root.to_owned();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(HistoryError::UnsafePath(root.join(relative)));
+        };
+        path.push(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_at(&path, error)),
+        };
+        if components.peek().is_none() && (metadata.is_file() || metadata.is_dir()) {
+            return Ok(Some(metadata));
+        }
+        if !metadata.is_dir() {
+            return Err(HistoryError::UnsafePath(path));
+        }
+    }
+    Err(HistoryError::UnsafePath(path))
+}
+
+pub(crate) fn file_if_present(root: &Path, relative: &Path) -> Result<Option<File>, HistoryError> {
+    let path = root.join(relative);
+    match checked_metadata(root, relative)? {
+        None => return Ok(None),
+        Some(metadata) if metadata.is_file() => {}
+        _ => return Err(HistoryError::UnsafePath(path)),
+    }
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let mut directory = File::open(root).map_err(|e| io_at(root, e))?;
+        let mut components = relative.components().peekable();
+        while let Some(Component::Normal(component)) = components.next() {
+            let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            flags |= if components.peek().is_some() {
+                OFlags::DIRECTORY
+            } else {
+                OFlags::NONBLOCK
+            };
+            directory = openat(&directory, component, flags, Mode::empty())
+                .map(File::from)
+                .map_err(|e| io_at(&path, e.into()))?;
+        }
+        if !directory.metadata().map_err(|e| io_at(&path, e))?.is_file() {
+            return Err(HistoryError::UnsafePath(path));
+        }
+        Ok(Some(directory))
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    File::open(&path).map(Some).map_err(|e| io_at(&path, e))
+}
+
+pub(crate) fn read_bounded(
+    reader: impl Read,
+    path: &Path,
+    max: u64,
+) -> Result<Vec<u8>, HistoryError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_at(path, e))?;
+    if bytes.len() as u64 > max {
+        return Err(HistoryError::SizeLimit(path.to_owned()));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn required_file(root: &Path, relative: &Path) -> Result<File, HistoryError> {
+    file_if_present(root, relative)?.ok_or_else(|| {
+        io_at(
+            &root.join(relative),
+            io::Error::from(io::ErrorKind::NotFound),
+        )
+    })
+}
+
+pub(crate) fn create_dir(root: &Path, relative: &Path) -> Result<(), HistoryError> {
+    let dir = root.join(relative);
+    match checked_metadata(root, relative)? {
+        Some(metadata) if metadata.is_dir() => return Ok(()),
+        Some(_) => return Err(HistoryError::UnsafePath(dir)),
+        None => {}
+    }
+    match fs::create_dir(&dir) {
+        Ok(()) => sync_dir(dir.parent().expect("directory has parent")),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => real_dir(&dir).map(|_| ()),
+        Err(e) => Err(io_at(&dir, e)),
+    }
+}
+
+pub(crate) fn sync_dir(path: &Path) -> Result<(), HistoryError> {
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| io_at(path, e))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), HistoryError> {
+    let parent = path.parent().expect("destination has parent");
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| io_at(parent, e))?;
+    temp.write_all(bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|e| io_at(path, e))?;
+    temp.persist(path).map_err(|e| io_at(path, e.error))?;
+    sync_dir(parent)
+}
+
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), HistoryError> {
+    let mut file = File::create_new(path).map_err(|e| io_at(path, e))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io_at(path, e))
+}
+
+pub(crate) fn lock_file(root: &Path, name: &str) -> Result<File, HistoryError> {
+    let relative = Path::new(name);
+    let path = root.join(relative);
+    if let Some(metadata) = checked_metadata(root, relative)?
+        && !metadata.is_file()
+    {
+        return Err(HistoryError::UnsafePath(path));
+    }
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let file = {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        openat(CWD, &path, flags, Mode::RUSR | Mode::WUSR)
+            .map(File::from)
+            .map_err(|e| io_at(&path, e.into()))?
+    };
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| io_at(&path, e))?;
+    if !file.metadata().map_err(|e| io_at(&path, e))?.is_file() {
+        return Err(HistoryError::UnsafePath(path));
+    }
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => HistoryError::Busy(path),
+        std::fs::TryLockError::Error(error) => io_at(&path, error),
+    })?;
+    Ok(file)
+}
+
+pub(crate) fn destination_stage(
+    destination: &Path,
+    source: &Path,
+) -> Result<(PathBuf, TempDir), HistoryError> {
+    if !destination
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("nota"))
+        || destination
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
+        return Err(HistoryError::UnsafePath(destination.to_owned()));
+    }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = real_dir(parent)?;
+    let name = destination
+        .file_name()
+        .ok_or_else(|| HistoryError::UnsafePath(destination.to_owned()))?;
+    let publish_path = parent.join(name);
+    if !source.as_os_str().is_empty() && publish_path.starts_with(source) {
+        return Err(HistoryError::UnsafePath(publish_path));
+    }
+    if checked_metadata(&parent, Path::new(name))?.is_some() {
+        return Err(io_at(
+            destination,
+            io::Error::from(io::ErrorKind::AlreadyExists),
+        ));
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".ndms-history-")
+        .tempdir_in(&parent)
+        .map_err(|e| io_at(&parent, e))?;
+    Ok((publish_path, stage))
+}
+
+pub(crate) fn publish_bundle(stage: &Path, destination: &Path) -> Result<(), HistoryError> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, stage, CWD, destination, RenameFlags::NOREPLACE)
+            .map_err(|e| io_at(destination, e.into()))?;
+    }
+    #[cfg(windows)]
+    fs::rename(stage, destination).map_err(|e| io_at(destination, e))?;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    return Err(io_at(
+        destination,
+        io::Error::from(io::ErrorKind::Unsupported),
+    ));
+    sync_dir(destination.parent().expect("destination has parent"))
+}
+
+pub(crate) fn copy_file(root: &Path, relative: &Path, to: &Path) -> Result<(), HistoryError> {
+    let mut source = required_file(root, relative)?;
+    let mut target = File::create_new(to).map_err(|e| io_at(to, e))?;
+    let metadata = source
+        .metadata()
+        .map_err(|e| io_at(&root.join(relative), e))?;
+    let written = io::copy(&mut source, &mut target).map_err(|e| io_at(to, e))?;
+    let current = source
+        .metadata()
+        .map_err(|e| io_at(&root.join(relative), e))?;
+    if written != metadata.len() || current.modified().ok() != metadata.modified().ok() {
+        return Err(HistoryError::Changed(root.join(relative)));
+    }
+    target.sync_all().map_err(|e| io_at(to, e))
+}
+
+pub(crate) fn copy_tree(
+    root: &Path,
+    relative: &Path,
+    to: &Path,
+    depth: usize,
+) -> Result<(), HistoryError> {
+    let source = root.join(relative);
+    if depth == 64 {
+        return Err(HistoryError::SizeLimit(source));
+    }
+    let metadata = checked_metadata(root, relative)?
+        .ok_or_else(|| io_at(&source, io::Error::from(io::ErrorKind::NotFound)))?;
+    if metadata.is_file() {
+        return copy_file(root, relative, to);
+    }
+    fs::create_dir(to).map_err(|e| io_at(to, e))?;
+    for entry in fs::read_dir(&source).map_err(|e| io_at(&source, e))? {
+        let name = entry.map_err(|e| io_at(&source, e))?.file_name();
+        copy_tree(root, &relative.join(&name), &to.join(name), depth + 1)?;
+    }
+    sync_dir(to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_never_replaces_a_destination_created_during_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("example.nota");
+        let (destination, stage) = destination_stage(&destination, Path::new("")).unwrap();
+        let bundle = stage.path().join("project.nota");
+        fs::create_dir(&bundle).unwrap();
+        fs::write(bundle.join("project.json"), b"staged manifest").unwrap();
+        fs::create_dir(&destination).unwrap();
+        assert!(publish_bundle(&bundle, &destination).is_err());
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        assert!(bundle.join("project.json").is_file());
+    }
+}

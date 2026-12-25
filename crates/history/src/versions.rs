@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Based on Nota's ProjectHistory.cs and BundleContent.cs.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use chrono::{SecondsFormat, Utc};
+use ndms_project::ProjectDocument;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::{HistoryError, fs as io};
+
+const INDEX: &str = ".history/versions.json";
+const MANIFEST: &str = "project.json";
+const MAX_INDEX: u64 = 16 * 1024 * 1024;
+const MAX_OBJECT: u64 = 64 * 1024 * 1024;
+const MAX_COMPRESSED: u64 = MAX_OBJECT + 1024 * 1024;
+const MAX_SNAPSHOT: u64 = 256 * 1024 * 1024;
+const MAX_SCRIPT: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryIndex {
+    pub history_format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub versions: Vec<Version>,
+    #[serde(flatten)]
+    additional: BTreeMap<String, Value>,
+}
+
+impl Default for HistoryIndex {
+    fn default() -> Self {
+        Self {
+            history_format: 1,
+            head: None,
+            versions: Vec::new(),
+            additional: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Version {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub starred: bool,
+    pub app_version: String,
+    pub project_format: u32,
+    pub added_bytes: u64,
+    pub files: BTreeMap<String, String>,
+    pub binaries: Vec<String>,
+    #[serde(flatten)]
+    additional: BTreeMap<String, Value>,
+}
+
+/// Reads Nota's history graph. An absent index is an empty history.
+pub fn read_history(bundle: &Path) -> Result<HistoryIndex, HistoryError> {
+    let root = io::real_dir(bundle)?;
+    parse_index(read_index_bytes(&root)?.as_deref())
+}
+
+/// Records the saved state of an isolated bundle. A byte-identical HEAD adds no version.
+///
+/// Nota history versions regular visible top-level files and tracks shared sample and plug-in
+/// state filenames. Subdirectories such as scripting/ and custom/ remain current bundle data.
+pub fn commit_version(bundle: &Path, note: Option<&str>) -> Result<Option<Version>, HistoryError> {
+    let root = io::real_dir(bundle)?;
+    let history = Path::new(".history");
+    let original = read_index_bytes(&root)?;
+    parse_index(original.as_deref())?;
+    ProjectDocument::open(&root)?;
+    io::create_dir(&root, history)?;
+    let _lock = io::lock_file(&root.join(history), ".ndms-lock")?;
+    let original = read_index_bytes(&root)?;
+    let mut index = parse_index(original.as_deref())?;
+    let snapshot = capture(&root)?;
+    let head = index
+        .head
+        .as_deref()
+        .and_then(|id| index.versions.iter().find(|v| v.id == id));
+    if head.is_some_and(|v| {
+        v.files == snapshot.files
+            && v.binaries.len() == snapshot.binaries.len()
+            && v.binaries
+                .iter()
+                .all(|binary| snapshot.binaries.contains(binary))
+    }) {
+        for hash in snapshot.contents.keys() {
+            read_object(&root, hash, MAX_OBJECT)?;
+        }
+        return Ok(None);
+    }
+
+    let mut added_bytes = 0;
+    for (hash, content) in snapshot.contents {
+        added_bytes += store_object(&root, &hash, &content)?;
+    }
+    let known: BTreeSet<_> = index
+        .versions
+        .iter()
+        .flat_map(|v| v.binaries.iter())
+        .collect();
+    for binary in &snapshot.binaries {
+        if !known.contains(binary) {
+            let path = Path::new(binary);
+            let file = io::required_file(&root, path)?;
+            added_bytes = added_bytes.saturating_add(
+                file.metadata()
+                    .map_err(|e| io::io_at(&root.join(path), e))?
+                    .len(),
+            );
+        }
+    }
+    let time = Utc::now();
+    let mut prefix = time.format("v-%Y%m%d-%H%M%S-").to_string();
+    let suffix_start = prefix.len();
+    let ids: HashSet<_> = index.versions.iter().map(|v| v.id.as_str()).collect();
+    let id = (0..=u16::MAX)
+        .find_map(|suffix| {
+            prefix.truncate(suffix_start);
+            prefix.push_str(&format!("{suffix:04x}"));
+            (!ids.contains(prefix.as_str())).then(|| prefix.clone())
+        })
+        .ok_or_else(|| {
+            HistoryError::InvalidIndex("no version ID available for this second".into())
+        })?;
+    let version = Version {
+        id,
+        parent: index.head.clone(),
+        created_at: time.to_rfc3339_opts(SecondsFormat::Millis, true),
+        label: None,
+        note: note
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned),
+        starred: false,
+        app_version: format!("NDMS {}", env!("CARGO_PKG_VERSION")),
+        project_format: snapshot.project_format,
+        added_bytes,
+        files: snapshot.files,
+        binaries: snapshot.binaries.into_iter().collect(),
+        additional: BTreeMap::new(),
+    };
+    index.head = Some(version.id.clone());
+    index.versions.push(version.clone());
+    if read_index_bytes(&root)? != original {
+        return Err(HistoryError::Changed(root.join(INDEX)));
+    }
+    write_index(&root, &index)?;
+    Ok(Some(version))
+}
+
+/// Saves a fresh copy and records it together with the existing graph in one publication.
+pub fn save_version(
+    document: &ProjectDocument,
+    destination: &Path,
+    note: Option<&str>,
+) -> Result<ProjectDocument, HistoryError> {
+    let (destination, stage) = io::destination_stage(destination, document.root())?;
+    let prepared = stage.path().join("project.nota");
+    ndms_storage::save_as(document, &prepared)?;
+    commit_version(&prepared, note)?;
+    io::publish_bundle(&prepared, &destination)?;
+    Ok(ProjectDocument::open(&destination)?)
+}
+
+/// Materializes the selected version in a fresh bundle, carrying its complete branch graph.
+///
+/// Historical top-level files are restored from Nota objects. Shared assets and unversioned
+/// subdirectories are copied from the source bundle. Missing or changed script content is reported
+/// when the historical manifest requires a file the current bundle cannot supply.
+pub fn checkout_version(
+    bundle: &Path,
+    version_id: &str,
+    destination: &Path,
+) -> Result<ProjectDocument, HistoryError> {
+    let root = io::real_dir(bundle)?;
+    let expected = read_index_bytes(&root)?;
+    let mut index = parse_index(expected.as_deref())?;
+    let version = index
+        .versions
+        .iter()
+        .find(|v| v.id == version_id)
+        .ok_or_else(|| HistoryError::UnknownVersion(version_id.to_owned()))?;
+    let (destination, stage) = io::destination_stage(destination, &root)?;
+    let prepared = stage.path().join("project.nota");
+    fs::create_dir(&prepared).map_err(|e| io::io_at(&prepared, e))?;
+    for entry in fs::read_dir(&root).map_err(|e| io::io_at(&root, e))? {
+        let entry = entry.map_err(|e| io::io_at(&root, e))?;
+        let name = entry.file_name();
+        let ty = entry.file_type().map_err(|e| io::io_at(&entry.path(), e))?;
+        if ty.is_file() && name.to_str().is_some_and(snapshot_name) {
+            continue;
+        }
+        io::copy_tree(&root, Path::new(&name), &prepared.join(&name), 0)?;
+    }
+    let mut budget = MAX_SNAPSHOT;
+    for (name, hash) in version
+        .files
+        .iter()
+        .filter(|(name, _)| name.as_str() != MANIFEST)
+        .chain(version.files.get_key_value(MANIFEST))
+    {
+        let bytes = read_object(&prepared, hash, budget.min(MAX_OBJECT))?;
+        budget -= bytes.len() as u64;
+        io::write_new(&prepared.join(name), &bytes)?;
+        if name == MANIFEST {
+            let manifest = parse_manifest(&bytes)?;
+            if project_format(&manifest)? != version.project_format {
+                return Err(HistoryError::InvalidIndex(format!(
+                    "{} does not match its project format",
+                    version.id
+                )));
+            }
+            verify_unversioned_assets(&prepared, &manifest)?;
+            for binary in manifest_binaries(&manifest)? {
+                io::required_file(&prepared, Path::new(&binary))?;
+            }
+        }
+    }
+    for binary in &version.binaries {
+        io::required_file(&prepared, Path::new(binary))?;
+    }
+    ProjectDocument::open(&prepared)?;
+    if read_index_bytes(&root)? != expected {
+        return Err(HistoryError::Changed(root.join(INDEX)));
+    }
+    index.head = Some(version_id.to_owned());
+    write_index(&prepared, &index)?;
+    io::sync_dir(&prepared)?;
+    io::publish_bundle(&prepared, &destination)?;
+    Ok(ProjectDocument::open(&destination)?)
+}
+
+fn read_index_bytes(root: &Path) -> Result<Option<Vec<u8>>, HistoryError> {
+    io::file_if_present(root, Path::new(INDEX))?
+        .map(|file| io::read_bounded(file, &root.join(INDEX), MAX_INDEX))
+        .transpose()
+}
+
+fn parse_index(bytes: Option<&[u8]>) -> Result<HistoryIndex, HistoryError> {
+    let Some(bytes) = bytes else {
+        return Ok(HistoryIndex::default());
+    };
+    let index: HistoryIndex =
+        serde_json::from_slice(bytes).map_err(|e| HistoryError::InvalidIndex(e.to_string()))?;
+    if index.history_format != 1 {
+        return Err(HistoryError::InvalidIndex(format!(
+            "unsupported format {}",
+            index.history_format
+        )));
+    }
+    let mut parents = HashMap::new();
+    for version in &index.versions {
+        if version.id.is_empty()
+            || parents
+                .insert(version.id.as_str(), version.parent.as_deref())
+                .is_some()
+        {
+            return Err(HistoryError::InvalidIndex(
+                "empty or duplicate version ID".into(),
+            ));
+        }
+        let mut names = BTreeSet::new();
+        if !version.files.contains_key(MANIFEST)
+            || version.files.iter().any(|(name, hash)| {
+                !snapshot_name(name) || !names.insert(name.to_lowercase()) || !valid_hash(hash)
+            })
+        {
+            return Err(HistoryError::InvalidIndex(format!(
+                "invalid filenames or object references for {}",
+                version.id
+            )));
+        }
+        let mut distinct_binaries = BTreeSet::new();
+        if version
+            .binaries
+            .iter()
+            .any(|binary| !content_named(binary) || !distinct_binaries.insert(binary))
+        {
+            return Err(HistoryError::InvalidIndex(format!(
+                "invalid binaries for {}",
+                version.id
+            )));
+        }
+    }
+    match &index.head {
+        Some(head) if parents.contains_key(head.as_str()) => {}
+        None if parents.is_empty() => {}
+        _ => return Err(HistoryError::InvalidIndex("missing or unknown HEAD".into())),
+    }
+    let mut complete = HashSet::new();
+    for &id in parents.keys() {
+        let mut seen = HashSet::new();
+        let mut next = Some(id);
+        while let Some(id) = next {
+            if complete.contains(id) {
+                break;
+            }
+            if !seen.insert(id) {
+                return Err(HistoryError::InvalidIndex(
+                    "cycle in version parents".into(),
+                ));
+            }
+            next = *parents
+                .get(id)
+                .ok_or_else(|| HistoryError::InvalidIndex("unknown version parent".into()))?;
+        }
+        complete.extend(seen);
+    }
+    Ok(index)
+}
+
+fn write_index(root: &Path, index: &HistoryIndex) -> Result<(), HistoryError> {
+    let bytes =
+        serde_json::to_vec_pretty(index).map_err(|e| HistoryError::InvalidIndex(e.to_string()))?;
+    let path = root.join(INDEX);
+    if bytes.len() as u64 > MAX_INDEX {
+        return Err(HistoryError::SizeLimit(path));
+    }
+    io::atomic_write(&path, &bytes)
+}
+
+struct Snapshot {
+    files: BTreeMap<String, String>,
+    binaries: BTreeSet<String>,
+    contents: BTreeMap<String, Vec<u8>>,
+    project_format: u32,
+}
+
+fn capture(root: &Path) -> Result<Snapshot, HistoryError> {
+    let mut files = BTreeMap::new();
+    let mut contents = BTreeMap::new();
+    let mut aliases = BTreeSet::new();
+    let mut budget = MAX_SNAPSHOT;
+    for entry in fs::read_dir(root).map_err(|e| io::io_at(root, e))? {
+        let entry = entry.map_err(|e| io::io_at(root, e))?;
+        let ty = entry.file_type().map_err(|e| io::io_at(&entry.path(), e))?;
+        if ty.is_dir() {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| HistoryError::UnsafePath(entry.path()))?;
+        if excluded(&name) {
+            continue;
+        }
+        if !snapshot_name(&name) || !aliases.insert(name.to_lowercase()) {
+            return Err(HistoryError::UnsafePath(entry.path()));
+        }
+        let file = io::required_file(root, Path::new(&name))?;
+        let bytes = io::read_bounded(file, &entry.path(), budget.min(MAX_OBJECT))?;
+        budget -= bytes.len() as u64;
+        let hash = blob_hash(&bytes);
+        files.insert(name, hash.clone());
+        contents.insert(hash, bytes);
+    }
+    let manifest = files
+        .get(MANIFEST)
+        .and_then(|hash| contents.get(hash))
+        .ok_or_else(|| HistoryError::InvalidIndex("missing project.json".into()))?;
+    let manifest = parse_manifest(manifest)?;
+    let project_format = project_format(&manifest)?;
+    let mut binaries = BTreeSet::new();
+    for binary in manifest_binaries(&manifest)? {
+        if !content_named(&binary) {
+            return Err(HistoryError::InvalidIndex(format!(
+                "save a content-named copy before recording {binary}"
+            )));
+        }
+        io::required_file(root, Path::new(&binary))?;
+        binaries.insert(binary);
+    }
+    Ok(Snapshot {
+        files,
+        binaries,
+        contents,
+        project_format,
+    })
+}
+
+fn parse_manifest(bytes: &[u8]) -> Result<Value, HistoryError> {
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|e| HistoryError::InvalidIndex(e.to_string()))?;
+    if !value.is_object() {
+        return Err(HistoryError::InvalidIndex(
+            "project.json must contain an object".into(),
+        ));
+    }
+    Ok(value)
+}
+
+fn project_format(manifest: &Value) -> Result<u32, HistoryError> {
+    match manifest.get("formatVersion") {
+        None | Some(Value::Null) => Ok(1),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| HistoryError::InvalidIndex("invalid project format".into())),
+    }
+}
+
+fn manifest_binaries(value: &Value) -> Result<BTreeSet<String>, HistoryError> {
+    let mut pending = vec![value];
+    let mut binaries = BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(fields) => pending.extend(fields.values()),
+            Value::Array(items) => pending.extend(items),
+            Value::String(path)
+                if path.starts_with("samples/") || path.starts_with("plugin-states/") =>
+            {
+                let (_, name) = path.split_once('/').expect("prefix includes slash");
+                if !portable_name(name) {
+                    return Err(HistoryError::UnsafePath(PathBuf::from(path)));
+                }
+                binaries.insert(path.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(binaries)
+}
+
+fn verify_unversioned_assets(root: &Path, manifest: &Value) -> Result<(), HistoryError> {
+    for (field, prefix) in [
+        ("items", "scripting/"),
+        ("devices", "custom/"),
+        ("samples", "custom/samples/"),
+    ] {
+        let Some(entries) = manifest["scripting"][field].as_array() else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry["file"].as_str().unwrap_or_default();
+            let failure = |reason| HistoryError::UnversionedState {
+                path: if path.is_empty() {
+                    PathBuf::from(prefix)
+                } else {
+                    PathBuf::from(path)
+                },
+                reason,
+            };
+            if !path.strip_prefix(prefix).is_some_and(portable_name) {
+                return Err(failure(
+                    "the manifest does not reference a valid bundle file",
+                ));
+            }
+            let file = io::file_if_present(root, Path::new(path))?
+                .ok_or_else(|| failure("the current bundle does not contain the file"))?;
+            if field == "items" {
+                let bytes = io::read_bounded(file, &root.join(path), MAX_SCRIPT)?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| failure("the source is not valid UTF-8"))?;
+                let normalized = text
+                    .strip_prefix('\u{feff}')
+                    .unwrap_or(text)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                let hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+                let expected = entry["fingerprint"]
+                    .as_str()
+                    .filter(|hash| !hash.is_empty())
+                    .ok_or_else(|| failure("the version has no script fingerprint"))?;
+                if !hash.eq_ignore_ascii_case(expected) {
+                    return Err(failure(
+                        "the file no longer matches the historical script fingerprint",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn excluded(name: &str) -> bool {
+    name.starts_with('.') || name.to_ascii_lowercase().ends_with(".tmp")
+}
+
+fn snapshot_name(name: &str) -> bool {
+    !excluded(name) && portable_name(name)
+}
+
+fn portable_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name
+            .chars()
+            .any(|character| character.is_control() || "/\\:<>|\"?*".contains(character))
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .expect("split always yields a stem")
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.chars().count() == 4
+        && stem.ends_with(['1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³']))
+}
+
+fn content_named(path: &str) -> bool {
+    path.strip_prefix("samples/")
+        .and_then(|p| p.strip_suffix(".wav"))
+        .or_else(|| {
+            path.strip_prefix("plugin-states/")
+                .and_then(|p| p.strip_suffix(".bin"))
+        })
+        .is_some_and(valid_hash)
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 32
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn blob_hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))[..32].to_owned()
+}
+
+fn object_path(hash: &str) -> PathBuf {
+    PathBuf::from(".history")
+        .join("objects")
+        .join(&hash[..2])
+        .join(format!("{}.br", &hash[2..]))
+}
+
+fn read_object(root: &Path, hash: &str, budget: u64) -> Result<Vec<u8>, HistoryError> {
+    let relative = object_path(hash);
+    let path = root.join(&relative);
+    let file = io::required_file(root, &relative)?;
+    if file.metadata().map_err(|e| io::io_at(&path, e))?.len() > MAX_COMPRESSED {
+        return Err(HistoryError::SizeLimit(path));
+    }
+    let decoder = brotli::Decompressor::new(file.take(MAX_COMPRESSED + 1), 16 * 1024);
+    let bytes = io::read_bounded(decoder, &path, budget)?;
+    if blob_hash(&bytes) != hash {
+        return Err(HistoryError::InvalidObject(path));
+    }
+    Ok(bytes)
+}
+
+fn store_object(root: &Path, hash: &str, bytes: &[u8]) -> Result<u64, HistoryError> {
+    let relative = object_path(hash);
+    if io::file_if_present(root, &relative)?.is_some() {
+        if read_object(root, hash, MAX_OBJECT)? != bytes {
+            return Err(HistoryError::InvalidObject(root.join(relative)));
+        }
+        return Ok(0);
+    }
+    io::create_dir(root, Path::new(".history/objects"))?;
+    io::create_dir(root, relative.parent().expect("object has parent"))?;
+    let path = root.join(&relative);
+    let compressor = brotli::CompressorReader::new(bytes, 16 * 1024, 5, 22);
+    let compressed = io::read_bounded(compressor, &path, MAX_COMPRESSED)?;
+    io::atomic_write(&path, &compressed)?;
+    Ok(compressed.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_objects_exceeding_the_remaining_expansion_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        io::create_dir(root, Path::new(".history")).unwrap();
+        let data = [0u8; 4096];
+        let hash = blob_hash(&data);
+        assert!(store_object(root, &hash, &data).unwrap() < 32);
+        assert!(matches!(
+            read_object(root, &hash, 32),
+            Err(HistoryError::SizeLimit(_))
+        ));
+        assert_eq!(read_object(root, &hash, 4096).unwrap(), data);
+    }
+}

@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cell::Cell;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use tempfile::{TempDir, tempdir};
+
+use super::*;
+
+const SAMPLE_NAME: &str = "samples/ff47098beae0010816e782aa79c123ed.wav";
+const UID: &str = "2ccb2eb5-0561-4051-a9ec-45b007cdb9d9";
+
+fn reference() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota")
+}
+
+fn project(directory: &Path, manifest: Value) -> ProjectDocument {
+    fs::create_dir_all(directory).unwrap();
+    fs::write(
+        directory.join("project.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    ProjectDocument::open(directory).unwrap()
+}
+
+fn add_asset(bundle: &Path, name: &str, bytes: &[u8]) {
+    let file = bundle.join(name);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, bytes).unwrap();
+}
+
+fn wave() -> Vec<u8> {
+    fs::read(reference().join(SAMPLE_NAME)).unwrap()
+}
+
+fn legacy_source(root: &TempDir, names: &[&str]) -> ProjectDocument {
+    let source = root.path().join("source.nota");
+    let clips: Vec<_> = names
+        .iter()
+        .map(|sample| json!({"sample": sample}))
+        .collect();
+    for name in names {
+        add_asset(&source, name, &wave());
+    }
+    project(
+        &source,
+        json!({"formatVersion": 20, "tracks": [{"audioClips": clips}]}),
+    )
+}
+
+#[test]
+fn reference_save_as_retains_payload_extra_and_applies_edit() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source.nota");
+    let raw = fs::read(reference().join("project.json")).unwrap();
+    add_asset(&source, "project.json", &raw);
+    add_asset(&source, SAMPLE_NAME, &wave());
+    let document = ProjectDocument::open(&source).unwrap();
+    let mut edited = document.manifest().clone();
+    edited["tracks"][0]["volume"] = json!(0.75);
+    let edited = document.with_manifest(edited).unwrap();
+    let saved = save_as(&edited, &root.path().join("copy.nota")).unwrap();
+    assert_eq!(saved.original_version(), 39);
+    assert_eq!(saved.manifest()["extraProbe"], 7);
+    assert_eq!(saved.manifest()["tracks"][0]["volume"], 0.75);
+    assert_eq!(
+        saved.manifest()["tracks"][0]["audioClips"][0]["sample"],
+        SAMPLE_NAME
+    );
+    assert_eq!(fs::read(saved.root().join(SAMPLE_NAME)).unwrap(), wave());
+    assert_eq!(fs::read(source.join("project.json")).unwrap(), raw);
+    assert_eq!(fs::read(source.join(SAMPLE_NAME)).unwrap(), wave());
+}
+
+#[test]
+fn distinct_legacy_names_for_the_same_audio_share_one_content_name() {
+    let root = tempdir().unwrap();
+    let source = legacy_source(
+        &root,
+        &[
+            "samples/sample-1.wav",
+            "samples/sample-2.wav",
+            "samples/sample-1.wav",
+        ],
+    );
+    let saved = save_as(&source, &root.path().join("copy.nota")).unwrap();
+    for clip in saved.manifest()["tracks"][0]["audioClips"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(clip["sample"], SAMPLE_NAME);
+    }
+    assert_eq!(fs::read(saved.root().join(SAMPLE_NAME)).unwrap(), wave());
+}
+
+#[test]
+fn legacy_sidecar_and_audio_are_preserved_and_normalized_in_the_copy() {
+    let root = tempdir().unwrap();
+    let source = legacy_source(&root, &["samples/sample-13.wav"]);
+    let raw = fs::read(source.root().join("project.json")).unwrap();
+    let sections = br#"[{"start":2,"length":4,"name":"Bridge","extraProbe":7}]"#;
+    add_asset(source.root(), "sections.json", sections);
+    let reopened = ProjectDocument::open(source.root()).unwrap();
+    let saved = save_as(&reopened, &root.path().join("copy.nota")).unwrap();
+    assert_eq!(
+        saved.manifest()["tracks"][0]["audioClips"][0]["sample"],
+        SAMPLE_NAME
+    );
+    assert_eq!(saved.manifest()["sections"][0]["extraProbe"], 7);
+    assert_eq!(
+        fs::read(saved.root().join("sections.json")).unwrap(),
+        sections
+    );
+    assert_eq!(fs::read(source.root().join("project.json")).unwrap(), raw);
+    assert!(!source.root().join(SAMPLE_NAME).exists());
+}
+
+#[test]
+fn uid_is_preserved_and_missing_uid_is_assigned_on_first_save() {
+    let root = tempdir().unwrap();
+    let source = project(&root.path().join("source.nota"), json!({"uid": UID}));
+    let saved = save_as(&source, &root.path().join("copy.nota")).unwrap();
+    assert_eq!(saved.manifest()["uid"], UID);
+    let fresh = save_as(&ProjectDocument::new(), &root.path().join("fresh.nota")).unwrap();
+    let generated = fresh.manifest()["uid"].as_str().unwrap();
+    assert_eq!(Uuid::parse_str(generated).unwrap().get_version_num(), 4);
+    let copied = save_as(&fresh, &root.path().join("copy-fresh.nota")).unwrap();
+    assert_eq!(copied.manifest()["uid"], generated);
+}
+
+#[test]
+fn malformed_or_changed_uid_aborts_without_a_destination() {
+    let root = tempdir().unwrap();
+    let source = project(&root.path().join("source.nota"), json!({"uid": UID}));
+    let mut modified = source.manifest().clone();
+    modified["uid"] = json!("9be4e2ee-c93f-4d5c-bbd7-3c00efc0a616");
+    let modified = source.with_manifest(modified).unwrap();
+    let dest = root.path().join("copy.nota");
+    assert!(matches!(save_as(&modified, &dest), Err(SaveError::Uid(_))));
+    assert!(!dest.exists());
+    let source = project(&root.path().join("invalid.nota"), json!({"uid": 39}));
+    assert!(matches!(save_as(&source, &dest), Err(SaveError::Uid(_))));
+    assert!(!dest.exists());
+}
+
+#[test]
+fn unavailable_plugin_state_and_opaque_bundle_files_are_preserved_verbatim() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source.nota");
+    let original = "plugin-states/state-0.bin";
+    let plugin = "unknown.plugin.identifier";
+    let state = b"missing plugin bytes\x00\xff";
+    add_asset(&source, original, state);
+    add_asset(
+        &source,
+        ".attachments/subfolder/device-opaque",
+        b"future data",
+    );
+    let document = project(
+        &source,
+        json!({
+            "tracks": [{
+                "devices": [{"builtinKind": -1, "pluginId": plugin, "state": original,
+                             "opaqueState": {"fallback": original}}]
+            }]
+        }),
+    );
+    let saved = save_as(&document, &root.path().join("copy.nota")).unwrap();
+    let device = &saved.manifest()["tracks"][0]["devices"][0];
+    assert_eq!(device["pluginId"], plugin);
+    assert_eq!(
+        device["state"],
+        "plugin-states/249d253be60cf364874acaffa8d5d798.bin"
+    );
+    assert_eq!(
+        fs::read(saved.root().join(device["state"].as_str().unwrap())).unwrap(),
+        state
+    );
+    assert_eq!(fs::read(saved.root().join(original)).unwrap(), state);
+    assert_eq!(device["opaqueState"]["fallback"], original);
+    assert_eq!(
+        fs::read(saved.root().join(".attachments/subfolder/device-opaque")).unwrap(),
+        b"future data"
+    );
+}
+
+#[test]
+fn destination_with_unicode_and_spaces_reopens_with_contained_references() {
+    let root = tempdir().unwrap();
+    let source = legacy_source(&root, &["samples/sample-1.wav"]);
+    let destination = root.path().join("音の スケッチ.nota");
+    let saved = save_as(&source, &destination).unwrap();
+    assert_eq!(saved.root(), destination.canonicalize().unwrap());
+    assert_eq!(
+        saved.resolve_sample(SAMPLE_NAME).unwrap(),
+        saved.root().join(SAMPLE_NAME)
+    );
+}
+
+#[test]
+fn storage_full_before_publish_leaves_source_unchanged_and_stage_removed() {
+    let root = tempdir().unwrap();
+    let source = legacy_source(&root, &["samples/sample-1.wav"]);
+    let raw = fs::read(source.root().join("project.json")).unwrap();
+    let destination = root.path().join("copy.nota");
+    let failure = save_as_with(&source, &destination, |file| {
+        if file.metadata()?.len() == wave().len() as u64 {
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        } else {
+            file.sync_all()
+        }
+    })
+    .unwrap_err();
+    assert!(
+        matches!(failure, SaveError::Io { source, .. } if source.kind() == io::ErrorKind::StorageFull)
+    );
+    assert!(!destination.exists());
+    assert_eq!(fs::read(source.root().join("project.json")).unwrap(), raw);
+    assert_eq!(
+        fs::read(source.root().join("samples/sample-1.wav")).unwrap(),
+        wave()
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    save_as(&source, &destination).unwrap();
+}
+
+#[test]
+fn a_destination_that_appears_before_commit_is_never_replaced() {
+    let root = tempdir().unwrap();
+    let source = legacy_source(&root, &["samples/sample-1.wav"]);
+    let destination = root.path().join("copy.nota");
+    let created = Cell::new(false);
+    let result = save_as_with(&source, &destination, |file| {
+        if !created.replace(true) {
+            fs::create_dir(&destination)?;
+        }
+        file.sync_all()
+    });
+    assert!(matches!(result, Err(SaveError::DestinationExists(_))));
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    let sentinel = b"user content";
+    fs::write(destination.join("project.json"), sentinel).unwrap();
+    assert!(matches!(
+        save_as(&source, &destination),
+        Err(SaveError::DestinationExists(_))
+    ));
+    assert_eq!(
+        fs::read(destination.join("project.json")).unwrap(),
+        sentinel
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn scripts_and_custom_assets_are_copied_as_data() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source.nota");
+    let script_name = format!("scripting/{UID}.js");
+    let script = b"throw new Error('a save must not run this');\r\n";
+    let fingerprint = "a".repeat(64);
+    let device = format!("custom/{fingerprint}.js");
+    let sample = format!("custom/samples/{fingerprint}.wav");
+    add_asset(&source, &script_name, script);
+    add_asset(&source, &device, b"// custom device\n");
+    add_asset(&source, &sample, &wave());
+    add_asset(&source, "scripting/attachments/notes.txt", b"attached");
+    let document = project(
+        &source,
+        json!({
+            "scripting": {
+                "items": [{"id": UID, "file": script_name, "kind":"script", "enabled": true, "attachment": "scripting/attachments/notes.txt"}],
+                "devices": [{"fingerprint": fingerprint, "file": device}],
+                "samples": [{"fingerprint": fingerprint, "file": sample}],
+            }
+        }),
+    );
+    let saved = save_as(&document, &root.path().join("copy.nota")).unwrap();
+    assert_eq!(
+        saved.manifest()["scripting"],
+        document.manifest()["scripting"]
+    );
+    assert_eq!(fs::read(saved.root().join(script_name)).unwrap(), script);
+    assert_eq!(
+        fs::read(saved.root().join(device)).unwrap(),
+        b"// custom device\n"
+    );
+    assert_eq!(fs::read(saved.root().join(sample)).unwrap(), wave());
+    assert_eq!(
+        fs::read(saved.root().join("scripting/attachments/notes.txt")).unwrap(),
+        b"attached"
+    );
+}
+
+#[test]
+fn reordered_nested_records_keep_their_opaque_metadata() {
+    let root = tempdir().unwrap();
+    let source = project(
+        &root.path().join("source.nota"),
+        json!({
+            "tracks": [{"name":"Keys","midiClips": [
+                {"startBeat":0, "lengthBeats":4, "opaque":{"tag":7}},
+                {"startBeat":4, "lengthBeats":4, "opaque":{"tag":8}}
+            ]}]
+        }),
+    );
+    let mut edited = source.manifest().clone();
+    edited["tracks"][0]["midiClips"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    edited["tracks"][0]["volume"] = json!(0.25);
+    let document = source.with_manifest(edited).unwrap();
+    let saved = save_as(&document, &root.path().join("copy.nota")).unwrap();
+    let clips = &saved.manifest()["tracks"][0]["midiClips"];
+    assert_eq!(clips[0]["startBeat"], 4);
+    assert_eq!(clips[0]["opaque"]["tag"], 8);
+    assert_eq!(clips[1]["startBeat"], 0);
+    assert_eq!(clips[1]["opaque"]["tag"], 7);
+}
+
+#[test]
+fn edits_that_lose_or_swap_nested_opaque_metadata_are_rejected() {
+    let root = tempdir().unwrap();
+    let source = project(
+        &root.path().join("source.nota"),
+        json!({
+            "tracks": [
+                {"name":"A", "opaque":{"tag":7}},
+                {"name":"B", "opaque":{"tag":8}}
+            ]
+        }),
+    );
+    let mut edited = source.manifest().clone();
+    edited["tracks"][0]["opaque"] = json!({"tag":8});
+    edited["tracks"][1]["opaque"] = json!({"tag":7});
+    let destination = root.path().join("copy.nota");
+    let confused = source.with_manifest(edited).unwrap();
+    assert!(matches!(
+        save_as(&confused, &destination),
+        Err(SaveError::Metadata(_))
+    ));
+    assert!(!destination.exists());
+}
+
+#[test]
+fn an_explicit_external_sample_is_localized_and_a_missing_sample_aborts() {
+    let root = tempdir().unwrap();
+    let media = root.path().join("explicit-input");
+    add_asset(&media, "clip.wav", &wave());
+    let source = root.path().join("source.nota");
+    let path = media.join("clip.wav").canonicalize().unwrap();
+    project(
+        &source,
+        json!({"tracks": [{"audioClips": [{"sample": path}]}]}),
+    );
+    let dest = root.path().join("copy.nota");
+    assert!(save_as(&ProjectDocument::open(&source).unwrap(), &dest).is_err());
+    assert!(!dest.exists());
+    let approved = ProjectDocument::open_with_roots(&source, &[media]).unwrap();
+    let saved = save_as(&approved, &dest).unwrap();
+    assert_eq!(
+        saved.manifest()["tracks"][0]["audioClips"][0]["sample"],
+        SAMPLE_NAME
+    );
+    assert_eq!(
+        fs::read(saved.resolve_sample(SAMPLE_NAME).unwrap()).unwrap(),
+        wave()
+    );
+}
+
+#[test]
+fn rejects_traversal_overlaps_and_non_bundle_roots() {
+    let root = tempdir().unwrap();
+    let source = legacy_source(&root, &["samples/sample-1.wav"]);
+    assert!(matches!(
+        save_as(&source, &source.root().join("nested.nota")),
+        Err(SaveError::Overlap(_))
+    ));
+    assert!(matches!(
+        save_as(&source, &root.path().join("not-present/../copy.nota")),
+        Err(SaveError::UnsafePath(_))
+    ));
+    let ordinary = project(&root.path().join("ordinary"), json!({}));
+    assert!(matches!(
+        save_as(&ordinary, &root.path().join("copy.nota")),
+        Err(SaveError::BundlePath(_))
+    ));
+    let mut manifest = source.manifest().clone();
+    manifest["tracks"][0]["audioClips"][0]["sample"] = json!("samples/../sample-1.wav");
+    let edited = source.with_manifest(manifest).unwrap();
+    assert!(matches!(
+        save_as(&edited, &root.path().join("copy.nota")),
+        Err(SaveError::UnsafePath(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_links_inside_bundles_and_at_the_destination() {
+    use std::os::unix::fs::symlink;
+    let root = tempdir().unwrap();
+    let source = legacy_source(&root, &["samples/sample-1.wav"]);
+    let raw = fs::read(source.root().join("project.json")).unwrap();
+    let external = root.path().join("outside");
+    fs::write(&external, b"do not copy or change").unwrap();
+    symlink(&external, source.root().join("private.data")).unwrap();
+    let destination = root.path().join("copy.nota");
+    assert!(matches!(
+        save_as(&source, &destination),
+        Err(SaveError::UnsafePath(_))
+    ));
+    assert!(!destination.exists());
+    fs::remove_file(source.root().join("private.data")).unwrap();
+    fs::hard_link(&external, source.root().join("private.data")).unwrap();
+    assert!(matches!(
+        save_as(&source, &destination),
+        Err(SaveError::UnsafePath(_))
+    ));
+    fs::remove_file(source.root().join("private.data")).unwrap();
+
+    let alias = root.path().join("alias");
+    symlink(source.root(), &alias).unwrap();
+    assert!(matches!(
+        save_as(&source, &alias.join("no-write.nota")),
+        Err(SaveError::UnsafePath(_))
+    ));
+    symlink(root.path().join("missing"), &destination).unwrap();
+    assert!(matches!(
+        save_as(&source, &destination),
+        Err(SaveError::DestinationExists(_))
+    ));
+    assert_eq!(fs::read(&external).unwrap(), b"do not copy or change");
+    assert_eq!(fs::read(source.root().join("project.json")).unwrap(), raw);
+}
+
+#[test]
+fn conflicting_existing_content_name_does_not_silently_replace_payload() {
+    let root = tempdir().unwrap();
+    let source = legacy_source(&root, &["samples/sample-1.wav"]);
+    let mut different = wave();
+    let last = different.last_mut().unwrap();
+    *last ^= 0x10;
+    add_asset(source.root(), SAMPLE_NAME, &different);
+    let destination = root.path().join("copy.nota");
+    assert!(matches!(
+        save_as(&source, &destination),
+        Err(SaveError::AssetCollision(_))
+    ));
+    assert!(!destination.exists());
+    assert_eq!(
+        fs::read(source.root().join(SAMPLE_NAME)).unwrap(),
+        different
+    );
+}
+
+#[test]
+fn first_save_imports_only_selected_pcm16_wav_as_mono_float32() {
+    let root = tempdir().unwrap();
+    let inputs = root.path().join("allowed");
+    let mut pcm16 = Vec::new();
+    pcm16.extend_from_slice(b"RIFF");
+    pcm16.extend_from_slice(&40_u32.to_le_bytes());
+    pcm16.extend_from_slice(b"WAVEfmt ");
+    pcm16.extend_from_slice(&16_u32.to_le_bytes());
+    pcm16.extend_from_slice(&1_u16.to_le_bytes());
+    pcm16.extend_from_slice(&1_u16.to_le_bytes());
+    pcm16.extend_from_slice(&48_000_u32.to_le_bytes());
+    pcm16.extend_from_slice(&96_000_u32.to_le_bytes());
+    pcm16.extend_from_slice(&2_u16.to_le_bytes());
+    pcm16.extend_from_slice(&16_u16.to_le_bytes());
+    pcm16.extend_from_slice(b"data");
+    pcm16.extend_from_slice(&4_u32.to_le_bytes());
+    pcm16.extend_from_slice(&16_384_i16.to_le_bytes());
+    pcm16.extend_from_slice(&(-8_192_i16).to_le_bytes());
+    let name = "loops/選択 素材.wav";
+    add_asset(&inputs, name, &pcm16);
+    add_asset(&inputs, "private/unrelated", b"should not be copied");
+    let input = inputs.join(name).canonicalize().unwrap();
+
+    let document = ProjectDocument::new().with_asset_roots(&[inputs]).unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"audioClips": [{"sample": input}, {"sample": name}]}]);
+    let document = document.with_manifest(manifest).unwrap();
+    let saved = save_as(&document, &root.path().join("初回 保存.nota")).unwrap();
+    let clips = &saved.manifest()["tracks"][0]["audioClips"];
+    assert_eq!(clips[0]["sample"], clips[1]["sample"]);
+    let name = clips[0]["sample"].as_str().unwrap();
+    let local = saved.resolve_sample(name).unwrap();
+    assert_eq!(local, saved.root().join(name));
+    assert_eq!(
+        fs::read_dir(saved.root().join("samples")).unwrap().count(),
+        1
+    );
+    let raw = fs::read(&local).unwrap();
+    assert_eq!(&raw[20..24], &[3, 0, 1, 0]);
+    assert_eq!(&raw[34..36], &[32, 0]);
+    let (audio, channels) = ndms_media::Audio::read_with_channels(&local).unwrap();
+    assert_eq!(channels, 1);
+    assert_eq!(audio.sample_rate, 48_000);
+    assert_eq!(audio.frames, [[0.5, 0.5], [-0.25, -0.25]]);
+    assert_eq!(fs::read(input).unwrap(), pcm16);
+    assert!(!saved.root().join("private").exists());
+}
+
+#[test]
+fn track_reorder_with_positional_sidecar_and_opaque_absolute_reference_fail_safely() {
+    let root = tempdir().unwrap();
+    let source = project(
+        &root.path().join("source.nota"),
+        json!({
+            "tracks": [{"name":"First"}, {"name":"Second"}]
+        }),
+    );
+    add_asset(
+        source.root(),
+        "track-view.json",
+        br#"{"trackHeights":[{"index":0,"height":47}]}"#,
+    );
+    let mut manifest = source.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().swap(0, 1);
+    let edited = source.with_manifest(manifest).unwrap();
+    let target = root.path().join("copy.nota");
+    assert!(
+        matches!(save_as(&edited, &target), Err(SaveError::Metadata(name)) if name == "track-view.json")
+    );
+    assert!(!target.exists());
+
+    let mut manifest = source.manifest().clone();
+    manifest["futurePayload"] = json!({"assetPath": "/not-an-authorized-bundle-file.wav"});
+    let edited = source.with_manifest(manifest).unwrap();
+    assert!(
+        matches!(save_as(&edited, &target), Err(SaveError::Metadata(name)) if name == "/futurePayload/assetPath")
+    );
+    assert!(!target.exists());
+}

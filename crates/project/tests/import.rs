@@ -738,3 +738,97 @@ fn replacing_the_original_path_with_an_outside_link_does_not_grant_access() {
         Err(ProjectError::UnsafeReference(_))
     ));
 }
+
+#[test]
+fn replacing_asset_roots_refreshes_warnings_for_unsaved_documents() {
+    let temp = TestDirectory::new();
+    let first = temp.0.join("first");
+    let second = temp.0.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let sample = first.join("import.wav");
+    fs::write(&sample, b"import audio").unwrap();
+
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{ "audioClips": [{ "sample": "import.wav" }] }]
+        }))
+        .unwrap();
+    assert_eq!(document.warnings().len(), 1);
+
+    let first_allowed = document.with_asset_roots(&[first]).unwrap();
+    assert!(first_allowed.root().as_os_str().is_empty());
+    assert!(first_allowed.warnings().is_empty());
+    assert_eq!(
+        first_allowed.resolve_sample("import.wav").unwrap(),
+        sample.canonicalize().unwrap()
+    );
+
+    let second_path = second.canonicalize().unwrap();
+    let second_allowed = first_allowed.with_asset_roots(&[second]).unwrap();
+    assert!(second_allowed.asset_roots().eq([second_path.as_path()]));
+    assert_eq!(second_allowed.warnings().len(), 1);
+    assert!(matches!(
+        second_allowed.resolve_sample(sample.to_str().unwrap()),
+        Err(ProjectError::UnsafeReference(_))
+    ));
+
+    let revoked = first_allowed.with_asset_roots(&[]).unwrap();
+    assert_eq!(revoked.asset_roots().count(), 0);
+    assert_eq!(revoked.warnings().len(), 1);
+    assert_eq!(revoked.manifest(), first_allowed.manifest());
+    assert!(first_allowed.warnings().is_empty());
+    assert!(first_allowed.resolve_sample("import.wav").is_ok());
+    assert!(matches!(
+        revoked.resolve_sample("import.wav"),
+        Err(ProjectError::MissingSample(_))
+    ));
+}
+
+#[test]
+fn bundle_only_asset_resolution_does_not_search_external_roots() {
+    let temp = TestDirectory::new();
+    let external = temp.0.join("external");
+    fs::create_dir_all(external.join("plugin-states")).unwrap();
+    let reference = "plugin-states/effect.bin";
+    let outside = external.join(reference);
+    fs::write(&outside, b"foreign state").unwrap();
+
+    let bundle = temp.bundle(
+        "plugin",
+        json!({
+            "formatVersion": 39,
+            "master": { "devices": [{ "pluginId": "fixture", "state": reference }] }
+        }),
+    );
+    let document = ProjectDocument::open(&bundle)
+        .unwrap()
+        .with_asset_roots(&[external])
+        .unwrap();
+    assert_eq!(
+        document.resolve_sample(reference).unwrap(),
+        outside.canonicalize().unwrap()
+    );
+    assert!(document.resolve_bundle_file(reference).is_err());
+    assert!(matches!(
+        document.resolve_bundle_file(outside.to_str().unwrap()),
+        Err(ProjectError::UnsafeReference(_))
+    ));
+    assert!(document.warnings().iter().any(|warning| {
+        warning.contains("master.devices[0].state") && warning.contains(reference)
+    }));
+
+    fs::create_dir(bundle.join("plugin-states")).unwrap();
+    let inside = bundle.join(reference);
+    fs::write(&inside, b"bundle state").unwrap();
+    let path = document.resolve_bundle_file(reference).unwrap();
+    assert_eq!(path, inside.canonicalize().unwrap());
+    assert_eq!(fs::read(path).unwrap(), b"bundle state");
+
+    assert!(
+        ProjectDocument::new()
+            .resolve_bundle_file(reference)
+            .is_err()
+    );
+}

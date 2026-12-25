@@ -17,6 +17,18 @@ target/release/ndms render tests/reference/source.nota test.wav --frames 8192
 
 `render` の既定は 48 kHz ステレオの float32 WAV です。`--format pcm16` は整数 WAV、`--format f32le` はヘッダーのない生 PCM を出力します。`--frames` 省略時はアレンジの末尾まで出力します。既存ファイルへの上書き、欠損した音源や未対応の処理を含むレンダーはエラーになります。
 
+## 編集結果を新しいバンドルに保存する
+
+```sh
+target/release/ndms new First.nota --wav tests/reference/impulse.wav --volume 0.5 --version-note "取り込み"
+target/release/ndms save-as First.nota Mix.nota --track 0 --name "信号" --volume 0.25 --pan -0.2 --version-note "音量調整"
+target/release/ndms history Mix.nota
+```
+
+トラックは 0 から数えます。音量、パン、ミュート、ソロ、名前、テンポの変更をまとめて検証します。`--version-note` を指定すると複製に版を記録します。`ndms checkout Mix.nota <版ID> Restored.nota` でその版から編集を再開できます。`ndms recover <復旧用ディレクトリ>` で異常終了時のデータを確認し、末尾に保存先を追加すると別のバンドルに復元できます。
+
+履歴は元版と同じく直下の文書と音源・プラグイン状態の参照を記録します。その他のサブディレクトリには現在の内容を引き継ぎます。過去版のスクリプトを照合できないときは復元を中止します。曲を開いても同梱スクリプトは実行しません。
+
 ## 基準データを検証する
 
 macOS arm64 と Rust 1.95.0 で検証しています。リポジトリのルートで実行してください。
@@ -32,7 +44,7 @@ done
 
 `tests/reference/` の入力は左右の異なる位置に一つずつインパルスを置いた合成 WAV です。`verify` はファイルの SHA-256、フレーム数、ピークを検証します。`compare` は別の 48 kHz ステレオ f32le 出力を全サンプル比較します。音声の最大絶対差は 0.000001 までです。製品の依存関係と実行結果を調べるには `run` を使います。実行しなかった検査は `NOT RUN` です。
 
-元版を使って出力を作り直す手順は [tools/reference](tools/reference/README.md) にあります。元版のビルドは比較専用で、バイナリは同梱していません。
+元版を使って出力を作り直す手順は [tools/reference](tools/reference/README.md) にあります。処理時間を比較する場合は [交互測定の手順](tools/perf/README.md) を参照してください。元版のビルドは比較専用で、バイナリは同梱していません。
 
 ## ライセンス
 

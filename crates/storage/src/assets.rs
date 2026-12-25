@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::SaveError;
+use crate::filesystem::{Stage, relative_asset_path};
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Asset {
+    Sample,
+    Wavetable,
+    State,
+}
+
+impl Asset {
+    fn content_name(self, digest: &[u8; 32]) -> String {
+        let short: String = digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        match self {
+            Self::Sample | Self::Wavetable => format!("samples/{short}.wav"),
+            Self::State => format!("plugin-states/{short}.bin"),
+        }
+    }
+
+    fn read(self, path: &Path) -> Result<Content, SaveError> {
+        let mut hash = Sha256::new();
+        if self == Self::State {
+            let mut input = File::open(path).map_err(|error| SaveError::io(path, error))?;
+            if io::copy(&mut input, &mut hash).map_err(|error| SaveError::io(path, error))? == 0 {
+                return Err(SaveError::Reference(path.display().to_string()));
+            }
+            return Ok(Content {
+                digest: hash.finalize().into(),
+                wav: None,
+            });
+        }
+
+        let (audio, channels) =
+            Audio::read_with_channels(path).map_err(|source| SaveError::Media {
+                path: path.to_owned(),
+                source,
+            })?;
+        if audio.frames.is_empty() || (self == Self::Wavetable && channels != 1) {
+            return Err(SaveError::Reference(path.display().to_string()));
+        }
+        if self == Self::Sample {
+            hash.update(b"nota-sample-v1");
+            hash.update(i32::from(channels).to_le_bytes());
+            hash.update(audio.sample_rate.to_le_bytes());
+            hash.update((audio.frames.len() as u64).to_le_bytes());
+        }
+        let channels = usize::from(channels);
+        let mut bytes = [0_u8; 8192];
+        for frames in audio.frames.chunks(bytes.len() / (4 * channels)) {
+            for (value, destination) in frames
+                .iter()
+                .flat_map(|frame| &frame[..channels])
+                .zip(bytes.chunks_exact_mut(4))
+            {
+                destination.copy_from_slice(&value.to_le_bytes());
+            }
+            hash.update(&bytes[..frames.len() * channels * 4]);
+        }
+        Ok(Content {
+            digest: hash.finalize().into(),
+            wav: (self == Self::Sample).then_some((audio, channels as u16)),
+        })
+    }
+}
+
+struct Content {
+    digest: [u8; 32],
+    wav: Option<(Audio, u16)>,
+}
+
+pub(crate) fn prepare(
+    document: &ProjectDocument,
+    stage: &Stage<'_>,
+    manifest: &mut Value,
+) -> Result<(), SaveError> {
+    let mut assets = Assets {
+        document,
+        stage,
+        references: HashMap::new(),
+    };
+    assets.walk(manifest, &mut String::new())
+}
+
+struct Assets<'a, 's> {
+    document: &'a ProjectDocument,
+    stage: &'a Stage<'s>,
+    references: HashMap<(Asset, String), String>,
+}
+
+impl Assets<'_, '_> {
+    fn walk(&mut self, value: &mut Value, path: &mut String) -> Result<(), SaveError> {
+        if let Some(kind) = asset_kind(path) {
+            let Some(reference) = value.as_str() else {
+                return if value.is_null() && kind == Asset::State {
+                    Ok(())
+                } else {
+                    Err(SaveError::Reference(path.clone()))
+                };
+            };
+            if reference.is_empty()
+                && matches!(
+                    path.as_str(),
+                    "/tracks[]/instrument/sampler/sample"
+                        | "/tracks[]/instrument/wavetables[]/sample"
+                )
+            {
+                return Ok(());
+            }
+            let rewritten = self.normalize(kind, reference)?;
+            *value = Value::String(rewritten);
+            return Ok(());
+        }
+
+        match value {
+            Value::Object(fields) => {
+                match path.as_str() {
+                    "/tracks[]/audioClips[]"
+                    | "/tracks[]/takes[]"
+                    | "/tracks[]/sessionSlots[]/audio"
+                    | "/tracks[]/instrument/voiceSamples[]"
+                        if !fields.contains_key("sample") =>
+                    {
+                        return Err(SaveError::Reference(path.clone()));
+                    }
+                    "/scripting/items[]" | "/scripting/devices[]" | "/scripting/samples[]" => {
+                        self.validate_script(path, fields)?;
+                    }
+                    _ => {}
+                }
+                for (key, child) in fields {
+                    let length = path.len();
+                    path.push('/');
+                    for c in key.chars() {
+                        match c {
+                            '~' => path.push_str("~0"),
+                            '/' => path.push_str("~1"),
+                            '[' => path.push_str("~2"),
+                            ']' => path.push_str("~3"),
+                            _ => path.push(c),
+                        }
+                    }
+                    self.walk(child, path)?;
+                    path.truncate(length);
+                }
+            }
+            Value::Array(values) => {
+                let length = path.len();
+                path.push_str("[]");
+                for child in values {
+                    self.walk(child, path)?;
+                }
+                path.truncate(length);
+            }
+            Value::String(value) => self.validate_opaque_path(path, value)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn normalize(&mut self, kind: Asset, reference: &str) -> Result<String, SaveError> {
+        let key = (kind, reference.to_owned());
+        if let Some(name) = self.references.get(&key) {
+            return Ok(name.clone());
+        }
+        let normalized = reference.replace('\\', "/");
+        let is_sample = kind != Asset::State;
+        let (relative, temporary) = if is_sample && Path::new(&normalized).is_absolute() {
+            (None, Some(self.import(reference)?))
+        } else {
+            let relative = relative_asset_path(reference)?;
+            let local = self.stage.path().join(&relative);
+            match fs::symlink_metadata(&local) {
+                Ok(info) if info.is_file() => (Some(relative), None),
+                Ok(_) => return Err(SaveError::UnsafePath(local)),
+                Err(error) if is_sample && error.kind() == io::ErrorKind::NotFound => {
+                    (None, Some(self.import(reference)?))
+                }
+                Err(error) => return Err(SaveError::io(&local, error)),
+            }
+        };
+        let local = relative.as_ref().map(|path| self.stage.path().join(path));
+        let from = temporary
+            .as_ref()
+            .map(|file| file.path())
+            .or(local.as_deref())
+            .expect("a reference has a local or imported file");
+        let content = kind.read(from)?;
+        let name =
+            if kind == Asset::Sample && relative.is_some() && original_sample_name(&normalized) {
+                // Nota seeds sample names from v39 bundles so an existing content name stays stable.
+                normalized
+            } else {
+                kind.content_name(&content.digest)
+            };
+        let target = self.stage.path().join(&name);
+        if target != from {
+            match fs::symlink_metadata(&target) {
+                Ok(info) if info.is_file() && kind.read(&target)?.digest == content.digest => {}
+                Ok(_) => return Err(SaveError::AssetCollision(target)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Some((audio, channels)) = content.wav {
+                        self.stage.write_sample(&target, &audio, channels)?;
+                    } else {
+                        self.stage.copy_asset(from, &target)?;
+                    }
+                }
+                Err(error) => return Err(SaveError::io(&target, error)),
+            }
+        }
+        self.references.insert(key, name.clone());
+        Ok(name)
+    }
+
+    fn import(&self, reference: &str) -> Result<tempfile::NamedTempFile, SaveError> {
+        let source = self.document.resolve_sample(reference)?;
+        if !self.document.root().as_os_str().is_empty() && source.starts_with(self.document.root())
+        {
+            return Err(SaveError::Reference(reference.to_owned()));
+        }
+        self.stage.copy_external(&source)
+    }
+
+    fn validate_script(
+        &self,
+        path: &str,
+        fields: &serde_json::Map<String, Value>,
+    ) -> Result<(), SaveError> {
+        let invalid = || SaveError::Reference(path.to_owned());
+        let file = fields
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let expected = if path == "/scripting/items[]" {
+            let id = fields
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .ok_or_else(invalid)?;
+            let ext = if fields.get("kind").and_then(Value::as_str) == Some("toolPatch") {
+                "patch.json"
+            } else {
+                "js"
+            };
+            format!("scripting/{id}.{ext}")
+        } else {
+            let fingerprint = fields
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .filter(|part| part.len() == 64 && part.bytes().all(|c| c.is_ascii_hexdigit()))
+                .ok_or_else(invalid)?;
+            if path == "/scripting/samples[]" {
+                format!("custom/samples/{fingerprint}.wav")
+            } else {
+                format!("custom/{fingerprint}.js")
+            }
+        };
+        if file != expected || !self.stage.path().join(&expected).is_file() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn validate_opaque_path(&self, path: &str, value: &str) -> Result<(), SaveError> {
+        if matches!(
+            path,
+            "/tracks[]/audioClips[]/source"
+                | "/tracks[]/takes[]/source"
+                | "/tracks[]/sessionSlots[]/audio/source"
+                | "/tracks[]/instrument/voiceSamples[]/source"
+                | "/scripting/items[]/draft/source"
+        ) {
+            return Ok(());
+        }
+        let key = path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if value.is_empty()
+            || matches!(
+                key.as_str(),
+                "name" | "description" | "author" | "request" | "pluginid"
+            )
+        {
+            return Ok(());
+        }
+        let normalized = value.replace('\\', "/");
+        if normalized
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+            || normalized.split('/').any(|part| part == "..")
+        {
+            return Err(SaveError::Metadata(path.to_owned()));
+        }
+        let absolute_path =
+            normalized.starts_with('/') || normalized.as_bytes().get(1) == Some(&b':');
+        if absolute_path
+            && Path::new(&normalized).extension().is_some_and(|extension| {
+                ["wav", "bin", "json", "js"]
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+        {
+            return Err(SaveError::Metadata(path.to_owned()));
+        }
+        let explicit_path = absolute_path || normalized.starts_with("./");
+        let file_key = ["file", "path", "asset", "sample", "state", "attachment"]
+            .iter()
+            .any(|suffix| key.trim_end_matches("[]").ends_with(suffix));
+        let bundle_path = ["samples/", "plugin-states/", "scripting/", "custom/"]
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix));
+        if bundle_path
+            || (file_key && (explicit_path || normalized.contains('/') || normalized.contains('.')))
+        {
+            let relative = relative_asset_path(&normalized)
+                .map_err(|_| SaveError::Metadata(path.to_owned()))?;
+            if !self.stage.path().join(relative).is_file() {
+                return Err(SaveError::Metadata(path.to_owned()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn original_sample_name(relative: &str) -> bool {
+    relative
+        .strip_prefix("samples/")
+        .and_then(|file| file.strip_suffix(".wav"))
+        .is_some_and(|name| {
+            name.len() == 32
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+        })
+}
+
+fn asset_kind(path: &str) -> Option<Asset> {
+    match path {
+        "/tracks[]/audioClips[]/sample"
+        | "/tracks[]/takes[]/sample"
+        | "/tracks[]/sessionSlots[]/audio/sample"
+        | "/tracks[]/instrument/sampler/sample"
+        | "/tracks[]/instrument/voiceSamples[]/sample" => Some(Asset::Sample),
+        "/tracks[]/instrument/wavetables[]/sample" => Some(Asset::Wavetable),
+        "/tracks[]/instrument/state"
+        | "/tracks[]/instrument/preview"
+        | "/tracks[]/frozenState"
+        | "/tracks[]/midiEffects[]/state"
+        | "/tracks[]/devices[]/state"
+        | "/tracks[]/devices[]/preview"
+        | "/master/devices[]/state"
+        | "/master/devices[]/preview" => Some(Asset::State),
+        _ => None,
+    }
+}

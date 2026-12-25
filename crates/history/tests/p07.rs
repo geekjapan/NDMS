@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ndms_history::{
+    HistoryError, RecoveryStore, checkout_version, commit_version, read_history, save_version,
+};
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const SAMPLE_A: &str = "samples/0123456789abcdef0123456789abcdef.wav";
+const SAMPLE_B: &str = "samples/11111111111111111111111111111111.wav";
+const STATE: &str = "plugin-states/0123456789abcdef0123456789abcdef.bin";
+const SCRIPT_ID: &str = "d56635d3-1655-49c2-88d4-c017b77257bc";
+const SCRIPT: &str = "scripting/d56635d3-1655-49c2-88d4-c017b77257bc.js";
+const SCRIPT_TEXT: &str = "throw new Error('a recovery script must stay inert');";
+
+fn fixture(root: &Path, version: u32) -> ProjectDocument {
+    for dir in ["samples", "plugin-states", "scripting", "opaque"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let mut manifest = json!({
+        "formatVersion": version,
+        "uid": "7d69097f-3b29-4ccd-a2ce-79c56fbcd49f",
+        "tracks": [{"type": 0, "name": "A", "audioClips": [{"sample": SAMPLE_A}]}],
+        "scripting": {"items": [{"id": SCRIPT_ID, "name": "Crash probe", "kind": "script", "file": SCRIPT, "enabled": true, "fingerprint": format!("{:x}", Sha256::digest(SCRIPT_TEXT))}]},
+        "fixtureDevice": { "state": STATE, "unknown": 9007199254740993_u64 }
+    });
+    if version < 34 {
+        manifest["transport"] = json!({"tempo":120,"tempoPoints":[{"beat":0,"bpm":120}]});
+    }
+    put_manifest(root, &manifest);
+    Audio {
+        sample_rate: 48000,
+        frames: vec![[0.25, -0.25], [0.0, 0.0]],
+    }
+    .write_wav(&root.join(SAMPLE_A))
+    .unwrap();
+    Audio {
+        sample_rate: 48000,
+        frames: vec![[0.5, -0.5], [0.0, 0.0]],
+    }
+    .write_wav(&root.join(SAMPLE_B))
+    .unwrap();
+    fs::write(root.join(STATE), [0x4e, 0x44, 0x4d, 0x53]).unwrap();
+    fs::write(root.join("window-layout.json"), "{\"layout\":\"A\"}").unwrap();
+    fs::write(root.join(SCRIPT), SCRIPT_TEXT).unwrap();
+    fs::write(root.join("opaque/state.bin"), [0x00, 0xff]).unwrap();
+    ProjectDocument::open(root).unwrap()
+}
+
+fn put_manifest(root: &Path, manifest: &Value) {
+    fs::write(
+        root.join("project.json"),
+        serde_json::to_vec_pretty(manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+fn changed(document: &ProjectDocument, name: &str, sample: &str) -> ProjectDocument {
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][0]["name"] = json!(name);
+    manifest["tracks"][0]["audioClips"][0]["sample"] = json!(sample);
+    document.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn branches_and_history_only_samples_survive_explicit_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let original = fixture(&source, 39);
+    let a = commit_version(&source, Some("  version A  "))
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.note.as_deref(), Some("version A"));
+    assert!(commit_version(&source, None).unwrap().is_none());
+    let b_path = temp.path().join("b.nota");
+    let b_doc = save_version(&changed(&original, "B", SAMPLE_B), &b_path, None).unwrap();
+    let graph = read_history(&b_path).unwrap();
+    let b = graph.versions.last().unwrap();
+    assert_eq!(b.parent.as_deref(), Some(a.id.as_str()));
+    assert_eq!(b.binaries, vec![STATE.to_owned(), SAMPLE_B.to_owned()]);
+    assert!(b_path.join(SAMPLE_A).exists());
+    assert_eq!(
+        read_history(&source).unwrap().head.as_deref(),
+        Some(a.id.as_str())
+    );
+
+    let a_copy = temp.path().join("historical-a.nota");
+    let historical = checkout_version(&b_path, &a.id, &a_copy).unwrap();
+    assert_eq!(&historical.manifest()["tracks"][0]["name"], "A");
+    assert_eq!(
+        read_history(&a_copy).unwrap().head.as_deref(),
+        Some(a.id.as_str())
+    );
+    let c_path = temp.path().join("c.nota");
+    save_version(&changed(&historical, "C", SAMPLE_A), &c_path, None).unwrap();
+    let graph = read_history(&c_path).unwrap();
+    let c = graph.versions.last().unwrap();
+    assert_eq!(graph.versions.len(), 3);
+    assert_eq!(graph.head.as_ref(), Some(&c.id));
+    assert_eq!(c.parent.as_ref(), b.parent.as_ref());
+    let reopened_b =
+        checkout_version(&c_path, &b.id, &temp.path().join("historical-b.nota")).unwrap();
+    let reopened_a = checkout_version(&c_path, &a.id, &temp.path().join("oldest.nota")).unwrap();
+    for (document, sample, frame) in [
+        (&reopened_a, SAMPLE_A, [0.25, -0.25]),
+        (&reopened_b, SAMPLE_B, [0.5, -0.5]),
+    ] {
+        let wav = Audio::read(&document.resolve_sample(sample).unwrap()).unwrap();
+        assert_eq!(wav.frames[0], frame);
+        assert_eq!(
+            fs::read_to_string(document.root().join(SCRIPT)).unwrap(),
+            SCRIPT_TEXT
+        );
+        assert_eq!(
+            fs::read(document.root().join("opaque/state.bin")).unwrap(),
+            [0x00, 0xff]
+        );
+    }
+    assert!(
+        commit_version(b_doc.root(), Some("second click"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(save_version(&b_doc, &b_path, None).is_err());
+}
+
+#[test]
+fn an_unusable_index_leaves_source_and_existing_destination_intact() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let original = fixture(&source, 39);
+    let version = commit_version(&source, None).unwrap().unwrap();
+    let index = source.join(".history/versions.json");
+    let index_before = fs::read(&index).unwrap();
+    let mut data: Value = serde_json::from_slice(&index_before).unwrap();
+    let object = version.files.get("project.json").unwrap();
+    data["versions"][0]["files"]["../outside.txt"] = json!(object);
+    let outside = temp.path().join("outside.txt");
+    fs::write(&outside, "original").unwrap();
+    let bad_bytes = serde_json::to_vec(&data).unwrap();
+    fs::write(&index, &bad_bytes).unwrap();
+
+    assert!(matches!(
+        read_history(&source),
+        Err(HistoryError::InvalidIndex(_))
+    ));
+    assert!(commit_version(&source, None).is_err());
+    let bad_save = temp.path().join("must-not-appear.nota");
+    assert!(save_version(&original, &bad_save, None).is_err());
+    assert!(!bad_save.exists());
+    assert_eq!(fs::read(&index).unwrap(), bad_bytes);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "original");
+    assert!(source.join(SAMPLE_A).exists());
+
+    fs::write(&index, index_before).unwrap();
+    let parts = object.split_at(2);
+    let blob = source
+        .join(".history/objects")
+        .join(parts.0)
+        .join(format!("{}.br", parts.1));
+    fs::write(&blob, b"torn Brotli object").unwrap();
+    assert!(checkout_version(&source, &version.id, &bad_save).is_err());
+    assert!(!bad_save.exists());
+    assert!(source.join(SAMPLE_A).exists());
+}
+
+#[test]
+fn checkout_reports_a_changed_unversioned_script() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    fixture(&source, 39);
+    let version = commit_version(&source, None).unwrap().unwrap();
+    let script = source.join(SCRIPT);
+    fs::write(&script, "// A later script body").unwrap();
+    let output = temp.path().join("historical.nota");
+    assert!(matches!(
+        checkout_version(&source, &version.id, &output),
+        Err(HistoryError::UnversionedState { .. })
+    ));
+    assert!(!output.exists());
+    assert_eq!(
+        fs::read_to_string(script).unwrap(),
+        "// A later script body"
+    );
+}
+
+#[test]
+fn recovery_restores_migrated_work_and_tracks_save_as_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("legacy.nota");
+    let original = fixture(&source, 33);
+    assert_eq!(original.original_version(), 33);
+    assert_eq!(original.manifest()["formatVersion"], 39);
+    let new_origin = temp.path().join("new-origin.nota");
+    let recovery = RecoveryStore::new(&temp.path().join("recovery"));
+    assert!(recovery.discover().unwrap().is_none());
+
+    let mut session = recovery.begin_session().unwrap();
+    let edited = changed(&original, "unsaved", SAMPLE_A);
+    assert!(session.autosave(&edited, Some(&source)).unwrap());
+    assert!(!session.autosave(&edited, Some(&source)).unwrap());
+    let updated_script = "throw new Error('this out-of-band script edit stays inert too');";
+    fs::write(source.join(SCRIPT), updated_script).unwrap();
+    assert!(session.autosave(&edited, Some(&source)).unwrap());
+    let saved = ndms_storage::save_as(&edited, &new_origin).unwrap();
+    assert!(session.autosave(&saved, Some(&new_origin)).unwrap());
+    assert!(recovery.discover().unwrap().is_none());
+    assert!(matches!(
+        recovery.begin_session(),
+        Err(HistoryError::Busy(_))
+    ));
+    drop(session);
+
+    let candidate = recovery.discover().unwrap().unwrap();
+    assert_eq!(
+        candidate.original_path.as_deref(),
+        Some(new_origin.as_path())
+    );
+    assert!(!candidate.saved_at.is_empty());
+    assert!(new_origin.join("project.json").is_file());
+    let restored = candidate
+        .restore(&temp.path().join("restored.nota"))
+        .unwrap();
+    assert_eq!(restored.manifest()["tracks"][0]["name"], "unsaved");
+    assert!(
+        restored
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("unapproved script"))
+    );
+    assert_eq!(
+        restored.manifest()["fixtureDevice"],
+        edited.manifest()["fixtureDevice"]
+    );
+    assert_eq!(
+        fs::read_to_string(restored.root().join(SCRIPT)).unwrap(),
+        updated_script
+    );
+    assert_eq!(
+        fs::read(restored.root().join(STATE)).unwrap(),
+        [0x4e, 0x44, 0x4d, 0x53]
+    );
+    assert_eq!(
+        ProjectDocument::open(&source).unwrap().manifest()["tracks"][0]["name"],
+        "A"
+    );
+
+    let mut session = recovery.begin_session().unwrap();
+    session.dismiss_recovery().unwrap();
+    drop(session);
+    assert!(recovery.discover().unwrap().is_none());
+    assert!(candidate.bundle_path().exists());
+    let mut session = recovery.begin_session().unwrap();
+    session.autosave(&edited, Some(&new_origin)).unwrap();
+    session.end_clean().unwrap();
+    assert!(recovery.discover().unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sidecar_failure_keeps_the_last_recoverable_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let doc = fixture(&source, 39);
+    let safe_bundle = temp.path().join("safe.nota");
+    save_version(&doc, &safe_bundle, None).unwrap();
+    let state = RecoveryStore::new(&temp.path().join("recovery"));
+    let mut session = state.begin_session().unwrap();
+    session.autosave(&doc, Some(&source)).unwrap();
+    let target = temp.path().join("outside.txt");
+    fs::write(&target, "unchanged").unwrap();
+    std::os::unix::fs::symlink(&target, source.join("opaque/broken-link")).unwrap();
+    let broken_version = temp.path().join("incomplete.nota");
+    let edited = changed(&doc, "bad write", SAMPLE_B);
+    assert!(save_version(&edited, &broken_version, None).is_err());
+    assert!(!broken_version.exists());
+    assert!(session.autosave(&edited, Some(&source)).is_err());
+    drop(session);
+    let recovered = state.discover().unwrap().unwrap();
+    let doc = ProjectDocument::open(recovered.bundle_path()).unwrap();
+    assert_eq!(doc.manifest()["tracks"][0]["name"], "A");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "unchanged");
+    assert_eq!(read_history(&safe_bundle).unwrap().versions.len(), 1);
+}
+
+#[test]
+fn reads_nota_recovery_and_keeps_its_files_after_dismissal() {
+    let temp = tempfile::tempdir().unwrap();
+    let recovery = RecoveryStore::new(temp.path());
+    let bundle = temp.path().join("project.nota");
+    fixture(&bundle, 39);
+    let meta = json!({"OriginalPath":temp.path().join("saved.nota"), "SavedAt":"2026-12-25T12:34:56.0000000+00:00"});
+    fs::write(
+        temp.path().join("meta.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    assert!(recovery.discover().unwrap().is_none());
+    fs::write(temp.path().join("session.active"), "active").unwrap();
+    let pending = recovery.discover().unwrap().unwrap();
+    assert_eq!(
+        pending.original_path.unwrap(),
+        temp.path().join("saved.nota")
+    );
+    assert_eq!(pending.saved_at, "2026-12-25T12:34:56.0000000+00:00");
+    let mut session = recovery.begin_session().unwrap();
+    session.dismiss_recovery().unwrap();
+    drop(session);
+    assert!(recovery.discover().unwrap().is_none());
+    assert!(bundle.join(SCRIPT).is_file());
+    assert!(temp.path().join("session.active").is_file());
+}
+
+#[test]
+fn corrupt_recovery_pointer_keeps_the_snapshot_available_on_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = RecoveryStore::new(temp.path());
+    let mut session = store.begin_session().unwrap();
+    session.autosave(&ProjectDocument::new(), None).unwrap();
+    drop(session);
+
+    let existing = store.discover().unwrap().unwrap();
+    let state = temp.path().join("ndms-recovery.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    doc["candidate"]["generation"] = json!("../outside");
+    fs::write(&state, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert!(matches!(
+        store.discover(),
+        Err(HistoryError::InvalidRecovery(_))
+    ));
+    assert!(existing.bundle_path().join("project.json").is_file());
+}
+
+#[test]
+fn killed_session_leaves_a_discoverable_complete_snapshot() {
+    if let Some(root) = std::env::var_os("NDMS_HISTORY_TEST_ROOT") {
+        crash_child(PathBuf::from(root));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let state_root = temp.path().join("recovery");
+    let ready = temp.path().join("ready");
+    let mut process = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "killed_session_leaves_a_discoverable_complete_snapshot",
+            "--nocapture",
+        ])
+        .env("NDMS_HISTORY_TEST_ROOT", &state_root)
+        .env("NDMS_HISTORY_TEST_READY", &ready)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !ready.exists() && start.elapsed() < Duration::from_secs(10) {
+        assert!(
+            process.try_wait().unwrap().is_none(),
+            "snapshot child exited before readiness"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    process.kill().unwrap();
+    assert!(!process.wait().unwrap().success());
+    assert!(
+        ready.is_file(),
+        "snapshot child did not publish its readiness"
+    );
+    let store = RecoveryStore::new(&state_root);
+    let candidate = store.discover().unwrap().unwrap();
+    let restored = candidate
+        .restore(&temp.path().join("restored.nota"))
+        .unwrap();
+    assert_eq!(
+        restored.manifest()["unsavedEdit"],
+        "survived hard termination"
+    );
+    store.begin_session().unwrap().end_clean().unwrap();
+    assert!(store.discover().unwrap().is_none());
+}
+
+fn crash_child(root: PathBuf) -> ! {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["unsavedEdit"] = json!("survived hard termination");
+    let edited = document.with_manifest(manifest).unwrap();
+    let mut session = RecoveryStore::new(&root).begin_session().unwrap();
+    session.autosave(&edited, None).unwrap();
+    fs::write(
+        std::env::var_os("NDMS_HISTORY_TEST_READY").unwrap(),
+        b"snapshot complete",
+    )
+    .unwrap();
+    thread::sleep(Duration::from_secs(20));
+    panic!("snapshot child was never stopped");
+}

@@ -190,6 +190,36 @@ fn writes_interleaved_float_and_quantized_pcm_without_clobbering() {
 }
 
 #[test]
+fn normalizes_mono_pcm16_to_mono_float_wav() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input.wav");
+    let output = temp.path().join("normalized.wav");
+    fs::write(&input, fixture(1, 1, 16, &[0, 64, 0, 128])).unwrap();
+    let (mut audio, channels) = Audio::read_with_channels(&input).unwrap();
+    assert_eq!(channels, 1);
+    audio.frames[0][1] = 0.25;
+    assert!(matches!(
+        audio.write_wav_with_channels(&output, 3),
+        Err(MediaError::UnsupportedWav(_))
+    ));
+    assert!(!output.exists());
+    audio.write_wav_with_channels(&output, channels).unwrap();
+
+    let samples = [0.5_f32.to_le_bytes(), (-1.0_f32).to_le_bytes()].concat();
+    let mut expected = fixture(3, 1, 32, &samples);
+    expected.drain(36..46);
+    set_riff_size(&mut expected);
+    assert_eq!(fs::read(&output).unwrap(), expected);
+    let (read, channels) = Audio::read_with_channels(&output).unwrap();
+    assert_eq!(channels, 1);
+    assert_eq!(read.frames, [[0.5, 0.5], [-1.0, -1.0]]);
+    assert!(
+        matches!(audio.write_wav_with_channels(&output, 1), Err(MediaError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(&output).unwrap(), expected);
+}
+
+#[test]
 fn streamed_audio_is_published_only_after_complete_validation() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("stream.wav");
@@ -309,7 +339,11 @@ fn pinned_nota_evidence_matches_all_frames() {
     let temp = tempfile::tempdir().unwrap();
     let written = temp.path().join("saved.wav");
     saved.write_wav(&written).unwrap();
-    assert_eq!(fs::read(written).unwrap(), fs::read(saved_path).unwrap());
+    let original_bytes = fs::read(saved_path).unwrap();
+    assert_eq!(fs::read(written).unwrap(), original_bytes);
+    let normalized = temp.path().join("normalized.wav");
+    impulse.write_wav_with_channels(&normalized, 2).unwrap();
+    assert_eq!(fs::read(normalized).unwrap(), original_bytes);
 
     let expected = fs::read(evidence.join("offline128.f32le")).unwrap();
     let mut comparison = saved;

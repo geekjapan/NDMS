@@ -201,6 +201,21 @@ impl Audio {
         self.write(path, OutputFormat::Wav)
     }
 
+    /// Write IEEE float32 WAV. Mono writes the left sample of each frame.
+    pub fn write_wav_with_channels(&self, path: &Path, channels: u16) -> Result<(), MediaError> {
+        if !matches!(channels, 1 | 2) {
+            return Err(MediaError::UnsupportedWav("expected mono or stereo"));
+        }
+        Self::write_frames_with_channels(
+            path,
+            self.sample_rate,
+            self.frames.len(),
+            OutputFormat::Wav,
+            channels,
+            self.frames.iter().copied(),
+        )
+    }
+
     /// Write headerless, interleaved little-endian float32 samples.
     pub fn write_f32le(&self, path: &Path) -> Result<(), MediaError> {
         self.write(path, OutputFormat::F32le)
@@ -241,12 +256,33 @@ impl Audio {
         format: OutputFormat,
         frames: impl IntoIterator<Item = [f32; 2]>,
     ) -> Result<(), MediaError> {
+        Self::write_frames_with_channels(path, sample_rate, frame_count, format, 2, frames)
+    }
+
+    fn write_frames_with_channels(
+        path: &Path,
+        sample_rate: u32,
+        frame_count: usize,
+        format: OutputFormat,
+        channels: u16,
+        frames: impl IntoIterator<Item = [f32; 2]>,
+    ) -> Result<(), MediaError> {
         if sample_rate == 0 {
             return Err(MediaError::InvalidSampleRate(sample_rate));
         }
         let header = match format {
-            OutputFormat::Wav => Some(wav_header(sample_rate, frame_count, Encoding::Float32)?),
-            OutputFormat::Pcm16 => Some(wav_header(sample_rate, frame_count, Encoding::Pcm16)?),
+            OutputFormat::Wav => Some(wav_header(
+                sample_rate,
+                frame_count,
+                channels,
+                Encoding::Float32,
+            )?),
+            OutputFormat::Pcm16 => Some(wav_header(
+                sample_rate,
+                frame_count,
+                channels,
+                Encoding::Pcm16,
+            )?),
             OutputFormat::F32le => None,
         };
         write_new(path, |output| {
@@ -257,7 +293,7 @@ impl Audio {
             for index in 0..frame_count {
                 let frame = frames.next().ok_or(MediaError::FrameCountMismatch)?;
                 validate_frame(frame, index)?;
-                for sample in frame {
+                for &sample in &frame[..usize::from(channels)] {
                     match format {
                         OutputFormat::Pcm16 => {
                             let pcm = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
@@ -277,8 +313,13 @@ impl Audio {
     }
 }
 
-fn wav_header(sample_rate: u32, frames: usize, encoding: Encoding) -> Result<[u8; 44], MediaError> {
-    let block_align = 2 * encoding.bytes();
+fn wav_header(
+    sample_rate: u32,
+    frames: usize,
+    channels: u16,
+    encoding: Encoding,
+) -> Result<[u8; 44], MediaError> {
+    let block_align = channels * encoding.bytes();
     let byte_rate = sample_rate
         .checked_mul(u32::from(block_align))
         .ok_or(MediaError::InvalidSampleRate(sample_rate))?;
@@ -298,7 +339,7 @@ fn wav_header(sample_rate: u32, frames: usize, encoding: Encoding) -> Result<[u8
     header[8..16].copy_from_slice(b"WAVEfmt ");
     header[16..20].copy_from_slice(&16_u32.to_le_bytes());
     header[20..22].copy_from_slice(&tag.to_le_bytes());
-    header[22..24].copy_from_slice(&2_u16.to_le_bytes());
+    header[22..24].copy_from_slice(&channels.to_le_bytes());
     header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
     header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
     header[32..34].copy_from_slice(&block_align.to_le_bytes());

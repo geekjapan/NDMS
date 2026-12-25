@@ -21,6 +21,7 @@ pub struct TempoPoint {
 #[derive(Clone, Debug)]
 pub struct TempoMap {
     segments: Vec<Segment>,
+    has_tempo_lane: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +109,7 @@ impl TempoMap {
             return Err(TimeError::Tempo);
         }
         Ok(Self {
+            has_tempo_lane: false,
             segments: vec![Segment {
                 beat: 0.0,
                 seconds: 0.0,
@@ -221,7 +223,20 @@ impl TempoMap {
                 change: Change::Flat,
             });
         }
-        Ok(Self { segments })
+        Ok(Self {
+            segments,
+            has_tempo_lane: true,
+        })
+    }
+
+    /// Whether this map came from tempo automation, including a flat lane.
+    pub fn has_tempo_lane(&self) -> bool {
+        self.has_tempo_lane
+    }
+
+    /// Distinct tempo segment starts in beat order, including beat zero.
+    pub fn change_beats(&self) -> impl Iterator<Item = f64> + '_ {
+        self.segments.iter().map(|segment| segment.beat)
     }
 
     pub fn bpm_at(&self, beat: f64) -> f64 {

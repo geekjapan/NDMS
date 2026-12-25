@@ -89,10 +89,7 @@ impl ProjectDocument {
             }
         }
         root.insert("formatVersion".into(), json!(CURRENT_VERSION));
-        let sample_roots = roots
-            .iter()
-            .map(|path| SearchRoot::new(path))
-            .collect::<Result<_, _>>()?;
+        let sample_roots = search_roots(roots)?;
         let mut document = Self {
             bundle: Some(bundle),
             sample_roots,
@@ -112,6 +109,15 @@ impl ProjectDocument {
 
     pub fn asset_roots(&self) -> impl Iterator<Item = &Path> {
         self.sample_roots.iter().map(SearchRoot::path)
+    }
+
+    /// Replaces all approved external sample directories and refreshes asset warnings.
+    pub fn with_asset_roots(&self, roots: &[PathBuf]) -> Result<Self, ProjectError> {
+        let sample_roots = search_roots(roots)?;
+        let mut document = self.clone();
+        document.sample_roots = sample_roots;
+        document.validate()?;
+        Ok(document)
     }
 
     pub fn manifest(&self) -> &Value {
@@ -203,7 +209,8 @@ impl ProjectDocument {
         Ok(())
     }
 
-    fn resolve_bundle_file(&self, reference: &str) -> Result<PathBuf, ProjectError> {
+    /// Resolves a bundle-relative file without consulting external sample directories.
+    pub fn resolve_bundle_file(&self, reference: &str) -> Result<PathBuf, ProjectError> {
         let path = reference_path(reference)?;
         if path.is_absolute() {
             return Err(ProjectError::UnsafeReference(path));
@@ -219,6 +226,10 @@ impl Default for ProjectDocument {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn search_roots(roots: &[PathBuf]) -> Result<Vec<SearchRoot>, ProjectError> {
+    roots.iter().map(|path| SearchRoot::new(path)).collect()
 }
 
 fn version(root: &Map<String, Value>) -> Result<u32, ProjectError> {
