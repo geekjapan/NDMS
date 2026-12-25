@@ -3,6 +3,7 @@
 
 mod curves;
 mod notes;
+mod retained;
 pub(crate) use notes::{NotaExprPoint, NotaNoteData, decode_notes, encode_notes};
 
 use serde_json::{Value, json};

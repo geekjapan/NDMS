@@ -10,10 +10,11 @@ use rtrb::Consumer;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::stream::{self, AudioWriter, wav_header};
 use crate::{CaptureStats, RecordingConfig, RecordingError};
 
 const AUDIO_BYTES: usize = 16;
-const MAX_TAKES: usize = 4096;
+pub(crate) const MAX_TAKES: usize = 4096;
 const MAX_EVENTS: usize = 1_048_576;
 
 pub(crate) struct AudioFrame {
@@ -303,9 +304,9 @@ impl Recording {
 
 pub(crate) struct Spool {
     directory: PathBuf,
-    _lock: File,
-    audio: Vec<BufWriter<File>>,
+    audio: Vec<AudioWriter>,
     events: BufWriter<File>,
+    _lock: File,
 }
 
 impl Spool {
@@ -317,12 +318,11 @@ impl Spool {
         let lock = new_file(&lock_path)?;
         at(&lock_path, lock.lock())?;
         write_json(&directory.join("config.json"), config)?;
+        let audio_dir = stream::audio_dir(&directory);
+        at(&audio_dir, fs::create_dir(&audio_dir))?;
         let audio = (0..config.audio.len())
-            .map(|index| {
-                new_file(&audio_path(&directory, index))
-                    .map(|file| BufWriter::with_capacity(64 * 1024, file))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|lane| AudioWriter::new(&audio_dir, config, lane))
+            .collect();
         let events = BufWriter::new(new_file(&directory.join("events.jsonl"))?);
         Ok(Self {
             directory,
@@ -343,23 +343,19 @@ impl Spool {
         slots: &mut Consumer<Event>,
     ) -> Result<bool, RecordingError> {
         let mut wrote = false;
-        for (index, (queue, writer)) in audio.iter_mut().zip(&mut self.audio).enumerate() {
-            for _ in 0..queue.slots() {
+        for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
+            let incoming = queue.slots();
+            for _ in 0..incoming {
                 let packet = queue.pop().map_err(|_| RecordingError::Worker)?;
-                let mut bytes = [0; AUDIO_BYTES];
-                bytes[..8].copy_from_slice(&packet.frame.to_le_bytes());
-                bytes[8..12].copy_from_slice(&packet.samples[0].to_le_bytes());
-                bytes[12..16].copy_from_slice(&packet.samples[1].to_le_bytes());
-                writer
-                    .write_all(&bytes)
-                    .map_err(|source| RecordingError::Io {
-                        path: audio_path(&self.directory, index),
-                        source,
-                    })?;
+                writer.write(packet)?;
+            }
+            if incoming != 0 {
+                writer.checkpoint()?;
                 wrote = true;
             }
         }
         let path = self.directory.join("events.jsonl");
+        let mut events_written = false;
         for queue in [midi, slots] {
             for _ in 0..queue.slots() {
                 let event = queue.pop().map_err(|_| RecordingError::Worker)?;
@@ -370,17 +366,18 @@ impl Spool {
                     },
                 )?;
                 at(&path, self.events.write_all(b"\n"))?;
-                wrote = true;
+                events_written = true;
             }
         }
-        Ok(wrote)
+        if events_written {
+            at(&path, self.events.flush())?;
+        }
+        Ok(wrote || events_written)
     }
 
     pub fn finish(&mut self) -> Result<(), RecordingError> {
-        for (index, writer) in self.audio.iter_mut().enumerate() {
-            let path = audio_path(&self.directory, index);
-            at(&path, writer.flush())?;
-            at(&path, writer.get_ref().sync_all())?;
+        for writer in &mut self.audio {
+            writer.finish()?;
         }
         let path = self.directory.join("events.jsonl");
         at(&path, self.events.flush())?;
@@ -424,21 +421,40 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     let partial = stop.is_none();
     let mut events = read_events(&directory.join("events.jsonl"), partial)?;
     let begin = config.begin();
-    let mut audio = (0..config.audio.len())
-        .map(|index| AudioReader::open(audio_path(directory, index), partial))
-        .collect::<Result<Vec<_>, _>>()?;
+    let audio_dir = stream::audio_dir(directory);
+    let streaming = match fs::symlink_metadata(&audio_dir) {
+        Ok(info) if info.is_dir() => true,
+        Ok(_) => return Err(RecordingError::Data("audio journal directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(source) => {
+            return Err(RecordingError::Io {
+                path: audio_dir,
+                source,
+            });
+        }
+    };
+    let mut legacy = if streaming {
+        Vec::new()
+    } else {
+        (0..config.audio.len())
+            .map(|index| AudioReader::open(audio_path(directory, index), partial))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut observed = events
         .last()
         .map_or(begin, |event| event.frame().saturating_add(1));
     if partial {
-        for reader in &mut audio {
+        if streaming {
+            observed = observed.max(stream::observed_end(&audio_dir, &config)?);
+        }
+        for reader in &mut legacy {
             observed = observed.max(reader.end()?);
         }
     }
     let end = config.end(stop.map_or(observed, |stop| stop.frame));
     events.retain(|event| event.frame() < end);
     if begin == end
-        || audio.is_empty()
+        || config.audio.is_empty()
             && !events.iter().any(|event| match event {
                 Event::Midi { frame, .. } => *frame >= begin,
                 Event::Slot { scene, .. } => scene.is_some(),
@@ -468,19 +484,33 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     {
         return Err(RecordingError::TakeSize);
     }
-    let assets = directory.join(format!("takes-{}", Uuid::new_v4()));
-    at(&assets, fs::create_dir(&assets))?;
+    let assets = if streaming {
+        audio_dir
+    } else {
+        let assets = directory.join(format!("takes-{}", Uuid::new_v4()));
+        at(&assets, fs::create_dir(&assets))?;
+        assets
+    };
 
     let mut takes = Vec::with_capacity(count as usize);
     for index in 0..count {
         let capture_start = begin + index * step;
         let frame_count = (end - capture_start).min(step);
         let range = capture_start..capture_start + frame_count;
-        let mut takes_audio = Vec::with_capacity(audio.len());
-        for (route_index, (route, reader)) in config.audio.iter().zip(&mut audio).enumerate() {
-            let path = assets.join(format!("{index}-{route_index}.wav"));
-            let missing_frames =
-                reader.render(&path, config.sample_rate, route.channels, range.clone())?;
+        let mut takes_audio = Vec::with_capacity(config.audio.len());
+        for (route_index, route) in config.audio.iter().enumerate() {
+            let (path, missing_frames) = if streaming {
+                stream::seal(&assets, index, route_index, frame_count, &config, partial)?
+            } else {
+                let path = assets.join(format!("{index}-{route_index}.wav"));
+                let missing = legacy[route_index].render(
+                    &path,
+                    config.sample_rate,
+                    route.channels,
+                    range.clone(),
+                )?;
+                (path, missing)
+            };
             takes_audio.push(AudioTake {
                 track: route.track,
                 path,
@@ -606,20 +636,7 @@ impl AudioReader {
         let mut out = BufWriter::with_capacity(64 * 1024, new_file(path)?);
         let width = usize::from(channels) * 4;
         let bytes = ((range.end - range.start) * width as u64) as u32;
-        let mut header = [0; 44];
-        header[..4].copy_from_slice(b"RIFF");
-        header[4..8].copy_from_slice(&(36 + bytes).to_le_bytes());
-        header[8..16].copy_from_slice(b"WAVEfmt ");
-        header[16..20].copy_from_slice(&16_u32.to_le_bytes());
-        header[20..22].copy_from_slice(&3_u16.to_le_bytes());
-        header[22..24].copy_from_slice(&channels.to_le_bytes());
-        header[24..28].copy_from_slice(&rate.to_le_bytes());
-        header[28..32].copy_from_slice(&(rate * width as u32).to_le_bytes());
-        header[32..34].copy_from_slice(&(width as u16).to_le_bytes());
-        header[34..36].copy_from_slice(&32_u16.to_le_bytes());
-        header[36..40].copy_from_slice(b"data");
-        header[40..44].copy_from_slice(&bytes.to_le_bytes());
-        at(path, out.write_all(&header))?;
+        at(path, out.write_all(&wav_header(rate, channels, bytes)))?;
 
         let mut cursor = range.start;
         let mut missing = 0;
@@ -686,7 +703,7 @@ fn lock_existing(directory: &Path) -> Result<File, RecordingError> {
     Ok(lock)
 }
 
-fn new_file(path: &Path) -> Result<File, RecordingError> {
+pub(crate) fn new_file(path: &Path) -> Result<File, RecordingError> {
     at(
         path,
         OpenOptions::new()
@@ -697,12 +714,12 @@ fn new_file(path: &Path) -> Result<File, RecordingError> {
     )
 }
 
-fn existing_file(path: &Path) -> Result<File, RecordingError> {
+pub(crate) fn existing_file(path: &Path) -> Result<File, RecordingError> {
     ensure_regular_file(path)?;
     at(path, File::open(path))
 }
 
-fn ensure_regular_file(path: &Path) -> Result<(), RecordingError> {
+pub(crate) fn ensure_regular_file(path: &Path) -> Result<(), RecordingError> {
     if !at(path, fs::symlink_metadata(path))?.is_file() {
         return Err(RecordingError::Data("journal entry is not a regular file"));
     }
@@ -737,7 +754,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Recording
     })
 }
 
-fn at<T>(path: &Path, result: io::Result<T>) -> Result<T, RecordingError> {
+pub(crate) fn at<T>(path: &Path, result: io::Result<T>) -> Result<T, RecordingError> {
     result.map_err(|source| RecordingError::Io {
         path: path.to_owned(),
         source,

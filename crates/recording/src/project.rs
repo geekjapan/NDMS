@@ -92,15 +92,31 @@ impl Recording {
         selected: &Take,
         timeline: &Timeline,
     ) -> Result<(), RecordingError> {
+        let replace_at = self
+            .takes
+            .iter()
+            .rposition(|take| {
+                self.event_range(take.capture_start, take.capture_start + take.frame_count)
+                    .iter()
+                    .any(|event| matches!(event,
+                        Event::Midi { event, .. }
+                            if matches!(event.kind, MidiEventKind::NoteOn { velocity: 1.., .. })
+                                && self.config.midi.iter().any(|route| {
+                                    route.track == event.track && matches!(route.mode, MidiMode::Replace)
+                                })
+                    ))
+            })
+            .unwrap_or(0);
         for route in &self.config.midi {
             let track = track_as(tracks, route.track, 1)?;
             let song_start = timeline.beat(selected.start_frame);
-            let takes = match route.mode {
-                MidiMode::Overdub => self.takes.as_slice(),
-                MidiMode::Replace => std::slice::from_ref(selected),
+            let first = match route.mode {
+                MidiMode::Overdub => 0,
+                MidiMode::Replace => replace_at,
             };
             let mut messages = Vec::new();
-            for take in takes {
+            let mut fold = MidiFold::default();
+            for (index, take) in self.takes.iter().enumerate() {
                 let start = take.capture_start;
                 let end = start + take.frame_count;
                 let range = self.event_range(start, end);
@@ -110,12 +126,37 @@ impl Recording {
                     }
                     _ => None,
                 });
-                messages.push(fold_midi(midi, take, timeline));
+                let mut placement = fold_midi(
+                    &mut fold,
+                    midi,
+                    take,
+                    timeline,
+                    index + 1 < self.takes.len(),
+                );
+                if index >= first {
+                    // A track-level automation lane has priority over the matching clip controller.
+                    if let Some(lanes) = track["automation"].as_array() {
+                        placement.controllers.retain(|&(_, control), _| {
+                            !lanes.iter().any(|lane| {
+                                lane["target"].as_u64() == Some(7)
+                                    && lane["paramIndex"].as_u64() == Some(u64::from(control))
+                                    && lane["points"]
+                                        .as_array()
+                                        .is_some_and(|points| !points.is_empty())
+                            })
+                        });
+                    }
+                    messages.push(placement);
+                }
             }
             if messages.iter().all(MidiPlacement::is_empty) {
                 continue;
             }
-            let span = takes.iter().map(|take| take.frame_count).max().unwrap_or(0);
+            let span = self.takes[first..]
+                .iter()
+                .map(|take| take.frame_count)
+                .max()
+                .unwrap_or(0);
             let song_end = timeline.beat(selected.start_frame + span);
             let clips = array(&mut track["midiClips"])?;
             let existing = clips.iter().position(|clip| {
@@ -434,59 +475,16 @@ impl MidiPlacement {
                 runs.push(json!({"channel": channel + 1, "ctl": ctl, "beats": [], "values": []}));
                 runs.last_mut().expect("controller just inserted")
             };
-            let beats = run["beats"]
-                .as_array()
-                .ok_or(RecordingError::Data("controller beats"))?;
-            let values = run["values"]
-                .as_array()
-                .ok_or(RecordingError::Data("controller values"))?;
-            if beats.len() != values.len() {
-                return Err(RecordingError::Data("controller curve shape"));
-            }
-            let shapes = run["curves"].as_array();
-            let mut combined = beats
-                .iter()
-                .zip(values)
-                .enumerate()
-                .map(|(index, (beat, value))| {
-                    let beat = beat
-                        .as_f64()
-                        .filter(|beat| beat.is_finite())
-                        .ok_or(RecordingError::Data("controller beat"))?;
-                    Ok((
-                        beat,
-                        value.clone(),
-                        shapes
-                            .and_then(|shapes| shapes.get(index))
-                            .cloned()
-                            .unwrap_or(json!(0)),
-                    ))
-                })
-                .collect::<Result<Vec<_>, RecordingError>>()?;
             let start = timeline.beat(self.start_frame);
             let to_beat = |frame| offset + (timeline.beat(self.start_frame + frame) - start);
-            let reset = matches!(ctl, 64..=69 | 128 | 129)
-                && points
-                    .last_key_value()
-                    .is_some_and(|(_, value)| *value != 0.0);
-            let mut new = points
-                .into_iter()
-                .map(|(frame, value)| (to_beat(frame), json!(value), json!(0)))
-                .collect::<Vec<_>>();
-            if let (Some(first), Some(last)) = (new.first(), new.last()) {
-                combined.retain(|point| point.0 < first.0 || point.0 > last.0);
-            }
-            let stop = to_beat(self.frame_count);
-            if reset && !combined.iter().any(|point| point.0 == stop) {
-                let previous = combined.iter().rev().find(|point| point.0 < stop);
-                let value = previous.map_or(json!(0), |point| point.1.clone());
-                new.push((stop, value, json!(0)));
-            }
-            combined.extend(new);
-            combined.sort_by(|left, right| left.0.total_cmp(&right.0));
-            run["beats"] = json!(combined.iter().map(|point| point.0).collect::<Vec<_>>());
-            run["values"] = json!(combined.iter().map(|point| &point.1).collect::<Vec<_>>());
-            run["curves"] = json!(combined.iter().map(|point| &point.2).collect::<Vec<_>>());
+            crate::controllers::replace_controller(
+                run,
+                ctl,
+                points
+                    .into_iter()
+                    .map(|(frame, value)| (to_beat(frame), value)),
+                to_beat(self.frame_count),
+            )?;
         }
         for mut event in self.events {
             event["beat"] = json!(offset + event["beat"].as_f64().expect("recorded event beat"));
@@ -503,13 +501,20 @@ struct Held {
     expression: [Vec<f64>; 3],
 }
 
+#[derive(Default)]
+struct MidiFold {
+    held: BTreeMap<NoteKey, Held>,
+    articulation: [Option<u16>; 16],
+}
+
 fn fold_midi(
+    state: &mut MidiFold,
     events: impl Iterator<Item = (u64, u8, MidiEventKind)>,
     take: &Take,
     timeline: &Timeline,
+    next_pass: bool,
 ) -> MidiPlacement {
-    let mut held = BTreeMap::new();
-    let mut articulation = [None; 16];
+    let MidiFold { held, articulation } = state;
     let beat = |offset| timeline.beat(take.start_frame + offset);
     let start_beat = beat(0);
     let mut placement = MidiPlacement {
@@ -530,6 +535,10 @@ fn fold_midi(
             });
             if let Some(index) = note.articulation {
                 value["articulation"] = json!(index);
+            }
+            if channel != 0 {
+                // Nota stores the routed channel in the low five bits of a v39 bend route.
+                value["mpe"]["bendRoute"] = json!([0, (48 << 5) | u16::from(channel + 1)]);
             }
             for (key, points) in ["bend", "pressure", "slide"]
                 .into_iter()
@@ -564,7 +573,7 @@ fn fold_midi(
                     finish(&mut placement.notes, key, note, frame, velocity);
                 }
             }
-            MidiEventKind::AllNotesOff => {
+            MidiEventKind::AllNotesOff | MidiEventKind::ControlChange { controller: 120 | 123, .. } => {
                 held.retain(|&key, note| {
                     if key.0 != channel {
                         return true;
@@ -591,6 +600,7 @@ fn fold_midi(
                     }
                 }
             }
+            MidiEventKind::ControlChange { controller: 6 | 38 | 96..=101 | 120..=127, .. } => {}
             MidiEventKind::ControlChange { controller: ctl, value } => controller(ctl, f64::from(value) / 127.0),
             MidiEventKind::ChannelPressure { value } => controller(129, f64::from(value) / 127.0),
             MidiEventKind::PitchBend { value } => controller(128, (f64::from(value) - 8192.0) / 8192.0),
@@ -603,8 +613,23 @@ fn fold_midi(
             MidiEventKind::Articulation { index } => articulation[usize::from(channel)] = Some(index),
         }
     }
-    for (key, note) in held {
-        finish(&mut placement.notes, key, note, take.frame_count, 0);
+    for (key, note) in std::mem::take(held) {
+        if next_pass {
+            let carry = Held {
+                start: 0,
+                velocity: note.velocity,
+                articulation: note.articulation,
+                expression: std::array::from_fn(|i| {
+                    note.expression[i]
+                        .last()
+                        .map_or_else(Vec::new, |&value| vec![0.0, value])
+                }),
+            };
+            held.insert(key, carry);
+        }
+        if !next_pass || beat(take.frame_count) - beat(note.start) >= 1.0 / 64.0 {
+            finish(&mut placement.notes, key, note, take.frame_count, 0);
+        }
     }
     placement.notes.sort_by(|left, right| {
         left["start"]
@@ -622,7 +647,11 @@ fn track_as(
 ) -> Result<&mut Value, RecordingError> {
     tracks
         .get_mut(index)
-        .filter(|track| track["type"].as_u64() == Some(expected))
+        .filter(|track| {
+            track.is_object()
+                && (track["type"].as_u64() == Some(expected)
+                    || expected == 0 && track["type"].is_null())
+        })
         .ok_or(RecordingError::Data("recording target track"))
 }
 

@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 mod capture;
+mod controllers;
 mod project;
 mod spool;
+mod stream;
 
 pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, SessionInput,

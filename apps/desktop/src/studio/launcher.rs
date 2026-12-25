@@ -189,25 +189,24 @@ impl SessionGrid {
                 {
                     input.playback = Some(StudioPlayback::ReturnToArrangement);
                 }
-                let record_label = if runtime.session_recording {
-                    "Recording Session…"
-                } else {
-                    "Record Session…"
-                };
-                if ui
-                    .add_enabled(
-                        runtime.session_recording || launch.is_some_and(|launch| launch.playing),
-                        theme::quiet_button(record_label),
-                    )
-                    .on_disabled_hover_text(
-                        "Start playback before recording a Session performance.",
-                    )
-                    .clicked()
+                if runtime.connectable && ui.add(theme::primary_button("Start playback")).clicked()
                 {
+                    input.start_playback = true;
+                }
+                if runtime.session_recording {
+                    if ui
+                        .add(theme::primary_button("Stop Session recording"))
+                        .clicked()
+                    {
+                        input.stop_session_recording = true;
+                    }
+                } else if ui.add(theme::quiet_button("Record Session…")).clicked() {
                     input.open_session_recording = true;
                 }
             });
             if let Err(error) = &runtime.launch {
+                ui.label(theme::secondary(error).color(WARNING));
+            } else if let Some(error) = launch.and_then(|launch| launch.scene_error.as_deref()) {
                 ui.label(theme::secondary(error).color(WARNING));
             }
         });
@@ -272,8 +271,9 @@ impl SessionGrid {
             launch.and_then(|runtime| runtime.active_scene),
         );
         let has_unsupported_audio =
-            self.audio_scenes.contains(&scene) && !launch.is_some_and(|launch| launch.audio_slots);
-        let can_launch = launch.is_some() && !has_unsupported_audio;
+            self.audio_scenes.contains(&scene) && launch.is_some_and(|launch| !launch.audio_slots);
+        let scene_error = launch.and_then(|launch| launch.scene_error.as_deref());
+        let can_launch = launch.is_some() && !has_unsupported_audio && scene_error.is_none();
         let timing = detail
             .and_then(|scene| scene.tempo)
             .map(|tempo| format!(" · {tempo:.1} BPM"))
@@ -288,9 +288,11 @@ impl SessionGrid {
         let is_cancel = state == LaunchState::Queued;
         let action = if is_cancel { "Cancel launch" } else { "Launch" };
         let tooltip = if has_unsupported_audio && !is_cancel {
-            "This scene contains audio Session clips. The current playback engine supports MIDI Session clips.".to_owned()
+            "The current audio graph cannot launch this scene's audio clips.".to_owned()
+        } else if let Some(error) = scene_error.filter(|_| !is_cancel) {
+            error.to_owned()
         } else if launch.is_none() {
-            "Session playback is unavailable.".to_owned()
+            "Start playback and wait for the Session audio graph.".to_owned()
         } else {
             format!("{action} {title}")
         };
@@ -344,7 +346,7 @@ fn show_slot(
     let is_cancel = slot_state == LaunchState::Queued;
     let (title, reason) = match slot {
         Some(slot) => {
-            let reason = (slot.audio && !launch.is_some_and(|runtime| runtime.audio_slots))
+            let reason = (slot.audio && launch.is_some_and(|runtime| !runtime.audio_slots))
                 .then_some("Audio Session playback is unavailable.");
             (slot.title.as_str(), reason)
         }
@@ -364,6 +366,8 @@ fn show_slot(
         format!("Hold {title} on {} in scene {}", track.name, scene + 1)
     } else if let Some(reason) = reason {
         reason.to_owned()
+    } else if launch.is_none() {
+        "Start playback and wait for the Session audio graph.".to_owned()
     } else if live.is_none() {
         "Individual clip launching is unavailable on the current playback graph.".to_owned()
     } else if slot.is_some() {

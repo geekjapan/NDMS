@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
-use ndms_engine::Renderer;
+use ndms_engine::{Renderer, SceneError};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
@@ -49,6 +49,8 @@ pub struct Snapshot {
     pub active_scene: Option<usize>,
     pub pending_scene_frame: Option<u64>,
     pub session_audio_available: bool,
+    pub session_available: bool,
+    pub scene_readiness: Result<(), SceneError>,
     pub session_beat: f64,
     pub session_bpm: f64,
     pub session_event_loss: u64,
@@ -121,6 +123,12 @@ impl Graph {
                 None
             },
             session_audio_available: session_valid && renderer.session_audio_available(),
+            session_available: session_valid && renderer.session_available(),
+            scene_readiness: if session_valid {
+                renderer.scene_readiness()
+            } else {
+                Err(SceneError::Unavailable)
+            },
             session_beat: if session_valid {
                 renderer.session_beat()
             } else {
@@ -170,7 +178,10 @@ impl Snapshot {
             | (u64::from(self.pending_scene_frame.is_some()) << 4)
             | (u64::from(self.render_faulted) << 5)
             | (u64::from(self.session_audio_available) << 6)
-            | (u64::from(self.hosted_callback_exceeds_pipeline) << 7);
+            | (u64::from(self.hosted_callback_exceeds_pipeline) << 7)
+            | (u64::from(self.session_available) << 8)
+            | (u64::from(self.scene_readiness.is_ok()) << 9)
+            | (u64::from(self.scene_readiness == Err(SceneError::IncompatibleClock)) << 10);
         [
             self.stamp.generation,
             self.stamp.revision,
@@ -221,6 +232,14 @@ impl Snapshot {
         self.render_faulted = flags & 32 != 0;
         self.session_audio_available = flags & 64 != 0;
         self.hosted_callback_exceeds_pipeline = flags & 128 != 0;
+        self.session_available = flags & 256 != 0;
+        self.scene_readiness = if flags & 512 != 0 {
+            Ok(())
+        } else if flags & 1024 != 0 {
+            Err(SceneError::IncompatibleClock)
+        } else {
+            Err(SceneError::Unavailable)
+        };
         self.pending_scene = (flags & 4 != 0).then_some(pending as usize);
         self.active_scene = (flags & 8 != 0).then_some(active as usize);
         self.pending_scene_frame = (flags & 16 != 0).then_some(deadline);
@@ -584,6 +603,8 @@ impl Control {
             snapshot.active_scene = None;
             snapshot.pending_scene_frame = None;
             snapshot.session_audio_available = false;
+            snapshot.session_available = false;
+            snapshot.scene_readiness = Err(SceneError::Unavailable);
             snapshot.session_beat = 0.0;
             snapshot.session_bpm = 0.0;
             snapshot.hosted_unavailable = snapshot.hosted_insert_count;

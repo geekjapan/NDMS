@@ -58,14 +58,14 @@ struct Anchor {
 impl WarpPlayback {
     pub(crate) fn prepare(
         clip: &Value,
-        tempo: &ClipTempo,
-        start_beat: f64,
+        timing: (&ClipTempo, f64, Option<Range<f64>>),
         sample_rate: u32,
         source_region: Range<f64>,
         source: (&Audio, u16),
         reversed: bool,
     ) -> Result<(Self, Range<u64>, f64), ClipError> {
         let (audio, channels) = source;
+        let (tempo, start_beat, retained) = timing;
         let mode = match setting::<i32>(clip, "warpMode", 0)? {
             0 => Some(Mode::Beats),
             1 => Some(Mode::Tones),
@@ -92,9 +92,12 @@ impl WarpPlayback {
         let length_beats = to - from;
         let rate = f64::from(sample_rate);
         let origin = tempo.seconds_at(start_beat);
-        let start = (origin * rate).round();
         let end_seconds = tempo.seconds_at(start_beat + length_beats);
-        let end = (end_seconds * rate).round();
+        let (start_seconds, timeline_end) =
+            retained.map_or((origin, end_seconds), |range| (range.start, range.end));
+        let start = (start_seconds * rate).round();
+        let end = (timeline_end * rate).round();
+        validate_frame(start)?;
         validate_frame(end)?;
         let samples_per_beat = tempo.flat_bpm().map(|bpm| rate * 60.0 / bpm);
         let cache_length = match samples_per_beat {
@@ -139,15 +142,57 @@ impl WarpPlayback {
     }
 
     pub(crate) fn sample(&self, audio: &Audio, frame: u64) -> [f32; 2] {
+        let origin = match self {
+            Self::RePitch(plan) => plan.start_frame,
+            Self::Cached { start_frame, .. } => *start_frame,
+        };
+        let elapsed = (frame as i64 - origin) as u64;
+        self.cache_sample(audio, self.cache_index(elapsed))
+    }
+
+    pub(crate) fn loop_sample(&self, audio: &Audio, mut progress: f64) -> Option<[f32; 2]> {
+        let last = self.cache_len().checked_sub(1)?;
+        if self.is_reversed() {
+            progress = last as f64 - progress;
+        }
+        if !(0.0..=last as f64).contains(&progress) {
+            return None;
+        }
+        let index = progress as u64;
+        let a = self.cache_sample(audio, index);
+        let b = self.cache_sample(audio, (index + 1).min(last));
+        let t = progress - index as f64;
+        Some(std::array::from_fn(|ch| {
+            (f64::from(a[ch]) + f64::from(b[ch] - a[ch]) * t) as f32
+        }))
+    }
+
+    fn cache_index(&self, elapsed: u64) -> u64 {
+        if self.is_reversed() {
+            self.cache_len() - 1 - elapsed
+        } else {
+            elapsed
+        }
+    }
+
+    fn cache_len(&self) -> u64 {
+        match self {
+            Self::RePitch(plan) => plan.cache_frames,
+            Self::Cached { samples, .. } => samples.len() as u64,
+        }
+    }
+
+    fn is_reversed(&self) -> bool {
+        match self {
+            Self::RePitch(plan) => plan.cache_reversed(),
+            Self::Cached { reverse, .. } => *reverse,
+        }
+    }
+
+    fn cache_sample(&self, audio: &Audio, index: u64) -> [f32; 2] {
         match self {
             Self::RePitch(plan) => {
-                let elapsed = frame as i64 - plan.start_frame;
-                let elapsed = if plan.cache_reversed() {
-                    plan.cache_frames as i64 - 1 - elapsed
-                } else {
-                    elapsed
-                };
-                let source = plan.stream_source_at(elapsed as f64, audio.frames.len());
+                let source = plan.stream_source_at(index as f64, audio.frames.len());
                 let source = if plan.reverse_source() {
                     audio.frames.len() as f64 - 1.0 - source
                 } else {
@@ -155,18 +200,7 @@ impl WarpPlayback {
                 };
                 interpolate(audio, source)
             }
-            Self::Cached {
-                samples,
-                start_frame,
-                reverse,
-            } => {
-                let index = (frame as i64 - start_frame) as usize;
-                if *reverse {
-                    samples[samples.len() - 1 - index]
-                } else {
-                    samples[index]
-                }
-            }
+            Self::Cached { samples, .. } => samples[index as usize],
         }
     }
 }

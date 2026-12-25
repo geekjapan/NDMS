@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::song::array;
 
+mod cv;
 mod launcher;
 mod routing;
 
@@ -21,6 +22,8 @@ pub(crate) struct StudioInput {
     pub(crate) select_track: Option<TrackId>,
     pub(crate) playback: Option<StudioPlayback>,
     pub(crate) open_session_recording: bool,
+    pub(crate) stop_session_recording: bool,
+    pub(crate) start_playback: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +40,7 @@ pub(crate) enum StudioPlayback {
 pub(crate) struct StudioRuntime {
     pub(crate) launch: Result<StudioLaunch, String>,
     pub(crate) session_recording: bool,
+    pub(crate) connectable: bool,
 }
 
 #[derive(Default)]
@@ -44,6 +48,7 @@ pub(crate) struct StudioLaunch {
     pub(crate) active_scene: Option<usize>,
     pub(crate) pending_scene: Option<usize>,
     pub(crate) pending_scene_frame: Option<u64>,
+    pub(crate) scene_error: Option<String>,
     pub(crate) slots: Option<StudioSlots>,
     pub(crate) audio_slots: bool,
     pub(crate) frame: u64,

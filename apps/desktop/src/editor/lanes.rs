@@ -29,7 +29,7 @@ enum Graph {
     Automation,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Point {
     time: f64,
     value: f64,
@@ -207,11 +207,11 @@ impl Lanes {
         let end = start + length;
         let mut range = self.automation_range.unwrap_or([start, end]);
         ui.horizontal_wrapped(|ui| {
-            if ui
+            let volume = ui
                 .selectable_value(&mut self.pan, false, "Volume")
-                .changed()
-                || ui.selectable_value(&mut self.pan, true, "Pan").changed()
-            {
+                .changed();
+            let pan = ui.selectable_value(&mut self.pan, true, "Pan").changed();
+            if volume || pan {
                 self.graph_drag = None;
             }
             if let Some(value) = numeric_edit(ui, "From", range[0], 0.0..=range[1], 0.125) {
@@ -258,26 +258,31 @@ impl Lanes {
             .add_enabled(moving, eframe::egui::Button::new("Move automation range"))
             .clicked()
         {
-            let outside = points.iter().filter(|p| !selected(p)).collect::<Vec<_>>();
-            self.collision = points.iter().filter(|p| selected(p)).any(|p| {
-                let destination = p.time + self.shift;
-                !(0.0..=1e6).contains(&destination)
-                    || outside
-                        .iter()
-                        .any(|old| (old.time - destination).abs() < 1e-9)
-            });
-            if !self.collision {
-                for point in points.iter().filter(|p| selected(p)) {
-                    out.push(set(point.time, None));
+            let shifted = shift_automation(&points, range, self.shift);
+            self.collision = shifted.is_none();
+            if let Some(shifted) = shifted {
+                for point in &points {
+                    if shifted
+                        .binary_search_by(|p| p.time.total_cmp(&point.time))
+                        .is_err()
+                    {
+                        out.push(set(point.time, None));
+                    }
                 }
-                for point in points.iter().filter(|p| selected(p)) {
-                    out.push(set(
-                        point.time + self.shift,
-                        Some(AutomationPoint {
-                            value: point.value,
-                            curve: point.curve,
-                        }),
-                    ));
+                for point in shifted {
+                    let same = points
+                        .binary_search_by(|p| p.time.total_cmp(&point.time))
+                        .ok()
+                        .is_some_and(|index| points[index] == point);
+                    if !same {
+                        out.push(set(
+                            point.time,
+                            Some(AutomationPoint {
+                                value: point.value,
+                                curve: point.curve,
+                            }),
+                        ));
+                    }
                 }
                 self.automation_range = Some([range[0] + self.shift, range[1] + self.shift]);
                 self.shift = 0.0;
@@ -384,10 +389,24 @@ impl Lanes {
         }
         painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
         for pair in points.windows(2) {
-            painter.line_segment(
-                [screen(pair[0]), screen(pair[1])],
-                Stroke::new(1.5, plot.tone),
-            );
+            let a = screen(pair[0]);
+            let b = screen(pair[1]);
+            let steps = if pair[0].curve.abs() < 1e-9 {
+                1
+            } else {
+                ((b.x - a.x).abs() / 8.0).ceil().clamp(2.0, 64.0) as u32
+            };
+            let path = (0..=steps)
+                .map(|index| {
+                    let t = f64::from(index) / f64::from(steps);
+                    screen(Point {
+                        time: pair[0].time + (pair[1].time - pair[0].time) * t,
+                        value: interpolate(pair[0], pair[1], t),
+                        curve: 0.0,
+                    })
+                })
+                .collect();
+            painter.add(eframe::egui::Shape::line(path, Stroke::new(1.5, plot.tone)));
         }
         for point in points {
             painter.circle_filled(screen(*point), 3.0, plot.tone);
@@ -447,6 +466,114 @@ impl Lanes {
     }
 }
 
+fn interpolate(left: Point, right: Point, t: f64) -> f64 {
+    let k = -8.0 * left.curve;
+    let fraction = if k.abs() < 1e-6 {
+        t
+    } else {
+        (k * t).exp_m1() / k.exp_m1()
+    };
+    left.value + (right.value - left.value) * fraction
+}
+
+fn lane_value(points: &[Point], time: f64) -> f64 {
+    let next = points.partition_point(|point| point.time <= time);
+    let left = points[next.saturating_sub(1)];
+    if next == 0 || next == points.len() {
+        return left.value;
+    }
+    let right = points[next];
+    interpolate(left, right, (time - left.time) / (right.time - left.time))
+}
+
+fn segment_curve(points: &[Point], source_mid: f64, width: f64) -> f64 {
+    let next = points.partition_point(|point| point.time <= source_mid);
+    if next == 0 || next == points.len() {
+        return 0.0;
+    }
+    let left = points[next - 1];
+    (left.curve * width / (points[next].time - left.time)).clamp(-1.0, 1.0)
+}
+
+fn shift_automation(points: &[Point], source: [f64; 2], offset: f64) -> Option<Vec<Point>> {
+    let [from, to] = source;
+    let [start, end] = [from + offset, to + offset];
+    if points.is_empty()
+        || offset == 0.0
+        || from >= to
+        || start < 0.0
+        || end > 1e6
+        || [from, to, start, end].iter().any(|beat| !beat.is_finite())
+    {
+        return None;
+    }
+    let source_has = |time| (from..=to).contains(&time);
+    let destination_has = |time| (start..=end).contains(&time);
+    if points
+        .iter()
+        .any(|p| destination_has(p.time) && !source_has(p.time))
+    {
+        return None;
+    }
+    let mut result: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|p| !source_has(p.time) && !destination_has(p.time))
+        .collect();
+    let edge = |time| Point {
+        time,
+        value: lane_value(points, time),
+        curve: 0.0,
+    };
+    for time in [from, to, start, end] {
+        let overlaps_interior = (from < time && time < to) || (start < time && time < end);
+        if !overlaps_interior {
+            result.push(edge(time));
+        }
+    }
+    // An automation lane has one value at each beat. Keep the boundary value and
+    // place any moved discontinuity just inside the destination interval.
+    let separation = ((end - start) / 8.0).min(1e-8);
+    let dest_from = if from < start && start < to {
+        start
+    } else {
+        start + separation
+    };
+    let dest_to = if from < end && end < to {
+        end
+    } else {
+        end - separation
+    };
+    for time in [from, to] {
+        let mut point = edge(time);
+        point.time = (time + offset).clamp(dest_from, dest_to);
+        result.push(point);
+    }
+    for mut point in points
+        .iter()
+        .copied()
+        .filter(|p| from < p.time && p.time < to)
+    {
+        point.time = (point.time + offset).clamp(dest_from, dest_to);
+        result.push(point);
+    }
+    result.sort_by(|a, b| a.time.total_cmp(&b.time));
+    result.dedup_by(|a, b| a.time == b.time);
+    for i in 0..result.len().saturating_sub(1) {
+        let left = result[i].time;
+        let right = result[i + 1].time;
+        let mid = left + (right - left) / 2.0;
+        result[i].curve = if !source_has(mid) && !destination_has(mid) {
+            segment_curve(points, mid, right - left)
+        } else if (dest_from..=dest_to).contains(&mid) {
+            segment_curve(points, mid - offset, right - left)
+        } else {
+            0.0
+        };
+    }
+    Some(result)
+}
+
 #[derive(Clone, Copy)]
 struct Plot {
     time: [f64; 2],
@@ -461,4 +588,101 @@ fn point(time: f64, value: f64, curve: f64) -> Option<Point> {
         value,
         curve,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_project::ProjectDocument;
+    use ndms_session::ProjectSession;
+    use serde_json::json;
+
+    #[test]
+    fn relocation_keeps_lane_values_outside_both_ranges_and_undo_restores_original() {
+        let original = [
+            Point {
+                time: 0.0,
+                value: 0.3,
+                curve: 0.75,
+            },
+            Point {
+                time: 1.5,
+                value: 0.8,
+                curve: -0.6,
+            },
+            Point {
+                time: 2.5,
+                value: 0.4,
+                curve: 0.35,
+            },
+            Point {
+                time: 6.0,
+                value: 0.7,
+                curve: -0.3,
+            },
+            Point {
+                time: 9.0,
+                value: 0.1,
+                curve: 0.0,
+            },
+        ];
+        let moved = shift_automation(&original, [1.0, 3.0], 2.5).unwrap();
+        assert!(shift_automation(&original, [1.0, 3.0], 3.0).is_none());
+        for tick in 0..=1000 {
+            let time = f64::from(tick) / 100.0;
+            if !(1.0..=3.0).contains(&time) && !(3.5..=5.5).contains(&time) {
+                assert!(
+                    (lane_value(&original, time) - lane_value(&moved, time)).abs() < 1e-9,
+                    "beat {time}"
+                );
+            }
+        }
+        for time in [3.6, 3.8, 4.0, 4.2, 5.0, 5.2] {
+            assert!((lane_value(&original, time - 2.5) - lane_value(&moved, time)).abs() < 1e-7);
+        }
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        let points = original
+            .iter()
+            .map(|p| json!({"beat":p.time,"value":p.value,"curve":p.curve}))
+            .collect::<Vec<_>>();
+        manifest["tracks"] = json!([{"type":0,"automation":[{"target":0,"points":points}]}]);
+        let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let target = AutomationTarget::Volume { track };
+        let mut edits = Vec::new();
+        for point in original {
+            if !moved.iter().any(|p| p.time == point.time) {
+                edits.push(Command::SetAutomationPoint {
+                    target,
+                    beat: point.time,
+                    point: None,
+                });
+            }
+        }
+        for point in &moved {
+            if !original.contains(point) {
+                edits.push(Command::SetAutomationPoint {
+                    target,
+                    beat: point.time,
+                    point: Some(AutomationPoint {
+                        value: point.value,
+                        curve: point.curve,
+                    }),
+                });
+            }
+        }
+        let before = session.document().manifest()["tracks"][0]["automation"].clone();
+        session.apply(session.stamp(), &edits).unwrap();
+        assert!(
+            array(&session.document().manifest()["tracks"][0]["automation"][0]["points"])
+                .iter()
+                .any(|p| p["beat"] == 4.0 && p["value"] == 0.8)
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["automation"],
+            before
+        );
+    }
 }

@@ -86,6 +86,7 @@ fn scene_and_slot_controls_use_acknowledged_state() {
             ..StudioLaunch::default()
         }),
         session_recording: false,
+        connectable: false,
     };
 
     let (idle, tree) = frame(&ctx, vec![], |ui| {
@@ -162,6 +163,7 @@ fn switching_views_releases_the_original_held_slot() {
             ..StudioLaunch::default()
         }),
         session_recording: false,
+        connectable: false,
     };
     let (_, tree) = frame(&ctx, vec![], |ui| {
         panel.show_session(ui, &session, &runtime)
@@ -223,4 +225,198 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
     assert!(idle.commands.is_empty());
     session.undo(session.stamp()).unwrap();
     assert_ne!(session.document().manifest()["tracks"][0]["cue"], true);
+}
+
+#[test]
+fn disconnected_session_offers_playback_and_recording_setup() {
+    let session = session();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut panel = StudioState::default();
+    let mut runtime = StudioRuntime {
+        launch: Err("Start playback to launch Session clips.".into()),
+        session_recording: false,
+        connectable: true,
+    };
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Audio Session playback is unavailable.") })
+    );
+    let (connect, _) = control(&tree, "Start playback");
+    let (record, _) = control(&tree, "Record Session…");
+    let (input, _) = frame(&ctx, activate(connect), |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert!(input.start_playback);
+    assert!(input.playback.is_none());
+    let (input, _) = frame(&ctx, activate(record), |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert!(input.open_session_recording);
+    runtime.session_recording = true;
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    let (stop, _) = control(&tree, "Stop Session recording");
+    let (input, _) = frame(&ctx, activate(stop), |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert!(input.stop_session_recording);
+    assert!(!input.open_session_recording);
+}
+
+fn large_session() -> ProjectSession {
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["sceneCount"] = json!(8);
+    manifest["tracks"] = json!((0..64).map(|track| {
+        let slots = (0..8).map(|scene| json!({"scene": scene, "name": format!("Clip {}-{}", track + 1, scene + 1)})).collect::<Vec<_>>();
+        json!({"type": 1, "name": format!("Track {}",track + 1), "sessionSlots": slots})
+    }).collect::<Vec<_>>());
+    let first = &mut manifest["tracks"][0];
+    first["devices"] = json!([{"builtinKind":4}]);
+    first["modulators"] = json!([{"id":1,"kind":4}]);
+    first["cvLinks"] = json!([{"source":1,"device":0,"param":0,"depth":0.0}]);
+    ProjectSession::new(project.with_manifest(manifest).unwrap())
+}
+
+#[test]
+fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
+    use std::time::{Duration, Instant};
+
+    const ITERATIONS: usize = 30;
+    const DEPTH: &str = "CV depth from Macro 1 to utility Gain";
+    let mut session = large_session();
+    let track = session.track_id(0).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut panel = StudioState::default();
+    let runtime = StudioRuntime {
+        launch: Ok(StudioLaunch {
+            slots: Some(StudioSlots::default()),
+            ..StudioLaunch::default()
+        }),
+        connectable: false,
+        session_recording: false,
+    };
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_modular(ui, &session, Some(track), None)
+    });
+    let (depth_id, before) = control(&tree, DEPTH);
+    assert_eq!(before.numeric_value(), Some(0.0));
+    let owner = ndms_session::CvOwner::Track { track };
+    let (_, parameter) = session.cv_link(owner, 0).unwrap();
+    assert_eq!((parameter.minimum, parameter.maximum), (-24.0, 24.0));
+
+    let mut propagation = [Duration::ZERO; ITERATIONS];
+    let mut switching = [Duration::ZERO; ITERATIONS];
+    for pass in 0..ITERATIONS {
+        let value = if pass % 2 == 0 { 0.25 } else { -0.25 };
+        let started = Instant::now();
+        let (edit, _) = frame(
+            &ctx,
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::SetValue,
+                    target: depth_id,
+                    data: Some(accesskit::ActionData::NumericValue(value)),
+                },
+            )],
+            |ui| panel.show_modular(ui, &session, Some(track), None),
+        );
+        assert!(
+            matches!(edit.commands.as_slice(), [Command::SetCvDepth { depth, .. }] if *depth == value)
+        );
+        session.apply(session.stamp(), &edit.commands).unwrap();
+        let (_, updated) = frame(&ctx, vec![], |ui| {
+            panel.show_modular(ui, &session, Some(track), None)
+        });
+        assert_eq!(control(&updated, DEPTH).1.numeric_value(), Some(value));
+        propagation[pass] = started.elapsed();
+
+        let started = Instant::now();
+        let (_, view) = frame(&ctx, vec![], |ui| {
+            panel.show_session(ui, &session, &runtime)
+        });
+        let (scene, scene_button) = control(&view, "Launch Scene 8");
+        assert!(!scene_button.is_disabled());
+        switching[pass] = started.elapsed();
+        let (launch, _) = frame(&ctx, activate(scene), |ui| {
+            panel.show_session(ui, &session, &runtime)
+        });
+        assert_eq!(launch.playback, Some(StudioPlayback::LaunchScene(7)));
+        let (_, _) = frame(&ctx, vec![], |ui| {
+            panel.show_modular(ui, &session, Some(track), None)
+        });
+    }
+    propagation.sort_unstable();
+    switching.sort_unstable();
+    let p95_index = (ITERATIONS * 95).div_ceil(100) - 1;
+    let propagation = propagation[p95_index];
+    let switching = switching[p95_index];
+    eprintln!(
+        "64×8, {ITERATIONS} headless frames per measure; update p95 {propagation:?}; view switch p95 {switching:?}"
+    );
+    if !cfg!(debug_assertions) {
+        assert!(propagation < Duration::from_millis(50));
+        assert!(switching < Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn edited_cv_depth_changes_the_rendered_target_within_its_native_range() {
+    use std::sync::Arc;
+
+    use ndms_engine::Renderer;
+    use ndms_media::Audio;
+
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":0,"pan":-1.0,"mainOutput":1},
+        {"type":3,"devices":[{"builtinKind":4}],
+         "modulators":[{"id":1,"kind":4,"depth":1.0}],
+         "cvLinks":[{"source":1,"device":0,"param":0,"depth":0.0}]}
+    ]);
+    let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+    let track = session.track_id(1).unwrap();
+    let owner = ndms_session::CvOwner::Track { track };
+    let (expected, info) = session.cv_link(owner, 0).unwrap();
+    let render = |session: &ProjectSession| {
+        let mut audio = Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.0; 2]; 64],
+        };
+        audio.frames[0][0] = 0.01;
+        let mut render =
+            Renderer::prepare_frozen(session.document(), 48_000, 0, Arc::new(audio)).unwrap();
+        let mut output = [[0.0; 2]; 64];
+        render.process(&mut output);
+        assert!(!render.faulted());
+        output[0][0]
+    };
+    let dry = render(&session);
+    let steps = [(0.25, 12.0), (1.0, info.maximum), (-1.0, info.minimum)];
+    for (depth, gain_db) in steps {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetCvDepth {
+                    owner,
+                    index: 0,
+                    expected,
+                    depth,
+                }],
+            )
+            .unwrap();
+        let expected_gain = 10.0_f32.powf(gain_db / 20.0);
+        assert!((render(&session) / dry - expected_gain).abs() < 1e-4);
+    }
 }

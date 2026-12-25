@@ -216,6 +216,7 @@ impl Desktop {
                     });
                     if let Some(workspace) = &self.workspace {
                         ui.menu_button(tr("Edit"), |ui| {
+                            use crate::arrangement::ClipClipboardAction::*;
                             menu(
                                 ui,
                                 tr("Undo"),
@@ -232,6 +233,25 @@ impl Desktop {
                                 Action::Redo,
                                 actions,
                             );
+                            if self.view == View::Arrangement {
+                                ui.separator();
+                                for (label, action) in [
+                                    ("Cut clip", Cut),
+                                    ("Copy clip", Copy),
+                                    ("Paste at playhead", Paste),
+                                    ("Paste linked at playhead", PasteLinked),
+                                ] {
+                                    menu(
+                                        ui,
+                                        tr(label),
+                                        "",
+                                        !self.recording.capturing()
+                                            && workspace.arrangement.clipboard_enabled(action),
+                                        Action::ClipClipboard(action),
+                                        actions,
+                                    );
+                                }
+                            }
                             ui.separator();
                             menu(
                                 ui,
@@ -483,6 +503,8 @@ impl Desktop {
     fn timeline(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
+        let session_can_start =
+            self.view == View::Session && !self.playback.playing && self.play_ready();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -502,9 +524,10 @@ impl Desktop {
                 });
                 if self.view != View::Arrangement {
                     let input = if self.view == View::Session {
-                        let runtime = self
+                        let mut runtime = self
                             .playback
                             .studio_runtime(&workspace.session, self.recording.session_capture());
+                        runtime.connectable &= session_can_start;
                         self.studio.show_session(ui, &workspace.session, &runtime)
                     } else {
                         self.studio.show_modular(
@@ -527,6 +550,15 @@ impl Desktop {
                         actions.push(Action::Recording(
                             crate::record::RecordingAction::ShowSession,
                         ));
+                    }
+                    if input.stop_session_recording {
+                        actions.push(Action::Recording(
+                            crate::record::RecordingAction::ShowSession,
+                        ));
+                        actions.push(Action::Recording(crate::record::RecordingAction::Stop));
+                    }
+                    if input.start_playback {
+                        actions.push(Action::PlayStop);
                     }
                     return;
                 }

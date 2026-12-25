@@ -68,6 +68,26 @@ impl TrackInstrument {
         ))
     }
 
+    pub(crate) fn rack(&self, outer: Option<usize>) -> Option<&InstrumentRack> {
+        let Self::Rack(rack, _) = self else {
+            return None;
+        };
+        match outer {
+            Some(outer) => rack.nested_drum(outer),
+            None => Some(rack),
+        }
+    }
+
+    pub(crate) fn rack_mut(&mut self, outer: Option<usize>) -> Option<&mut InstrumentRack> {
+        let Self::Rack(rack, _) = self else {
+            return None;
+        };
+        match outer {
+            Some(outer) => rack.nested_drum_mut(outer),
+            None => Some(rack),
+        }
+    }
+
     pub(crate) fn follows_tempo(&self) -> bool {
         matches!(self, Self::Rack(..) | Self::Custom(_))
     }
@@ -161,8 +181,8 @@ fn prepare_leaf(
 }
 
 enum MidiStage {
-    Leaf(MidiChain),
-    Rack(Box<MidiRack>),
+    Leaf(usize, MidiChain),
+    Rack(usize, Box<MidiRack>),
     Custom(Box<CustomDevice>),
 }
 
@@ -182,9 +202,9 @@ impl TrackMidi {
         let devices = track["midiEffects"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        let prepare_leaf = |track: &Value| {
+        let prepare_leaf = |track: &Value, first| {
             MidiChain::prepare(track, rate, tempo)
-                .map(MidiStage::Leaf)
+                .map(|chain| MidiStage::Leaf(first, chain))
                 .map_err(|source| RenderError::MidiEffects {
                     location: location.into(),
                     source,
@@ -194,8 +214,8 @@ impl TrackMidi {
             .iter()
             .any(|device| matches!(device["kind"].as_i64(), Some(6 | 7)))
         {
-            let leaf = prepare_leaf(track)?;
-            if matches!(&leaf, MidiStage::Leaf(chain) if chain.is_empty()) {
+            let leaf = prepare_leaf(track, 0)?;
+            if matches!(&leaf, MidiStage::Leaf(_, chain) if chain.is_empty()) {
                 return Ok(Self { stages: Vec::new() });
             }
             return Ok(Self { stages: vec![leaf] });
@@ -203,7 +223,7 @@ impl TrackMidi {
         // Validate track-wide MIDI automation even when all devices are racks.
         let mut leaf_track = track.clone();
         leaf_track["midiEffects"] = Value::Array(Vec::new());
-        prepare_leaf(&leaf_track)?;
+        prepare_leaf(&leaf_track, 0)?;
         let mut stages = Vec::new();
         let mut first = 0;
         for (index, device) in devices.iter().enumerate() {
@@ -213,7 +233,7 @@ impl TrackMidi {
             };
             if first < index {
                 leaf_track["midiEffects"] = Value::Array(devices[first..index].to_vec());
-                stages.push(prepare_leaf(&leaf_track)?);
+                stages.push(prepare_leaf(&leaf_track, first)?);
             }
             let rack_location = format!("{location}, MIDI insert {}", index + 1);
             match device.get("bypassed") {
@@ -233,7 +253,7 @@ impl TrackMidi {
                     let state = load(doc, device, RackKind::Midi, &rack_location)?;
                     let rack = MidiRack::prepare(&state, rate, tempo)
                         .map_err(|source| error(&rack_location, source))?;
-                    stages.push(MidiStage::Rack(Box::new(rack)));
+                    stages.push(MidiStage::Rack(index, Box::new(rack)));
                 }
                 Some(Value::Bool(true)) => {}
                 Some(_) => {
@@ -246,9 +266,28 @@ impl TrackMidi {
         }
         if first < devices.len() {
             leaf_track["midiEffects"] = Value::Array(devices[first..].to_vec());
-            stages.push(prepare_leaf(&leaf_track)?);
+            stages.push(prepare_leaf(&leaf_track, first)?);
         }
         Ok(Self { stages })
+    }
+
+    pub(crate) fn set_cv(&mut self, device: usize, parameter: usize, value: f32) {
+        for stage in &mut self.stages {
+            match stage {
+                MidiStage::Leaf(first, chain) => {
+                    if let Some(index) = device.checked_sub(*first)
+                        && chain.set_parameter(index, parameter, value)
+                    {
+                        return;
+                    }
+                }
+                MidiStage::Rack(slot, rack) if device == *slot => {
+                    let _ = rack.set_macro(parameter, value);
+                    return;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -263,9 +302,9 @@ impl TrackMidi {
         let mut sum = 0_u64;
         for stage in &self.stages {
             let tail = match stage {
-                MidiStage::Leaf(chain) => chain.tail_frames(max_note_beats),
+                MidiStage::Leaf(_, chain) => chain.tail_frames(max_note_beats),
                 MidiStage::Custom(custom) => Some(custom.tail_frames()),
-                MidiStage::Rack(rack) => rack.tail_frames(max_note_beats),
+                MidiStage::Rack(_, rack) => rack.tail_frames(max_note_beats),
             }?;
             sum = sum.checked_add(tail)?;
         }
@@ -275,9 +314,9 @@ impl TrackMidi {
     pub(crate) fn reset(&mut self) {
         for stage in &mut self.stages {
             match stage {
-                MidiStage::Leaf(chain) => chain.reset(),
+                MidiStage::Leaf(_, chain) => chain.reset(),
                 MidiStage::Custom(custom) => custom.reset(),
-                MidiStage::Rack(rack) => rack.reset(),
+                MidiStage::Rack(_, rack) => rack.reset(),
             }
         }
     }
@@ -311,7 +350,7 @@ impl TrackMidi {
             let duration = |note| timeline.arrangement_note_length_beats(note);
             let emit = |event| overflow |= !push_bounded(output, event);
             let valid = match stage {
-                MidiStage::Leaf(chain) => chain.process_limited_checked(
+                MidiStage::Leaf(_, chain) => chain.process_limited_checked(
                     start,
                     frames,
                     source,
@@ -333,7 +372,7 @@ impl TrackMidi {
                     );
                     true
                 }
-                MidiStage::Rack(rack) => rack.process_limited_checked(
+                MidiStage::Rack(_, rack) => rack.process_limited_checked(
                     start,
                     frames,
                     source,

@@ -35,12 +35,7 @@ impl Renderer {
         scene: usize,
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
-        if self.faulted {
-            return Err(SceneError::Unavailable);
-        }
-        if self.blocked_audio_session || self.loop_window.is_some() || self.session_clock_conflict {
-            return Err(SceneError::IncompatibleClock);
-        }
+        self.scene_readiness()?;
         let scheduled = self
             .midi
             .as_mut()
@@ -87,6 +82,25 @@ impl Renderer {
 
     pub fn active_scene(&self) -> Option<usize> {
         self.midi.as_ref()?.player.active_scene()
+    }
+
+    /// Whether the prepared renderer can schedule individual Session slots.
+    pub fn session_available(&self) -> bool {
+        !self.faulted && self.loop_window.is_none() && self.midi.is_some()
+    }
+
+    /// Whether the prepared renderer can schedule a whole scene.
+    pub fn scene_readiness(&self) -> Result<(), SceneError> {
+        if self.faulted {
+            return Err(SceneError::Unavailable);
+        }
+        if self.blocked_audio_session || self.loop_window.is_some() || self.session_clock_conflict {
+            return Err(SceneError::IncompatibleClock);
+        }
+        self.midi
+            .as_ref()
+            .map(|_| ())
+            .ok_or(SceneError::Unavailable)
     }
 
     pub fn session_audio_available(&self) -> bool {

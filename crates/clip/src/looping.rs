@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+// ClipLoopRegion.h and RenderAudioClips.cpp at Nota ea4778c2.
+
+use std::ops::Range;
+
+use ndms_media::Audio;
+use serde_json::Value;
+
+use crate::{
+    ClipError, ClipTempo, edge_gain, envelope::Envelopes, finite, interpolate_with_limit, invalid,
+    retained::Retained, setting, validate_frame, warp::WarpPlayback,
+};
+
+#[derive(Debug)]
+pub(crate) struct LoopPlayback {
+    timing: Clock,
+    source_clock: SourceClock,
+    start_beat: f64,
+    region: Region,
+    source: Source,
+    fade_frames: Range<f64>,
+    shape_offset: f64,
+    shape_duration: f64,
+    fixed_edges: Option<u8>,
+    pub(crate) joined_edges: u8,
+    pub(crate) beat_extent: Option<Range<f64>>,
+}
+
+#[derive(Debug)]
+struct Clock {
+    tempo: ClipTempo,
+    sample_rate: f64,
+    flat_spb: Option<f64>,
+}
+
+#[derive(Debug)]
+enum SourceClock {
+    Project {
+        anchor_beat: f64,
+        anchor_frame: f64,
+    },
+    RetainedFlat(f64),
+    RetainedMapped {
+        tempo: ClipTempo,
+        original_start: f64,
+        start_seconds: f64,
+    },
+}
+
+#[derive(Debug)]
+struct Region {
+    begin: f64,
+    period: f64,
+    phase: f64,
+    duration: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Occurrence {
+    instance_begin: f64,
+    instance_end: f64,
+    source_begin: f64,
+}
+
+#[derive(Debug)]
+pub(crate) enum Source {
+    Varispeed {
+        frames: Range<f64>,
+        ratio: f64,
+        reversed: bool,
+    },
+    Warp(WarpPlayback),
+}
+
+impl LoopPlayback {
+    pub(crate) fn prepare(
+        clip: &Value,
+        tempo: &ClipTempo,
+        retained: Option<&Retained>,
+        nominal_extent: Range<f64>,
+        sample_rate: f64,
+        source: Source,
+        joined_edges: u8,
+    ) -> Result<(Self, Range<u64>), ClipError> {
+        let loop_ = &clip["loop"];
+        if !loop_.is_object() {
+            return Err(invalid("loop must be an object"));
+        }
+        let begin = finite(loop_, "begin", 0.0)?;
+        let end = finite(loop_, "end", 0.0)?;
+        let duration = finite(loop_, "duration", 0.0)?;
+        if begin < 0.0 || end <= begin || duration <= 0.0 {
+            return Err(invalid("invalid audio loop region or duration"));
+        }
+        let period = end - begin;
+        let phase = finite(loop_, "offset", 0.0)?.rem_euclid(period);
+        let phase = if phase < period { phase } else { 0.0 };
+        let start_beat = nominal_extent.start;
+        let timing = Clock {
+            tempo: tempo.clone(),
+            sample_rate,
+            flat_spb: tempo.flat_bpm().map(|bpm| sample_rate * 60.0 / bpm),
+        };
+        let start = timing.at_beat(start_beat);
+        let finish = timing.at_beat(start_beat + duration);
+        validate_frame(start)?;
+        validate_frame(finish)?;
+
+        let saved = &clip["loopTiming"];
+        let (shape_offset, shape_duration, fixed_edges) = if saved.is_null() {
+            (0.0, duration, None)
+        } else {
+            if !saved.is_object() {
+                return Err(invalid("loopTiming must be an object"));
+            }
+            let offset = finite(saved, "offset", 0.0)?;
+            let full = finite(saved, "duration", 0.0)?;
+            if full <= 0.0 {
+                return Err(invalid("invalid retained loop duration"));
+            }
+            let fades = setting::<i32>(saved, "fades", 3)?;
+            (offset, full, Some((!fades & 3) as u8))
+        };
+        let anchor_beat = start_beat - shape_offset;
+        let fade_frames = timing.at_beat(anchor_beat)..timing.at_beat(anchor_beat + shape_duration);
+        validate_frame(fade_frames.start)?;
+        validate_frame(fade_frames.end)?;
+        let source_clock = match retained {
+            Some(r) => match r.clock.flat_bpm() {
+                Some(bpm) => SourceClock::RetainedFlat(sample_rate * 60.0 / bpm),
+                None => SourceClock::RetainedMapped {
+                    tempo: r.clock.clone(),
+                    original_start: r.original_start,
+                    start_seconds: r.seconds.start,
+                },
+            },
+            None => SourceClock::Project {
+                anchor_beat,
+                anchor_frame: fade_frames.start,
+            },
+        };
+        Ok((
+            Self {
+                timing,
+                source_clock,
+                start_beat,
+                region: Region {
+                    begin,
+                    period,
+                    phase,
+                    duration,
+                },
+                fade_frames,
+                shape_offset,
+                shape_duration,
+                fixed_edges,
+                joined_edges,
+                beat_extent: matches!(source, Source::Varispeed { .. }).then_some(nominal_extent),
+                source,
+            },
+            start.ceil() as u64..finish.ceil() as u64,
+        ))
+    }
+
+    pub(crate) fn mix(
+        &self,
+        audio: &Audio,
+        output: &mut [[f32; 2]],
+        start: u64,
+        gain: f32,
+        envelopes: Option<&Envelopes>,
+    ) {
+        let fade_length = self.fade_frames.end - self.fade_frames.start;
+        let edge = (3.0 * self.timing.sample_rate / 1000.0).min(fade_length * 0.5);
+        let joined = self.fixed_edges.unwrap_or(self.joined_edges);
+        let mut occurrence: Option<Occurrence> = None;
+        for (i, output) in output.iter_mut().enumerate() {
+            let frame = (start + i as u64) as f64;
+            let local = (self.timing.beat_at(frame) - self.start_beat).max(0.0);
+            if occurrence.is_none_or(|span| local >= span.instance_end) {
+                occurrence = self.region.occurrence(local);
+            }
+            let Some(span) = occurrence else {
+                continue;
+            };
+            let phase = span.source_begin + local - span.instance_begin;
+            let progress = match &self.source_clock {
+                SourceClock::Project {
+                    anchor_beat,
+                    anchor_frame,
+                } => self.timing.at_beat(anchor_beat + phase) - anchor_frame,
+                SourceClock::RetainedFlat(spb) => phase * spb,
+                SourceClock::RetainedMapped {
+                    tempo,
+                    original_start,
+                    start_seconds,
+                } => {
+                    (tempo.seconds_at(original_start + phase) - start_seconds)
+                        * self.timing.sample_rate
+                }
+            };
+            let Some([left, right]) = self.source.sample(audio, progress) else {
+                continue;
+            };
+            let (volume, pan, adsr) = envelopes.map_or((1.0, 0.0, 1.0), |env| {
+                env.loop_levels(phase, local + self.shape_offset, self.shape_duration)
+            });
+            let amplitude = gain
+                * volume
+                * adsr
+                * edge_gain(frame - self.fade_frames.start, fade_length, edge, joined);
+            output[0] += left * amplitude * (1.0 - pan.max(0.0));
+            output[1] += right * amplitude * (1.0 + pan.min(0.0));
+        }
+    }
+}
+
+impl Source {
+    fn sample(&self, audio: &Audio, progress: f64) -> Option<[f32; 2]> {
+        match self {
+            Self::Warp(warp) => warp.loop_sample(audio, progress),
+            Self::Varispeed {
+                frames,
+                ratio,
+                reversed,
+            } => {
+                let progress = progress * ratio;
+                let frame = if *reversed {
+                    frames.end - progress
+                } else {
+                    frames.start + progress
+                };
+                if !(frames.start..=frames.end).contains(&frame) {
+                    return None;
+                }
+                Some(interpolate_with_limit(audio, frame, frames.end as i64))
+            }
+        }
+    }
+}
+
+impl Clock {
+    fn at_beat(&self, beat: f64) -> f64 {
+        if let Some(spb) = self.flat_spb {
+            beat * spb
+        } else {
+            self.tempo.seconds_at(beat) * self.sample_rate
+        }
+    }
+
+    fn beat_at(&self, frame: f64) -> f64 {
+        if let Some(spb) = self.flat_spb {
+            frame / spb
+        } else {
+            self.tempo.beat_at(frame / self.sample_rate)
+        }
+    }
+}
+
+impl Region {
+    fn occurrence(&self, local: f64) -> Option<Occurrence> {
+        if local >= self.duration {
+            return None;
+        }
+        let first_end = self.period - self.phase;
+        if local < first_end {
+            return Some(Occurrence {
+                instance_begin: 0.0,
+                instance_end: first_end.min(self.duration),
+                source_begin: self.begin + self.phase,
+            });
+        }
+        let index = ((local - first_end) / self.period).floor();
+        let (mut begin, mut end) = (
+            index.mul_add(self.period, first_end),
+            (index + 1.0).mul_add(self.period, first_end),
+        );
+        if begin > local {
+            end = begin;
+            begin = (index - 1.0).mul_add(self.period, first_end);
+        } else if end <= local {
+            begin = end;
+            end = (index + 2.0).mul_add(self.period, first_end);
+        }
+        (begin <= local && local < end).then_some(Occurrence {
+            instance_begin: begin,
+            instance_end: end.min(self.duration),
+            source_begin: self.begin,
+        })
+    }
+}

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// MIDI trim semantics follow Nota ClipArrangementOps.cpp.
+// MIDI trim and loop semantics follow Nota ClipArrangementOps.cpp and ClipPersistenceOps.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_media::Audio;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::edit::{Candidate, list, object, set_number, validate_number, validate_span};
-use crate::identity::{ClipPosition, items};
+use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
+use crate::identity::{ClipIdentity, ClipPosition, items};
 use crate::{ClipId, ClipKind, ClipLoop, ClipWarp, Command, SessionError};
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
@@ -61,6 +61,9 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         TrimMidiClipStart { clip, start_beat } => {
             let pos = position(edit, *clip, ClipKind::Midi)?;
             trim_midi_start(edit.clip_mut(pos)?, *start_beat)?;
+        }
+        MakeMidiLoopOccurrenceUnique { clip, at_beat } => {
+            make_midi_occurrence_unique(edit, *clip, *at_beat)?;
         }
         SetAudioClipTrim {
             clip,
@@ -474,4 +477,217 @@ pub(crate) fn select_take(track: &mut Value, selected: i32) -> Result<(), Sessio
         clip.insert(clip_key.into(), value.clone());
     }
     Ok(())
+}
+
+fn make_midi_occurrence_unique(
+    edit: &mut Candidate<'_>,
+    id: ClipId,
+    at: f64,
+) -> Result<(), SessionError> {
+    let pos = position(edit, id, ClipKind::Midi)?;
+    let clip = edit.clip(pos);
+    let start = beat(clip, "startBeat", 0.)?;
+    let duration = beat(clip, "lengthBeats", 0.)?;
+    validate_span(start, duration)?;
+    let region = &clip["loop"];
+    if region.is_null() {
+        return Err(SessionError::InvalidEdit("MIDI clip has no loop"));
+    }
+    let source_start = beat(region, "begin", 0.)?;
+    let period = beat(region, "end", 0.)? - source_start;
+    validate_span(source_start, period)?;
+    let offset = beat(region, "offset", 0.)?;
+    let (begin, end, phase) = occurrence(duration, at - start, period, offset)?;
+    let before = begin > 0.;
+    let after = end < duration;
+    let source = source_id(clip)?;
+    if !before && !after && source.is_none() {
+        return Err(SessionError::InvalidEdit(
+            "this MIDI loop occurrence is already independent",
+        ));
+    }
+
+    let link = source.or_else(|| (before && after).then(|| edit.new_clip_source()));
+    let points = envelope_points(&clip["volumeEnvelope"])?;
+    let mut pieces = Vec::with_capacity(3);
+    if before {
+        pieces.push(midi_loop_piece(
+            clip, &points, start, 0., begin, offset, link,
+        )?);
+    }
+    pieces.push(midi_loop_piece(
+        clip, &points, start, begin, end, phase, None,
+    )?);
+    if after {
+        pieces.push(midi_loop_piece(
+            clip, &points, start, end, duration, 0., link,
+        )?);
+    }
+    // Retain the original identity on the first piece. Every inserted placement and note
+    // receives a fresh identity, even if its data remains linked to the original source.
+    let new_ids = pieces[1..]
+        .iter()
+        .map(ClipIdentity::from_clip)
+        .collect::<Vec<_>>();
+    let clips = list(
+        &mut edit.manifest["tracks"][pos.track],
+        ClipKind::Midi.field(),
+    )?;
+    clips.splice(pos.index..=pos.index, pieces);
+    let ids = edit.ids.0[pos.track].clips_mut(ClipKind::Midi);
+    ids.splice(pos.index + 1..pos.index + 1, new_ids);
+    Ok(())
+}
+
+fn occurrence(
+    duration: f64,
+    beat: f64,
+    period: f64,
+    offset: f64,
+) -> Result<(f64, f64, f64), SessionError> {
+    let invalid = SessionError::InvalidEdit("beat does not select a MIDI loop occurrence");
+    if !(0.0..duration).contains(&beat) {
+        return Err(invalid);
+    }
+    let mut phase = offset % period;
+    if phase < 0. {
+        phase += period;
+    }
+    let first_end = period - phase;
+    if beat < first_end {
+        return Ok((0., first_end.min(duration), phase));
+    }
+    let index = ((beat - first_end) / period).floor();
+    let mut begin = index.mul_add(period, first_end);
+    let mut end = (index + 1.).mul_add(period, first_end);
+    if begin > beat {
+        end = begin;
+        begin = (index - 1.).mul_add(period, first_end);
+    } else if end <= beat {
+        begin = end;
+        end = (index + 2.).mul_add(period, first_end);
+    }
+    if !(begin..end).contains(&beat) {
+        return Err(invalid);
+    }
+    Ok((begin, end.min(duration), 0.))
+}
+
+fn midi_loop_piece(
+    original: &Value,
+    volume: &[EnvelopePoint<'_>],
+    original_start: f64,
+    begin: f64,
+    end: f64,
+    offset: f64,
+    link: Option<u64>,
+) -> Result<Value, SessionError> {
+    let mut clip = original.clone();
+    let start = original_start + begin;
+    let length = (original_start + end) - start;
+    validate_span(start, length)?;
+    set_number(&mut clip, "startBeat", start, 0.)?;
+    set_number(&mut clip, "lengthBeats", length, 0.)?;
+    set_number(&mut clip["loop"], "offset", offset, 0.)?;
+    if !clip["loop"]["duration"].is_null() {
+        set_number(&mut clip["loop"], "duration", length, 0.)?;
+    }
+    if let Some(link) = link {
+        clip["clipSourceId"] = json!(link);
+    } else {
+        object(&mut clip, "MIDI clip")?.remove("clipSourceId");
+    }
+    if !volume.is_empty() {
+        clip["volumeEnvelope"] = Value::Array(slice_envelope(volume, begin, end));
+    }
+    Ok(clip)
+}
+
+struct EnvelopePoint<'a> {
+    original: &'a Value,
+    beat: f64,
+    value: f64,
+    curve: f64,
+}
+
+fn envelope_points(envelope: &Value) -> Result<Vec<EnvelopePoint<'_>>, SessionError> {
+    if envelope.is_null() {
+        return Ok(Vec::new());
+    }
+    let points = envelope
+        .as_array()
+        .ok_or(SessionError::MalformedField("volumeEnvelope"))?;
+    let points = points
+        .iter()
+        .map(|point| {
+            let value = beat(point, "value", 0.)?;
+            let curve = beat(point, "curve", 0.)?;
+            if value.abs() > f64::from(f32::MAX) || curve.abs() > 1. {
+                return Err(SessionError::MalformedField("volumeEnvelope"));
+            }
+            Ok(EnvelopePoint {
+                original: point,
+                beat: beat(point, "beat", 0.)?,
+                value,
+                curve,
+            })
+        })
+        .collect::<Result<Vec<_>, SessionError>>()?;
+    if !points.windows(2).all(|pair| pair[0].beat < pair[1].beat) {
+        return Err(SessionError::MalformedField("volumeEnvelope"));
+    }
+    Ok(points)
+}
+
+// MIDI volume follows placement time. Notes, velocity envelopes, and controllers stay
+// in source time and are therefore carried in full on each loop piece.
+fn slice_envelope(points: &[EnvelopePoint<'_>], begin: f64, end: f64) -> Vec<Value> {
+    const EPSILON: f64 = 1e-9;
+    let interior = points
+        .iter()
+        .map(|point| point.beat)
+        .filter(|beat| *beat > begin + EPSILON && *beat < end - EPSILON);
+    std::iter::once(begin)
+        .chain(interior)
+        .chain(std::iter::once(end))
+        .map(|at| {
+            let upper = points.partition_point(|point| point.beat <= at);
+            let previous = &points[upper.saturating_sub(1)];
+            let mut node = if previous.beat == at {
+                previous.original.clone()
+            } else {
+                json!({})
+            };
+            node["beat"] = json!(at - begin);
+            node["value"] = json!(envelope_value(points, upper, at));
+            let next = points.partition_point(|point| point.beat <= at + EPSILON);
+            let curve = if next > 0 && next < points.len() {
+                let previous = &points[next - 1];
+                let next = &points[next];
+                let fraction =
+                    (end.min(next.beat) - at.max(previous.beat)) / (next.beat - previous.beat);
+                previous.curve * fraction.clamp(0., 1.)
+            } else {
+                0.
+            };
+            node["curve"] = json!(curve);
+            node
+        })
+        .collect()
+}
+
+fn envelope_value(points: &[EnvelopePoint<'_>], upper: usize, at: f64) -> f64 {
+    let previous = &points[upper.saturating_sub(1)];
+    if upper == 0 || upper == points.len() || previous.beat == at {
+        return previous.value;
+    }
+    let next = &points[upper];
+    let t = (at - previous.beat) / (next.beat - previous.beat);
+    let k = -8. * previous.curve;
+    let t = if k.abs() < 1e-6 {
+        t
+    } else {
+        (k * t).exp_m1() / k.exp_m1()
+    };
+    previous.value + (next.value - previous.value) * t
 }

@@ -2,6 +2,7 @@
 
 mod assets;
 mod clip_edit;
+mod clipboard;
 mod command;
 mod curves;
 mod device;
@@ -11,12 +12,15 @@ mod identity;
 mod rack_edit;
 mod recording;
 mod routing;
+mod studio;
 
+pub use clipboard::ClipSnapshot;
 pub use command::{
     AutomationPoint, AutomationTarget, ClipKind, ClipLoop, ClipWarp, Command, DeviceKind,
     ExpressionDimension, RecordInput, TrackKind, TrackOutput, WarpMarker,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId};
+pub use studio::{CvLinkIdentity, CvOwner};
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -278,7 +282,8 @@ impl ProjectSession {
         let snapshot = if empty {
             self.current.clone()
         } else {
-            let mut candidate = edit::Candidate::new(self.document(), &self.current.ids);
+            let mut candidate =
+                edit::Candidate::new(self.document(), &self.current.ids, expected.generation);
             change(&mut candidate)?;
             let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document().manifest() && ids == *self.current.ids {

@@ -200,6 +200,7 @@ enum Action {
         beat: f64,
     },
     OpenClipEditor,
+    ClipClipboard(arrangement::ClipClipboardAction),
     HostedApproval(devices_editor::HostedApproval),
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
@@ -962,6 +963,7 @@ impl Desktop {
             && matches!(
                 action,
                 Action::Commands(_)
+                    | Action::ClipClipboard(_)
                     | Action::Connect(_)
                     | Action::SaveAs { .. }
                     | Action::PlayStop
@@ -1051,6 +1053,21 @@ impl Desktop {
                 self.browser.request_insert(path, stamp, track, beat);
             }
             Action::OpenClipEditor => self.editor_visible = true,
+            Action::ClipClipboard(action) => {
+                let Some(workspace) = &mut self.workspace else {
+                    return;
+                };
+                match workspace.arrangement.clipboard_action(
+                    &workspace.session,
+                    &workspace.song,
+                    self.playback.beat,
+                    action,
+                ) {
+                    Ok(Some(command)) => self.dispatch(Action::Commands(vec![command]), ctx),
+                    Ok(None) => self.status(self.settings.current.language.text("Clip copied")),
+                    Err(error) => self.status(error),
+                }
+            }
             Action::HostedApproval(approval) => {
                 if let Some(workspace) = &self.workspace {
                     let plugin = approval.plugin_id;
@@ -1704,6 +1721,36 @@ mod tests {
         assert!(app.export.is_none());
         assert!(app.path().is_none());
         assert_eq!(std::fs::read(target)?, b"existing export");
+        Ok(())
+    }
+
+    #[test]
+    fn edit_menu_pastes_at_the_playhead_and_undo_preserves_the_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use arrangement::ClipClipboardAction::{Copy, Paste};
+
+        let fixture = tempfile::tempdir()?;
+        let source = project_at(fixture.path())?;
+        std::fs::write(
+            source.join("project.json"),
+            r#"{"formatVersion":39,"transport":{"bpm":120},"tracks":[{"type":1,
+                "midiClips":[{"startBeat":0,"lengthBeats":4,"notes":[]}]}]}"#,
+        )?;
+        let ctx = Context::default();
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None);
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
+        app.dispatch(Action::ClipClipboard(Copy), &ctx);
+        assert!(!app.dirty());
+        app.dispatch(Action::Seek(8.0), &ctx);
+        app.dispatch(Action::ClipClipboard(Paste), &ctx);
+        let clips = &app.workspace.as_ref().unwrap().song.tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[1].start, 8.0);
+        app.dispatch(Action::Undo, &ctx);
+        let clips = &app.workspace.as_ref().unwrap().song.tracks[0].clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].start, 0.0);
         Ok(())
     }
 

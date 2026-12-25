@@ -516,6 +516,10 @@ impl Graph {
         builder.finish(main, cue, tracks, automated, law)
     }
 
+    pub fn track_latency(&self, track: usize) -> Option<usize> {
+        (track < self.tracks.len() - 1).then(|| self.stages[self.tracks[track]].arrival)
+    }
+
     pub fn control(&mut self, target: MixTarget) -> Option<&mut Control> {
         let (id, volume) = match target {
             MixTarget::Volume(id) => (id, true),

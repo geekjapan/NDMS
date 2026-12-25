@@ -52,6 +52,16 @@ impl Envelopes {
         Ok(Some(Self { adsr, volume, pan }))
     }
 
+    pub(crate) fn loop_levels(&self, phase: f64, age: f64, duration: f64) -> (f32, f32, f32) {
+        let volume = value_at(&self.volume, phase).unwrap_or(1.0).clamp(0.0, 1.0);
+        let pan = value_at(&self.pan, phase).unwrap_or(0.0).clamp(-1.0, 1.0);
+        let adsr = self
+            .adsr
+            .as_ref()
+            .map_or(1.0, |adsr| adsr.gain(age, duration));
+        (volume, pan, adsr)
+    }
+
     pub(crate) fn apply(&self, frame: &mut [f32; 2], beat: f64, length: f64) {
         if let Some(adsr) = &self.adsr {
             let gain = adsr.gain(beat, length);
@@ -95,6 +105,7 @@ impl Adsr {
     }
 
     fn gain(&self, beat: f64, length: f64) -> f32 {
+        let beat = beat.max(0.0);
         let sustain = f64::from(self.sustain);
         let attack = self.attack.length;
         let decay = self.decay.length;

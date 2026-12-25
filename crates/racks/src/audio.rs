@@ -215,6 +215,23 @@ impl AudioRack {
 
     /// The resolver receives the chain and effect slot of the requested leaf.
     /// Returned key audio uses the same frame range as the input to this method.
+    pub fn supports_chain_parameter(&self, chain: usize, slot: usize, parameter: u32) -> bool {
+        self.chains
+            .get(chain)
+            .and_then(|chain| chain.devices.get(slot))
+            .is_some_and(|device| device.supports_parameter(parameter))
+    }
+
+    pub fn set_chain_parameter(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
+        if let Some(device) = self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.devices.get_mut(slot))
+        {
+            device.set_parameter(parameter, value);
+        }
+    }
+
     pub fn process_with_sidechains<'a>(
         &mut self,
         frames: &mut [Frame],

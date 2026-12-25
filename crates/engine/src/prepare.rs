@@ -23,13 +23,14 @@ use crate::{
     HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource,
     custom::{CustomDevice, CustomPrograms},
     instrument::{MidiRender, PlayedInstrument, SessionClip},
+    modulation::{Modulation, without_cv_links},
     rack::{TrackInstrument, TrackMidi},
 };
 
 pub(crate) fn renderer(
     doc: &ProjectDocument,
     sample_rate: u32,
-    mut frozen: BTreeMap<usize, Arc<Audio>>,
+    mut frozen: BTreeMap<usize, (Arc<Audio>, usize)>,
     hosted: HostedInserts,
     custom: &CustomPrograms,
 ) -> Result<Renderer, RenderError> {
@@ -46,7 +47,7 @@ pub(crate) fn renderer(
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
     let mixer_doc = (!frozen.is_empty())
-        .then(|| without_frozen_inserts(doc, frozen.keys().copied()))
+        .then(|| without_frozen_inserts(doc, &frozen))
         .transpose()?;
 
     let mut audio_by_path = HashMap::new();
@@ -63,10 +64,10 @@ pub(crate) fn renderer(
             _ => format!("Track {}", index + 1),
         };
         let track_type = setting::<i32>(track, "type", 0)?;
-        if let Some(audio) = frozen.remove(&index) {
+        if let Some((audio, latency)) = frozen.remove(&index) {
             let audio = frozen_audio(audio, sample_rate)?;
-            duration = duration.max(audio.frames.len() as u64);
-            prepared.push(TrackSource::Frozen(audio));
+            duration = duration.max(audio.frames.len().saturating_sub(latency) as u64);
+            prepared.push(TrackSource::Frozen { audio, latency });
             continue;
         }
         reject(
@@ -191,6 +192,12 @@ pub(crate) fn renderer(
     }
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
     let effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
+    let modulation = Modulation::prepare(routed_doc, &effects, &prepared)?;
+    let mixer_input = modulation
+        .as_ref()
+        .is_some_and(Modulation::has_links)
+        .then(|| without_cv_links(routed_doc))
+        .transpose()?;
     let has_audio_slots = list(routed_doc.manifest(), "tracks")?.iter().any(|track| {
         track["sessionSlots"]
             .as_array()
@@ -203,7 +210,7 @@ pub(crate) fn renderer(
             .any(|scene| scene["tempo"].as_f64().is_some_and(|tempo| tempo > 0.0));
     let audio_clock = prepared.iter().any(|source| match source {
         TrackSource::Clips(clips) => !clips.is_empty(),
-        TrackSource::Frozen(_) => true,
+        TrackSource::Frozen { .. } => true,
         _ => false,
     });
     let mix_clock = tracks
@@ -230,6 +237,7 @@ pub(crate) fn renderer(
                 || mix_clock
                 || has_midi_effects
                 || has_audio_slots
+                || modulation.is_some()
                 || !effects.is_empty());
     let mut session_audio = None;
     let midi = if has_instruments || allow_audio_session {
@@ -305,12 +313,13 @@ pub(crate) fn renderer(
         None
     };
     let mixer = Mixer::prepare_inserts_with_source_latency(
-        routed_doc,
+        mixer_input.as_ref().unwrap_or(routed_doc),
         &tempo,
         sample_rate,
         MIX_FRAMES,
         |index| match &prepared[index] {
             TrackSource::Instrument(source) => source.instrument.latency_frames(),
+            TrackSource::Frozen { latency, .. } => *latency,
             _ => 0,
         },
         |id| effects.latency(id),
@@ -330,6 +339,7 @@ pub(crate) fn renderer(
         tracks: prepared,
         mixer,
         effects,
+        modulation,
         tempo,
         midi,
         faulted: false,
@@ -366,14 +376,14 @@ fn loop_window(
 
 fn without_frozen_inserts(
     doc: &ProjectDocument,
-    indices: impl Iterator<Item = usize>,
+    frozen: &BTreeMap<usize, (Arc<Audio>, usize)>,
 ) -> Result<ProjectDocument, RenderError> {
     let mut manifest = doc.manifest().clone();
     let tracks = manifest
         .get_mut("tracks")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| RenderError::InvalidSetting("missing frozen tracks".into()))?;
-    for index in indices {
+    for &index in frozen.keys() {
         let track = tracks
             .get_mut(index)
             .and_then(Value::as_object_mut)
@@ -402,6 +412,16 @@ fn without_frozen_inserts(
         track.remove("nestedCcRoutes");
         if let Some(Value::Array(lanes)) = track.get_mut("automation") {
             lanes.retain(|lane| !matches!(lane["target"].as_i64(), Some(2 | 3 | 4 | 7)));
+        }
+    }
+    for track in tracks {
+        if track["mainOutput"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .is_some_and(|index| frozen.contains_key(&index))
+        {
+            // The print already contains this input at its compensated arrival.
+            track["mainOutput"] = Value::from(-1);
         }
     }
     doc.with_manifest(manifest)

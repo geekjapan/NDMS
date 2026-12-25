@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::audio::AudioChild;
 use crate::midi::prepare_chain;
-use crate::{Chain, Child, RackError, RackKind, RackState};
+use crate::{Chain, Child, MacroMapping, RackError, RackKind, RackState};
 
 const MAX_BLOCK: usize = 16_384;
 const EVENT_CAPACITY: usize = MAX_BLOCK_NOTES * 4 + 1;
@@ -48,8 +48,61 @@ struct Branch {
     key: [i32; 2],
     velocity: [i32; 2],
     gains: [f32; 2],
+    gain: f32,
+    pan: f32,
     pad: Option<Pad>,
     part: Option<Part>,
+}
+
+#[derive(Clone, Copy)]
+enum MacroTarget {
+    Gain(usize),
+    Pan(usize),
+    Tune(usize),
+    Decay(usize),
+    Audio(usize, usize, u32),
+    Drum(usize, usize),
+}
+
+fn macro_target(branches: &[Branch], mapping: MacroMapping) -> Option<MacroTarget> {
+    let chain = usize::try_from(mapping.chain).ok()?;
+    let branch = branches.get(chain)?;
+    match (mapping.device, mapping.parameter) {
+        (-2, 0) => Some(MacroTarget::Gain(chain)),
+        (-2, 1) => Some(MacroTarget::Pan(chain)),
+        (-2, 2) if branch.pad.is_some() => Some(MacroTarget::Tune(chain)),
+        (-2, 3) if branch.pad.is_some() => Some(MacroTarget::Decay(chain)),
+        (-1, parameter) if (0..8).contains(&parameter) => match branch.source.as_ref()? {
+            Source::Drum(rack) if rack.supports_macro(parameter as usize) => {
+                Some(MacroTarget::Drum(chain, parameter as usize))
+            }
+            _ => None,
+        },
+        (slot, parameter) if slot >= 0 && parameter >= 0 => branch
+            .effects
+            .get(slot as usize)
+            .filter(|device| device.supports_parameter(parameter as u32))
+            .map(|_| MacroTarget::Audio(chain, slot as usize, parameter as u32)),
+        _ => None,
+    }
+}
+
+fn pad_fall(decay: f32, sample_rate: u32) -> f32 {
+    let decay = f64::from(decay.clamp(0.0, 1.0));
+    if decay >= 0.999 {
+        1.0
+    } else {
+        (-1.0 / (0.020 * 100_f64.powf(decay) * f64::from(sample_rate))).exp() as f32
+    }
+}
+
+impl Branch {
+    fn update_gains(&mut self) {
+        self.gains = [
+            self.gain * (1.0 - self.pan.max(0.0)),
+            self.gain * (1.0 + self.pan.min(0.0)),
+        ];
+    }
 }
 
 pub struct InstrumentRack {
@@ -57,6 +110,7 @@ pub struct InstrumentRack {
     scratch: Vec<Frame>,
     pad_groups: [u128; 128],
     volume: f32,
+    macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
     rate: u32,
     drum_time: Option<DrumTime>,
     mono: Option<Mono>,
@@ -141,17 +195,11 @@ impl InstrumentRack {
                 if source.is_some() {
                     pad_groups[chain.trigger as usize] |= 1_u128 << index;
                 }
-                let decay = f64::from(chain.decay.clamp(0.0, 1.0));
-                let fall = if decay >= 0.999 {
-                    1.0
-                } else {
-                    (-1.0 / (0.020 * 100_f64.powf(decay) * f64::from(sample_rate))).exp() as f32
-                };
                 Some(Pad {
                     trigger: chain.trigger as u8,
                     group: chain.choke_group,
                     tune: chain.tune.clamp(-48, 48),
-                    fall,
+                    fall: pad_fall(chain.decay, sample_rate),
                     gain: 0.0,
                     one_shot,
                 })
@@ -199,15 +247,26 @@ impl InstrumentRack {
                 key: chain.key,
                 velocity: chain.velocity,
                 gains: [gain * (1.0 - pan.max(0.0)), gain * (1.0 + pan.min(0.0))],
+                gain,
+                pan,
                 pad,
                 part: None,
             });
         }
+        let macros = std::array::from_fn(|index| {
+            state
+                .mappings
+                .iter()
+                .filter(|mapping| mapping.macro_index == index as i32)
+                .map(|mapping| macro_target(&branches, *mapping).map(|target| (*mapping, target)))
+                .collect()
+        });
         Ok(Self {
             branches,
             scratch: vec![[0.0; 2]; max_block],
             pad_groups,
             volume: state.volume.clamp(0.0, 4.0),
+            macros,
             rate: sample_rate,
             drum_time: drum.then_some(DrumTime {
                 swing: state.swing.clamp(0.0, 1.0),
@@ -277,6 +336,83 @@ impl InstrumentRack {
 
     pub fn latency_frames(&self) -> usize {
         self.latent
+    }
+
+    pub fn nested_drum(&self, outer: usize) -> Option<&InstrumentRack> {
+        match self.branches.get(outer)?.source.as_ref()? {
+            Source::Drum(rack) => Some(rack),
+            Source::Instrument(_) => None,
+        }
+    }
+
+    pub fn nested_drum_mut(&mut self, outer: usize) -> Option<&mut InstrumentRack> {
+        match self.branches.get_mut(outer)?.source.as_mut()? {
+            Source::Drum(rack) => Some(rack),
+            Source::Instrument(_) => None,
+        }
+    }
+
+    pub fn supports_chain_parameter(&self, chain: usize, slot: usize, parameter: u32) -> bool {
+        self.branches
+            .get(chain)
+            .and_then(|branch| branch.effects.get(slot))
+            .is_some_and(|device| device.supports_parameter(parameter))
+    }
+
+    pub fn set_chain_parameter(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
+        if let Some(device) = self
+            .branches
+            .get_mut(chain)
+            .and_then(|branch| branch.effects.get_mut(slot))
+        {
+            device.set_parameter(parameter, value);
+        }
+    }
+
+    pub fn supports_macro(&self, index: usize) -> bool {
+        self.macros.get(index).is_some_and(Option::is_some)
+    }
+
+    pub fn set_macro(&mut self, index: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let Some(Some(bindings)) = self.macros.get(index) else {
+            return;
+        };
+        for &(mapping, target) in bindings {
+            let value = mapping.value(value);
+            match target {
+                MacroTarget::Gain(chain) => {
+                    let branch = &mut self.branches[chain];
+                    branch.gain = value.clamp(0.0, 4.0);
+                    branch.update_gains();
+                }
+                MacroTarget::Pan(chain) => {
+                    let branch = &mut self.branches[chain];
+                    branch.pan = value.clamp(-1.0, 1.0);
+                    branch.update_gains();
+                }
+                MacroTarget::Tune(chain) => {
+                    if let Some(pad) = &mut self.branches[chain].pad {
+                        pad.tune = value.round().clamp(-48.0, 48.0) as i32;
+                    }
+                }
+                MacroTarget::Decay(chain) => {
+                    if let Some(pad) = &mut self.branches[chain].pad {
+                        pad.fall = pad_fall(value, self.rate);
+                    }
+                }
+                MacroTarget::Audio(chain, slot, parameter) => {
+                    self.branches[chain].effects[slot].set_parameter(parameter, value);
+                }
+                MacroTarget::Drum(chain, index) => {
+                    if let Some(Source::Drum(rack)) = &mut self.branches[chain].source {
+                        rack.set_macro(index, value);
+                    }
+                }
+            }
+        }
     }
 
     /// Allocates a track's pre-insert and post-chain buffers for a requested pad or chain.

@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs;
+use std::path::PathBuf;
+
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use ndms_session::{ClipKind, Command, ProjectSession};
+use serde_json::{Value, json};
+
+fn fixture(tracks: Value) -> ProjectSession {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = tracks;
+    ProjectSession::new(doc.with_manifest(manifest).unwrap())
+}
+
+fn apply(session: &mut ProjectSession, commands: &[Command]) {
+    session.apply(session.stamp(), commands).unwrap();
+}
+
+fn midi_clip() -> Value {
+    json!({
+        "name": "Source",
+        "startBeat": 4,
+        "lengthBeats": 8,
+        "clipSourceId": 7,
+        "active": false,
+        "notes": [{
+            "pitch": 62, "start": 2.5, "length": 0.25, "velocity": 0.8,
+            "mpe": {"bend": [0, 0, 0.125, 0.5], "newDimension": ["data"]},
+            "futureNoteField": 19
+        }],
+        "controllers": [{"id": 1, "points": [{"beat": 2.5, "value": 0.25, "futureCcField": 5}]}],
+        "velocityEnvelope": [{"beat": 2, "value": 0.7}, {"beat": 3, "value": 1}],
+        "volumeEnvelope": [
+            {"beat": 0, "value": 0.2},
+            {"beat": 2.5, "value": 0.4, "futurePointField": true},
+            {"beat": 3, "value": 0.5, "curve": 0.5},
+            {"beat": 8, "value": 1}
+        ],
+        "loop": {"begin": 2, "end": 4, "offset": -0.5, "futureLoopField": "data"},
+        "futureClipField": {"opaque": [1, 2]}
+    })
+}
+
+#[test]
+fn copy_paste_survives_source_track_deletion_with_full_midi_data_and_fresh_ids() {
+    let original = midi_clip();
+    let mut session = fixture(json!([{"type": 1, "midiClips": [original]}, {"type": 1}]));
+    let source_track = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let source = session.clip_id(source_track, ClipKind::Midi, 0).unwrap();
+    let source_note = session.note_id(source, 0).unwrap();
+    let clipboard = session.copy_clip(source).unwrap();
+    assert_eq!(clipboard.source_track(), source_track);
+    assert_eq!(clipboard.kind(), ClipKind::Midi);
+    assert_eq!(clipboard.name(), Some("Source"));
+    assert_eq!(clipboard.start_beat(), 4.);
+
+    apply(
+        &mut session,
+        &[Command::DeleteTrack {
+            track: source_track,
+        }],
+    );
+    let paste = Command::PasteClip {
+        track: destination,
+        start_beat: 16.,
+        clip: clipboard,
+    };
+    assert!(serde_json::to_value(&paste).is_err());
+    apply(&mut session, &[paste]);
+    let posted = session.clip_id(destination, ClipKind::Midi, 0).unwrap();
+    let posted_note = session.note_id(posted, 0).unwrap();
+    assert_ne!(source, posted);
+    assert_ne!(source_note, posted_note);
+    let mut expected = original.clone();
+    expected.as_object_mut().unwrap().remove("clipSourceId");
+    expected["startBeat"] = json!(16.);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiClips"][0],
+        expected
+    );
+
+    session.undo(session.stamp()).unwrap();
+    assert!(session.clip_id(destination, ClipKind::Midi, 0).is_none());
+    assert!(session.track_index(source_track).is_none());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.clip_id(destination, ClipKind::Midi, 0),
+        Some(posted)
+    );
+    assert_eq!(session.note_id(posted, 0), Some(posted_note));
+}
+
+#[test]
+fn invalid_clipboard_batch_keeps_redo_and_rejects_another_generation() {
+    let mut original = midi_clip();
+    original["notes"][0]["articulation"] = json!(3);
+    let mut session = fixture(json!([
+        {"type": 1, "articulationMap": {"articulations": [{"id": 3}]}, "midiClips": [original]},
+        {"type": 1},
+        {"type": 0}
+    ]));
+    let first = session.track_id(0).unwrap();
+    let midi = session.track_id(1).unwrap();
+    let audio = session.track_id(2).unwrap();
+    let clip = session.clip_id(first, ClipKind::Midi, 0).unwrap();
+    let clipboard = session.copy_clip(clip).unwrap();
+    apply(&mut session, &[Command::SetTempo { bpm: 155. }]);
+    session.undo(session.stamp()).unwrap();
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    for track in [midi, audio] {
+        assert!(
+            session
+                .apply(
+                    stamp,
+                    &[
+                        Command::DeleteClip { clip },
+                        Command::PasteClip {
+                            track,
+                            start_beat: 8.,
+                            clip: clipboard.clone()
+                        },
+                    ]
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(session.can_redo());
+    }
+    session.replace(session.document().clone());
+    let new_track = session.track_id(0).unwrap();
+    let new_stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                new_stamp,
+                &[Command::PasteClip {
+                    track: new_track,
+                    start_beat: 8.,
+                    clip: clipboard,
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), new_stamp);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn middle_occurrence_preserves_source_lanes_and_slices_placement_volume() {
+    let original = midi_clip();
+    let mut peer = original.clone();
+    peer["startBeat"] = json!(32);
+    let mut session = fixture(json!([{"type": 1, "midiClips": [original, peer]}]));
+    let track = session.track_id(0).unwrap();
+    let source = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let source_note = session.note_id(source, 0).unwrap();
+    let peer_id = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    let before = session.document().manifest().clone();
+    apply(
+        &mut session,
+        &[Command::MakeMidiLoopOccurrenceUnique {
+            clip: source,
+            at_beat: 7.,
+        }],
+    );
+
+    let clips = session.document().manifest()["tracks"][0]["midiClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips.len(), 4);
+    assert_eq!(clips[3], peer);
+    for (index, (start, length, offset)) in [(4., 2.5, -0.5), (6.5, 2., 0.), (8.5, 3.5, 0.)]
+        .into_iter()
+        .enumerate()
+    {
+        let clip = &clips[index];
+        assert_eq!(clip["startBeat"].as_f64(), Some(start));
+        assert_eq!(clip["lengthBeats"].as_f64(), Some(length));
+        assert_eq!(clip["loop"]["offset"].as_f64(), Some(offset));
+        for field in [
+            "notes",
+            "active",
+            "controllers",
+            "velocityEnvelope",
+            "futureClipField",
+        ] {
+            assert_eq!(clip[field], original[field]);
+        }
+        assert_eq!(
+            clip["loop"]["futureLoopField"],
+            original["loop"]["futureLoopField"]
+        );
+        assert_eq!(clip["clipSourceId"].as_u64(), (index != 1).then_some(7));
+    }
+    let isolated = &clips[1]["volumeEnvelope"];
+    assert_eq!(isolated[0]["beat"], 0.);
+    assert_eq!(isolated[0]["futurePointField"], true);
+    assert_eq!(isolated[1]["beat"], 0.5);
+    assert_eq!(isolated[1]["curve"], 0.15);
+    let cut_value = 0.5 + 0.5 * (-1.2_f64).exp_m1() / (-4.0_f64).exp_m1();
+    assert!((isolated[2]["value"].as_f64().unwrap() - cut_value).abs() < 1e-12);
+    assert_eq!(isolated[2]["value"], clips[2]["volumeEnvelope"][0]["value"]);
+
+    let isolated_id = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    assert_ne!(isolated_id, source);
+    assert_eq!(session.note_id(source, 0), Some(source_note));
+    assert_eq!(session.clip_id(track, ClipKind::Midi, 3), Some(peer_id));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.clip_id(track, ClipKind::Midi, 1), Some(isolated_id));
+    let note = session.note_id(isolated_id, 0).unwrap();
+    apply(&mut session, &[Command::SetNotePitch { note, pitch: 67 }]);
+    let clips = &session.document().manifest()["tracks"][0]["midiClips"];
+    assert_eq!(clips[0]["notes"][0]["pitch"], 62);
+    assert_eq!(clips[1]["notes"][0]["pitch"], 67);
+    assert_eq!(clips[2]["notes"][0]["pitch"], 62);
+    assert_eq!(clips[3]["notes"][0]["pitch"], 62);
+}
+
+#[test]
+fn first_and_last_partial_occurrences_keep_phase_and_link_other_material() {
+    let mut original = midi_clip();
+    original.as_object_mut().unwrap().remove("clipSourceId");
+    original["loop"]["offset"] = json!(2.5);
+    original["lengthBeats"] = json!(4);
+    let mut session = fixture(json!([{"type": 1, "midiClips": [original]}]));
+    let track = session.track_id(0).unwrap();
+    let source = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    apply(
+        &mut session,
+        &[Command::MakeMidiLoopOccurrenceUnique {
+            clip: source,
+            at_beat: 6.,
+        }],
+    );
+    let list = session.document().manifest()["tracks"][0]["midiClips"]
+        .as_array()
+        .unwrap();
+    let shared = list[0]["clipSourceId"].as_u64().unwrap();
+    assert_eq!(list[0]["lengthBeats"], 1.5);
+    assert_eq!(list[0]["loop"]["offset"], 2.5);
+    assert!(list[1]["clipSourceId"].is_null());
+    assert_eq!(list[2]["clipSourceId"], shared);
+    assert_eq!(list[2]["lengthBeats"], 0.5);
+    let first = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let last = session.clip_id(track, ClipKind::Midi, 2).unwrap();
+    apply(
+        &mut session,
+        &[
+            Command::MakeMidiLoopOccurrenceUnique {
+                clip: first,
+                at_beat: 4.3,
+            },
+            Command::MakeMidiLoopOccurrenceUnique {
+                clip: last,
+                at_beat: 7.9,
+            },
+        ],
+    );
+    let list = session.document().manifest()["tracks"][0]["midiClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["loop"]["offset"], 0.5);
+    assert_eq!(list[2]["loop"]["offset"], 0.);
+    assert!(list.iter().all(|clip| clip["clipSourceId"].is_null()));
+}
+
+#[test]
+fn failed_occurrence_batch_leaves_project_revision_and_redo_in_place() {
+    let original = midi_clip();
+    let mut session = fixture(json!([{"type": 1, "midiClips": [original]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    apply(&mut session, &[Command::SetTempo { bpm: 160. }]);
+    session.undo(session.stamp()).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    for beat in [3.99, 12., f64::NAN] {
+        assert!(
+            session
+                .apply(
+                    stamp,
+                    &[
+                        Command::SetTempo { bpm: 180. },
+                        Command::MakeMidiLoopOccurrenceUnique {
+                            clip,
+                            at_beat: beat
+                        },
+                    ]
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(session.can_redo());
+    }
+}
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ndms-clipboard-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn paste_recovers_only_the_exact_sample_grant_after_undoing_import() {
+    let root = Scratch::new();
+    let wav = root.0.join("selected.wav");
+    let sibling = root.0.join("different.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.; 2]; 128],
+    }
+    .write_wav_with_channels(&wav, 1)
+    .unwrap();
+    fs::copy(&wav, &sibling).unwrap();
+    let wav = wav.canonicalize().unwrap();
+    let sibling = sibling.canonicalize().unwrap();
+    let mut session = fixture(json!([{"type": 0}]));
+    let track = session.track_id(0).unwrap();
+    session
+        .import_audio_named(session.stamp(), track, 1., &root.0, &wav, "Selected")
+        .unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let clipboard = session.copy_clip(clip).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session
+            .document()
+            .resolve_sample(wav.to_str().unwrap())
+            .is_err()
+    );
+
+    apply(
+        &mut session,
+        &[Command::PasteClip {
+            track,
+            start_beat: 6.,
+            clip: clipboard.clone(),
+        }],
+    );
+    let inserted = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    assert_ne!(inserted, clip);
+    let audio = &session.document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(audio["name"], "Selected");
+    assert_eq!(audio["startBeat"], 6.);
+    assert_eq!(
+        session
+            .document()
+            .resolve_sample(audio["sample"].as_str().unwrap())
+            .unwrap(),
+        wav
+    );
+    assert!(
+        session
+            .document()
+            .resolve_sample(sibling.to_str().unwrap())
+            .is_err()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session
+            .document()
+            .resolve_sample(wav.to_str().unwrap())
+            .is_err()
+    );
+    fs::remove_file(&wav).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&sibling, &wav).unwrap();
+    let stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::PasteClip {
+                    track,
+                    start_beat: 6.,
+                    clip: clipboard
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.can_redo());
+}
+
+#[test]
+fn paste_remaps_a_copied_audio_take_after_the_source_track_was_deleted() {
+    let root = Scratch::new();
+    let wav = root.0.join("take.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.; 2]; 128],
+    }
+    .write_wav_with_channels(&wav, 1)
+    .unwrap();
+    let wav = wav.canonicalize().unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(&root.0, &wav)
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    let take = json!({"id": 1, "group": 1, "number": 2, "originBeat": 3, "sample": wav, "futureTakeField": true});
+    let audio = json!({"sample": wav, "startBeat": 4, "takeId": 1, "lengthFrames": 32, "active": true,
+        "sourceOffsetFrames": 16, "fadeOut": 4, "gain": 0.5, "futureClipField": "keep"});
+    manifest["tracks"] = json!([
+        {"type": 0, "takes": [take], "audioClips": [audio]},
+        {"type": 0, "takes": [take]}
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let source_track = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let id = session.clip_id(source_track, ClipKind::Audio, 0).unwrap();
+    let clipboard = session.copy_clip(id).unwrap();
+    apply(
+        &mut session,
+        &[Command::DeleteTrack {
+            track: source_track,
+        }],
+    );
+    apply(
+        &mut session,
+        &[Command::PasteClip {
+            track: destination,
+            start_beat: 8.,
+            clip: clipboard,
+        }],
+    );
+    let track = &session.document().manifest()["tracks"][0];
+    let mut expected_take = take.clone();
+    expected_take["id"] = json!(2);
+    expected_take["group"] = json!(2);
+    expected_take["originBeat"] = json!(7.);
+    let mut expected_audio = audio.clone();
+    expected_audio["startBeat"] = json!(8.);
+    expected_audio["takeId"] = json!(2);
+    assert_eq!(track["takes"], json!([take, expected_take]));
+    assert_eq!(track["audioClips"], json!([expected_audio]));
+    session.undo(session.stamp()).unwrap();
+    let track = &session.document().manifest()["tracks"][0];
+    assert!(track["audioClips"].is_null());
+    assert_eq!(track["takes"], json!([take]));
+}

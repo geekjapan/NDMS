@@ -820,3 +820,32 @@ unsafe impl GlobalAlloc for MeteredAllocator {
         unsafe { System.realloc(ptr, layout, size) }
     }
 }
+
+#[test]
+fn session_readiness_survives_snapshot_publication_and_closing() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    audio.process(&mut [[0.0; 2]; 1]);
+    let current = control.snapshot_for(FIRST).unwrap();
+    assert!(current.session_available);
+    assert_eq!(current.scene_readiness, Ok(()));
+
+    let looped = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1}],
+            "transport":{"loopOn":true,"loopStart":0,"loopEnd":1}
+        }))
+        .unwrap();
+    control
+        .publish(revision(1), Renderer::prepare(&looped, RATE).unwrap())
+        .unwrap();
+    assert!(control.snapshot_for(revision(1)).is_none());
+    audio.process(&mut [[0.0; 2]; 1]);
+    let current = control.snapshot_for(revision(1)).unwrap();
+    assert!(!current.session_available);
+    assert_eq!(current.scene_readiness, Err(SceneError::IncompatibleClock));
+    drop(audio);
+    assert_eq!(
+        control.snapshot().scene_readiness,
+        Err(SceneError::Unavailable)
+    );
+}

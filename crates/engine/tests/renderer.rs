@@ -787,3 +787,73 @@ fn meters_and_session_transitions_share_one_render_pass() {
     assert_eq!(master_peak, peak);
     assert!(peak > 0.0);
 }
+
+#[test]
+fn frozen_print_retains_baked_latency_and_replaces_routed_input() {
+    use ndms_media::Audio;
+    use std::sync::Arc;
+
+    let doc = variant(|manifest| {
+        let mut delayed = manifest["tracks"][0].clone();
+        let mut sibling = delayed.clone();
+        let mut routed = delayed.clone();
+        let mut params = vec![0.0; 17];
+        params[2] = 100.0;
+        params[4] = 120.0;
+        params[13] = -14.0;
+        params[15] = 1.0;
+        params[16] = -1.0;
+        delayed["devices"] = json!([{"builtinKind":4,"params":params}]);
+        delayed["volume"] = json!(0.25);
+        sibling["volume"] = json!(0.25);
+        routed["volume"] = json!(0.25);
+        routed["mainOutput"] = json!(0);
+        manifest["tracks"] = json!([delayed, sibling, routed]);
+    });
+    let mut live = Renderer::prepare(&doc, RATE).unwrap();
+    let latency = live.track_tap_latency(0).unwrap();
+    assert_eq!(latency, 16);
+    assert_eq!(live.track_tap_latency(1), Some(0));
+    assert_eq!(live.track_tap_latency(3), None);
+    let mut original = vec![[0.0; 2]; live.duration_frames() as usize];
+    let mut tap = vec![[0.0; 2]; original.len()];
+    live.process_track_tap(&mut original, 0, &mut tap).unwrap();
+
+    let mut frozen = Renderer::prepare_frozen_tracks_with_latency(
+        &doc,
+        RATE,
+        [(
+            0,
+            Arc::new(Audio {
+                frames: tap,
+                sample_rate: RATE,
+            }),
+            latency,
+        )],
+    )
+    .unwrap();
+    assert_eq!(frozen.duration_frames(), live.duration_frames());
+    assert_eq!(frozen.track_tap_latency(0), Some(latency));
+    let rerendered = frozen.render(original.len(), 113).unwrap();
+    assert_pcm(&rerendered.frames, &original);
+}
+
+#[test]
+fn session_readiness_matches_the_prepared_clock_and_sources() {
+    use ndms_engine::SceneError;
+
+    let audio_only = Renderer::prepare(&reference(), RATE).unwrap();
+    assert!(!audio_only.session_available());
+    assert_eq!(audio_only.scene_readiness(), Err(SceneError::Unavailable));
+
+    let midi = Renderer::prepare(&midi_session_project(false), RATE).unwrap();
+    assert!(midi.session_available());
+    assert_eq!(midi.scene_readiness(), Ok(()));
+
+    let arrangement_loop = Renderer::prepare(&midi_session_project(true), RATE).unwrap();
+    assert!(!arrangement_loop.session_available());
+    assert_eq!(
+        arrangement_loop.scene_readiness(),
+        Err(SceneError::IncompatibleClock)
+    );
+}

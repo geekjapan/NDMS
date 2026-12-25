@@ -369,7 +369,7 @@ impl MidiRender {
         track: usize,
         start: u64,
         frames: &mut [Frame],
-    ) -> bool {
+    ) -> Option<&[MidiEvent]> {
         let mut overflow = false;
         self.input.clear();
         if self.live.preview {
@@ -391,7 +391,7 @@ impl MidiRender {
                 });
         }
         if overflow || !self.live.merge(&mut self.input, track, start) {
-            return false;
+            return None;
         }
         let events = if instrument.chain.is_empty() {
             &mut self.input
@@ -418,7 +418,7 @@ impl MidiRender {
                 self.live.observe(track, events);
             }
         }
-        !overflow
+        (!overflow).then_some(events.as_slice())
     }
 }
 

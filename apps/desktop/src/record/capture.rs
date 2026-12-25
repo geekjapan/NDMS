@@ -611,7 +611,7 @@ impl Capture {
         } else {
             end.saturating_add(self.delay)
         };
-        if self.now >= target {
+        if self.now >= target && self.recorder.audio_frames_ready(end) {
             true
         } else if Instant::now() >= timeout {
             self.report.problem = Some(

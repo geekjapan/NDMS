@@ -1015,30 +1015,79 @@ fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
     else {
         return;
     };
-    egui::ComboBox::from_id_salt("audio-take")
-        .selected_text(format!("Take {selected}"))
+    let group = &take["group"];
+    let options: Vec<_> = takes
+        .iter()
+        .filter(|take| take["group"] == *group)
+        .filter_map(|take| {
+            let id = i32::try_from(take["id"].as_i64()?).ok()?;
+            let number = take["number"].as_i64().unwrap_or(i64::from(id));
+            let name = take["name"]
+                .as_str()
+                .filter(|label| !label.is_empty())
+                .map_or_else(
+                    || format!("Take {number}"),
+                    |name| format!("Take {number} · {name}"),
+                );
+            Some((id, name))
+        })
+        .collect();
+    let Some(current) = options
+        .iter()
+        .position(|(id, _)| i64::from(*id) == selected)
+    else {
+        return;
+    };
+    let info = || WidgetInfo::labeled(WidgetType::ComboBox, true, &options[current].1);
+    let announced = ui.make_persistent_id("audio-take-announced");
+    let previous = ui.data_mut(|data| {
+        let previous = data.get_temp::<i64>(announced);
+        data.insert_temp(announced, selected);
+        previous
+    });
+    if previous.is_some_and(|id| id != selected) {
+        ui.ctx().output_mut(|output| {
+            output
+                .events
+                .push(egui::output::OutputEvent::ValueChanged(info()))
+        });
+    }
+    let mut requested = None;
+    let chooser = egui::ComboBox::from_id_salt("audio-take")
+        .selected_text(&options[current].1)
         .show_ui(ui, |ui| {
-            for take_data in takes.iter().filter(|data| data["group"] == take["group"]) {
-                if let Some(id) = take_data["id"].as_i64().and_then(|n| i32::try_from(n).ok()) {
-                    let name = take_data["name"]
-                        .as_str()
-                        .filter(|label| !label.is_empty())
-                        .map_or_else(
-                            || format!("Take {id}"),
-                            |name| format!("Take {id} · {name}"),
-                        );
-                    if ui
-                        .selectable_label(i64::from(id) == selected, name)
-                        .clicked()
-                    {
-                        out.push(Command::SelectAudioTake {
-                            track: target.track.id,
-                            take_id: id,
-                        });
-                    }
+            for (index, (_, name)) in options.iter().enumerate() {
+                if ui.selectable_label(index == current, name).clicked() {
+                    requested = Some(index);
                 }
             }
         });
+    chooser.response.widget_info(info);
+    if chooser.response.has_focus() {
+        let direction = if consume(ui, Key::ArrowUp) {
+            -1
+        } else if consume(ui, Key::ArrowDown) {
+            1
+        } else {
+            0
+        };
+        if direction != 0 {
+            requested = Some(
+                current
+                    .saturating_add_signed(direction)
+                    .min(options.len() - 1),
+            );
+        }
+    }
+    chooser
+        .response
+        .on_hover_text("Use Up and Down to select a take, or Enter to open the list.");
+    if let Some(index) = requested.filter(|&index| index != current) {
+        out.push(Command::SelectAudioTake {
+            track: target.track.id,
+            take_id: options[index].0,
+        });
+    }
 }
 
 fn source_length(target: SelectedClip<'_>) -> f64 {
@@ -1268,8 +1317,14 @@ mod tests {
 
     #[test]
     fn numeric_draft_can_be_saved_without_accepting_the_typed_value() {
-        let ctx = Context::default();
-        crate::theme::install(&ctx);
+        let (mut session, ctx) = fixture();
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetVolume { track, value: 1.25 }],
+            )
+            .unwrap();
         let mut tick = 0;
         let mut frame = |events| {
             tick += 1;
@@ -1283,7 +1338,9 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.horizontal(|ui| result = numeric_edit(ui, "Gain", 1.0, 0.0..=8.0, 0.01));
+                        ui.horizontal(|ui| {
+                            result = numeric_edit(ui, "Volume", 1.25, 0.0..=1.5, 0.01)
+                        });
                     });
                 },
             );
@@ -1299,7 +1356,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("gain control");
+            .expect("volume control");
         let click = |pressed| Event::PointerButton {
             pos: pointer,
             button: PointerButton::Primary,
@@ -1309,7 +1366,7 @@ mod tests {
         frame(vec![Event::PointerMoved(pointer), click(true)]);
         frame(vec![click(false)]);
         frame(Vec::new());
-        let (_, draft) = frame(vec![Event::Text("2.5".into())]);
+        let (_, draft) = frame(vec![Event::Text("0.5".into())]);
         assert_eq!(draft, None);
         let focused = ctx
             .memory(|memory| memory.focused())
@@ -1317,10 +1374,15 @@ mod tests {
         ctx.memory_mut(|memory| memory.surrender_focus(focused));
         assert_eq!(frame(Vec::new()).1, None);
 
+        let tmp = tempfile::tempdir().unwrap();
+        let reopened =
+            ndms_storage::save_as(session.document(), &tmp.path().join("committed.nota")).unwrap();
+        assert_eq!(reopened.manifest()["tracks"][0]["volume"], 1.25);
+
         frame(vec![Event::PointerMoved(pointer), click(true)]);
         frame(vec![click(false)]);
         frame(Vec::new());
-        assert_eq!(frame(vec![Event::Text("2.5".into())]).1, None);
+        assert_eq!(frame(vec![Event::Text("0.5".into())]).1, None);
         assert_eq!(
             frame(vec![Event::Key {
                 key: Key::Enter,
@@ -1330,8 +1392,360 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }])
             .1,
-            Some(2.5)
+            Some(0.5)
         );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Headless frames use the real editor entry point"
+    )]
+    fn edit_frame(
+        ctx: &Context,
+        frame: u32,
+        editor: &mut Editor,
+        session: &ProjectSession,
+        song: &Song,
+        assets: &Assets,
+        selection: Selection,
+        events: Vec<Event>,
+    ) -> (egui::FullOutput, Vec<Command>) {
+        let mut commands = Vec::new();
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                time: Some(f64::from(frame) / 60.0),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    commands = editor.show(ui, session, song, assets, Some(selection), 0.0);
+                });
+            },
+        );
+        (output, commands)
+    }
+
+    fn press(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn click(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn pattern_step_updates_the_same_notes_the_piano_roll_and_renderer_use() {
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([{"type":1,"instrument":{"kind":0},"midiClips":[
+            {"startBeat":0,"lengthBeats":4,"notes":[]}
+        ]}]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let track = song.tracks[0].id;
+        let selection = Selection {
+            track,
+            clip: Some(0),
+        };
+        let mut editor = Editor {
+            page: Page::Pattern,
+            ..Editor::default()
+        };
+        let first = edit_frame(
+            &ctx,
+            1,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            Vec::new(),
+        )
+        .0;
+        let point = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "01" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("first Pattern step");
+        assert!(
+            edit_frame(
+                &ctx,
+                2,
+                &mut editor,
+                &session,
+                &song,
+                &assets,
+                selection,
+                vec![Event::PointerMoved(point), click(point, true)]
+            )
+            .1
+            .is_empty()
+        );
+        let commands = edit_frame(
+            &ctx,
+            3,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            vec![click(point, false)],
+        )
+        .1;
+        assert!(
+            matches!(commands.as_slice(), [Command::CreateNote { start, length, .. }] if *start == 0.0 && *length == 0.25)
+        );
+        let render = |session: &ProjectSession| {
+            ndms_engine::Renderer::prepare(session.document(), 48_000)
+                .unwrap()
+                .render(4096, 256)
+                .unwrap()
+                .frames
+        };
+        assert!(
+            render(&session)
+                .iter()
+                .flatten()
+                .all(|sample| *sample == 0.0)
+        );
+        session.apply(session.stamp(), &commands).unwrap();
+        let updated = Song::read(&session, &assets);
+        editor.page = Page::Clip;
+        let visible = edit_frame(
+            &ctx,
+            4,
+            &mut editor,
+            &session,
+            &updated,
+            &assets,
+            selection,
+            Vec::new(),
+        )
+        .0;
+        let color = track_color(updated.tracks[0].color).gamma_multiply(0.8);
+        assert!(
+            visible
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Rect(note) if note.fill == color))
+        );
+        assert!(
+            render(&session)
+                .iter()
+                .flatten()
+                .any(|sample| sample.abs() > 0.001)
+        );
+        session.undo(session.stamp()).unwrap();
+        assert!(
+            render(&session)
+                .iter()
+                .flatten()
+                .all(|sample| *sample == 0.0)
+        );
+    }
+
+    #[test]
+    fn expression_and_controller_graphs_share_one_view_and_preserve_other_notes() {
+        let (mut session, ctx) = fixture();
+        let track = session.track_id(0).unwrap();
+        let id = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateNote {
+                    clip: id,
+                    pitch: 64,
+                    start: 2.0,
+                    length: 0.5,
+                    velocity: 0.7,
+                }],
+            )
+            .unwrap();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let selection = Selection {
+            track,
+            clip: Some(0),
+        };
+        let note = session.note_id(id, 0).unwrap();
+        let mut editor = Editor {
+            target: Some(id),
+            note: Some(note),
+            page: Page::Expression,
+            ..Editor::default()
+        };
+        let first = edit_frame(
+            &ctx,
+            1,
+            &mut editor,
+            &session,
+            &song,
+            &assets,
+            selection,
+            Vec::new(),
+        )
+        .0;
+        let fields = first
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == WELL && rect.rect.width() > 800.0 => {
+                    Some(rect.rect.center())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fields.len(), 2, "MPE and CC graphs are both visible");
+        let mut edits = Vec::new();
+        for (index, point) in fields.into_iter().enumerate() {
+            let time = 2 + 2 * index as u32;
+            assert!(
+                edit_frame(
+                    &ctx,
+                    time,
+                    &mut editor,
+                    &session,
+                    &song,
+                    &assets,
+                    selection,
+                    vec![Event::PointerMoved(point), click(point, true)]
+                )
+                .1
+                .is_empty()
+            );
+            edits.extend(
+                edit_frame(
+                    &ctx,
+                    time + 1,
+                    &mut editor,
+                    &session,
+                    &song,
+                    &assets,
+                    selection,
+                    vec![click(point, false)],
+                )
+                .1,
+            );
+        }
+        assert!(
+            matches!(edits.as_slice(), [Command::SetNoteExpression { note: chosen, .. },
+            Command::SetControllerPoint { clip, controller: 74, .. }] if *chosen == note && *clip == id)
+        );
+        let unchanged =
+            session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][1].clone();
+        session.apply(session.stamp(), &edits).unwrap();
+        let clip = &session.document().manifest()["tracks"][0]["midiClips"][0];
+        assert_eq!(clip["notes"][1], unchanged);
+        assert!(clip["notes"][0]["mpe"]["bend"].is_array() && clip["controllers"][0]["ctl"] == 74);
+    }
+
+    #[test]
+    fn keyboard_take_selection_announces_the_committed_take_and_changes_rendering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("takes.nota");
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        for (name, sample) in [("first.wav", 400), ("second.wav", 800)] {
+            let mut frames = vec![[0.0; 2]; 2400];
+            frames[sample] = [0.5, 0.0];
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames,
+            }
+            .write_wav(&bundle.join("samples").join(name))
+            .unwrap();
+        }
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"pan":-1,"takes":[
+            {"id":10,"number":1,"name":"First","group":1,"sample":"samples/first.wav",
+                "originBeat":0,"sourceOffsetFrames":0,"lengthFrames":2400},
+            {"id":11,"number":2,"name":"Alternate","group":1,"sample":"samples/second.wav",
+                "originBeat":0,"sourceOffsetFrames":0,"lengthFrames":2400}
+        ],"audioClips":[{"sample":"samples/first.wav","startBeat":0,"sourceOffsetFrames":0,
+            "lengthFrames":2400,"takeId":10,"active":true}]}]);
+        std::fs::write(
+            bundle.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let assets = Assets::load(session.document(), &ctx);
+        let mut song = Song::read(&session, &assets);
+        let track = song.tracks[0].id;
+        let render = |session: &ProjectSession| {
+            ndms_engine::Renderer::prepare(session.document(), 48_000)
+                .unwrap()
+                .render(2400, 256)
+                .unwrap()
+                .frames
+        };
+        let frame = |step, session: &ProjectSession, song: &Song, events| {
+            let track = &song.tracks[0];
+            let target = SelectedClip {
+                id: clip_id(session, track, 0).unwrap(),
+                track,
+                song,
+                session,
+                clip: &track.clips[0],
+                data: clip_document(session, track, 0),
+                track_data: &session.document().manifest()["tracks"][0],
+            };
+            let mut edits = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 180.0))),
+                    time: Some(f64::from(step) / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| take_control(ui, target, &mut edits));
+                },
+            );
+            (output, edits)
+        };
+        assert_eq!(render(&session)[400], [0.5, 0.0]);
+        frame(1, &session, &song, Vec::new());
+        frame(2, &session, &song, vec![press(Key::Tab)]);
+        assert!(
+            ctx.memory(|mem| mem.focused()).is_some(),
+            "Tab focuses the take chooser"
+        );
+        let (_, edits) = frame(3, &session, &song, vec![press(Key::ArrowDown)]);
+        assert_eq!(edits, vec![Command::SelectAudioTake { track, take_id: 11 }]);
+        session.apply(session.stamp(), &edits).unwrap();
+        song = Song::read(&session, &assets);
+        let (updated, _) = frame(4, &session, &song, Vec::new());
+        assert!(updated.platform_output.events.iter().any(|event| matches!(
+            event, egui::output::OutputEvent::ValueChanged(info) if info.label.as_deref() == Some("Take 2 · Alternate")
+        )));
+        let pcm = render(&session);
+        assert_eq!(pcm[400], [0.0; 2]);
+        assert_eq!(pcm[800], [0.5, 0.0]);
     }
 
     #[test]
@@ -1478,6 +1892,31 @@ mod tests {
                 clip: Some(0)
             })
         );
+        ctx.set_embed_viewports(true);
+        let mut editor = Editor {
+            floating: true,
+            ..Editor::default()
+        };
+        for frame_number in 20..22 {
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 620.0))),
+                    time: Some(f64::from(frame_number) / 60.0),
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert!(
+                        editor
+                            .detached(ctx, &session, &changed, &assets, arrangement.selection, 0.0)
+                            .is_empty()
+                    );
+                },
+            );
+            if frame_number == 21 {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    Shape::Text(text) if text.galley.text().contains("Second /"))));
+            }
+        }
         session.undo(session.stamp()).unwrap();
         arrangement.sync_selection(&session, &Song::read(&session, &assets));
         assert_eq!(
@@ -1572,6 +2011,151 @@ mod tests {
         assert_eq!(
             session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][0]["start"],
             1
+        );
+    }
+}
+
+#[cfg(test)]
+mod performance {
+    use super::*;
+    use eframe::egui::{Event, PointerButton, RawInput, Shape};
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    fn percentile_95(samples: &mut [Duration]) -> Duration {
+        samples.sort_unstable();
+        samples[(samples.len() * 95).div_ceil(100) - 1]
+    }
+
+    #[test]
+    #[ignore = "headless timing benchmark; run optimized on an idle machine"]
+    fn piano_roll_ten_thousand_visible_notes() {
+        const NOTES: usize = 10_000;
+        const SAMPLES: usize = 40;
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        let notes: Vec<_> = (0..NOTES).map(|index| {
+            json!({"pitch": 60 + index % 12, "start": (index / 12) as f64 * 0.008, "length": 0.004, "velocity": 0.75})
+        }).collect();
+        manifest["tracks"] = json!([{"type":1,"name":"Benchmark", "midiClips":[
+            {"startBeat":0,"lengthBeats":8,"notes":notes}
+        ]}]);
+        let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let assets = Assets::load(session.document(), &ctx);
+        let mut song = Song::read(&session, &assets);
+        let track = song.tracks[0].id;
+        let id = clip_id(&session, &song.tracks[0], 0).unwrap();
+        let selection = Some(Selection {
+            track,
+            clip: Some(0),
+        });
+        let mut editor = Editor {
+            target: Some(id),
+            high: 75,
+            ..Editor::default()
+        };
+        let mut tick = 0;
+        let mut frame = |editor: &mut Editor, session: &ProjectSession, song: &Song, events| {
+            tick += 1;
+            let mut commands = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 380.0))),
+                    time: Some(f64::from(tick) / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        commands = editor.show(ui, session, song, &assets, selection, 0.0);
+                    });
+                },
+            );
+            (output, commands)
+        };
+        let (initial, _) = frame(&mut editor, &session, &song, Vec::new());
+        let tone = track_color(song.tracks[0].color).gamma_multiply(0.8);
+        let painted: Vec<_> = initial
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == tone => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted.len(), NOTES);
+        let chosen = painted[NOTES / 2];
+        let anchor = pos2(chosen.left() + 0.35, chosen.center().y);
+        let moved = anchor + vec2(36.0, -PITCH_ROW);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut drawing = Vec::with_capacity(SAMPLES);
+        let mut committing = Vec::with_capacity(SAMPLES);
+        for n in 0..SAMPLES + 5 {
+            editor.note = None;
+            frame(&mut editor, &session, &song, Vec::new());
+            assert!(
+                frame(
+                    &mut editor,
+                    &session,
+                    &song,
+                    vec![Event::PointerMoved(anchor), button(anchor, true)]
+                )
+                .1
+                .is_empty()
+            );
+            let begin = Instant::now();
+            let (output, edits) = frame(
+                &mut editor,
+                &session,
+                &song,
+                vec![Event::PointerMoved(moved)],
+            );
+            assert!(edits.is_empty());
+            let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let draw = begin.elapsed();
+            assert!(!shapes.is_empty());
+            let begin = Instant::now();
+            let (_, edits) = frame(&mut editor, &session, &song, vec![button(moved, false)]);
+            assert!(
+                edits
+                    .iter()
+                    .any(|cmd| matches!(cmd, Command::MoveNote { .. }))
+            );
+            session.apply(session.stamp(), &edits).unwrap();
+            let changed = Song::read(&session, &assets);
+            assert!(
+                matches!(&changed.tracks[0].clips[0].content, ClipContent::Midi(notes) if notes.len() == NOTES)
+            );
+            let commit = begin.elapsed();
+            if n >= 5 {
+                drawing.push(draw);
+                committing.push(commit);
+            }
+            session.undo(session.stamp()).unwrap();
+            song = Song::read(&session, &assets);
+        }
+        let draw = percentile_95(&mut drawing);
+        let commit = percentile_95(&mut committing);
+        eprintln!(
+            "notes={NOTES} samples={SAMPLES} draw_p95_ms={:.3} commit_p95_ms={:.3}",
+            draw.as_secs_f64() * 1000.0,
+            commit.as_secs_f64() * 1000.0
+        );
+        assert!(
+            draw <= Duration::from_millis(50),
+            "headless draw p95 {draw:?}"
+        );
+        assert!(
+            commit <= Duration::from_millis(100),
+            "headless commit p95 {commit:?}"
         );
     }
 }

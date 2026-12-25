@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ClipId, DeviceId, NoteId, TrackId};
+use crate::{ClipId, ClipSnapshot, CvLinkIdentity, CvOwner, DeviceId, NoteId, TrackId};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +196,16 @@ pub enum Command {
     MakeClipUnique {
         clip: ClipId,
     },
+    MakeMidiLoopOccurrenceUnique {
+        clip: ClipId,
+        at_beat: f64,
+    },
+    #[serde(skip)]
+    PasteClip {
+        track: TrackId,
+        start_beat: f64,
+        clip: ClipSnapshot,
+    },
     DuplicateClip {
         clip: ClipId,
         track: TrackId,
@@ -322,6 +332,12 @@ pub enum Command {
     },
     SetCueVolume {
         value: f64,
+    },
+    SetCvDepth {
+        owner: CvOwner,
+        index: usize,
+        expected: CvLinkIdentity,
+        depth: f64,
     },
     InsertDevice {
         track: TrackId,

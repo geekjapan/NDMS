@@ -166,6 +166,55 @@ impl Effects {
         })
     }
 
+    pub(crate) fn supports_cv(
+        &self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> bool {
+        let strip = match id.node {
+            NodeId::Track(index) => &self.tracks[index],
+            NodeId::Master => &self.master,
+        };
+        match (
+            id.slot
+                .and_then(|slot| strip.get(slot))
+                .and_then(Option::as_ref),
+            child,
+        ) {
+            (Some(Insert::Rack(rack)), Some((chain, slot))) => {
+                rack.supports_chain_parameter(chain, slot, parameter)
+            }
+            (Some(insert), None) => insert.supports_parameter(parameter),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn set_cv(
+        &mut self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+        value: f32,
+    ) {
+        let strip = match id.node {
+            NodeId::Track(index) => &mut self.tracks[index],
+            NodeId::Master => &mut self.master,
+        };
+        match (
+            id.slot
+                .and_then(|slot| strip.get_mut(slot))
+                .and_then(Option::as_mut),
+            child,
+        ) {
+            (Some(Insert::Rack(rack)), Some((chain, slot))) => {
+                rack.set_chain_parameter(chain, slot, parameter, value);
+            }
+            (Some(insert), None) => insert.set_parameter(parameter, value),
+            _ => {}
+        }
+    }
+
     pub(crate) fn latency(&self, id: EffectId) -> usize {
         let Some(slot) = id.slot else { return 0 };
         let strip = match id.node {

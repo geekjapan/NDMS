@@ -48,6 +48,9 @@ int main(int argc, char **argv) {
     LAYOUT(NotaClipAdsr, "attack_beats=%zu decay_beats=%zu release_beats=%zu sustain=%zu attack_curve=%zu decay_curve=%zu release_curve=%zu",
         FIELD(NotaClipAdsr, attack_beats), FIELD(NotaClipAdsr, decay_beats), FIELD(NotaClipAdsr, release_beats), FIELD(NotaClipAdsr, sustain),
         FIELD(NotaClipAdsr, attack_curve), FIELD(NotaClipAdsr, decay_curve), FIELD(NotaClipAdsr, release_curve));
+    LAYOUT(NotaRetainedAudioTiming, "original_start_beat=%zu flat_bpm=%zu start_seconds=%zu end_seconds=%zu",
+        FIELD(NotaRetainedAudioTiming, original_start_beat), FIELD(NotaRetainedAudioTiming, flat_bpm),
+        FIELD(NotaRetainedAudioTiming, start_seconds), FIELD(NotaRetainedAudioTiming, end_seconds));
 
     NotaEngine *e = nota_engine_create();
     assert(e);
@@ -170,6 +173,35 @@ int main(int argc, char **argv) {
     nota_engine_reset(e);
     assert(nota_note_expr_points(e, curve, NULL, 0) == 3);
     VERIFIED(nota_note_expr_points);
+
+    int retained_track = nota_engine_add_audio_track(e);
+    int retained_clip = nota_track_add_audio_clip(e, retained_track, path, 1.0);
+    assert(retained_track > 0 && retained_clip == 0);
+    NotaRetainedAudioTiming restored;
+    assert(nota_clip_get_retained_audio_timing(e, retained_track, retained_clip, &restored, NULL, 0) == -1);
+    NotaRetainedAudioTiming saved = {2.0, 120.0, 0.05, 0.05 + 1024.0 / 48000.0};
+    NotaAutomationPoint saved_tempo[] = {{1.0, 110.0f, 0.0f}, {1.0, 150.0f, 0.2f}, {4.0, 140.0f, 0.0f}};
+    assert(nota_clip_restore_retained_audio_timing(e, retained_track, retained_clip, &saved, NULL, 3)
+        == NOTA_ERR_INVALID_ARG);
+    assert(nota_clip_restore_retained_audio_timing(e, retained_track, retained_clip, &saved, saved_tempo, 3)
+        == NOTA_OK);
+    assert(nota_clip_get_retained_audio_timing(e, retained_track, retained_clip, &restored, NULL, 0) == 4);
+    assert(restored.original_start_beat == saved.original_start_beat && restored.flat_bpm == saved.flat_bpm);
+    assert(restored.start_seconds == saved.start_seconds && restored.end_seconds == saved.end_seconds);
+    assert(nota_clip_get_retained_audio_timing(e, retained_track, retained_clip, &restored, output, 2) == 2);
+    assert(output[0].beat == 0.0 && output[0].value == 110.0f);
+    assert(output[1].beat == 1.0 && output[1].value == 110.0f);
+    assert(nota_transport_seek(e, 0.0) == NOTA_OK && nota_transport_play(e) == NOTA_OK);
+    float rendered[8192] = {0};
+    assert(nota_engine_render_offline_at(e, rendered, 4096, 48000.0) == NOTA_OK);
+    for (int i = 0; i < 4096; ++i) {
+        if (i == 2912)
+            assert(rendered[2*i] > 0.1f && rendered[2*i+1] > 0.1f);
+        else
+            assert(rendered[2*i] == 0.0f && rendered[2*i+1] == 0.0f);
+    }
+    VERIFIED(nota_clip_restore_retained_audio_timing);
+    VERIFIED(nota_clip_get_retained_audio_timing);
     nota_engine_destroy(e);
     return 0;
 }

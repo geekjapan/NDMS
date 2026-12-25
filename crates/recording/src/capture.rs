@@ -27,6 +27,7 @@ struct Shared {
     midi_loss: AtomicU64,
     session_loss: AtomicU64,
     invalid: AtomicU64,
+    audio_end: Box<[AtomicU64]>,
 }
 
 impl Shared {
@@ -42,6 +43,9 @@ impl Shared {
             midi_loss: AtomicU64::new(0),
             session_loss: AtomicU64::new(0),
             invalid: AtomicU64::new(0),
+            audio_end: (0..config.audio.len())
+                .map(|_| AtomicU64::new(config.start_frame))
+                .collect(),
         }
     }
 
@@ -90,11 +94,17 @@ pub struct CaptureStream {
 pub struct AudioInput {
     shared: Arc<Shared>,
     producer: Producer<AudioFrame>,
+    route: usize,
     delay: u64,
     next_frame: u64,
 }
 
 impl AudioInput {
+    /// Current queue space. Producers may use it to pace synthetic or offline input.
+    pub fn available_frames(&self) -> usize {
+        self.producer.slots()
+    }
+
     /// Time is on the caller's common capture clock before physical latency compensation.
     /// Returns the number of frames accepted for disk capture.
     pub fn push(&mut self, generation: u64, start_frame: u64, frames: &[[f32; 2]]) -> usize {
@@ -148,6 +158,10 @@ impl AudioInput {
                 .overflow
                 .fetch_add((len - accepted) as u64, Ordering::Relaxed);
         }
+        self.shared.audio_end[self.route].store(
+            self.next_frame.saturating_sub(self.delay),
+            Ordering::Release,
+        );
         accepted
     }
 }
@@ -249,6 +263,18 @@ impl Recorder {
         self.shared.failed.load(Ordering::Acquire)
     }
 
+    /// Whether each audio callback has crossed the exclusive stop frame after latency
+    /// compensation. Missing and overrun frames still advance this observed clock.
+    pub fn audio_frames_ready(&self, stop_frame: u64) -> bool {
+        let stop = stop_frame.min(self.shared.end);
+        stop <= self.shared.begin
+            || self
+                .shared
+                .audio_end
+                .iter()
+                .all(|end| end.load(Ordering::Acquire) >= stop)
+    }
+
     /// Stops admitting input and drains accepted data up to the exclusive corrected frame.
     /// Call on a control or worker thread. For a physical punch-out, drain the calibrated
     /// input/output tail before calling so the last corrected frames can reach the queue.
@@ -282,12 +308,13 @@ pub fn open(
     let shared = Arc::new(Shared::new(&config));
     let mut consumers = Vec::with_capacity(config.audio.len());
     let mut audio = Vec::with_capacity(config.audio.len());
-    for route in &config.audio {
+    for (index, route) in config.audio.iter().enumerate() {
         let (producer, consumer) = RingBuffer::new(config.audio_queue_frames);
         consumers.push(consumer);
         audio.push(AudioInput {
             shared: shared.clone(),
             producer,
+            route: index,
             delay: route.source.delay(),
             next_frame: 0,
         });

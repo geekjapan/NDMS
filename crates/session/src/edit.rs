@@ -13,6 +13,7 @@ use crate::{
 
 pub(crate) struct Candidate<'a> {
     pub(crate) document: Cow<'a, ProjectDocument>,
+    pub(crate) generation: u64,
     pub(crate) manifest: Value,
     pub(crate) ids: Identities,
     pub(crate) validate_audio_routes: bool,
@@ -20,9 +21,10 @@ pub(crate) struct Candidate<'a> {
 }
 
 impl<'a> Candidate<'a> {
-    pub fn new(document: &'a ProjectDocument, ids: &Identities) -> Self {
+    pub fn new(document: &'a ProjectDocument, ids: &Identities, generation: u64) -> Self {
         Self {
             document: Cow::Borrowed(document),
+            generation,
             manifest: document.manifest().clone(),
             ids: ids.clone(),
             validate_audio_routes: false,
@@ -186,6 +188,11 @@ impl<'a> Candidate<'a> {
                     object(self.clip_mut(position)?, "clip")?.remove("clipSourceId");
                 }
             }
+            PasteClip {
+                track,
+                start_beat,
+                clip,
+            } => crate::clipboard::paste(self, *track, *start_beat, clip)?,
             DuplicateClip {
                 clip,
                 track,
@@ -330,6 +337,7 @@ impl<'a> Candidate<'a> {
             | SetClipLoop { .. }
             | ResizeMidiClip { .. }
             | TrimMidiClipStart { .. }
+            | MakeMidiLoopOccurrenceUnique { .. }
             | SetAudioClipTrim { .. }
             | SplitAudioClip { .. }
             | SetAudioClipWarp { .. } => crate::clip_edit::apply(self, command)?,
@@ -341,6 +349,12 @@ impl<'a> Candidate<'a> {
             | SetSendPre { .. }
             | SetCue { .. }
             | SetCueVolume { .. } => routing::apply(self, command)?,
+            SetCvDepth {
+                owner,
+                index,
+                expected,
+                depth,
+            } => crate::studio::set_cv_depth(self, *owner, *index, *expected, *depth)?,
             InsertDevice { .. }
             | MoveDevice { .. }
             | RemoveDevice { .. }
@@ -516,7 +530,7 @@ impl<'a> Candidate<'a> {
         .ok_or(SessionError::MalformedField(position.kind.field()))
     }
 
-    fn clip_track(&self, track: usize, kind: ClipKind) -> Result<(), SessionError> {
+    pub(crate) fn clip_track(&self, track: usize, kind: ClipKind) -> Result<(), SessionError> {
         let code = self.tracks()[track]["type"].as_u64().unwrap_or(0);
         if code != u64::from(kind.track_kind().code()) {
             return Err(SessionError::InvalidEdit(
@@ -639,7 +653,7 @@ impl<'a> Candidate<'a> {
         self.insert_clip(destination, source.kind, clip)
     }
 
-    fn new_clip_source(&self) -> u64 {
+    pub(crate) fn new_clip_source(&self) -> u64 {
         let used: std::collections::HashSet<_> = self
             .tracks()
             .iter()
@@ -723,7 +737,7 @@ fn move_item<T>(items: &mut Vec<T>, source: usize, destination: usize) {
     items.insert(destination, item);
 }
 
-fn source_id(clip: &Value) -> Result<Option<u64>, SessionError> {
+pub(crate) fn source_id(clip: &Value) -> Result<Option<u64>, SessionError> {
     let source = &clip["clipSourceId"];
     if source.is_null() || source.as_u64() == Some(0) {
         return Ok(None);

@@ -889,7 +889,11 @@ impl Playback {
                 active_scene: snapshot.active_scene,
                 pending_scene: snapshot.pending_scene,
                 pending_scene_frame: snapshot.pending_scene_frame,
-                slots: Some(StudioSlots {
+                scene_error: snapshot
+                    .scene_readiness
+                    .err()
+                    .map(|error| error.to_string()),
+                slots: snapshot.session_available.then(|| StudioSlots {
                     active: self
                         .slots
                         .iter()
@@ -914,6 +918,7 @@ impl Playback {
         StudioRuntime {
             launch,
             session_recording,
+            connectable: self.output.is_none() && !self.preparing,
         }
     }
 

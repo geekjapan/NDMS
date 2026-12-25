@@ -12,6 +12,7 @@ pub use live_midi::{
     ControllerReceipts, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent, LiveMidiKind,
     MidiWireEvent,
 };
+mod modulation;
 mod prepare;
 mod rack;
 mod session_playback;
@@ -23,9 +24,15 @@ use std::{
     sync::Arc,
 };
 
-use crate::{custom::CustomPrograms, effects::Effects};
+use crate::{custom::CustomPrograms, effects::Effects, modulation::Modulation};
 use ndms_clip::Clip;
-pub use ndms_mixer::{AutomationError, MixTarget, NodeId, PanLaw};
+pub use ndms_mixer::{
+    AutomationError, MixTarget, NodeId, PanLaw,
+    modulation::{
+        Kind as CvModulatorKind, Modulator as CvModulator, SCOPE_CAPACITY, ScopeObserver,
+        ScopeSample, ScopeTrace, ValueObserver, scope_trace,
+    },
+};
 use ndms_mixer::{Mixer, MixerError};
 
 #[cfg(unix)]
@@ -118,6 +125,14 @@ pub enum RenderError {
 type Frame = [f32; 2];
 const MIX_FRAMES: usize = 256;
 
+/// Readback handles that can be retained after the prepared renderer moves to audio.
+pub struct ModulatorObservers {
+    pub node: NodeId,
+    pub id: i32,
+    pub value: ValueObserver,
+    pub scope: Option<ScopeObserver>,
+}
+
 /// A prepared arrangement renderer. Build and drop it on the control thread.
 pub struct Renderer {
     sample_rate: u32,
@@ -126,6 +141,7 @@ pub struct Renderer {
     tracks: Vec<TrackSource>,
     mixer: Mixer,
     effects: Effects,
+    modulation: Option<Modulation>,
     tempo: ndms_transport::TempoMap,
     midi: Option<MidiRender>,
     faulted: bool,
@@ -223,9 +239,23 @@ impl Renderer {
         sample_rate: u32,
         frozen: impl IntoIterator<Item = (usize, Arc<Audio>)>,
     ) -> Result<Self, RenderError> {
+        Self::prepare_frozen_tracks_with_latency(
+            doc,
+            sample_rate,
+            frozen.into_iter().map(|(track, audio)| (track, audio, 0)),
+        )
+    }
+
+    /// Replay PCM whose cumulative latency is already baked into the capture.
+    /// Supply latency in frames at the renderer sample rate.
+    pub fn prepare_frozen_tracks_with_latency(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+    ) -> Result<Self, RenderError> {
         let mut tracks = BTreeMap::new();
-        for (track, audio) in frozen {
-            if tracks.insert(track, audio).is_some() {
+        for (track, audio, latency) in frozen {
+            if tracks.insert(track, (audio, latency)).is_some() {
                 return Err(RenderError::InvalidSetting(format!(
                     "duplicate frozen track index {track}"
                 )));
@@ -319,60 +349,110 @@ impl Renderer {
     fn process_outputs(
         &mut self,
         output: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        observers: (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
+        emit: impl FnMut(SessionTransition),
+    ) {
+        self.process_segments(output, cue, observers, emit, false);
+    }
+
+    fn process_block(
+        &mut self,
+        output: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        observers: (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
+        preview: bool,
+    ) {
+        self.process_segments(output, cue, observers, |_| {}, preview);
+    }
+
+    fn process_segments(
+        &mut self,
+        output: &mut [Frame],
         mut cue: Option<&mut [Frame]>,
         (mut tap, mut meter): (
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
         ),
         mut emit: impl FnMut(SessionTransition),
+        preview: bool,
     ) {
         self.custom_fault = false;
-        if !self.loop_armed && !self.midi.as_ref().is_some_and(MidiRender::uses_player) {
-            self.process_block(output, cue, (tap, meter), false);
+        let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
+        if self.modulation.is_none() && (preview || (!self.loop_armed && !player)) {
+            self.render_span(output, cue, (tap, meter), preview);
             return;
         }
         let mut cursor = 0;
         while cursor < output.len() {
             let remaining = (output.len() - cursor).min(MIX_FRAMES);
-            let frames = if let Some(window) = &self.loop_window
+            let mut frames = if !preview
+                && let Some(window) = &self.loop_window
                 && self.loop_armed
             {
                 remaining.min((window.end - self.position).min(usize::MAX as u64) as usize)
             } else {
                 remaining
             };
-            if !self.faulted()
+            if let Some(modulation) = &mut self.modulation {
+                frames = modulation.begin(
+                    self.position,
+                    frames,
+                    &self.tempo,
+                    self.sample_rate,
+                    &mut self.effects,
+                    &mut self.tracks,
+                );
+            }
+            if !preview
+                && !self.faulted()
                 && let Some(midi) = &mut self.midi
             {
                 self.faulted |= !midi.schedule(self.position, frames as u32, &mut emit);
             }
             let end = cursor + frames;
-            self.process_block(
+            self.render_span(
                 &mut output[cursor..end],
                 cue.as_deref_mut().map(|cue| &mut cue[cursor..end]),
                 (&mut tap, &mut meter),
-                false,
+                preview,
             );
-            if let Some(midi) = &mut self.midi {
+            if !preview && let Some(midi) = &mut self.midi {
                 midi.finish_block();
             }
-            if let Some(window) = &self.loop_window
+            if !preview
+                && let Some(window) = &self.loop_window
                 && self.loop_armed
                 && self.position == window.end
             {
                 let start = window.start;
                 self.reset_instruments(start);
+                if let Some(modulation) = &mut self.modulation {
+                    modulation.chase();
+                }
                 self.position = start;
             }
             cursor = end;
         }
+        if let Some(modulation) = &mut self.modulation
+            && let Some(level) = modulation.level[self.tracks.len()].as_mut()
+            && !output.is_empty()
+        {
+            *level = modulation::rms(output);
+        }
     }
 
-    fn process_block(
+    fn render_span(
         &mut self,
         output: &mut [Frame],
         mut cue: Option<&mut [Frame]>,
-        observers: (
+        (tap, mut meter): (
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
         ),
@@ -387,6 +467,7 @@ impl Renderer {
             let Self {
                 mixer,
                 effects,
+                modulation,
                 tracks,
                 tempo,
                 midi,
@@ -398,6 +479,10 @@ impl Renderer {
                 ..
             } = self;
             let mut insert_fault = false;
+            let (mut levels, mut midi_signals) =
+                modulation.as_mut().map_or((None, None), |modulation| {
+                    (Some(&mut modulation.level), Some(&mut modulation.midi))
+                });
             mixer.process_inserts_observed(
                 start,
                 output,
@@ -405,15 +490,16 @@ impl Renderer {
                 |index, start, frames| match &mut tracks[index] {
                     TrackSource::Instrument(instrument) => {
                         if let Some(midi) = midi.as_mut() {
-                            *faulted |= !midi.process(
-                                instrument,
-                                tempo,
-                                *sample_rate,
-                                index,
-                                start,
-                                frames,
-                            );
+                            let events =
+                                midi.process(instrument, tempo, *sample_rate, index, start, frames);
+                            *faulted |= events.is_none();
                             *custom_fault |= instrument.custom_faulted();
+                            if let Some(events) = events
+                                && let Some(signals) = midi_signals.as_deref_mut()
+                                && let Some(signal) = signals[index].as_mut()
+                            {
+                                signal.update(events);
+                            }
                         }
                     }
                     TrackSource::Clips(clips)
@@ -435,7 +521,15 @@ impl Renderer {
                 |id, start, frames, key, params| {
                     insert_fault |= effects.process(id, start, frames, key, params);
                 },
-                observers,
+                (tap, |node, start, frames| {
+                    if let NodeId::Track(index) = node
+                        && let Some(levels) = levels.as_deref_mut()
+                        && let Some(level) = levels[index].as_mut()
+                    {
+                        *level = modulation::rms(frames);
+                    }
+                    meter(node, start, frames);
+                }),
             );
             *custom_fault |= insert_fault;
         }
@@ -475,6 +569,35 @@ impl Renderer {
         }
         self.process_outputs(output, Some(cue), (|_, _, _| {}, emit_meter), emit_session);
         self.check_fault()
+    }
+
+    /// Collect readback handles on the control thread, before running this graph.
+    pub fn modulator_observers(&self) -> Vec<ModulatorObservers> {
+        self.modulation
+            .as_ref()
+            .map_or_else(Vec::new, |modulation| {
+                modulation.observers(self.tracks.len())
+            })
+    }
+
+    pub fn modulator_value(&self, node: NodeId, id: i32) -> Option<f32> {
+        let index = match node {
+            NodeId::Track(index) if index < self.tracks.len() => index,
+            NodeId::Master => self.tracks.len(),
+            _ => return None,
+        };
+        self.modulation.as_ref()?.value(index, id)
+    }
+
+    pub fn read_modulator_scope(&self, node: NodeId, id: i32, out: &mut [ScopeSample]) -> usize {
+        let index = match node {
+            NodeId::Track(index) if index < self.tracks.len() => index,
+            NodeId::Master => self.tracks.len(),
+            _ => return 0,
+        };
+        self.modulation
+            .as_ref()
+            .map_or(0, |modulation| modulation.scope(index, id, out))
     }
 
     pub fn set_pan_law(&mut self, law: PanLaw, checkpoint: bool) {
@@ -521,6 +644,9 @@ impl Renderer {
         self.mixer.reset();
         self.effects.reset();
         self.reset_instruments(frame);
+        if let Some(modulation) = &mut self.modulation {
+            modulation.reset();
+        }
         self.loop_armed = self
             .loop_window
             .as_ref()
@@ -551,6 +677,11 @@ impl Renderer {
     }
 
     /// The arrangement end, including inactive clips and muted tracks.
+    /// Cumulative latency already present in samples from `process_track_tap`.
+    pub fn track_tap_latency(&self, track: usize) -> Option<usize> {
+        self.mixer.track_latency(track)
+    }
+
     pub fn duration_frames(&self) -> u64 {
         self.duration
     }
@@ -585,7 +716,7 @@ impl Renderer {
 
 enum TrackSource {
     Clips(Vec<Clip>),
-    Frozen(Arc<Audio>),
+    Frozen { audio: Arc<Audio>, latency: usize },
     Instrument(Box<PlayedInstrument>),
     Silent,
 }
@@ -599,7 +730,7 @@ impl TrackSource {
                     clip.mix(frames, start..end);
                 }
             }
-            Self::Frozen(audio) => {
+            Self::Frozen { audio, .. } => {
                 if let Ok(start) = usize::try_from(start)
                     && let Some(source) = audio.frames.get(start..)
                 {

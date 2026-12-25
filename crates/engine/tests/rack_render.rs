@@ -269,3 +269,171 @@ fn intrinsic_instrument_rack_delay_compensates_parallel_and_routed_sources() {
         Some(33)
     );
 }
+
+#[test]
+fn cv_drives_audio_rack_children_and_observes_their_live_parameter() {
+    let folder = tempfile::tempdir().unwrap();
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/impulse.wav");
+    fs::copy(sample, folder.path().join("impulse.wav")).unwrap();
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            kind: 4,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let bytes = rack.encode().unwrap();
+    let mut track = json!({
+        "devices":[{"builtinKind":5,"state":"plugin-states/audio.bin"},{"builtinKind":4}],
+        "audioClips":[{"sample":"impulse.wav"}],
+        "modulators":[{"id":0,"kind":4,"depth":1}],
+        "cvLinks":[{"source":0,"device":0,"targetChain":0,"targetSlot":0,"param":7}]
+    });
+    let doc = project(
+        folder.path(),
+        json!([track.clone()]),
+        &[("audio.bin", &bytes)],
+    );
+    assert_eq!(tap(&doc, 0, 1024, 128)[257][0], -0.5);
+
+    track["cvLinks"].as_array_mut().unwrap().push(json!({
+        "sourceKind":1,"sourceDevice":0,"sourceChain":0,"sourceSlot":0,"sourceParam":7,
+        "device":1,"param":7,
+    }));
+    let doc = project(folder.path(), json!([track]), &[("audio.bin", &bytes)]);
+    assert_eq!(tap(&doc, 0, 1024, 73)[257][0], 0.5);
+}
+
+#[test]
+fn cv_controls_instrument_rack_macros_and_nested_drum_children() {
+    use ndms_racks::MacroMapping;
+
+    let folder = tempfile::tempdir().unwrap();
+    let voice = || Child {
+        kind: 0,
+        payload: Payload::Bytes(
+            include_bytes!("../../instruments/tests/reference/synth.bin").to_vec(),
+        ),
+        ..Child::default()
+    };
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.macro_values[0] = 1.0;
+    rack.mappings.push(MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: -2,
+        parameter: 0,
+        min: 0.0,
+        max: 1.0,
+        curve: 0,
+    });
+    rack.chains.push(Chain {
+        instrument: voice(),
+        ..Chain::default()
+    });
+    let bytes = rack.encode().unwrap();
+    let mut track = instrument(3, "rack.bin", json!([note(69, 91, 17, 273)]));
+    let doc = project(
+        folder.path(),
+        json!([track.clone()]),
+        &[("rack.bin", &bytes)],
+    );
+    let dry = tap(&doc, 0, 512, 128);
+    track["modulators"] = json!([{"id":0,"kind":4,"depth":0.5}]);
+    track["cvLinks"] = json!([{"source":0,"targetKind":1,"device":-1,"param":0}]);
+    let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+    let wet = tap(&doc, 0, 512, 113);
+    assert_eq!(
+        wet,
+        dry.iter()
+            .map(|frame| frame.map(|sample| sample * 0.5))
+            .collect::<Vec<_>>()
+    );
+
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 36,
+        instrument: voice(),
+        effects: vec![Child {
+            kind: 4,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let bytes = rack.encode().unwrap();
+    let mut track = instrument(3, "rack.bin", json!([note(36, 91, 17, 273)]));
+    let doc = project(
+        folder.path(),
+        json!([track.clone()]),
+        &[("rack.bin", &bytes)],
+    );
+    let dry = tap(&doc, 0, 512, 128);
+    assert_ne!(dry[40][0], 0.0);
+    track["modulators"] = json!([{"id":0,"kind":4,"depth":1.0}]);
+    track["cvLinks"] =
+        json!([{"source":0,"device":-100000,"targetChain":0,"targetSlot":0,"param":7}]);
+    let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+    let wet = tap(&doc, 0, 512, 127);
+    assert_eq!(wet, dry.iter().map(|[l, r]| [-l, *r]).collect::<Vec<_>>());
+}
+
+#[test]
+fn cv_reaches_midi_effects_and_midi_rack_macros_before_synthesis() {
+    use ndms_racks::MacroMapping;
+
+    let folder = tempfile::tempdir().unwrap();
+    let state = include_bytes!("../../instruments/tests/reference/synth.bin");
+    let baseline = include_bytes!("../../instruments/tests/reference/synth.f32le");
+    let mut track = instrument(0, "synth.bin", json!([note(57, 91, 17, 273)]));
+    track["midiEffects"] = json!([{"kind":2,"params":[0,9,0]}]);
+    track["modulators"] = json!([{"id":0,"kind":4,"depth":0.25}]);
+    track["cvLinks"] = json!([{"source":0,"targetKind":2,"device":0,"param":2}]);
+    let doc = project(
+        folder.path(),
+        json!([track.clone()]),
+        &[("synth.bin", state)],
+    );
+    compare(&tap(&doc, 0, 1024, 128), baseline);
+
+    let mut rack = RackState::empty(RackKind::Midi);
+    rack.thru = false;
+    rack.chains.push(Chain {
+        midi: vec![Child {
+            kind: 2,
+            params: vec![0.0, 9.0, 0.0],
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    rack.mappings.push(MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: -1000,
+        parameter: 2,
+        min: 0.0,
+        max: 24.0,
+        curve: 0,
+    });
+    let rack = rack.encode().unwrap();
+    track["midiEffects"] =
+        json!([{"kind":4,"bypassed":true},{"kind":6,"state":"plugin-states/midi.bin"}]);
+    track["modulators"][0]["depth"] = json!(0.5);
+    track["cvLinks"][0]["device"] = json!(1);
+    track["cvLinks"][0]["param"] = json!(0);
+    let doc = project(
+        folder.path(),
+        json!([track]),
+        &[("synth.bin", state), ("midi.bin", &rack)],
+    );
+    compare(&tap(&doc, 0, 1024, 73), baseline);
+}

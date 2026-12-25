@@ -5,6 +5,8 @@
 mod automation;
 mod graph;
 mod manifest;
+pub mod modulation;
+
 mod pan;
 
 pub use automation::{Automation, AutomationError, Point};
@@ -361,6 +363,11 @@ impl Mixer {
                 key.delay.reset();
             }
         }
+    }
+
+    /// Cumulative latency present at the track's post-insert tap.
+    pub fn track_latency(&self, track: usize) -> Option<usize> {
+        self.graph.track_latency(track)
     }
 
     pub fn main_latency(&self) -> usize {

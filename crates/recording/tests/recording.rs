@@ -546,3 +546,310 @@ fn spool_write_limit_preserves_an_already_committed_bundle() {
         vec![[0.5, -0.5]; 4]
     );
 }
+
+#[test]
+fn stop_frontier_waits_for_each_calibrated_route_and_exports_the_tail() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config();
+    plan.start_frame = 100;
+    plan.punch_in = Some(120);
+    plan.punch_out = Some(128);
+    plan.audio[0].source = Source::Physical {
+        input_frames: 5,
+        output_frames: 7,
+    };
+    plan.audio.push(AudioRoute {
+        track: 1,
+        channels: 2,
+        source: Source::Internal,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    assert!(recorder.audio_frames_ready(120));
+    assert_eq!(stream.audio[0].push(7, 126, &[[0.25; 2]; 12]), 6);
+    assert_eq!(stream.audio[1].push(7, 120, &[[0.5; 2]; 8]), 8);
+    assert!(!recorder.audio_frames_ready(128));
+    assert_eq!(stream.audio[0].push(8, 138, &[[1.; 2]; 4]), 0);
+    assert!(!recorder.audio_frames_ready(128));
+    assert_eq!(stream.audio[0].push(7, 138, &[[0.75; 2]; 4]), 2);
+    assert!(recorder.audio_frames_ready(300));
+    let finished = recorder.finish(128).unwrap();
+    let take = &finished.takes()[0];
+    assert_eq!(take.frame_count, 8);
+    assert_eq!(take.audio[0].missing_frames, 0);
+    let frames = Audio::read(&take.audio[0].path).unwrap().frames;
+    assert_eq!(&frames[..6], &[[0.25; 2]; 6]);
+    assert_eq!(&frames[6..], &[[0.75; 2]; 2]);
+    assert_eq!(
+        Audio::read(&take.audio[1].path).unwrap().frames,
+        vec![[0.5; 2]; 8]
+    );
+}
+
+#[test]
+fn recovery_retains_streamed_gaps_across_multiple_reopens() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config();
+    plan.audio.push(AudioRoute {
+        track: 1,
+        channels: 1,
+        source: Source::Internal,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    assert_eq!(stream.audio[0].push(7, 0, &[[0.25; 2]; 3]), 3);
+    assert_eq!(stream.audio[0].push(7, 9, &[[0.75; 2]; 2]), 2);
+    assert_eq!(stream.audio[1].push(7, 0, &[[0.5; 2]; 5]), 5);
+    let journal = recorder.directory().to_owned();
+    drop(recorder);
+    let first = (0..100)
+        .find_map(|_| match recover(&journal) {
+            Ok(take) => Some(take),
+            Err(RecordingError::Io { .. }) => {
+                thread::sleep(Duration::from_millis(5));
+                None
+            }
+            Err(error) => panic!("{error}"),
+        })
+        .unwrap();
+    let second = recover(&journal).unwrap();
+    for recording in [first, second] {
+        let take = &recording.takes()[0];
+        assert_eq!(take.frame_count, 11);
+        assert_eq!(take.audio[0].missing_frames, 6);
+        assert_eq!(take.audio[1].missing_frames, 6);
+        let audio = Audio::read(&take.audio[0].path).unwrap();
+        assert_eq!(audio.frames[2], [0.25; 2]);
+        assert_eq!(&audio.frames[3..9], &[[0.; 2]; 6]);
+        assert_eq!(audio.frames[9], [0.75; 2]);
+    }
+}
+
+#[test]
+fn legacy_raw_journal_remains_recoverable() {
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(
+        scratch.path().join("config.json"),
+        serde_json::to_vec(&config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(scratch.path().join("lock"), []).unwrap();
+    std::fs::write(scratch.path().join("events.jsonl"), []).unwrap();
+    let mut raw = Vec::new();
+    for frame in [0u64, 3] {
+        raw.extend(frame.to_le_bytes());
+        raw.extend(0.25f32.to_le_bytes());
+        raw.extend((-0.25f32).to_le_bytes());
+    }
+    std::fs::write(scratch.path().join("audio-0.raw"), raw).unwrap();
+    let take = recover(scratch.path()).unwrap();
+    assert_eq!(take.takes()[0].audio[0].missing_frames, 2);
+    assert_eq!(
+        Audio::read(&take.takes()[0].audio[0].path).unwrap().frames,
+        vec![[0.25, -0.25], [0.; 2], [0.; 2], [0.25, -0.25]]
+    );
+}
+
+#[test]
+fn cc_only_loop_pass_preserves_notes_and_restores_authored_curve() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = session(&[TrackKind::Instrument]);
+    let mut manifest = base.document().manifest().clone();
+    let tempo = TempoMap::from_manifest(&manifest).unwrap();
+    let beat = |frame| tempo.frame_to_beat(frame, 48_000);
+    manifest["tracks"][0]["midiClips"] = json!([{
+        "startBeat": 0, "lengthBeats": beat(4096),
+        "notes": [{"pitch": 36, "start": 0.0, "length": beat(50)}],
+        "controllers": [{"ctl": 1, "channel": 3,
+            "beats": [0.0, beat(350), beat(900), beat(2500)],
+            "values": [0.2, 0.6, 0.8, 0.4],
+            "curves": [0.4, 0.0, 0.0, 0.0]}]
+    }]);
+    let mut source = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    let previous = source.document().manifest().clone();
+    let stamp = source.stamp();
+    let track_id = source.track_id(0).unwrap();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.loop_frames = Some(1024);
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Replace,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let events = [
+        midi(50, 0, on(1, 48)),
+        midi(120, 0, off(1, 48)),
+        midi(
+            1300,
+            0,
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value: 127,
+            },
+        ),
+    ];
+    assert_eq!(stream.midi.push(7, 0, &events), 3);
+    let recording = recorder.finish(1500).unwrap();
+    let bundle_path = scratch.path().join("cc.nota");
+    let saved = recording.commit(&source, stamp, &bundle_path).unwrap();
+    let clip = &saved.manifest()["tracks"][0]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|note| note["pitch"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [36, 48]
+    );
+    let controller = &clip["controllers"][0];
+    let points = controller["beats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(controller["values"].as_array().unwrap())
+        .map(|(b, value)| {
+            (
+                tempo.beat_to_frame(b.as_f64().unwrap(), 48_000),
+                value.as_f64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(points.contains(&(276, 1.0)));
+    assert!(!points.iter().any(|point| point.0 == 350));
+    let restored = points.iter().find(|point| point.0 == 476).unwrap();
+    assert!((restored.1 - (0.6 + 0.2 * 126. / 550.)).abs() < 1e-6);
+    assert!(points.contains(&(900, 0.8)));
+    assert!(points.contains(&(2500, 0.4)));
+    assert!(notes[1]["mpe"]["bendRoute"].is_array());
+
+    let saved_stamp = source.commit_recorded_bundle(stamp, saved).unwrap();
+    assert_eq!(source.track_id(0), Some(track_id));
+    let undone = source.undo(saved_stamp).unwrap();
+    assert_eq!(source.document().manifest()["tracks"], previous["tracks"]);
+    source.redo(undone).unwrap();
+    assert_eq!(
+        source.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn notes_held_through_a_loop_keep_the_continuation_and_expression() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = session(&[TrackKind::Instrument]);
+    let tempo = TempoMap::from_manifest(source.document().manifest()).unwrap();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.loop_frames = Some(4096);
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    assert_eq!(
+        stream.midi.push(
+            7,
+            0,
+            &[
+                midi(3300, 0, on(1, 48)),
+                midi(
+                    4000,
+                    0,
+                    MidiEventKind::Expression {
+                        note_id: 1,
+                        pitch: 48,
+                        dimension: ndms_midi::ExpressionDimension::Pressure,
+                        value: 0.5
+                    }
+                ),
+                midi(4050, 0, on(2, 52)),
+                midi(4500, 0, off(1, 48)),
+                midi(4600, 0, off(2, 52))
+            ]
+        ),
+        5
+    );
+    let recording = recorder.finish(4800).unwrap();
+    let saved = recording
+        .commit(&source, source.stamp(), &scratch.path().join("held.nota"))
+        .unwrap();
+    let notes = saved.manifest()["tracks"][0]["midiClips"][0]["notes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notes.len(), 3);
+    let span = |note: &serde_json::Value| {
+        let start = note["start"].as_f64().unwrap();
+        (
+            note["pitch"].as_u64().unwrap(),
+            tempo.beat_to_frame(start, 48_000),
+            tempo.beat_to_frame(start + note["length"].as_f64().unwrap(), 48_000),
+        )
+    };
+    assert_eq!(
+        notes.iter().map(span).collect::<Vec<_>>(),
+        [(48, 3300, 4096), (48, 0, 404), (52, 0, 504)]
+    );
+    assert_eq!(notes[1]["mpe"]["pressure"], json!([0.0, 0.5]));
+}
+
+#[test]
+fn process_exit_before_finish_recovers_the_flushed_pcm() {
+    const CRASH_DIR: &str = "NDMS_TEST_RECORDING_PROCESS_EXIT_DIR";
+    if let Some(path) = std::env::var_os(CRASH_DIR) {
+        let root = std::path::PathBuf::from(path);
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("ndms-exit-")
+        );
+        let (mut stream, recorder) = open(&root, config()).unwrap();
+        assert_eq!(stream.audio[0].push(7, 0, &[[0.125; 2]; 3]), 3);
+        assert_eq!(stream.audio[0].push(7, 9, &[[0.75; 2]; 2]), 2);
+        let wave = recorder.directory().join("audio/0-0.wav");
+        for _ in 0..100 {
+            if std::fs::metadata(&wave).is_ok_and(|info| info.len() == 44 + 11 * 8) {
+                std::process::exit(86);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("capture writer never flushed synthetic PCM")
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix("ndms-exit-")
+        .tempdir()
+        .unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_exit_before_finish_recovers_the_flushed_pcm",
+        ])
+        .env(CRASH_DIR, scratch.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(86),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let directory = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let recovered = recover(&directory).unwrap();
+    assert!(recovered.interrupted());
+    assert_eq!(recovered.takes()[0].audio[0].missing_frames, 6);
+    let samples = Audio::read(&recovered.takes()[0].audio[0].path)
+        .unwrap()
+        .frames;
+    assert_eq!(&samples[..3], &[[0.125; 2]; 3]);
+    assert_eq!(&samples[3..9], &[[0.; 2]; 6]);
+    assert_eq!(&samples[9..], &[[0.75; 2]; 2]);
+}
