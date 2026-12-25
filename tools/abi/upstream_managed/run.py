@@ -81,6 +81,79 @@ SUITES = {
         "LiveRecordTests.SessionCountIn",
     ),
 }
+EXTENDED_SUITES = {
+    "routing": (
+        "CvRoutingTests.Run",
+        "SidechainRoutingTests.Run",
+        "TimelineIndexAndRoutingTests.Run",
+        "GlobalRoutingTests.StructuralRouting",
+        "GlobalRoutingTests.FeedbackHistory",
+        "GlobalRoutingTests.SendConnections",
+        "GlobalRoutingTests.Persistence",
+        "RoutingFreezeTests.Run",
+        "MainRoutingHybridTests.Run",
+        "MainRoutingParallelTests.Run",
+    ),
+    "device_editing": ("DeviceCopyTests.Run", "DeviceGroupTests.Run"),
+    "racks": (
+        "RackPresetTests.Run",
+        "RackClipboardTests.Run",
+        "RackClipboardTests.Review",
+        "RackNestingTests.MosaicChain",
+        "RackNestingTests.NestedDrumRack",
+        "MidiRackTests.Routing",
+        "MidiRackTests.NoStuckNotes",
+        "MidiRackTests.Persistence",
+        "RackMacroUndoTests.OtherRacks",
+        "RackMacroUndoTests.RackEdits",
+        "RackMacroUndoTests.GroupedEdits",
+        "RackRedesignTests.V8Compatibility",
+        "RackRedesignTests.MappingRules",
+        "RackRedesignTests.KeyParamsTable",
+        "RackRedesignTests.MonoGlide",
+        "RackRedesignTests.DuplicateChain",
+        "RackRedesignTests.CurvesAndRanges",
+        "RackRedesignTests.AudioSelect",
+        "RackRedesignTests.EditsKeepState",
+    ),
+    "clip_editing": (
+        "EditToolTests.Run",
+        "NoteEditingTests.Run",
+        "EnvelopeEditingTests.Run",
+    ),
+}
+RACK_FIXTURE_FILES = (
+    "instrument.bin",
+    "instrument.txt",
+    "effect.bin",
+    "effect.txt",
+    "effect.f32",
+)
+EXTENDED_SUPPORT = {
+    "routing": (
+        TESTS + "MasterCvRoutingTests.cs",
+        TESTS + "ModulationPersistenceTests.cs",
+    ),
+    "racks": (
+        "src/managed/Nota.Presentation/PadLookup.cs",
+        "src/managed/Nota.Presentation/Racks/RackKeyParams.cs",
+    ),
+}
+EXTENDED_NOT_RUN = {
+    "routing": {
+        "GlobalRoutingTests.Run": "aggregator includes external MIDI and audio recording paths outside this audit",
+        "GlobalRoutingTests.AudioRendering": "includes the recorder start path, outside this offline slice",
+    },
+    "racks": {
+        "MidiRackTests.Mcp": "requires the unavailable offline MCP dependency",
+        "RackMacroUndoTests.Take, Retry and Kit": "recording paths outside this offline slice",
+        "RackChainMidiTests.ChainMidi": "includes MCP and cannot be split without changing its test body",
+    },
+    "clip_editing": {
+        "ClipEditorTests.Run": "requires the unbuilt GUI application assembly",
+    },
+}
+
 NOT_RUN = {
     "MixUndoTests.Mcp and McpTrackOperations": "requires the unavailable offline MCP dependency",
     "ParamSectionUndoTests.Sources": "requires the unavailable offline MCP dependency",
@@ -136,6 +209,18 @@ def pinned_text(source, path):
 
 def project_source(name, text):
     for first, last in {
+        "GlobalRoutingTests.cs": [
+            (
+                "    public static IEnumerable<(bool, string)> Run()",
+                "    private static IEnumerable<(bool, string)> StructuralRouting()",
+            )
+        ],
+        "MidiRackTests.cs": [
+            (
+                "    public static IEnumerable<(string title, Func<IEnumerable<(bool ok, string label)>> run)> Sections()",
+                "    private sealed class Rig",
+            ),
+        ],
         "HistoryTests.cs": [
             (
                 "    /// <summary>The MCP version tools",
@@ -174,10 +259,13 @@ def project_source(name, text):
         start = text.index(first)
         stop = text.index(last, start)
         text = text[:start] + text[stop:]
+    if name == "MidiRackTests.cs":
+        start = text.index("    private static IEnumerable<(bool, string)> Mcp()")
+        text = text[:start] + text[text.rindex("}") :]
     return text
 
 
-def build(source, managed, output):
+def build(source, managed, output, suites=SUITES):
     build_dir = output / "build"
     originals = build_dir / "original"
     used = build_dir / "tests"
@@ -190,7 +278,7 @@ def build(source, managed, output):
         shutil.copyfile(HERE / name, build_dir / name)
     # Preserve the original bytes separately. Projected units omit complete methods
     # with unavailable dependencies and their aggregators. Selected bodies are unchanged.
-    files = {case.split(".")[0] + ".cs" for cases in SUITES.values() for case in cases}
+    files = {case.split(".")[0] + ".cs" for cases in suites.values() for case in cases}
     texts = {
         name: pinned_text(source, TESTS + name)
         for name in files | {"WavWriter.cs", "TempoLane.cs", "LegacyTempoReference.cs"}
@@ -200,6 +288,21 @@ def build(source, managed, output):
         source, HISTORY_GRAPH.replace("HistoryGraph", "VersionSummary")
     )
     texts["McpTestSupport.cs"] = pinned_text(source, TESTS + "McpTestSupport.cs")
+    for suite in suites:
+        for path in EXTENDED_SUPPORT.get(suite, ()):
+            texts[Path(path).name] = pinned_text(source, path)
+    fixtures = {}
+    if "racks" in suites:
+        rack_inputs = (TESTS + "Fixtures/racks-v8/" + name for name in RACK_FIXTURE_FILES)
+        for relative in ("Nota.sln", *rack_inputs):
+            path = output / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(
+                subprocess.check_output(
+                    ["git", "-C", source, "show", f"{contract.PIN}:{relative}"]
+                )
+            )
+            fixtures[relative] = contract.sha256(path)
     for name, text in texts.items():
         (originals / name).write_text(text, encoding="utf-8")
         (used / name).write_text(project_source(name, text), encoding="utf-8")
@@ -245,7 +348,7 @@ def build(source, managed, output):
             "compiled_sha256": contract.sha256(used / name),
         }
         for name in sorted(texts)
-    }
+    } | {name: {"pinned_sha256": digest} for name, digest in fixtures.items()}
 
 
 def client_files(root, artifacts, library, native):
@@ -276,6 +379,19 @@ def check_loader(log, expected, native):
     return loaded, sorted(map(str, sibling_paths))
 
 
+def assertion_status(ok, label):
+    if not ok:
+        return "fail"
+    # A successful operation may report skipped tracks or clipboard items.
+    if re.search(
+        r"(?:^\s*skip(?:ped)?\b|\[skip(?:ped)?\]|\bskipped\s*(?:[:—-]|\((?:set|no)\b))",
+        label,
+        re.IGNORECASE,
+    ):
+        return "not_run"
+    return "pass"
+
+
 def run_case(case, client, host, library, native, root):
     root.mkdir()
     env = isolated_env(root)
@@ -303,16 +419,11 @@ def run_case(case, client, host, library, native, root):
     for line in stdout.read_text(errors="replace").splitlines():
         if line.startswith("result "):
             value = json.loads(line.removeprefix("result "))
-            skipped = bool(
-                re.search(r"\b(?:skip|skipped)\b", value["label"], re.IGNORECASE)
-            )
             rows.append(
                 {
                     "index": value["index"],
                     "label": value["label"],
-                    "status": "not_run"
-                    if skipped
-                    else ("pass" if value["ok"] else "fail"),
+                    "status": assertion_status(value["ok"], value["label"]),
                 }
             )
         if line.startswith("done "):
@@ -344,7 +455,7 @@ def run_case(case, client, host, library, native, root):
     }
 
 
-def run(source, capture, rust, abi, tested, managed, output):
+def run(source, capture, rust, abi, tested, managed, output, suites=SUITES):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("this runner requires macOS arm64")
     if not output.is_dir() or any(output.iterdir()):
@@ -377,7 +488,7 @@ def run(source, capture, rust, abi, tested, managed, output):
     ):
         raise ValueError("original managed assembly differs from the ABI evidence")
 
-    artifacts, sources = build(source, managed, output)
+    artifacts, sources = build(source, managed, output, suites)
     core_hashes = {name: contract.sha256(managed / name) for name in DEPENDENCIES}
     if any(
         contract.sha256(artifacts / name) != digest
@@ -397,14 +508,14 @@ def run(source, capture, rust, abi, tested, managed, output):
                 run_case(case, client, host, library, side == "original", root / case)
                 for case in cases
             ]
-            for suite, cases in SUITES.items()
+            for suite, cases in suites.items()
         }
         if contract.sha256(library) != (
             original_sha if side == "original" else rust_sha
         ):
             raise ValueError(f"{side} library changed during the run")
     summary = {}
-    for suite in SUITES:
+    for suite in suites:
         summary[suite] = {}
         for side in results:
             cases = results[side][suite]
@@ -422,16 +533,19 @@ def run(source, capture, rust, abi, tested, managed, output):
         summary[suite]["rust"]["assertions_not_reached"] = sum(
             case["assertions_not_reached"] for case in results["rust"][suite]
         )
+    omissions = NOT_RUN.copy() if suites.keys() & SUITES.keys() else {}
+    for suite in suites:
+        omissions.update(EXTENDED_NOT_RUN.get(suite, {}))
     report = {
         "pinned_revision": contract.PIN,
         "target": triple,
         "libraries": {"original": original_sha, "rust": rust_sha},
         "dependencies": core_hashes,
         "sources": sources,
-        "explicitly_not_run": NOT_RUN,
+        "explicitly_not_run": omissions,
         "summary": summary,
         "results": results,
-        "complete": not NOT_RUN
+        "complete": not omissions
         and all(
             case["error"] is None
             and not case.get("assertions_not_reached")
@@ -452,7 +566,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "capture", "rust", "abi", "tested", "managed", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument(
+        "--extra",
+        action="append",
+        choices=EXTENDED_SUITES,
+        help="run an additional offline suite instead of the default 43 methods (repeatable)",
+    )
     args = parser.parse_args()
+    suites = {name: EXTENDED_SUITES[name] for name in args.extra} if args.extra else SUITES
     try:
         return run(
             *(
@@ -466,7 +587,8 @@ def main():
                     "managed",
                     "output",
                 )
-            )
+            ),
+            suites=suites,
         )
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Upstream managed tests: {error}", file=sys.stderr)
