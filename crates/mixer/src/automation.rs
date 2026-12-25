@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Breakpoint interpolation adapted from Nota AutomationLane.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::Parameter;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Point {
+    pub beat: f64,
+    pub value: f32,
+    /// Shape of the segment beginning at this point, in -1..=1.
+    #[serde(default)]
+    pub curve: f32,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum AutomationError {
+    #[error("automation values and beats must be finite")]
+    NonFinite,
+    #[error("automation curve must be in -1..=1")]
+    PointOutOfRange,
+    #[error("automation target is absent from the prepared graph")]
+    UnknownTarget,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Automation {
+    points: Vec<Point>,
+}
+
+impl Automation {
+    pub fn new(points: Vec<Point>) -> Result<Self, AutomationError> {
+        let mut lane = Self { points };
+        for point in &lane.points {
+            validate(*point)?;
+        }
+        lane.points
+            .sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+        Ok(lane)
+    }
+
+    /// Record on the control thread. A write at the same beat replaces its point.
+    pub fn record(&mut self, point: Point) -> Result<(), AutomationError> {
+        validate(point)?;
+        let next = self
+            .points
+            .partition_point(|other| other.beat <= point.beat);
+        if next > 0 && self.points[next - 1].beat == point.beat {
+            self.points[next - 1] = point;
+        } else {
+            self.points.insert(next, point);
+        }
+        Ok(())
+    }
+
+    pub fn points(&self) -> &[Point] {
+        &self.points
+    }
+
+    pub fn value_at(&self, beat: f64) -> f32 {
+        // The tempo map and its inverse can differ by a few ulps at a jump.
+        let next = self
+            .points
+            .partition_point(|point| point.beat <= beat + 1e-10);
+        match next {
+            0 => self.points.first().map_or(0.0, |point| point.value),
+            next if next == self.points.len() => self.points[next - 1].value,
+            next => {
+                let left = self.points[next - 1];
+                let right = self.points[next];
+                let t = (beat - left.beat).max(0.0) * (1.0 / (right.beat - left.beat));
+                let k = -f64::from(left.curve) * 8.0;
+                let shaped = if k.abs() < 1e-6 {
+                    t
+                } else {
+                    (k * t).exp_m1() * (1.0 / k.exp_m1())
+                };
+                let delta = right.value - left.value;
+                let delta = if delta.is_finite() {
+                    f64::from(delta)
+                } else {
+                    f64::from(right.value) - f64::from(left.value)
+                };
+                (f64::from(left.value) + delta * shaped) as f32
+            }
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        !self.points.is_empty()
+    }
+}
+
+fn validate(point: Point) -> Result<(), AutomationError> {
+    if !point.beat.is_finite() || !point.value.is_finite() || !point.curve.is_finite() {
+        return Err(AutomationError::NonFinite);
+    }
+    if !(-1.0..=1.0).contains(&point.curve) {
+        return Err(AutomationError::PointOutOfRange);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Control {
+    pub base: f32,
+    pub manual: Option<f32>,
+    pub curve: Automation,
+}
+
+impl Control {
+    pub(crate) fn new(base: f32) -> Self {
+        Self {
+            base,
+            manual: None,
+            curve: Automation::default(),
+        }
+    }
+
+    pub(crate) fn at(&self, beat: f64) -> f32 {
+        self.manual.unwrap_or_else(|| {
+            if self.curve.is_active() {
+                self.curve.value_at(beat)
+            } else {
+                self.base
+            }
+        })
+    }
+
+    pub(crate) fn is_automated(&self) -> bool {
+        self.manual.is_none() && self.curve.is_active()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ParameterTarget {
+    Builtin(usize),
+    Plugin(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct ParameterLane {
+    pub target: ParameterTarget,
+    pub curve: Automation,
+}
+
+impl ParameterLane {
+    pub fn parameter(&self) -> Parameter<'_> {
+        match &self.target {
+            ParameterTarget::Builtin(index) => Parameter::Builtin(*index),
+            ParameterTarget::Plugin(id) => Parameter::Plugin(id),
+        }
+    }
+}

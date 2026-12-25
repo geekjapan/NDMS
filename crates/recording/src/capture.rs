@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Capture and monitor separation follows Nota ea4778c2.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use ndms_midi::MidiEvent;
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::spool::{AudioFrame, Event, Spool, Stop, recover_stopped};
+use crate::{CaptureStats, Recording, RecordingConfig, RecordingError};
+
+const STOPPED: u64 = 1 << 63;
+
+struct Shared {
+    generation: u64,
+    begin: u64,
+    end: u64,
+    active: AtomicU64,
+    failed: AtomicBool,
+    stale: AtomicU64,
+    overflow: AtomicU64,
+    midi_loss: AtomicU64,
+    session_loss: AtomicU64,
+    invalid: AtomicU64,
+}
+
+impl Shared {
+    fn new(config: &RecordingConfig) -> Self {
+        Self {
+            generation: config.generation,
+            begin: config.begin(),
+            end: config.punch_out.unwrap_or(u64::MAX),
+            active: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            stale: AtomicU64::new(0),
+            overflow: AtomicU64::new(0),
+            midi_loss: AtomicU64::new(0),
+            session_loss: AtomicU64::new(0),
+            invalid: AtomicU64::new(0),
+        }
+    }
+
+    fn enter(&self, generation: u64) -> Option<Callback<'_>> {
+        let state = self.active.fetch_add(1, Ordering::AcqRel);
+        let callback = Callback(&self.active);
+        if state & STOPPED != 0 || self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        if generation != self.generation {
+            self.stale.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(callback)
+    }
+
+    fn stats(&self) -> CaptureStats {
+        CaptureStats {
+            stale_callbacks: self.stale.load(Ordering::Relaxed),
+            dropped_audio_frames: self.overflow.load(Ordering::Relaxed),
+            dropped_midi_events: self.midi_loss.load(Ordering::Relaxed),
+            dropped_session_events: self.session_loss.load(Ordering::Relaxed),
+            invalid_callbacks: self.invalid.load(Ordering::Relaxed),
+        }
+    }
+
+    fn accepts(&self, frame: u64) -> bool {
+        (self.begin..self.end).contains(&frame)
+    }
+}
+
+struct Callback<'a>(&'a AtomicU64);
+
+impl Drop for Callback<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub struct CaptureStream {
+    pub audio: Vec<AudioInput>,
+    pub midi: MidiInput,
+    pub session: SessionInput,
+}
+
+pub struct AudioInput {
+    shared: Arc<Shared>,
+    producer: Producer<AudioFrame>,
+    delay: u64,
+    next_frame: u64,
+}
+
+impl AudioInput {
+    /// Time is on the caller's common capture clock before physical latency compensation.
+    /// Returns the number of frames accepted for disk capture.
+    pub fn push(&mut self, generation: u64, start_frame: u64, frames: &[[f32; 2]]) -> usize {
+        self.push_frames(generation, start_frame, frames.len(), |index| frames[index])
+    }
+
+    /// Reads only frames admitted to the queue. Use this to map native sample formats and
+    /// channels directly from the device buffer without allocating conversion storage.
+    pub fn push_frames(
+        &mut self,
+        generation: u64,
+        start_frame: u64,
+        frame_count: usize,
+        mut samples_at: impl FnMut(usize) -> [f32; 2],
+    ) -> usize {
+        let Some(_callback) = self.shared.enter(generation) else {
+            return 0;
+        };
+        let Some(end) = start_frame.checked_add(frame_count as u64) else {
+            self.shared.invalid.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        };
+        if frame_count == 0 {
+            return 0;
+        }
+        if start_frame < self.next_frame {
+            self.shared.invalid.fetch_add(1, Ordering::Relaxed);
+        }
+        let raw_begin = start_frame
+            .max(self.next_frame)
+            .max(self.shared.begin.saturating_add(self.delay));
+        self.next_frame = self.next_frame.max(end);
+        let raw_end = end.min(self.shared.end.saturating_add(self.delay));
+        let start = raw_begin
+            .saturating_sub(start_frame)
+            .min(frame_count as u64) as usize;
+        let len = raw_end.saturating_sub(raw_begin) as usize;
+        let accepted = len.min(self.producer.slots());
+        for index in 0..accepted {
+            let samples = samples_at(start + index)
+                .map(|sample| if sample.is_finite() { sample } else { 0.0 });
+            let packet = AudioFrame {
+                frame: raw_begin - self.delay + index as u64,
+                samples,
+            };
+            debug_assert!(self.producer.slots() > 0);
+            let _ = self.producer.push(packet);
+        }
+        if accepted < len {
+            self.shared
+                .overflow
+                .fetch_add((len - accepted) as u64, Ordering::Relaxed);
+        }
+        accepted
+    }
+}
+
+pub struct MidiInput {
+    shared: Arc<Shared>,
+    producer: Producer<Event>,
+    tracks: Box<[usize]>,
+}
+
+impl MidiInput {
+    pub fn push(&mut self, generation: u64, start_frame: u64, events: &[MidiEvent]) -> usize {
+        let Some(_callback) = self.shared.enter(generation) else {
+            return 0;
+        };
+        let mut accepted = 0;
+        let mut dropped = 0;
+        for &event in events {
+            if self.tracks.binary_search(&event.track).is_err() {
+                continue;
+            }
+            let Some(frame) = start_frame.checked_add(u64::from(event.frame_offset)) else {
+                self.shared.invalid.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            if !self.shared.accepts(frame) {
+                continue;
+            }
+            if !crate::spool::valid_midi(event) {
+                self.shared.invalid.fetch_add(1, Ordering::Relaxed);
+                dropped += 1;
+            } else if self.producer.push(Event::Midi { frame, event }).is_ok() {
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            self.shared.midi_loss.fetch_add(dropped, Ordering::Relaxed);
+        }
+        accepted
+    }
+}
+
+pub struct SessionInput {
+    shared: Arc<Shared>,
+    producer: Producer<Event>,
+    enabled: bool,
+}
+
+impl SessionInput {
+    /// An initial slot may be supplied before punch-in so it lands at the punch boundary.
+    pub fn change(
+        &mut self,
+        generation: u64,
+        frame: u64,
+        track: usize,
+        scene: Option<usize>,
+    ) -> bool {
+        let Some(_callback) = self.shared.enter(generation) else {
+            return false;
+        };
+        if !self.enabled || frame >= self.shared.end {
+            return false;
+        }
+        if self
+            .producer
+            .push(Event::Slot {
+                frame,
+                track,
+                scene,
+            })
+            .is_err()
+        {
+            self.shared.session_loss.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+}
+
+pub struct Recorder {
+    directory: PathBuf,
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<Result<(), RecordingError>>>,
+}
+
+impl Recorder {
+    /// Location of the interrupted-take journal and preserved audio.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn stats(&self) -> CaptureStats {
+        self.shared.stats()
+    }
+
+    pub fn writer_failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Acquire)
+    }
+
+    /// Stops admitting input and drains accepted data up to the exclusive corrected frame.
+    /// Call on a control or worker thread. For a physical punch-out, drain the calibrated
+    /// input/output tail before calling so the last corrected frames can reach the queue.
+    pub fn finish(mut self, stop_frame: u64) -> Result<Recording, RecordingError> {
+        self.shared.active.fetch_or(STOPPED, Ordering::AcqRel);
+        let worker = self.worker.take().ok_or(RecordingError::Worker)?;
+        worker.join().map_err(|_| RecordingError::Worker)??;
+        recover_stopped(
+            &self.directory,
+            Stop {
+                frame: stop_frame,
+                stats: self.stats(),
+            },
+        )
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.shared.active.fetch_or(STOPPED, Ordering::AcqRel);
+    }
+}
+
+pub fn open(
+    recovery_parent: &Path,
+    config: RecordingConfig,
+) -> Result<(CaptureStream, Recorder), RecordingError> {
+    config.validate()?;
+    let mut spool = Spool::open(recovery_parent, &config)?;
+    let directory = spool.directory().to_owned();
+    let shared = Arc::new(Shared::new(&config));
+    let mut consumers = Vec::with_capacity(config.audio.len());
+    let mut audio = Vec::with_capacity(config.audio.len());
+    for route in &config.audio {
+        let (producer, consumer) = RingBuffer::new(config.audio_queue_frames);
+        consumers.push(consumer);
+        audio.push(AudioInput {
+            shared: shared.clone(),
+            producer,
+            delay: route.source.delay(),
+            next_frame: 0,
+        });
+    }
+
+    let (midi_producer, mut midi_consumer) = RingBuffer::new(if config.midi.is_empty() {
+        1
+    } else {
+        config.event_queue_capacity
+    });
+    let (slot_producer, mut slot_consumer) = RingBuffer::new(if config.session_slots {
+        config.event_queue_capacity
+    } else {
+        1
+    });
+    let mut tracks: Vec<_> = config.midi.iter().map(|route| route.track).collect();
+    tracks.sort_unstable();
+    let stream = CaptureStream {
+        audio,
+        midi: MidiInput {
+            shared: shared.clone(),
+            producer: midi_producer,
+            tracks: tracks.into_boxed_slice(),
+        },
+        session: SessionInput {
+            shared: shared.clone(),
+            producer: slot_producer,
+            enabled: config.session_slots,
+        },
+    };
+    let writer_state = shared.clone();
+    let worker = thread::Builder::new()
+        .name("ndms-recording".into())
+        .spawn(move || {
+            let result = (|| {
+                loop {
+                    let stopped = writer_state.active.load(Ordering::Acquire) == STOPPED;
+                    let wrote =
+                        spool.drain(&mut consumers, &mut midi_consumer, &mut slot_consumer)?;
+                    if stopped {
+                        if !wrote {
+                            return spool.finish();
+                        }
+                    } else if !wrote {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })();
+            if result.is_err() {
+                writer_state.failed.store(true, Ordering::Release);
+            }
+            result
+        })
+        .map_err(|source| RecordingError::Io {
+            path: directory.clone(),
+            source,
+        })?;
+    let recorder = Recorder {
+        directory,
+        shared,
+        worker: Some(worker),
+    };
+    Ok((stream, recorder))
+}
+
+pub struct MonitorInput(Producer<(u64, [f32; 2])>);
+pub struct MonitorOutput(Consumer<(u64, [f32; 2])>);
+
+/// Independent monitor queue. A full monitor queue has no effect on disk recording.
+pub fn monitor_pair(capacity: usize) -> Result<(MonitorInput, MonitorOutput), RecordingError> {
+    if !(1..=1_048_576).contains(&capacity) {
+        return Err(RecordingError::Config);
+    }
+    let (input, output) = RingBuffer::new(capacity);
+    Ok((MonitorInput(input), MonitorOutput(output)))
+}
+
+impl MonitorInput {
+    pub fn push(&mut self, generation: u64, frames: &[[f32; 2]]) -> usize {
+        let count = frames.len().min(self.0.slots());
+        for &frame in &frames[..count] {
+            let _ = self.0.push((generation, frame));
+        }
+        count
+    }
+}
+
+impl MonitorOutput {
+    pub fn mix(&mut self, generation: u64, output: &mut [[f32; 2]], gain: f32) -> usize {
+        let mut count = 0;
+        for _ in 0..self.0.slots() {
+            if count == output.len() {
+                break;
+            }
+            let Ok((epoch, input)) = self.0.peek() else {
+                break;
+            };
+            if *epoch > generation {
+                break;
+            }
+            let input = *input;
+            let current = *epoch == generation;
+            let _ = self.0.pop();
+            if current {
+                if gain.is_finite() {
+                    for (target, sample) in output[count].iter_mut().zip(input) {
+                        if sample.is_finite() {
+                            *target += sample * gain;
+                        }
+                    }
+                }
+                count += 1;
+            }
+        }
+        count
+    }
+}

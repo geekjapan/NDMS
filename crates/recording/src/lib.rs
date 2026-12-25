@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+mod capture;
+mod project;
+mod spool;
+
+pub use capture::{
+    AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, SessionInput,
+    monitor_pair, open,
+};
+pub use project::select_saved_audio_take;
+pub use spool::{AudioTake, Recording, Take, recover};
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum Source {
+    /// Measured round-trip latency at the configured sample rate.
+    Physical {
+        input_frames: u32,
+        output_frames: u32,
+    },
+    Internal,
+}
+
+impl Source {
+    fn delay(self) -> u64 {
+        match self {
+            Self::Physical {
+                input_frames,
+                output_frames,
+            } => u64::from(input_frames) + u64::from(output_frames),
+            Self::Internal => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct AudioRoute {
+    pub track: usize,
+    pub channels: u16,
+    pub source: Source,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum MidiMode {
+    Overdub,
+    Replace,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct MidiRoute {
+    pub track: usize,
+    pub mode: MidiMode,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecordingConfig {
+    /// Caller-owned stream layout generation. A changed layout needs a fresh recorder.
+    pub generation: u64,
+    pub sample_rate: u32,
+    /// Monotonic capture-clock position at the start of count-in or recording.
+    pub start_frame: u64,
+    pub punch_in: Option<u64>,
+    pub punch_out: Option<u64>,
+    /// When set, nonzero frame length of each pass. Callback timestamps stay monotonic.
+    pub loop_frames: Option<u64>,
+    pub audio: Vec<AudioRoute>,
+    pub midi: Vec<MidiRoute>,
+    pub session_slots: bool,
+    pub audio_queue_frames: usize,
+    pub event_queue_capacity: usize,
+}
+
+impl RecordingConfig {
+    fn begin(&self) -> u64 {
+        self.punch_in.unwrap_or(self.start_frame)
+    }
+
+    fn end(&self, stop: u64) -> u64 {
+        self.punch_out
+            .map_or(stop, |end| stop.min(end))
+            .max(self.begin())
+    }
+
+    fn validate(&self) -> Result<(), RecordingError> {
+        use std::collections::HashSet;
+        let mut tracks = HashSet::new();
+        if !(1..=768_000).contains(&self.sample_rate)
+            || self.begin() < self.start_frame
+            || self.punch_out.is_some_and(|end| end <= self.begin())
+            || self.loop_frames == Some(0)
+            || self.audio.len() + self.midi.len() > 256
+            || self
+                .audio
+                .iter()
+                .any(|route| !matches!(route.channels, 1 | 2) || !tracks.insert(route.track))
+            || self.midi.iter().any(|route| !tracks.insert(route.track))
+            || self.audio.is_empty() && self.midi.is_empty() && !self.session_slots
+            || !self.audio.is_empty() && !(1..=1_048_576).contains(&self.audio_queue_frames)
+            || usize::saturating_mul(self.audio.len(), self.audio_queue_frames) > 4_194_304
+            || (!self.midi.is_empty() || self.session_slots)
+                && !(1..=1_048_576).contains(&self.event_queue_capacity)
+        {
+            return Err(RecordingError::Config);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CaptureStats {
+    pub stale_callbacks: u64,
+    pub dropped_audio_frames: u64,
+    pub dropped_midi_events: u64,
+    pub dropped_session_events: u64,
+    pub invalid_callbacks: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecordingError {
+    #[error("invalid recording configuration")]
+    Config,
+    #[error("recording IO failed at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("recording journal {path} is invalid: {source}")]
+    Journal {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("recording data is invalid: {0}")]
+    Data(&'static str),
+    #[error("recording exceeds the supported take size")]
+    TakeSize,
+    #[error("recording worker panicked")]
+    Worker,
+    #[error("nothing was recorded")]
+    Empty,
+    #[error("recording dropped MIDI or Session events ({0:?})")]
+    EventLoss(CaptureStats),
+    #[error(transparent)]
+    Project(#[from] ndms_project::ProjectError),
+    #[error("could not decode recorded Session sample {path}: {source}")]
+    Media {
+        path: PathBuf,
+        #[source]
+        source: ndms_media::MediaError,
+    },
+
+    #[error(transparent)]
+    Session(#[from] ndms_session::SessionError),
+    #[error(transparent)]
+    Time(#[from] ndms_transport::TimeError),
+    #[error(transparent)]
+    Save(#[from] ndms_storage::SaveError),
+}

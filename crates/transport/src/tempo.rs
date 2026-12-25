@@ -29,6 +29,7 @@ struct Segment {
     beat: f64,
     seconds: f64,
     bpm: f64,
+    incoming_bpm: f64,
     width: f64,
     change: Change,
 }
@@ -114,6 +115,7 @@ impl TempoMap {
                 beat: 0.0,
                 seconds: 0.0,
                 bpm,
+                incoming_bpm: bpm,
                 width: 0.0,
                 change: Change::Flat,
             }],
@@ -178,6 +180,7 @@ impl TempoMap {
             beat: 0.0,
             seconds: 0.0,
             bpm: sorted[0].bpm,
+            incoming_bpm: sorted[0].bpm,
             width: 0.0,
             change: Change::Flat,
         });
@@ -219,6 +222,7 @@ impl TempoMap {
                 beat: arrival.beat,
                 seconds,
                 bpm: departure.bpm,
+                incoming_bpm: arrival.bpm,
                 width: 0.0,
                 change: Change::Flat,
             });
@@ -242,6 +246,17 @@ impl TempoMap {
     pub fn bpm_at(&self, beat: f64) -> f64 {
         let segment = self.segment_at_beat(beat);
         segment.bpm_after((beat - segment.beat).max(0.0))
+    }
+
+    /// Tempo arriving at this beat. At lane anchors this is the first
+    /// same-beat value, while `bpm_at` reads the last.
+    pub fn bpm_before(&self, beat: f64) -> f64 {
+        let segment = self.segment_at_beat(beat);
+        if segment.beat == beat {
+            segment.incoming_bpm
+        } else {
+            segment.bpm_after((beat - segment.beat).max(0.0))
+        }
     }
 
     pub fn seconds_at(&self, beat: f64) -> f64 {

@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use ndms_effects::{Effect, ProcessContext};
+use serde_json::{Value, json};
+
+thread_local! {
+    static ALLOCATION_EVENTS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn count_allocation_event() {
+    let _ = ALLOCATION_EVENTS.try_with(|events| {
+        if let Some(count) = events.get() {
+            events.set(Some(count + 1));
+        }
+    });
+}
+
+struct AllocationCounter;
+
+unsafe impl GlobalAlloc for AllocationCounter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_allocation_event();
+        // SAFETY: the allocator forwards the caller's valid layout to System.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        count_allocation_event();
+        // SAFETY: System allocated this pointer with the caller's layout.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: AllocationCounter = AllocationCounter;
+
+type Overrides<'a> = &'a [(usize, f32)];
+
+fn context(start: usize, bpm: f64) -> ProcessContext<'static> {
+    ProcessContext {
+        start_frame: start as u64,
+        beat: 0.0,
+        bpm,
+        beats_per_bar: 4.0,
+        sidechain: None,
+    }
+}
+
+fn effect(kind: u32, rate: u32, changes: &[(usize, f32)]) -> Effect {
+    effect_with_state(kind, rate, changes, None)
+}
+
+fn effect_with_state(
+    kind: u32,
+    rate: u32,
+    changes: &[(usize, f32)],
+    state: Option<&[u8]>,
+) -> Effect {
+    let params = ndms_effects::builtin_parameters(kind).unwrap();
+    let mut values: Vec<Value> = params.iter().map(|param| json!(param.default)).collect();
+    for &(index, value) in changes {
+        values[index] = json!(value);
+    }
+    Effect::prepare_with_state(
+        &json!({"builtinKind":kind, "params":values}),
+        state,
+        rate,
+        128,
+    )
+    .unwrap()
+}
+
+fn render(effect: &mut Effect, count: usize, scenario: u8) -> Vec<[f32; 2]> {
+    let mut frames = vec![[0.0; 2]; count];
+    for (offset, frame) in frames.iter_mut().enumerate() {
+        if offset == 0 || scenario >= 1 && offset == 65_536 {
+            *frame = [0.5, -0.125];
+        }
+        if scenario == 2 && (4096..8192).contains(&offset) {
+            let state = (offset as u32)
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            frame[0] += (((state >> 16) & 255) as f32 - 127.5) / 256.0;
+            frame[1] += (((state >> 24) & 255) as f32 - 127.5) / 256.0;
+        }
+    }
+    for (block, frames) in frames.chunks_mut(128).enumerate() {
+        let start = block * 128;
+        let bpm = if scenario == 2 && start >= 4096 {
+            87.0
+        } else {
+            120.0
+        };
+        effect.process(frames, context(start, bpm));
+    }
+    frames
+}
+
+fn peak(frames: &[[f32; 2]]) -> f32 {
+    frames
+        .iter()
+        .flatten()
+        .fold(0.0_f32, |value, &x| value.max(x.abs()))
+}
+
+#[test]
+fn delay_tempo_sync_feedback_and_reset() {
+    let changes = [(4, 2.0 / 7.0), (6, 0.5), (10, 0.0), (12, 1.0), (23, 1.0)];
+    for rate in [16_000, 48_000, 96_000] {
+        let mut delay = effect(3, rate, &changes);
+        let mut impulse = vec![[0.0; 2]; (rate / 2 + rate / 20) as usize];
+        impulse[0] = [1.0, 0.0];
+        for (block, frames) in impulse.chunks_mut(128).enumerate() {
+            delay.process(frames, context(block * 128, 120.0));
+        }
+        let first = (rate / 4) as usize;
+        assert_eq!(peak(&impulse[..first]), 0.0);
+        assert_eq!(impulse[first], [1.0, 0.0]);
+        assert_eq!(impulse[first * 2], [0.5, 0.0]);
+        assert!(delay.tail_frames() > (2 * first) as u64);
+        delay.reset();
+        let mut faster = vec![[0.0; 2]; first];
+        faster[0] = [1.0, 0.0];
+        for (block, frames) in faster.chunks_mut(128).enumerate() {
+            delay.process(frames, context(block * 128, 240.0));
+        }
+        assert_eq!(faster[first / 2], [1.0, 0.0]);
+        assert_eq!(peak(&faster[..first / 2]), 0.0);
+        delay.set_parameter(11, 1.0);
+        assert_eq!(delay.tail_frames(), u64::MAX);
+    }
+}
+
+#[test]
+fn tails_reproducible_at_reset_and_resume_after_silence() {
+    let cases: [(u32, Overrides<'_>); 3] = [
+        (3, &[(0, 0.0), (1, 0.02), (2, 0.02), (10, 0.0), (12, 1.0)]),
+        (2, &[(0, 0.25), (9, 0.0), (12, 1.0)]),
+        (20, &[(1, 1.0), (16, 0.15), (28, 0.0)]),
+    ];
+    for (kind, changes) in cases {
+        let mut device = effect(kind, 16_000, changes);
+        let initial = render(&mut device, 100_000, 1);
+        let startup_peak = peak(&initial[512..16_384]);
+        assert!(startup_peak > 1.0e-5, "kind {kind}");
+        assert!(
+            peak(&initial[40_000..65_536]) < startup_peak * 0.01,
+            "kind {kind}"
+        );
+        assert!(
+            peak(&initial[66_048..80_000]) > startup_peak * 0.5,
+            "kind {kind}"
+        );
+        device.reset();
+        assert_eq!(initial, render(&mut device, 100_000, 1), "kind {kind}");
+    }
+}
+
+#[test]
+fn legacy_short_parameter_states_keep_appended_defaults() {
+    for kind in [2, 3] {
+        let defaults = ndms_effects::builtin_parameters(kind).unwrap();
+        let mut params = defaults[..14]
+            .iter()
+            .map(|param| param.default)
+            .collect::<Vec<_>>();
+        params[12] = 0.85;
+        let mut legacy =
+            Effect::prepare(&json!({"builtinKind":kind, "params":params}), 48_000, 128).unwrap();
+        let mut current = effect(kind, 48_000, &[(12, 0.85)]);
+        assert_eq!(
+            render(&mut legacy, 32768, 0),
+            render(&mut current, 32768, 0)
+        );
+    }
+}
+
+fn user_ir() -> Vec<u8> {
+    let mut state = b"CHMB".to_vec();
+    for word in [1, 1, 0, 48_000_f32.to_bits(), 1, 4096] {
+        state.extend(word.to_le_bytes());
+    }
+    for position in 0..4096 {
+        let sample: f32 = match position {
+            0 => 1.0,
+            3000 => -0.35,
+            _ => 0.0,
+        };
+        state.extend(sample.to_le_bytes());
+    }
+    state
+}
+
+#[test]
+fn restores_user_ir_and_reports_wet_only_kernel_delay() {
+    let state = user_ir();
+    let changes = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)];
+    let mut changes = changes.to_vec();
+    let mut zero = effect_with_state(20, 48_000, &changes, Some(&state));
+    changes.push((44, 0.0));
+    let mut partitioned = effect_with_state(20, 48_000, &changes, Some(&state));
+    assert_eq!(zero.save_state().as_deref(), Some(state.as_slice()));
+    assert_eq!(zero.latency_frames(), 0);
+    assert_eq!(partitioned.latency_frames(), 0);
+    assert!(!partitioned.supports_parameter(6));
+    assert!(partitioned.supports_parameter(11));
+    let zero = render(&mut zero, 8192, 0);
+    let partitioned = render(&mut partitioned, 8192, 0);
+    assert_eq!(peak(&zero[1..64]), 0.0);
+    assert!(zero[0][0] > 0.49);
+    assert_eq!(peak(&partitioned[1..1024]), 0.0);
+    assert!(partitioned[1024][0] > 0.02);
+    assert!(zero[3000][0] < -0.03);
+    assert!(partitioned[4024][0] < -0.03);
+    assert!(
+        Effect::prepare_with_state(&json!({"builtinKind":20}), Some(&state[..17]), 48_000, 128)
+            .is_err()
+    );
+    let empty_state = b"CHMB\x01\x00\x00\x00\x00\x00\x00\x00";
+    assert!(
+        Effect::prepare_with_state(&json!({"builtinKind":20}), Some(empty_state), 48_000, 128)
+            .is_ok()
+    );
+}
+
+#[test]
+fn audio_blocks_keep_memory_prepared_during_automation_and_reset() {
+    let controls = [(3, 6, 11), (2, 0, 11), (20, 16, 24)];
+    for (kind, decay, freeze) in controls {
+        let mut device = effect(kind, 48_000, &[]);
+        let mut worst = 0.0_f32;
+        let mut escapes = 0;
+        ALLOCATION_EVENTS.with(|events| events.set(Some(0)));
+        for block in 0..128 {
+            let mut frames = [[0.0; 2]; 128];
+            if !(50..=110).contains(&block) {
+                frames[0] = [0.9, -1.2];
+                frames[16] = [-0.6, 0.3];
+            }
+            device.set_parameter(decay, (block % 19) as f32 / 18.0);
+            device.set_parameter(freeze, if (50..90).contains(&block) { 1.0 } else { 0.0 });
+            device.process(
+                &mut frames,
+                context(block * 128, if block < 71 { 36.0 } else { 333.0 }),
+            );
+            escapes += frames
+                .iter()
+                .flatten()
+                .filter(|sample| !sample.is_finite())
+                .count();
+            worst = worst.max(peak(&frames));
+            if block == 106 {
+                device.reset();
+            }
+        }
+        let events = ALLOCATION_EVENTS.with(|events| events.take().unwrap());
+        assert_eq!(events, 0, "kind {kind}");
+        assert_eq!(escapes, 0, "kind {kind}");
+        assert!(worst > 0.1 && worst < 10.0, "kind {kind}: {worst}");
+    }
+}
+
+#[test]
+fn delay_and_reverb_actions_clear_pending_tails() {
+    for kind in [2, 3] {
+        let mut device = effect(kind, 48_000, &[]);
+        for action in [0, 1] {
+            device.process(&mut [[0.75, 0.0]; 128], context(0, 120.0));
+            assert!(device.device_action(action, 0, 0.0));
+            let mut dry = [[0.0; 2]; 128];
+            for block in 1..256 {
+                device.process(&mut dry, context(block * 128, 120.0));
+                assert_eq!(peak(&dry), 0.0, "kind {kind} action {action}");
+            }
+        }
+        assert!(!device.device_action(2, 0, 0.0));
+    }
+}
+
+#[test]
+#[ignore = "requires freshly built Nota ea4778c and its device oracle executable"]
+fn compares_to_pinned_native_device() {
+    let reference =
+        std::env::var_os("NDMS_DELAY_ORACLE").expect("set path to the native Nota oracle");
+    type OracleCase<'a> = (u32, u32, usize, u8, Overrides<'a>);
+    let cases: &[OracleCase<'_>] = &[
+        (3, 48_000, 131_072, 2, &[]),
+        (
+            3,
+            96_000,
+            131_072,
+            2,
+            &[
+                (8, 1.0),
+                (15, 0.8),
+                (16, 0.4),
+                (17, 0.7),
+                (18, 1.0),
+                (21, 0.5),
+            ],
+        ),
+        (2, 48_000, 131_072, 2, &[]),
+        (
+            2,
+            16_000,
+            131_072,
+            2,
+            &[(0, 0.25), (10, 0.67), (12, 0.9), (16, 0.0), (17, 1.0)],
+        ),
+        (20, 48_000, 131_072, 2, &[]),
+        (
+            20,
+            48_000,
+            131_072,
+            2,
+            &[
+                (0, 1.0),
+                (2, 0.0),
+                (15, 1.0),
+                (20, 0.1),
+                (21, 1.0),
+                (42, 1.0),
+            ],
+        ),
+        (
+            20,
+            96_000,
+            131_072,
+            2,
+            &[
+                (0, 0.0),
+                (3, 0.0),
+                (6, 0.5625),
+                (13, 1.0),
+                (14, 0.0),
+                (44, 0.0),
+            ],
+        ),
+    ];
+    let impulse_cases = [7, 10, 13, 14, 15].map(|index| {
+        [
+            (0, 0.0),
+            (1, 1.0),
+            (3, 0.0),
+            (6, index as f32 / 16.0),
+            (11, 0.0),
+        ]
+    });
+    let impulse_cases = impulse_cases
+        .iter()
+        .map(|changes| (20, 48_000, 131_072, 2, changes.as_slice()));
+    for (kind, rate, count, scenario, changes) in cases.iter().copied().chain(impulse_cases) {
+        let mut command = std::process::Command::new(&reference);
+        command.args([
+            kind.to_string(),
+            rate.to_string(),
+            count.to_string(),
+            scenario.to_string(),
+        ]);
+        for (index, value) in changes {
+            command.args([index.to_string(), value.to_string()]);
+        }
+        let native = command.output().unwrap();
+        assert!(native.status.success());
+        assert_eq!(native.stdout.len(), 8 * count);
+        let rust = render(&mut effect(kind, rate, changes), count, scenario);
+        let mut squared = 0.0_f64;
+        let mut energy = 0.0_f64;
+        let mut maximum = 0.0_f64;
+        for (&actual, bytes) in rust.iter().flatten().zip(native.stdout.chunks_exact(4)) {
+            let expected = f32::from_le_bytes(bytes.try_into().unwrap());
+            let difference = f64::from(actual) - f64::from(expected);
+            squared += difference.powi(2);
+            energy += f64::from(expected).powi(2);
+            maximum = maximum.max(difference.abs());
+        }
+        let relative = (squared / energy).sqrt();
+        eprintln!(
+            "kind {kind}, rate {rate}, overrides {changes:?}: relative RMS {relative:.8e}, max {maximum:.8e}"
+        );
+        assert!(
+            relative < 0.0002 && maximum < 0.0006,
+            "kind {kind}, rate {rate}: relative RMS {relative}, max {maximum}"
+        );
+    }
+}

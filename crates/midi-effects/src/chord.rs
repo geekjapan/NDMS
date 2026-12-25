@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// MidiChord.cpp at Nota ea4778c2.
+
+use crate::{Block, Note, Output, Settings};
+
+const MAX_HELD: usize = 128;
+const MAX_PENDING: usize = 256;
+
+struct Held {
+    note: Note,
+    pitches: [u8; 7],
+    len: usize,
+}
+
+struct Voice {
+    note: Note,
+    count: u16,
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    at: u64,
+    note: Note,
+}
+
+pub(crate) struct Chord {
+    held: Vec<Held>,
+    voices: Vec<Voice>,
+    pending: Vec<Pending>,
+}
+
+impl Default for Chord {
+    fn default() -> Self {
+        Self {
+            held: Vec::with_capacity(MAX_HELD),
+            voices: Vec::with_capacity(MAX_HELD * 7),
+            pending: Vec::with_capacity(MAX_PENDING),
+        }
+    }
+}
+
+impl Chord {
+    pub(crate) fn reset(&mut self) {
+        self.held.clear();
+        self.voices.clear();
+        self.pending.clear();
+    }
+
+    pub(crate) fn process(
+        &mut self,
+        settings: &Settings,
+        block: Block,
+        input: impl Iterator<Item = Note>,
+        out: &mut Output<'_>,
+    ) {
+        let p = &settings.params;
+        let fold_key = (p[22].round() as i32).rem_euclid(12);
+        let fold_mask = if p[23] >= 0.5 { 1453 } else { 2741 };
+        let spread = ((f64::from(p[8]) / 100.0).clamp(0.0, 1.0) * 3.0 + 1e-9)
+            .floor()
+            .min(2.0) as usize;
+        let strum = f64::from(p[6].clamp(0.0, 200.0)) * 0.001 * block.sample_rate;
+
+        let mut index = 0;
+        while index < self.pending.len() {
+            if self.pending[index].at < block.end() {
+                let Pending { at, note } = self.pending.swap_remove(index);
+                out.push(Note {
+                    offset: block.frame_offset(at),
+                    ..note
+                });
+            } else {
+                index += 1;
+            }
+        }
+
+        for note in input {
+            let held = self
+                .held
+                .iter()
+                .position(|previous| note.key(previous.note));
+            if !note.on {
+                if let Some(index) = held {
+                    self.release(index, note, out);
+                } else {
+                    out.push(note);
+                }
+                continue;
+            }
+            if settings.bypassed {
+                out.push(note);
+                continue;
+            }
+            if let Some(index) = held {
+                self.release(index, note.off(note.offset, 0.0), out);
+            }
+            if self.held.len() == MAX_HELD {
+                *out.overflowed = true;
+                continue;
+            }
+            let mut pitches = [(0, 0.0); 7];
+            let mut n = 0;
+            if p[7] >= 0.5 {
+                pitches[n] = (note.pitch, note.velocity);
+                n += 1;
+            }
+            let mut slot = 0;
+            for i in 0..6 {
+                if p[16 + i] < 0.5 {
+                    continue;
+                }
+                let mut pitch = i32::from(note.pitch) + (p[i].round() as i32).clamp(-24, 24);
+                if p[9] >= 0.5 && fold_mask & (1 << (pitch - fold_key).rem_euclid(12)) == 0 {
+                    pitch -= 1;
+                }
+                if (slot % 2 == 0 && spread >= 1) || (slot % 2 == 1 && spread >= 2) {
+                    pitch += 12;
+                }
+                slot += 1;
+                if (0..128).contains(&pitch)
+                    && !pitches[..n]
+                        .iter()
+                        .any(|&(prev, _)| i32::from(prev) == pitch)
+                {
+                    let velocity = ((note.velocity * 127.0).round() + p[10 + i].round())
+                        .clamp(1.0, 127.0)
+                        / 127.0;
+                    pitches[n] = (pitch as u8, velocity);
+                    n += 1;
+                }
+            }
+            let pitches = &mut pitches[..n];
+            pitches.sort_unstable_by_key(|&(pitch, _)| pitch);
+            let mut held = Held {
+                note,
+                pitches: [0; 7],
+                len: 0,
+            };
+            for (index, &(pitch, velocity)) in pitches.iter().enumerate() {
+                let delay = strum * index as f64;
+                let duration = if note.duration > 0.0 {
+                    (note.duration - (delay / block.spb) as f32).max(1.0 / 256.0)
+                } else {
+                    0.0
+                };
+                let chord_note = Note {
+                    pitch,
+                    velocity,
+                    duration,
+                    ..note
+                };
+                if let Some(other) = self
+                    .voices
+                    .iter_mut()
+                    .find(|voice| chord_note.key(voice.note))
+                {
+                    other.count += 1;
+                } else {
+                    let at = block
+                        .clock
+                        .saturating_add(u64::from(note.offset))
+                        .saturating_add(delay.round() as u64);
+                    if at < block.end() {
+                        out.push(Note {
+                            offset: block.frame_offset(at),
+                            ..chord_note
+                        });
+                    } else if self.pending.len() < MAX_PENDING {
+                        self.pending.push(Pending {
+                            at,
+                            note: chord_note,
+                        });
+                    } else {
+                        *out.overflowed = true;
+                        continue;
+                    }
+                    self.voices.push(Voice {
+                        note: chord_note,
+                        count: 1,
+                    });
+                }
+                held.pitches[held.len] = pitch;
+                held.len += 1;
+            }
+            if held.len != 0 {
+                self.held.push(held);
+            }
+        }
+    }
+
+    fn release(&mut self, index: usize, note: Note, out: &mut Output<'_>) {
+        let held = self.held.swap_remove(index);
+        for &pitch in &held.pitches[..held.len] {
+            let key = Note { pitch, ..held.note };
+            let Some(index) = self.voices.iter().position(|voice| key.key(voice.note)) else {
+                continue;
+            };
+            self.voices[index].count -= 1;
+            if self.voices[index].count != 0 {
+                continue;
+            }
+            let voice = self.voices.swap_remove(index);
+            if let Some(pending) = self
+                .pending
+                .iter()
+                .position(|pending| key.key(pending.note))
+            {
+                self.pending.swap_remove(pending);
+            } else {
+                out.push(voice.note.off(note.offset, note.velocity));
+            }
+        }
+    }
+}

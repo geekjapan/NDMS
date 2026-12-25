@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_effects::{Effect, ProcessContext, Sidechain};
+use serde_json::json;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+struct AudioAllocator;
+
+thread_local! {
+    static PROCESSING: Cell<bool> = const { Cell::new(false) };
+    static HEAP_OPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[global_allocator]
+static ALLOCATOR: AudioAllocator = AudioAllocator;
+
+unsafe impl GlobalAlloc for AudioAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_heap_op();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count_heap_op();
+        unsafe { System.dealloc(ptr, layout) };
+    }
+}
+
+fn count_heap_op() {
+    if PROCESSING.try_with(Cell::get).unwrap_or(false) {
+        let _ = HEAP_OPS.try_with(|count| count.set(count.get() + 1));
+    }
+}
+
+fn context() -> ProcessContext<'static> {
+    ProcessContext {
+        start_frame: 0,
+        beat: 0.0,
+        bpm: 120.0,
+        beats_per_bar: 4.0,
+        sidechain: None,
+    }
+}
+
+fn processor(kind: u32, rate: u32) -> Effect {
+    Effect::prepare(&json!({"builtinKind":kind}), rate, 4096).unwrap()
+}
+
+// Exact binary fractions shared with the native oracle's synthetic input.
+fn signal(len: usize) -> Vec<[f32; 2]> {
+    (0..len)
+        .map(|i| {
+            [
+                ((i * 17 % 73) as f32 - 36.0) / 128.0,
+                ((i * 13 % 51) as f32 - 25.0) / 128.0,
+            ]
+        })
+        .collect()
+}
+
+fn render(effect: &mut Effect, frames: &mut [[f32; 2]], block: usize, rate: u32) {
+    HEAP_OPS.set(0);
+    PROCESSING.set(true);
+    for (index, chunk) in frames.chunks_mut(block).enumerate() {
+        let start_frame = (index * block) as u64;
+        effect.process(
+            chunk,
+            ProcessContext {
+                start_frame,
+                beat: 2.0 * start_frame as f64 / f64::from(rate),
+                ..context()
+            },
+        );
+    }
+    PROCESSING.set(false);
+    assert_eq!(HEAP_OPS.get(), 0);
+}
+
+fn compare(a: &[[f32; 2]], b: &[[f32; 2]], tolerance: f32) {
+    assert_eq!(a.len(), b.len());
+    let error = a
+        .iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(a.iter().flatten().all(|v| v.is_finite()));
+    assert!(b.iter().flatten().all(|v| v.is_finite()));
+    assert!(
+        error <= tolerance,
+        "peak sample error {error}, tolerance {tolerance}"
+    );
+}
+
+#[test]
+fn lens_is_transparent_with_legacy_settings_and_key() {
+    let mut effect = Effect::prepare(
+        &json!({"builtinKind":22,"params":[1.0,0.0,0.5]}),
+        48_000,
+        64,
+    )
+    .unwrap();
+    assert_eq!(effect.parameter_index("Graph"), Some(0));
+    assert_eq!(effect.parameter_index("View"), Some(42));
+    let original = signal(64);
+    let mut audio = original.clone();
+    effect.set_parameter(42, 2.0);
+    effect.process(
+        &mut audio,
+        ProcessContext {
+            sidechain: Some(Sidechain {
+                frames: &original,
+                gain_db: 7.0,
+                mix: 1.0,
+            }),
+            ..context()
+        },
+    );
+    assert_eq!(audio, original);
+    assert_eq!(effect.latency_frames(), 0);
+}
+
+#[test]
+fn strata_plays_native_layers_and_records_overdub_without_heap_ops() {
+    let mut state = Vec::new();
+    for word in [1_i32, 48_000, 4, 1, 1, 0, 0, 0] {
+        state.extend_from_slice(&word.to_le_bytes());
+    }
+    let saved = [[0.0_f32, 0.0], [0.25, -0.25], [0.5, -0.5], [0.75, -0.75]];
+    for value in saved.into_iter().flatten() {
+        state.extend_from_slice(&value.to_le_bytes());
+    }
+    let effect =
+        |state| Effect::prepare_with_state(&json!({"builtinKind":15}), Some(state), 48_000, 64);
+    assert!(effect(&state[..state.len() - 1]).is_err());
+    let mut effect = effect(&state).unwrap();
+    let mut audio = [[0.0; 2]; 4];
+    render(&mut effect, &mut audio, 2, 48_000);
+    assert_eq!(audio, [[0.0; 2]; 4]);
+    assert!(effect.device_action(2, 0, 0.0));
+    render(&mut effect, &mut audio, 3, 48_000);
+    assert_eq!(audio, saved);
+    effect.set_parameter(3, 0.0);
+    assert!(effect.device_action(1, 0, 0.0));
+    let mut overdub = [[0.0625; 2]; 4];
+    render(&mut effect, &mut overdub, 2, 48_000);
+    assert_eq!(
+        overdub,
+        saved.map(|frame| frame.map(|sample| sample + 0.0625))
+    );
+    let mut looped = [[0.0; 2]; 4];
+    render(&mut effect, &mut looped, 2, 48_000);
+    assert_eq!(looped, overdub);
+    let blob = effect.save_state().unwrap();
+    let mut restored =
+        Effect::prepare_with_state(&json!({"builtinKind":15}), Some(&blob), 48_000, 64).unwrap();
+    assert_eq!(restored.save_state().unwrap(), blob);
+    assert!(restored.device_action(2, 0, 0.0));
+    let mut restored_audio = [[0.0; 2]; 4];
+    render(&mut restored, &mut restored_audio, 3, 48_000);
+    assert_eq!(restored_audio, overdub);
+    effect.reset();
+    render(&mut effect, &mut looped, 4, 48_000);
+    assert_eq!(looped, overdub);
+}
+
+#[test]
+fn prism_declares_and_applies_lookahead() {
+    for rate in [8_000, 48_000, 192_000] {
+        let mut effect = processor(21, rate);
+        effect.set_parameter(0, 0.0); // disable dynamics
+        effect.set_parameter(2, 1.0); // full-range band
+        effect.set_parameter(6, 1.0);
+        let latency = effect.latency_frames();
+        assert_eq!(latency, rate as usize / 100);
+        let mut audio = vec![[0.0; 2]; latency + 1];
+        audio[0] = [0.25, -0.5];
+        render(&mut effect, &mut audio, 17, rate);
+        assert!(audio[..latency].iter().all(|x| *x == [0.0; 2]));
+        assert_eq!(audio[latency], [0.25, -0.5]);
+    }
+}
+
+#[test]
+fn prism_and_vocoder_keep_state_across_uneven_blocks() {
+    for kind in [21, 26] {
+        for rate in [8_000, 48_000, 192_000] {
+            let mut effect = processor(kind, rate);
+            let input = signal(4_096);
+            let mut a = input.clone();
+            let mut b = input.clone();
+            render(&mut effect, &mut a, 128, rate);
+            effect.reset();
+            render(&mut effect, &mut b, 199, rate);
+            compare(&a, &b, 1.0e-6);
+            assert_ne!(a, input);
+        }
+    }
+}
+
+#[test]
+fn vocoder_track_carrier_without_a_source_is_transparent() {
+    let mut effect = processor(26, 48_000);
+    effect.set_parameter(8, 1.0);
+    let original = signal(256);
+    let mut a = original.clone();
+    render(&mut effect, &mut a, 71, 48_000);
+    assert_eq!(a, original);
+    let mut b = original.clone();
+    effect.reset();
+    effect.process(
+        &mut b,
+        ProcessContext {
+            sidechain: Some(Sidechain {
+                frames: &original,
+                gain_db: -3.0,
+                mix: 1.0,
+            }),
+            ..context()
+        },
+    );
+    assert_ne!(b, original);
+    assert!(b.iter().flatten().all(|value| value.is_finite()));
+}
+
+#[test]
+#[ignore = "requires synthetic PCM captured by the pinned Nota native oracle"]
+fn matches_pinned_native_waveforms() {
+    let reference = std::path::PathBuf::from(std::env::var_os("NDMS_SPECTRAL_NATIVE_PCM").unwrap());
+    for (kind, label, tolerance) in [
+        (15, "strata", 0.0),
+        (21, "prism", 2.0e-5),
+        (22, "lens", 0.0),
+        (26, "vocoder", 1.0e-6),
+        (30, "shifter-0", 2.0e-4),
+        (30, "shifter-1", 1.0e-5),
+        (30, "shifter-2", 1.0e-5),
+        (30, "shifter-3", 1.0e-5),
+        (29, "fusion-0", 1.0e-6),
+        (29, "fusion-1", 1.0e-6),
+        (29, "fusion-2", 1.0e-6),
+        (29, "fusion-3", 1.0e-6),
+        (29, "fusion-4", 1.0e-6),
+        (29, "fusion-5", 1.0e-6),
+    ] {
+        let bytes = std::fs::read(reference.join(format!("{label}.pcm"))).unwrap();
+        let expected: Vec<[f32; 2]> = bytes
+            .chunks_exact(8)
+            .map(|bytes| {
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    f32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                ]
+            })
+            .collect();
+        let mut effect = if let Some(mode) = label.strip_prefix("fusion-") {
+            fusion(mode.parse::<usize>().unwrap())
+        } else {
+            processor(kind, 48_000)
+        };
+        if kind == 21 {
+            effect.set_parameter(6, 0.6);
+        }
+        for &(index, value) in shifter_params(label) {
+            effect.set_parameter(index, value);
+        }
+        if kind == 15 {
+            effect.set_parameter(3, 0.0);
+            assert!(effect.device_action(0, 0, 0.0));
+        }
+        let mut actual = signal(expected.len());
+        if kind == 15 {
+            render(&mut effect, &mut actual[..1_024], 128, 48_000);
+            assert!(effect.device_action(2, 0, 0.0));
+            render(&mut effect, &mut actual[1_024..], 128, 48_000);
+        } else if kind == 29 {
+            render_fusion(&mut effect, &mut actual, 128);
+        } else {
+            render(&mut effect, &mut actual, 128, 48_000);
+        }
+        eprintln!("native case {label}");
+        compare(&actual, &expected, tolerance);
+    }
+}
+
+fn shifter_params(case: &str) -> &'static [(u32, f32)] {
+    match case {
+        "shifter-0" => &[(1, 0.75), (6, 0.1)],
+        "shifter-1" => &[(0, 0.5), (3, 0.65)],
+        "shifter-2" => &[(0, 1.0), (3, 0.65), (30, 1.0)],
+        "shifter-3" => &[
+            (0, 1.0),
+            (3, 0.65),
+            (7, 1.0),
+            (9, 0.1),
+            (12, 0.45),
+            (18, 0.4),
+            (14, 1.0),
+            (25, 1.0),
+            (29, 0.25),
+        ],
+        _ => &[],
+    }
+}
+
+#[test]
+fn shifter_pitch_frequency_ring_and_feedback_delay_reset_and_keep_block_state() {
+    for case in ["shifter-0", "shifter-1", "shifter-2", "shifter-3"] {
+        let mut effect = processor(30, 48000);
+        for &(index, value) in shifter_params(case) {
+            effect.set_parameter(index, value);
+        }
+        assert!(!effect.supports_parameter(33));
+        assert_eq!(effect.latency_frames(), 0);
+        let input = signal(4_096);
+        let mut a = input.clone();
+        let mut b = input.clone();
+        render(&mut effect, &mut a, 128, 48000);
+        effect.reset();
+        render(&mut effect, &mut b, 161, 48000);
+        compare(&a, &b, 1.0e-6);
+        assert_ne!(a, input);
+    }
+}
+
+fn fusion(mode: usize) -> Effect {
+    let p = [
+        0.5,
+        0.5,
+        0.64,
+        0.35,
+        (mode % 2 + 4) as f32 / 14.0,
+        (mode / 2) as f32 / 2.0,
+        0.65,
+        0.5,
+        0.5,
+        0.35,
+        0.45,
+        0.6,
+        1.0,
+        0.0,
+        0.45,
+        0.9,
+        0.7,
+        1.0,
+        0.75,
+        1.0,
+        5.0 / 6.0,
+        0.0,
+        0.0,
+        0.3,
+        0.7,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.6,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        0.5,
+        1.0,
+        0.0,
+    ];
+    Effect::prepare(
+        &json!({"builtinKind":29,"params":p.as_slice()}),
+        48_000,
+        4_096,
+    )
+    .unwrap()
+}
+
+fn render_fusion(effect: &mut Effect, frames: &mut [[f32; 2]], block: usize) {
+    let key: Vec<_> = (0..frames.len())
+        .map(|i| {
+            [
+                ((i * 15 % 61) as f32 - 30.0) / 128.0,
+                ((i * 9 % 47) as f32 - 23.0) / 128.0,
+            ]
+        })
+        .collect();
+    HEAP_OPS.set(0);
+    PROCESSING.set(true);
+    for (chunk, key) in frames.chunks_mut(block).zip(key.chunks(block)) {
+        effect.process(
+            chunk,
+            ProcessContext {
+                sidechain: Some(Sidechain {
+                    frames: key,
+                    gain_db: -3.0,
+                    mix: 1.0,
+                }),
+                ..context()
+            },
+        );
+    }
+    PROCESSING.set(false);
+    assert_eq!(HEAP_OPS.get(), 0);
+}
+
+#[test]
+fn fusion_shape_modes_are_zero_latency_and_reset_without_dropping_aux() {
+    assert!(Effect::prepare(&json!({"builtinKind":29}), 48_000, 128).is_err());
+    for mode in 0..6 {
+        let mut effect = fusion(mode);
+        assert_eq!(effect.latency_frames(), 0);
+        assert!(!effect.supports_parameter(4));
+        assert!(!effect.supports_parameter(5));
+        let input = signal(1_024);
+        let mut a = input.clone();
+        let mut b = input.clone();
+        render_fusion(&mut effect, &mut a, 128);
+        effect.reset();
+        render_fusion(&mut effect, &mut b, 173);
+        compare(&a, &b, 0.0);
+        assert_ne!(a, input);
+        effect.reset();
+        let mut b = input.clone();
+        render(&mut effect, &mut b, 64, 48_000);
+        assert_eq!(b, input);
+    }
+}

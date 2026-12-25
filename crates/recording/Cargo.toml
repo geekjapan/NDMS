@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-recording"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+ndms-media = { path = "../media" }
+ndms-midi = { path = "../midi" }
+ndms-project = { path = "../project" }
+ndms-session = { path = "../session" }
+ndms-storage = { path = "../storage" }
+ndms-transport = { path = "../transport" }
+rtrb = "0.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// MidiNoteLength.cpp at Nota ea4778c2.
+
+use crate::{Block, Note, Output, Settings};
+
+const MAX_PENDING: usize = 128;
+const MAX_HELD: usize = 64;
+const MIN_LENGTH: f64 = 1.0 / 256.0;
+const DIVISIONS: [f64; 8] = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 0.75, 2.0 / 3.0];
+
+#[derive(Clone, Copy)]
+struct Held {
+    note: Note,
+    beat: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Sound {
+    note: Note,
+    off: Option<f64>,
+}
+
+pub(crate) struct Length {
+    held: Vec<Held>,
+    sounding: Vec<Sound>,
+    rng: u32,
+}
+
+impl Default for Length {
+    fn default() -> Self {
+        Self {
+            held: Vec::with_capacity(MAX_HELD),
+            sounding: Vec::with_capacity(MAX_PENDING),
+            rng: 0x9e3779b9,
+        }
+    }
+}
+
+impl Length {
+    pub(crate) fn reset(&mut self) {
+        self.held.clear();
+        self.sounding.clear();
+    }
+
+    pub(crate) fn time_jump(&mut self, delta: f64) {
+        for held in &mut self.held {
+            held.beat += delta;
+        }
+        for sounding in &mut self.sounding {
+            if let Some(beat) = &mut sounding.off {
+                *beat += delta;
+            }
+        }
+    }
+
+    pub(crate) fn process(
+        &mut self,
+        settings: &Settings,
+        block: Block,
+        input: impl Iterator<Item = Note>,
+        out: &mut Output<'_>,
+    ) {
+        if settings.bypassed {
+            for sound in self.sounding.drain(..) {
+                out.push(sound.note.off(0, 0.0));
+            }
+            self.held.clear();
+            for note in input {
+                out.push(note);
+            }
+            return;
+        }
+        let p = &settings.params;
+        let mode = (p[2].round() as i32).clamp(0, 2);
+        let on_release = p[5] >= 0.5;
+        let legato = p[9] >= 0.5;
+        let clip = p[10] >= 0.5;
+
+        for note in input {
+            let beat = block.beat_at(note.offset);
+            self.flush(beat, false, block, out);
+            let previous = self.held.iter().position(|held| note.key(held.note));
+            if note.on {
+                let held = Held { note, beat };
+                if let Some(i) = previous {
+                    self.held[i] = held;
+                } else if self.held.len() < MAX_HELD {
+                    self.held.push(held);
+                } else {
+                    *out.overflowed = true;
+                }
+                if on_release {
+                    continue;
+                }
+                let off = if legato {
+                    Some(bar_end(beat).max(beat + MIN_LENGTH))
+                } else if mode != 2 || note.duration > 0.0 {
+                    let len = self.length(p, note, f64::from(note.duration), mode, block);
+                    Some(end(beat, len, clip))
+                } else {
+                    None
+                };
+                self.start(Sound { note, off }, beat, legato, block, out);
+            } else {
+                let held = previous.map(|i| self.held.swap_remove(i));
+                let start = held.map_or(beat, |held| held.beat);
+                let held_length = (beat - start).max(0.0);
+                if on_release {
+                    let saved = held.map_or(
+                        Note {
+                            velocity: 0.8,
+                            ..note
+                        },
+                        |held| held.note,
+                    );
+                    let on = Note {
+                        offset: note.offset,
+                        on: true,
+                        ..saved
+                    };
+                    let off = if legato {
+                        bar_end(beat).max(beat + MIN_LENGTH)
+                    } else {
+                        end(beat, self.length(p, on, held_length, mode, block), clip)
+                    };
+                    self.start(
+                        Sound {
+                            note: on,
+                            off: Some(off),
+                        },
+                        beat,
+                        legato,
+                        block,
+                        out,
+                    );
+                } else if mode == 2
+                    && !legato
+                    && let Some(held) = held
+                    && let Some(index) = self
+                        .sounding
+                        .iter()
+                        .position(|s| s.note.key(note) && s.off.is_none())
+                {
+                    let off = end(
+                        start,
+                        self.length(p, held.note, held_length, 2, block),
+                        clip,
+                    );
+                    self.sounding[index].off = Some(off.max(beat));
+                }
+            }
+            self.flush(beat, true, block, out);
+        }
+        self.flush(block.beat_at(block.frames), false, block, out);
+    }
+
+    fn flush(&mut self, beat: f64, inclusive: bool, block: Block, out: &mut Output<'_>) {
+        let mut index = 0;
+        while index < self.sounding.len() {
+            if let Some(off) = self.sounding[index].off
+                && (off < beat || (inclusive && off == beat))
+            {
+                let sound = self.sounding.swap_remove(index);
+                out.push(sound.note.off(block.offset(off), 0.0));
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn start(&mut self, sound: Sound, beat: f64, legato: bool, block: Block, out: &mut Output<'_>) {
+        let mut index = 0;
+        while index < self.sounding.len() {
+            let old = self.sounding[index];
+            if old.off.is_some() && (legato || old.note.key(sound.note)) {
+                self.sounding.swap_remove(index);
+                out.push(old.note.off(block.offset(beat), 0.0));
+            } else {
+                index += 1;
+            }
+        }
+        if self.sounding.len() == MAX_PENDING {
+            *out.overflowed = true;
+        } else if out.push(Note {
+            duration: 0.0,
+            ..sound.note
+        }) {
+            self.sounding.push(sound);
+        }
+    }
+
+    fn length(&mut self, p: &[f32], note: Note, held: f64, mode: i32, block: Block) -> f64 {
+        let mut len = match mode {
+            2 => held * (f64::from(p[4].clamp(1.0, 200.0)) / 100.0),
+            1 => f64::from(p[3].clamp(1.0, 2000.0)) / 1000.0 * block.sample_rate / block.spb,
+            _ => {
+                DIVISIONS[(p[11].round() as i32).clamp(0, 7) as usize]
+                    * f64::from(p[1].clamp(0.05, 2.0))
+            }
+        };
+        let velocity = f64::from(note.velocity) * 127.0;
+        len *= (1.0 + f64::from(p[6].clamp(-1.0, 1.0)) * (velocity - 64.0) / 64.0).max(0.05);
+        len *= (1.0 - f64::from(p[7].clamp(-1.0, 1.0)) * (f64::from(note.pitch) - 60.0) / 24.0)
+            .max(0.05);
+        let random = p[8].clamp(0.0, 1.0);
+        if random > 0.0 {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 17;
+            self.rng ^= self.rng << 5;
+            let unit = f64::from(self.rng & 0xffffff) / 16777216.0;
+            len *= 1.0 + f64::from(random) * (unit * 2.0 - 1.0);
+        }
+        len.max(MIN_LENGTH)
+    }
+}
+
+pub(crate) fn tail_beats(p: &[f32], max_note: f64, sample_rate: f64, spb: f64) -> (f64, f64) {
+    let mode = (p[2].round() as i32).clamp(0, 2);
+    let clipping = p[10] >= 0.5;
+    let on_release = p[5] >= 0.5;
+    if p[9] >= 0.5 {
+        return (4.0, 4.0);
+    }
+    let velocity = f64::from(p[6].clamp(-1.0, 1.0));
+    let velocity_factor = (1.0 - velocity).max(1.0 + velocity * 63.0 / 64.0);
+    let pitch = f64::from(p[7].clamp(-1.0, 1.0));
+    let pitch_factor = (1.0 + pitch * 60.0 / 24.0).max(1.0 - pitch * 67.0 / 24.0);
+    let factor = velocity_factor * pitch_factor * (1.0 + f64::from(p[8].clamp(0.0, 1.0)));
+    let gate_ratio = f64::from(p[4].clamp(1.0, 200.0)) / 100.0 * factor;
+    let mut duration = match mode {
+        2 => max_note * gate_ratio,
+        1 => f64::from(p[3].clamp(1.0, 2000.0)) / 1000.0 * sample_rate / spb * factor,
+        _ => {
+            DIVISIONS[(p[11].round() as i32).clamp(0, 7) as usize]
+                * f64::from(p[1].clamp(0.05, 2.0))
+                * factor
+        }
+    };
+    if clipping {
+        duration = duration.min(4.0);
+    }
+    duration = duration.max(MIN_LENGTH);
+    let tail = if mode == 2 && !on_release {
+        (max_note * (gate_ratio - 1.0)).clamp(MIN_LENGTH, duration)
+    } else {
+        duration
+    };
+    (tail, duration)
+}
+
+fn bar_end(beat: f64) -> f64 {
+    ((beat / 4.0 + 1e-9).floor() + 1.0) * 4.0
+}
+
+fn end(start: f64, length: f64, clip: bool) -> f64 {
+    let off = start + length;
+    (if clip { off.min(bar_end(start)) } else { off }).max(start + MIN_LENGTH)
+}

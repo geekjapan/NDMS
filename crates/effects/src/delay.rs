@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota's Delay at ea4778c2d0b1048340542d955fdaec28642636e7.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+mod chamber;
+mod reverb;
+
+use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+
+#[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
+const DEFAULTS: [f32; 25] = [
+    1.0,
+    0.35,
+    0.35,
+    2.0 / 7.0,
+    2.0 / 7.0,
+    0.0,
+    0.38,
+    0.0,
+    0.0,
+    0.3,
+    0.15,
+    0.0,
+    0.3,
+    0.5,
+    0.70711,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    1.0,
+    0.5,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+];
+const NAMES: [&str; 25] = [
+    "Sync",
+    "Time L",
+    "Time R",
+    "Div L",
+    "Div R",
+    "Link L/R",
+    "Feedback",
+    "Spread",
+    "Ping-Pong",
+    "Wow Rate",
+    "Wow Depth",
+    "Freeze",
+    "Dry/Wet",
+    "Output",
+    "Dry Level",
+    "Diffuse",
+    "Low Cut",
+    "High Cut",
+    "Tape Mode",
+    "Fade on Change",
+    "Width",
+    "Bass Mono",
+    "Wet Only",
+    "Latency Comp",
+    "View",
+];
+const DIVISIONS: [f64; 8] = [0.25, 1.0 / 3.0, 0.5, 0.75, 2.0 / 3.0, 1.0, 1.5, 2.0];
+
+pub(crate) fn prepare(
+    id: &str,
+    state: &DeviceState<'_>,
+    spec: PrepareSpec,
+) -> Result<Box<dyn Processor>, EffectError> {
+    match id {
+        "delay" => Ok(Box::new(Delay::new(state, spec)?)),
+        "reverb" => reverb::prepare(state, spec),
+        "chamber" => chamber::prepare(state, spec),
+        _ => Err(EffectError::Unsupported(id.into())),
+    }
+}
+
+struct Ring {
+    data: Vec<f32>,
+    write: usize,
+}
+
+impl Ring {
+    fn new(size: usize) -> Self {
+        Self {
+            data: vec![0.0; size],
+            write: 0,
+        }
+    }
+
+    fn power_of_two(max_delay: usize) -> Self {
+        Self::new((max_delay + 9).next_power_of_two().max(16))
+    }
+
+    fn clear(&mut self) {
+        self.data.fill(0.0);
+        self.write = 0;
+    }
+
+    fn push(&mut self, value: f32) {
+        self.data[self.write] = value;
+        self.write += 1;
+        if self.write == self.data.len() {
+            self.write = 0;
+        }
+    }
+
+    fn tap(&self, offset: isize) -> f32 {
+        self.data[self.write.wrapping_sub(1).wrapping_add_signed(-offset) & (self.data.len() - 1)]
+    }
+
+    fn linear(&self, delay: f32) -> f32 {
+        let index = delay as isize;
+        let fraction = delay - index as f32;
+        let a = self.tap(index);
+        fraction.mul_add(self.tap(index + 1) - a, a)
+    }
+
+    fn read(&self, delay: f64) -> f32 {
+        let size = self.data.len();
+        let delay = delay.clamp(0.0, size as f64 - 2.0);
+        let mut position = self.write as f64 - delay;
+        if position < 0.0 {
+            position += size as f64;
+        }
+        let i = position as usize;
+        let fraction = (position - i as f64) as f32;
+        let a = self.data[if i < size { i } else { 0 }];
+        let b = self.data[if i + 1 < size { i + 1 } else { (i + 1) - size }];
+        fraction.mul_add(b - a, a)
+    }
+
+    fn diffuse(&mut self, input: f32, gain: f32) -> f32 {
+        let delayed = self.data[self.write];
+        let value = finite(gain.mul_add(delayed, input));
+        self.push(value);
+        (-gain).mul_add(value, delayed)
+    }
+}
+
+#[derive(Default)]
+struct Sleep {
+    quiet: u64,
+    peak: f32,
+    idle: bool,
+}
+
+impl Sleep {
+    fn observe(&mut self, silent: bool, output: f32, feed: f32, frames: usize, flight: u64) {
+        self.peak = if feed > self.peak {
+            feed
+        } else {
+            self.peak * 0.90
+        };
+        if silent && output <= 1.0e-5 && self.peak <= 1.0e-5 {
+            self.quiet = self.quiet.saturating_add(frames as u64);
+            self.idle = self.quiet > flight + 16_384;
+        } else {
+            self.quiet = 0;
+            self.idle = false;
+        }
+    }
+}
+
+fn silent(frames: &[Frame]) -> bool {
+    frames.iter().flatten().all(|value| value.abs() <= 1.0e-5)
+}
+
+fn index(names: &[&str], key: &str) -> Option<u32> {
+    names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(key))
+        .map(|i| i as u32)
+}
+
+fn normalized<const N: usize>(
+    state: &DeviceState<'_>,
+    defaults: [f32; N],
+) -> Result<[f32; N], EffectError> {
+    let values = state.parameters(defaults)?;
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(EffectError::Invalid(
+            "non-finite time effect parameter".into(),
+        ));
+    }
+    Ok(values.map(|value| value.clamp(0.0, 1.0)))
+}
+
+fn finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+fn exp_map(value: f32, low: f64, high: f64) -> f64 {
+    low * (high / low).powf(f64::from(value))
+}
+
+fn one_pole(hz: f64, rate: f64) -> f32 {
+    (1.0 - (-std::f64::consts::TAU * hz.min(rate * 0.45).max(5.0) / rate).exp()) as f32
+}
+
+fn sin_phase(phase: f32) -> f32 {
+    let phase = phase - phase.floor() - 0.5;
+    let square = phase * phase;
+    -phase
+        * square.mul_add(
+            square.mul_add((-57.13348_f32).mul_add(square, 78.33317), -41.13684),
+            6.279744,
+        )
+}
+
+fn tanh_precise(x: f32) -> f32 {
+    if x.abs() >= 4.2 {
+        return x.signum();
+    }
+    let square = x * x;
+    let numerator = x * square.mul_add(square.mul_add(square + 378.0, 17_325.0), 135_135.0);
+    let denominator = square.mul_add(
+        square.mul_add(28.0_f32.mul_add(square, 3150.0), 62_370.0),
+        135_135.0,
+    );
+    numerator / denominator
+}
+
+fn loop_count(feedback: f64) -> f64 {
+    if feedback == 0.0 {
+        1.0
+    } else {
+        1.0 + (1.0e-6_f64.ln() / feedback.ln()).ceil()
+    }
+}
+
+struct Delay {
+    params: [f32; 25],
+    rate: f64,
+    spb: f64,
+    phase: f64,
+    current: [f64; 2],
+    previous: [f64; 2],
+    fade_frames: usize,
+    fade_position: usize,
+    lines: [Ring; 2],
+    diffusion: [[Ring; 2]; 2],
+    hp: Frame,
+    lp: Frame,
+    tape: Frame,
+    mono: f32,
+    sleep: Sleep,
+}
+
+impl Delay {
+    fn new(state: &DeviceState<'_>, spec: PrepareSpec) -> Result<Self, EffectError> {
+        state.reject_bytes()?;
+        let params = normalized(state, DEFAULTS)?;
+        let rate = f64::from(spec.sample_rate);
+        let need = (rate * 2.0) as usize + (rate * 0.12) as usize + 4;
+        let fade_frames = ((rate * 0.030) as usize).max(64);
+        Ok(Self {
+            params,
+            rate,
+            spb: 0.0,
+            phase: 0.0,
+            current: [0.0; 2],
+            previous: [0.0; 2],
+            fade_frames,
+            fade_position: fade_frames,
+            lines: std::array::from_fn(|_| Ring::power_of_two(need)),
+            diffusion: [[0.00201, 0.00343], [0.00229, 0.00387]]
+                .map(|pair| pair.map(|seconds| Ring::new(((rate * seconds) as usize).max(1)))),
+            hp: [0.0; 2],
+            lp: [0.0; 2],
+            tape: [0.0; 2],
+            mono: 0.0,
+            sleep: Sleep::default(),
+        })
+    }
+
+    fn clear_loop(&mut self) {
+        self.lines.iter_mut().for_each(Ring::clear);
+        for ring in self.diffusion.iter_mut().flatten() {
+            ring.data.fill(0.0);
+        }
+        self.hp = [0.0; 2];
+        self.lp = [0.0; 2];
+        self.tape = [0.0; 2];
+        self.mono = 0.0;
+        self.sleep = Sleep::default();
+    }
+
+    fn diffusion_delay(&self) -> usize {
+        self.diffusion[0].iter().map(|ring| ring.data.len()).sum()
+    }
+
+    fn target(&self, spb: f64) -> [f64; 2] {
+        let samples = |channel: usize| {
+            if self.params[0] >= 0.5 && spb > 0.0 {
+                DIVISIONS[(self.params[3 + channel] * 7.0).round() as usize] * spb
+            } else {
+                (f64::from(self.params[1 + channel]) * 2000.0).max(1.0) * 0.001 * self.rate
+            }
+        };
+        let left = samples(0);
+        let right = if self.params[5] >= 0.5 {
+            left
+        } else {
+            samples(1)
+        };
+        let comp = if self.params[23] >= 0.5 {
+            self.diffusion_delay() as f64
+        } else {
+            0.0
+        };
+        [
+            left,
+            right + f64::from(self.params[7] * 50.0) * 0.001 * self.rate,
+        ]
+        .map(|delay| (delay - comp).clamp(1.0, self.lines[0].data.len() as f64 - 3.0))
+    }
+}
+
+impl Processor for Delay {
+    fn parameter_count(&self) -> u32 {
+        DEFAULTS.len() as u32
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        index(&NAMES, key)
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        if let Some(parameter) = self
+            .params
+            .get_mut(index as usize)
+            .filter(|_| value.is_finite())
+        {
+            *parameter = value.clamp(0.0, 1.0);
+            self.sleep = Sleep::default();
+        }
+    }
+
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        match id {
+            0 => self.clear_loop(),
+            1 => {
+                let spb = self.spb;
+                self.reset();
+                self.spb = spb;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn reset(&mut self) {
+        self.clear_loop();
+        for ring in self.diffusion.iter_mut().flatten() {
+            ring.write = 0;
+        }
+        self.phase = 0.0;
+        self.current = [0.0; 2];
+        self.previous = [0.0; 2];
+        self.fade_position = self.fade_frames;
+        self.spb = 0.0;
+    }
+
+    fn tail_frames(&self) -> u64 {
+        if self.params[11] >= 0.5 {
+            return u64::MAX;
+        }
+        let capacity = self.lines[0].data.len() as f64;
+        let delay = if self.params[0] >= 0.5 {
+            capacity
+        } else {
+            let target = self.target(0.0);
+            target
+                .into_iter()
+                .chain(self.current)
+                .chain(self.previous)
+                .fold(1.0_f64, f64::max)
+        };
+        let diffusion = self
+            .diffusion
+            .iter()
+            .flatten()
+            .map(|ring| ring.data.len())
+            .max()
+            .unwrap_or(1) as f64;
+        let diffusion_tail = diffusion * 2.0 * loop_count(0.62 * f64::from(self.params[15]));
+        let filter_tail = self.rate * 0.15;
+        ((delay + diffusion_tail + filter_tail) * loop_count(f64::from(self.params[6].min(0.98))))
+            .ceil() as u64
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        if context.bpm.is_finite() && context.bpm > 0.0 {
+            self.spb = self.rate * 60.0 / context.bpm;
+        }
+        let p = self.params;
+        let ping = p[8] >= 0.5;
+        let freeze = p[11] >= 0.5;
+        let tape = p[18] >= 0.5;
+        let fade = p[19] >= 0.5;
+        let wet_only = p[22] >= 0.5;
+        let feedback = if freeze { 1.0 } else { p[6].min(0.98) };
+        let mix = if wet_only { 1.0 } else { p[12] };
+        let dry = (1.0 - mix) * (2.0 * p[14] * p[14]);
+        let output = p[13] * 2.0;
+        let width = p[20] * 2.0;
+        let target = self.target(self.spb);
+        if self.current[0] == 0.0 {
+            self.current = target;
+            self.previous = target;
+        }
+        if fade {
+            if self.fade_position == self.fade_frames
+                && self
+                    .current
+                    .iter()
+                    .zip(target)
+                    .any(|(current, target)| (target - current).abs() > 0.5)
+            {
+                self.previous = self.current;
+                self.current = target;
+                self.fade_position = 0;
+            }
+        } else {
+            self.fade_position = self.fade_frames;
+        }
+
+        let phase_inc = exp_map(p[9], 0.05, 8.0) / self.rate;
+        let wow_depth = p[10] * if tape { 12.0 } else { 6.0 } * (self.rate / 44100.0) as f32;
+        let in_silent = silent(frames);
+        if in_silent && !freeze && self.sleep.idle {
+            self.phase = (self.phase + phase_inc * frames.len() as f64).fract();
+            return;
+        }
+
+        let hp = one_pole(exp_map(p[16], 20.0, 2000.0), self.rate);
+        let lp = one_pole(exp_map(p[17], 200.0, 20_000.0), self.rate);
+        let tape_coefficient = one_pole(8000.0, self.rate);
+        let drive = 1.0 + 2.0 * p[6];
+        let inverse_drive = tanh_precise(drive).recip();
+        let diffusion_gain = (0.62 * f64::from(p[15])) as f32;
+        let mono_coefficient = one_pole(exp_map(p[21], 30.0, 500.0), self.rate);
+        let mut output_peak = 0.0_f32;
+        let mut feed_peak = 0.0_f32;
+
+        for frame in frames.iter_mut() {
+            if fade {
+                self.fade_position = (self.fade_position + 1).min(self.fade_frames);
+            } else {
+                for (tap, target) in self.current.iter_mut().zip(target) {
+                    *tap += (target - *tap).clamp(-0.06, 0.06);
+                }
+            }
+            let wobble = f64::from(sin_phase(self.phase as f32) * wow_depth);
+            self.phase += phase_inc;
+            if self.phase >= 1.0 {
+                self.phase -= 1.0;
+            }
+            let modulation = [wobble, -wobble];
+            let taps: Frame = std::array::from_fn(|channel| {
+                let read = |delay| {
+                    self.lines[channel].linear(
+                        ((delay + modulation[channel]) as f32 - 1.0)
+                            .clamp(0.0, (self.lines[channel].data.len() - 1) as f32),
+                    )
+                };
+                let current = read(self.current[channel]);
+                if self.fade_position == self.fade_frames {
+                    current
+                } else {
+                    let blend = self.fade_position as f32 / self.fade_frames as f32;
+                    (1.0 - blend).mul_add(read(self.previous[channel]), current * blend)
+                }
+            });
+            let input = frame.map(finite);
+            let feedback_taps = if ping { [taps[1], taps[0]] } else { taps };
+            for channel in 0..2 {
+                let mut feed = if freeze {
+                    feedback_taps[channel]
+                } else {
+                    feedback_taps[channel].mul_add(feedback, input[channel])
+                };
+                if !freeze {
+                    if p[16] > 0.001 {
+                        self.hp[channel] = hp.mul_add(feed - self.hp[channel], self.hp[channel]);
+                        feed -= self.hp[channel];
+                    }
+                    if p[17] < 0.999 {
+                        self.lp[channel] = lp.mul_add(feed - self.lp[channel], self.lp[channel]);
+                        feed = self.lp[channel];
+                    }
+                    if tape {
+                        self.tape[channel] =
+                            tape_coefficient.mul_add(feed - self.tape[channel], self.tape[channel]);
+                        feed = tanh_precise(self.tape[channel] * drive) * inverse_drive;
+                    }
+                }
+                for diffuser in &mut self.diffusion[channel] {
+                    feed = diffuser.diffuse(feed, diffusion_gain);
+                }
+                feed = finite(feed);
+                feed_peak = feed_peak.max(feed.abs());
+                self.lines[channel].push(feed);
+            }
+            let wet = if width != 1.0 || p[21] > 0.001 {
+                let mid = (taps[0] + taps[1]) * 0.5;
+                let mut side = (taps[0] - taps[1]) * 0.5 * width;
+                if p[21] > 0.001 {
+                    self.mono = mono_coefficient.mul_add(side - self.mono, self.mono);
+                    side -= self.mono;
+                }
+                [mid + side, mid - side]
+            } else {
+                taps
+            };
+            for channel in 0..2 {
+                frame[channel] = finite(dry.mul_add(input[channel], mix * wet[channel]) * output);
+                output_peak = output_peak.max(frame[channel].abs());
+            }
+        }
+        let flight =
+            self.current[0].max(self.current[1]).ceil() as u64 + self.diffusion_delay() as u64;
+        self.sleep.observe(
+            in_silent && !freeze,
+            output_peak,
+            feed_peak,
+            frames.len(),
+            flight,
+        );
+    }
+}

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-mixer"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+ndms-project = { path = "../project" }
+ndms-transport = { path = "../transport" }
+serde = "1"
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+ndms-media = { path = "../media" }

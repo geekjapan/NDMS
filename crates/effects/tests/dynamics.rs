@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_effects::{Effect, Frame, ProcessContext, Sidechain};
+use serde_json::{Value, json};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+struct AudioAllocator;
+
+thread_local! {
+    static HEAP_OPS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[global_allocator]
+static ALLOCATOR: AudioAllocator = AudioAllocator;
+
+fn count_heap_op() {
+    let _ = HEAP_OPS.try_with(|ops| {
+        if let Some(count) = ops.get() {
+            ops.set(Some(count + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for AudioAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_heap_op();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count_heap_op();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn context(start_frame: usize, key: Option<&[Frame]>) -> ProcessContext<'_> {
+    ProcessContext {
+        start_frame: start_frame as u64,
+        beat: start_frame as f64 / 24_000.0,
+        bpm: 120.0,
+        beats_per_bar: 4.0,
+        sidechain: key.map(|frames| Sidechain {
+            frames,
+            gain_db: 3.0,
+            mix: 0.4,
+        }),
+    }
+}
+
+fn render(effect: &mut Effect, audio: &mut [Frame], key: Option<&[Frame]>, block: usize) {
+    HEAP_OPS.set(Some(0));
+    for (i, chunk) in audio.chunks_mut(block).enumerate() {
+        let start = i * block;
+        effect.process(
+            chunk,
+            context(start, key.map(|key| &key[start..start + chunk.len()])),
+        );
+    }
+    let ops = HEAP_OPS.replace(None);
+    assert_eq!(ops, Some(0));
+}
+
+fn signal(length: usize) -> (Vec<Frame>, Vec<Frame>) {
+    let mut seed = 42u32;
+    (0..length)
+        .map(|i| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (seed >> 8) as f32 / 8_388_608.0 - 1.0;
+            let envelope = if i < 513 {
+                0.08
+            } else if i < 2048 {
+                0.7
+            } else {
+                0.23
+            };
+            let sine = (i as f64 * 0.136528380740038).sin() as f32;
+            let cosine = (i as f64 * 0.811578102177363).cos() as f32;
+            let l = envelope * (0.65 * sine + 0.2 * cosine + 0.15 * noise);
+            let r = envelope * (0.45 * sine - 0.4 * cosine - 0.15 * noise);
+            let external = (if i < 127 { 0.02 } else { 0.6 }) * sine;
+            ([l, r], [external, 0.75 * external])
+        })
+        .unzip()
+}
+
+fn dyneq(overrides: &[(usize, f32)]) -> Value {
+    let mut params = vec![0.0; 137];
+    let default_bands = [
+        (1.0, 0.0, 30.0, 0.71),
+        (1.0, 2.0, 120.0, 1.0),
+        (1.0, 2.0, 800.0, 0.90),
+        (1.0, 2.0, 3000.0, 1.50),
+        (0.0, 2.0, 4500.0, 1.0),
+        (0.0, 2.0, 6000.0, 1.20),
+        (1.0, 4.0, 10000.0, 0.71),
+        (1.0, 5.0, 20000.0, 0.71),
+    ];
+    for (slot, (on, shape, frequency, q)) in params.chunks_exact_mut(10).zip(default_bands) {
+        slot.copy_from_slice(&[on, shape, frequency, 0.0, q, 0.0, -24.0, -6.0, 10.0, 120.0]);
+    }
+    params[83] = 1.0;
+    params[117..125].fill(6.0);
+    for &(index, value) in overrides {
+        params[index] = value;
+    }
+    json!({"builtinKind":13,"params":params})
+}
+
+struct Scenario {
+    name: &'static str,
+    device: Value,
+    external: bool,
+    length: usize,
+    latency: usize,
+}
+
+fn scenarios() -> [Scenario; 10] {
+    [
+        (
+            "compressor-default",
+            json!({"builtinKind":1}),
+            false,
+            4096,
+            0,
+        ),
+        (
+            "compressor-key",
+            json!({"builtinKind":1,"params":[-18,3,0.2,120,0,6,100,3,2,0,0,48,1,80,4500]}),
+            true,
+            4096,
+            144,
+        ),
+        (
+            "ceiling-sample",
+            json!({"builtinKind":14,"params":[-1,9,120,1,2,3,35,0,0,100]}),
+            true,
+            4096,
+            144,
+        ),
+        (
+            "ceiling-true",
+            json!({"builtinKind":14,"params":[-1,9,120,0,0,0,100,1]}),
+            false,
+            4096,
+            16,
+        ),
+        ("dyneq-default", json!({"builtinKind":13}), false, 4096, 0),
+        (
+            "dyneq-dynamic",
+            dyneq(&[
+                (21, 2.0),
+                (22, 1043.0),
+                (23, 4.0),
+                (24, 2.0),
+                (25, 1.0),
+                (26, -36.0),
+                (27, -18.0),
+                (28, 1.0),
+                (29, 90.0),
+                (86, 1.0),
+                (103, 4.0),
+                (111, 1.0),
+                (119, 9.0),
+                (135, 1.0),
+            ]),
+            true,
+            4096,
+            144,
+        ),
+        (
+            "dyneq-natural",
+            dyneq(&[(13, 8.0), (16, -30.0), (134, 1.0)]),
+            false,
+            4096,
+            0,
+        ),
+        (
+            "dyneq-solo",
+            dyneq(&[(82, 2.0), (102, 2.0)]),
+            false,
+            4096,
+            0,
+        ),
+        (
+            "autogain-manual",
+            json!({"builtinKind":18,"params":[0.611,0.5,0,0.57,0,0.841,0.5,1,0.833,0.72]}),
+            false,
+            4096,
+            241,
+        ),
+        (
+            "autogain-auto",
+            json!({"builtinKind":18,"params":[0.611,0.5,1,0.5,0,0,0.5,0]}),
+            true,
+            96000,
+            0,
+        ),
+    ]
+    .map(|(name, device, external, length, latency)| Scenario {
+        name,
+        device,
+        external,
+        length,
+        latency,
+    })
+}
+
+// Captured via the fixed Nota revision's DeviceRegistry, 48 kHz with 128-frame blocks.
+// Rows follow scenarios(); columns are frames 767, 1389, 2029, and the final frame.
+const NATIVE_CHECKPOINTS: [[Frame; 4]; 10] = [
+    [
+        [-0.1579381, -0.6091484],
+        [0.1827263, 0.3610092],
+        [0.177331, -0.0134506],
+        [0.01849, -0.0677298],
+    ],
+    [
+        [-0.1053014, 0.0912966],
+        [0.0531094, 0.0089624],
+        [-0.0661923, 0.0491933],
+        [-0.0472057, -0.0075384],
+    ],
+    [
+        [-0.4682421, 0.3775589],
+        [0.2435236, 0.0416998],
+        [-0.2988546, 0.2243335],
+        [-0.221283, -0.0357666],
+    ],
+    [
+        [0.7833219, -0.0355096],
+        [-0.6874117, -0.0952415],
+        [-0.4428371, -0.7302796],
+        [-0.1283845, -0.2505567],
+    ],
+    [
+        [-0.1962063, -0.6185415],
+        [0.2905716, 0.5335152],
+        [0.3284762, -0.0320071],
+        [0.0284699, -0.0926744],
+    ],
+    [
+        [-0.323551, 0.2686157],
+        [0.1982031, -0.1002837],
+        [-0.2152878, 0.1918862],
+        [-0.1545196, 0.0620584],
+    ],
+    [
+        [-0.2044436, 0.131737],
+        [0.1064946, 0.1619509],
+        [-0.206629, 0.0927583],
+        [-0.1308332, -0.0844117],
+    ],
+    [
+        [0.0025264, -0.0025264],
+        [-0.0010637, 0.0010637],
+        [-0.0035682, 0.0035682],
+        [-0.0027358, 0.0027358],
+    ],
+    [
+        [0.44899, -0.1979242],
+        [-0.3556384, 0.0547184],
+        [-0.2771865, -0.7186319],
+        [-0.2829264, -0.4286159],
+    ],
+    [
+        [-0.1631174, -0.6291244],
+        [0.2754914, 0.5442834],
+        [0.3065747, -0.0232537],
+        [0.0208331, -0.2077606],
+    ],
+];
+
+#[test]
+fn fixed_native_scenarios_preserve_latency_and_reset() {
+    let oracle = std::env::var_os("NDMS_DYNAMICS_NATIVE_DIR");
+    for (scenario, expected) in scenarios().into_iter().zip(NATIVE_CHECKPOINTS) {
+        let mut effect = Effect::prepare(&scenario.device, 48_000, 128).unwrap();
+        let (input, key) = signal(scenario.length);
+        let key = scenario.external.then_some(key.as_slice());
+        let mut actual = input.clone();
+        assert_eq!(
+            effect.latency_frames(),
+            scenario.latency,
+            "{}",
+            scenario.name
+        );
+        render(&mut effect, &mut actual, key, 128);
+        assert!(
+            actual.iter().flatten().all(|v| v.is_finite()),
+            "{}",
+            scenario.name
+        );
+        effect.reset();
+        let mut rerender = input;
+        render(&mut effect, &mut rerender, key, 128);
+        assert_eq!(rerender, actual, "{} reset", scenario.name);
+
+        for (index, expected) in [767, 1389, 2029, actual.len() - 1]
+            .into_iter()
+            .zip(expected)
+        {
+            for (actual, expected) in actual[index].into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 3e-5,
+                    "{} native frame {index}: {actual} != {expected}",
+                    scenario.name
+                );
+            }
+        }
+
+        if let Some(dir) = &oracle {
+            let file = std::path::Path::new(dir).join(format!("{}.f32", scenario.name));
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(bytes.len(), actual.len() * 8);
+            let native = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+            let error = actual
+                .iter()
+                .flatten()
+                .zip(native)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            eprintln!("{}: native max sample error {error}", scenario.name);
+            assert!(
+                error < 3e-5,
+                "{} native max sample error {error}",
+                scenario.name
+            );
+        }
+    }
+}
+
+#[test]
+fn delay_is_audible_and_sound_controls_reject_latency_modulation() {
+    for (device, latency_parameter, latency) in [
+        (
+            json!({"builtinKind":1,"params":[-18,1,10,120,0,6,100,4]}),
+            7,
+            192,
+        ),
+        (dyneq(&[(0, 0.0), (70, 0.0), (135, 1.0)]), 135, 144),
+        (json!({"builtinKind":14,"params":[0,0,120,0,0,4]}), 5, 192),
+        (json!({"builtinKind":18}), 7, 961),
+    ] {
+        let mut effect = Effect::prepare(&device, 48_000, 127).unwrap();
+        assert!(!effect.supports_parameter(latency_parameter));
+        effect.set_parameter(latency_parameter, 0.0);
+        assert_eq!(effect.latency_frames(), latency);
+        let mut audio = vec![[0.0; 2]; 1300];
+        audio[0] = [0.025, -0.025];
+        render(&mut effect, &mut audio, None, 127);
+        assert_eq!(audio.iter().position(|x| x[0].abs() > 1e-6), Some(latency));
+    }
+}
+
+#[test]
+fn compressor_key_changes_gain_and_disabling_external_restores_self_detector() {
+    let device = json!({"builtinKind":1,"params":[-36,6,0.1]});
+    let mut effect = Effect::prepare(&device, 48_000, 64).unwrap();
+    assert_eq!(effect.parameter_index("External Key"), Some(19));
+    let source = [[0.03, 0.03]; 1024];
+    let key = [[0.7, 0.7]; 1024];
+    let mut keyed = source;
+    render(&mut effect, &mut keyed, Some(&key), 64);
+    effect.reset();
+    effect.set_parameter(19, 0.0);
+    let mut internal = source;
+    render(&mut effect, &mut internal, Some(&key), 64);
+    effect.reset();
+    let mut reference = source;
+    render(&mut effect, &mut reference, None, 64);
+    assert_eq!(internal, reference);
+    assert!(keyed[1023][0] < reference[1023][0] / 8.0);
+}
+
+#[test]
+fn legacy_parameter_prefix_clamps_and_binary_payload_returns_error() {
+    let presets = [
+        (1, vec![-18.0, 20.0], vec![-18.0, 1e3]),
+        (13, vec![1.0, 9.0, 30.0], vec![1.0, 1e3, 30.0]),
+        (14, vec![-12.0, 24.0], vec![-1e3, 1e3]),
+        (18, vec![0.0, 1.0], vec![-1e3, 1e3]),
+    ];
+    for rate in [8000, 192000] {
+        for (kind, bounded, over) in &presets {
+            let a = json!({"builtinKind":kind,"params":bounded});
+            let b = json!({"builtinKind":kind,"params":over});
+            let mut a = Effect::prepare(&a, rate, 127).unwrap();
+            let mut b = Effect::prepare(&b, rate, 127).unwrap();
+            let mut bounded = signal(8192).0;
+            let mut clamped = bounded.clone();
+            render(&mut a, &mut bounded, None, 127);
+            render(&mut b, &mut clamped, None, 127);
+            assert_eq!(bounded, clamped, "kind {kind}");
+            assert!(bounded.iter().flatten().all(|sample| sample.is_finite()));
+            let payload = json!({"builtinKind":kind,"state":"state.bin"});
+            assert!(Effect::prepare_with_state(&payload, Some(&[1]), rate, 127).is_err());
+        }
+    }
+}
+
+#[test]
+fn dynamic_eq_accepts_saved_band_annotations() {
+    let device = json!({"builtinKind":13,"state":"eq-state.bin"});
+    let mut annotations = b"NEQ1".to_vec();
+    for field in ["低域", "Band note"]
+        .into_iter()
+        .chain(std::iter::repeat_n("", 14))
+    {
+        annotations.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        annotations.extend_from_slice(field.as_bytes());
+    }
+    let mut annotated =
+        Effect::prepare_with_state(&device, Some(&annotations), 48000, 128).unwrap();
+    let mut plain = Effect::prepare(&json!({"builtinKind":13}), 48000, 128).unwrap();
+    let mut a = signal(1024).0;
+    let mut b = a.clone();
+    render(&mut annotated, &mut a, None, 128);
+    render(&mut plain, &mut b, None, 128);
+    assert_eq!(a, b);
+    let malformed = &annotations[..annotations.len() - 1];
+    assert!(Effect::prepare_with_state(&device, Some(malformed), 48000, 128).is_err());
+}
+
+#[test]
+fn automation_and_resume_keep_processing_allocation_free() {
+    for (kind, index, automation) in [
+        (1, 4, [0.0, 4.0, 12.0, 2.0]),
+        (13, 13, [0.0, 4.0, -8.0, 2.0]),
+        (14, 1, [0.0, 4.0, 12.0, 2.0]),
+        (18, 3, [0.5, 0.9, 0.1, 0.75]),
+    ] {
+        let mut effect = Effect::prepare(&json!({"builtinKind":kind}), 48000, 128).unwrap();
+        let latency = effect.latency_frames();
+        assert!(effect.supports_parameter(index));
+        let mut silence = [[0.0; 2]; 128];
+        for i in 0..140 {
+            effect.process(&mut silence, context(i * 128, None));
+        }
+        assert_eq!(silence, [[0.0; 2]; 128]);
+
+        let mut impulse = vec![[0.0; 2]; latency + 1];
+        impulse[0] = [0.025, 0.025];
+        render(&mut effect, &mut impulse, None, 128);
+        assert!(impulse[latency][0].abs() > 0.001, "kind {kind}");
+
+        let (input, _) = signal(1024);
+        let mut actual = input.clone();
+        for (step, gain) in automation.into_iter().enumerate() {
+            let offset = 17600 + latency + 1 + step * 256;
+            let block = &mut actual[step * 256..(step + 1) * 256];
+            HEAP_OPS.set(Some(0));
+            effect.set_parameter(index, gain);
+            effect.process(&mut block[..128], context(offset, None));
+            effect.process(&mut block[128..], context(offset + 128, None));
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+        }
+        assert!(actual.iter().flatten().all(|sample| sample.is_finite()));
+        assert_ne!(actual, input);
+    }
+}
+
+#[test]
+fn ceiling_true_peak_catches_a_burst_under_the_sample_ceiling() {
+    let mut input = [[0.0; 2]; 4096];
+    for (index, frame) in input[2048..2064].iter_mut().enumerate() {
+        *frame = [if index % 4 < 2 { 0.85 } else { -0.85 }; 2];
+    }
+    for block in [32, 257] {
+        let peak = |true_peak| {
+            let config = json!({"builtinKind":14,"params":[-1,0,120,0,0,0,100,true_peak]});
+            let mut device = Effect::prepare(&config, 44100, block).unwrap();
+            let mut audio = input;
+            render(&mut device, &mut audio, None, block);
+            audio
+                .iter()
+                .flatten()
+                .map(|sample| sample.abs())
+                .fold(0.0_f32, f32::max)
+        };
+        assert_eq!(peak(0), 0.85);
+        let protected = peak(1);
+        assert!(
+            (0.50..0.80).contains(&protected),
+            "sample peak after true-peak protection {protected}"
+        );
+    }
+}

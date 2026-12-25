@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Device identities adapted from Nota.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+mod auto_pan;
+mod color;
+mod delay;
+mod dynamics;
+mod eq;
+mod eq3;
+mod metadata;
+mod modulation;
+mod rhythmic;
+mod spectral;
+mod utility;
+
+use serde_json::Value;
+use thiserror::Error;
+
+pub use metadata::{ParameterInfo, builtin_accepts_sidechain, builtin_parameters};
+
+pub type Frame = [f32; 2];
+
+/// Optional external key with the same frame span as the associated input.
+#[derive(Clone, Copy, Debug)]
+pub struct Sidechain<'a> {
+    pub frames: &'a [Frame],
+    pub gain_db: f32,
+    pub mix: f32,
+}
+
+/// Transport position at the beginning of a processing span.
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessContext<'a> {
+    pub start_frame: u64,
+    pub beat: f64,
+    pub bpm: f64,
+    pub beats_per_bar: f64,
+    pub sidechain: Option<Sidechain<'a>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PrepareSpec {
+    pub sample_rate: u32,
+    pub max_block: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceState<'a> {
+    pub params: &'a [f32],
+    pub bytes: Option<&'a [u8]>,
+}
+
+impl DeviceState<'_> {
+    pub fn parameters<const N: usize>(
+        &self,
+        mut defaults: [f32; N],
+    ) -> Result<[f32; N], EffectError> {
+        let supplied = defaults.get_mut(..self.params.len()).ok_or_else(|| {
+            EffectError::Unsupported(format!(
+                "parameter layout with {} values",
+                self.params.len()
+            ))
+        })?;
+        supplied.copy_from_slice(self.params);
+        Ok(defaults)
+    }
+
+    pub fn reject_bytes(&self) -> Result<(), EffectError> {
+        if self.bytes.is_some_and(|bytes| !bytes.is_empty()) {
+            return Err(EffectError::Unsupported("binary device state".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum EffectError {
+    #[error("invalid effect configuration: {0}")]
+    Invalid(String),
+    #[error("unsupported effect configuration: {0}")]
+    Unsupported(String),
+    #[error("effect '{id}': {source}")]
+    Device {
+        id: &'static str,
+        source: Box<EffectError>,
+    },
+}
+
+pub trait Processor: Send {
+    /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
+    fn reset(&mut self);
+    fn parameter_count(&self) -> u32;
+    fn set_parameter(&mut self, index: u32, value: f32);
+
+    fn supports_parameter(&self, index: u32) -> bool {
+        index < self.parameter_count()
+    }
+
+    fn parameter_index(&self, _key: &str) -> Option<u32> {
+        None
+    }
+
+    fn device_action(&mut self, _id: u32, _index: i32, _value: f32) -> bool {
+        false
+    }
+
+    /// Capture device binary state off the audio thread.
+    fn save_state(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn latency_frames(&self) -> usize {
+        0
+    }
+
+    /// Maximum ringing after input ends, excluding the reported intrinsic latency.
+    fn tail_frames(&self) -> u64 {
+        0
+    }
+}
+
+const DEVICE_IDS: [&str; 31] = [
+    "eq",
+    "compressor",
+    "reverb",
+    "delay",
+    "utility",
+    "effect-rack",
+    "amp",
+    "auto-filter",
+    "vintage",
+    "auto-pan",
+    "auto-shift",
+    "beat-repeat",
+    "crush",
+    "dynamic-eq",
+    "ceiling",
+    "strata",
+    "eq3",
+    "forge",
+    "auto-gain",
+    "shutter",
+    "chamber",
+    "prism",
+    "lens",
+    "flanger",
+    "phaser",
+    "chorus",
+    "vocoder",
+    "color",
+    "custom",
+    "fusion",
+    "shifter",
+];
+
+pub fn builtin_id(kind: u32) -> Option<&'static str> {
+    DEVICE_IDS.get(kind as usize).copied()
+}
+
+pub fn builtin_is_supported(kind: u32) -> bool {
+    builtin_id(kind).and_then(factory).is_some()
+}
+
+type Factory = fn(&str, &DeviceState<'_>, PrepareSpec) -> Result<Box<dyn Processor>, EffectError>;
+
+fn factory(id: &str) -> Option<Factory> {
+    Some(match id {
+        "amp" | "color" | "crush" | "forge" | "vintage" => color::prepare,
+        "chamber" | "delay" | "reverb" => delay::prepare,
+        "auto-pan" => auto_pan::prepare,
+        "auto-filter" | "phaser" | "chorus" | "flanger" => modulation::prepare,
+        "auto-gain" | "ceiling" | "compressor" | "dynamic-eq" => dynamics::prepare,
+        "auto-shift" | "beat-repeat" | "shutter" => rhythmic::prepare,
+        "eq" => eq::prepare,
+        "eq3" => eq3::prepare,
+        "fusion" | "lens" | "prism" | "shifter" | "strata" | "vocoder" => spectral::prepare,
+        "utility" => utility::prepare,
+        _ => return None,
+    })
+}
+
+pub struct Effect {
+    id: Option<&'static str>,
+    processor: Option<Box<dyn Processor>>,
+}
+
+impl std::fmt::Debug for Effect {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Effect")
+            .field("id", &self.id)
+            .field("bypassed", &self.processor.is_none())
+            .finish()
+    }
+}
+
+impl Effect {
+    pub fn prepare(
+        device: &Value,
+        sample_rate: u32,
+        max_block: usize,
+    ) -> Result<Self, EffectError> {
+        Self::prepare_with_state(device, None, sample_rate, max_block)
+    }
+
+    pub fn prepare_with_state(
+        device: &Value,
+        bytes: Option<&[u8]>,
+        sample_rate: u32,
+        max_block: usize,
+    ) -> Result<Self, EffectError> {
+        if sample_rate == 0 || max_block == 0 {
+            return Err(EffectError::Invalid(
+                "sample rate or maximum block is zero".into(),
+            ));
+        }
+        if !device.is_object() {
+            return Err(EffectError::Invalid("device must be an object".into()));
+        }
+        let kind = device
+            .get("builtinKind")
+            .map_or(Some(0), Value::as_i64)
+            .ok_or_else(|| EffectError::Invalid("builtinKind must be an integer".into()))?;
+        let id = u32::try_from(kind).ok().and_then(builtin_id);
+        let bypassed = device
+            .get("bypassed")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or_else(|| EffectError::Invalid("bypassed must be a boolean".into()))?;
+        if bypassed {
+            return Ok(Self {
+                id,
+                processor: None,
+            });
+        }
+        let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
+        let processor = Self::prepare_active(
+            id,
+            device,
+            bytes,
+            PrepareSpec {
+                sample_rate,
+                max_block,
+            },
+        )
+        .map_err(|source| EffectError::Device {
+            id,
+            source: Box::new(source),
+        })?;
+        Ok(Self {
+            id: Some(id),
+            processor: Some(processor),
+        })
+    }
+
+    fn prepare_active(
+        id: &str,
+        device: &Value,
+        bytes: Option<&[u8]>,
+        spec: PrepareSpec,
+    ) -> Result<Box<dyn Processor>, EffectError> {
+        if id == "color"
+            && device
+                .get("sidechainSource")
+                .and_then(Value::as_i64)
+                .is_some_and(|source| source >= 0)
+        {
+            return Err(EffectError::Unsupported("Color MIDI key input".into()));
+        }
+        if let Some(reference) = device.get("state").filter(|state| !state.is_null()) {
+            if reference.as_str().is_none_or(str::is_empty) {
+                return Err(EffectError::Invalid(
+                    "state must be a nonempty file reference".into(),
+                ));
+            }
+            if bytes.is_none() {
+                return Err(EffectError::Unsupported(
+                    "unresolved binary device state".into(),
+                ));
+            }
+        }
+        let params = match device.get("params") {
+            None => Vec::new(),
+            Some(params) => params
+                .as_array()
+                .ok_or_else(|| EffectError::Invalid("params must be an array".into()))?
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    value
+                        .as_f64()
+                        .map(|value| value as f32)
+                        .filter(|value| value.is_finite())
+                        .ok_or_else(|| {
+                            EffectError::Invalid(format!("parameter {index} must be finite"))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let state = DeviceState {
+            params: &params,
+            bytes,
+        };
+        let factory = factory(id).ok_or_else(|| EffectError::Unsupported("processor".into()))?;
+        factory(id, &state, spec)
+    }
+
+    pub fn id(&self) -> Option<&'static str> {
+        self.id
+    }
+
+    pub fn latency_frames(&self) -> usize {
+        self.processor
+            .as_deref()
+            .map_or(0, Processor::latency_frames)
+    }
+
+    pub fn tail_frames(&self) -> u64 {
+        self.processor.as_deref().map_or(0, Processor::tail_frames)
+    }
+
+    pub fn supports_parameter(&self, index: u32) -> bool {
+        self.processor
+            .as_deref()
+            .is_some_and(|processor| processor.supports_parameter(index))
+    }
+
+    pub fn parameter_index(&self, key: &str) -> Option<u32> {
+        self.processor.as_deref()?.parameter_index(key)
+    }
+
+    pub fn set_parameter(&mut self, index: u32, value: f32) {
+        if value.is_finite()
+            && let Some(processor) = self.processor.as_deref_mut()
+            && processor.supports_parameter(index)
+        {
+            processor.set_parameter(index, value);
+        }
+    }
+
+    pub fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.process(frames, context);
+        }
+    }
+
+    pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
+        value.is_finite()
+            && self
+                .processor
+                .as_deref_mut()
+                .is_some_and(|processor| processor.device_action(id, index, value))
+    }
+
+    pub fn save_state(&self) -> Option<Vec<u8>> {
+        self.processor.as_deref()?.save_state()
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.reset();
+        }
+    }
+}
+
+pub(crate) fn db_gain(db: f32) -> f32 {
+    10.0_f32.powf(db * 0.05)
+}

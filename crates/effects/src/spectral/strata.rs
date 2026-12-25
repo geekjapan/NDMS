@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota Strata. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use super::parameter_index;
+use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+
+const DEFAULTS: [f32; 8] = [100.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+const NAMES: [&str; 8] = [
+    "Feedback",
+    "InputGain",
+    "Speed",
+    "Quantize",
+    "CountIn",
+    "SetTempo",
+    "Reverse",
+    "View",
+];
+const RANGES: [(f32, f32); 8] = [
+    (0.0, 100.0),
+    (-24.0, 24.0),
+    (0.25, 4.0),
+    (0.0, 2.0),
+    (0.0, 1.0),
+    (0.0, 1.0),
+    (0.0, 1.0),
+    (0.0, 1.0),
+];
+const LAYERS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Empty,
+    Recording,
+    Playing,
+    Overdub,
+    Stopped,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    Record,
+    Overdub,
+    Play,
+    Stop,
+    Undo,
+    Clear,
+}
+
+struct Layer {
+    buffer: Vec<Frame>,
+    gain: f32,
+    muted: bool,
+    status: i32,
+    start: usize,
+    written: usize,
+}
+
+impl Layer {
+    fn sample(&self, index: usize, len: usize) -> Frame {
+        let relative = (index + len - self.start) % len;
+        if relative < self.written {
+            self.buffer[index]
+        } else {
+            [0.0; 2]
+        }
+    }
+
+    fn begin(&mut self, start: usize) {
+        self.start = start;
+        self.written = 0;
+        self.gain = 0.0;
+        self.muted = false;
+        self.status = 0;
+    }
+}
+
+struct Strata {
+    params: [f32; 8],
+    layers: [Layer; LAYERS],
+    rate: f64,
+    mode: Mode,
+    command: Option<Command>,
+    layer_count: usize,
+    length: usize,
+    loop_bars: f64,
+    position: f64,
+    recorded: usize,
+    count_left: f64,
+}
+
+pub(super) fn prepare(
+    state: &DeviceState<'_>,
+    spec: PrepareSpec,
+) -> Result<Box<dyn Processor>, EffectError> {
+    let invalid = || EffectError::Invalid("Strata layer state".into());
+    if spec.sample_rate > 384_000 {
+        return Err(EffectError::Unsupported(
+            "Strata sample rate above 384 kHz".into(),
+        ));
+    }
+    let params = state.parameters(DEFAULTS)?;
+    let rate = f64::from(spec.sample_rate);
+    let max_len = usize::try_from(spec.sample_rate)
+        .ok()
+        .and_then(|rate| rate.checked_mul(16))
+        .ok_or_else(invalid)?;
+    let mut len = 0;
+    let mut bars = 1;
+    let mut count = 0;
+    let mut metadata = &[][..];
+    let mut samples = &[][..];
+    if let Some(bytes) = state.bytes.filter(|bytes| !bytes.is_empty()) {
+        let header = bytes.get(..20).ok_or_else(invalid)?;
+        let word = |offset| i32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
+        if word(0) != 1 {
+            return Err(EffectError::Unsupported(format!(
+                "Strata state version {}",
+                word(0)
+            )));
+        }
+        if word(4) <= 0 || word(8) < 0 || word(12) < 1 || !(0..=LAYERS as i32).contains(&word(16)) {
+            return Err(invalid());
+        }
+        let native_len = word(8) as usize;
+        len = native_len;
+        bars = word(12);
+        count = word(16) as usize;
+        let metadata_end = 20 + count * 12;
+        let expected_len = count
+            .checked_mul(native_len)
+            .and_then(|n| n.checked_mul(8))
+            .and_then(|n| n.checked_add(metadata_end))
+            .ok_or_else(invalid)?;
+        if bytes.len() != expected_len || native_len > max_len {
+            return Err(invalid());
+        }
+        metadata = &bytes[20..metadata_end];
+        samples = &bytes[metadata_end..];
+    }
+    let mut layers = std::array::from_fn(|_| Layer {
+        buffer: Vec::new(),
+        gain: 0.0,
+        muted: false,
+        status: 0,
+        start: 0,
+        written: 0,
+    });
+    for (index, layer) in layers.iter_mut().enumerate() {
+        layer.buffer.try_reserve_exact(max_len).map_err(|_| {
+            EffectError::Invalid("Strata sample rate exceeds loop buffer capacity".into())
+        })?;
+        layer.buffer.resize(max_len, [0.0; 2]);
+        if index >= count {
+            continue;
+        }
+        let meta = &metadata[index * 12..][..12];
+        let gain = f32::from_le_bytes(meta[..4].try_into().unwrap());
+        let muted = i32::from_le_bytes(meta[4..8].try_into().unwrap());
+        let status = i32::from_le_bytes(meta[8..].try_into().unwrap());
+        if !gain.is_finite() || !(0..=1).contains(&muted) || !(0..=2).contains(&status) {
+            return Err(invalid());
+        }
+        layer.gain = gain;
+        layer.muted = muted != 0;
+        layer.status = if status == 2 { 0 } else { status };
+        layer.written = len;
+        for (frame, bytes) in layer
+            .buffer
+            .iter_mut()
+            .zip(samples[index * len * 8..][..len * 8].chunks_exact(8))
+        {
+            *frame = [
+                f32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                f32::from_le_bytes(bytes[4..].try_into().unwrap()),
+            ];
+            if frame.iter().any(|value| !value.is_finite()) {
+                return Err(invalid());
+            }
+        }
+    }
+    let mut result = Strata {
+        params: DEFAULTS,
+        layers,
+        rate,
+        mode: if count > 0 {
+            Mode::Stopped
+        } else {
+            Mode::Empty
+        },
+        command: None,
+        layer_count: count,
+        length: len,
+        loop_bars: f64::from(bars),
+        position: 0.0,
+        recorded: 0,
+        count_left: 0.0,
+    };
+    for (index, value) in params.into_iter().enumerate() {
+        result.set_parameter(index as u32, value);
+    }
+    Ok(Box::new(result))
+}
+
+impl Strata {
+    fn first_pass(&self) -> bool {
+        self.mode == Mode::Recording && self.length == 0
+    }
+
+    fn recording(&self) -> bool {
+        matches!(self.mode, Mode::Recording | Mode::Overdub)
+    }
+
+    fn finish_first(&mut self, bar: f64) {
+        self.length = self.recorded.max(1);
+        self.loop_bars = (self.length as f64 / bar.max(1.0)).round().max(1.0);
+        self.position = 0.0;
+        self.recorded = 0;
+    }
+
+    fn apply(&mut self, mut command: Command, bar: f64) {
+        if self.first_pass() && self.count_left > 0.0 {
+            if !matches!(command, Command::Stop | Command::Undo | Command::Clear) {
+                return;
+            }
+            self.count_left = 0.0;
+            command = Command::Clear;
+        }
+        match command {
+            Command::Record | Command::Overdub => {
+                if self.layer_count == 0 {
+                    self.layers[0].begin(0);
+                    self.mode = Mode::Recording;
+                    self.layer_count = 1;
+                    self.loop_bars = 1.0;
+                    self.position = 0.0;
+                    self.recorded = 0;
+                    self.count_left = if self.params[4] > 0.5 { bar } else { 0.0 };
+                    return;
+                }
+                if self.first_pass() {
+                    self.finish_first(bar);
+                    self.mode = Mode::Playing;
+                    if command == Command::Record {
+                        return;
+                    }
+                }
+                if self.mode == Mode::Stopped {
+                    self.position = 0.0;
+                }
+                if self.length > 0 && self.layer_count < LAYERS && !self.recording() {
+                    self.layers[self.layer_count].begin(self.position as usize);
+                    self.layer_count += 1;
+                    self.recorded = 0;
+                    self.mode = Mode::Overdub;
+                }
+            }
+            Command::Play | Command::Stop => {
+                if self.first_pass() {
+                    self.finish_first(bar);
+                }
+                self.mode = if command == Command::Play {
+                    Mode::Playing
+                } else {
+                    Mode::Stopped
+                };
+                if self.mode == Mode::Stopped {
+                    self.position = 0.0;
+                }
+            }
+            Command::Undo => {
+                self.layer_count = self.layer_count.saturating_sub(1);
+                if self.layer_count == 0 {
+                    self.length = 0;
+                    self.position = 0.0;
+                    self.mode = Mode::Empty;
+                } else if self.recording() {
+                    self.mode = Mode::Playing;
+                }
+            }
+            Command::Clear => {
+                self.layer_count = 0;
+                self.length = 0;
+                self.position = 0.0;
+                self.recorded = 0;
+                self.mode = Mode::Empty;
+            }
+        }
+    }
+
+    fn advance(&self, step: f64) -> f64 {
+        (self.position + step).rem_euclid(self.length as f64)
+    }
+
+    fn should_apply(
+        &self,
+        command: Command,
+        quantize: u32,
+        step: f64,
+        bar: f64,
+        beats: f64,
+    ) -> bool {
+        if quantize == 0
+            || matches!(command, Command::Undo | Command::Clear)
+            || matches!(self.mode, Mode::Empty | Mode::Stopped)
+            || (self.length == 0 && (!self.first_pass() || self.count_left > 0.0))
+        {
+            return true;
+        }
+        if self.length == 0 {
+            let step = if quantize == 1 { bar } else { bar / beats };
+            return step > 0.0
+                && ((self.recorded + 1) as f64 / step).floor()
+                    != (self.recorded as f64 / step).floor();
+        }
+        let delta = if self.recording() { 1.0 } else { step };
+        let next = self.advance(delta);
+        let at_top = next == 0.0
+            || if delta < 0.0 {
+                next > self.position
+            } else {
+                next < self.position
+            };
+        if command == Command::Record || at_top {
+            return at_top;
+        }
+        let bar = self.length as f64 / self.loop_bars;
+        let grid = if quantize == 1 { bar } else { bar / beats };
+        (self.position / grid).floor() != (next / grid).floor()
+    }
+
+    fn gains(&self) -> [f32; LAYERS] {
+        let feedback = self.params[0] * 0.01;
+        std::array::from_fn(|index| {
+            10.0_f32.powf(self.layers[index].gain / 20.0)
+                * feedback.powi(self.layer_count.saturating_sub(1 + index) as i32)
+        })
+    }
+}
+
+impl Processor for Strata {
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        let gain = 10.0_f32.powf(self.params[1] / 20.0);
+        let step = f64::from(self.params[2]) * if self.params[6] > 0.5 { -1.0 } else { 1.0 };
+        let quantize = self.params[3].round() as u32;
+        let beats = context.beats_per_bar.max(1.0);
+        let bar = if context.bpm > 1.0 {
+            (60.0 / context.bpm) * self.rate * beats
+        } else {
+            0.0
+        };
+        let mut gains = self.gains();
+        for frame in frames {
+            if let Some(command) = self.command
+                && self.should_apply(command, quantize, step, bar, beats)
+            {
+                self.apply(command, bar);
+                self.command = None;
+                gains = self.gains();
+            }
+            let input = frame.map(|sample| sample * gain);
+            let recording = self.recording() && self.count_left <= 0.0;
+            let position = self.position as usize;
+            if recording {
+                let layer = &mut self.layers[self.layer_count - 1];
+                layer.buffer[position] = input;
+                layer.written += 1;
+            }
+            let mut wet = [0.0; 2];
+            if !matches!(self.mode, Mode::Empty | Mode::Stopped) && self.length > 0 {
+                let fraction = self.position.fract();
+                let next = (position + 1) % self.length;
+                let count = self.layer_count - usize::from(self.recording());
+                for (layer, gain) in self.layers[..count].iter().zip(gains) {
+                    if layer.muted {
+                        continue;
+                    }
+                    let a = layer.sample(position, self.length);
+                    let b = layer.sample(next, self.length);
+                    for channel in 0..2 {
+                        wet[channel] += (f64::from(a[channel])
+                            + fraction * f64::from(b[channel] - a[channel]))
+                            as f32
+                            * gain;
+                    }
+                }
+            }
+            *frame = [input[0] + wet[0], input[1] + wet[1]];
+            if self.first_pass() {
+                if self.count_left > 0.0 {
+                    self.count_left -= 1.0;
+                } else {
+                    self.recorded += 1;
+                    self.position = self.recorded as f64;
+                    if self.recorded >= self.layers[0].buffer.len() - 1 {
+                        self.finish_first(bar);
+                        self.mode = Mode::Playing;
+                    }
+                }
+            } else if self.length > 0 && !matches!(self.mode, Mode::Empty | Mode::Stopped) {
+                self.position = self.advance(if recording { 1.0 } else { step });
+                if recording {
+                    self.recorded += 1;
+                    if self.recorded == self.length {
+                        self.mode = Mode::Playing;
+                    }
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.first_pass() {
+            if self.recorded > 0 {
+                self.finish_first(self.rate * 2.0);
+            } else {
+                self.layer_count = 0;
+            }
+        }
+        self.command = None;
+        self.count_left = 0.0;
+        self.position = 0.0;
+        self.mode = if self.layer_count > 0 {
+            Mode::Stopped
+        } else {
+            Mode::Empty
+        };
+    }
+
+    fn tail_frames(&self) -> u64 {
+        if self.mode == Mode::Playing && self.layer_count > 0 {
+            u64::MAX
+        } else {
+            0
+        }
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        if self.layer_count == 0 {
+            return None;
+        }
+        let length = if self.first_pass() {
+            self.recorded
+        } else {
+            self.length
+        };
+        let mut bytes = Vec::with_capacity(20 + self.layer_count * (12 + length * 8));
+        for word in [
+            1_i32,
+            self.rate as i32,
+            length as i32,
+            self.loop_bars as i32,
+            self.layer_count as i32,
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let layers = &self.layers[..self.layer_count];
+        for (index, layer) in layers.iter().enumerate() {
+            let recording = self.recording() && index + 1 == self.layer_count;
+            let status = if recording { 2_i32 } else { layer.status };
+            bytes.extend_from_slice(&layer.gain.to_le_bytes());
+            bytes.extend_from_slice(&i32::from(layer.muted).to_le_bytes());
+            bytes.extend_from_slice(&status.to_le_bytes());
+        }
+        for layer in layers {
+            for index in 0..length {
+                for sample in layer.sample(index, length) {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+            }
+        }
+        Some(bytes)
+    }
+
+    fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
+        self.command = match id {
+            0 => Some(Command::Record),
+            1 => Some(Command::Overdub),
+            2 => Some(Command::Play),
+            3 => Some(Command::Stop),
+            4 => Some(Command::Undo),
+            5 => Some(Command::Clear),
+            6 | 7 => {
+                let Some(layer) = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| self.layers.get_mut(i))
+                else {
+                    return false;
+                };
+                if !value.is_finite() {
+                    return false;
+                }
+                if id == 6 {
+                    layer.muted = value > 0.5;
+                } else {
+                    layer.gain = value;
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        true
+    }
+
+    fn parameter_count(&self) -> u32 {
+        NAMES.len() as u32
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        parameter_index(&NAMES, key)
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        if let Some(parameter) = self.params.get_mut(index as usize) {
+            let (lo, hi) = RANGES[index as usize];
+            *parameter = value.clamp(lo, hi);
+        }
+    }
+}

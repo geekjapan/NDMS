@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota devices/src/effects/auto_shift/AutoShift.cpp and AutoShift.h.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::f64::consts::PI;
+
+use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
+
+use super::{exp_map, parameter_index, parameters, steps};
+
+const SIZE: usize = 16_384;
+const MAX_WINDOW: usize = 4096;
+const MAX_FFT: usize = MAX_WINDOW * 2;
+const DECISIONS: usize = 64;
+
+const SCALE: [u16; 5] = [0x0fff, 0x0ab5, 0x05ad, 0x0295, 0x04a9];
+const MAJOR: [f64; 12] = [
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+];
+const MINOR: [f64; 12] = [
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+];
+const DEFAULTS: [f32; 37] = [
+    0.0,
+    0.25,
+    1.0,
+    0.15,
+    0.5,
+    1.0,
+    0.3636,
+    0.0,
+    0.5,
+    0.0,
+    0.0,
+    0.5,
+    0.5,
+    12.0 / 72.0,
+    60.0 / 72.0,
+    0.7,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    1.0,
+    0.0,
+    1.0,
+    1.0,
+    0.0,
+    1.0,
+    0.0,
+    1.0,
+    0.0,
+    1.0,
+    0.0,
+    1.0,
+    0.0,
+    0.49,
+    1.0 / 3.0,
+    1.0,
+    0.0,
+];
+const NAMES: [&str; 37] = [
+    "Key",
+    "Scale",
+    "Amount",
+    "Speed",
+    "Shift",
+    "Mix",
+    "Range",
+    "Formant",
+    "Key Source",
+    "Follow Scale",
+    "Human",
+    "Fine",
+    "Formant Shift",
+    "Det Low",
+    "Det High",
+    "Det Sens",
+    "Skip Sibilants",
+    "Custom Scale",
+    "Note C",
+    "Note C#",
+    "Note D",
+    "Note D#",
+    "Note E",
+    "Note F",
+    "Note F#",
+    "Note G",
+    "Note G#",
+    "Note A",
+    "Note A#",
+    "Note B",
+    "MIDI Mode",
+    "MIDI Latch",
+    "MIDI Oct Lock",
+    "MIDI Glide",
+    "MIDI Bend Range",
+    "MIDI Bend",
+    "View",
+];
+
+pub(super) fn prepare(
+    state: &DeviceState<'_>,
+    rate: f64,
+) -> Result<Box<dyn Processor>, EffectError> {
+    let params = parameters(state, DEFAULTS)?;
+    if params[8] >= 0.75 {
+        return Err(EffectError::Unsupported(
+            "Auto Shift MIDI key source".into(),
+        ));
+    }
+    if params[9] >= 0.5 {
+        return Err(EffectError::Unsupported(
+            "Auto Shift Follow Scale device routing".into(),
+        ));
+    }
+    let (hop, base_window) = if rate >= 88200.0 {
+        (512, 2048)
+    } else {
+        (256, 1024)
+    };
+    Ok(Box::new(AutoShift {
+        params,
+        rate,
+        latency: (rate * 0.016).round().clamp(64.0, (SIZE / 4) as f64) as usize,
+        ring: vec![[0.0; 2]; SIZE],
+        accumulation: vec![[0.0; 2]; SIZE],
+        detector: Detector::new(hop, base_window, rate),
+        sample: 0,
+        quiet: 0,
+        synthesis: Synthesis::new(rate),
+        level: LevelMatch::new(rate),
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct Decision {
+    at: i64,
+    semitones: f64,
+    period: f64,
+    sibilant: bool,
+}
+
+impl Decision {
+    fn initial(rate: f64) -> Self {
+        Self {
+            at: 0,
+            semitones: 0.0,
+            period: rate * 0.005,
+            sibilant: false,
+        }
+    }
+}
+
+struct Detector {
+    mono: Vec<f32>,
+    spectrum: Vec<[f32; 2]>,
+    twiddle: Vec<[f32; 2]>,
+    energy: Vec<f64>,
+    nsdf: Vec<f32>,
+    decisions: [Decision; DECISIONS],
+    decisions_written: usize,
+    hop: usize,
+    base_window: usize,
+    pitch: Option<Pitch>,
+    key: KeyAnalysis,
+}
+
+struct Pitch {
+    smoothed: f64,
+    center: f64,
+}
+
+#[derive(Default)]
+struct KeyAnalysis {
+    histogram: [f64; 12],
+    total: f64,
+    hops: usize,
+    learning: bool,
+}
+
+struct AutoShift {
+    params: [f32; 37],
+    rate: f64,
+    latency: usize,
+    ring: Vec<Frame>,
+    accumulation: Vec<Frame>,
+    detector: Detector,
+    sample: i64,
+    quiet: usize,
+    synthesis: Synthesis,
+    level: LevelMatch,
+}
+
+struct Synthesis {
+    period: f64,
+    next: f64,
+    analysis_mark: f64,
+    last_period: f64,
+    semitones: f64,
+}
+
+struct LevelMatch {
+    dry: f64,
+    wet: f64,
+    gain: f64,
+    follow: f64,
+    smooth: f64,
+}
+
+fn ring_index(sample: i64) -> usize {
+    sample as usize & (SIZE - 1)
+}
+
+impl Detector {
+    fn new(hop: usize, base_window: usize, rate: f64) -> Self {
+        let twiddle = (0..MAX_FFT / 2)
+            .map(|i| {
+                let angle = -2.0 * PI * i as f64 / MAX_FFT as f64;
+                [angle.cos() as f32, angle.sin() as f32]
+            })
+            .collect();
+        Self {
+            mono: vec![0.0; SIZE],
+            spectrum: vec![[0.0; 2]; MAX_FFT],
+            twiddle,
+            energy: vec![0.0; MAX_WINDOW + 1],
+            nsdf: vec![0.0; MAX_WINDOW],
+            decisions: [Decision::initial(rate); DECISIONS],
+            decisions_written: 0,
+            hop,
+            base_window,
+            pitch: None,
+            key: KeyAnalysis::default(),
+        }
+    }
+
+    fn fft(&mut self, n: usize, inverse: bool) {
+        let mut reversed = 0;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while reversed & bit != 0 {
+                reversed ^= bit;
+                bit >>= 1;
+            }
+            reversed ^= bit;
+            if i < reversed {
+                self.spectrum.swap(i, reversed);
+            }
+        }
+        let mut len = 2;
+        while len <= n {
+            let twiddle_step = MAX_FFT / len;
+            for chunk in self.spectrum[..n].chunks_exact_mut(len) {
+                let (even, odd) = chunk.split_at_mut(len / 2);
+                for (k, (a, b)) in even.iter_mut().zip(odd).enumerate() {
+                    let [wr, wi] = self.twiddle[k * twiddle_step];
+                    let wi = if inverse { -wi } else { wi };
+                    let xr = b[0] * wr - b[1] * wi;
+                    let xi = b[0] * wi + b[1] * wr;
+                    *b = [a[0] - xr, a[1] - xi];
+                    a[0] += xr;
+                    a[1] += xi;
+                }
+            }
+            len *= 2;
+        }
+    }
+
+    fn decide(
+        &mut self,
+        sample: i64,
+        rate: f64,
+        bpm: f64,
+        beats_per_bar: f64,
+        params: &mut [f32; 37],
+    ) {
+        let hop_seconds = self.hop as f64 / rate;
+        let high = 24 + steps(params[14], 72);
+        let low = (24 + steps(params[13], 72)).min(high - 1);
+        let frequency = |note: usize| 440.0 * 2.0_f64.powf((note as f64 - 69.0) / 12.0);
+        let max_lag = ((rate / frequency(low)).ceil() as usize + 1).clamp(8, MAX_WINDOW / 2 - 2);
+        let min_lag = ((rate / frequency(high)).floor() as usize)
+            .saturating_sub(1)
+            .clamp(2, max_lag - 4);
+        let window = self.base_window.max((max_lag * 2).next_power_of_two());
+        let nfft = 2 * window;
+
+        let start = sample - window as i64;
+        let mut previous = 0.0;
+        let mut crossings = 0;
+        self.energy[0] = 0.0;
+        for i in 0..window {
+            let input = self.mono[ring_index(start + i as i64)];
+            self.spectrum[i] = [input, 0.0];
+            self.energy[i + 1] = self.energy[i] + f64::from(input) * f64::from(input);
+            crossings += usize::from(i > 0 && (input >= 0.0) != (previous >= 0.0));
+            previous = input;
+        }
+        let rms = (self.energy[window] / window as f64).sqrt();
+        let loud = rms > 1.0e-6 && (20.0 * rms.log10()) as f32 > -60.0;
+        let mut peak_lag = None;
+        let mut global = 0.0_f64;
+        if loud {
+            self.spectrum[window..nfft].fill([0.0; 2]);
+            self.fft(nfft, false);
+            for value in &mut self.spectrum[..nfft] {
+                *value = [value[0] * value[0] + value[1] * value[1], 0.0];
+            }
+            self.fft(nfft, true);
+            for lag in min_lag - 1..=max_lag + 1 {
+                let correlation = f64::from(self.spectrum[lag][0] / nfft as f32);
+                let energy = self.energy[window - lag] + (self.energy[window] - self.energy[lag]);
+                let value = if energy > 1.0e-9 {
+                    2.0 * correlation / energy
+                } else {
+                    0.0
+                };
+                self.nsdf[lag] = value as f32;
+                if (min_lag..=max_lag).contains(&lag) {
+                    global = global.max(value);
+                }
+            }
+            let threshold = (0.95 - 0.64 * f64::from(params[15])).clamp(0.3, 0.95);
+            if global > threshold {
+                peak_lag = (min_lag..=max_lag).find(|&lag| {
+                    let value = self.nsdf[lag];
+                    f64::from(value) > global * 0.90
+                        && value >= self.nsdf[lag - 1]
+                        && value >= self.nsdf[lag + 1]
+                });
+            }
+        }
+
+        let mut decision = Decision::initial(rate);
+        decision.at = sample - (window / 2) as i64;
+        decision.semitones =
+            (f64::from(params[4]) - 0.5) * 24.0 + (f64::from(params[11]) - 0.5) * 2.0;
+        if let Some(lag) = peak_lag {
+            let [prev, center, next] =
+                [self.nsdf[lag - 1], self.nsdf[lag], self.nsdf[lag + 1]].map(f64::from);
+            let denominator = prev - 2.0 * center + next;
+            let lag = lag as f64
+                + if denominator.abs() > 1.0e-9 {
+                    0.5 * (prev - next) / denominator
+                } else {
+                    0.0
+                };
+            let hz = rate / lag.max(1.0);
+            decision.period = lag.clamp(16.0, (SIZE / 8) as f64);
+            let note = (69.0 + 12.0 * (hz / 440.0).log2()).clamp(12.0, 120.0);
+            let pitch = self.pitch.get_or_insert(Pitch {
+                center: note,
+                smoothed: note,
+            });
+            pitch.smoothed += (note - pitch.smoothed) * 0.5;
+            pitch.center += (pitch.smoothed - pitch.center) * (1.0 - (-hop_seconds / 0.12).exp());
+            let human = f64::from(params[10]);
+            let reference = pitch.smoothed * (1.0 - human) + pitch.center * human;
+            if let Some(target) = snap(reference, scale_mask(params)) {
+                let limit = 1.0 + f64::from(params[6]) * 11.0;
+                let correction = (f64::from(params[2]) * (target - reference)).clamp(-limit, limit);
+                decision.semitones += correction;
+            }
+            let bar_seconds = 60.0 / bpm.max(20.0) * beats_per_bar.max(1.0);
+            let decay = (-hop_seconds / (16.0 * bar_seconds)).exp();
+            for weight in &mut self.key.histogram {
+                *weight *= decay;
+            }
+            let weight = hop_seconds * center;
+            self.key.total = self.key.total * decay + weight;
+            self.key.histogram[pitch.smoothed.round() as usize % 12] += weight;
+        } else {
+            self.pitch = None;
+            let crossing_hz = crossings as f64 * 0.5 * rate / window as f64;
+            if loud && crossing_hz > 2500.0 && params[16] >= 0.5 {
+                decision.sibilant = true;
+                decision.semitones = 0.0;
+            }
+        }
+
+        self.decisions[self.decisions_written % DECISIONS] = decision;
+        self.decisions_written = self.decisions_written.wrapping_add(1);
+        self.key.hops += 1;
+        if self.key.hops == 8 {
+            self.key.hops = 0;
+            self.key.follow(params);
+        }
+    }
+
+    fn decision_at(&self, time: i64) -> Decision {
+        for i in 1..=DECISIONS {
+            let decision = self.decisions[self.decisions_written.wrapping_sub(i) % DECISIONS];
+            if decision.at <= time {
+                return decision;
+            }
+        }
+        self.decisions[self.decisions_written % DECISIONS]
+    }
+}
+
+fn rotate_mask(mask: u16, key: usize) -> u16 {
+    ((mask << key) | (mask >> (12 - key))) & 0x0fff
+}
+
+fn scale_mask(params: &[f32; 37]) -> u16 {
+    if params[17] >= 0.5 {
+        return params[18..30]
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (pc, &value)| {
+                mask | (u16::from(value >= 0.5) << pc)
+            });
+    }
+    rotate_mask(SCALE[steps(params[1], 4)], steps(params[0], 11))
+}
+
+fn snap(reference: f64, mask: u16) -> Option<f64> {
+    let base = reference.round() as i32;
+    let mut closest = None;
+    let mut best_distance = f64::INFINITY;
+    for note in base - 6..=base + 6 {
+        let distance = (f64::from(note) - reference).abs();
+        if mask & (1 << note.rem_euclid(12)) != 0 && distance < best_distance {
+            best_distance = distance;
+            closest = Some(f64::from(note));
+        }
+    }
+    closest
+}
+
+impl KeyAnalysis {
+    fn correlation(&self, profile: &[f64; 12], key: usize) -> f64 {
+        let mean = self.histogram.iter().sum::<f64>() / 12.0;
+        let mean_profile = profile.iter().sum::<f64>() / 12.0;
+        let (mut numerator, mut histogram_norm, mut profile_norm) = (0.0, 0.0, 0.0);
+        for pc in 0..12 {
+            let a = self.histogram[pc] - mean;
+            let b = profile[(pc + 12 - key) % 12] - mean_profile;
+            numerator += a * b;
+            histogram_norm += a * a;
+            profile_norm += b * b;
+        }
+        if histogram_norm > 1.0e-12 && profile_norm > 1.0e-12 {
+            numerator / (histogram_norm * profile_norm).sqrt()
+        } else {
+            0.0
+        }
+    }
+
+    fn best_key(&self) -> (usize, usize, f64) {
+        let mut best = (0, 1, -2.0);
+        for (index, profile) in [&MAJOR, &MINOR].into_iter().enumerate() {
+            for key in 0..12 {
+                let correlation = self.correlation(profile, key);
+                if correlation > best.2 {
+                    best = (key, index + 1, correlation);
+                }
+            }
+        }
+        best
+    }
+
+    fn follow(&self, params: &mut [f32; 37]) {
+        if params[8] >= 0.25 || self.learning || params[17] >= 0.5 || self.total < 3.0 {
+            return;
+        }
+        let scale = steps(params[1], 4);
+        let key = steps(params[0], 11);
+        if scale == 1 || scale == 2 {
+            let (best, best_scale, correlation) = self.best_key();
+            let current = self.correlation(if scale == 1 { &MAJOR } else { &MINOR }, key);
+            if (best != key || best_scale != scale) && correlation > current + 0.03 {
+                params[0] = best as f32 / 11.0;
+                params[1] = best_scale as f32 * 0.25;
+            }
+        } else if scale != 0 {
+            let mut best = key;
+            let mut best_energy = -1.0;
+            for candidate in 0..12 {
+                let mask = rotate_mask(SCALE[scale], candidate);
+                let energy = self
+                    .histogram
+                    .iter()
+                    .enumerate()
+                    .filter(|(pc, _)| mask & (1 << pc) != 0)
+                    .map(|(_, weight)| weight)
+                    .sum::<f64>();
+                if energy > best_energy + 1.0e-9 {
+                    best = candidate;
+                    best_energy = energy;
+                }
+            }
+            if best != key {
+                params[0] = best as f32 / 11.0;
+            }
+        }
+    }
+}
+
+impl Synthesis {
+    fn new(rate: f64) -> Self {
+        Self {
+            period: rate * 0.005,
+            next: 0.0,
+            analysis_mark: 0.0,
+            last_period: 0.0,
+            semitones: 0.0,
+        }
+    }
+
+    fn mark(&mut self, sample: i64, ratio: f64, snap: bool) -> f64 {
+        let current = self.next;
+        let period = self.period;
+        let step = if self.last_period > 0.0 {
+            self.last_period
+        } else {
+            period
+        };
+        let mut periods = ((current - self.analysis_mark) / step).round();
+        if !(0.0..=64.0).contains(&periods) {
+            self.analysis_mark = current;
+            periods = 0.0;
+        }
+        let mut mark = self.analysis_mark + periods * step;
+        if snap {
+            mark = current;
+        } else if (ratio - 1.0).abs() < 0.003 {
+            mark += (current - mark).clamp(-0.003 * period, 0.003 * period);
+        }
+        let newest = (sample - 2) as f64;
+        for _ in 0..16 {
+            if mark + period <= newest {
+                break;
+            }
+            mark -= step;
+        }
+        let oldest = (sample - SIZE as i64 + 4) as f64;
+        if mark - period < oldest {
+            mark = oldest + period;
+        }
+        self.analysis_mark = mark;
+        self.last_period = period;
+        mark
+    }
+}
+
+impl LevelMatch {
+    fn new(rate: f64) -> Self {
+        Self {
+            dry: 0.0,
+            wet: 0.0,
+            gain: 1.0,
+            follow: 1.0 - (-1.0 / (0.08 * rate)).exp(),
+            smooth: 1.0 - (-1.0 / (0.05 * rate)).exp(),
+        }
+    }
+
+    fn push(&mut self, dry: Frame, wet: Frame) -> f32 {
+        let [dl, dr] = dry.map(f64::from);
+        let [wl, wr] = wet.map(f64::from);
+        self.dry += (dl * dl + dr * dr - self.dry) * self.follow;
+        self.wet += (wl * wl + wr * wr - self.wet) * self.follow;
+        if self.dry > 1.0e-9 {
+            let gain = (self.dry / self.wet.max(1.0e-12)).sqrt().clamp(0.5, 2.0);
+            self.gain += (gain - self.gain) * self.smooth;
+        }
+        self.gain as f32
+    }
+}
+
+impl AutoShift {
+    fn grain(&mut self, to: i64, mark: f64, half: f64, formant: f64) {
+        let center = self.synthesis.next;
+        let first = ((center - half).ceil() as i64).max(to);
+        let last = ((center + half).floor() as i64).min(to + (SIZE / 2) as i64);
+        let inverse = 1.0 / half;
+        for k in first..=last {
+            let u = k as f64 - center;
+            let window = (0.5 + 0.5 * (PI * u * inverse).cos()) as f32;
+            let input = mark + u * formant;
+            let base = input.floor() as i64;
+            let fraction = (input - base as f64) as f32;
+            let a = self.ring[ring_index(base)];
+            let b = self.ring[ring_index(base + 1)];
+            let output = &mut self.accumulation[ring_index(k)];
+            for channel in 0..2 {
+                output[channel] += window * (a[channel] + (b[channel] - a[channel]) * fraction);
+            }
+        }
+    }
+}
+
+impl Processor for AutoShift {
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        let mix = self.params[5];
+        let tau = exp_map(self.params[3], 0.002, 0.30);
+        let smoothing = 1.0 - (-1.0 / (tau * self.rate)).exp();
+        let preserve = f64::from(self.params[7]);
+        let formant_shift = 2.0_f64.powf((f64::from(self.params[12]) - 0.5) * 2.0);
+
+        for frame in frames {
+            let write = ring_index(self.sample);
+            self.ring[write] = *frame;
+            self.detector.mono[write] = 0.5 * (frame[0] + frame[1]);
+            self.quiet = if *frame == [0.0; 2] {
+                (self.quiet + 1).min(SIZE)
+            } else {
+                0
+            };
+            self.sample += 1;
+            if (self.sample as usize).is_multiple_of(self.detector.hop) {
+                self.detector.decide(
+                    self.sample,
+                    self.rate,
+                    context.bpm,
+                    context.beats_per_bar,
+                    &mut self.params,
+                );
+            }
+
+            let to = self.sample - 1 - self.latency as i64;
+            let decision = self.detector.decision_at(to);
+            self.synthesis.semitones += (decision.semitones - self.synthesis.semitones) * smoothing;
+            let ratio = if decision.sibilant {
+                1.0
+            } else {
+                2.0_f64.powf(self.synthesis.semitones / 12.0)
+            };
+            let formant = if decision.sibilant {
+                1.0
+            } else {
+                (ratio.powf(1.0 - preserve) * formant_shift).clamp(0.5, 2.0)
+            };
+            for _ in 0..8 {
+                let period = self.synthesis.period;
+                self.synthesis.period = decision.period.clamp(period * 0.97, period * 1.03);
+                let half = self.synthesis.period / formant;
+                if self.synthesis.next < to as f64 - half {
+                    self.synthesis.next = to as f64 + half * 0.5;
+                }
+                if self.synthesis.next - half > to as f64 + 1.0 {
+                    break;
+                }
+                let mark = self.synthesis.mark(self.sample, ratio, decision.sibilant);
+                if self.quiet < SIZE {
+                    self.grain(to, mark, half, formant);
+                }
+                self.synthesis.next += self.synthesis.period / ratio;
+            }
+
+            let output = ring_index(to);
+            let wet = std::mem::replace(&mut self.accumulation[output], [0.0; 2]);
+            let dry = if to >= 0 { self.ring[output] } else { [0.0; 2] };
+            let gain = self.level.push(dry, wet);
+            for channel in 0..2 {
+                frame[channel] = dry[channel] * (1.0 - mix) + (wet[channel] * gain) * mix;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ring.fill([0.0; 2]);
+        self.accumulation.fill([0.0; 2]);
+        self.detector.mono.fill(0.0);
+        self.detector.decisions.fill(Decision::initial(self.rate));
+        self.detector.decisions_written = 0;
+        self.detector.pitch = None;
+        self.detector.key = KeyAnalysis::default();
+        self.sample = 0;
+        self.quiet = 0;
+        self.synthesis = Synthesis::new(self.rate);
+        self.level = LevelMatch::new(self.rate);
+    }
+
+    fn latency_frames(&self) -> usize {
+        self.latency
+    }
+
+    fn tail_frames(&self) -> u64 {
+        (SIZE / 2 + MAX_WINDOW) as u64
+    }
+
+    fn parameter_count(&self) -> u32 {
+        DEFAULTS.len() as u32
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        parameter_index(&NAMES, key)
+    }
+
+    fn supports_parameter(&self, index: u32) -> bool {
+        index < self.parameter_count() && !matches!(index, 8 | 9)
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        self.params[index as usize] = value.clamp(0.0, 1.0);
+    }
+
+    fn device_action(&mut self, id: u32, index: i32, _value: f32) -> bool {
+        let key = &mut self.detector.key;
+        match (id, index) {
+            (0, _) => {
+                *key = KeyAnalysis {
+                    learning: key.learning,
+                    ..KeyAnalysis::default()
+                }
+            }
+            (1, 1) => {
+                *key = KeyAnalysis {
+                    learning: true,
+                    ..KeyAnalysis::default()
+                }
+            }
+            (1, 2) => key.learning = false,
+            (1, 0) => {
+                if key.learning && key.total >= 0.4 {
+                    let (best, scale, _) = key.best_key();
+                    self.params[0] = best as f32 / 11.0;
+                    self.params[1] = scale as f32 * 0.25;
+                    self.params[17] = 0.0;
+                    if self.params[8] < 0.25 {
+                        self.params[8] = 0.5;
+                    }
+                }
+                key.learning = false;
+            }
+            _ => return false,
+        }
+        true
+    }
+}

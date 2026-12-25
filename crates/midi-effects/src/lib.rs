@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// MIDI effect processing derived from Nota ea4778c2.
+
+mod arp;
+mod chord;
+mod length;
+mod random;
+mod scale;
+mod settings;
+mod velocity;
+
+pub use settings::{MidiEffectKind, Parameter};
+
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_transport::TempoMap;
+use serde_json::Value;
+use settings::Settings;
+
+pub const MAX_BLOCK_NOTES: usize = 1024;
+
+/// Resolves project parameters with the playback defaults and legacy migrations.
+pub fn parameter_values(value: &Value) -> Result<Vec<f32>, MidiEffectError> {
+    Ok(Settings::manifest(value)?.params)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MidiEffectError {
+    #[error("invalid MIDI effect field: {0}")]
+    Field(&'static str),
+    #[error("unsupported MIDI effect kind: {0}")]
+    Kind(u64),
+    #[error("unsupported MIDI effect state: {0}")]
+    Unsupported(&'static str),
+}
+
+#[derive(Clone, Copy)]
+struct Note {
+    offset: u32,
+    track: usize,
+    role: u16,
+    channel: u8,
+    id: u64,
+    pitch: u8,
+    velocity: f32,
+    duration: f32,
+    on: bool,
+}
+
+impl Note {
+    fn input(
+        event: MidiEvent,
+        duration: &impl Fn(u64) -> Option<f64>,
+        origin: u32,
+    ) -> Option<Self> {
+        let (on, id, pitch, velocity) = match event.kind {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            } => (true, note_id, pitch, velocity),
+            MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity,
+            } => (false, note_id, pitch, velocity),
+            _ => return None,
+        };
+        (pitch < 128 && velocity < 128).then(|| Self {
+            offset: event.frame_offset - origin,
+            track: event.track,
+            role: event.role,
+            channel: event.channel,
+            id,
+            pitch,
+            velocity: f32::from(velocity) / 127.0,
+            duration: if on {
+                duration(id)
+                    .map(|beats| beats as f32)
+                    .filter(|beats| beats.is_finite() && *beats > 0.0)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            },
+            on,
+        })
+    }
+
+    fn event(self, origin: u32) -> MidiEvent {
+        let velocity = (self.velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
+        let kind = if self.on {
+            MidiEventKind::NoteOn {
+                note_id: self.id,
+                pitch: self.pitch,
+                velocity,
+            }
+        } else {
+            MidiEventKind::NoteOff {
+                note_id: self.id,
+                pitch: self.pitch,
+                velocity,
+            }
+        };
+        MidiEvent {
+            frame_offset: self.offset + origin,
+            track: self.track,
+            role: self.role,
+            channel: self.channel,
+            kind,
+        }
+    }
+
+    fn is_on(self) -> bool {
+        self.on
+    }
+
+    fn off(self, offset: u32, velocity: f32) -> Self {
+        Self {
+            offset,
+            velocity,
+            duration: 0.0,
+            on: false,
+            ..self
+        }
+    }
+
+    fn destination(self, other: Self) -> bool {
+        self.track == other.track && self.role == other.role && self.channel == other.channel
+    }
+
+    fn key(self, other: Self) -> bool {
+        self.pitch == other.pitch && self.destination(other)
+    }
+}
+
+struct Output<'a> {
+    notes: &'a mut Vec<Note>,
+    limit: usize,
+    overflowed: &'a mut bool,
+}
+
+impl Output<'_> {
+    fn push(&mut self, note: Note) -> bool {
+        if self.notes.len() >= self.limit {
+            *self.overflowed = true;
+            return false;
+        }
+        self.notes.push(note);
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Block {
+    clock: u64,
+    frames: u32,
+    beat: f64,
+    spb: f64,
+    sample_rate: f64,
+}
+
+impl Block {
+    fn end(self) -> u64 {
+        self.clock.saturating_add(u64::from(self.frames))
+    }
+
+    fn beat_at(self, offset: u32) -> f64 {
+        self.beat + f64::from(offset) / self.spb
+    }
+
+    fn offset(self, beat: f64) -> u32 {
+        ((beat - self.beat) * self.spb + 0.5)
+            .floor()
+            .clamp(0.0, f64::from(self.frames - 1)) as u32
+    }
+
+    fn frame_offset(self, frame: u64) -> u32 {
+        frame
+            .saturating_sub(self.clock)
+            .min(u64::from(self.frames - 1)) as u32
+    }
+}
+
+enum Effect {
+    Arp(Box<arp::Arp>),
+    Chord(chord::Chord),
+    Scale(scale::Scale),
+    Length(length::Length),
+    Velocity(velocity::Velocity),
+    Random(random::Random),
+}
+
+impl Effect {
+    fn new(kind: MidiEffectKind) -> Self {
+        match kind {
+            MidiEffectKind::Arpeggiator => Self::Arp(Box::default()),
+            MidiEffectKind::Chord => Self::Chord(chord::Chord::default()),
+            MidiEffectKind::Scale => Self::Scale(scale::Scale::default()),
+            MidiEffectKind::NoteLength => Self::Length(length::Length::default()),
+            MidiEffectKind::Velocity => Self::Velocity(velocity::Velocity::default()),
+            MidiEffectKind::Random => Self::Random(random::Random::default()),
+        }
+    }
+
+    fn process(
+        &mut self,
+        settings: &mut Settings,
+        block: Block,
+        input: impl Iterator<Item = Note>,
+        out: &mut Output<'_>,
+    ) {
+        match self {
+            Self::Arp(fx) => fx.process(settings, block, input, out),
+            Self::Chord(fx) => fx.process(settings, block, input, out),
+            Self::Scale(fx) => fx.process(settings, input, out),
+            Self::Length(fx) => fx.process(settings, block, input, out),
+            Self::Velocity(fx) => fx.process(settings, input, out),
+            Self::Random(fx) => fx.process(settings, block, input, out),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Arp(fx) => fx.reset(),
+            Self::Chord(fx) => fx.reset(),
+            Self::Scale(fx) => fx.reset(),
+            Self::Length(fx) => fx.reset(),
+            Self::Random(fx) => fx.reset(),
+            Self::Velocity(_) => {}
+        }
+    }
+
+    fn time_jump(&mut self, delta_beats: f64) {
+        match self {
+            Self::Arp(fx) => fx.time_jump(delta_beats),
+            Self::Length(fx) => fx.time_jump(delta_beats),
+            _ => {}
+        }
+    }
+}
+
+struct Device {
+    settings: Settings,
+    effect: Effect,
+}
+
+impl Device {
+    fn new(settings: Settings) -> Self {
+        Self {
+            effect: Effect::new(settings.kind),
+            settings,
+        }
+    }
+}
+
+/// A prepared MIDI effects chain for one track. Input uses block-relative offsets
+/// and is ordered by frame, with all-notes-off events first at a shared frame.
+pub struct MidiChain {
+    devices: Vec<Device>,
+    a: Vec<Note>,
+    b: Vec<Note>,
+    order: Vec<usize>,
+    clock: u64,
+    tempo: TempoMap,
+    sample_rate: u32,
+    overflowed: bool,
+}
+
+impl MidiChain {
+    pub fn prepare(
+        track: &Value,
+        sample_rate: u32,
+        tempo: &TempoMap,
+    ) -> Result<Self, MidiEffectError> {
+        if !track.is_object() {
+            return Err(MidiEffectError::Field("track"));
+        }
+        let mut devices = Vec::new();
+        if let Some(effects) = track.get("midiEffects") {
+            for effect in effects
+                .as_array()
+                .ok_or(MidiEffectError::Field("midiEffects"))?
+            {
+                devices.push(Device::new(Settings::manifest(effect)?));
+            }
+        }
+        if let Some(lanes) = track.get("automation") {
+            for lane in lanes
+                .as_array()
+                .ok_or(MidiEffectError::Field("automation"))?
+            {
+                if lane["target"].as_i64() == Some(4)
+                    && lane["points"]
+                        .as_array()
+                        .is_some_and(|points| !points.is_empty())
+                {
+                    return Err(MidiEffectError::Unsupported(
+                        "MIDI effect parameter automation",
+                    ));
+                }
+            }
+        }
+        Self::new(devices, sample_rate, tempo)
+    }
+
+    pub fn prepare_preset(
+        preset: &Value,
+        sample_rate: u32,
+        tempo: &TempoMap,
+    ) -> Result<Self, MidiEffectError> {
+        Self::new(
+            vec![Device::new(Settings::preset(preset)?)],
+            sample_rate,
+            tempo,
+        )
+    }
+
+    fn new(
+        devices: Vec<Device>,
+        sample_rate: u32,
+        tempo: &TempoMap,
+    ) -> Result<Self, MidiEffectError> {
+        if sample_rate == 0 {
+            return Err(MidiEffectError::Field("sample rate"));
+        }
+        if tempo.has_tempo_lane()
+            && devices.iter().any(|device| {
+                matches!(
+                    device.settings.kind,
+                    MidiEffectKind::Arpeggiator
+                        | MidiEffectKind::NoteLength
+                        | MidiEffectKind::Random
+                )
+            })
+        {
+            return Err(MidiEffectError::Unsupported(
+                "tempo lanes for time-dependent MIDI effects",
+            ));
+        }
+        let capacity = if devices.is_empty() {
+            0
+        } else {
+            MAX_BLOCK_NOTES
+        };
+        Ok(Self {
+            devices,
+            a: Vec::with_capacity(capacity),
+            b: Vec::with_capacity(capacity),
+            order: Vec::with_capacity(capacity),
+            clock: 0,
+            tempo: tempo.clone(),
+            sample_rate,
+            overflowed: false,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    /// Conservative post-roll after the last input note-off. Pass an upper bound on
+    /// authored note duration in beats. Arp Hold can keep playing until transport stops.
+    pub fn tail_frames(&self, mut max_note_beats: f64) -> Option<u64> {
+        if !max_note_beats.is_finite() || max_note_beats < 0.0 {
+            return None;
+        }
+        let sample_rate = f64::from(self.sample_rate);
+        let spb = sample_rate * 60.0 / self.tempo.bpm_at(0.0);
+        let mut frames = 0_u64;
+        for device in &self.devices {
+            if device.settings.bypassed {
+                continue;
+            }
+            let p = &device.settings.params;
+            let extra = match device.settings.kind {
+                MidiEffectKind::Arpeggiator => {
+                    let (tail, length) = arp::tail_beats(p, sample_rate, spb)?;
+                    max_note_beats = length;
+                    tail * spb
+                }
+                MidiEffectKind::Chord => f64::from(p[6].clamp(0.0, 200.0)) * 0.006 * sample_rate,
+                MidiEffectKind::NoteLength => {
+                    let (tail, length) = length::tail_beats(p, max_note_beats, sample_rate, spb);
+                    max_note_beats = length;
+                    tail * spb
+                }
+                MidiEffectKind::Random if p[0] > 0.0 => {
+                    f64::from(p[3].clamp(0.0, 1.0)) * 0.1 * sample_rate
+                }
+                _ => 0.0,
+            };
+            frames = frames.saturating_add(extra.ceil() as u64);
+        }
+        Some(frames)
+    }
+
+    pub fn kind(&self, index: usize) -> Option<MidiEffectKind> {
+        self.devices.get(index).map(|device| device.settings.kind)
+    }
+
+    /// Updates a live device parameter without resetting held notes or pending events.
+    pub fn set_parameter(&mut self, device: usize, param: usize, value: f32) -> bool {
+        self.devices
+            .get_mut(device)
+            .is_some_and(|device| device.settings.set_parameter(param, value))
+    }
+
+    /// Latest Arp CC lane output. The host resolves the destination and applies the depth.
+    pub fn cc_value(&self, device: usize) -> Option<f32> {
+        match &self.devices.get(device)?.effect {
+            Effect::Arp(arp) => Some(arp.cc_value()),
+            _ => None,
+        }
+    }
+
+    /// Saves positional parameters along with the original project metadata.
+    pub fn device_state(&self, index: usize) -> Option<Value> {
+        self.devices
+            .get(index)
+            .map(|device| device.settings.snapshot())
+    }
+
+    /// Sets device bypass. A running host can reset the chain and release instrument
+    /// voices at the next graph revision, as Nota does when toggling device bypass.
+    pub fn set_bypassed(&mut self, index: usize, bypassed: bool) -> bool {
+        let Some(device) = self.devices.get_mut(index) else {
+            return false;
+        };
+        device.settings.bypassed = bypassed;
+        true
+    }
+
+    /// Count and last twelve input/output velocity pairs, in chronological order.
+    pub fn velocity_stats(&self, index: usize) -> Option<(u32, [(u8, u8); 12])> {
+        match &self.devices.get(index)?.effect {
+            Effect::Velocity(effect) => Some(effect.stats()),
+            _ => None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for device in &mut self.devices {
+            device.effect.reset();
+        }
+    }
+
+    /// A transport loop wrap shifts beat-clock state but preserves the pending real-time events.
+    pub fn time_jump(&mut self, delta_beats: f64) {
+        if delta_beats.is_finite() {
+            for device in &mut self.devices {
+                device.effect.time_jump(delta_beats);
+            }
+        }
+    }
+
+    pub fn process(
+        &mut self,
+        start_frame: u64,
+        frames: u32,
+        input: &[MidiEvent],
+        emit: impl FnMut(MidiEvent),
+    ) {
+        self.process_with_note_lengths(start_frame, frames, input, |_| None, emit);
+    }
+
+    pub fn process_with_note_lengths(
+        &mut self,
+        start_frame: u64,
+        frames: u32,
+        input: &[MidiEvent],
+        note_duration: impl Fn(u64) -> Option<f64>,
+        emit: impl FnMut(MidiEvent),
+    ) {
+        self.process_limited(
+            start_frame,
+            frames,
+            input,
+            MAX_BLOCK_NOTES,
+            note_duration,
+            emit,
+        );
+    }
+
+    /// Applies the note-buffer limit to each effect. Controller events use their own path.
+    pub fn process_limited(
+        &mut self,
+        start_frame: u64,
+        frames: u32,
+        input: &[MidiEvent],
+        note_limit: usize,
+        note_duration: impl Fn(u64) -> Option<f64>,
+        mut emit: impl FnMut(MidiEvent),
+    ) {
+        self.overflowed = false;
+        if frames == 0 {
+            return;
+        }
+        if self.devices.is_empty() {
+            input
+                .iter()
+                .copied()
+                .filter(|e| e.frame_offset < frames)
+                .for_each(emit);
+            return;
+        }
+        let mut limit = note_limit.min(MAX_BLOCK_NOTES);
+        let mut start = 0;
+        let mut origin = 0;
+        let mut last_reset = None;
+        for (index, event) in input.iter().enumerate() {
+            if event.frame_offset >= frames || event.kind != MidiEventKind::AllNotesOff {
+                continue;
+            }
+            let end = event.frame_offset;
+            if end > origin {
+                limit -= self.segment(
+                    start_frame,
+                    origin,
+                    end - origin,
+                    &input[start..index],
+                    limit,
+                    &note_duration,
+                    &mut emit,
+                );
+            }
+            if last_reset != Some(end) {
+                self.reset();
+                last_reset = Some(end);
+            }
+            emit(*event);
+            origin = end;
+            start = index + 1;
+        }
+        self.segment(
+            start_frame,
+            origin,
+            frames - origin,
+            &input[start..],
+            limit,
+            &note_duration,
+            &mut emit,
+        );
+    }
+
+    /// Processes a block and returns whether every generated event fit the effect buffers.
+    pub fn process_limited_checked(
+        &mut self,
+        start_frame: u64,
+        frames: u32,
+        input: &[MidiEvent],
+        note_limit: usize,
+        note_duration: impl Fn(u64) -> Option<f64>,
+        emit: impl FnMut(MidiEvent),
+    ) -> bool {
+        self.process_limited(start_frame, frames, input, note_limit, note_duration, emit);
+        !self.overflowed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn segment(
+        &mut self,
+        start_frame: u64,
+        origin: u32,
+        frames: u32,
+        input: &[MidiEvent],
+        limit: usize,
+        note_duration: &impl Fn(u64) -> Option<f64>,
+        emit: &mut impl FnMut(MidiEvent),
+    ) -> usize {
+        let beat = self.tempo.frame_to_beat(
+            start_frame.saturating_add(u64::from(origin)),
+            self.sample_rate,
+        );
+        let block = Block {
+            clock: self.clock,
+            frames,
+            beat,
+            spb: f64::from(self.sample_rate) * 60.0 / self.tempo.bpm_at(beat),
+            sample_rate: f64::from(self.sample_rate),
+        };
+        self.clock = block.end();
+        let input = input
+            .iter()
+            .copied()
+            .filter(|e| (origin..origin + frames).contains(&e.frame_offset));
+        let notes = input
+            .clone()
+            .filter_map(|e| Note::input(e, note_duration, origin));
+        let (first, rest) = self.devices.split_first_mut().unwrap();
+        self.a.clear();
+        first.effect.process(
+            &mut first.settings,
+            block,
+            notes,
+            &mut Output {
+                notes: &mut self.a,
+                limit,
+                overflowed: &mut self.overflowed,
+            },
+        );
+        for device in rest {
+            self.b.clear();
+            device.effect.process(
+                &mut device.settings,
+                block,
+                self.a.iter().copied(),
+                &mut Output {
+                    notes: &mut self.b,
+                    limit,
+                    overflowed: &mut self.overflowed,
+                },
+            );
+            std::mem::swap(&mut self.a, &mut self.b);
+        }
+        self.order.clear();
+        self.order.extend(0..self.a.len());
+        self.order.sort_unstable_by_key(|&i| {
+            let note = self.a[i];
+            (note.offset, event_priority(note.event(origin).kind), i)
+        });
+        let mut other = input
+            .filter(|e| {
+                !matches!(
+                    e.kind,
+                    MidiEventKind::NoteOn { .. } | MidiEventKind::NoteOff { .. }
+                )
+            })
+            .peekable();
+        for &index in &self.order {
+            let note = self.a[index].event(origin);
+            while other.peek().is_some_and(|e| {
+                (e.frame_offset, event_priority(e.kind))
+                    <= (note.frame_offset, event_priority(note.kind))
+            }) {
+                emit(other.next().unwrap());
+            }
+            emit(note);
+        }
+        other.for_each(emit);
+        self.order.len()
+    }
+}
+
+fn event_priority(kind: MidiEventKind) -> u8 {
+    match kind {
+        MidiEventKind::AllNotesOff => 0,
+        MidiEventKind::NoteOff { .. } => 1,
+        MidiEventKind::ControlChange {
+            controller: 64..=69,
+            value: 0,
+        } => 2,
+        MidiEventKind::Articulation { .. } => 3,
+        MidiEventKind::ControlChange { .. }
+        | MidiEventKind::ProgramChange { .. }
+        | MidiEventKind::PitchBend { .. }
+        | MidiEventKind::ChannelPressure { .. }
+        | MidiEventKind::PolyPressure { .. } => 4,
+        MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => 5,
+        MidiEventKind::NoteOn { .. } => 6,
+        MidiEventKind::Expression { .. } => 7,
+    }
+}
+
+fn u01(state: &mut u32) -> f32 {
+    *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+    (*state >> 8) as f32 / 16777216.0
+}

@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Scheduling behavior derived from Nota ea4778c2.
+
+mod clip;
+mod manifest;
+mod player;
+
+use ndms_project::ProjectDocument;
+use ndms_transport::TempoMap;
+
+pub use player::{MidiPlayer, SessionAudioSegment, SessionAudioSource, SlotChange};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpressionDimension {
+    Pitch,
+    Pressure,
+    Timbre,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MidiEventKind {
+    NoteOn {
+        note_id: u64,
+        pitch: u8,
+        velocity: u8,
+    },
+    NoteOff {
+        note_id: u64,
+        pitch: u8,
+        velocity: u8,
+    },
+    ControlChange {
+        controller: u8,
+        value: u8,
+    },
+    PolyPressure {
+        pitch: u8,
+        value: u8,
+    },
+    ChannelPressure {
+        value: u8,
+    },
+    PitchBend {
+        value: u16,
+    },
+    ProgramChange {
+        program: u8,
+    },
+    Expression {
+        note_id: u64,
+        pitch: u8,
+        dimension: ExpressionDimension,
+        value: f32,
+    },
+    Articulation {
+        index: u16,
+    },
+    AllNotesOff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiEvent {
+    pub frame_offset: u32,
+    pub track: usize,
+    /// Zero is local or unassigned. Other values index project output roles starting at one.
+    pub role: u16,
+    /// MIDI channel in zero-based wire order.
+    pub channel: u8,
+    pub kind: MidiEventKind,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MidiError {
+    #[error("invalid MIDI manifest field: {0}")]
+    Field(&'static str),
+    #[error("MIDI event or loop density exceeds the scheduler limit")]
+    Density,
+    #[error("scene {0} does not exist")]
+    Scene(usize),
+    #[error("track {0} does not exist")]
+    Track(usize),
+    #[error("scene {0} contains audio slots")]
+    SessionAudio(usize),
+    #[error("scene {0} changes the time signature")]
+    SessionMeter(usize),
+    #[error("track {0} does not support MIDI slot playback")]
+    SlotTrack(usize),
+    #[error("audio Session playback requires an audio segment consumer")]
+    SessionAudioSink,
+}
+
+#[derive(Clone, Copy)]
+struct Destination {
+    track: usize,
+    role: u16,
+    channel: Option<u8>,
+}
+
+impl Destination {
+    fn event(self, channel: u8, kind: MidiEventKind) -> MidiEvent {
+        MidiEvent {
+            frame_offset: 0,
+            track: self.track,
+            role: self.role,
+            channel: self.channel.unwrap_or(channel),
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Scheduled {
+    frame: u64,
+    event: MidiEvent,
+    order: usize,
+}
+
+impl Scheduled {
+    fn key(self) -> (u64, u8, usize) {
+        let priority = match self.event.kind {
+            MidiEventKind::AllNotesOff => 0,
+            MidiEventKind::NoteOff { .. } => 1,
+            MidiEventKind::ControlChange {
+                controller: 64..=69,
+                value: 0,
+            } => 2,
+            MidiEventKind::Articulation { .. } => 3,
+            MidiEventKind::ControlChange { .. }
+            | MidiEventKind::ProgramChange { .. }
+            | MidiEventKind::PitchBend { .. }
+            | MidiEventKind::ChannelPressure { .. }
+            | MidiEventKind::PolyPressure { .. } => 4,
+            MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => 5,
+            MidiEventKind::NoteOn { .. } => 6,
+            MidiEventKind::Expression { .. } => 7,
+        };
+        (self.frame, priority, self.order)
+    }
+}
+
+const MAX_EVENTS: usize = 1_048_576;
+const MAX_BLOCK_EVENTS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioSlot {
+    pub track: usize,
+    pub scene: usize,
+    pub manifest_slot_index: usize,
+    pub length_beats: f64,
+    pub looped: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackKind {
+    Audio,
+    Midi,
+    Other,
+}
+
+enum SlotContent {
+    Midi(clip::Clip),
+    Audio(AudioSlot),
+}
+
+struct Slot {
+    scene: usize,
+    content: SlotContent,
+    rules: player::SlotRules,
+}
+
+impl Slot {
+    fn length(&self) -> f64 {
+        match &self.content {
+            SlotContent::Midi(clip) => clip.length,
+            SlotContent::Audio(slot) => slot.length_beats,
+        }
+    }
+
+    fn looped(&self) -> bool {
+        match &self.content {
+            SlotContent::Midi(clip) => clip.loop_region.is_some(),
+            SlotContent::Audio(slot) => slot.looped,
+        }
+    }
+
+    fn midi(&self) -> Option<&clip::Clip> {
+        match &self.content {
+            SlotContent::Midi(clip) => Some(clip),
+            SlotContent::Audio(_) => None,
+        }
+    }
+}
+
+struct Track {
+    destination: Destination,
+    kind: TrackKind,
+    arrangements: Vec<clip::Clip>,
+    slots: Vec<Slot>,
+    no_stop: Vec<usize>,
+    channels: u16,
+    controllers: Vec<clip::Controller>,
+}
+
+impl Track {
+    fn release_events(&self, mut emit: impl FnMut(MidiEvent)) {
+        for channel in 0..16 {
+            if self.channels & (1 << channel) == 0 {
+                continue;
+            }
+            emit(self.destination.event(
+                channel,
+                MidiEventKind::ControlChange {
+                    controller: 64,
+                    value: 0,
+                },
+            ));
+            emit(self.destination.event(channel, MidiEventKind::AllNotesOff));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Scene {
+    bpm: Option<f64>,
+    has_audio: bool,
+    has_meter_change: bool,
+    follow: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct NoteIndex {
+    track: usize,
+    clip: usize,
+    note: usize,
+}
+
+pub struct MidiTimeline {
+    identity: u64,
+    tempo: TempoMap,
+    sample_rate: u32,
+    tracks: Vec<Track>,
+    arrangement: Vec<Scheduled>,
+    arrangement_tracks: Vec<Vec<usize>>,
+    arrangement_notes: Vec<Option<NoteIndex>>,
+    duration: u64,
+    scenes: Vec<Scene>,
+    quant: f64,
+    follow: bool,
+    seed: u64,
+    tempo_lane: bool,
+}
+
+impl MidiTimeline {
+    pub fn prepare(
+        doc: &ProjectDocument,
+        tempo: &TempoMap,
+        sample_rate: u32,
+    ) -> Result<Self, MidiError> {
+        let mut timeline = manifest::parse(doc.manifest(), tempo, sample_rate)?;
+        let clock = clip::Clock::new(tempo, sample_rate);
+        let mut arrangement = Vec::new();
+        for (track_index, track) in timeline.tracks.iter().enumerate() {
+            for (clip_index, clip) in track.arrangements.iter().enumerate() {
+                for (note_index, note) in clip.notes.iter().enumerate() {
+                    timeline.arrangement_notes[note.id as usize] = Some(NoteIndex {
+                        track: track_index,
+                        clip: clip_index,
+                        note: note_index,
+                    });
+                }
+                let nominal_end = tempo.beat_to_frame(clip.start + clip.length, sample_rate);
+                timeline.duration = timeline.duration.max(nominal_end);
+                let mut sink = clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX);
+                clip.schedule(
+                    track.destination,
+                    &clock,
+                    clip::Placement::Arrangement,
+                    false,
+                    timeline.seed,
+                    &mut sink,
+                )?;
+            }
+        }
+        for track in &timeline.tracks {
+            let mut sink = clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX);
+            for controller in &track.controllers {
+                controller.schedule_timeline(track.destination, &clock, false, &mut sink)?;
+            }
+        }
+        arrangement.sort_unstable_by_key(|event| event.key());
+        timeline
+            .arrangement_tracks
+            .resize_with(timeline.tracks.len(), Vec::new);
+        for (index, entry) in arrangement.iter().enumerate() {
+            timeline.arrangement_tracks[entry.event.track].push(index);
+        }
+        if let Some(last) = arrangement.last() {
+            timeline.duration = timeline.duration.max(last.frame.saturating_add(1));
+        }
+        timeline.arrangement = arrangement;
+        Ok(timeline)
+    }
+
+    pub fn duration_frames(&self) -> u64 {
+        self.duration
+    }
+
+    pub fn arrangement_events(
+        &self,
+        start_frame: u64,
+        frames: u32,
+        mut emit: impl FnMut(MidiEvent),
+    ) {
+        let end = start_frame.saturating_add(u64::from(frames));
+        let first = self
+            .arrangement
+            .partition_point(|entry| entry.frame < start_frame);
+        for entry in &self.arrangement[first..] {
+            if entry.frame >= end {
+                break;
+            }
+            emit(MidiEvent {
+                frame_offset: (entry.frame - start_frame) as u32,
+                ..entry.event
+            });
+        }
+    }
+
+    pub fn arrangement_track_events(
+        &self,
+        track: usize,
+        start_frame: u64,
+        frames: u32,
+        mut emit: impl FnMut(MidiEvent),
+    ) {
+        let Some(indices) = self.arrangement_tracks.get(track) else {
+            return;
+        };
+        let end = start_frame.saturating_add(u64::from(frames));
+        let first = indices.partition_point(|index| self.arrangement[*index].frame < start_frame);
+        for &index in &indices[first..] {
+            let entry = self.arrangement[index];
+            if entry.frame >= end {
+                break;
+            }
+            emit(MidiEvent {
+                frame_offset: (entry.frame - start_frame) as u32,
+                ..entry.event
+            });
+        }
+    }
+
+    /// Largest per-track event count in any window of this many frames.
+    pub fn arrangement_max_track_events(&self, frames: u32) -> usize {
+        let mut maximum = 0;
+        let frames = u64::from(frames);
+        if frames == 0 {
+            return maximum;
+        }
+        for indices in &self.arrangement_tracks {
+            let mut first = 0;
+            for (end, &index) in indices.iter().enumerate() {
+                let frame = self.arrangement[index].frame;
+                while frame - self.arrangement[indices[first]].frame >= frames {
+                    first += 1;
+                }
+                maximum = maximum.max(end + 1 - first);
+            }
+        }
+        maximum
+    }
+
+    pub fn arrangement_note_length_beats(&self, note_id: u64) -> Option<f64> {
+        let source = (note_id >> 32) as usize;
+        let index = self.arrangement_notes.get(source).copied().flatten()?;
+        let clip = &self.tracks[index.track].arrangements[index.clip];
+        clip.note_length(&clip.notes[index.note], note_id as u32)
+    }
+
+    /// Release channels on this snapshot's destinations before switching graphs or bindings.
+    pub fn release_events(&self, mut emit: impl FnMut(MidiEvent)) {
+        for track in &self.tracks {
+            track.release_events(&mut emit);
+        }
+    }
+
+    pub fn audio_slots(&self) -> impl Iterator<Item = AudioSlot> + '_ {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.slots)
+            .filter_map(|slot| match slot.content {
+                SlotContent::Audio(audio) => Some(audio),
+                SlotContent::Midi(_) => None,
+            })
+    }
+
+    pub fn new_player(&self) -> MidiPlayer {
+        MidiPlayer::new(self, false)
+    }
+
+    pub fn new_player_with_audio(&self) -> MidiPlayer {
+        MidiPlayer::new(self, true)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota Prism. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use super::parameter_index;
+use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use std::f32::consts::SQRT_2;
+use std::f64::consts::PI;
+
+const DEFAULTS: [f32; 53] = [
+    1.0,
+    0.5,
+    0.0,
+    318.0 / 1000.0,
+    0.693,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.7,
+    0.5,
+    0.6618,
+    0.5767,
+    0.5,
+    0.0,
+    0.5,
+    0.6214,
+    0.7124,
+    0.6401,
+    0.5,
+    0.25,
+    0.0,
+    0.7,
+    0.5,
+    0.5752,
+    0.5317,
+    0.5,
+    0.0,
+    0.5,
+    0.6214,
+    0.7124,
+    0.6401,
+    0.5,
+    0.25,
+    0.0,
+    0.7,
+    0.5,
+    0.4886,
+    0.4683,
+    0.5,
+    0.0,
+    0.5,
+    0.6214,
+    0.7124,
+    0.6401,
+    0.5,
+    0.25,
+    0.0,
+    0.0,
+];
+
+const NAMES: [&str; 53] = [
+    "Amount",
+    "Output",
+    "Bands",
+    "Crossover Low",
+    "Crossover High",
+    "Detect",
+    "Lookahead",
+    "Auto Makeup",
+    "Soft Clip",
+    "SC Listen",
+    "Solo",
+    "Peak Hold",
+    "Mix",
+    "Low Above Thresh",
+    "Low Above Ratio",
+    "Low Attack",
+    "Low Release",
+    "Low Gain",
+    "Low Below On",
+    "Low Below Thresh",
+    "Low Below Ratio",
+    "Low Below Attack",
+    "Low Below Release",
+    "Low Floor",
+    "Low Knee",
+    "Low Auto Release",
+    "Mid Above Thresh",
+    "Mid Above Ratio",
+    "Mid Attack",
+    "Mid Release",
+    "Mid Gain",
+    "Mid Below On",
+    "Mid Below Thresh",
+    "Mid Below Ratio",
+    "Mid Below Attack",
+    "Mid Below Release",
+    "Mid Floor",
+    "Mid Knee",
+    "Mid Auto Release",
+    "High Above Thresh",
+    "High Above Ratio",
+    "High Attack",
+    "High Release",
+    "High Gain",
+    "High Below On",
+    "High Below Thresh",
+    "High Below Ratio",
+    "High Below Attack",
+    "High Below Release",
+    "High Floor",
+    "High Knee",
+    "High Auto Release",
+    "View",
+];
+
+#[derive(Clone, Copy)]
+struct Crossover {
+    a1: f32,
+    a2: f32,
+    a3: f32,
+}
+
+impl Crossover {
+    fn at(hz: f32, rate: f64) -> Self {
+        let hz = f64::from(hz).clamp(10.0_f64.min(rate * 0.45), rate * 0.45);
+        let g = (PI * hz / rate).tan();
+        let a1 = (1.0 / (1.0 + g * (g + f64::from(SQRT_2)))) as f32;
+        let a2 = (g * f64::from(a1)) as f32;
+        let a3 = (g * f64::from(a2)) as f32;
+        Self { a1, a2, a3 }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Section {
+    ic1: f64,
+    ic2: f64,
+}
+
+impl Section {
+    fn split(&mut self, x: f32, c: Crossover) -> [f32; 3] {
+        let v3 = f64::from(x) - self.ic2;
+        let band = f64::from(c.a1) * self.ic1 + f64::from(c.a2) * v3;
+        let low = self.ic2 + f64::from(c.a2) * self.ic1 + f64::from(c.a3) * v3;
+        self.ic1 = 2.0 * band - self.ic1;
+        self.ic2 = 2.0 * low - self.ic2;
+        let high = f64::from(x) - f64::from(SQRT_2) * band - low;
+        [low as f32, band as f32, high as f32]
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Splitter {
+    first: [Section; 3],
+    second: [Section; 4],
+}
+
+impl Splitter {
+    fn run(&mut self, x: f32, bands: usize, [lo, hi]: [Crossover; 2]) -> [f32; 3] {
+        if bands == 1 {
+            return [0.0, x, 0.0];
+        }
+        let [low, band, _] = self.first[0].split(x, lo);
+        let high = x - SQRT_2 * band - low;
+        let low = self.first[1].split(low, lo)[0];
+        let rest = self.first[2].split(high, lo)[2];
+        if bands == 2 {
+            return [low, rest, 0.0];
+        }
+        let allpass = low - 2.0 * SQRT_2 * self.second[0].split(low, hi)[1];
+        let [mid, band, _] = self.second[1].split(rest, hi);
+        let high = rest - SQRT_2 * band - mid;
+        [
+            allpass,
+            self.second[2].split(mid, hi)[0],
+            self.second[3].split(high, hi)[2],
+        ]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Dynamics {
+    threshold: f32,
+    slope: f32,
+    attack: f32,
+    release: f32,
+}
+
+struct BandConfig {
+    above: Dynamics,
+    below: Dynamics,
+    slow_attack: f32,
+    fast_release: f32,
+    slow_release: f32,
+    gain: f32,
+    floor: f32,
+    knee: f32,
+    below_on: bool,
+    auto_release: bool,
+}
+
+impl BandConfig {
+    fn new(params: &[f32], amount: f32, auto_makeup: bool, rate: f64) -> Self {
+        let attack_ms = |value: f32| 0.1 * 3000.0_f64.powf(f64::from(value));
+        let release_ms = |value: f32| 5.0 * 600.0_f64.powf(f64::from(value));
+        let coefficient = |ms: f64| (-1.0 / (ms * 0.001 * rate)).exp() as f32;
+        let threshold = (-60.0 + 60.0 * f64::from(params[0])) as f32;
+        let slope = params[1] * amount;
+        let atk = attack_ms(params[2]);
+        let rel = release_ms(params[3]);
+        let below_on = params[5] >= 0.5;
+        Self {
+            above: Dynamics {
+                threshold,
+                slope,
+                attack: coefficient(atk),
+                release: coefficient(rel),
+            },
+            below: Dynamics {
+                threshold: (-80.0 + 80.0 * f64::from(params[6])) as f32,
+                slope: if below_on {
+                    (4.0_f64.powf((f64::from(params[7]) - 0.5) * 2.0) - 1.0) as f32 * amount
+                } else {
+                    0.0
+                },
+                attack: coefficient(attack_ms(params[8])),
+                release: coefficient(release_ms(params[9])),
+            },
+            slow_attack: coefficient((atk * 4.0).max(60.0)),
+            fast_release: coefficient(rel * 0.4),
+            slow_release: coefficient(rel * 2.5),
+            gain: (params[4] - 0.5) * 48.0
+                + if auto_makeup {
+                    0.5 * slope * -threshold
+                } else {
+                    0.0
+                },
+            floor: params[10] * 48.0,
+            knee: params[11] * 24.0,
+            below_on,
+            auto_release: params[12] >= 0.5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Band {
+    mean_square: f32,
+    above_envelope: f32,
+    slow_envelope: f32,
+    below_envelope: f32,
+    above_threshold: f32,
+    above_slope: f32,
+    below_threshold: f32,
+    below_slope: f32,
+    gain: f32,
+}
+
+fn envelope(value: f32, prior: f32, attack: f32, release: f32) -> f32 {
+    value + if value > prior { attack } else { release } * (prior - value)
+}
+
+fn knee(level: f32, width: f32) -> f32 {
+    if width > 0.01 && level.abs() <= width * 0.5 {
+        let offset = level + 0.5 * width;
+        offset * offset / (2.0 * width)
+    } else {
+        level.max(0.0)
+    }
+}
+
+fn gain(db: f32) -> f32 {
+    (db * 0.166_096_4).exp2()
+}
+
+impl Band {
+    fn update(&mut self, key: Frame, rms: Option<f32>, config: &BandConfig, smooth: f32) -> f32 {
+        let [left, right] = key;
+        let rectified = if let Some(coef) = rms {
+            self.mean_square =
+                coef * self.mean_square + (1.0 - coef) * 0.5 * (left * left + right * right);
+            self.mean_square.sqrt()
+        } else {
+            left.abs().max(right.abs())
+        };
+        let release = if config.auto_release {
+            config.fast_release
+        } else {
+            config.above.release
+        };
+        self.above_envelope =
+            envelope(rectified, self.above_envelope, config.above.attack, release);
+        self.slow_envelope = if config.auto_release {
+            envelope(
+                rectified,
+                self.slow_envelope,
+                config.slow_attack,
+                config.slow_release,
+            )
+        } else {
+            self.above_envelope
+        };
+        self.below_envelope = envelope(
+            rectified,
+            self.below_envelope,
+            config.below.attack,
+            config.below.release,
+        );
+        self.above_threshold += smooth * (config.above.threshold - self.above_threshold);
+        self.above_slope += smooth * (config.above.slope - self.above_slope);
+        self.below_threshold += smooth * (config.below.threshold - self.below_threshold);
+        self.below_slope += smooth * (config.below.slope - self.below_slope);
+        self.gain += smooth * (config.gain - self.gain);
+        let level = 20.0
+            * self
+                .above_envelope
+                .max(self.slow_envelope)
+                .max(1.0e-6)
+                .log10();
+        let mut dynamic_gain = -self.above_slope * knee(level - self.above_threshold, config.knee);
+        if config.below_on || self.below_slope.abs() > 1.0e-5 {
+            let level = 20.0 * self.below_envelope.max(1.0e-6).log10();
+            let below = -self.below_slope * knee(self.below_threshold - level, config.knee);
+            dynamic_gain += below.clamp(-config.floor, config.floor);
+        }
+        gain(dynamic_gain + self.gain)
+    }
+}
+
+fn crossover_hz(param: f32) -> f32 {
+    20.0 * 1000.0_f32.powf(param)
+}
+
+struct Prism {
+    params: [f32; 53],
+    rate: f64,
+    splitters: [Splitter; 3],
+    bands: [Band; 3],
+    delay: Vec<[Frame; 3]>,
+    write: usize,
+    control: usize,
+    xovers: [f32; 2],
+    mix: f32,
+    output: f32,
+    quiet: usize,
+}
+
+pub(super) fn prepare(
+    state: &DeviceState<'_>,
+    spec: PrepareSpec,
+) -> Result<Box<dyn Processor>, EffectError> {
+    state.reject_bytes()?;
+    let rate = f64::from(spec.sample_rate);
+    let mut result = Prism {
+        params: state
+            .parameters(DEFAULTS)?
+            .map(|value| value.clamp(0.0, 1.0)),
+        rate,
+        splitters: Default::default(),
+        bands: Default::default(),
+        delay: vec![[[0.0; 2]; 3]; (rate * 0.0105) as usize + 2],
+        write: 0,
+        control: 0,
+        xovers: [0.0; 2],
+        mix: 1.0,
+        output: 1.0,
+        quiet: 0,
+    };
+    result.reset();
+    Ok(Box::new(result))
+}
+
+impl Prism {
+    fn band_configs(&self, makeup: bool) -> [BandConfig; 3] {
+        std::array::from_fn(|band| {
+            BandConfig::new(
+                &self.params[13 + band * 13..],
+                self.params[0],
+                makeup,
+                self.rate,
+            )
+        })
+    }
+
+    fn coefficients(&self) -> [Crossover; 2] {
+        self.xovers
+            .map(|value| Crossover::at(value.exp(), self.rate))
+    }
+}
+
+impl Processor for Prism {
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        let p = self.params;
+        let count = 3 - (p[2] * 2.0).round() as usize;
+        let active = [count >= 2, true, count >= 3];
+        let solo = ((p[10] * 3.0).round() as usize)
+            .checked_sub(1)
+            .filter(|&band| active[band]);
+        let sc = context
+            .sidechain
+            .filter(|key| key.frames.len() >= frames.len());
+        let sc_gain = sc.map_or(1.0, |key| 10.0_f32.powf(key.gain_db / 20.0));
+        let latency = self.latency_frames();
+        let in_silent = frames.iter().flatten().all(|value| value.abs() <= 1.0e-5);
+        let key_silent = sc.is_none_or(|key| {
+            key.frames
+                .iter()
+                .flatten()
+                .all(|value| value.abs() <= 1.0e-5)
+        });
+        let delay_len = self.delay.len();
+        if in_silent && key_silent && self.quiet > 16_384 {
+            for _ in frames {
+                self.delay[self.write] = [[0.0; 2]; 3];
+                self.write = (self.write + 1) % delay_len;
+            }
+            return;
+        }
+
+        let config = self.band_configs(p[7] >= 0.5);
+        let smooth = (1.0 - (-1.0 / (0.015 * self.rate)).exp()) as f32;
+        let x_smooth = (1.0 - (-16.0 / (0.020 * self.rate)).exp()) as f32;
+        let rms = (p[5] >= 0.5).then(|| (-1.0 / (0.010 * self.rate)).exp() as f32);
+        let output = gain((p[1] - 0.5) * 48.0);
+        let mut low = crossover_hz(p[3]).clamp(30.0, 12_000.0);
+        let mut high = crossover_hz(p[4]).clamp(40.0, 16_000.0);
+        if high < low * 1.26 {
+            high = (low * 1.26).min(16_000.0);
+            low = low.min(high / 1.26);
+        }
+        let targets = [low.ln(), high.ln()];
+        let mut c = self.coefficients();
+        let mut out_silent = true;
+        for (index, frame) in frames.iter_mut().enumerate() {
+            if self.control == 0 {
+                self.control = 16;
+                for (value, target) in self.xovers.iter_mut().zip(targets) {
+                    *value += x_smooth * (target - *value);
+                }
+                c = self.coefficients();
+            }
+            self.control -= 1;
+            let l = self.splitters[0].run(frame[0], count, c);
+            let r = self.splitters[1].run(frame[1], count, c);
+            let key = sc.map(|key| {
+                let [l, r] = key.frames[index];
+                self.splitters[2].run((l + r) * 0.5 * sc_gain, count, c)
+            });
+            let mut wet = [0.0; 2];
+            let mut dry = [0.0; 2];
+            let mut listen = [0.0; 2];
+            let read = (self.write + delay_len - latency) % delay_len;
+            for band in 0..3 {
+                if !active[band] {
+                    continue;
+                }
+                let input = [l[band], r[band]];
+                let key = key.map_or(input, |key| [key[band]; 2]);
+                let gain = self.bands[band].update(key, rms, &config[band], smooth);
+                self.delay[self.write][band] = input;
+                let delayed = self.delay[read][band];
+                if solo.is_none_or(|selected| selected == band) {
+                    for channel in 0..2 {
+                        wet[channel] += delayed[channel] * gain;
+                        dry[channel] += delayed[channel];
+                        listen[channel] += key[channel];
+                    }
+                }
+            }
+            self.write = (self.write + 1) % delay_len;
+            self.output += smooth * (output - self.output);
+            if p[9] < 0.5 {
+                self.mix += smooth * (p[12] - self.mix);
+            }
+            for channel in 0..2 {
+                let value = if p[9] >= 0.5 {
+                    listen[channel]
+                } else {
+                    dry[channel] + self.mix * (wet[channel] - dry[channel])
+                } * self.output;
+                let ceiling = 0.966_050_86;
+                let threshold = 0.75 * ceiling;
+                frame[channel] = if p[8] >= 0.5 && value.abs() > threshold {
+                    (threshold
+                        + (ceiling - threshold)
+                            * ((value.abs() - threshold) / (ceiling - threshold)).tanh())
+                    .copysign(value)
+                } else {
+                    value
+                };
+                out_silent &= frame[channel].abs() <= 1.0e-5;
+            }
+        }
+        for (band, active) in self.bands.iter_mut().zip(active) {
+            if !active {
+                band.above_envelope = 0.0;
+                band.slow_envelope = 0.0;
+                band.below_envelope = 0.0;
+                band.mean_square = 0.0;
+            }
+        }
+        self.quiet = if in_silent && out_silent {
+            self.quiet.saturating_add(frames.len())
+        } else {
+            0
+        };
+    }
+
+    fn reset(&mut self) {
+        self.splitters = Default::default();
+        let config = self.band_configs(false);
+        self.bands = std::array::from_fn(|i| Band {
+            above_threshold: config[i].above.threshold,
+            below_threshold: config[i].below.threshold,
+            gain: config[i].gain,
+            ..Band::default()
+        });
+        self.delay.fill([[0.0; 2]; 3]);
+        self.write = 0;
+        self.control = 0;
+        self.quiet = 0;
+        self.xovers = [
+            crossover_hz(self.params[3]).ln(),
+            crossover_hz(self.params[4]).ln(),
+        ];
+        self.mix = self.params[12];
+        self.output = 1.0;
+    }
+
+    fn latency_frames(&self) -> usize {
+        (f64::from(self.params[6]) * 0.010 * self.rate).round() as usize
+    }
+
+    fn tail_frames(&self) -> u64 {
+        self.latency_frames() as u64 + u64::from((self.rate * 0.5) as u32)
+    }
+
+    fn parameter_count(&self) -> u32 {
+        NAMES.len() as u32
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        parameter_index(&NAMES, key)
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        if let Some(parameter) = self.params.get_mut(index as usize) {
+            let value = value.clamp(0.0, 1.0);
+            if *parameter != value {
+                *parameter = value;
+                self.quiet = 0;
+            }
+        }
+    }
+}

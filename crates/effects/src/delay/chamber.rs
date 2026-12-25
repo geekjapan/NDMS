@@ -1,0 +1,766 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota's Chamber at ea4778c2d0b1048340542d955fdaec28642636e7.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+mod algo;
+mod ir;
+mod kernel;
+
+use super::{Ring, Sleep, exp_map, finite, index, normalized, silent, tanh_precise};
+use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+
+const CHUNK: usize = 64;
+const EMPTY_STATE: &[u8] = b"CHMB\x01\x00\x00\x00\x00\x00\x00\x00";
+const DEFAULTS: [f32; 46] = [
+    0.5,
+    0.35,
+    1.0,
+    1.0,
+    std::f32::consts::FRAC_1_SQRT_2,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.5,
+    0.2,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.588,
+    0.5,
+    0.7,
+    0.613,
+    0.2,
+    0.0,
+    0.6,
+    0.25,
+    0.0,
+    0.0,
+    0.0,
+    0.41,
+    0.3,
+    0.5,
+    1.0,
+    1.0,
+    0.0,
+    0.5,
+    0.5,
+    1.0,
+    0.5,
+    0.0,
+    0.548,
+    0.6666667,
+    0.5,
+    0.0,
+    0.5,
+    0.0,
+    1.0,
+    0.0,
+];
+const NAMES: [&str; 46] = [
+    "Blend",
+    "Dry/Wet",
+    "Conv On",
+    "Algo On",
+    "Dry Level",
+    "Routing",
+    "IR",
+    "IR Start",
+    "IR Decay",
+    "IR Attack",
+    "IR Size",
+    "Conv Predelay",
+    "Conv Sync",
+    "IR Reverse",
+    "IR True Stereo",
+    "Algo Mode",
+    "Algo Decay",
+    "Algo Size",
+    "Algo Diffusion",
+    "Algo Damping",
+    "Algo Predelay",
+    "Algo Sync",
+    "Algo Low Decay",
+    "Algo High Decay",
+    "Freeze",
+    "Freeze In",
+    "Algo Vintage",
+    "Mod Rate",
+    "Mod Depth",
+    "Shimmer Amount",
+    "Shimmer Pitch",
+    "Shimmer Feedback",
+    "EQ Low Cut",
+    "EQ Low Gain",
+    "EQ High Shelf",
+    "EQ High Cut",
+    "EQ Position",
+    "Duck Amount",
+    "Duck Release",
+    "Output",
+    "Width",
+    "Bass Mono",
+    "Quality",
+    "Wet Only",
+    "Zero Latency",
+    "View",
+];
+const DIVISIONS: [f64; 13] = [
+    1.0 / 16.0,
+    1.0 / 12.0,
+    1.0 / 8.0,
+    1.0 / 6.0,
+    1.0 / 4.0,
+    1.0 / 3.0,
+    3.0 / 8.0,
+    1.0 / 2.0,
+    2.0 / 3.0,
+    3.0 / 4.0,
+    1.0,
+    1.5,
+    2.0,
+];
+
+pub(super) fn prepare(
+    state: &DeviceState<'_>,
+    spec: PrepareSpec,
+) -> Result<Box<dyn Processor>, EffectError> {
+    let params = normalized(state, DEFAULTS)?;
+    let rate = f64::from(spec.sample_rate);
+    let user_ir = ir::decode(state.bytes)?;
+    let choice = (params[6] * 16.0).round() as usize;
+    let impulse = if choice < 16 {
+        ir::builtin(choice)
+    } else {
+        user_ir
+            .as_ref()
+            .ok_or_else(|| EffectError::Invalid("Chamber user IR is missing".into()))?
+    };
+    let true_stereo = params[14] >= 0.5;
+    use kernel::Path;
+    let mono = true_stereo && impulse.channels.len() == 2;
+    let (channels, paths) = match impulse.channels.len() {
+        1 => (
+            vec![0],
+            vec![
+                Path {
+                    input: 0,
+                    output: 0,
+                    impulse: 0,
+                },
+                Path {
+                    input: 1,
+                    output: 1,
+                    impulse: 0,
+                },
+            ],
+        ),
+        2 => (
+            vec![0, 1],
+            vec![
+                Path {
+                    input: 0,
+                    output: 0,
+                    impulse: 0,
+                },
+                Path {
+                    input: usize::from(!mono),
+                    output: 1,
+                    impulse: 1,
+                },
+            ],
+        ),
+        4 if true_stereo => (
+            vec![0, 1, 2, 3],
+            vec![
+                Path {
+                    input: 0,
+                    output: 0,
+                    impulse: 0,
+                },
+                Path {
+                    input: 0,
+                    output: 1,
+                    impulse: 1,
+                },
+                Path {
+                    input: 1,
+                    output: 0,
+                    impulse: 2,
+                },
+                Path {
+                    input: 1,
+                    output: 1,
+                    impulse: 3,
+                },
+            ],
+        ),
+        4 => (
+            vec![0, 3],
+            vec![
+                Path {
+                    input: 0,
+                    output: 0,
+                    impulse: 0,
+                },
+                Path {
+                    input: 1,
+                    output: 1,
+                    impulse: 1,
+                },
+            ],
+        ),
+        _ => {
+            return Err(EffectError::Unsupported(
+                "Chamber three-channel impulse response".into(),
+            ));
+        }
+    };
+    if impulse.channels[0].len() < 4 {
+        return Err(EffectError::Invalid(
+            "Chamber impulse response has fewer than four frames".into(),
+        ));
+    }
+    let grid = |index: usize| (params[index] * 4000.0).round() / 4000.0;
+    let attack = grid(9);
+    let quality = (params[42] * 2.0).round() as usize;
+    let shape = ir::Shape {
+        start: grid(7),
+        end: grid(8),
+        attack_ms: 500.0 * attack * attack,
+        size: exp_map(grid(10), 0.5, 2.0) as f32,
+        reverse: params[13] >= 0.5,
+        max_seconds: [3.0, 6.0, 10.0][quality],
+    };
+    let big = if rate <= 50_000.0 {
+        1024
+    } else if rate <= 100_000.0 {
+        2048
+    } else {
+        4096
+    };
+    let response = ir::shape(impulse, &channels, &shape, rate);
+    Ok(Box::new(Chamber {
+        params,
+        binary_state: state
+            .bytes
+            .filter(|bytes| !bytes.is_empty())
+            .unwrap_or(EMPTY_STATE)
+            .to_vec(),
+        rate,
+        spb: rate * 0.5,
+        kernel: kernel::Kernel::new(&response, paths, mono, params[44] >= 0.5, big),
+        algo: algo::Algo::new(rate),
+        predelay: std::array::from_fn(|_| Predelay::new(rate)),
+        eq: std::array::from_fn(|_| Biquad::default()),
+        eq_params: None,
+        mix: Mix::default(),
+        algorithm_remaining: 0,
+        algorithm_quiet: 0,
+        sleep: Sleep::default(),
+    }))
+}
+
+fn one_pole(hz: f64, rate: f64) -> f32 {
+    (1.0 - (-std::f64::consts::TAU * hz.min(rate * 0.49).max(1.0) / rate).exp()) as f32
+}
+
+fn flush(sample: f32) -> f32 {
+    if sample.abs() >= 1.0e-20 {
+        finite(sample)
+    } else {
+        0.0
+    }
+}
+
+fn cubic(previous: f32, current: f32, next: f32, after: f32, fraction: f32) -> f32 {
+    let c1 = 0.5 * (next - previous);
+    let c2 = (-2.5_f32).mul_add(current, previous) + 2.0 * next - 0.5 * after;
+    let c3 = (0.5 * (after - previous)) + 1.5 * (current - next);
+    c3.mul_add(fraction, c2)
+        .mul_add(fraction, c1)
+        .mul_add(fraction, current)
+}
+
+fn soft_clip(sample: f32) -> f32 {
+    let magnitude = sample.abs();
+    if magnitude <= 1.0 {
+        sample
+    } else {
+        (1.0 + 0.6 * tanh_precise((magnitude - 1.0) / 0.6)).copysign(sample)
+    }
+}
+
+fn linear_to_db(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) as i32 - 127) as f32;
+    let mantissa = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
+    let poly = 0.04400469_f32
+        .mul_add(mantissa, -0.19031903)
+        .mul_add(mantissa, 0.41234422)
+        .mul_add(mantissa, -0.70777017)
+        .mul_add(mantissa, 1.4417403);
+    6.0206 * mantissa.mul_add(poly, exponent)
+}
+
+fn db_to_linear(db: f32) -> f32 {
+    let exponent = db * 0.1660964;
+    let whole = exponent.floor();
+    let fraction = exponent - whole;
+    let poly = 0.00015404_f32
+        .mul_add(fraction, 0.00133336)
+        .mul_add(fraction, 0.00961813)
+        .mul_add(fraction, 0.05550411)
+        .mul_add(fraction, 0.2402265)
+        .mul_add(fraction, std::f32::consts::LN_2)
+        .mul_add(fraction, 1.0);
+    poly * f32::from_bits(((whole as i32 + 127) as u32) << 23)
+}
+
+#[derive(Default)]
+struct Biquad {
+    coefficients: Option<[f32; 5]>,
+    z: [Frame; 2],
+}
+
+impl Biquad {
+    fn tick(&mut self, mut sample: Frame) -> Frame {
+        if let Some([b0, b1, b2, a1, a2]) = self.coefficients {
+            for (value, state) in sample.iter_mut().zip(&mut self.z) {
+                let input = *value;
+                let output = b0.mul_add(input, state[0]);
+                state[0] = flush((-a1).mul_add(output, b1 * input) + state[1]);
+                state[1] = flush((-a2).mul_add(output, b2 * input));
+                *value = output;
+            }
+        }
+        sample
+    }
+
+    fn update(&mut self, coefficients: Option<[f64; 6]>) {
+        let was_active = self.coefficients.is_some();
+        self.coefficients = coefficients
+            .map(|[b0, b1, b2, a0, a1, a2]| [b0, b1, b2, a1, a2].map(|value| (value / a0) as f32));
+        if !was_active {
+            self.z = [[0.0; 2]; 2];
+        }
+    }
+}
+
+#[allow(clippy::approx_constant)] // Nota rounds the Butterworth Q to four decimal places.
+fn cut(hz: f64, rate: f64, high_pass: bool) -> [f64; 6] {
+    let (sin, cos) = (std::f64::consts::TAU * hz.min(rate * 0.45) / rate).sin_cos();
+    let alpha = sin / (2.0 * 0.7071);
+    let gain = if high_pass { 1.0 + cos } else { 1.0 - cos };
+    [
+        gain * 0.5,
+        if high_pass { -gain } else { gain },
+        gain * 0.5,
+        1.0 + alpha,
+        -2.0 * cos,
+        1.0 - alpha,
+    ]
+}
+
+fn shelf(hz: f64, db: f64, rate: f64, high: bool) -> [f64; 6] {
+    let (sin, cos) = (std::f64::consts::TAU * hz.min(rate * 0.45) / rate).sin_cos();
+    let gain = 10.0_f64.powf(db / 40.0);
+    let x = gain + 1.0;
+    let y = gain - 1.0;
+    let z = gain.sqrt() * sin * std::f64::consts::SQRT_2;
+    if high {
+        [
+            gain * (x + y * cos + z),
+            -2.0 * gain * (y + x * cos),
+            gain * (x + y * cos - z),
+            x - y * cos + z,
+            2.0 * (y - x * cos),
+            x - y * cos - z,
+        ]
+    } else {
+        [
+            gain * (x - y * cos + z),
+            2.0 * gain * (y - x * cos),
+            gain * (x - y * cos - z),
+            x + y * cos + z,
+            -2.0 * (y + x * cos),
+            x + y * cos - z,
+        ]
+    }
+}
+
+struct Predelay {
+    lines: [Ring; 2],
+    current: f32,
+}
+
+impl Predelay {
+    fn new(rate: f64) -> Self {
+        Self {
+            lines: std::array::from_fn(|_| Ring::power_of_two((2.6 * rate) as usize + 8)),
+            current: -1.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.lines.iter_mut().for_each(Ring::clear);
+        self.current = -1.0;
+    }
+
+    fn tick(&mut self, frame: Frame, target: f32, glide: f32) -> Frame {
+        if self.current < 0.0 {
+            self.current = target;
+        }
+        self.current = glide.mul_add(target - self.current, self.current);
+        for (line, input) in self.lines.iter_mut().zip(frame) {
+            line.push(input);
+        }
+        self.lines.each_ref().map(|line| line.linear(self.current))
+    }
+
+    fn target(value: f32, sync: bool, spb: f64, rate: f64) -> f32 {
+        let value64 = f64::from(value);
+        let samples = if sync {
+            DIVISIONS[(value * 12.0).round() as usize] * spb
+        } else {
+            0.5 * value64 * value64 * rate
+        };
+        samples.min(2.5 * rate) as f32
+    }
+}
+
+struct Mix {
+    conv_active: bool,
+    algo_active: bool,
+    conv: f32,
+    algo: f32,
+    feed: f32,
+    wet: f32,
+    dry: f32,
+    output: f32,
+    width: f32,
+    duck_env: f32,
+    duck_gain: f32,
+    bass: Frame,
+}
+
+impl Default for Mix {
+    fn default() -> Self {
+        Self {
+            conv_active: true,
+            algo_active: true,
+            conv: 0.0,
+            algo: 0.0,
+            feed: 1.0,
+            wet: 0.0,
+            dry: 1.0,
+            output: 1.0,
+            width: 1.0,
+            duck_env: 0.0,
+            duck_gain: 1.0,
+            bass: [0.0; 2],
+        }
+    }
+}
+
+struct Chamber {
+    params: [f32; 46],
+    binary_state: Vec<u8>,
+    rate: f64,
+    spb: f64,
+    kernel: kernel::Kernel,
+    algo: algo::Algo,
+    predelay: [Predelay; 2],
+    eq: [Biquad; 4],
+    eq_params: Option<[f32; 4]>,
+    mix: Mix,
+    algorithm_remaining: usize,
+    algorithm_quiet: usize,
+    sleep: Sleep,
+}
+
+impl Chamber {
+    fn update_eq(&mut self) {
+        let params: [f32; 4] = self.params[32..36].try_into().unwrap();
+        if self.eq_params == Some(params) {
+            return;
+        }
+        self.eq_params = Some(params);
+        let [low_cut, low_shelf, high_shelf, high_cut] = params;
+        let low = exp_map(low_cut, 20.0, 2000.0);
+        let high = exp_map(high_cut, 1000.0, 20_000.0);
+        let low_db = (f64::from(low_shelf) - 0.5) * 36.0;
+        let high_db = (f64::from(high_shelf) - 0.5) * 36.0;
+        for (filter, coefficients) in self.eq.iter_mut().zip([
+            (low_cut > 0.001).then(|| cut(low, self.rate, true)),
+            (low_db.abs() > 0.05).then(|| shelf((low * 2.0).max(250.0), low_db, self.rate, false)),
+            (high_db.abs() > 0.05)
+                .then(|| shelf((high * 0.5).min(4000.0), high_db, self.rate, true)),
+            (high_cut < 0.999 && high < self.rate * 0.45).then(|| cut(high, self.rate, false)),
+        ]) {
+            filter.update(coefficients);
+        }
+    }
+}
+
+fn equalize(filters: &mut [Biquad; 4], mut sample: Frame) -> Frame {
+    for filter in filters {
+        sample = filter.tick(sample);
+    }
+    sample
+}
+
+impl Processor for Chamber {
+    fn parameter_count(&self) -> u32 {
+        DEFAULTS.len() as u32
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        index(&NAMES, key)
+    }
+
+    fn supports_parameter(&self, index: u32) -> bool {
+        // Replacing the convolution kernel belongs to graph preparation.
+        index < self.parameter_count() && !matches!(index, 6..=10 | 13 | 14 | 42 | 44)
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        if self.supports_parameter(index) && value.is_finite() {
+            self.params[index as usize] = value.clamp(0.0, 1.0);
+            self.sleep = Sleep::default();
+        }
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(self.binary_state.clone())
+    }
+
+    fn reset(&mut self) {
+        self.spb = self.rate * 0.5;
+        self.kernel.reset();
+        self.algo.reset(true);
+        self.predelay.iter_mut().for_each(Predelay::reset);
+        self.eq
+            .iter_mut()
+            .for_each(|filter| filter.z = [[0.0; 2]; 2]);
+        self.mix = Mix::default();
+        self.algorithm_remaining = 0;
+        self.algorithm_quiet = 0;
+        self.sleep = Sleep::default();
+    }
+
+    fn tail_frames(&self) -> u64 {
+        let p = self.params;
+        if p[24] >= 0.5 && p[3] >= 0.5 {
+            return u64::MAX;
+        }
+        let predelay = |value, sync: f32| {
+            if sync >= 0.5 {
+                2.5 * self.rate
+            } else {
+                0.5 * self.rate * f64::from(value) * f64::from(value)
+            }
+        };
+        let conv = if p[2] >= 0.5 || self.mix.conv > 0.0 {
+            predelay(p[11], p[12]) + (self.kernel.length + self.kernel.latency) as f64
+        } else {
+            0.0
+        };
+        let algo = if p[3] >= 0.5 || self.mix.algo > 0.0 {
+            predelay(p[20], p[21]) + algo::Control::new(&p).tail_seconds() * self.rate
+        } else {
+            0.0
+        };
+        let total = if p[5] >= 0.5 {
+            conv + algo
+        } else {
+            conv.max(algo)
+        };
+        (total + self.rate * 0.15).ceil() as u64
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        let rate = self.rate;
+        if context.bpm.is_finite() && context.bpm > 0.0 {
+            self.spb = (rate * 60.0 / context.bpm).max(1.0);
+        }
+        let p = self.params;
+        let in_silent = silent(frames);
+        let freeze = p[24] >= 0.5;
+        if in_silent && !freeze && self.sleep.idle {
+            return;
+        }
+        let conv_on = p[2] >= 0.5;
+        let algo_on = p[3] >= 0.5;
+        let wet_only = p[43] >= 0.5;
+        let serial = p[5] >= 0.5;
+        let eq_position = (p[36] * 2.0).round() as usize;
+        let out_gain = 10.0_f32.powf((-24.0 + 36.0 * p[39]) / 20.0);
+        let width = p[40] * 2.0;
+        let mono = if p[41] > 0.001 {
+            one_pole(exp_map(p[41], 30.0, 500.0), rate)
+        } else {
+            0.0
+        };
+        let duck = p[37] * 24.0;
+        let duck_release = (-1.0 / (exp_map(p[38], 20.0, 2000.0) * 0.001 * rate)).exp() as f32;
+        let duck_attack = (-1.0 / (0.003 * rate)).exp() as f32;
+        let conv_gain = if conv_on { (1.0 - p[0]).sqrt() } else { 0.0 };
+        let algo_gain = if algo_on { p[0].sqrt() } else { 0.0 };
+        let angle = p[1] * std::f32::consts::FRAC_PI_2;
+        let wet_mix = if wet_only { 1.0 } else { angle.sin() };
+        let dry_mix = if wet_only {
+            0.0
+        } else {
+            angle.cos() * (2.0 * p[4] * p[4])
+        };
+        let smooth = (1.0 - (-1.0 / (0.015 * rate)).exp()) as f32;
+        let glide = (1.0 - (-1.0 / (0.03 * rate)).exp()) as f32;
+        let conv_pre = (Predelay::target(p[11], p[12] >= 0.5, self.spb, rate)
+            - self.kernel.latency as f32)
+            .max(0.0);
+        let algo_pre = Predelay::target(p[20], p[21] >= 0.5, self.spb, rate);
+        let control = algo::Control::new(&p);
+        let algo_flight = control.flight_frames(rate);
+        self.update_eq();
+
+        let mix = &mut self.mix;
+        if conv_on && !mix.conv_active {
+            mix.conv_active = true;
+            self.kernel.reset();
+        }
+        if algo_on && !mix.algo_active {
+            mix.algo_active = true;
+            self.algo.reset(false);
+        }
+        let mut output_peak = 0.0_f32;
+        let mut feed_peak = 0.0_f32;
+        let feed_target: f32 = if freeze && p[25] < 0.5 { 0.0 } else { 1.0 };
+        for frames in frames.chunks_mut(CHUNK) {
+            let mut detector = [0.0_f32; CHUNK];
+            let mut conv = [[0.0; 2]; CHUNK];
+            let mut algo = [[0.0; 2]; CHUNK];
+            let mut algo_input = 0.0_f32;
+            for (i, frame) in frames.iter_mut().enumerate() {
+                *frame = frame.map(finite);
+                let peak = frame[0].abs().max(frame[1].abs());
+                let detector_coeff = if peak > mix.duck_env {
+                    duck_attack
+                } else {
+                    duck_release
+                };
+                mix.duck_env = detector_coeff.mul_add(mix.duck_env - peak, peak);
+                detector[i] = mix.duck_env;
+                mix.feed = smooth.mul_add(feed_target - mix.feed, mix.feed);
+                let mut feed = frame.map(|sample| sample * mix.feed);
+                feed_peak = feed_peak.max(feed[0].abs()).max(feed[1].abs());
+                if eq_position == 0 {
+                    feed = equalize(&mut self.eq, feed);
+                }
+                if mix.conv_active {
+                    let input = self.predelay[0].tick(feed, conv_pre, glide);
+                    conv[i] = self.kernel.tick(input);
+                }
+                if mix.algo_active {
+                    let input = if serial && mix.conv_active {
+                        conv[i]
+                    } else {
+                        feed
+                    };
+                    algo[i] = self.predelay[1].tick(input, algo_pre, glide);
+                    algo_input = algo_input.max(algo[i][0].abs()).max(algo[i][1].abs());
+                }
+            }
+            if mix.algo_active && (algo_input > 0.0 || freeze || self.algorithm_quiet < 4096) {
+                if algo_input > 0.0 {
+                    self.algorithm_remaining = algo_flight;
+                }
+                self.algo.process(&mut algo[..frames.len()], &control);
+                let peak = algo[..frames.len()]
+                    .iter()
+                    .flatten()
+                    .fold(0.0_f32, |peak, &sample| peak.max(sample.abs()));
+                if algo_input == 0.0 && peak < 1.0e-7 && self.algorithm_remaining == 0 {
+                    self.algorithm_quiet += frames.len();
+                } else {
+                    self.algorithm_quiet = 0;
+                }
+                self.algorithm_remaining = self.algorithm_remaining.saturating_sub(frames.len());
+                if self.algorithm_quiet >= 4096 {
+                    self.algo.reset(false);
+                }
+            }
+            for (i, frame) in frames.iter_mut().enumerate() {
+                mix.conv = smooth.mul_add(conv_gain - mix.conv, mix.conv);
+                mix.algo = smooth.mul_add(algo_gain - mix.algo, mix.algo);
+                let mut wet: Frame = std::array::from_fn(|channel| {
+                    conv[i][channel].mul_add(mix.conv, algo[i][channel] * mix.algo)
+                });
+                if eq_position == 1 {
+                    wet = equalize(&mut self.eq, wet);
+                }
+                let mid = 0.5 * (wet[0] + wet[1]);
+                mix.width = smooth.mul_add(width - mix.width, mix.width);
+                let mut side = 0.5 * (wet[0] - wet[1]) * mix.width;
+                if mono > 0.0 {
+                    mix.bass[0] = mono.mul_add(side - mix.bass[0], mix.bass[0]);
+                    mix.bass[1] = mono.mul_add(mix.bass[0] - mix.bass[1], mix.bass[1]);
+                    side -= mix.bass[1];
+                }
+                let duck_gain = if duck > 0.01 {
+                    let db = linear_to_db(detector[i].max(1.0e-6));
+                    db_to_linear(-duck * ((db + 42.0) / 30.0).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
+                mix.duck_gain = smooth.mul_add(duck_gain - mix.duck_gain, mix.duck_gain);
+                mix.wet = smooth.mul_add(wet_mix - mix.wet, mix.wet);
+                mix.dry = smooth.mul_add(dry_mix - mix.dry, mix.dry);
+                mix.output = smooth.mul_add(out_gain - mix.output, mix.output);
+                let mut result = [mid + side, mid - side];
+                for (sample, dry) in result.iter_mut().zip(*frame) {
+                    let wet = soft_clip(*sample * mix.duck_gain) * mix.wet;
+                    *sample = dry.mul_add(mix.dry, wet);
+                }
+                if eq_position == 2 {
+                    result = equalize(&mut self.eq, result);
+                }
+                *frame = result.map(|sample| finite(sample * mix.output));
+                output_peak = output_peak.max(frame[0].abs()).max(frame[1].abs());
+            }
+        }
+
+        if !conv_on && mix.conv_active && mix.conv < 1.0e-4 {
+            mix.conv_active = false;
+            mix.conv = 0.0;
+            self.kernel.reset();
+        }
+        if !algo_on && mix.algo_active && mix.algo < 1.0e-4 {
+            mix.algo_active = false;
+            mix.algo = 0.0;
+            self.algorithm_remaining = 0;
+            self.algorithm_quiet = 0;
+            self.algo.reset(false);
+        }
+        let flight = f64::from(
+            self.predelay[0]
+                .current
+                .max(self.predelay[1].current)
+                .max(0.0),
+        ) + (self.kernel.latency + algo_flight) as f64;
+        let rings = mix.conv_active && self.kernel.remaining > 0
+            || mix.algo_active && self.algorithm_remaining > 0;
+        self.sleep.observe(
+            in_silent && !freeze && !rings,
+            output_peak,
+            feed_peak,
+            frames.len(),
+            flight.ceil() as u64,
+        );
+    }
+}

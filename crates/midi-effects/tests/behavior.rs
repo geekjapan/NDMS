@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_midi_effects::{MidiChain, MidiEffectKind};
+use ndms_transport::TempoMap;
+use serde_json::{Value, json};
+
+struct Allocator;
+thread_local! {
+    static REALTIME: Cell<bool> = const { Cell::new(false) };
+    static REALTIME_HEAP_OPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[global_allocator]
+static ALLOCATOR: Allocator = Allocator;
+
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if REALTIME.get() {
+            REALTIME_HEAP_OPS.set(REALTIME_HEAP_OPS.get() + 1);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if REALTIME.get() {
+            REALTIME_HEAP_OPS.set(REALTIME_HEAP_OPS.get() + 1);
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn prepare(devices: Value) -> MidiChain {
+    MidiChain::prepare(
+        &json!({"midiEffects":devices}),
+        48_000,
+        &TempoMap::constant(120.0).unwrap(),
+    )
+    .unwrap()
+}
+
+fn defaults(kind: MidiEffectKind) -> Vec<f32> {
+    (0..kind.param_count())
+        .map(|i| kind.param(i).unwrap().default)
+        .collect()
+}
+
+fn note(offset: u32, on: bool, pitch: u8, velocity: u8, note_id: u64) -> MidiEvent {
+    let kind = if on {
+        MidiEventKind::NoteOn {
+            note_id,
+            pitch,
+            velocity,
+        }
+    } else {
+        MidiEventKind::NoteOff {
+            note_id,
+            pitch,
+            velocity,
+        }
+    };
+    MidiEvent {
+        frame_offset: offset,
+        track: 2,
+        role: 5,
+        channel: 3,
+        kind,
+    }
+}
+
+fn run(fx: &mut MidiChain, start: u64, frames: u32, input: &[MidiEvent]) -> Vec<MidiEvent> {
+    let mut output = Vec::new();
+    fx.process(start, frames, input, |e| output.push(e));
+    output
+}
+
+fn note_fields(event: MidiEvent) -> (u8, u8, u8, u64) {
+    match event.kind {
+        MidiEventKind::NoteOn {
+            pitch,
+            velocity,
+            note_id,
+        } => (1, pitch, velocity, note_id),
+        MidiEventKind::NoteOff {
+            pitch,
+            velocity,
+            note_id,
+        } => (0, pitch, velocity, note_id),
+        _ => panic!("expected note"),
+    }
+}
+
+fn assert_reference(label: &str, observed: impl IntoIterator<Item = String>) {
+    let mut found = false;
+    for line in include_str!("reference/response.txt").lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some(label) {
+            continue;
+        }
+        assert_eq!(
+            observed.into_iter().collect::<Vec<_>>(),
+            parts.collect::<Vec<_>>(),
+            "{label}"
+        );
+        found = true;
+        break;
+    }
+    assert!(found, "missing C++ event fixture for {label}");
+}
+
+fn compare_events(label: &str, start: u32, notes: &[MidiEvent]) {
+    assert_reference(
+        label,
+        notes.iter().map(|&event| {
+            assert_eq!((event.track, event.role, event.channel), (2, 5, 3));
+            let (on, pitch, vel, id) = note_fields(event);
+            format!("{},{on},{pitch},{vel},{id}", event.frame_offset + start)
+        }),
+    );
+}
+
+#[test]
+fn velocity_matches_pinned_cpp_for_every_input_mode_and_random_direction() {
+    let kind = MidiEffectKind::Velocity;
+    let notes: Vec<_> = (1..=127u8)
+        .map(|v| note(v.into(), true, 60, v, 1))
+        .collect();
+    for mode in 0..3 {
+        for dir in 0..3 {
+            let mut p = defaults(kind);
+            p[0] = 0.42;
+            p[2] = 0.95;
+            p[5] = 0.05;
+            p[4] = mode as f32;
+            p[6] = dir as f32;
+            p[7] = 1.0;
+            p[1] = 0.75;
+            p[3] = 0.8;
+            let mut fx = prepare(json!([{"kind":4,"params":p}]));
+            let got = run(&mut fx, 0, 128, &notes);
+            assert_reference(
+                &format!("velocity-{mode}-{dir}"),
+                got.iter().map(|&n| note_fields(n).2.to_string()),
+            );
+            let mut written = 0;
+            fx.process_limited(128, 128, &notes, 2, |_| None, |_| written += 1);
+            assert_eq!(written, 2);
+            let got = run(&mut fx, 256, 128, &[note(0, true, 60, 64, 1)]);
+            assert_reference(
+                &format!("overflow-{mode}-{dir}"),
+                [note_fields(got[0]).2.to_string()],
+            );
+            let (count, latest) = fx.velocity_stats(0).unwrap();
+            assert_eq!(count, 255);
+            assert_eq!(latest[11], (64, note_fields(got[0]).2));
+            assert!(fx.set_bypassed(0, true));
+            let off = note(33, false, 60, 35, 1);
+            assert_eq!(run(&mut fx, 384, 128, &[off]), [off]);
+            assert_eq!(fx.velocity_stats(0).unwrap().0, 255);
+        }
+    }
+}
+
+#[test]
+fn locked_random_repeats_the_pinned_cpp_sequence_after_reset() {
+    let mut p = defaults(MidiEffectKind::Random);
+    for (index, value) in [
+        (0, 1.0),
+        (1, 12.0),
+        (2, 0.75),
+        (3, 0.4),
+        (5, 0.5),
+        (6, 2.0),
+        (9, 1.0),
+        (10, 41.0),
+    ] {
+        p[index] = value;
+    }
+    let mut fx = prepare(json!([{"kind":5,"params":p}]));
+    let notes: Vec<_> = (0..6)
+        .flat_map(|i| {
+            [
+                note(1000 * i, true, 60, 80, u64::from(i + 1)),
+                note(1000 * i + 333, false, 60, 0, u64::from(i + 1)),
+            ]
+        })
+        .collect();
+    compare_events("random", 0, &run(&mut fx, 0, 8192, &notes));
+    fx.reset();
+    compare_events("random-reset", 0, &run(&mut fx, 0, 8192, &notes));
+}
+
+#[test]
+fn length_uses_known_duration_and_releases_once() {
+    let mut p = defaults(MidiEffectKind::NoteLength);
+    p[2] = 2.0;
+    p[4] = 25.0;
+    let mut fx = prepare(json!([{"kind":3,"params":p}]));
+    let mut got = Vec::new();
+    fx.process_with_note_lengths(
+        0,
+        4096,
+        &[note(11, true, 60, 99, 12)],
+        |id| (id == 12).then_some(0.5),
+        |e| got.push(e),
+    );
+    compare_events("length-note", 0, &got);
+    compare_events(
+        "length-off",
+        4096,
+        &run(&mut fx, 4096, 4096, &[note(900, false, 60, 0, 12)]),
+    );
+}
+
+#[test]
+fn chord_and_scale_follow_chain_order() {
+    let mut chord = defaults(MidiEffectKind::Chord);
+    chord[6] = 0.0;
+    let chord = json!({"kind":1,"params":chord});
+    let scale = json!({"kind":2,"params":defaults(MidiEffectKind::Scale)});
+    let notes = [note(5, true, 61, 100, 42), note(26, false, 61, 0, 42)];
+    compare_events(
+        "chord-scale",
+        0,
+        &run(&mut prepare(json!([&chord, &scale])), 0, 128, &notes),
+    );
+    compare_events(
+        "scale-chord",
+        0,
+        &run(&mut prepare(json!([&scale, &chord])), 0, 128, &notes),
+    );
+}
+
+#[test]
+fn arp_uses_the_transport_beat_after_seek() {
+    let mut p = defaults(MidiEffectKind::Arpeggiator);
+    p[9] = 2.0;
+    let mut fx = prepare(json!([{"kind":0,"params":p}]));
+    compare_events(
+        "arp-start",
+        0,
+        &run(&mut fx, 0, 4096, &[note(10, true, 60, 100, 7)]),
+    );
+    compare_events("arp-seek", 9000, &run(&mut fx, 9000, 4096, &[]));
+    compare_events("arp-seek-2", 15000, &run(&mut fx, 15000, 4096, &[]));
+}
+
+#[test]
+fn legacy_parameter_lists_reload_to_the_native_registration() {
+    let input = json!([
+        {"kind":0},
+        {"kind":1,"params":[0,5,0]},
+        {"kind":2},
+        {"kind":3,"params":[2,0.9,0,250,100,0,0,0.3]},
+        {"kind":4,"params":[0.1,0.75,0,0.80,0,1,0],"preset":{"id":"p","name":"Test","loaded":[]}},
+        {"kind":5}
+    ]);
+    let first = prepare(input);
+    let states: Vec<_> = (0..6).map(|i| first.device_state(i).unwrap()).collect();
+    assert_eq!(states[1]["params"][16], 0.0);
+    assert_eq!(states[1]["params"][17], 1.0);
+    assert_eq!(states[3]["params"][11], 6.0);
+    assert_eq!(states[3]["params"][7].as_f64().unwrap() as f32, -0.3);
+    assert_eq!(states[4]["params"][7], 1.0);
+    assert_eq!(states[4]["preset"]["id"], "p");
+    let restored = prepare(json!(&states));
+    for (i, kind) in MidiEffectKind::ALL.into_iter().enumerate() {
+        assert_eq!(restored.kind(i), Some(kind));
+        assert_eq!(restored.device_state(i).unwrap(), states[i]);
+        assert_eq!(
+            MidiEffectKind::from_identity(MidiEffectKind::CATEGORY, i as i64, kind.slug()),
+            Some(kind)
+        );
+    }
+}
+
+#[test]
+fn named_original_preset_and_unsupported_state_are_distinct() {
+    let mut fx = MidiChain::prepare_preset(
+        &json!({"Type":"builtin-midi-effect","BuiltinKind":4,"FormatVersion":1,"StateBase64":"","DisplayName":"Tight Groove",
+            "NamedParams":{"Mode":1,"Drive":0.5,"Fixed": 100.0 / 127.0,"Out Low": 70.0 / 127.0,"Out High":115.0 / 127.0,
+                "Random":5.0 / 64.0,"Random On":1,"Random Dir":0}}),
+        48_000,
+        &TempoMap::constant(120.0).unwrap(),
+    ).unwrap();
+    let input: Vec<_> = (1..=127).map(|v| note(v.into(), true, 60, v, 1)).collect();
+    let output = run(&mut fx, 0, 128, &input);
+    assert_reference(
+        "tight-groove",
+        output
+            .into_iter()
+            .map(|event| note_fields(event).2.to_string()),
+    );
+    for device in [
+        json!({"kind":6}),
+        json!({"kind":4,"slug":"random"}),
+        json!({"kind":4,"state":"some/opaque/blob"}),
+        json!({"kind":0,"ccDestDevice":-1,"ccDestParam":3}),
+    ] {
+        assert!(
+            MidiChain::prepare(
+                &json!({"midiEffects":[device]}),
+                48_000,
+                &TempoMap::constant(120.0).unwrap()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn processing_and_reset_do_not_touch_the_heap() {
+    let mut device_params = defaults(MidiEffectKind::Arpeggiator);
+    device_params[6] = 5.0;
+    device_params[61] = 8.0;
+    let mut chain = prepare(json!([
+        {"kind":4,"params":defaults(MidiEffectKind::Velocity)},
+        {"kind":1,"params":defaults(MidiEffectKind::Chord)},
+        {"kind":2,"params":defaults(MidiEffectKind::Scale)},
+        {"kind":0,"params":device_params},
+        {"kind":5,"params":defaults(MidiEffectKind::Random)},
+        {"kind":3,"params":defaults(MidiEffectKind::NoteLength)}
+    ]));
+    let events: [MidiEvent; 16] =
+        std::array::from_fn(|i| note(i as u32, true, 60 + i as u8, 70, i as u64));
+    REALTIME.with(|active| {
+        active.set(true);
+        for i in 0..256 {
+            chain.process(i * 128, 128, if i == 0 { &events } else { &[] }, |event| {
+                std::hint::black_box(event);
+            });
+        }
+        chain.reset();
+        active.set(false);
+    });
+    assert_eq!(REALTIME_HEAP_OPS.get(), 0);
+}
+
+#[test]
+fn stop_releases_the_pending_length_and_preserves_realtime_event_order() {
+    let mut fx = prepare(json!([{"kind":3,"params":defaults(MidiEffectKind::NoteLength)}]));
+    let on = note(0, true, 60, 80, 1);
+    let stop = MidiEvent {
+        frame_offset: 16,
+        kind: MidiEventKind::AllNotesOff,
+        ..on
+    };
+    let controller = MidiEvent {
+        frame_offset: 18,
+        kind: MidiEventKind::ControlChange {
+            controller: 64,
+            value: 0,
+        },
+        ..on
+    };
+    assert_eq!(
+        run(&mut fx, 0, 128, &[on, stop, controller]),
+        [on, stop, controller]
+    );
+    assert!(run(&mut fx, 128, 12_000, &[]).is_empty());
+}
+
+#[test]
+fn split_blocks_share_the_note_budget_and_keep_control_events() {
+    let mut fx = prepare(json!([{"kind":4,"params":defaults(MidiEffectKind::Velocity)}]));
+    let on = note(0, true, 60, 80, 1);
+    let stop = MidiEvent {
+        frame_offset: 16,
+        kind: MidiEventKind::AllNotesOff,
+        ..on
+    };
+    let off = note(4, false, 60, 38, 1);
+    let expression = MidiEvent {
+        frame_offset: 4,
+        kind: MidiEventKind::Expression {
+            pitch: 60,
+            note_id: 1,
+            dimension: ndms_midi::ExpressionDimension::Pressure,
+            value: 0.2,
+        },
+        ..on
+    };
+    let inputs = [on, off, expression, stop, note(18, true, 70, 100, 2)];
+    let mut output = Vec::new();
+    assert!(!fx.process_limited_checked(0, 128, &inputs, 2, |_| None, |e| output.push(e)));
+    assert_eq!(output, &inputs[..4]);
+    assert_eq!(fx.velocity_stats(0).unwrap().0, 2);
+}
+
+#[test]
+fn arp_publishes_the_cc_lane_and_accepts_live_parameter_updates() {
+    let mut p = defaults(MidiEffectKind::Arpeggiator);
+    p[93] = 0.0;
+    p[109] = 63.5;
+    let mut fx = prepare(json!([{"kind":0,"params":p}]));
+    assert_eq!(fx.cc_value(0), Some(0.0));
+    assert!(run(&mut fx, 0, 128, &[note(0, true, 60, 90, 1)]).is_empty());
+    assert_eq!(fx.cc_value(0), Some(0.5));
+    assert!(fx.set_parameter(0, 110, 127.0));
+    assert!(!fx.set_parameter(0, 110, f32::NAN));
+    assert!(!fx.set_parameter(0, 127, 1.0));
+    assert_eq!(run(&mut fx, 6_000, 128, &[]), [note(0, true, 60, 72, 1)]);
+    assert_eq!(fx.cc_value(0), Some(1.0));
+}
+
+#[test]
+fn chord_releases_the_original_pitches_and_route_after_bypass() {
+    let mut p = defaults(MidiEffectKind::Chord);
+    p[6] = 0.0;
+    let mut fx = prepare(json!([{"kind":1,"params":p}]));
+    let input = note(12, true, 60, 98, 17);
+    let on = run(&mut fx, 0, 128, &[input]);
+    assert_eq!(
+        on.iter().map(|&e| note_fields(e).1).collect::<Vec<_>>(),
+        [60, 64, 67, 71]
+    );
+    fx.set_bypassed(0, true);
+    let off = run(&mut fx, 128, 128, &[note(44, false, 60, 27, 17)]);
+    assert_eq!(
+        off,
+        [60, 64, 67, 71].map(|pitch| note(44, false, pitch, 27, 17))
+    );
+}
+
+#[test]
+fn export_tail_accounts_for_delays_and_arp_hold() {
+    let mut length = defaults(MidiEffectKind::NoteLength);
+    length[2] = 2.0;
+    length[4] = 150.0;
+    let mut random = defaults(MidiEffectKind::Random);
+    random[3] = 0.5;
+    let chain = prepare(json!([{"kind":3,"params":length},{"kind":5,"params":random}]));
+    assert_eq!(chain.tail_frames(2.0), Some(26_400));
+
+    let mut arp = defaults(MidiEffectKind::Arpeggiator);
+    arp[8] = 1.0;
+    let mut chain = prepare(json!([{"kind":0,"params":arp}]));
+    assert_eq!(chain.tail_frames(0.0), None);
+    assert!(chain.set_bypassed(0, true));
+    assert_eq!(chain.tail_frames(0.0), Some(0));
+}

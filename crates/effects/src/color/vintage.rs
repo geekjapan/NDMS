@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota's Vintage.cpp and Vintage.h.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use super::oversample::Oversampler;
+use super::{Biquad, Coeff, Ramp, SongClock, exp_map, parameter_index, random, tanh};
+use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
+use std::f64::consts::TAU;
+
+const DEFAULTS: [f32; 25] = [
+    0.0, 0.35, 0.5, 0.30, 0.25, 0.30, 0.45, 0.20, 1.0, 0.5, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.4621,
+    0.5441, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+];
+const NAMES: [&str; 25] = [
+    "Mode",
+    "Drive",
+    "Tone",
+    "Wow",
+    "Flutter",
+    "Noise",
+    "Crackle",
+    "Wear",
+    "Mix",
+    "Output",
+    "Oversampling",
+    "Tone Low",
+    "Tone High",
+    "Tone Model",
+    "Character",
+    "Auto Comp",
+    "Wow Rate",
+    "Flutter Rate",
+    "Wow Sync",
+    "Hiss HP",
+    "Wear Follow",
+    "Stereo Drift",
+    "Output Stage",
+    "Even Only",
+    "View",
+];
+
+struct Character {
+    shape: u8,
+    drive: f32,
+    bias: f32,
+    tilt: f64,
+    bump: f64,
+    lowpass: f64,
+    highpass: f64,
+    hiss: f32,
+    crackle: f32,
+    wow: f64,
+    flutter: f64,
+}
+
+const CHARACTERS: [Character; 7] = [
+    Character {
+        shape: 0,
+        drive: 3.0,
+        bias: 0.05,
+        tilt: -0.10,
+        bump: 1.5,
+        lowpass: 13000.0,
+        highpass: 35.0,
+        hiss: 0.5,
+        crackle: 1.3,
+        wow: 1.0,
+        flutter: 0.3,
+    },
+    Character {
+        shape: 2,
+        drive: 4.0,
+        bias: 0.08,
+        tilt: -0.15,
+        bump: 0.0,
+        lowpass: 10000.0,
+        highpass: 45.0,
+        hiss: 1.2,
+        crackle: 0.2,
+        wow: 0.6,
+        flutter: 1.0,
+    },
+    Character {
+        shape: 2,
+        drive: 6.0,
+        bias: 0.06,
+        tilt: 0.00,
+        bump: 3.0,
+        lowpass: 15000.0,
+        highpass: 30.0,
+        hiss: 0.4,
+        crackle: 0.1,
+        wow: 0.5,
+        flutter: 0.5,
+    },
+    Character {
+        shape: 0,
+        drive: 3.5,
+        bias: 0.10,
+        tilt: -0.25,
+        bump: 0.0,
+        lowpass: 7000.0,
+        highpass: 60.0,
+        hiss: 1.0,
+        crackle: 0.5,
+        wow: 0.8,
+        flutter: 1.4,
+    },
+    Character {
+        shape: 1,
+        drive: 8.0,
+        bias: 0.18,
+        tilt: 0.05,
+        bump: 0.0,
+        lowpass: 16000.0,
+        highpass: 20.0,
+        hiss: 0.15,
+        crackle: 0.0,
+        wow: 0.0,
+        flutter: 0.0,
+    },
+    Character {
+        shape: 0,
+        drive: 5.0,
+        bias: 0.03,
+        tilt: 0.00,
+        bump: 0.0,
+        lowpass: 18000.0,
+        highpass: 20.0,
+        hiss: 0.10,
+        crackle: 0.0,
+        wow: 0.0,
+        flutter: 0.0,
+    },
+    Character {
+        shape: 0,
+        drive: 4.0,
+        bias: 0.02,
+        tilt: 0.0,
+        bump: 0.0,
+        lowpass: 0.0,
+        highpass: 20.0,
+        hiss: 1.0,
+        crackle: 1.0,
+        wow: 1.0,
+        flutter: 1.0,
+    },
+];
+const DELAY: usize = 2048;
+const SEEDS: [u32; 3] = [0x9E37_79B9, 0x85EB_CA6B, 0xC2B2_AE35];
+
+pub(super) struct Vintage {
+    params: [f32; 25],
+    rate: f64,
+    line: [Frame; DELAY],
+    position: usize,
+    phase: [f64; 2],
+    clock: SongClock,
+    wander: f32,
+    wander_target: f32,
+    seeds: [u32; 3],
+    hiss_previous: Frame,
+    hiss_high: Frame,
+    click: Frame,
+    envelope: f32,
+    filters: [[Biquad; 6]; 2],
+    os: Oversampler,
+    output: Ramp,
+    power: [f64; 2],
+    compensation: f32,
+    feed_peak: f32,
+    quiet_frames: usize,
+}
+
+impl Vintage {
+    pub(super) fn new(state: &DeviceState<'_>, rate: f64) -> Result<Self, EffectError> {
+        let params = state.parameters(DEFAULTS)?.map(|p| p.clamp(0.0, 1.0));
+        Ok(Self::from_params(params, rate))
+    }
+
+    fn from_params(params: [f32; 25], rate: f64) -> Self {
+        Self {
+            params,
+            rate,
+            line: [[0.0; 2]; DELAY],
+            position: 0,
+            phase: [0.0; 2],
+            clock: Default::default(),
+            wander: 0.0,
+            wander_target: 0.0,
+            seeds: SEEDS,
+            hiss_previous: [0.0; 2],
+            hiss_high: [0.0; 2],
+            click: [0.0; 2],
+            envelope: 0.0,
+            filters: Default::default(),
+            os: Default::default(),
+            output: Default::default(),
+            power: [0.0; 2],
+            compensation: 1.0,
+            feed_peak: 0.0,
+            quiet_frames: 0,
+        }
+    }
+}
+
+impl Processor for Vintage {
+    fn reset(&mut self) {
+        *self = Self::from_params(self.params, self.rate);
+    }
+
+    fn tail_frames(&self) -> u64 {
+        (16_384 + DELAY) as u64
+    }
+
+    fn parameter_count(&self) -> u32 {
+        NAMES.len() as u32
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        parameter_index(&NAMES, key)
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        self.params[index as usize] = value.clamp(0.0, 1.0);
+        self.quiet_frames = 0;
+        self.feed_peak = 0.0;
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        let [
+            mode,
+            drive,
+            tone,
+            wow,
+            flutter,
+            noise,
+            crackle,
+            wear,
+            mix,
+            output,
+            os,
+            low,
+            high,
+            tone_model,
+            character,
+            auto,
+            wow_rate,
+            flutter_rate,
+            wow_sync,
+            hiss_hp,
+            follow,
+            stereo,
+            stage,
+            even,
+            _,
+        ] = self.params;
+        let model = &CHARACTERS[if character < 0.5 {
+            6
+        } else {
+            (mode * 5.0).round() as usize
+        }];
+        let rate = self.rate;
+        let tone_model = (tone_model * 2.0).round() as u8;
+        let tilt = f64::from(tone) - 0.5
+            + match tone_model {
+                0 => model.tilt,
+                2 => -0.3,
+                _ => 0.0,
+            };
+        let coefficients = [
+            Coeff::shelf(
+                rate,
+                if tone_model == 2 { 2000.0 } else { 3500.0 },
+                tilt * 14.0,
+                true,
+            ),
+            Coeff::shelf(
+                rate,
+                90.0,
+                if tone_model == 0 { model.bump } else { 0.0 },
+                false,
+            ),
+            Coeff::shelf(rate, 120.0, (f64::from(low) - 0.5) * 24.0, false),
+            Coeff::shelf(rate, 6000.0, (f64::from(high) - 0.5) * 24.0, true),
+            if model.lowpass > 0.0 {
+                let hz = (model.lowpass * (1.0 - 0.55 * f64::from(wear)))
+                    .max(1500.0)
+                    .min(rate * 0.45);
+                Coeff::pass(rate, hz, 0.707, false)
+            } else {
+                Coeff::default()
+            },
+            Coeff::pass(rate, model.highpass, 0.707, true),
+        ];
+        let (spb, jump) = self.clock.update(context, rate, frames.len());
+        let sync = spb > 0.0 && wow_sync >= 0.5;
+        let beats = [16.0, 8.0, 4.0, 2.0, 1.0, 0.5][(wow_rate * 5.0).round() as usize];
+        let wow_inc = if sync {
+            1.0 / (spb * beats)
+        } else {
+            exp_map(wow_rate, 0.1, 4.0) / rate
+        };
+        let flutter_inc = exp_map(flutter_rate, 2.0, 20.0) / rate;
+        if let Some(sample) = jump {
+            if !sync {
+                self.phase[0] = (sample * wow_inc).rem_euclid(1.0);
+            }
+            self.phase[1] = (sample * flutter_inc).rem_euclid(1.0);
+            let seed = (sample as i64 as u32).wrapping_mul(2_654_435_761);
+            self.seeds = SEEDS.map(|value| value ^ seed);
+            self.wander = 0.0;
+            self.wander_target = 0.0;
+            self.click = [0.0; 2];
+            self.hiss_previous = [0.0; 2];
+            self.hiss_high = [0.0; 2];
+        }
+        let wow_depth = model.wow * f64::from(wow) * 0.0040 * rate;
+        let flutter_depth = model.flutter * f64::from(flutter) * 0.0015 * rate;
+        let base_delay = 0.006 * rate;
+        let wander = 0.35 * wear;
+        let hiss_level = noise * model.hiss * (1.0 + wear) * 0.05;
+        let crackle_level = crackle * model.crackle * (1.0 + 2.0 * wear);
+        let pole = (-TAU * exp_map(hiss_hp, 20.0, 2000.0) / rate).exp() as f32;
+        let attack = (-1.0 / (0.005 * rate)).exp() as f32;
+        let release = (-1.0 / (0.150 * rate)).exp() as f32;
+        let rms = (-1.0 / (0.300 * rate)).exp();
+        let comp = (-1.0 / (0.050 * rate)).exp() as f32;
+        let idle_rng = hiss_level == 0.0 && crackle_level == 0.0 && wander == 0.0;
+        let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
+        self.os.set((os * 3.0).round() as usize);
+        if silent && idle_rng && self.quiet_frames > 16_384 + DELAY {
+            if !sync {
+                self.phase[0] = (self.phase[0] + wow_inc * frames.len() as f64).fract();
+            }
+            self.phase[1] = (self.phase[1] + flutter_inc * frames.len() as f64).fract();
+            self.envelope *= f64::from(release).powf(frames.len() as f64) as f32;
+            for power in &mut self.power {
+                *power *= rms.powf(frames.len() as f64);
+            }
+            return;
+        }
+        let gain = 1.0 + model.drive * drive * 3.0;
+        let bias = model.bias * (0.3 + drive);
+        let bias_dc = bias.tanh();
+        let makeup = (0.7 + 0.5 * model.drive * drive).recip();
+        let stage = (stage * 2.0).round() as u8;
+        let curve = |x: f32| {
+            let pre = x * gain;
+            let y = if even >= 0.5 {
+                let harmonic = 0.5 * (tanh(pre + 0.6) + tanh(0.6 - pre)) - 0.537_049_6;
+                x - harmonic * ((0.2 + 1.3 * drive) * 0.9 / (0.35 + 0.25 * gain))
+            } else {
+                let y = match model.shape {
+                    1 => tanh(pre + bias) - bias_dc,
+                    2 => pre / (1.0 + pre.abs()) * 1.2,
+                    _ => tanh(pre),
+                };
+                y * makeup
+            };
+            match stage {
+                1 => (tanh(1.4 * y + 0.12) - 0.11943) * 0.75,
+                2 => y / (1.0 + 0.3 * y.abs()) * 1.1,
+                _ => y,
+            }
+        };
+        self.output
+            .begin(db_gain((output - 0.5) * 24.0), frames.len());
+        let mut feed = 0.0_f32;
+        let mut peak = 0.0_f32;
+        let stereo = stereo >= 0.5;
+        for (i, frame) in frames.iter_mut().enumerate() {
+            let dry = *frame;
+            let level = dry[0].abs().max(dry[1].abs());
+            self.envelope = level
+                + (self.envelope - level)
+                    * if level > self.envelope {
+                        attack
+                    } else {
+                        release
+                    };
+            let follow = if follow >= 0.5 {
+                (self.envelope * 4.0).min(1.0)
+            } else {
+                1.0
+            };
+            if sync {
+                self.phase[0] = ((context.beat + i as f64 / spb) / beats).rem_euclid(1.0);
+            }
+            if wander > 0.0 {
+                let seed = &mut self.seeds[2];
+                if f64::from(random(seed)) < flutter_inc * 3.0 {
+                    self.wander_target = random(seed) * 2.0 - 1.0;
+                }
+                self.wander += (self.wander_target - self.wander) * 0.002;
+            }
+            self.line[self.position] = dry;
+            let warped = if wow_depth + flutter_depth > 0.25 {
+                let flutter_depth = flutter_depth * (1.0 + f64::from(wander * self.wander));
+                std::array::from_fn(|c| {
+                    let offset = if stereo && c == 1 { 0.25 } else { 0.0 };
+                    let tap = base_delay
+                        + wow_depth * (TAU * (self.phase[0] + offset)).sin()
+                        + flutter_depth * (TAU * (self.phase[1] + offset)).sin();
+                    let read = (self.position as f64 - tap).rem_euclid(DELAY as f64);
+                    let int = read.floor() as usize;
+                    let frac = read - int as f64;
+                    (f64::from(self.line[int & (DELAY - 1)][c]) * (1.0 - frac)
+                        + f64::from(self.line[(int + 1) & (DELAY - 1)][c]) * frac)
+                        as f32
+                })
+            } else {
+                dry
+            };
+            feed = feed.max(warped[0].abs()).max(warped[1].abs());
+            self.position = (self.position + 1) & (DELAY - 1);
+            self.phase[0] = (self.phase[0] + wow_inc).fract();
+            self.phase[1] = (self.phase[1] + flutter_inc).fract();
+            let mut click = [0.0; 2];
+            if crackle_level > 0.0 {
+                let seed = &mut self.seeds[1];
+                for value in &mut self.click[..if stereo { 2 } else { 1 }] {
+                    *value *= 0.55;
+                    if random(seed) < crackle_level * 0.0012 {
+                        *value = (random(seed) * 0.7 + 0.2)
+                            * if random(seed) < 0.5 { -1.0 } else { 1.0 };
+                    }
+                }
+                click = [self.click[0], self.click[usize::from(stereo)]]
+                    .map(|value| value * 0.6 * follow);
+            }
+            let mut wet = self.os.run(warped, |samples| samples.map(curve));
+            for (c, sample) in wet.iter_mut().enumerate() {
+                for (filter, coefficient) in self.filters[c].iter_mut().zip(coefficients) {
+                    *sample = filter.run(*sample, coefficient);
+                }
+                if hiss_level > 0.0 {
+                    let noise = random(&mut self.seeds[0]) * 2.0 - 1.0;
+                    self.hiss_high[c] = pole * (self.hiss_high[c] + noise - self.hiss_previous[c]);
+                    self.hiss_previous[c] = noise;
+                    *sample += self.hiss_high[c] * (hiss_level * follow);
+                }
+                *sample += click[c];
+            }
+            if auto >= 0.5 {
+                for (power, [l, r]) in self.power.iter_mut().zip([dry, wet]) {
+                    *power = *power * rms + (1.0 - rms) * 0.5 * f64::from(l * l + r * r);
+                }
+                if self.power[0] > 1e-8 && self.power[1] > 1e-10 {
+                    let target = (self.power[0] / self.power[1]).sqrt().clamp(0.125, 8.0) as f32;
+                    self.compensation = target + (self.compensation - target) * comp;
+                }
+            } else if self.compensation != 1.0 {
+                self.compensation = 1.0;
+                self.power = [0.0; 2];
+            }
+            let gain = self.output.next();
+            for c in 0..2 {
+                frame[c] = dry[c] * (1.0 - mix) + wet[c] * self.compensation * gain * mix;
+                peak = peak.max(frame[c].abs());
+            }
+        }
+        self.feed_peak = if feed > self.feed_peak {
+            feed
+        } else {
+            self.feed_peak * 0.90
+        };
+        self.quiet_frames = if silent && idle_rng && peak <= 1e-5 && self.feed_peak <= 1e-5 {
+            self.quiet_frames.saturating_add(frames.len())
+        } else {
+            0
+        };
+    }
+}

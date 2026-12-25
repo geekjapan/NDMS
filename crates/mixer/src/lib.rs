@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Mixer routing and automation adapted from Nota.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+mod automation;
+mod graph;
+mod manifest;
+mod pan;
+
+pub use automation::{Automation, AutomationError, Point};
+use graph::{Graph, Stage};
+use ndms_project::ProjectDocument;
+use ndms_transport::TempoMap;
+use thiserror::Error;
+
+pub type Frame = [f32; 2];
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum NodeId {
+    Track(usize),
+    Master,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EffectId {
+    pub node: NodeId,
+    /// Document slot of an active insert, or None for a whole-node processor.
+    pub slot: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sidechain<'a> {
+    pub frames: &'a [Frame],
+    pub connected: bool,
+    pub gain_db: f32,
+    pub mix: f32,
+}
+
+#[derive(Debug, Error)]
+pub enum MixerError {
+    #[error("sample rate and maximum block length must be positive")]
+    InvalidSpec,
+    #[error("invalid mixer setting: {0}")]
+    InvalidSetting(String),
+    #[error("unsupported mixer processing: {0}")]
+    Unsupported(String),
+    #[error("mixer routing contains a cycle")]
+    Cycle,
+    #[error("sidechain feedback requires previous-block processing")]
+    SidechainFeedback,
+    #[error("could not allocate mixer buffers: {0}")]
+    Allocation(#[from] std::collections::TryReserveError),
+    #[error("mixer latency exceeds the supported frame range")]
+    LatencyOverflow,
+}
+
+#[derive(Debug)]
+pub struct Mixer {
+    graph: Graph,
+    inserts: bool,
+    tempo: TempoMap,
+    sample_rate: u32,
+    beats: Vec<f64>,
+    silent: Vec<Frame>,
+}
+
+impl Mixer {
+    /// Prepare routing around a single processor per track and Master.
+    /// Keyed multi-insert chains must use prepare_inserts and process_inserts.
+    pub fn prepare(
+        doc: &ProjectDocument,
+        tempo: &TempoMap,
+        sample_rate: u32,
+        max_block: usize,
+        mut effect_latency: impl FnMut(NodeId) -> usize,
+    ) -> Result<Self, MixerError> {
+        Self::build(doc, tempo, sample_rate, max_block, false, |id| {
+            effect_latency(id.node)
+        })
+    }
+
+    /// Prepare one processor per enabled manifest insert. The callback reports
+    /// intrinsic latency, which the processor itself must implement.
+    pub fn prepare_inserts(
+        doc: &ProjectDocument,
+        tempo: &TempoMap,
+        sample_rate: u32,
+        max_block: usize,
+        effect_latency: impl FnMut(EffectId) -> usize,
+    ) -> Result<Self, MixerError> {
+        Self::build(doc, tempo, sample_rate, max_block, true, effect_latency)
+    }
+
+    fn build(
+        doc: &ProjectDocument,
+        tempo: &TempoMap,
+        sample_rate: u32,
+        max_block: usize,
+        inserts: bool,
+        effect_latency: impl FnMut(EffectId) -> usize,
+    ) -> Result<Self, MixerError> {
+        if sample_rate == 0 || max_block == 0 {
+            return Err(MixerError::InvalidSpec);
+        }
+        Ok(Self {
+            graph: Graph::build(doc.manifest(), max_block, inserts, effect_latency)?,
+            inserts,
+            tempo: tempo.clone(),
+            sample_rate,
+            beats: zeroed(max_block)?,
+            silent: zeroed(max_block)?,
+        })
+    }
+
+    /// Overwrite Main and the optional Cue output. The caller's processors must
+    /// be realtime-safe and independent of the buffer partition size.
+    pub fn process(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        source: impl FnMut(usize, u64, &mut [Frame]),
+        mut effects: impl FnMut(NodeId, u64, &mut [Frame], &[Frame]),
+    ) {
+        assert!(!self.inserts, "insert mixers require process_inserts");
+        self.process_inserts(
+            start_frame,
+            main,
+            cue,
+            source,
+            |id, start, frames, key, _| {
+                effects(id.node, start, frames, key.frames);
+            },
+        );
+    }
+
+    /// Overwrite outputs and deliver compensated detector audio and automation
+    /// to each insert. The caller applies detector gain and dry/wet as defined
+    /// by its DSP. Cue is the same length as Main when supplied.
+    pub fn process_inserts(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        source: impl FnMut(usize, u64, &mut [Frame]),
+        effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+    ) {
+        self.process_inserts_tapped(start_frame, main, cue, source, effects, |_, _, _| {});
+    }
+
+    /// Tap each node once per internal block, after its inserts and before its
+    /// mixer controls, including Master and nodes without inserts.
+    pub fn process_inserts_tapped(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
+        mut cue: Option<&mut [Frame]>,
+        mut source: impl FnMut(usize, u64, &mut [Frame]),
+        mut effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        mut tap: impl FnMut(NodeId, u64, &[Frame]),
+    ) {
+        if let Some(output) = cue.as_ref() {
+            assert_eq!(output.len(), main.len());
+        }
+        let max_block = self.beats.len();
+        for (block_index, block) in main.chunks_mut(max_block).enumerate() {
+            let offset = block_index * max_block;
+            let start = start_frame.saturating_add(offset as u64);
+            let beats = &mut self.beats[..block.len()];
+            if self.graph.automated {
+                for (offset, beat) in beats.iter_mut().enumerate() {
+                    *beat = self
+                        .tempo
+                        .frame_to_beat(start.saturating_add(offset as u64), self.sample_rate);
+                }
+            }
+            let silent = &self.silent[..block.len()];
+            for i in 0..self.graph.stages.len() {
+                let (ready, rest) = self.graph.stages.split_at_mut(i);
+                let Stage {
+                    operation,
+                    inputs,
+                    buffer,
+                    key,
+                    own_delay,
+                    ..
+                } = &mut rest[0];
+                let buffer = &mut buffer[..block.len()];
+                buffer.fill([0.0; 2]);
+                if let graph::Operation::Source(Some(track)) = operation {
+                    source(*track, start, buffer);
+                    if !own_delay.is_empty() {
+                        for frame in buffer.iter_mut() {
+                            *frame = own_delay.push(*frame);
+                        }
+                    }
+                }
+                for input in inputs {
+                    input.add(&ready[input.from].buffer[..block.len()], buffer);
+                }
+                match operation {
+                    graph::Operation::Source(_) => {}
+                    graph::Operation::Effect { id, lanes } => {
+                        let sidechain = match key {
+                            Some(key) => key.render(&ready[key.from].buffer[..block.len()]),
+                            None => Sidechain {
+                                frames: silent,
+                                connected: false,
+                                gain_db: 0.0,
+                                mix: 1.0,
+                            },
+                        };
+                        effects(
+                            *id,
+                            start,
+                            buffer,
+                            sidechain,
+                            ParameterBlock { lanes, beats },
+                        );
+                    }
+                    graph::Operation::Fader(fader) => {
+                        if let Some(id) = fader.id {
+                            tap(id, start, buffer);
+                        }
+                        fader.apply(beats, buffer);
+                    }
+                }
+            }
+            block.copy_from_slice(&self.graph.stages[self.graph.main].buffer[..block.len()]);
+            if let Some(output) = cue.as_deref_mut() {
+                output[offset..offset + block.len()]
+                    .copy_from_slice(&self.graph.stages[self.graph.cue].buffer[..block.len()]);
+            }
+        }
+    }
+
+    /// Clear routing delay history after a discontinuity. Reset the external
+    /// effect processors separately.
+    pub fn reset(&mut self) {
+        for stage in &mut self.graph.stages {
+            stage.own_delay.reset();
+            for input in &mut stage.inputs {
+                input.delay.reset();
+            }
+            if let Some(key) = &mut stage.key {
+                key.delay.reset();
+            }
+        }
+    }
+
+    pub fn main_latency(&self) -> usize {
+        self.graph.stages[self.graph.main].arrival
+    }
+
+    pub fn cue_latency(&self) -> usize {
+        self.graph.stages[self.graph.cue].arrival
+    }
+
+    /// Override a mixer lane until resumed. Call on the thread owning the mixer.
+    pub fn set_override(&mut self, target: MixTarget, value: f32) -> Result<(), AutomationError> {
+        if !value.is_finite() {
+            return Err(AutomationError::NonFinite);
+        }
+        self.control(target)?.manual = Some(value);
+        self.graph.automated = true;
+        Ok(())
+    }
+
+    pub fn resume_automation(&mut self, target: MixTarget) -> Result<(), AutomationError> {
+        self.control(target)?.manual = None;
+        Ok(())
+    }
+
+    /// Record a breakpoint on the control thread. Copy the lane back into the
+    /// editing session to persist it with the project.
+    pub fn record_point(&mut self, target: MixTarget, point: Point) -> Result<(), AutomationError> {
+        self.control(target)?.curve.record(point)?;
+        self.graph.automated = true;
+        Ok(())
+    }
+
+    pub fn automation(&mut self, target: MixTarget) -> Result<&Automation, AutomationError> {
+        Ok(&self.control(target)?.curve)
+    }
+
+    fn control(&mut self, target: MixTarget) -> Result<&mut automation::Control, AutomationError> {
+        self.graph
+            .control(target)
+            .ok_or(AutomationError::UnknownTarget)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MixTarget {
+    Volume(NodeId),
+    Pan(NodeId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Parameter<'a> {
+    Builtin(usize),
+    Plugin(&'a str),
+}
+
+#[derive(Clone, Copy)]
+pub struct ParameterBlock<'a> {
+    lanes: &'a [automation::ParameterLane],
+    beats: &'a [f64],
+}
+
+impl ParameterBlock<'_> {
+    /// Return each already validated lane for processors that use piece-rate automation.
+    pub fn lanes(&self) -> impl Iterator<Item = (Parameter<'_>, &Automation)> + '_ {
+        self.lanes
+            .iter()
+            .map(|lane| (lane.parameter(), &lane.curve))
+    }
+
+    pub fn values(&self, offset: usize) -> impl Iterator<Item = (Parameter<'_>, f32)> {
+        self.lanes
+            .iter()
+            .map(move |lane| (lane.parameter(), lane.curve.value_at(self.beats[offset])))
+    }
+}
+
+fn zeroed<T: Copy + Default>(size: usize) -> Result<Vec<T>, MixerError> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(size)?;
+    buffer.resize(size, T::default());
+    Ok(buffer)
+}

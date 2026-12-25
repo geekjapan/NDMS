@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota's Eq.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+pub(crate) mod filter;
+mod linear;
+pub(crate) mod natural;
+
+use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor, db_gain};
+use filter::{Coefficients, STAGES, Shape};
+use linear::Linear;
+use natural::Natural;
+use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+
+const BANDS: usize = 8;
+const DEFAULT_BANDS: [[f32; 5]; BANDS] = [
+    [0.0, 0.0, 60.0, 0.0, 0.71],
+    [1.0, 1.0, 100.0, 0.0, 0.70],
+    [1.0, 2.0, 300.0, 0.0, 0.70],
+    [0.0, 2.0, 800.0, 0.0, 0.70],
+    [1.0, 2.0, 2000.0, 0.0, 0.70],
+    [0.0, 2.0, 5000.0, 0.0, 0.70],
+    [1.0, 4.0, 8000.0, 0.0, 0.70],
+    [0.0, 5.0, 16000.0, 0.0, 0.70],
+];
+const DEFAULT_GLOBALS: [f32; 19] = [
+    100.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 3.0, 3.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+];
+const PARAMS: usize = 75;
+const SCALE: usize = 56;
+const OUTPUT: usize = 57;
+const AUTO_GAIN: usize = 58;
+const PHASE: usize = 64;
+const QUALITY: usize = 65;
+const SOLO: usize = 72;
+const ADAPTIVE_Q: usize = 73;
+const CHARACTER: usize = 74;
+
+pub(crate) fn prepare(
+    _id: &str,
+    state: &DeviceState<'_>,
+    spec: PrepareSpec,
+) -> Result<Box<dyn Processor>, EffectError> {
+    validate_annotations(state)?;
+    if spec.sample_rate < 100 {
+        return Err(EffectError::Invalid(
+            "EQ sample rate must be at least 100 Hz".into(),
+        ));
+    }
+    let mut defaults = [0.0; PARAMS];
+    for (index, band) in DEFAULT_BANDS.into_iter().enumerate() {
+        defaults[index * 5..index * 5 + 5].copy_from_slice(&band);
+    }
+    defaults[SCALE..].copy_from_slice(&DEFAULT_GLOBALS);
+    let mut params = state.parameters(defaults)?;
+    for (index, value) in params.iter_mut().enumerate() {
+        *value = clamp_parameter(index, *value);
+    }
+    let rate = f64::from(spec.sample_rate);
+    let bands = std::array::from_fn(|band| target_band(&params, band, rate));
+    let phase = match params[PHASE].round() as usize {
+        1 => Phase::Natural(Box::default()),
+        2 => {
+            let coefficients = build_bands(bands, rate, params[ADAPTIVE_Q] >= 0.5);
+            let solo = params[SOLO].round() >= 1.0;
+            let matrix = !solo
+                && bands
+                    .iter()
+                    .any(|band| band.enabled && band.route != Route::Stereo);
+            let linear = Linear::prepare(params[QUALITY].round() as usize, matrix, |bin, size| {
+                if solo {
+                    return [1.0, 0.0, 0.0, 1.0];
+                }
+                linear_response(bands, &coefficients, bin, size, rate)
+            });
+            Phase::Linear(Box::new(linear))
+        }
+        _ => Phase::Zero,
+    };
+    let dsp_rate = phase.rate(rate);
+    let mut eq = Eq {
+        params,
+        rate,
+        phase,
+        annotations: state.bytes.filter(|bytes| !bytes.is_empty()).map(Box::from),
+        target: bands,
+        bands: Default::default(),
+        solo: Default::default(),
+        auto_target: 1.0,
+        output_target: 1.0,
+        gains: None,
+        ratio: 1.0 - (-1.0 / (0.02 * rate)).exp(),
+        band_ratio: 1.0 - (-16.0 / (0.02 * dsp_rate)).exp(),
+        control_remaining: 0,
+        dirty: true,
+        dc: [0.0; 2],
+        quiet_frames: 0,
+    };
+    eq.update();
+    Ok(Box::new(eq))
+}
+
+fn clamp_parameter(index: usize, value: f32) -> f32 {
+    let (min, max) = match index {
+        0..40 => [
+            (0.0, 1.0),
+            (0.0, 9.0),
+            (20.0, 20_000.0),
+            (-30.0, 30.0),
+            (0.025, 40.0),
+        ][index % 5],
+        40..48 | SOLO => (0.0, 8.0),
+        48..56 | 66 | 67 => (0.0, 4.0),
+        SCALE => (0.0, 200.0),
+        OUTPUT => (-24.0, 24.0),
+        59 | 60 | 63 | PHASE | 68 => (0.0, 2.0),
+        QUALITY => (0.0, 3.0),
+        _ => (0.0, 1.0),
+    };
+    value.clamp(min, max)
+}
+
+pub(crate) fn validate_annotations(state: &DeviceState<'_>) -> Result<(), EffectError> {
+    let Some(bytes) = state.bytes.filter(|bytes| !bytes.is_empty()) else {
+        return Ok(());
+    };
+    let mut bytes = bytes
+        .strip_prefix(b"NEQ1")
+        .ok_or_else(|| EffectError::Unsupported("EQ binary state signature".into()))?;
+    for limit in [24, 2000].into_iter().cycle().take(BANDS * 2) {
+        let Some((length, content)) = bytes.split_first_chunk::<2>() else {
+            return Err(EffectError::Invalid(
+                "truncated EQ annotation length".into(),
+            ));
+        };
+        let Some((value, remaining)) =
+            content.split_at_checked(u16::from_le_bytes(*length) as usize)
+        else {
+            return Err(EffectError::Invalid("truncated EQ annotation".into()));
+        };
+        let text = std::str::from_utf8(value)
+            .map_err(|_| EffectError::Invalid("EQ annotation UTF-8".into()))?;
+        if text.chars().count() > limit {
+            return Err(EffectError::Invalid(
+                "EQ annotation exceeds character limit".into(),
+            ));
+        }
+        bytes = remaining;
+    }
+    if !bytes.is_empty() {
+        return Err(EffectError::Invalid("trailing EQ annotation data".into()));
+    }
+    Ok(())
+}
+
+enum Phase {
+    Zero,
+    Natural(Box<Natural>),
+    Linear(Box<Linear>),
+}
+
+impl Phase {
+    fn rate(&self, rate: f64) -> f64 {
+        if matches!(self, Phase::Natural(_)) {
+            rate * 2.0
+        } else {
+            rate
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Route {
+    #[default]
+    Stereo,
+    Mid,
+    Side,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+struct Band {
+    enabled: bool,
+    shape: Shape,
+    slope: usize,
+    route: Route,
+    controls: [f64; 3],
+}
+
+fn target_band(params: &[f32; PARAMS], band: usize, rate: f64) -> Band {
+    let base = band * 5;
+    let route = [
+        Route::Stereo,
+        Route::Mid,
+        Route::Side,
+        Route::Left,
+        Route::Right,
+    ][params[48 + band].round() as usize];
+    Band {
+        enabled: params[base] > 0.5,
+        shape: Shape::from_parameter(params[base + 1]),
+        slope: params[40 + band].round() as usize,
+        route,
+        controls: [
+            f64::from(native_log2(params[base + 2].min((rate * 0.49) as f32))),
+            f64::from(params[base + 3]) * (f64::from(params[SCALE]) * 0.01),
+            f64::from(native_log2(params[base + 4])),
+        ],
+    }
+}
+
+pub(crate) fn native_log2(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) as i32 - 127) as f32;
+    let m = f32::from_bits(bits & 0x007f_ffff | 0x3f80_0000) - 1.0;
+    exponent
+        + m * (1.441_740_3
+            + m * (-0.707_770_17 + m * (0.412_344_22 + m * (-0.190_319_03 + m * 0.044_004_69))))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cascade {
+    coefficients: [Coefficients; STAGES],
+    len: usize,
+}
+
+impl Cascade {
+    fn from_band(band: Band, rate: f64, adaptive: bool) -> Self {
+        let mut output = Self::default();
+        if band.enabled {
+            let frequency = f64::from((band.controls[0] as f32).exp2());
+            let gain = band.controls[1];
+            let q = f64::from((band.controls[2] as f32).exp2());
+            let q = if adaptive && band.shape == Shape::Bell {
+                q * (1.0 + 0.045 * gain.abs())
+            } else {
+                q
+            };
+            output.len = filter::build(
+                &mut output.coefficients,
+                band.shape,
+                band.slope,
+                rate,
+                frequency,
+                gain,
+                q,
+            );
+        }
+        output
+    }
+
+    fn magnitude_squared(&self, omega: f64) -> f64 {
+        filter::magnitude_squared(&self.coefficients[..self.len], omega)
+    }
+}
+
+fn build_bands(bands: [Band; BANDS], rate: f64, adaptive: bool) -> [Cascade; BANDS] {
+    bands.map(|band| Cascade::from_band(band, rate, adaptive))
+}
+
+#[derive(Default)]
+struct BandDsp {
+    controls: Option<[f64; 3]>,
+    cascade: Cascade,
+    route: Route,
+    history: [[[f64; 2]; STAGES]; 2],
+}
+
+impl BandDsp {
+    fn refresh(&mut self, mut band: Band, rate: f64, adaptive: bool) {
+        if !band.enabled {
+            self.controls = None;
+        } else {
+            band.controls = *self.controls.get_or_insert(band.controls);
+        }
+        let cascade = Cascade::from_band(band, rate, adaptive);
+        if self.cascade.len != cascade.len || self.route != band.route {
+            self.history = Default::default();
+        }
+        self.cascade = cascade;
+        self.route = band.route;
+    }
+
+    fn glide(&mut self, band: Band, ratio: f64, rate: f64, adaptive: bool) {
+        if let Some(controls) = &mut self.controls
+            && *controls != band.controls
+        {
+            for (index, (current, target)) in controls.iter_mut().zip(band.controls).enumerate() {
+                *current += ratio * (target - *current);
+                if (*current - target).abs() < if index == 1 { 1e-4 } else { 1e-5 } {
+                    *current = target;
+                }
+            }
+            self.refresh(band, rate, adaptive);
+        }
+    }
+
+    fn filter(&mut self, channel: usize, mut sample: f64) -> f64 {
+        for (coef, history) in self.cascade.coefficients[..self.cascade.len]
+            .iter()
+            .zip(&mut self.history[channel])
+        {
+            sample = coef.run(sample, history);
+        }
+        sample
+    }
+
+    fn run(&mut self, [left, right]: [f64; 2], solo: bool) -> [f64; 2] {
+        match self.route {
+            Route::Stereo => [self.filter(0, left), self.filter(1, right)],
+            Route::Left => [self.filter(0, left), if solo { 0.0 } else { right }],
+            Route::Right => [if solo { 0.0 } else { left }, self.filter(1, right)],
+            Route::Mid => {
+                let mid = self.filter(0, 0.5 * (left + right));
+                let side = if solo { 0.0 } else { 0.5 * (left - right) };
+                [mid + side, mid - side]
+            }
+            Route::Side => {
+                let mid = if solo { 0.0 } else { 0.5 * (left + right) };
+                let side = self.filter(0, 0.5 * (left - right));
+                [mid + side, mid - side]
+            }
+        }
+    }
+}
+
+struct Eq {
+    params: [f32; PARAMS],
+    rate: f64,
+    phase: Phase,
+    annotations: Option<Box<[u8]>>,
+    target: [Band; BANDS],
+    bands: [BandDsp; BANDS],
+    solo: BandDsp,
+    auto_target: f64,
+    output_target: f64,
+    gains: Option<[f64; 2]>,
+    ratio: f64,
+    band_ratio: f64,
+    control_remaining: u8,
+    dirty: bool,
+    dc: Frame,
+    quiet_frames: usize,
+}
+
+impl Eq {
+    fn update(&mut self) {
+        self.dirty = false;
+        self.target = std::array::from_fn(|band| target_band(&self.params, band, self.rate));
+        let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
+        let rate = self.phase.rate(self.rate);
+        if !matches!(self.phase, Phase::Linear(_)) {
+            for (state, band) in self.bands.iter_mut().zip(self.target) {
+                state.refresh(band, rate, adaptive);
+            }
+        }
+        if let Some(index) = (self.params[SOLO].round() as usize).checked_sub(1) {
+            let mut solo = self.target[index];
+            solo.enabled = true;
+            solo.controls[1] = 0.0;
+            use Shape::*;
+            let mut direct = false;
+            match solo.shape {
+                LowCut | HighCut | BandPass => {}
+                LowShelf | HighShelf => {
+                    solo.shape = if solo.shape == LowShelf {
+                        HighCut
+                    } else {
+                        LowCut
+                    };
+                    solo.controls[2] = FRAC_1_SQRT_2.log2();
+                    solo.slope = 0;
+                }
+                Bell | Notch | AllPass => solo.shape = BandPass,
+                TiltShelf | FlatTilt => direct = true,
+            }
+            self.solo.controls = Some(solo.controls);
+            self.solo.refresh(solo, self.rate, false);
+            if direct {
+                self.solo.cascade.len = 0;
+            }
+        }
+        self.output_target = f64::from(db_gain(self.params[OUTPUT]));
+        self.auto_target = if self.params[AUTO_GAIN] >= 0.5 {
+            let cascades = build_bands(self.target, self.rate, adaptive);
+            let ratio = 20_000_f64.min(0.45 * self.rate) / 20.0;
+            let db = (0..48)
+                .map(|point| {
+                    let omega = TAU * 20.0 * ratio.powf(f64::from(point) / 47.0) / self.rate;
+                    let mut left: f64 = 0.0;
+                    let mut right: f64 = 0.0;
+                    for (band, cascade) in self.target.into_iter().zip(&cascades) {
+                        if !band.enabled || !band.shape.uses_gain() {
+                            continue;
+                        }
+                        let db = 10.0 * cascade.magnitude_squared(omega).max(1e-24).log10();
+                        match band.route {
+                            Route::Stereo | Route::Mid => {
+                                left += db;
+                                right += db;
+                            }
+                            Route::Left => left += db,
+                            Route::Right => right += db,
+                            Route::Side => {}
+                        }
+                    }
+                    0.5 * (left.clamp(-24.0, 24.0) + right.clamp(-24.0, 24.0))
+                })
+                .sum::<f64>()
+                / 48.0;
+            f64::from(db_gain((-db).clamp(-12.0, 12.0) as f32))
+        } else {
+            1.0
+        };
+    }
+}
+
+impl Processor for Eq {
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.annotations.as_deref().map(<[u8]>::to_vec)
+    }
+
+    fn reset(&mut self) {
+        self.bands = Default::default();
+        self.solo = Default::default();
+        self.gains = None;
+        self.dc = [0.0; 2];
+        self.control_remaining = 0;
+        self.quiet_frames = 0;
+        self.dirty = true;
+        match &mut self.phase {
+            Phase::Linear(linear) => linear.reset(),
+            Phase::Natural(natural) => **natural = Natural::default(),
+            Phase::Zero => {}
+        }
+    }
+
+    fn latency_frames(&self) -> usize {
+        if let Phase::Linear(linear) = &self.phase {
+            linear.latency()
+        } else {
+            0
+        }
+    }
+
+    fn tail_frames(&self) -> u64 {
+        if let Phase::Linear(linear) = &self.phase {
+            linear.tail()
+        } else {
+            0
+        }
+    }
+
+    fn parameter_count(&self) -> u32 {
+        PARAMS as u32
+    }
+
+    fn supports_parameter(&self, index: u32) -> bool {
+        let index = index as usize;
+        if matches!(self.phase, Phase::Linear(_)) {
+            matches!(index, OUTPUT | AUTO_GAIN | CHARACTER)
+        } else {
+            index < PARAMS && index != PHASE && index != QUALITY
+        }
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        let index = index as usize;
+        let value = clamp_parameter(index, value);
+        if self.params[index] != value {
+            if index == CHARACTER && self.params[index] < 0.5 && value >= 0.5 {
+                self.dc = [0.0; 2];
+            }
+            self.params[index] = value;
+            self.dirty = true;
+            self.quiet_frames = 0;
+        }
+    }
+
+    fn process(&mut self, frames: &mut [Frame], _context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        if self.dirty {
+            self.update();
+        }
+        let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
+        if !matches!(self.phase, Phase::Linear(_)) && silent && self.quiet_frames > 16_384 {
+            return;
+        }
+        let solo = self.params[SOLO].round() >= 1.0;
+        let warm = self.params[CHARACTER] >= 0.5;
+        let dc_alpha = (TAU * 10.0 / self.rate).clamp(1e-5, 0.05) as f32;
+        let targets = [self.auto_target, self.output_target];
+        let gains = self.gains.get_or_insert(targets);
+        let rate = self.phase.rate(self.rate);
+        let active = self.target.iter().any(|band| band.enabled);
+        let mut peak = 0.0_f32;
+        for frame in frames.iter_mut() {
+            let mut filter = |frame: Frame| {
+                if self.control_remaining == 0 {
+                    for (state, band) in self.bands.iter_mut().zip(self.target) {
+                        state.glide(band, self.band_ratio, rate, self.params[ADAPTIVE_Q] >= 0.5);
+                    }
+                    self.control_remaining = 16;
+                }
+                self.control_remaining -= 1;
+                let mut frame = frame.map(f64::from);
+                for (state, band) in self.bands.iter_mut().zip(self.target) {
+                    if band.enabled {
+                        frame = state.run(frame, false);
+                    }
+                }
+                frame.map(|sample| sample as f32)
+            };
+            *frame = match &mut self.phase {
+                Phase::Linear(linear) => linear.run(*frame),
+                Phase::Natural(natural) if !solo && active => {
+                    let oversampled = natural.upsample(*frame).map(filter);
+                    natural.downsample(oversampled)
+                }
+                Phase::Zero if !solo && active => filter(*frame),
+                _ => *frame,
+            };
+            if solo {
+                *frame = self
+                    .solo
+                    .run(frame.map(f64::from), true)
+                    .map(|sample| sample as f32);
+            }
+            for (current, target) in gains.iter_mut().zip(targets) {
+                *current += self.ratio * (target - *current);
+            }
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                if warm {
+                    let input = sample.clamp(-2.0, 2.0);
+                    let shaped = input - 0.002 * input * input * input + 0.0012 * input * input;
+                    self.dc[channel] += dc_alpha * (shaped - self.dc[channel]);
+                    *sample = shaped - self.dc[channel];
+                }
+                *sample = (f64::from(*sample) * gains[0] * gains[1]) as f32;
+                peak = peak.max(sample.abs());
+            }
+        }
+        self.quiet_frames = if silent && peak <= 1.0e-5 {
+            self.quiet_frames.saturating_add(frames.len())
+        } else {
+            0
+        };
+    }
+}
+
+fn linear_response(
+    bands: [Band; BANDS],
+    cascades: &[Cascade; BANDS],
+    bin: usize,
+    size: usize,
+    rate: f64,
+) -> [f32; 4] {
+    let step = rate / size as f64;
+    let frequency = bin as f64 * step;
+    let omega = TAU * bin as f64 / size as f64;
+    let mut matrix = [1.0, 0.0, 0.0, 1.0];
+    for (band, cascade) in bands.into_iter().zip(cascades) {
+        if !band.enabled || band.shape == Shape::AllPass {
+            continue;
+        }
+        let h = if band.slope == 8 && matches!(band.shape, Shape::LowCut | Shape::HighCut) {
+            let center = band.controls[0].exp2();
+            let transition = (step * 1.5).max(center * 0.015);
+            let x = ((frequency - center + transition) / (2.0 * transition)).clamp(0.0, 1.0);
+            let high_pass = 0.5 - 0.5 * (PI * x).cos();
+            if band.shape == Shape::LowCut {
+                high_pass
+            } else {
+                1.0 - high_pass
+            }
+        } else {
+            cascade.magnitude_squared(omega).max(0.0).sqrt()
+        };
+        let [ll, lr, rl, rr] = matrix;
+        matrix = match band.route {
+            Route::Stereo => matrix.map(|value| value * h),
+            Route::Left => [ll * h, lr * h, rl, rr],
+            Route::Right => [ll, lr, rl * h, rr * h],
+            Route::Mid | Route::Side => {
+                let a = 0.5 * (1.0 + h);
+                let c = if band.route == Route::Mid {
+                    0.5 * (h - 1.0)
+                } else {
+                    0.5 * (1.0 - h)
+                };
+                [
+                    a * ll + c * rl,
+                    a * lr + c * rr,
+                    c * ll + a * rl,
+                    c * lr + a * rr,
+                ]
+            }
+        };
+    }
+    matrix.map(|value| value as f32)
+}

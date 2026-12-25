@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota's effects/compressor/Compressor.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use super::{
+    Delay, Param, Ramp, Svf, SvfState, fast_gain, follow, initial, param, parameter_index, retain,
+};
+use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
+
+const PARAMS: [Param; 22] = [
+    param("Thresh", -18.0, -60.0, 0.0),
+    param("Ratio", 3.0, 1.0, 20.0),
+    param("Attack", 10.0, 0.1, 100.0),
+    param("Release", 120.0, 5.0, 1000.0),
+    param("Makeup", 0.0, 0.0, 24.0),
+    param("Knee", 6.0, 0.0, 24.0),
+    param("Mix", 100.0, 0.0, 100.0),
+    param("Lookahead", 0.0, 0.0, 10.0),
+    param("Detection", 0.0, 0.0, 2.0),
+    param("AutoRelease", 0.0, 0.0, 1.0),
+    param("AutoGain", 0.0, 0.0, 1.0),
+    param("Range", 48.0, 0.0, 48.0),
+    param("Character", 0.0, 0.0, 4.0),
+    param("SC HP", 20.0, 20.0, 2000.0),
+    param("SC LP", 20000.0, 200.0, 20000.0),
+    param("SC Listen", 0.0, 0.0, 1.0),
+    param("SC Gain", 0.0, -24.0, 24.0),
+    param("Hold", 0.0, 0.0, 500.0),
+    param("SC Q", 7071.0 / 10000.0, 0.5, 4.0),
+    param("External Key", 1.0, 0.0, 1.0),
+    param("Stereo Link", 1.0, 0.0, 1.0),
+    param("View", 0.0, 0.0, 1.0),
+];
+
+#[derive(Clone, Copy, Default)]
+struct Detector {
+    hp: SvfState,
+    lp: SvfState,
+    envelope: f32,
+    square: f32,
+    reduction: f32,
+    hold: usize,
+}
+
+pub(super) struct Compressor {
+    rate: f64,
+    params: [f32; PARAMS.len()],
+    delay: Delay,
+    detectors: [Detector; 2],
+    makeup: Ramp,
+    mix: Ramp,
+    quiet: usize,
+}
+
+impl Compressor {
+    pub(super) fn new(state: &DeviceState<'_>, rate: f64) -> Result<Self, EffectError> {
+        Ok(Self {
+            rate,
+            params: initial(state, &PARAMS)?,
+            delay: Delay::new((rate * 0.011) as usize + 2),
+            detectors: [Detector::default(); 2],
+            makeup: Ramp::default(),
+            mix: Ramp::default(),
+            quiet: 0,
+        })
+    }
+}
+
+impl Processor for Compressor {
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        let [
+            thresh,
+            ratio,
+            atk,
+            rel,
+            makeup,
+            knee,
+            mix,
+            _,
+            detection,
+            auto_rel,
+            auto_gain,
+            range,
+            character,
+            hp,
+            lp,
+            listen,
+            key_gain,
+            hold,
+            q,
+            external,
+            link,
+            _view,
+        ] = self.params;
+        let character = character.round() as usize;
+        let knee = knee + [0.0, 6.0, 1.0, 8.0, 2.0][character];
+        let atk = f64::from(atk * [1.0, 1.4, 0.5, 1.7, 0.3][character]) * 0.001;
+        let rel = f64::from(rel * [1.0, 1.7, 0.8, 2.2, 0.6][character]) * 0.001;
+        let attack = retain(self.rate, atk);
+        let release = retain(self.rate, rel);
+        let slow = retain(self.rate, rel * 4.0);
+        let rms = retain(self.rate, 0.010);
+        let slope = 1.0 - 1.0 / ratio;
+        let auto_makeup = if auto_gain >= 0.5 {
+            (-thresh * slope * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+        let hold = (f64::from(hold * 0.001) * self.rate) as usize;
+        let key = context
+            .sidechain
+            .filter(|key| external >= 0.5 && key.frames.len() >= frames.len());
+        let key_gain = ((key_gain + key.map_or(0.0, |key| key.gain_db)) * 0.115_129_25).exp();
+        let linked = link >= 0.5;
+        let listen = listen >= 0.5;
+        let delay = self.latency_frames();
+        let self_silent = silent(frames);
+        let key_silent = key.is_none_or(|key| silent(&key.frames[..frames.len()]));
+        if self_silent && key_silent && self.quiet > 16384 {
+            for _ in frames {
+                self.delay.tick([0.0; 2], delay);
+            }
+            return;
+        }
+
+        let filter = |hz: f32| {
+            let hz = f64::from(hz).clamp(5.0_f64.min(self.rate * 0.45), self.rate * 0.45);
+            let g = (std::f64::consts::PI * hz / self.rate).tan() as f32;
+            let k = 1.0 / q;
+            let denom = 1.0 + g * (g + k);
+            Svf {
+                a1: f64::from(1.0 / denom),
+                a2: f64::from(g / denom),
+                a3: f64::from(g * g / denom),
+                k: f64::from(k),
+            }
+        };
+        let hp_filter = (hp > 20.5).then(|| filter(hp));
+        let lp_filter = (lp < 19999.0).then(|| filter(lp));
+        self.makeup.begin(makeup, frames.len());
+        self.mix.begin(mix * 0.01, frames.len());
+
+        for (i, frame) in frames.iter_mut().enumerate() {
+            let mut raw = key
+                .map_or(*frame, |key| key.frames[i])
+                .map(|s| s * key_gain);
+            if linked {
+                raw[0] = (raw[0] + raw[1]) * 0.5;
+            }
+            let mut filtered = [0.0; 2];
+            let mut reduction = [0.0; 2];
+            for c in 0..if linked { 1 } else { 2 } {
+                let s = &mut self.detectors[c];
+                let mut signal = raw[c];
+                if let Some(hp) = hp_filter {
+                    signal = hp.process(&mut s.hp, f64::from(signal)).2 as f32;
+                }
+                if let Some(lp) = lp_filter {
+                    signal = lp.process(&mut s.lp, f64::from(signal)).0 as f32;
+                }
+                filtered[c] = signal;
+                let peak = signal.abs();
+                let detected = match detection.round() as u8 {
+                    0 => peak,
+                    mode => {
+                        s.square = (rms * f64::from(s.square)
+                            + (1.0 - rms) * f64::from(signal) * f64::from(signal))
+                            as f32;
+                        let rms = s.square.sqrt();
+                        if mode == 1 {
+                            rms
+                        } else {
+                            (rms * std::f32::consts::SQRT_2).max(peak * 0.5)
+                        }
+                    }
+                };
+                if detected > s.envelope {
+                    s.envelope = follow(s.envelope, detected, attack);
+                    s.hold = hold;
+                } else if s.hold > 0 {
+                    s.hold -= 1;
+                } else {
+                    let release = if auto_rel >= 0.5 && s.reduction > 3.0 {
+                        slow
+                    } else {
+                        release
+                    };
+                    s.envelope = follow(s.envelope, detected, release);
+                }
+                let over = 20.0 * (s.envelope + 1e-9).log10() - thresh;
+                let gain_drop = if knee > 0.01 && 2.0 * over > -knee && 2.0 * over < knee {
+                    let x = over + knee * 0.5;
+                    slope * x * x / (2.0 * knee)
+                } else {
+                    slope * over.max(0.0)
+                };
+                s.reduction = gain_drop.min(range);
+                reduction[c] = s.reduction;
+            }
+            if linked {
+                reduction[1] = reduction[0];
+                filtered[1] = filtered[0];
+            }
+            let dry = self.delay.tick(*frame, delay);
+            let makeup = self.makeup.tick() + auto_makeup;
+            let mix = self.mix.tick();
+            *frame = if listen {
+                filtered
+            } else {
+                std::array::from_fn(|c| {
+                    dry[c] * ((1.0 - mix) + mix * fast_gain(makeup - reduction[c]))
+                })
+            };
+        }
+
+        if self_silent && key_silent && silent(frames) {
+            self.quiet = self.quiet.saturating_add(frames.len());
+        } else {
+            self.quiet = 0;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.delay.reset();
+        self.detectors = [Detector::default(); 2];
+        self.makeup = Ramp::default();
+        self.mix = Ramp::default();
+        self.quiet = 0;
+    }
+
+    fn parameter_count(&self) -> u32 {
+        PARAMS.len() as u32
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        let index = index as usize;
+        if let Some(spec) = PARAMS.get(index) {
+            self.params[index] = spec.clamp(value);
+            self.quiet = 0;
+        }
+    }
+
+    fn supports_parameter(&self, index: u32) -> bool {
+        index < self.parameter_count() && index != 7
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        parameter_index(&PARAMS, key)
+    }
+
+    fn latency_frames(&self) -> usize {
+        (f64::from(self.params[7]) * 0.001 * self.rate) as usize
+    }
+}
+
+fn silent(frames: &[Frame]) -> bool {
+    frames.iter().flatten().all(|sample| sample.abs() <= 1e-5)
+}

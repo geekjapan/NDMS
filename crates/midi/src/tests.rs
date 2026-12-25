@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_project::ProjectDocument;
+use ndms_transport::TempoMap;
+use serde_json::{Value, json};
+
+use crate::{ExpressionDimension, MidiError, MidiEvent, MidiEventKind, MidiTimeline, SlotChange};
+
+fn timeline(tracks: Value, session: Value) -> MidiTimeline {
+    prepare_fixture(tracks, session, 1000)
+}
+
+fn prepare_fixture(tracks: Value, session: Value, sample_rate: u32) -> MidiTimeline {
+    let empty = ProjectDocument::new();
+    let mut manifest = empty.manifest().clone();
+    manifest["tracks"] = tracks;
+    manifest["session"] = session;
+    manifest["midiOutputRoles"] = json!([{ "id": "stage", "name": "Stage" }]);
+    let doc = empty.with_manifest(manifest).unwrap();
+    let map = TempoMap::constant(120.0).unwrap();
+    MidiTimeline::prepare(&doc, &map, sample_rate).unwrap()
+}
+
+fn arrangement(timeline: &MidiTimeline, block: u32) -> Vec<(u64, MidiEvent)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < timeline.duration_frames() {
+        timeline.arrangement_events(start, block, |mut event| {
+            let frame = start + u64::from(event.frame_offset);
+            event.frame_offset = 0;
+            out.push((frame, event));
+        });
+        start += u64::from(block);
+    }
+    out
+}
+
+fn notes(events: &[(u64, MidiEvent)]) -> Vec<(u64, bool, u8, u64)> {
+    events
+        .iter()
+        .filter_map(|(frame, event)| match event.kind {
+            MidiEventKind::NoteOn { note_id, pitch, .. } => Some((*frame, true, pitch, note_id)),
+            MidiEventKind::NoteOff { note_id, pitch, .. } => Some((*frame, false, pitch, note_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn arrangement_loop_and_boundaries_are_sample_exact() {
+    let midi = timeline(
+        json!([{ "type": 1, "midiClips": [
+        { "startBeat": 1, "lengthBeats": 2.5, "loop": {"begin": 0, "end": 1, "offset": 0}, "notes": [
+            { "pitch": 63, "start": 0, "length": 0.25, "velocity": 0.5 },
+            { "pitch": 61, "start": 0.75, "length": 0.5, "velocity": 1.0 }
+        ] },
+        { "startBeat": 0, "lengthBeats": 8, "active": false, "notes": [
+            { "pitch": 80, "start": 1, "length": 1 }
+        ] }
+    ] }]),
+        Value::Null,
+    );
+    let events = arrangement(&midi, 500);
+    assert_eq!(events, arrangement(&midi, 373));
+    let n = notes(&events);
+    assert_eq!(
+        n.iter()
+            .map(|(frame, on, pitch, _)| (*frame, *on, *pitch))
+            .collect::<Vec<_>>(),
+        [
+            (500, true, 63),
+            (625, false, 63),
+            (875, true, 61),
+            (1000, false, 61),
+            (1000, true, 63),
+            (1125, false, 63),
+            (1375, true, 61),
+            (1500, false, 61),
+            (1500, true, 63),
+            (1625, false, 63)
+        ]
+    );
+    assert_eq!(n[2].3, n[3].3);
+    assert_ne!(n[2].3, n[6].3);
+    assert_eq!(midi.arrangement_note_length_beats(n[2].3), Some(0.25));
+}
+
+#[test]
+fn controller_pickup_role_articulation_and_polyphonic_expression() {
+    let midi = timeline(
+        json!([{ "type": 1, "instrument": { "kind": 10, "externalMidi": {"roleId":"stage", "channel":0} },
+            "articulationMap": { "format":"nota-articulation-map", "version":1, "articulations": [
+                {"id":5,"trigger":"latching","triggerLeadMs":25,
+                 "actions":[{"kind":"programChange","channel":3,"data1":8},
+                            {"kind":"keyswitch","channel":3,"data1":25,"data2":75}]}
+            ] },
+            "midiClips": [{ "startBeat": 1, "lengthBeats": 2,
+                "notes":[
+                    {"pitch":60,"start":0,"length":1,"articulation":5, "mpe":{"bend":[0,-1,0.5,-2], "bendRoute":[0,67]}},
+                    {"pitch":60,"start":0,"length":1,"channel":4,"mpe":{"bend":[0,1], "pressure":[0,0.5]}},
+                    {"pitch":75,"start":0,"length":1,"muted":true},
+                    {"pitch":76,"start":0,"length":1,"probability":0}
+                ],
+                "controllers":[
+                    {"ctl":64,"channel":3,"beats":[-0.25,2],"values":[1,0]},
+                    {"ctl":128,"channel":3,"beats":[-0.25,2],"values":[0.5,0]}
+                ],
+                "events":[{"beat":0.5,"channel":3,"pitch":60,"pressure":82}]
+            }]
+        }]),
+        Value::Null,
+    );
+    let events = arrangement(&midi, 127);
+    assert_eq!(events, arrangement(&midi, 64));
+    assert!(
+        events
+            .iter()
+            .all(|(_, event)| event.track == 0 && event.role == 1)
+    );
+    assert!(events.iter().any(|(frame, event)| *frame == 475
+        && event.channel == 2
+        && event.kind == MidiEventKind::ProgramChange { program: 8 }));
+    assert!(events.iter().any(|(frame, event)| *frame == 495
+        && matches!(event.kind, MidiEventKind::NoteOff { pitch: 25, .. })));
+    let onsets: Vec<_> = events
+        .iter()
+        .filter_map(|(frame, event)| match event.kind {
+            MidiEventKind::NoteOn {
+                note_id, pitch: 60, ..
+            } if *frame == 500 => Some((note_id, event.channel)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(onsets.len(), 2);
+    assert_eq!((onsets[0].1, onsets[1].1), (2, 3));
+    assert_ne!(onsets[0].0, onsets[1].0);
+    assert!(matches!(
+        events.iter().find(|event| event.0 == 500).unwrap().1.kind,
+        MidiEventKind::ControlChange {
+            controller: 64,
+            value: 127
+        }
+    ));
+    assert!(events.iter().any(|(frame, event)| *frame == 500 && matches!(event.kind,
+        MidiEventKind::Expression { note_id, dimension: ExpressionDimension::Pitch, value: -1.0, .. } if note_id == onsets[0].0)));
+    assert!(events.iter().any(|(frame, event)| *frame == 500 && matches!(event.kind,
+        MidiEventKind::Expression { note_id, dimension: ExpressionDimension::Pitch, value: 1.0, .. } if note_id == onsets[1].0)));
+    assert!(events.iter().any(|(frame, event)| *frame == 750
+        && matches!(
+            event.kind,
+            MidiEventKind::PolyPressure {
+                pitch: 60,
+                value: 82
+            }
+        )));
+    assert!(events.iter().any(|(frame, event)| *frame == 1500
+        && matches!(
+            event.kind,
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value: 0
+            }
+        )));
+    assert!(events.iter().any(|(frame, event)| *frame == 1500
+        && matches!(event.kind, MidiEventKind::PitchBend { value: 8192 })));
+}
+
+fn scene_fixture() -> MidiTimeline {
+    timeline(
+        json!([{ "type": 1, "midiClips":[
+            {"startBeat":0, "lengthBeats":12,"notes":[{"pitch":58,"start":0,"length":12}]}
+        ], "sessionSlots":[
+            {"scene":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":1.5}]},
+            {"scene":1,"lengthBeats":1,"notes":[{"pitch":61,"start":0,"length":0.5}]},
+            {"scene":2,"lengthBeats":1,"notes":[{"pitch":62,"start":0,"length":0.5}]}
+        ]}]),
+        json!({"launchQuant":4,"scenes":[
+            {"index":0,"tempo":90,"follow":true,"followBeats":4},
+            {"index":1,"tempo":60},
+            {"index":2,"tempo":120}
+        ]}),
+    )
+}
+
+#[test]
+fn scene_replacement_cancellation_and_arrangement_chase() {
+    let midi = scene_fixture();
+    let mut player = midi.new_player();
+    player.process(&midi, 700, |_| {}).unwrap();
+    assert_eq!(player.queue_scene(&midi, 0).unwrap(), 2000);
+    player.process(&midi, 1299, |_| {}).unwrap();
+    assert!(player.cancel_scene());
+    player.process(&midi, 1, |_| {}).unwrap();
+    assert_eq!(player.active_scene(), None);
+    assert_eq!(player.bpm(), 120.0);
+    player.process(&midi, 100, |_| {}).unwrap();
+    assert_eq!(player.queue_scene(&midi, 0).unwrap(), 4000);
+    assert_eq!(player.queue_scene(&midi, 1).unwrap(), 4000);
+    let mut events = Vec::new();
+    let mut changes = Vec::new();
+    player
+        .process_with_changes(
+            &midi,
+            2400,
+            |event| events.push(event),
+            |change| changes.push(change),
+        )
+        .unwrap();
+    assert_eq!(player.bpm(), 60.0);
+    assert_eq!(player.active_scene(), Some(1));
+    assert_eq!(player.active_slot(&midi, 0), Some((1, 8.0)));
+    assert_eq!(
+        changes,
+        [SlotChange {
+            track: 0,
+            scene: 1,
+            frame_offset: 1900,
+            started: true
+        }]
+    );
+    assert!(events.iter().any(|event| event.frame_offset == 1900
+        && matches!(event.kind, MidiEventKind::NoteOn { pitch: 61, .. })));
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event.kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+    );
+
+    player.return_to_arrangement();
+    let mut resumed = Vec::new();
+    player
+        .process(&midi, 7, |event| resumed.push(event))
+        .unwrap();
+    assert!(matches!(resumed[0].kind, MidiEventKind::AllNotesOff));
+    assert!(resumed.iter().any(|event| event.frame_offset == 0
+        && matches!(event.kind, MidiEventKind::NoteOn { pitch: 58, .. })));
+    assert_eq!(player.bpm(), 60.0);
+    assert_eq!(player.active_slot(&midi, 0), None);
+    assert!((player.beat() - 8.507).abs() < 1e-9);
+}
+
+type Timed<T> = Vec<(u64, T)>;
+
+fn session(timeline: &MidiTimeline, block: u32) -> (Timed<MidiEvent>, Timed<SlotChange>) {
+    let mut player = timeline.new_player();
+    player.queue_scene(timeline, 0).unwrap();
+    let mut events = Vec::new();
+    let mut changes = Vec::new();
+    while player.position() < 2500 {
+        let frame = player.position();
+        let count = block.min((2500 - frame) as u32);
+        player
+            .process_with_changes(
+                timeline,
+                count,
+                |mut event| {
+                    let frame = frame + u64::from(event.frame_offset);
+                    event.frame_offset = 0;
+                    events.push((frame, event));
+                },
+                |mut event| {
+                    let frame = frame + u64::from(event.frame_offset);
+                    event.frame_offset = 0;
+                    changes.push((frame, event));
+                },
+            )
+            .unwrap();
+    }
+    (events, changes)
+}
+
+#[test]
+fn session_loop_tails_and_weighted_follow_are_block_independent() {
+    let midi = timeline(
+        json!([{ "type": 1, "sessionSlots":[
+        {"scene":0,"lengthBeats":1,"followA":1,"followB":4,"chanceA":0,"chanceB":100,"followBeats":2,
+         "notes":[{"pitch":60,"start":0,"length":1.5,"mpe":{"slide":[0,0,1,1]}}]},
+        {"scene":1,"lengthBeats":1,"notes":[{"pitch":62,"start":0,"length":0.5}]}
+    ] }]),
+        json!({"launchQuant":0}),
+    );
+    let playback = session(&midi, 1000);
+    assert_eq!(playback, session(&midi, 17));
+    let n = notes(&playback.0);
+    assert_eq!(
+        &n.iter()
+            .map(|(frame, on, pitch, _)| (*frame, *on, *pitch))
+            .collect::<Vec<_>>()[..5],
+        &[
+            (0, true, 60),
+            (500, true, 60),
+            (750, false, 60),
+            (1000, true, 62),
+            (1250, false, 62)
+        ]
+    );
+    assert_eq!(n[0].3, n[2].3);
+    assert_ne!(n[0].3, n[1].3);
+    assert_eq!(
+        playback
+            .1
+            .iter()
+            .map(|(frame, change)| (*frame, change.scene, change.started))
+            .collect::<Vec<_>>(),
+        [(0, 0, true), (1000, 0, false), (1000, 1, true)]
+    );
+}
+
+#[test]
+fn scene_follow_uses_new_clock_and_rejects_a_foreign_timeline() {
+    let midi = scene_fixture();
+    let mut player = midi.new_player();
+    player.queue_scene(&midi, 0).unwrap();
+    let mut events = Vec::new();
+    player
+        .process_with_changes(&midi, 3000, |_| {}, |change| events.push(change))
+        .unwrap();
+    assert_eq!(
+        events,
+        [
+            SlotChange {
+                track: 0,
+                scene: 0,
+                frame_offset: 0,
+                started: true
+            },
+            SlotChange {
+                track: 0,
+                scene: 0,
+                frame_offset: 2667,
+                started: false
+            },
+            SlotChange {
+                track: 0,
+                scene: 1,
+                frame_offset: 2667,
+                started: true
+            }
+        ]
+    );
+    assert_eq!(player.active_scene(), Some(1));
+    let other = scene_fixture();
+    assert!(matches!(
+        player.process(&other, 16, |_| panic!("foreign event")),
+        Err(MidiError::Field("player timeline"))
+    ));
+}
+
+#[test]
+fn tempo_map_and_track_automation_share_the_same_clock() {
+    let empty = ProjectDocument::new();
+    let mut manifest = empty.manifest().clone();
+    manifest["master"]["automation"] = json!([{
+        "target":6, "points":[{"beat":0,"value":120},{"beat":1,"value":120},{"beat":1,"value":60}]
+    }]);
+    manifest["tracks"] = json!([{
+        "type":1,
+        "automation":[{"target":7,"paramIndex":64,"points":[{"beat":0,"value":1},{"beat":1,"value":0}]}],
+        "midiClips":[{"startBeat":0,"lengthBeats":3,
+            "notes":[{"pitch":60,"start":1.5,"length":0.5}],
+            "controllers":[{"ctl":64,"beats":[-0.25,0.25],"values":[0,1]}]}]
+    }]);
+    let tempo = TempoMap::from_manifest(&manifest).unwrap();
+    let doc = empty.with_manifest(manifest).unwrap();
+    let midi = MidiTimeline::prepare(&doc, &tempo, 1000).unwrap();
+    let events = arrangement(&midi, 31);
+    let sustain: Vec<_> = events
+        .iter()
+        .filter_map(|(frame, event)| match event.kind {
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            } => Some((*frame, value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sustain, [(0, 127), (500, 0)]);
+    let n = notes(&events);
+    assert_eq!((n[0].0, n[1].0), (1000, 1500));
+    let mut track = Vec::new();
+    midi.arrangement_track_events(0, 500, 1000, |event| track.push(event));
+    assert_eq!(track.len(), 2);
+    assert_eq!(track[0].frame_offset, 0);
+    assert_eq!(track[1].frame_offset, 500);
+    assert_eq!(midi.arrangement_max_track_events(500), 1);
+    assert_eq!(midi.arrangement_max_track_events(501), 2);
+}
+
+#[test]
+fn probability_repeats_with_the_project_seed() {
+    fn seeded(seed: u64) -> MidiTimeline {
+        let empty = ProjectDocument::new();
+        let mut manifest = empty.manifest().clone();
+        manifest["midiSeed"] = json!(seed);
+        manifest["tracks"] = json!([{"type":1,"midiClips":[
+            {"lengthBeats":64,"loop":{"begin":0,"end":1,"offset":0},
+             "notes":[{"pitch":60,"start":0,"length":0.5,"probability":0.5}]}
+        ]}]);
+        let doc = empty.with_manifest(manifest).unwrap();
+        MidiTimeline::prepare(&doc, &TempoMap::constant(120.0).unwrap(), 1000).unwrap()
+    }
+    let a = arrangement(&seeded(11), 991);
+    assert_eq!(a, arrangement(&seeded(11), 100));
+    assert_ne!(a, arrangement(&seeded(17), 991));
+    assert!(
+        notes(&a)
+            .chunks_exact(2)
+            .all(|pair| pair[0].1 && !pair[1].1 && pair[0].3 == pair[1].3)
+    );
+}
+
+struct CountingAllocator;
+
+thread_local! {
+    static ALLOCATOR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let _ = ALLOCATOR_CALLS.try_with(|count| count.set(count.get().wrapping_add(1)));
+        // SAFETY: Forward the caller's layout unchanged.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
+        let _ = ALLOCATOR_CALLS.try_with(|count| count.set(count.get().wrapping_add(1)));
+        // SAFETY: Allocations come from System and use the original layout.
+        unsafe { std::alloc::System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static TEST_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn dense_timeline(sample_rate: u32) -> MidiTimeline {
+    let chord: Vec<_> = (0..1024).map(|index| {
+        json!({ "pitch": index % 128, "length": 0.25, "velocity":0.5, "channel": index % 16 + 1 })
+    }).collect();
+    prepare_fixture(
+        json!([{ "type":1, "instrument":{"externalMidi":{"roleId":"stage","channel":0}},
+            "midiClips":[{"lengthBeats":1,"notes":chord}],
+            "sessionSlots":[{"scene":0,"lengthBeats":1,"notes":chord}]
+        }]),
+        json!({"launchQuant":0}),
+        sample_rate,
+    )
+}
+
+#[test]
+fn scheduler_releases_and_processes_1024_simultaneous_events_without_allocating() {
+    let midi = dense_timeline(1000);
+    let mut player = midi.new_player();
+    ALLOCATOR_CALLS.set(0);
+    let mut arrangement_count = 0;
+    midi.arrangement_track_events(0, 0, 1, |_| arrangement_count += 1);
+    let mut releases = 0;
+    midi.release_events(|event| {
+        if event.role == 1 && matches!(event.kind, MidiEventKind::AllNotesOff) {
+            releases += 1;
+        }
+    });
+    let queued = player.queue_scene(&midi, 0);
+    let mut onsets = 0;
+    let result = player.process(&midi, 128, |event| {
+        if matches!(event.kind, MidiEventKind::NoteOn { .. }) {
+            onsets += 1;
+        }
+    });
+    let allocs = ALLOCATOR_CALLS.get();
+    assert_eq!(queued.unwrap(), 0);
+    result.unwrap();
+    assert_eq!(allocs, 0);
+    assert_eq!(onsets, 1024);
+    assert_eq!(arrangement_count, 1024);
+    assert_eq!(midi.arrangement_max_track_events(1), 1024);
+    assert_eq!(releases, 16);
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+#[ignore = "run explicitly for the P12 scheduler latency budget"]
+fn p12_dense_callback_budget() {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    const DRAWS: usize = 500;
+    const FRAMES: u32 = 128;
+    let midi = dense_timeline(48_000);
+    let mut player = midi.new_player();
+    let mut allocation = [Duration::ZERO; DRAWS];
+    let mut scene_commit = [Duration::ZERO; DRAWS];
+    for (assignment, commit) in allocation.iter_mut().zip(&mut scene_commit) {
+        player.seek(0);
+        player.queue_scene(&midi, 0).unwrap();
+        let mut count = 0;
+        ALLOCATOR_CALLS.set(0);
+        let start = Instant::now();
+        midi.arrangement_track_events(0, 0, FRAMES, |event| {
+            if matches!(black_box(event.kind), MidiEventKind::NoteOn { .. }) {
+                count += 1;
+            }
+        });
+        *assignment = start.elapsed();
+        assert_eq!(ALLOCATOR_CALLS.get(), 0);
+        assert_eq!(count, 1024);
+
+        count = 0;
+        ALLOCATOR_CALLS.set(0);
+        let start = Instant::now();
+        let result = player.process(&midi, FRAMES, |event| {
+            if matches!(black_box(event.kind), MidiEventKind::NoteOn { .. }) {
+                count += 1;
+            }
+        });
+        *commit = start.elapsed();
+        assert_eq!(ALLOCATOR_CALLS.get(), 0);
+        result.unwrap();
+        assert_eq!(count, 1024);
+        assert_eq!(player.active_scene(), Some(0));
+        assert_eq!(player.position(), u64::from(FRAMES));
+    }
+    allocation.sort_unstable();
+    scene_commit.sort_unstable();
+    let p99 = (99 * DRAWS).div_ceil(100) - 1;
+    println!(
+        "P12 {DRAWS} × 1024 events, 128 frames/48 kHz. Assignment min/p50/p99/max: {:?}/{:?}/{:?}/{:?}. Scene commit min/p50/p99/max: {:?}/{:?}/{:?}/{:?}. Zero missed note events or allocator calls.",
+        allocation[0],
+        allocation[DRAWS / 2],
+        allocation[p99],
+        allocation[DRAWS - 1],
+        scene_commit[0],
+        scene_commit[DRAWS / 2],
+        scene_commit[p99],
+        scene_commit[DRAWS - 1]
+    );
+    assert!(allocation[p99] <= Duration::from_micros(500));
+    assert!(scene_commit[p99] <= Duration::from_micros(2130));
+}
+
+#[test]
+fn scene_density_failure_releases_destinations_and_stops_the_source() {
+    let notes: Vec<_> = (32..96)
+        .map(|pitch| json!({"pitch":pitch,"length":0.0004}))
+        .collect();
+    let midi = timeline(
+        json!([{ "type":1, "sessionSlots":[
+        {"scene":0,"lengthBeats":0.001,"notes":notes}
+    ] }]),
+        json!({"launchQuant":0}),
+    );
+    let mut player = midi.new_player();
+    player.queue_scene(&midi, 0).unwrap();
+    let mut output = Vec::new();
+    assert!(matches!(
+        player.process(&midi, 256, |event| output.push(event)),
+        Err(MidiError::Density)
+    ));
+    assert_eq!(output.len(), 2);
+    assert!(matches!(output[1].kind, MidiEventKind::AllNotesOff));
+    assert_eq!(player.position(), 256);
+    assert_eq!(player.active_scene(), None);
+    player
+        .process(&midi, 17, |_| {
+            panic!("released scene emitted another event")
+        })
+        .unwrap();
+}
+
+#[test]
+fn cancelling_a_track_launch_makes_the_next_scene_slot_own_the_commit_clock() {
+    let midi = timeline(
+        json!([
+            {"type":1,"sessionSlots":[{"scene":0,"lengthBeats":1,"quant":1,"notes":[{"pitch":60,"length":0.5}]}]},
+            {"type":1,"sessionSlots":[{"scene":0,"lengthBeats":1,"quant":4,"notes":[{"pitch":61,"length":0.5}]}]}
+        ]),
+        json!({"launchQuant":4,"scenes":[{"index":0,"tempo":90}]}),
+    );
+    let mut player = midi.new_player();
+    player.sync_arrangement(600);
+    assert_eq!(player.queue_scene(&midi, 0).unwrap(), 1000);
+    assert_eq!(player.pending_scene_frame(), Some(1000));
+    assert_eq!(player.pending_scene_launch_beat(), Some(2.0));
+    assert_eq!(player.pending_slot(0), Some(0));
+    assert!(player.cancel_slot(0));
+    assert_eq!(player.pending_slot(0), None);
+    assert_eq!(player.pending_slot(1), Some(0));
+    assert_eq!(player.pending_scene_frame(), Some(2000));
+    assert_eq!(player.pending_scene_launch_beat(), Some(4.0));
+    let mut anchors = Vec::new();
+    let mut changes = Vec::new();
+    player
+        .process_with_changes_and_clock(
+            &midi,
+            1401,
+            |_| {},
+            |change| changes.push(change),
+            |offset, beat, bpm| anchors.push((offset, beat, bpm)),
+        )
+        .unwrap();
+    assert!(
+        anchors
+            .iter()
+            .filter(|anchor| anchor.0 < 1400)
+            .all(|anchor| anchor.2 == 120.0)
+    );
+    assert_eq!(anchors.last().copied(), Some((1400, 4.0, 90.0)));
+    assert_eq!(
+        changes,
+        [SlotChange {
+            track: 1,
+            scene: 0,
+            frame_offset: 1400,
+            started: true
+        }]
+    );
+    assert_eq!(player.pending_scene_frame(), None);
+}
+
+#[test]
+fn direct_slot_keeps_its_request_when_an_unrelated_scene_is_cancelled() {
+    let midi = timeline(
+        json!([{"type":1,"sessionSlots":[
+            {"scene":0,"lengthBeats":1,"notes":[{"pitch":60,"length":0.5}]},
+            {"scene":1,"lengthBeats":1,"quant":1,"launchMode":2,"notes":[{"pitch":61,"length":0.5}]},
+            {"scene":2,"lengthBeats":1,"launchMode":1},
+            {"scene":3,"lengthBeats":1,"launchMode":3}
+        ]}, {"type":1,"sessionSlots":[
+            {"scene":0,"lengthBeats":1,"notes":[{"pitch":62,"length":0.5}]}
+        ]}, {"type":0,"sessionSlots":[{"scene":5,"lengthBeats":1,"audio":{}}]}
+        ]),
+        json!({"launchQuant":0.5,"scenes":[{"index":0,"tempo":90},{"index":6,"sigNum":7,"sigDen":8}]}),
+    );
+    let mut player = midi.new_player();
+    player.sync_arrangement(100);
+    assert_eq!(player.queue_scene(&midi, 0).unwrap(), 250);
+    assert_eq!(player.queue_slot(&midi, 0, 1).unwrap(), 500);
+    assert!(player.cancel_scene());
+    assert_eq!(player.pending_scene(), None);
+    assert_eq!(player.pending_slot(0), Some(1));
+    assert_eq!(player.pending_slot(1), None);
+    assert!(matches!(
+        player.queue_slot(&midi, 2, 5),
+        Err(MidiError::SlotTrack(2))
+    ));
+    assert!(matches!(
+        player.queue_scene(&midi, 5),
+        Err(MidiError::SessionAudio(5))
+    ));
+    assert!(matches!(
+        player.queue_scene(&midi, 6),
+        Err(MidiError::SessionMeter(6))
+    ));
+    assert_eq!(player.pending_slot(0), Some(1));
+
+    player.process(&midi, 401, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 0), Some((1, 1.0)));
+    assert_eq!(player.bpm(), 120.0);
+    assert_eq!(player.queue_slot(&midi, 0, 1).unwrap(), 750);
+    player.process(&midi, 250, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 0), None);
+
+    assert_eq!(player.queue_slot(&midi, 0, 0).unwrap(), 1000);
+    player.process(&midi, 250, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 0), Some((0, 2.0)));
+    assert_eq!(player.queue_slot(&midi, 0, 4).unwrap(), 1250);
+    player.process(&midi, 250, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 0), None);
+}
+
+#[test]
+fn syncing_an_indexed_player_does_not_chase_an_already_playing_note() {
+    let midi = scene_fixture();
+    let mut player = midi.new_player();
+    player.sync_arrangement(200);
+    player
+        .process(&midi, 32, |_| panic!("sync rescheduled a held note"))
+        .unwrap();
+    player.seek(200);
+    let mut chased = Vec::new();
+    player
+        .process(&midi, 32, |event| chased.push(event))
+        .unwrap();
+    assert!(matches!(chased[0].kind, MidiEventKind::AllNotesOff));
+    assert!(chased.iter().any(|event| event.frame_offset == 0
+        && matches!(event.kind, MidiEventKind::NoteOn { pitch: 58, .. })));
+}
+
+#[test]
+fn smf_discrete_controls_preserve_wire_values_at_the_authored_samples() {
+    let midi = timeline(
+        json!([{"type":1,"midiClips":[{"lengthBeats":1,"events":[
+            {"beat":0,"channel":4,"controller":1,"value":19},
+            {"beat":0.25,"channel":4,"channelPressure":75},
+            {"beat":0.5,"channel":4,"pitchBend":16383},
+            {"beat":1,"channel":4,"controller":1,"value":126},
+            {"beat":1,"channel":4,"pitchBend":8192}
+        ]}]}]),
+        Value::Null,
+    );
+    let events = arrangement(&midi, 125);
+    assert_eq!(events, arrangement(&midi, 511));
+    assert_eq!(
+        events
+            .iter()
+            .map(|(frame, event)| (*frame, event.channel, event.kind))
+            .collect::<Vec<_>>(),
+        [
+            (
+                0,
+                3,
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value: 19
+                }
+            ),
+            (125, 3, MidiEventKind::ChannelPressure { value: 75 }),
+            (250, 3, MidiEventKind::PitchBend { value: 16383 }),
+            (
+                500,
+                3,
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value: 126
+                }
+            ),
+            (500, 3, MidiEventKind::PitchBend { value: 8192 }),
+        ]
+    );
+}
+
+#[test]
+fn gate_release_withdraws_a_queued_launch_and_repeat_retriggers_until_stop() {
+    let midi = timeline(
+        json!([{"type":1,"sessionSlots":[
+            {"scene":0,"lengthBeats":2,"launchMode":1,"quant":0.25,"notes":[{"pitch":60,"length":1}]},
+            {"scene":1,"lengthBeats":2,"launchMode":3,"quant":0,"notes":[{"pitch":61,"length":1}]}
+        ]}]),
+        json!({"launchQuant":1}),
+    );
+    let mut player = midi.new_player();
+    player.sync_session_only(100);
+    assert_eq!(player.queue_slot(&midi, 0, 0).unwrap(), 125);
+    assert_eq!(player.release_slot(&midi, 0, 0).unwrap(), Some(500));
+    player
+        .process(&midi, 401, |_| panic!("released Gate emitted an event"))
+        .unwrap();
+
+    assert_eq!(player.queue_slot(&midi, 0, 0).unwrap(), 625);
+    player.process(&midi, 125, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 0), Some((0, 1.25)));
+    assert_eq!(player.release_slot(&midi, 0, 0).unwrap(), Some(1000));
+    player.process(&midi, 375, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&midi, 0), None);
+
+    assert_eq!(player.queue_slot(&midi, 0, 1).unwrap(), 1001);
+    let mut onsets = Vec::new();
+    player
+        .process(&midi, 380, |event| {
+            if let MidiEventKind::NoteOn { pitch: 61, .. } = event.kind {
+                onsets.push(event.frame_offset);
+            }
+        })
+        .unwrap();
+    assert_eq!(onsets, [0, 124, 249, 374]);
+    assert_eq!(player.stop_slot(&midi, 0).unwrap(), 1500);
+    player
+        .process(&midi, 250, |event| {
+            assert!(!matches!(event.kind, MidiEventKind::NoteOn { .. }))
+        })
+        .unwrap();
+    assert_eq!(player.active_slot(&midi, 0), None);
+}
+
+#[test]
+fn audio_session_spans_split_at_rounded_seams_and_one_shot_end() {
+    use crate::SessionAudioSource;
+    let midi = timeline(
+        json!([{"type":0,"sessionSlots":[
+            {"scene":1,"lengthBeats":0.125,"loop":false,"audio":{}},
+            {"scene":0,"lengthBeats":1.0/3.0,"audio":{}}
+        ]}]),
+        json!({"launchQuant":0,"scenes":[{"index":0,"tempo":90}]}),
+    );
+    let slots: Vec<_> = midi.audio_slots().collect();
+    assert_eq!(
+        slots
+            .iter()
+            .map(|slot| (
+                slot.track,
+                slot.scene,
+                slot.manifest_slot_index,
+                slot.looped
+            ))
+            .collect::<Vec<_>>(),
+        [(0, 0, 1, true), (0, 1, 0, false)]
+    );
+    assert!(matches!(
+        midi.new_player().queue_scene(&midi, 0),
+        Err(MidiError::SessionAudio(0))
+    ));
+    let mut player = midi.new_player_with_audio();
+    player.sync_session_only(0);
+    player.queue_scene(&midi, 0).unwrap();
+    assert!(matches!(
+        player.process(&midi, 1, |_| {}),
+        Err(MidiError::SessionAudioSink)
+    ));
+    assert_eq!(player.position(), 0);
+    let mut spans = Vec::new();
+    player
+        .process_with_audio_segments(
+            &midi,
+            740,
+            |_| {},
+            |_| {},
+            |_, _, _| {},
+            |segment| spans.push(segment),
+        )
+        .unwrap();
+    assert_eq!(
+        spans
+            .iter()
+            .map(|segment| (segment.frame_offset, segment.frames))
+            .collect::<Vec<_>>(),
+        [(0, 222), (222, 222), (444, 223), (667, 73)]
+    );
+    assert!(spans.iter().all(|segment| matches!(
+        segment.source,
+        SessionAudioSource::Slot {
+            scene: 0,
+            local_frame: 0,
+            ..
+        }
+    )));
+
+    assert_eq!(player.queue_slot(&midi, 0, 1).unwrap(), 740);
+    let mut changes = Vec::new();
+    spans.clear();
+    player
+        .process_with_audio_segments(
+            &midi,
+            100,
+            |_| {},
+            |change| changes.push(change),
+            |_, _, _| {},
+            |segment| spans.push(segment),
+        )
+        .unwrap();
+    assert_eq!(
+        spans
+            .iter()
+            .map(|segment| (segment.frame_offset, segment.frames))
+            .collect::<Vec<_>>(),
+        [(0, 83), (83, 17)]
+    );
+    assert!(matches!(
+        spans[0].source,
+        SessionAudioSource::Slot {
+            scene: 1,
+            local_frame: 0,
+            ..
+        }
+    ));
+    assert_eq!(spans[1].source, SessionAudioSource::Silence);
+    assert!(matches!(
+        changes.last(),
+        Some(SlotChange {
+            scene: 1,
+            frame_offset: 83,
+            started: false,
+            ..
+        })
+    ));
+}

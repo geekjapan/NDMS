@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+use rtrb::Consumer;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{CaptureStats, RecordingConfig, RecordingError};
+
+const AUDIO_BYTES: usize = 16;
+const MAX_TAKES: usize = 4096;
+const MAX_EVENTS: usize = 1_048_576;
+
+pub(crate) struct AudioFrame {
+    pub frame: u64,
+    pub samples: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Event {
+    Midi {
+        frame: u64,
+        event: MidiEvent,
+    },
+    Slot {
+        frame: u64,
+        track: usize,
+        scene: Option<usize>,
+    },
+}
+
+impl Event {
+    pub(crate) fn frame(self) -> u64 {
+        match self {
+            Self::Midi { frame, .. } | Self::Slot { frame, .. } => frame,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+enum WireEvent {
+    Midi {
+        frame: u64,
+        track: usize,
+        role: u16,
+        channel: u8,
+        kind: WireKind,
+    },
+    Slot {
+        frame: u64,
+        track: usize,
+        scene: Option<usize>,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+enum WireKind {
+    On(u64, u8, u8),
+    Off(u64, u8, u8),
+    Cc(u8, u8),
+    PolyPressure(u8, u8),
+    Pressure(u8),
+    Bend(u16),
+    Program(u8),
+    Expression(u64, u8, u8, f32),
+    Articulation(u16),
+    AllNotesOff,
+}
+
+impl From<Event> for WireEvent {
+    fn from(value: Event) -> Self {
+        match value {
+            Event::Midi { frame, event } => {
+                use MidiEventKind::*;
+                let kind = match event.kind {
+                    NoteOn {
+                        note_id,
+                        pitch,
+                        velocity,
+                    } => WireKind::On(note_id, pitch, velocity),
+                    NoteOff {
+                        note_id,
+                        pitch,
+                        velocity,
+                    } => WireKind::Off(note_id, pitch, velocity),
+                    ControlChange { controller, value } => WireKind::Cc(controller, value),
+                    PolyPressure { pitch, value } => WireKind::PolyPressure(pitch, value),
+                    ChannelPressure { value } => WireKind::Pressure(value),
+                    PitchBend { value } => WireKind::Bend(value),
+                    ProgramChange { program } => WireKind::Program(program),
+                    Expression {
+                        note_id,
+                        pitch,
+                        dimension,
+                        value,
+                    } => WireKind::Expression(
+                        note_id,
+                        pitch,
+                        match dimension {
+                            ExpressionDimension::Pitch => 0,
+                            ExpressionDimension::Pressure => 1,
+                            ExpressionDimension::Timbre => 2,
+                        },
+                        value,
+                    ),
+                    Articulation { index } => WireKind::Articulation(index),
+                    AllNotesOff => WireKind::AllNotesOff,
+                };
+                Self::Midi {
+                    frame,
+                    track: event.track,
+                    role: event.role,
+                    channel: event.channel,
+                    kind,
+                }
+            }
+            Event::Slot {
+                frame,
+                track,
+                scene,
+            } => Self::Slot {
+                frame,
+                track,
+                scene,
+            },
+        }
+    }
+}
+
+impl TryFrom<WireEvent> for Event {
+    type Error = RecordingError;
+
+    fn try_from(value: WireEvent) -> Result<Self, Self::Error> {
+        match value {
+            WireEvent::Midi {
+                frame,
+                track,
+                role,
+                channel,
+                kind,
+            } => {
+                let kind = match kind {
+                    WireKind::On(note_id, pitch, velocity) => MidiEventKind::NoteOn {
+                        note_id,
+                        pitch,
+                        velocity,
+                    },
+                    WireKind::Off(note_id, pitch, velocity) => MidiEventKind::NoteOff {
+                        note_id,
+                        pitch,
+                        velocity,
+                    },
+                    WireKind::Cc(controller, value) => {
+                        MidiEventKind::ControlChange { controller, value }
+                    }
+                    WireKind::PolyPressure(pitch, value) => {
+                        MidiEventKind::PolyPressure { pitch, value }
+                    }
+                    WireKind::Pressure(value) => MidiEventKind::ChannelPressure { value },
+                    WireKind::Bend(value) => MidiEventKind::PitchBend { value },
+                    WireKind::Program(program) => MidiEventKind::ProgramChange { program },
+                    WireKind::Expression(note_id, pitch, dimension, value) => {
+                        MidiEventKind::Expression {
+                            note_id,
+                            pitch,
+                            dimension: match dimension {
+                                0 => ExpressionDimension::Pitch,
+                                1 => ExpressionDimension::Pressure,
+                                2 => ExpressionDimension::Timbre,
+                                _ => return Err(RecordingError::Data("MIDI expression dimension")),
+                            },
+                            value,
+                        }
+                    }
+                    WireKind::Articulation(index) => MidiEventKind::Articulation { index },
+                    WireKind::AllNotesOff => MidiEventKind::AllNotesOff,
+                };
+                let event = MidiEvent {
+                    frame_offset: 0,
+                    track,
+                    role,
+                    channel,
+                    kind,
+                };
+                if !valid_midi(event) {
+                    return Err(RecordingError::Data("MIDI event range"));
+                }
+                Ok(Self::Midi { frame, event })
+            }
+            WireEvent::Slot {
+                frame,
+                track,
+                scene,
+            } => Ok(Self::Slot {
+                frame,
+                track,
+                scene,
+            }),
+        }
+    }
+}
+
+pub(crate) fn valid_midi(event: MidiEvent) -> bool {
+    use MidiEventKind::*;
+    event.channel < 16
+        && match event.kind {
+            NoteOn {
+                pitch, velocity, ..
+            }
+            | NoteOff {
+                pitch, velocity, ..
+            } => pitch < 128 && velocity < 128,
+            ControlChange { controller, value } => controller < 128 && value < 128,
+            PolyPressure { pitch, value } => pitch < 128 && value < 128,
+            ChannelPressure { value } => value < 128,
+            PitchBend { value } => value < 16384,
+            ProgramChange { program } => program < 128,
+            Expression {
+                pitch,
+                dimension,
+                value,
+                ..
+            } => {
+                pitch < 128
+                    && match dimension {
+                        ExpressionDimension::Pitch => (-96.0..=96.0).contains(&value),
+                        ExpressionDimension::Pressure | ExpressionDimension::Timbre => {
+                            (0.0..=1.0).contains(&value)
+                        }
+                    }
+            }
+            Articulation { .. } | AllNotesOff => true,
+        }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) struct Stop {
+    pub frame: u64,
+    pub stats: CaptureStats,
+}
+
+pub struct Recording {
+    pub(crate) config: RecordingConfig,
+    pub(crate) events: Vec<Event>,
+    directory: PathBuf,
+    pub(crate) assets: PathBuf,
+    pub(crate) takes: Vec<Take>,
+    pub(crate) selected: usize,
+    stats: CaptureStats,
+    interrupted: bool,
+}
+
+pub struct Take {
+    pub start_frame: u64,
+    pub frame_count: u64,
+    pub audio: Vec<AudioTake>,
+    pub(crate) capture_start: u64,
+}
+
+pub struct AudioTake {
+    pub track: usize,
+    pub path: PathBuf,
+    pub missing_frames: u64,
+}
+
+impl Recording {
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+    pub fn takes(&self) -> &[Take] {
+        &self.takes
+    }
+    pub fn selected_take(&self) -> Option<usize> {
+        (!self.takes.is_empty()).then_some(self.selected)
+    }
+    pub fn stats(&self) -> CaptureStats {
+        self.stats
+    }
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    pub fn select_take(&mut self, index: usize) -> Result<(), RecordingError> {
+        if index >= self.takes.len() {
+            return Err(RecordingError::Data("take index"));
+        }
+        self.selected = index;
+        Ok(())
+    }
+
+    /// Discards the most recent pass from this candidate, retaining recovery files.
+    pub fn discard_latest_take(&mut self) -> bool {
+        let removed = self.takes.pop().is_some();
+        self.selected = self.selected.min(self.takes.len().saturating_sub(1));
+        removed
+    }
+}
+
+pub(crate) struct Spool {
+    directory: PathBuf,
+    _lock: File,
+    audio: Vec<BufWriter<File>>,
+    events: BufWriter<File>,
+}
+
+impl Spool {
+    pub fn open(recovery_parent: &Path, config: &RecordingConfig) -> Result<Self, RecordingError> {
+        let parent = at(recovery_parent, recovery_parent.canonicalize())?;
+        let directory = parent.join(format!("recording-{}", Uuid::new_v4()));
+        at(&directory, fs::create_dir(&directory))?;
+        let lock_path = directory.join("lock");
+        let lock = new_file(&lock_path)?;
+        at(&lock_path, lock.lock())?;
+        write_json(&directory.join("config.json"), config)?;
+        let audio = (0..config.audio.len())
+            .map(|index| {
+                new_file(&audio_path(&directory, index))
+                    .map(|file| BufWriter::with_capacity(64 * 1024, file))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let events = BufWriter::new(new_file(&directory.join("events.jsonl"))?);
+        Ok(Self {
+            directory,
+            _lock: lock,
+            audio,
+            events,
+        })
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn drain(
+        &mut self,
+        audio: &mut [Consumer<AudioFrame>],
+        midi: &mut Consumer<Event>,
+        slots: &mut Consumer<Event>,
+    ) -> Result<bool, RecordingError> {
+        let mut wrote = false;
+        for (index, (queue, writer)) in audio.iter_mut().zip(&mut self.audio).enumerate() {
+            for _ in 0..queue.slots() {
+                let packet = queue.pop().map_err(|_| RecordingError::Worker)?;
+                let mut bytes = [0; AUDIO_BYTES];
+                bytes[..8].copy_from_slice(&packet.frame.to_le_bytes());
+                bytes[8..12].copy_from_slice(&packet.samples[0].to_le_bytes());
+                bytes[12..16].copy_from_slice(&packet.samples[1].to_le_bytes());
+                writer
+                    .write_all(&bytes)
+                    .map_err(|source| RecordingError::Io {
+                        path: audio_path(&self.directory, index),
+                        source,
+                    })?;
+                wrote = true;
+            }
+        }
+        let path = self.directory.join("events.jsonl");
+        for queue in [midi, slots] {
+            for _ in 0..queue.slots() {
+                let event = queue.pop().map_err(|_| RecordingError::Worker)?;
+                serde_json::to_writer(&mut self.events, &WireEvent::from(event)).map_err(
+                    |source| RecordingError::Journal {
+                        path: path.clone(),
+                        source,
+                    },
+                )?;
+                at(&path, self.events.write_all(b"\n"))?;
+                wrote = true;
+            }
+        }
+        Ok(wrote)
+    }
+
+    pub fn finish(&mut self) -> Result<(), RecordingError> {
+        for (index, writer) in self.audio.iter_mut().enumerate() {
+            let path = audio_path(&self.directory, index);
+            at(&path, writer.flush())?;
+            at(&path, writer.get_ref().sync_all())?;
+        }
+        let path = self.directory.join("events.jsonl");
+        at(&path, self.events.flush())?;
+        at(&path, self.events.get_ref().sync_all())?;
+        Ok(())
+    }
+}
+
+pub(crate) fn recover_stopped(directory: &Path, stop: Stop) -> Result<Recording, RecordingError> {
+    let _lock = lock_existing(directory)?;
+    write_json(&directory.join("stop.json"), &stop)?;
+    recover_locked(directory, Some(stop))
+}
+
+/// Finalizes an interrupted journal once its writer has released the directory lock.
+/// Uses the last observed corrected frame when there is no durable stop marker.
+pub fn recover(directory: &Path) -> Result<Recording, RecordingError> {
+    let directory = at(directory, directory.canonicalize())?;
+    let _lock = lock_existing(&directory)?;
+    let stop_path = directory.join("stop.json");
+    let stop = match fs::symlink_metadata(&stop_path) {
+        Ok(_) => Some(read_json(&stop_path)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(RecordingError::Io {
+                path: stop_path,
+                source,
+            });
+        }
+    };
+    recover_locked(&directory, stop)
+}
+
+fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, RecordingError> {
+    let config: RecordingConfig = read_json(&directory.join("config.json"))?;
+    config.validate()?;
+    let stats = stop.map_or(CaptureStats::default(), |stop| stop.stats);
+    if stats.dropped_midi_events > 0 || stats.dropped_session_events > 0 {
+        return Err(RecordingError::EventLoss(stats));
+    }
+    let partial = stop.is_none();
+    let mut events = read_events(&directory.join("events.jsonl"), partial)?;
+    let begin = config.begin();
+    let mut audio = (0..config.audio.len())
+        .map(|index| AudioReader::open(audio_path(directory, index), partial))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut observed = events
+        .last()
+        .map_or(begin, |event| event.frame().saturating_add(1));
+    if partial {
+        for reader in &mut audio {
+            observed = observed.max(reader.end()?);
+        }
+    }
+    let end = config.end(stop.map_or(observed, |stop| stop.frame));
+    events.retain(|event| event.frame() < end);
+    if begin == end
+        || audio.is_empty()
+            && !events.iter().any(|event| match event {
+                Event::Midi { frame, .. } => *frame >= begin,
+                Event::Slot { scene, .. } => scene.is_some(),
+            })
+    {
+        return Ok(Recording {
+            config,
+            events,
+            directory: directory.to_owned(),
+            assets: directory.to_owned(),
+            takes: Vec::new(),
+            selected: 0,
+            stats,
+            interrupted: partial,
+        });
+    }
+
+    let span = end - begin;
+    let step = config.loop_frames.unwrap_or(span);
+    let count = span.div_ceil(step);
+    let largest_take = span.min(step);
+    if count > MAX_TAKES as u64
+        || config
+            .audio
+            .iter()
+            .any(|route| largest_take > u64::from(u32::MAX - 36) / (4 * u64::from(route.channels)))
+    {
+        return Err(RecordingError::TakeSize);
+    }
+    let assets = directory.join(format!("takes-{}", Uuid::new_v4()));
+    at(&assets, fs::create_dir(&assets))?;
+
+    let mut takes = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let capture_start = begin + index * step;
+        let frame_count = (end - capture_start).min(step);
+        let range = capture_start..capture_start + frame_count;
+        let mut takes_audio = Vec::with_capacity(audio.len());
+        for (route_index, (route, reader)) in config.audio.iter().zip(&mut audio).enumerate() {
+            let path = assets.join(format!("{index}-{route_index}.wav"));
+            let missing_frames =
+                reader.render(&path, config.sample_rate, route.channels, range.clone())?;
+            takes_audio.push(AudioTake {
+                track: route.track,
+                path,
+                missing_frames,
+            });
+        }
+        takes.push(Take {
+            start_frame: begin,
+            frame_count,
+            audio: takes_audio,
+            capture_start,
+        });
+    }
+
+    Ok(Recording {
+        config,
+        events,
+        directory: directory.to_owned(),
+        assets,
+        takes,
+        selected: count as usize - 1,
+        stats,
+        interrupted: partial,
+    })
+}
+
+fn read_events(path: &Path, partial: bool) -> Result<Vec<Event>, RecordingError> {
+    let mut events: Vec<Event> = Vec::new();
+    let mut reader = BufReader::new(existing_file(path)?);
+    let mut line = Vec::new();
+    while at(
+        path,
+        reader.by_ref().take(1024).read_until(b'\n', &mut line),
+    )? != 0
+    {
+        if events.len() == MAX_EVENTS || line.len() == 1024 {
+            return Err(RecordingError::TakeSize);
+        }
+        if !line.ends_with(b"\n") {
+            if partial {
+                break;
+            }
+            return Err(RecordingError::Data("truncated event journal"));
+        }
+        let wire: WireEvent =
+            serde_json::from_slice(&line).map_err(|source| RecordingError::Journal {
+                path: path.to_owned(),
+                source,
+            })?;
+        events.push(wire.try_into()?);
+        line.clear();
+    }
+    events.sort_by_key(|event| event.frame());
+    Ok(events)
+}
+
+struct AudioReader {
+    path: PathBuf,
+    reader: BufReader<File>,
+    remaining: u64,
+    next: Option<AudioFrame>,
+}
+
+impl AudioReader {
+    fn open(path: PathBuf, partial: bool) -> Result<Self, RecordingError> {
+        let file = existing_file(&path)?;
+        let len = at(&path, file.metadata())?.len();
+        if !partial && len % AUDIO_BYTES as u64 != 0 {
+            return Err(RecordingError::Data("truncated audio journal"));
+        }
+        let mut reader = Self {
+            path,
+            reader: BufReader::with_capacity(64 * 1024, file),
+            remaining: len / AUDIO_BYTES as u64,
+            next: None,
+        };
+        reader.advance()?;
+        Ok(reader)
+    }
+
+    fn end(&mut self) -> Result<u64, RecordingError> {
+        if self.remaining == 0 {
+            return Ok(self
+                .next
+                .as_ref()
+                .map_or(0, |next| next.frame.saturating_add(1)));
+        }
+        let at_frame = self.remaining * AUDIO_BYTES as u64;
+        at(&self.path, self.reader.seek(SeekFrom::Start(at_frame)))?;
+        let frame = read_frame(&mut self.reader, &self.path)?.frame;
+        at(
+            &self.path,
+            self.reader.seek(SeekFrom::Start(AUDIO_BYTES as u64)),
+        )?;
+        Ok(frame.saturating_add(1))
+    }
+
+    fn advance(&mut self) -> Result<(), RecordingError> {
+        if self.remaining == 0 {
+            self.next = None;
+            return Ok(());
+        }
+        let next = read_frame(&mut self.reader, &self.path)?;
+        if self
+            .next
+            .as_ref()
+            .is_some_and(|current| current.frame >= next.frame)
+        {
+            return Err(RecordingError::Data("audio journal frame order"));
+        }
+        self.next = Some(next);
+        self.remaining -= 1;
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        path: &Path,
+        rate: u32,
+        channels: u16,
+        range: Range<u64>,
+    ) -> Result<u64, RecordingError> {
+        let mut out = BufWriter::with_capacity(64 * 1024, new_file(path)?);
+        let width = usize::from(channels) * 4;
+        let bytes = ((range.end - range.start) * width as u64) as u32;
+        let mut header = [0; 44];
+        header[..4].copy_from_slice(b"RIFF");
+        header[4..8].copy_from_slice(&(36 + bytes).to_le_bytes());
+        header[8..16].copy_from_slice(b"WAVEfmt ");
+        header[16..20].copy_from_slice(&16_u32.to_le_bytes());
+        header[20..22].copy_from_slice(&3_u16.to_le_bytes());
+        header[22..24].copy_from_slice(&channels.to_le_bytes());
+        header[24..28].copy_from_slice(&rate.to_le_bytes());
+        header[28..32].copy_from_slice(&(rate * width as u32).to_le_bytes());
+        header[32..34].copy_from_slice(&(width as u16).to_le_bytes());
+        header[34..36].copy_from_slice(&32_u16.to_le_bytes());
+        header[36..40].copy_from_slice(b"data");
+        header[40..44].copy_from_slice(&bytes.to_le_bytes());
+        at(path, out.write_all(&header))?;
+
+        let mut cursor = range.start;
+        let mut missing = 0;
+        while let Some(packet) = &self.next {
+            if packet.frame >= range.end {
+                break;
+            }
+            if packet.frame >= cursor {
+                let gap = packet.frame - cursor;
+                at(path, write_silence(&mut out, gap * width as u64))?;
+                missing += gap;
+                let mut samples = [0; 8];
+                samples[..4].copy_from_slice(&packet.samples[0].to_le_bytes());
+                samples[4..].copy_from_slice(&packet.samples[1].to_le_bytes());
+                at(path, out.write_all(&samples[..width]))?;
+                cursor = packet.frame + 1;
+            }
+            self.advance()?;
+        }
+        let gap = range.end - cursor;
+        at(path, write_silence(&mut out, gap * width as u64))?;
+        at(path, out.flush())?;
+        at(path, out.get_ref().sync_all())?;
+        Ok(missing + gap)
+    }
+}
+
+fn read_frame(reader: &mut BufReader<File>, path: &Path) -> Result<AudioFrame, RecordingError> {
+    let mut bytes = [0; AUDIO_BYTES];
+    at(path, reader.read_exact(&mut bytes))?;
+    let frame = u64::from_le_bytes(bytes[..8].try_into().expect("fixed frame field"));
+    let samples = [
+        f32::from_le_bytes(bytes[8..12].try_into().expect("fixed left sample field")),
+        f32::from_le_bytes(bytes[12..16].try_into().expect("fixed right sample field")),
+    ];
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(RecordingError::Data("nonfinite journal sample"));
+    }
+    Ok(AudioFrame { frame, samples })
+}
+
+fn write_silence(writer: &mut BufWriter<File>, mut bytes: u64) -> io::Result<()> {
+    const ZEROS: [u8; 8192] = [0; 8192];
+    while bytes > 0 {
+        let count = bytes.min(ZEROS.len() as u64);
+        writer.write_all(&ZEROS[..count as usize])?;
+        bytes -= count;
+    }
+    Ok(())
+}
+
+fn audio_path(directory: &Path, index: usize) -> PathBuf {
+    directory.join(format!("audio-{index}.raw"))
+}
+
+fn lock_existing(directory: &Path) -> Result<File, RecordingError> {
+    let path = directory.join("lock");
+    ensure_regular_file(&path)?;
+    let lock = at(&path, OpenOptions::new().read(true).write(true).open(&path))?;
+    lock.try_lock().map_err(|error| RecordingError::Io {
+        path,
+        source: error.into(),
+    })?;
+    Ok(lock)
+}
+
+fn new_file(path: &Path) -> Result<File, RecordingError> {
+    at(
+        path,
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path),
+    )
+}
+
+fn existing_file(path: &Path) -> Result<File, RecordingError> {
+    ensure_regular_file(path)?;
+    at(path, File::open(path))
+}
+
+fn ensure_regular_file(path: &Path) -> Result<(), RecordingError> {
+    if !at(path, fs::symlink_metadata(path))?.is_file() {
+        return Err(RecordingError::Data("journal entry is not a regular file"));
+    }
+    Ok(())
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), RecordingError> {
+    let bytes = serde_json::to_vec(value).map_err(|source| RecordingError::Journal {
+        path: path.to_owned(),
+        source,
+    })?;
+    let mut file = at(
+        path,
+        tempfile::NamedTempFile::new_in(path.parent().expect("journal file has a directory")),
+    )?;
+    at(path, file.write_all(&bytes))?;
+    at(path, file.as_file().sync_all())?;
+    file.persist_noclobber(path)
+        .map_err(|error| RecordingError::Io {
+            path: path.to_owned(),
+            source: error.error,
+        })?;
+    Ok(())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, RecordingError> {
+    serde_json::from_reader(BufReader::new(existing_file(path)?)).map_err(|source| {
+        RecordingError::Journal {
+            path: path.to_owned(),
+            source,
+        }
+    })
+}
+
+fn at<T>(path: &Path, result: io::Result<T>) -> Result<T, RecordingError> {
+    result.map_err(|source| RecordingError::Io {
+        path: path.to_owned(),
+        source,
+    })
+}

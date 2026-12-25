@@ -96,10 +96,49 @@ fn same_beat_keeps_arriving_and_departing_values() {
     assert!(tempo.has_tempo_lane());
     assert_eq!(tempo.change_beats().collect::<Vec<_>>(), [0.0, 4.0]);
     assert_eq!(tempo.bpm_at(4.0 - 1e-8), 100.0);
+    assert_eq!(tempo.bpm_before(4.0), 100.0);
     assert_eq!(tempo.bpm_at(4.0), 140.0);
     assert_eq!(tempo.bpm_at(4.1), 140.0);
     assert_eq!(tempo.beat_to_frame(4.0, 48_000), 115_200);
     assert_eq!(tempo.beat_to_frame(5.0, 48_000), 135_771);
+}
+
+#[test]
+fn incoming_bpm_reads_exact_curve_endpoints_and_the_first_value_at_zero() {
+    let tempo = TempoMap::from_points(&[
+        TempoPoint {
+            beat: 0.0,
+            bpm: 93.125,
+            curve: 0.0,
+        },
+        TempoPoint {
+            beat: 0.0,
+            bpm: 104.0,
+            curve: -0.83125,
+        },
+        TempoPoint {
+            beat: 4.0,
+            bpm: 172.625,
+            curve: 0.0,
+        },
+        TempoPoint {
+            beat: 4.0,
+            bpm: 134.0,
+            curve: 0.0,
+        },
+        TempoPoint {
+            beat: 4.0,
+            bpm: 118.0,
+            curve: 0.0,
+        },
+    ])
+    .unwrap();
+    assert_eq!(tempo.bpm_before(0.0), 93.125);
+    assert_eq!(tempo.bpm_at(0.0), 104.0);
+    assert_eq!(tempo.bpm_before(2.5), tempo.bpm_at(2.5));
+    assert_eq!(tempo.bpm_before(4.0), 172.625);
+    assert_eq!(tempo.bpm_at(4.0), 118.0);
+    assert_eq!(tempo.bpm_before(8.0), 118.0);
 }
 
 #[test]

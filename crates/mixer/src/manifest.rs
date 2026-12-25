@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Nota manifest field semantics adapted from ProjectModel and ProjectService.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::{
+    MixerError, NodeId,
+    automation::{Automation, Control, ParameterLane, ParameterTarget},
+    pan::PanLaw,
+};
+
+pub(crate) const SENDS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Audio,
+    Instrument,
+    Return,
+    Group,
+    Master,
+}
+
+#[derive(Debug)]
+pub(crate) struct Strip {
+    pub id: NodeId,
+    pub kind: Kind,
+    pub parent: Option<usize>,
+    pub main: Option<usize>,
+    pub return_bus: Option<usize>,
+    pub mute: bool,
+    pub solo: bool,
+    pub cue: bool,
+    pub volume: Control,
+    pub pan: Control,
+    pub sends: [f32; SENDS],
+    pub send_pre: [bool; SENDS],
+    pub effects: Vec<Insert>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeySpec {
+    pub source: usize,
+    pub pre: bool,
+    pub gain_db: f32,
+    pub mix: f32,
+}
+
+#[derive(Debug)]
+pub(crate) struct Insert {
+    pub slot: Option<usize>,
+    pub key: Option<KeySpec>,
+    pub lanes: Vec<ParameterLane>,
+}
+
+pub(crate) struct Manifest {
+    pub strips: Vec<Strip>,
+    pub law: PanLaw,
+    pub cue_gain: f32,
+}
+
+impl Manifest {
+    pub fn read(doc: &Value, inserts: bool) -> Result<Self, MixerError> {
+        let tracks = list(doc, "tracks")?;
+        let track_count = tracks.len();
+        let mut strips = Vec::with_capacity(track_count + 1);
+        for (index, node) in tracks.iter().enumerate() {
+            strips.push(Strip::read(
+                NodeId::Track(index),
+                node,
+                track_count,
+                inserts,
+            )?);
+        }
+        let mut master = Strip::read(NodeId::Master, &doc["master"], track_count, inserts)?;
+        master.volume.base = number(&doc["transport"], "masterVolume", 1.0)?;
+        master.volume.curve = read_curve(doc, "masterVolumeAutomation")?;
+        strips.push(master);
+        let law = match doc["mixer"]["panLaw"].as_str() {
+            Some("balance") => PanLaw::Balance,
+            Some("stereo") => PanLaw::Stereo,
+            None if doc["mixer"]["panLaw"].is_null() => PanLaw::Balance,
+            _ => return invalid("panLaw"),
+        };
+        Ok(Self {
+            strips,
+            law,
+            cue_gain: number(&doc["mixer"], "cueVolume", 1.0)?.clamp(0.0, 2.0),
+        })
+    }
+}
+
+impl Strip {
+    fn read(
+        id: NodeId,
+        node: &Value,
+        track_count: usize,
+        inserts: bool,
+    ) -> Result<Self, MixerError> {
+        let master = id == NodeId::Master;
+        if !node.is_object() && (!master || !node.is_null()) {
+            return invalid(format!("{id:?}"));
+        }
+        let kind = if master {
+            Kind::Master
+        } else {
+            match setting(node, "type", 0)? {
+                0 => Kind::Audio,
+                1 => Kind::Instrument,
+                2 => Kind::Return,
+                3 => Kind::Group,
+                other => return unsupported(format!("{id:?} track type {other}")),
+            }
+        };
+        let parent = track_index(setting(node, "groupId", -1)?, track_count, "groupId")?;
+        if parent.is_some() && matches!(kind, Kind::Return | Kind::Master) {
+            return invalid(format!("{id:?} cannot belong to a group"));
+        }
+        let main = match setting::<Option<i64>>(node, "mainOutput", None)? {
+            None => parent.or(Some(track_count)),
+            Some(-1) => None,
+            Some(-2) => Some(track_count),
+            Some(index) => Some(index_field(index, track_count, "mainOutput")?),
+        };
+        let return_bus = match kind {
+            Kind::Return => Some(index_field(
+                setting(node, "returnIndex", -1)?,
+                SENDS,
+                "returnIndex",
+            )?),
+            _ => None,
+        };
+        let send_gains: Vec<f32> = setting(node, "sends", Vec::new())?;
+        let pre: Vec<bool> = setting(node, "sendPre", Vec::new())?;
+        if send_gains.len() > SENDS
+            || pre.len() > SENDS
+            || send_gains.iter().any(|gain| !gain.is_finite())
+        {
+            return invalid("sends/sendPre");
+        }
+        let mut strip = Self {
+            id,
+            kind,
+            parent,
+            main,
+            return_bus,
+            mute: setting(node, "mute", false)?,
+            solo: setting(node, "solo", false)?,
+            cue: setting(node, "cue", false)?,
+            volume: Control::new(number(node, "volume", 1.0)?),
+            pan: Control::new(number(node, "pan", 0.0)?),
+            sends: std::array::from_fn(|i| send_gains.get(i).copied().unwrap_or(0.0)),
+            send_pre: std::array::from_fn(|i| pre.get(i).copied().unwrap_or(false)),
+            effects: Vec::new(),
+        };
+        if !list(node, "cvLinks")?.is_empty() {
+            return unsupported(format!("{id:?} CV links"));
+        }
+        if !list(node, "nestedSidechains")?.is_empty()
+            || setting(&node["instrument"], "sidechainSource", -1)? != -1
+        {
+            return unsupported(format!("{id:?} nested or instrument sidechain"));
+        }
+
+        let devices = list(node, "devices")?;
+        for (index, device) in devices.iter().enumerate() {
+            if !device.is_object() {
+                return invalid(format!("{id:?} device {index}"));
+            }
+            if !setting(device, "bypassed", false)? {
+                strip.effects.push(Insert {
+                    slot: Some(index),
+                    key: read_key(device, track_count)?,
+                    lanes: Vec::new(),
+                });
+            }
+        }
+        strip.read_automation(node, devices.len())?;
+        if !inserts {
+            if strip.effects.iter().any(|effect| !effect.lanes.is_empty()) {
+                return unsupported(format!(
+                    "{id:?} insert automation needs an insert processor"
+                ));
+            }
+            let key = strip.effects.first().and_then(|effect| effect.key);
+            if strip
+                .effects
+                .iter()
+                .skip(1)
+                .any(|effect| effect.key.is_some())
+                || key.is_some_and(|key| key.gain_db != 0.0 || key.mix != 1.0)
+            {
+                return unsupported(format!("{id:?} sidechain needs an insert processor"));
+            }
+            strip.effects = vec![Insert {
+                slot: None,
+                key,
+                lanes: Vec::new(),
+            }];
+        }
+        Ok(strip)
+    }
+
+    fn read_automation(&mut self, node: &Value, device_count: usize) -> Result<(), MixerError> {
+        for lane in list(node, "automation")? {
+            if !lane.is_object() {
+                return invalid("automation lane");
+            }
+            let curve = read_curve(lane, "points")?;
+            if !curve.is_active() {
+                continue;
+            }
+            if !lane["chain"].is_null() || !lane["slot"].is_null() {
+                return unsupported(format!("{:?} nested automation", self.id));
+            }
+            match setting(lane, "target", 0)? {
+                0 if self.kind != Kind::Master => self.volume.curve = curve,
+                1 => self.pan.curve = curve,
+                5 => {}
+                6 if self.kind == Kind::Master => {}
+                7 if self.kind == Kind::Instrument => {}
+                target @ (2 | 3) => {
+                    let slot = setting(lane, "deviceIndex", -1)?;
+                    if slot < 0 {
+                        return unsupported(format!("{:?} instrument automation", self.id));
+                    }
+                    let slot = index_field(slot, device_count, "automation deviceIndex")?;
+                    if let Some(effect) = self
+                        .effects
+                        .iter_mut()
+                        .find(|effect| effect.slot == Some(slot))
+                    {
+                        let parameter = if target == 2 {
+                            let index = setting(lane, "paramIndex", -1)?;
+                            ParameterTarget::Builtin(usize::try_from(index).map_err(|_| {
+                                MixerError::InvalidSetting("automation paramIndex".into())
+                            })?)
+                        } else {
+                            let id = lane["pluginParamId"]
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                                .ok_or_else(|| {
+                                    MixerError::InvalidSetting("automation pluginParamId".into())
+                                })?;
+                            ParameterTarget::Plugin(id.into())
+                        };
+                        effect.lanes.push(ParameterLane {
+                            target: parameter,
+                            curve,
+                        });
+                    }
+                }
+                target => return unsupported(format!("{:?} automation target {target}", self.id)),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_key(device: &Value, tracks: usize) -> Result<Option<KeySpec>, MixerError> {
+    let Some(source) = track_index(
+        setting(device, "sidechainSource", -1)?,
+        tracks,
+        "sidechainSource",
+    )?
+    else {
+        return Ok(None);
+    };
+    if setting(device, "sidechainPart", -1)? != -1 {
+        return unsupported("instrument-part sidechain");
+    }
+    let mix = number(device, "sidechainMix", 1.0)?;
+    if !(0.0..=1.0).contains(&mix) {
+        return invalid("sidechainMix");
+    }
+    Ok(Some(KeySpec {
+        source,
+        pre: setting(device, "sidechainTapPre", false)?,
+        gain_db: number(device, "sidechainGain", 0.0)?,
+        mix,
+    }))
+}
+
+fn read_curve(node: &Value, key: &str) -> Result<Automation, MixerError> {
+    Automation::new(setting(node, key, Vec::new())?)
+        .map_err(|error| MixerError::InvalidSetting(format!("{key}: {error}")))
+}
+
+fn list<'a>(node: &'a Value, key: &str) -> Result<&'a [Value], MixerError> {
+    match &node[key] {
+        Value::Null => Ok(&[]),
+        Value::Array(values) => Ok(values),
+        _ => invalid(key),
+    }
+}
+
+fn setting<T: DeserializeOwned>(node: &Value, key: &str, default: T) -> Result<T, MixerError> {
+    if node[key].is_null() {
+        return Ok(default);
+    }
+    serde_json::from_value(node[key].clone())
+        .map_err(|err| MixerError::InvalidSetting(format!("{key}: {err}")))
+}
+
+fn number(node: &Value, key: &str, default: f32) -> Result<f32, MixerError> {
+    let value = setting(node, key, default)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        invalid(key)
+    }
+}
+
+fn index_field(index: i64, len: usize, field: &str) -> Result<usize, MixerError> {
+    usize::try_from(index)
+        .ok()
+        .filter(|&i| i < len)
+        .ok_or_else(|| MixerError::InvalidSetting(format!("{field} index {index}")))
+}
+
+fn track_index(index: i64, len: usize, field: &str) -> Result<Option<usize>, MixerError> {
+    if index == -1 {
+        Ok(None)
+    } else {
+        index_field(index, len, field).map(Some)
+    }
+}
+
+fn invalid<T>(field: impl Into<String>) -> Result<T, MixerError> {
+    Err(MixerError::InvalidSetting(field.into()))
+}
+
+fn unsupported<T>(feature: impl Into<String>) -> Result<T, MixerError> {
+    Err(MixerError::Unsupported(feature.into()))
+}

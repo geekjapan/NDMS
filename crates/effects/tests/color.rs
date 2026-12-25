@@ -1,0 +1,640 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_effects::{Effect, Frame, ProcessContext, builtin_parameters};
+use serde_json::json;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::f64::consts::TAU;
+
+const FRAMES: usize = 8192;
+const BLOCK: usize = 113;
+
+struct CountingAllocator;
+thread_local! {
+    static HEAP_OPERATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn track_heap_operation() {
+    let _ = HEAP_OPERATIONS.try_with(|counter| {
+        if let Some(count) = counter.get() {
+            counter.set(Some(count + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        track_heap_operation();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        track_heap_operation();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        track_heap_operation();
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+struct Case {
+    kind: u32,
+    rate: u32,
+    tone: bool,
+    params: &'static [(usize, f32)],
+    latency: usize,
+    tolerance: f32,
+    output: [Frame; 4],
+}
+
+// Sampled directly from Nota ea4778c2d0b1048340542d955fdaec28642636e7 using
+// DeviceRegistry::createAudioEffect, setSampleRate, setParam, setTransport, and process.
+const CASES: &[Case] = &[
+    Case {
+        kind: 6,
+        rate: 16000,
+        tone: false,
+        params: &[],
+        latency: 0,
+        tolerance: 0.0002,
+        output: [
+            [-0.2762474, -0.3222158],
+            [-0.1853419, -0.5042687],
+            [-0.7405626, -0.04345249],
+            [0.2036834, 0.2037143],
+        ],
+    },
+    Case {
+        kind: 6,
+        rate: 44100,
+        tone: false,
+        params: &[(0, 4.0), (1, 7.0), (13, 0.33)],
+        latency: 0,
+        tolerance: 0.0005,
+        output: [
+            [0.0428105, 0.08936751],
+            [0.02161855, 0.1806154],
+            [0.02260357, 0.2338152],
+            [0.08099908, -0.0371532],
+        ],
+    },
+    Case {
+        kind: 6,
+        rate: 44100,
+        tone: false,
+        params: &[(0, 4.0), (1, 7.0), (13, 0.66)],
+        latency: 0,
+        tolerance: 0.0002,
+        output: [
+            [0.1270043, 0.1398738],
+            [-0.06476219, 0.00617991],
+            [-0.03262934, 0.2354069],
+            [0.04770835, -0.1716834],
+        ],
+    },
+    Case {
+        kind: 6,
+        rate: 44100,
+        tone: false,
+        params: &[(0, 4.0), (1, 7.0), (13, 1.0)],
+        latency: 0,
+        tolerance: 0.0005,
+        output: [
+            [0.1639665, 0.1642433],
+            [-0.08897783, -0.04098043],
+            [-0.04288929, 0.2416097],
+            [0.05667159, -0.1585266],
+        ],
+    },
+    Case {
+        kind: 6,
+        rate: 96000,
+        tone: false,
+        params: &[
+            (0, 6.0),
+            (9, 4.0),
+            (10, 2.0),
+            (11, 0.6),
+            (12, 0.7),
+            (16, 1.0),
+            (18, 0.7),
+            (20, 1.0),
+            (21, 1.0),
+            (22, 1.0),
+        ],
+        latency: 0,
+        tolerance: 0.003,
+        output: [
+            [-0.1107993, -0.03477313],
+            [-0.03405358, -0.07152441],
+            [0.1401665, 0.2229758],
+            [-0.1281645, -0.2492932],
+        ],
+    },
+    Case {
+        kind: 8,
+        rate: 44100,
+        tone: false,
+        params: &[],
+        latency: 0,
+        tolerance: 0.0002,
+        output: [
+            [0.2595047, 0.1754093],
+            [-0.1080538, -0.01544715],
+            [0.3339875, -0.5010021],
+            [0.1512161, -0.1206661],
+        ],
+    },
+    Case {
+        kind: 8,
+        rate: 96000,
+        tone: false,
+        params: &[
+            (0, 0.2),
+            (10, 1.0),
+            (15, 1.0),
+            (18, 1.0),
+            (21, 1.0),
+            (22, 0.5),
+        ],
+        latency: 0,
+        tolerance: 0.0005,
+        output: [
+            [-0.299858, -0.3100418],
+            [-0.5638592, -0.1263354],
+            [0.00502784, 0.1020673],
+            [0.268633, 0.4319377],
+        ],
+    },
+    Case {
+        kind: 12,
+        rate: 44100,
+        tone: false,
+        params: &[],
+        latency: 0,
+        tolerance: 2e-06,
+        output: [
+            [0.2664617, 0.05329233],
+            [-0.2107576, 0.02349531],
+            [-0.2359644, -0.07857702],
+            [-0.1954306, 0.06947325],
+        ],
+    },
+    Case {
+        kind: 12,
+        rate: 16000,
+        tone: false,
+        params: &[
+            (0, 0.11),
+            (2, 0.5),
+            (3, 0.8),
+            (4, 0.4),
+            (5, 0.4),
+            (8, 1.0),
+            (11, 1.0),
+            (12, 1.0),
+        ],
+        latency: 0,
+        tolerance: 2e-06,
+        output: [
+            [0.00596785, -0.3348252],
+            [0.1702072, -0.00316126],
+            [0.5522051, 0.04996463],
+            [-0.4014697, -0.1424573],
+        ],
+    },
+    Case {
+        kind: 12,
+        rate: 96000,
+        tone: false,
+        params: &[(2, 1.0), (10, 0.7)],
+        latency: 0,
+        tolerance: 2e-06,
+        output: [
+            [0.498215, -0.06953248],
+            [-0.6230147, -0.1895962],
+            [-0.4052616, 0.1909575],
+            [0.2827994, -0.7849922],
+        ],
+    },
+    Case {
+        kind: 17,
+        rate: 44100,
+        tone: false,
+        params: &[],
+        latency: 0,
+        tolerance: 2e-06,
+        output: [
+            [0.4340011, -0.4864774],
+            [-0.48795, -0.40487],
+            [-0.48795, 0.4640452],
+            [-0.4791633, 0.4737009],
+        ],
+    },
+    Case {
+        kind: 17,
+        rate: 96000,
+        tone: false,
+        params: &[
+            (6, 1.0),
+            (19, 0.6),
+            (20, 1.0),
+            (25, 1.0),
+            (26, 1.0),
+            (27, 0.7),
+            (28, 0.3),
+            (33, 0.4),
+        ],
+        latency: 0,
+        tolerance: 0.0002,
+        output: [
+            [-0.2648867, 0.4227423],
+            [-0.5679478, 0.1724192],
+            [-0.1962768, 0.2062232],
+            [-0.2647414, -0.1447237],
+        ],
+    },
+    Case {
+        kind: 17,
+        rate: 44100,
+        tone: false,
+        params: &[
+            (6, 0.66),
+            (7, 0.8),
+            (8, 0.3),
+            (18, 0.8),
+            (20, 1.0),
+            (24, 0.6),
+            (25, 1.0),
+            (26, 0.66),
+        ],
+        latency: 0,
+        tolerance: 2e-05,
+        output: [
+            [-0.6295681, 0.2263765],
+            [-0.1813732, 0.429944],
+            [-0.3433372, 0.3493001],
+            [-0.08525604, 0.1162977],
+        ],
+    },
+    Case {
+        kind: 17,
+        rate: 16000,
+        tone: false,
+        params: &[
+            (6, 0.33),
+            (16, 0.6),
+            (20, 1.0),
+            (21, 1.0),
+            (25, 1.0),
+            (26, 0.33),
+        ],
+        latency: 0,
+        tolerance: 2e-06,
+        output: [
+            [0.3722665, 0.7727839],
+            [0.1827456, -0.07142349],
+            [0.7613009, 0.65214],
+            [0.03883322, -0.1534392],
+        ],
+    },
+    Case {
+        kind: 27,
+        rate: 44100,
+        tone: true,
+        params: &[],
+        latency: 1024,
+        tolerance: 2e-06,
+        output: [
+            [0.08564308, -0.00093736],
+            [-0.02803417, -0.02173079],
+            [-0.1855323, -0.1373764],
+            [-0.3067309, -0.1755692],
+        ],
+    },
+    Case {
+        kind: 27,
+        rate: 16000,
+        tone: true,
+        params: &[(28, 0.0), (21, 1.0), (15, 0.0)],
+        latency: 512,
+        tolerance: 2e-06,
+        output: [
+            [0.3959391, 0.1698569],
+            [0.4355548, 0.2323704],
+            [0.1931782, 0.1912181],
+            [-0.1822648, -0.1046854],
+        ],
+    },
+    Case {
+        kind: 27,
+        rate: 96000,
+        tone: true,
+        params: &[(28, 1.0), (22, 1.0), (23, 0.48)],
+        latency: 4096,
+        tolerance: 2e-06,
+        output: [
+            [-0.3566819, -0.2640616],
+            [0.4285315, 0.259179],
+            [-0.1303989, -0.08125698],
+            [-0.05094976, -0.02753635],
+        ],
+    },
+    Case {
+        kind: 27,
+        rate: 44100,
+        tone: true,
+        params: &[(29, 0.8), (30, 0.15), (31, 1.0)],
+        latency: 3072,
+        tolerance: 2e-05,
+        output: [
+            [-0.09816535, -0.01694083],
+            [-0.5433396, -0.2531049],
+            [0.1942346, 0.2514975],
+            [-0.1519895, -0.2086878],
+        ],
+    },
+    Case {
+        kind: 27,
+        rate: 44100,
+        tone: true,
+        params: &[
+            (22, 1.0),
+            (23, 0.42),
+            (28, 0.0),
+            (29, 0.28),
+            (30, 0.71),
+            (31, 1.0),
+        ],
+        latency: 3072,
+        tolerance: 2e-06,
+        output: [
+            [0.182277, 0.1395828],
+            [-0.2829859, -0.2146984],
+            [-0.247926, -0.09984644],
+            [0.6331674, 0.4060143],
+        ],
+    },
+];
+
+fn prepare(kind: u32, changes: &[(usize, f32)], rate: u32, block: usize) -> Effect {
+    let layout = builtin_parameters(kind).unwrap();
+    let mut params = layout
+        .iter()
+        .map(|parameter| parameter.default)
+        .collect::<Vec<_>>();
+    for (i, value) in changes {
+        params[*i] = *value;
+    }
+    params.truncate(changes.iter().map(|(i, _)| i + 1).max().unwrap_or(0));
+    Effect::prepare(&json!({"builtinKind": kind, "params": params}), rate, block).unwrap()
+}
+
+fn signal(rate: u32, tone: bool) -> Vec<Frame> {
+    let mut seed = 1_985_789_u32;
+    let mut output = (0..FRAMES)
+        .map(|i| {
+            if tone {
+                let phase = TAU * 277.18263 * i as f64 / f64::from(rate);
+                let level = if i < FRAMES * 3 / 4 {
+                    (i as f64 / 193.0).min(1.0)
+                } else {
+                    0.0
+                };
+                [
+                    (0.65 * level * phase.sin()) as f32,
+                    (0.41 * level * (phase + 0.2).sin()) as f32,
+                ]
+            } else {
+                [1.2, 0.6].map(|amplitude| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * amplitude
+                })
+            }
+        })
+        .collect::<Vec<_>>();
+    output[0] = [1.0, -0.3];
+    output
+}
+
+fn render(effect: &mut Effect, input: &mut [Frame], rate: u32, block: usize) {
+    HEAP_OPERATIONS.with(|counter| counter.set(Some(0)));
+    for (i, frames) in input.chunks_mut(block).enumerate() {
+        let start = (i * block) as u64;
+        effect.process(
+            frames,
+            ProcessContext {
+                start_frame: start,
+                beat: start as f64 / (f64::from(rate) / 2.0),
+                bpm: 120.0,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+    }
+    assert_eq!(
+        HEAP_OPERATIONS.with(|counter| counter.replace(None)),
+        Some(0)
+    );
+}
+
+fn peak_difference(actual: &[Frame], expected: &[Frame]) -> f32 {
+    actual
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn native_waveforms_latency_partitioning_and_reset() {
+    let oracle = std::env::var_os("NDMS_COLOR_NATIVE_PCM").map(|path| std::fs::read(path).unwrap());
+    let case_bytes = FRAMES * 2 * size_of::<f32>();
+    if let Some(bytes) = &oracle {
+        assert_eq!(bytes.len(), CASES.len() * case_bytes);
+    }
+    for (case_index, case) in CASES.iter().enumerate() {
+        let mut effect = prepare(case.kind, case.params, case.rate, BLOCK);
+        assert_eq!(effect.latency_frames(), case.latency);
+        let input = signal(case.rate, case.tone);
+        let mut result = input.clone();
+        render(&mut effect, &mut result, case.rate, BLOCK);
+        assert!(result.iter().flatten().all(|x| x.is_finite()));
+        let offsets = [case.latency + 827, case.latency + 1733, 6981, 7519];
+        let actual = offsets.map(|offset| result[offset]);
+        let discrepancy = peak_difference(&actual, &case.output);
+        assert!(
+            discrepancy <= case.tolerance,
+            "kind {} snapshots differ by {discrepancy}",
+            case.kind
+        );
+
+        if let Some(oracle) = &oracle {
+            let bytes = &oracle[case_index * case_bytes..][..case_bytes];
+            let peak = result
+                .iter()
+                .flatten()
+                .zip(bytes.chunks_exact(4))
+                .map(|(actual, raw)| (actual - f32::from_le_bytes(raw.try_into().unwrap())).abs())
+                .fold(0.0, f32::max);
+            eprintln!(
+                "kind={} rate={} latency={} abs_peak={peak:e}",
+                case.kind, case.rate, case.latency
+            );
+            assert!(
+                peak <= case.tolerance,
+                "kind {} native waveform differs by {peak}",
+                case.kind
+            );
+        }
+
+        effect.reset();
+        let mut split = input;
+        render(&mut effect, &mut split, case.rate, 17);
+        let discrepancy = peak_difference(&result, &split);
+        assert!(
+            discrepancy <= 2e-6,
+            "kind {} reset/repartition differs by {discrepancy}",
+            case.kind
+        );
+    }
+}
+
+#[test]
+fn persisted_parameter_prefixes_and_invalid_states() {
+    for (kind, name, legacy_count, parameter) in [
+        (6, "amp", 13, "Oversampling"),
+        (8, "vintage", 11, "Flutter Rate"),
+        (12, "crush", 10, "DC Filter"),
+        (17, "forge", 27, "S3 Width"),
+        (27, "color", 21, "Morph"),
+    ] {
+        let rate = 16_000;
+        let defaults = builtin_parameters(kind).unwrap();
+        let legacy: Vec<_> = defaults[..legacy_count].iter().map(|p| p.default).collect();
+        let mut legacy_effect =
+            Effect::prepare(&json!({"builtinKind": kind, "params": legacy}), rate, BLOCK).unwrap();
+        let mut modern_effect = prepare(kind, &[], rate, BLOCK);
+        assert_eq!(legacy_effect.id(), Some(name));
+        assert!(legacy_effect.parameter_index(parameter).is_some());
+        let mut input = signal(rate, kind == 27);
+        let mut expected = input.clone();
+        render(&mut legacy_effect, &mut input, rate, BLOCK);
+        render(&mut modern_effect, &mut expected, rate, BLOCK);
+        assert_eq!(input, expected, "{name} changed its legacy defaults");
+
+        let mut bypassed =
+            Effect::prepare(&json!({"builtinKind": kind, "bypassed": true}), rate, BLOCK).unwrap();
+        let mut passthrough = signal(rate, false);
+        let expected = passthrough.clone();
+        render(&mut bypassed, &mut passthrough, rate, BLOCK);
+        assert_eq!(passthrough, expected);
+        assert!(
+            Effect::prepare_with_state(
+                &json!({"builtinKind": kind, "state": "unknown.dat"}),
+                Some(&[1, 2, 3]),
+                rate,
+                BLOCK,
+            )
+            .is_err()
+        );
+        assert!(
+            Effect::prepare(
+                &json!({"builtinKind": kind, "params": vec![0.0; defaults.len() + 1]}),
+                rate,
+                BLOCK,
+            )
+            .is_err()
+        );
+    }
+
+    let color = prepare(27, &[(22, 1.0), (28, 1.0), (31, 1.0)], 44_100, BLOCK);
+    assert_eq!(color.latency_frames(), 6144);
+    for index in [22, 24, 28, 31] {
+        assert!(!color.supports_parameter(index));
+    }
+    assert!(color.tail_frames() >= color.latency_frames() as u64);
+
+    // A neutral custom note mask leaves only the delayed dry path, with no spectral preroll.
+    let mut neutral = (9..21).map(|index| (index, 0.0)).collect::<Vec<_>>();
+    neutral.extend([(1, 1.0), (22, 1.0), (28, 1.0), (31, 1.0)]);
+    let mut delay = prepare(27, &neutral, 44_100, BLOCK);
+    let mut impulse = vec![[0.0; 2]; FRAMES];
+    impulse[0] = [0.75, -0.5];
+    render(&mut delay, &mut impulse, 44_100, BLOCK);
+    assert_eq!(impulse[6144], [0.75, -0.5]);
+    assert!(impulse[..6144].iter().all(|x| *x == [0.0; 2]));
+    assert!(
+        Effect::prepare(
+            &json!({"builtinKind": 27, "sidechainSource": 0}),
+            44_100,
+            BLOCK
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn maximum_parameters_automation_and_wake_remain_finite() {
+    for (kind, quiet_controls) in [
+        (6, &[][..]),
+        (8, &[(5, 0.0), (6, 0.0), (7, 0.0)][..]),
+        (12, &[(3, 0.0), (4, 0.0), (5, 0.0)][..]),
+        (17, &[][..]),
+        (27, &[][..]),
+    ] {
+        for rate in [16_000, 96_000] {
+            let mut effect = prepare(kind, quiet_controls, rate, BLOCK);
+            let mut idle = vec![[0.0; 2]; 30_000];
+            render(&mut effect, &mut idle, rate, BLOCK);
+            let mut resumed = vec![[0.5, -0.3]; FRAMES];
+            render(&mut effect, &mut resumed, rate, BLOCK);
+            assert!(resumed.iter().flatten().any(|sample| sample.abs() > 1e-3));
+
+            let defaults = builtin_parameters(kind).unwrap();
+            let maximum: Vec<_> = defaults.iter().map(|parameter| parameter.maximum).collect();
+            let mut effect = Effect::prepare(
+                &json!({"builtinKind": kind, "params": maximum}),
+                rate,
+                BLOCK,
+            )
+            .unwrap();
+            let mut frames = [[14.0, -12.0]; BLOCK];
+            let mut beat = 0.0;
+            for block in 0..48 {
+                let tempo = if block < 24 { 108.0 } else { 131.0 };
+                for (index, parameter) in defaults.iter().enumerate() {
+                    let amount = f32::from(block as u16) / 47.0;
+                    effect.set_parameter(
+                        index as u32,
+                        parameter.maximum * (1.0 - amount) + parameter.minimum * amount,
+                    );
+                }
+                frames.fill([14.0, -12.0]);
+                HEAP_OPERATIONS.with(|counter| counter.set(Some(0)));
+                effect.process(
+                    &mut frames,
+                    ProcessContext {
+                        start_frame: (block * BLOCK) as u64,
+                        beat,
+                        bpm: tempo,
+                        beats_per_bar: 4.0,
+                        sidechain: None,
+                    },
+                );
+                assert_eq!(
+                    HEAP_OPERATIONS.with(|counter| counter.replace(None)),
+                    Some(0)
+                );
+                assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
+                beat += (BLOCK as f64 * tempo) / (60.0 * f64::from(rate));
+            }
+        }
+    }
+}

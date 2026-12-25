@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fs::{self, File};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
+
+use ndms_import::{ImportJob, InputFormat, Preview, decode, decode_with_metadata, stage_import};
+use ndms_media::Audio;
+
+// ffmpeg encoded an original 44.1 kHz mono PCM16 buffer of 5,000 frames,
+// all zero except +24,576 at 600 and -13,107 at 4,200. MP3 uses libmp3lame
+// at 128 kbit/s with Xing/LAME metadata enabled.
+const FLAC: &[u8] = include_bytes!("fixtures/impulses.flac");
+const MP3: &[u8] = include_bytes!("fixtures/impulses.mp3");
+
+#[test]
+fn decodes_real_flac_and_mp3_by_content_with_gapless_frame_positions() {
+    let root = tempfile::tempdir().unwrap();
+    let flac = root.path().join("mislabelled.mp3");
+    let mp3 = root.path().join("mislabelled.wav");
+    fs::write(&flac, FLAC).unwrap();
+    fs::write(&mp3, MP3).unwrap();
+
+    let lossless = decode_with_metadata(&flac).unwrap();
+    assert_eq!(lossless.metadata.format, InputFormat::Flac);
+    assert_eq!(lossless.metadata.channels, 1);
+    assert_eq!(lossless.metadata.sample_rate, 44100);
+    assert_eq!(lossless.metadata.frames, Some(5000));
+    assert_eq!(lossless.metadata.delay_frames, None);
+    assert_eq!(lossless.metadata.padding_frames, None);
+    for (index, frame) in lossless.audio.frames.iter().copied().enumerate() {
+        let sample = match index {
+            600 => 0.75,
+            4200 => -13107.0 / 32768.0,
+            _ => 0.0,
+        };
+        assert_eq!(frame, [sample; 2]);
+    }
+
+    let lossy = decode_with_metadata(&mp3).unwrap();
+    assert_eq!(lossy.metadata.format, InputFormat::Mp3);
+    assert_eq!(lossy.metadata.channels, 1);
+    assert_eq!(lossy.metadata.sample_rate, 44100);
+    assert_eq!(lossy.metadata.frames, Some(5000));
+    assert!(lossy.metadata.delay_frames.unwrap() > 0);
+    assert!(lossy.metadata.padding_frames.unwrap() > 0);
+    assert!(lossy.audio.frames.iter().all(|frame| frame[0] == frame[1]));
+    let positive = lossy
+        .audio
+        .frames
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]))
+        .unwrap();
+    let negative = lossy
+        .audio
+        .frames
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]))
+        .unwrap();
+    assert!(positive.0.abs_diff(600) <= 2 && positive.1[0] > 0.45);
+    assert!(negative.0.abs_diff(4200) <= 2 && negative.1[0] < -0.2);
+
+    for (path, audio, tolerance) in [(&flac, &lossless.audio, 0.0), (&mp3, &lossy.audio, 1e-5)] {
+        let mut preview = Preview::open(path).unwrap();
+        let frames = preview.read_frames(4190, 50).unwrap();
+        assert_eq!(frames.len(), 50);
+        for (read, expected) in frames.iter().zip(&audio.frames[4190..4240]) {
+            assert!(
+                (read[0] - expected[0]).abs() <= tolerance,
+                "{path:?}: {read:?} != {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stages_on_a_worker_deduplicates_and_recomputes_missing_or_corrupt_waveforms() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = root.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    let source = root.path().join("input.unknown");
+    fs::write(&source, FLAC).unwrap();
+    let staged = ImportJob::start(&source, &stage).unwrap().join().unwrap();
+    assert!(!staged.waveform_cache_hit);
+    assert_eq!(
+        staged.wav_path.parent(),
+        Some(stage.canonicalize().unwrap().as_path())
+    );
+    assert_eq!(staged.source.format, InputFormat::Flac);
+    assert_eq!(staged.waveform.frame_count, 5000);
+    let base = &staged.waveform.levels[0];
+    assert_eq!(base.frames_per_peak, 512);
+    assert_eq!(base.peaks.len(), 10);
+    assert_eq!(base.peaks[1].max, [0.75; 2]);
+    assert_eq!(base.peaks[8].min, [-13107.0 / 32768.0; 2]);
+    assert_eq!(base.peaks[9].max, [0.0; 2]);
+    let total = staged.waveform.levels.last().unwrap();
+    assert_eq!(total.peaks.len(), 1);
+    assert_eq!(total.peaks[0].min, [-13107.0 / 32768.0; 2]);
+    assert_eq!(total.peaks[0].max, [0.75; 2]);
+
+    let audio = decode_with_metadata(&staged.wav_path).unwrap();
+    assert_eq!(audio.metadata.channels, 1);
+    assert_eq!(audio.audio.frames.len(), 5000);
+    let mut preview = staged.open_preview().unwrap();
+    assert_eq!(
+        preview.read_frames(4200, 1).unwrap(),
+        [[-13107.0 / 32768.0; 2]]
+    );
+    let moved = root.path().join("renamed.flac");
+    fs::rename(&source, &moved).unwrap();
+    let reused = stage_import(&moved, &stage).unwrap();
+    assert!(reused.waveform_cache_hit);
+    assert_eq!(staged.wav_path, reused.wav_path);
+    assert_eq!(staged.waveform, reused.waveform);
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 2);
+
+    let cache = staged.wav_path.with_extension("peaks");
+    let mut corrupt = fs::read(&cache).unwrap();
+    corrupt[48] ^= 1;
+    fs::write(&cache, &corrupt).unwrap();
+    let rebuilt = stage_import(&moved, &stage).unwrap();
+    assert!(!rebuilt.waveform_cache_hit);
+    assert_eq!(rebuilt.waveform, staged.waveform);
+    assert_eq!(fs::read(&cache).unwrap(), corrupt);
+    fs::remove_file(&cache).unwrap();
+    assert!(!stage_import(&moved, &stage).unwrap().waveform_cache_hit);
+    assert!(stage_import(&moved, &stage).unwrap().waveform_cache_hit);
+    assert_eq!(fs::read(&moved).unwrap(), FLAC);
+
+    fs::write(&staged.wav_path, b"foreign").unwrap();
+    assert!(stage_import(&moved, &stage).is_err());
+    assert_eq!(fs::read(&staged.wav_path).unwrap(), b"foreign");
+}
+
+#[test]
+fn rejects_empty_unsupported_and_truncated_inputs_without_staging_output() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = root.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    let path = root.path().join("input.wav");
+    for data in [
+        &[][..],
+        b"not an audio file",
+        &FLAC[..FLAC.len() - 128],
+        &MP3[..MP3.len() - 128],
+    ] {
+        fs::write(&path, data).unwrap();
+        assert!(decode(&path).is_err(), "decoded {} input bytes", data.len());
+        assert!(stage_import(&path, &stage).is_err());
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+    }
+    assert!(stage_import(&path, &root.path().join("does-not-exist")).is_err());
+}
+
+#[test]
+fn seeks_to_tail_and_back_in_sparse_minute_long_stereo_wav() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("long.audio");
+    let reference = root.path().join("header.wav");
+    let rate = 48000;
+    let total = rate * 60;
+    Audio {
+        sample_rate: rate,
+        frames: Vec::new(),
+    }
+    .write_wav(&reference)
+    .unwrap();
+    let mut header = fs::read(reference).unwrap();
+    let bytes = total * 8;
+    header[4..8].copy_from_slice(&(bytes + 36).to_le_bytes());
+    header[40..44].copy_from_slice(&bytes.to_le_bytes());
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(44 + u64::from(bytes)).unwrap();
+    file.seek(SeekFrom::End(-8)).unwrap();
+    file.write_all(&0.75f32.to_le_bytes()).unwrap();
+    file.write_all(&(-0.5f32).to_le_bytes()).unwrap();
+    drop(file);
+
+    let mut preview = Preview::open(Path::new(&path)).unwrap();
+    assert_eq!(preview.metadata().frames, Some(u64::from(total)));
+    assert_eq!(
+        preview.read_frames(u64::from(total) - 2, 12).unwrap(),
+        [[0.0; 2], [0.75, -0.5]]
+    );
+    assert_eq!(preview.read_frames(0, 2).unwrap(), [[0.0; 2]; 2]);
+    assert!(preview.read_frames(u64::from(total), 1).unwrap().is_empty());
+}

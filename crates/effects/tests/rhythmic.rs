@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use ndms_effects::{Effect, Frame, ProcessContext, Sidechain};
+use serde_json::json;
+
+struct Tracked;
+
+thread_local! {
+    static HEAP_CALLS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn record_heap_call() {
+    HEAP_CALLS.with(|calls| {
+        if let Some(count) = calls.get() {
+            calls.set(Some(count + 1));
+        }
+    });
+}
+
+// SAFETY: The underlying allocator is System. The fixed thread-local counter does not allocate.
+unsafe impl GlobalAlloc for Tracked {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_heap_call();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        record_heap_call();
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Tracked = Tracked;
+
+const SAMPLE_RATE: u32 = 48_000;
+const CHANGE: usize = 24_576;
+
+fn context(start: usize, rate: u32, sidechain: Option<&[Frame]>) -> ProcessContext<'_> {
+    let (bpm, beat, beats_per_bar) = if start < CHANGE {
+        (120.0, start as f64 * 2.0 / f64::from(rate), 4.0)
+    } else {
+        (
+            150.0,
+            (CHANGE as f64 * 2.0 + (start - CHANGE) as f64 * 2.5) / f64::from(rate),
+            3.0,
+        )
+    };
+    ProcessContext {
+        start_frame: start as u64,
+        beat,
+        bpm,
+        beats_per_bar,
+        sidechain: sidechain.map(|frames| Sidechain {
+            frames,
+            gain_db: 6.0,
+            mix: 1.0,
+        }),
+    }
+}
+
+fn process(effect: &mut Effect, frames: &mut [Frame], context: ProcessContext<'_>) {
+    HEAP_CALLS.set(Some(0));
+    effect.process(frames, context);
+    assert_eq!(
+        HEAP_CALLS.replace(None),
+        Some(0),
+        "audio callback touched the allocator"
+    );
+}
+
+fn prepare(kind: u32, params: &[f32], rate: u32) -> Effect {
+    Effect::prepare(&json!({"builtinKind": kind, "params": params}), rate, 1024).unwrap()
+}
+
+fn assert_wave_close(label: &str, actual: &[Frame], expected: &[Frame], tolerance: f32) {
+    let mut max = 0.0_f32;
+    let mut at = 0;
+    let mut sum = 0.0_f64;
+    assert_eq!(actual.len(), expected.len());
+    for (index, (actual, expected)) in actual
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .enumerate()
+    {
+        assert!(
+            actual.is_finite() && expected.is_finite(),
+            "{label}: nonfinite sample {index}"
+        );
+        let error = (actual - expected).abs();
+        if error > max {
+            max = error;
+            at = index;
+        }
+        sum += f64::from(error) * f64::from(error);
+    }
+    let rms = (sum / (actual.len() * 2) as f64).sqrt();
+    assert!(
+        max <= tolerance,
+        "{label}: max={max} at frame {} ch {}, rms={rms}, actual={} expected={}",
+        at / 2,
+        at % 2,
+        actual[at / 2][at % 2],
+        expected[at / 2][at % 2]
+    );
+    if std::env::var_os("NDMS_RHYTHMIC_ORACLE").is_some() {
+        eprintln!("{label}: max={max:.3e}, rms={rms:.3e}");
+    }
+}
+
+#[test]
+fn legacy_states_and_latency() {
+    let original_shutter = [
+        0.457, 0.125, 0.175, 0.588, 0.63, 0.0, 0.5, 0.0, 0.301, 0.548, 0.0,
+    ];
+    let original_shift = [0.0, 0.25, 1.0, 0.15, 0.5, 1.0, 0.3636, 0.0, 0.5, 0.0];
+    for (kind, params, latency) in [
+        (19, &original_shutter[..], 48),
+        (10, &original_shift[..], 768),
+    ] {
+        let mut defaults = prepare(kind, &[], SAMPLE_RATE);
+        let mut legacy = prepare(kind, params, SAMPLE_RATE);
+        assert_eq!(legacy.latency_frames(), latency);
+        let mut left = vec![[0.0; 2]; 1024];
+        left[0] = [0.9, 0.65];
+        let mut right = left.clone();
+        process(&mut defaults, &mut left, context(0, SAMPLE_RATE, None));
+        process(&mut legacy, &mut right, context(0, SAMPLE_RATE, None));
+        assert_eq!(left, right);
+        legacy.reset();
+        right.fill([0.0; 2]);
+        right[0] = [0.9, 0.65];
+        process(&mut legacy, &mut right, context(0, SAMPLE_RATE, None));
+        assert_eq!(left, right);
+    }
+
+    let mut shift = prepare(10, &[], 96_000);
+    assert_eq!(shift.latency_frames(), 1536);
+    assert!(shift.supports_parameter(5));
+    shift.set_parameter(5, -1.0);
+    let mut output = [[0.0; 2]; 1024];
+    output[8] = [0.25, -0.2];
+    process(&mut shift, &mut output, context(0, 96_000, None));
+    assert!(output.iter().all(|&frame| frame == [0.0; 2]));
+    process(&mut shift, &mut output, context(1024, 96_000, None));
+    assert_eq!(output[520], [0.25, -0.2]);
+
+    let midi = json!({"builtinKind": 10, "params": [0,0,0,0,0,0,0,0,1]});
+    assert!(
+        Effect::prepare(&midi, SAMPLE_RATE, 128)
+            .unwrap_err()
+            .to_string()
+            .contains("MIDI")
+    );
+    for kind in [10, 11, 19] {
+        assert!(
+            Effect::prepare_with_state(&json!({"builtinKind": kind}), Some(&[1]), SAMPLE_RATE, 128)
+                .is_err()
+        );
+    }
+}
+
+fn signal(kind: u32, i: usize, rate: u32, sidechain: bool) -> Frame {
+    match kind {
+        10 => {
+            let t = i as f64 / f64::from(rate);
+            let angle = std::f64::consts::TAU * 447.1 * t;
+            let sample = (0.32 * angle.sin() + 0.08 * (2.0 * angle).sin()) as f32;
+            if !(28_000..61_000).contains(&i) {
+                [sample, sample * 0.8]
+            } else {
+                [0.0; 2]
+            }
+        }
+        19 if sidechain && silent_gap(i) => [0.0; 2],
+        19 => [0.17, -0.07],
+        _ => {
+            let s = ((i * 29 % 547) as f32 - 273.0) / 1500.0;
+            [s, s * 0.5]
+        }
+    }
+}
+
+fn silent_gap(i: usize) -> bool {
+    (16_000..61_000).contains(&i)
+}
+
+fn key(i: usize) -> Frame {
+    if !silent_gap(i) && (i % 1301) < 160 {
+        let even = if i % 14 < 7 { 0.6 } else { -0.6 };
+        [even, even * 0.8]
+    } else {
+        [0.0; 2]
+    }
+}
+
+const REPEAT: [f32; 20] = [
+    0.0, 0.1875, 0.8, 0.33, 0.88, 1.0, 0.65, 0.2, 0.61, 0.12, 1.0, 0.45, 0.38, 0.5, 0.81, 0.0, 0.0,
+    0.0, 0.5, 1.0,
+];
+const GATE: [f32; 11] = [0.55, 0.22, 0.17, 0.31, 0.35, 0.05, 1.0, 0.0, 0.36, 0.6, 0.0];
+const PATTERN: [f32; 28] = [
+    0.457, 0.125, 0.175, 0.588, 0.63, 0.0, 0.5, 0.0, 0.301, 0.548, 0.0, 0.5, 0.0, 1.0, 0.0, 1.0,
+    0.5, 0.5, 0.92, 1.0, 0.3, 0.7, 0.5, 0.5, 0.0, 0.0, 0.5, 1.0,
+];
+const SHIFT: [f32; 17] = [
+    0.0,
+    0.25,
+    0.83,
+    0.15,
+    0.69,
+    0.86,
+    0.41,
+    0.65,
+    0.5,
+    0.0,
+    0.24,
+    0.55,
+    0.53,
+    12.0 / 72.0,
+    60.0 / 72.0,
+    0.7,
+    1.0,
+];
+
+fn native_packet(
+    stream: &mut Vec<u8>,
+    frames: &[Frame],
+    source: Option<&[Frame]>,
+    context: ProcessContext<'_>,
+) {
+    stream
+        .write_all(&(frames.len() as i32).to_le_bytes())
+        .unwrap();
+    stream.write_all(&context.bpm.to_le_bytes()).unwrap();
+    stream.write_all(&context.beat.to_le_bytes()).unwrap();
+    stream
+        .write_all(&(context.beats_per_bar as i32).to_le_bytes())
+        .unwrap();
+    stream.write_all(&4_i32.to_le_bytes()).unwrap();
+    stream
+        .write_all(&i32::from(source.is_some()).to_le_bytes())
+        .unwrap();
+    stream.write_all(&6.0_f32.to_le_bytes()).unwrap();
+    for sample in frames.iter().chain(source.into_iter().flatten()).flatten() {
+        stream.write_all(&sample.to_le_bytes()).unwrap();
+    }
+}
+
+fn render(
+    kind: u32,
+    rate: u32,
+    params: &[f32],
+    sidechain: bool,
+    block: usize,
+    packet: Option<&mut Vec<u8>>,
+) -> (usize, Vec<Frame>) {
+    let mut effect = prepare(kind, params, rate);
+    let mut frames = (0..65_536)
+        .map(|i| signal(kind, i, rate, sidechain))
+        .collect::<Vec<_>>();
+    let key = sidechain.then(|| (0..frames.len()).map(key).collect::<Vec<_>>());
+    let mut packet = packet;
+    if let Some(stream) = &mut packet {
+        stream
+            .write_all(&(params.len() as i32).to_le_bytes())
+            .unwrap();
+        for param in params {
+            stream.write_all(&param.to_le_bytes()).unwrap();
+        }
+    }
+    for (first, last) in [(0, CHANGE), (CHANGE, frames.len())] {
+        let mut start = first;
+        while start < last {
+            let end = (start + block).min(last);
+            let source = key.as_ref().map(|frames| &frames[start..end]);
+            let context = context(start, rate, source);
+            if let Some(stream) = &mut packet {
+                native_packet(stream, &frames[start..end], source, context);
+            }
+            process(&mut effect, &mut frames[start..end], context);
+            start = end;
+        }
+    }
+    (effect.latency_frames(), frames)
+}
+
+#[test]
+fn synthetic_signal_is_repeatable_across_callback_sizes() {
+    for (kind, params, sidechain) in [
+        (11, &REPEAT[..], false),
+        (19, &GATE[..], true),
+        (19, &PATTERN[..], false),
+        (10, &SHIFT[..], false),
+    ] {
+        let (_, expected) = render(kind, SAMPLE_RATE, params, sidechain, 128, None);
+        let (_, actual) = render(kind, SAMPLE_RATE, params, sidechain, 511, None);
+        assert_wave_close(&format!("device {kind}"), &actual, &expected, 0.004);
+    }
+}
+
+#[test]
+#[ignore = "requires the reference-build native Oracle executable in NDMS_RHYTHMIC_ORACLE"]
+fn pinned_native_waveforms() {
+    let native = std::env::var_os("NDMS_RHYTHMIC_ORACLE").expect("set NDMS_RHYTHMIC_ORACLE");
+    let mut free = PATTERN;
+    free[19] = 0.0;
+    for (label, kind, rate, params, sidechain, tolerance) in [
+        (
+            "Beat Repeat legacy / tempo change",
+            11,
+            48_000,
+            &REPEAT[..],
+            false,
+            0.0001,
+        ),
+        (
+            "Shutter legacy / external key",
+            19,
+            48_000,
+            &GATE[..],
+            true,
+            0.0001,
+        ),
+        (
+            "Shutter pattern / tempo and signature change",
+            19,
+            48_000,
+            &PATTERN[..],
+            false,
+            0.0001,
+        ),
+        (
+            "Shutter free pattern / tempo change",
+            19,
+            48_000,
+            &free[..],
+            false,
+            0.0001,
+        ),
+        (
+            "Auto Shift correction + formants",
+            10,
+            48_000,
+            &SHIFT[..],
+            false,
+            0.003,
+        ),
+        ("Auto Shift at 96 kHz", 10, 96_000, &SHIFT[..], false, 0.004),
+    ] {
+        let mut packet = Vec::new();
+        let (latency, actual) = render(kind, rate, params, sidechain, 128, Some(&mut packet));
+        let mut child = Command::new(&native)
+            .args([kind.to_string(), rate.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&packet));
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(output.status.success(), "{label}: {}", output.status);
+        assert_eq!(
+            i32::from_le_bytes(output.stdout[..4].try_into().unwrap()),
+            latency as i32
+        );
+        let expected = output.stdout[4..]
+            .chunks_exact(8)
+            .map(|frame| {
+                [
+                    f32::from_le_bytes(frame[..4].try_into().unwrap()),
+                    f32::from_le_bytes(frame[4..].try_into().unwrap()),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_wave_close(label, &actual, &expected, tolerance);
+    }
+}
+
+#[test]
+fn beat_repeat_manual_capture_and_reset() {
+    let params = [0.6, 0.0, 1.0, 0.0, 0.0, 0.5];
+    let rate = 8_000;
+    let mut effect = prepare(11, &params, rate);
+    let mut capture = [[0.2, -0.1]; 666];
+    assert!(effect.device_action(1, 0, 0.0));
+    process(&mut effect, &mut capture, context(0, rate, None));
+    let mut repeated = [[0.0; 2]; 128];
+    process(&mut effect, &mut repeated, context(666, rate, None));
+    assert!(repeated[48][0] > 0.19 && repeated[48][1] < -0.095);
+    effect.reset();
+    repeated.fill([0.0; 2]);
+    process(&mut effect, &mut repeated, context(794, rate, None));
+    assert_eq!(repeated, [[0.0; 2]; 128]);
+}
+
+#[test]
+fn shutter_map_preserves_gate_audio() {
+    let mut map = PATTERN;
+    map[16] = 1.0;
+    let mut off = map;
+    off[16] = 0.0;
+    let mut map_effect = prepare(19, &map, 8_000);
+    let mut gate_effect = prepare(19, &off, 8_000);
+    let mut left = [[0.25, 0.125]; 1024];
+    let mut right = left;
+    process(&mut map_effect, &mut left, context(0, 8_000, None));
+    process(&mut gate_effect, &mut right, context(0, 8_000, None));
+    assert_eq!(left, right);
+
+    map[24] = 1.0;
+    let device = json!({"builtinKind": 19, "params": map});
+    assert!(
+        Effect::prepare(&device, 8_000, 128)
+            .unwrap_err()
+            .to_string()
+            .contains("MIDI")
+    );
+}

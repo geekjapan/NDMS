@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, devices/src/effects.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+mod fusion;
+mod lens;
+mod prism;
+mod shifter;
+mod strata;
+mod vocoder;
+
+use crate::{DeviceState, EffectError, PrepareSpec, Processor};
+
+pub(crate) fn prepare(
+    id: &str,
+    state: &DeviceState<'_>,
+    spec: PrepareSpec,
+) -> Result<Box<dyn Processor>, EffectError> {
+    match id {
+        "fusion" => fusion::prepare(state, spec),
+        "lens" => lens::prepare(state),
+        "prism" => prism::prepare(state, spec),
+        "shifter" => shifter::prepare(state, spec),
+        "strata" => strata::prepare(state, spec),
+        "vocoder" => vocoder::prepare(state, spec),
+        _ => Err(EffectError::Unsupported(format!("processor {id}"))),
+    }
+}
+
+fn parameter_index(names: &[&str], key: &str) -> Option<u32> {
+    names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(key))
+        .map(|i| i as u32)
+}

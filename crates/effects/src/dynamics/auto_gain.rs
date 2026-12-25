@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota's effects/auto_gain/AutoGain.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::f64::consts::PI;
+
+use super::{Biquad, Delay, Param, PeakWindow, fast_gain, initial, param, parameter_index, retain};
+use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
+
+const PARAMS: [Param; 11] = [
+    param("Target", 0.611, 0.0, 1.0),
+    param("Scale", 0.5, 0.0, 1.0),
+    param("Auto", 1.0, 0.0, 1.0),
+    param("Trim", 0.5, 0.0, 1.0),
+    param("Response", 1.0, 0.0, 1.0),
+    param("Window", 0.841, 0.0, 1.0),
+    param("Max Gain", 0.5, 0.0, 1.0),
+    param("Safe", 1.0, 0.0, 1.0),
+    param("Ceiling", 0.833, 0.0, 1.0),
+    param("Gain", 0.5, 0.0, 1.0),
+    param("View", 0.0, 0.0, 1.0),
+];
+const FLOOR: f64 = 1e-12;
+const GATE: f64 = 1.172_465_304_582_296_4e-7;
+
+#[derive(Default)]
+struct Weighting {
+    z: [[[f32; 2]; 2]; 2],
+}
+
+impl Weighting {
+    fn energy(&mut self, coefficients: [Biquad; 2], frame: Frame) -> f64 {
+        self.z
+            .iter_mut()
+            .zip(frame)
+            .map(|(state, sample)| {
+                let mut value = sample;
+                for (state, coefficient) in state.iter_mut().zip(coefficients) {
+                    value = coefficient.tick(state, value);
+                }
+                f64::from(value) * f64::from(value)
+            })
+            .sum()
+    }
+}
+
+struct Level {
+    weight: Weighting,
+    momentary: f64,
+    gated: [f64; 3],
+    absolute: f64,
+    primed: bool,
+    signal_frames: usize,
+}
+
+impl Default for Level {
+    fn default() -> Self {
+        Self {
+            weight: Weighting::default(),
+            momentary: FLOOR,
+            gated: [FLOOR; 3],
+            absolute: FLOOR,
+            primed: false,
+            signal_frames: 0,
+        }
+    }
+}
+
+struct Limiter {
+    delay: Delay,
+    window: PeakWindow,
+    points: [[f32; 3]; 2],
+    envelope: f32,
+    averages: Vec<f32>,
+    average_sum: f64,
+    index: usize,
+    width: usize,
+}
+
+impl Limiter {
+    fn new(capacity: usize) -> Self {
+        Self {
+            delay: Delay::new(capacity),
+            window: PeakWindow::new(capacity, false),
+            points: [[0.0; 3]; 2],
+            envelope: 1.0,
+            averages: vec![1.0; capacity],
+            average_sum: 0.0,
+            index: 0,
+            width: 0,
+        }
+    }
+
+    fn reset(&mut self, width: usize) {
+        self.delay.reset();
+        self.window.reset();
+        self.points = [[0.0; 3]; 2];
+        self.envelope = 1.0;
+        self.averages.fill(1.0);
+        self.average_sum = width as f64;
+        self.index = 0;
+        self.width = width;
+    }
+
+    fn process(&mut self, frame: Frame, ceiling: f32, release: f32) -> Frame {
+        let peak = self
+            .points
+            .iter_mut()
+            .zip(frame)
+            .map(|(history, new)| {
+                let [y0, y1, y2] = *history;
+                *history = [y1, y2, new];
+                let b = 0.5 * (y2 - y0);
+                let d = 0.5 * (new - y1);
+                [0.25, 0.5, 0.75].into_iter().fold(
+                    y1.abs().max(y2.abs()).max(new.abs()),
+                    |peak, t| {
+                        let interpolated = y1
+                            + t * (b + t
+                                * ((3.0 * (y2 - y1) - 2.0 * b - d)
+                                    + t * (2.0 * (y1 - y2) + b + d)));
+                        peak.max(interpolated.abs())
+                    },
+                )
+            })
+            .fold(0.0, f32::max);
+        let gain = if peak > ceiling { ceiling / peak } else { 1.0 };
+        let held = self.window.tick(gain, self.width);
+        self.envelope = if held < self.envelope {
+            held
+        } else {
+            self.envelope + (held - self.envelope) * release
+        };
+        self.average_sum += f64::from(self.envelope) - f64::from(self.averages[self.index]);
+        self.averages[self.index] = self.envelope;
+        self.index = (self.index + 1) % self.width;
+        let gain = (self.average_sum / self.width as f64).min(1.0) as f32;
+        self.delay
+            .tick(frame, self.width + 1)
+            .map(|s| (s * gain).clamp(-ceiling, ceiling))
+    }
+}
+
+pub(super) struct AutoGain {
+    rate: f64,
+    params: [f32; PARAMS.len()],
+    coefficients: [Biquad; 2],
+    input: Level,
+    reference: Level,
+    correction: f32,
+    current_target: f32,
+    limiter: Limiter,
+}
+
+impl AutoGain {
+    pub(super) fn new(state: &DeviceState<'_>, rate: f64) -> Result<Self, EffectError> {
+        Ok(Self {
+            rate,
+            params: initial(state, &PARAMS)?,
+            coefficients: k_weighting(rate),
+            input: Level::default(),
+            reference: Level::default(),
+            correction: 0.0,
+            current_target: -14.0,
+            limiter: Limiter::new((rate * 0.020).ceil() as usize + 5),
+        })
+    }
+}
+
+impl Processor for AutoGain {
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        let [
+            target,
+            scale,
+            auto,
+            trim,
+            response,
+            window,
+            max,
+            _,
+            ceiling,
+            gain,
+            _view,
+        ] = self.params;
+        let target = -36.0 + f64::from(target) * 36.0;
+        let scale = (scale * 2.0).round() as usize;
+        let trim = (trim - 0.5) * 24.0;
+        let limit = max * 24.0;
+        let ceiling = db_gain(-6.0 + ceiling * 6.0);
+        let manual = ((gain - 0.5) * 48.0).clamp(-limit, limit);
+        let fast = response < 0.5;
+        let window = 0.4 * 25.0_f64.powf(f64::from(window));
+        let coef = |time: f64| (1.0 - retain(self.rate, time)) as f32;
+        let glide = coef(if fast { window * 0.25 } else { window });
+        let release = coef(if fast { 0.06 } else { 0.2 });
+        let manual_glide = coef(0.02);
+        let [momentary, short, integrated] = [0.4, 3.0, 12.0].map(|t| f64::from(coef(t)));
+        let measured = [momentary, short, integrated][scale];
+        let prime = (0.4 * self.rate) as usize;
+        let gate_lufs = (f64::from(self.current_target) - f64::from(limit) - 12.0).max(-70.0);
+        let gate_energy = 10.0_f64.powf((gate_lufs + 0.691) / 10.0);
+        let key = context
+            .sidechain
+            .filter(|key| key.frames.len() >= frames.len());
+        if key.is_none() {
+            self.reference.primed = false;
+        }
+        let width = self.latency_frames().saturating_sub(1);
+        if width != self.limiter.width {
+            self.limiter.reset(width);
+        }
+
+        for (index, frame) in frames.iter_mut().enumerate() {
+            let input = &mut self.input;
+            let energy = input.weight.energy(self.coefficients, *frame);
+            input.momentary += (energy - input.momentary) * momentary;
+            let audible = input.momentary >= gate_energy;
+            if audible && input.primed {
+                input.absolute += (input.momentary - input.absolute) * integrated;
+            }
+            let silent = !audible || (input.primed && input.momentary < input.absolute * 0.01);
+            if !silent {
+                if !input.primed {
+                    input.signal_frames += 1;
+                    if input.signal_frames >= prime {
+                        input.gated = [input.momentary; 3];
+                        input.absolute = input.momentary;
+                        input.primed = true;
+                    }
+                } else {
+                    input.gated[0] += (energy - input.gated[0]) * momentary;
+                    input.gated[1] += (energy - input.gated[1]) * short;
+                    if input.momentary > input.absolute * 0.1 {
+                        input.gated[2] += (input.momentary - input.gated[2]) * integrated;
+                    }
+                }
+            } else if !audible {
+                input.signal_frames = 0;
+            }
+
+            let mut reference_target = target;
+            if let Some(key) = key {
+                let reference = &mut self.reference;
+                let energy = reference
+                    .weight
+                    .energy(self.coefficients, key.frames[index]);
+                reference.momentary += (energy - reference.momentary) * momentary;
+                if reference.momentary > GATE {
+                    if !reference.primed {
+                        reference.signal_frames += 1;
+                        if reference.signal_frames >= prime {
+                            reference.gated[0] = reference.momentary;
+                            reference.primed = true;
+                        }
+                    } else {
+                        reference.gated[0] += (energy - reference.gated[0]) * measured;
+                    }
+                } else {
+                    reference.signal_frames = 0;
+                }
+                if reference.primed {
+                    reference_target = f64::from(lufs(reference.gated[0]));
+                }
+            }
+            self.current_target = reference_target as f32;
+            if auto < 0.5 {
+                self.correction += (manual - self.correction) * manual_glide;
+            } else if input.primed && !silent && (key.is_none() || self.reference.primed) {
+                let desired = (reference_target - f64::from(lufs(input.gated[scale])))
+                    .clamp(-f64::from(limit), f64::from(limit));
+                self.correction += (desired - f64::from(self.correction)) as f32 * glide;
+            }
+            self.correction = self.correction.clamp(-limit, limit);
+            let gain = fast_gain(self.correction + trim);
+            let corrected = frame.map(|sample| sample * gain);
+            *frame = if width != 0 {
+                self.limiter.process(corrected, ceiling, release)
+            } else {
+                corrected
+            };
+        }
+    }
+
+    fn reset(&mut self) {
+        self.input = Level::default();
+        self.reference = Level::default();
+        self.correction = 0.0;
+        self.current_target = -14.0;
+        self.limiter.reset(0);
+    }
+
+    fn parameter_count(&self) -> u32 {
+        PARAMS.len() as u32
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        let index = index as usize;
+        if let Some(spec) = PARAMS.get(index) {
+            self.params[index] = spec.clamp(value);
+        }
+    }
+
+    fn supports_parameter(&self, index: u32) -> bool {
+        index < self.parameter_count() && !matches!(index, 4 | 7)
+    }
+
+    fn parameter_index(&self, key: &str) -> Option<u32> {
+        parameter_index(&PARAMS, key)
+    }
+
+    fn latency_frames(&self) -> usize {
+        if self.params[7] < 0.5 {
+            return 0;
+        }
+        let seconds = if self.params[4] < 0.5 { 0.005 } else { 0.020 };
+        ((seconds * self.rate).round() as usize).max(1) + 1
+    }
+}
+
+fn lufs(energy: f64) -> f32 {
+    if energy > 1e-10 {
+        (-0.691 + 10.0 * energy.log10()) as f32
+    } else {
+        -120.0
+    }
+}
+
+fn k_weighting(rate: f64) -> [Biquad; 2] {
+    let k = (PI * 1_681.974_450_955_533_f64.min(rate * 0.49) / rate).tan();
+    let q = 0.707_175_236_955_419_6;
+    let vh = 10.0_f64.powf(3.999_843_853_973_347 / 20.0);
+    let vb = vh.powf(0.499_666_774_154_541_6);
+    let a0 = 1.0 + k / q + k * k;
+    let shelf = Biquad {
+        b: [
+            vh + vb * k / q + k * k,
+            2.0 * (k * k - vh),
+            vh - vb * k / q + k * k,
+        ]
+        .map(|x| (x / a0) as f32),
+        a: [2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| (x / a0) as f32),
+    };
+    let k = (PI * 38.135_470_876_024_44_f64.min(rate * 0.49) / rate).tan();
+    let q = 0.500_327_037_323_877_3;
+    let a0 = 1.0 + k / q + k * k;
+    let highpass = Biquad {
+        b: [1.0, -2.0, 1.0].map(|x| (x / a0) as f32),
+        a: [2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| (x / a0) as f32),
+    };
+    [shelf, highpass]
+}
