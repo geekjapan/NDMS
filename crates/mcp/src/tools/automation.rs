@@ -7,7 +7,10 @@ use ndms_session::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{index, items, session_error, track_at};
+use super::{
+    arrangement::{controller_id, controller_name},
+    index, items, session_error, track_at,
+};
 
 const TARGETS: [&str; 8] = [
     "volume",
@@ -55,13 +58,9 @@ pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Resul
             let kind = lane["target"].as_u64().and_then(|kind| usize::try_from(kind).ok()).unwrap_or(0);
             let target = TARGETS.get(kind).copied().unwrap_or("unknown");
             let param = lane["paramIndex"].as_i64().unwrap_or(-1);
-            let controller = (kind == 7).then(|| match param {
-                1 => "Mod wheel".into(),
-                64 => "Sustain".into(),
-                128 => "Pitch wheel".into(),
-                129 => "Channel pressure".into(),
-                _ => format!("CC {param}"),
-            });
+            let controller = (kind == 7).then(|| u64::try_from(param).map_or_else(
+                |_| format!("CC {param}"), controller_name
+            ));
             json!({"index":index,"target":target,"deviceIndex":lane["deviceIndex"].as_i64().unwrap_or(-1),
                 "paramIndex":param,"pointCount":items(&lane["points"]).len(),"controller":controller,"overridden":false})
         }).collect::<Vec<_>>()));
@@ -72,48 +71,132 @@ pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Resul
     })).collect::<Vec<_>>()))
 }
 
+fn resolve_target(
+    session: &ProjectSession,
+    track: Option<TrackId>,
+    kind: i64,
+    device_index: i64,
+    parameter: i64,
+) -> Result<AutomationTarget, String> {
+    let slot = |value| usize::try_from(value).map_err(|_| "Invalid automation address");
+    match (kind, track) {
+        (0, Some(track)) => Ok(AutomationTarget::Volume { track }),
+        (1, Some(track)) => Ok(AutomationTarget::Pan { track }),
+        (1, None) => Ok(AutomationTarget::MasterPan),
+        (2, None) => Ok(AutomationTarget::MasterDevice {
+            index: slot(device_index)?,
+            param: slot(parameter)?,
+        }),
+        (2 | 4, Some(track)) => {
+            let (kind, position) = if kind == 4 {
+                (DeviceKind::Midi, slot(device_index)?)
+            } else if device_index == -1 {
+                (DeviceKind::Instrument, 0)
+            } else {
+                (DeviceKind::Audio, slot(device_index)?)
+            };
+            let device = session
+                .device_id(track, kind, position)
+                .ok_or("Unknown automation device")?;
+            Ok(AutomationTarget::Device {
+                device,
+                param: slot(parameter)?,
+            })
+        }
+        (5, Some(track)) => Ok(AutomationTarget::Send {
+            track,
+            bus: u8::try_from(device_index).map_err(|_| "Invalid send bus")?,
+        }),
+        (6, None) => Ok(AutomationTarget::Tempo),
+        (7, Some(track)) if (0..=129).contains(&parameter) => {
+            Ok(AutomationTarget::MidiController {
+                track,
+                controller: u16::try_from(parameter).map_err(|_| "Invalid controller")?,
+            })
+        }
+        _ => Err("Edits for this automation target are unavailable".into()),
+    }
+}
+
+fn lane_key(lane: &Value) -> Option<(i64, i64, i64)> {
+    if !lane["chain"].is_null() || !lane["slot"].is_null() {
+        return None;
+    }
+    Some((
+        lane["target"].as_i64().unwrap_or(0),
+        lane["deviceIndex"].as_i64().unwrap_or(-1),
+        lane["paramIndex"].as_i64().unwrap_or(-1),
+    ))
+}
+
+fn add_lane(args: &Value, session: &mut ProjectSession, stamp: Stamp) -> Result<Value, String> {
+    let (track, all) = lanes(args, session)?;
+    let target_name = args["target"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if target_name == "send" {
+        return Ok(json!(-1));
+    }
+    let optional = |field: &str| {
+        args[field]
+            .as_i64()
+            .ok_or_else(|| format!("Invalid {field}"))
+    };
+    let addr = |field: &str| {
+        if args[field].is_null() {
+            Ok(-1)
+        } else {
+            optional(field)
+        }
+    };
+    let (kind, device, parameter) = match target_name.as_str() {
+        "volume" => (0, -1, -1),
+        "pan" => (1, -1, -1),
+        "device_param" => (2, addr("deviceIndex")?, addr("paramIndex")?),
+        "midi_param" => (4, addr("deviceIndex")?, addr("paramIndex")?),
+        "tempo" => (6, -1, -1),
+        "midi_cc" => {
+            let controller = match args["ctl"].as_str().filter(|ctl| !ctl.is_empty()) {
+                Some(ctl) => controller_id(ctl)?,
+                None => controller_id(&optional("paramIndex")?.to_string())?,
+            };
+            (7, -1, i64::from(controller))
+        }
+        _ => return Err("Unknown automation target".into()),
+    };
+    let target = resolve_target(session, track, kind, device, parameter)?;
+    let index = all
+        .iter()
+        .position(|lane| lane_key(lane) == Some((kind, device, parameter)))
+        .unwrap_or(all.len());
+    session
+        .apply(stamp, &[Command::AddAutomationLane { target }])
+        .map_err(session_error)?;
+    Ok(json!(index))
+}
+
 pub(super) fn edit(
+    name: &str,
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    let (track, all) = lanes(args, session)?;
-    let lane = get_lane(args, all)?;
-    if !lane["chain"].is_null() || !lane["slot"].is_null() {
-        return Err("Nested rack automation edits are unavailable".into());
+    if name == "add_automation_lane" {
+        return add_lane(args, session, stamp);
     }
-    let kind = lane["target"].as_i64().unwrap_or(0);
-    let address = lane["deviceIndex"].as_i64().unwrap_or(-1);
-    let target = match (kind, track) {
-        (0, Some(track)) => AutomationTarget::Volume { track },
-        (1, Some(track)) => AutomationTarget::Pan { track },
-        (2 | 4, Some(track)) => {
-            let (kind, index) = if kind == 4 {
-                (
-                    DeviceKind::Midi,
-                    usize::try_from(address).map_err(|_| "Invalid MIDI effect index")?,
-                )
-            } else if address == -1 {
-                (DeviceKind::Instrument, 0)
-            } else {
-                (
-                    DeviceKind::Audio,
-                    usize::try_from(address).map_err(|_| "Invalid audio effect index")?,
-                )
-            };
-            let device = session
-                .device_id(track, kind, index)
-                .ok_or("Unknown automation device")?;
-            let param = index_from_value(&lane["paramIndex"])?;
-            AutomationTarget::Device { device, param }
-        }
-        (5, Some(track)) => AutomationTarget::Send {
-            track,
-            bus: u8::try_from(address).map_err(|_| "Invalid send bus")?,
-        },
-        (6, None) => AutomationTarget::Tempo,
-        _ => return Err("Edits for this automation target are unavailable".into()),
-    };
+    let (track, all) = lanes(args, session)?;
+    if name == "remove_automation_lane" {
+        let index = index(args, "laneIndex")?;
+        session
+            .apply(stamp, &[Command::RemoveAutomationLane { track, index }])
+            .map_err(session_error)?;
+        return Ok(Value::Null);
+    }
+    let lane = get_lane(args, all)?;
+    let (kind, device, parameter) =
+        lane_key(lane).ok_or("Nested rack automation edits are unavailable")?;
+    let target = resolve_target(session, track, kind, device, parameter)?;
     let mut points: Vec<Point> = serde_json::from_value(args["points"].clone())
         .map_err(|_| "Each point needs beat, value and curve numbers")?;
     points.sort_by(|left, right| left.beat.total_cmp(&right.beat));
@@ -145,11 +228,4 @@ pub(super) fn edit(
     }));
     session.apply(stamp, &commands).map_err(session_error)?;
     Ok(Value::Null)
-}
-
-fn index_from_value(value: &Value) -> Result<usize, String> {
-    value
-        .as_u64()
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| "Invalid automation parameter index".into())
 }

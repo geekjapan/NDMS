@@ -46,13 +46,21 @@ impl Desktop {
             self.welcome(ctx, actions);
         }
         if self.modal.is_none()
-            && let Some(settings) = self
-                .devices
-                .show(ctx, &self.playback, self.workspace.is_some())
+            && let Some(settings) = self.devices.show(
+                ctx,
+                &self.playback,
+                self.workspace.as_ref().map(|ws| &ws.session),
+                self.workspace.as_ref().and_then(Workspace::selected_track),
+                &mut self.midi_monitor,
+            )
         {
             actions.push(Action::Connect(settings));
         }
         if self.modal.is_none() {
+            self.downloads.show(ctx, &mut self.downloads_visible);
+            if let Some(roots) = self.downloads.take_sample_roots() {
+                self.browser.set_pack_roots(ctx, roots);
+            }
             self.mcp_window(ctx, actions);
             #[cfg(target_os = "macos")]
             self.scripts_window(ctx, actions);
@@ -181,6 +189,10 @@ impl Desktop {
                         ui.add_enabled_ui(self.workspace.is_some(), |ui| {
                             ui.checkbox(&mut self.browser_visible, tr("Sample browser"))
                         });
+                        if ui.button(tr("Downloads…")).clicked() {
+                            self.downloads_visible = true;
+                            ui.close();
+                        }
                         #[cfg(target_os = "macos")]
                         menu(
                             ui,

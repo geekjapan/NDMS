@@ -15,7 +15,7 @@ use ndms_media::Audio;
 use ndms_midi::MidiTimeline;
 use ndms_mixer::Mixer;
 use ndms_project::ProjectDocument;
-use ndms_transport::TempoMap;
+use ndms_transport::{MeterMap, TempoMap};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -23,6 +23,7 @@ use crate::{
     HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource,
     custom::{CustomDevice, CustomPrograms},
     instrument::{MidiRender, PlayedInstrument, SessionClip},
+    metronome::Metronome,
     modulation::{Modulation, without_cv_links},
     rack::{TrackInstrument, TrackMidi},
 };
@@ -39,10 +40,9 @@ pub(crate) fn renderer(
     }
     let manifest = doc.manifest();
     let transport = &manifest["transport"];
-    reject(
-        "Transport",
-        [(setting(transport, "metronomeOn", false)?, "metronome")],
-    )?;
+    let metronome = setting(transport, "metronomeOn", false)?
+        .then(|| MeterMap::from_manifest(manifest).map(|meter| Metronome::new(meter, sample_rate)))
+        .transpose()?;
     let tempo = TempoMap::from_manifest(manifest)?;
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
@@ -340,6 +340,7 @@ pub(crate) fn renderer(
         mixer,
         effects,
         modulation,
+        metronome,
         tempo,
         midi,
         faulted: false,

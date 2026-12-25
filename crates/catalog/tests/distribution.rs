@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Cursor, Write},
+    net::TcpListener,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use ndms_catalog::{Cancellation, Catalog, Error, Key, Kind, Source, Store};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in entries {
+        archive
+            .start_file(
+                *name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+        archive.write_all(data).unwrap();
+    }
+    archive.finish().unwrap().into_inner()
+}
+
+fn skill(version: &str, additional: Option<(&str, &[u8])>) -> Vec<u8> {
+    let text = format!(
+        "---\nname: gain-staging\nkind: workflow\nversion: {version}\nlicense: CC-BY-4.0\n---\n\nRelease {version}"
+    );
+    let mut entries = vec![
+        ("SKILL.md", text.as_bytes()),
+        ("references/data.json", b"{\"answer\":42}"),
+    ];
+    entries.extend(additional);
+    zip(&entries)
+}
+
+fn wav(sample: i16) -> Vec<u8> {
+    let mut data = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x02\0\0\0".to_vec();
+    data.extend(sample.to_le_bytes());
+    data
+}
+
+fn make_index(version: &str, skill: &[u8], sample: &[u8]) -> Value {
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    json!({
+        "schema": 1,
+        "plugins": [{
+            "id": "test-instrument", "name": "Test instrument", "developer": "Catalog Test",
+            "description": "Fixture", "license": "MIT", "repo": "https://example.invalid/plugin",
+            "kind": "instrument", "provides": [{"format":"VST3", "name":"Test instrument"}],
+            "versions": [{"version": "1.0", "assets": {
+                "macos-arm64": {"url": "fixture-arm.zip", "sha256": "00".repeat(32), "size": 7, "archive": "zip", "bundles": ["test.vst3"]},
+                "macos-universal": {"url": "fixture-universal.zip", "sha256": "00".repeat(32), "size": 6},
+                "linux-x64": {"url": "fixture-linux.zip", "sha256": "00".repeat(32), "size": 5}
+            }}]
+        }, {"id": "../invalid", "name": "Invalid"}],
+        "packs": [{
+            "id": "kit", "name": "試験ドラム", "author": "Catalog Test",
+            "license": "CC0-1.0", "source": "synthetic", "kind": "one-shots",
+            "description": "Synthetic kit", "tags": ["ＰＣＭ"], "attribution": "Generated for testing",
+            "versions": [{"version": version, "asset": {
+                "url": "kit.zip", "sha256": sha(sample), "size": sample.len(),
+                "archive": "zip", "files": 1, "root": "kit-folder", "unpackedSize": 64, "formats": ["wav"]
+            }}]
+        }],
+        "themes": [{
+            "id": "local-theme", "name": "Local theme", "author": "Catalog Test",
+            "license": "MIT", "source": "synthetic", "kind": "dark", "version": version,
+            "theme": {"formatVersion": 1, "id":"local-theme", "name":"Local theme", "kind":"dark", "colors":{"BgApp": "#112233"}}
+        }],
+        "skills": [{
+            "id": "gain-staging", "kind": "workflow", "version": version,
+            "title": "Gain staging", "summary": "Synthetic skill", "author": "Catalog Test",
+            "license": "CC-BY-4.0", "url": "gain.zip", "size": skill.len(), "sha256": sha(skill),
+            "targets": {}, "requires": {"plugins":[], "packs":[]}
+        }]
+    })
+}
+
+fn local(write_to: &Path, version: &str, add: Option<(&str, &[u8])>) -> Value {
+    let skill = skill(version, add);
+    let sample = zip(&[
+        (
+            "kit-folder/打音.wav",
+            &wav(if version == "2.0" { 0 } else { 100 }),
+        ),
+        ("kit-folder/README.txt", b"generated"),
+        ("kit-folder/setup.sh", b"untrusted executable content"),
+    ]);
+    fs::write(write_to.join("gain.zip"), &skill).unwrap();
+    fs::write(write_to.join("kit.zip"), &sample).unwrap();
+    make_index(version, &skill, &sample)
+}
+
+fn catalog(folder: &Path, index: &Value) -> Catalog {
+    let path = folder.join("index.json");
+    fs::write(&path, serde_json::to_vec(index).unwrap()).unwrap();
+    Catalog::load(Source::file(&path).unwrap(), &Cancellation::default()).unwrap()
+}
+
+fn keys() -> Vec<Key> {
+    [
+        (Kind::SamplePack, "kit"),
+        (Kind::Skill, "gain-staging"),
+        (Kind::Theme, "local-theme"),
+    ]
+    .into_iter()
+    .map(|(kind, id)| Key {
+        kind,
+        id: id.into(),
+    })
+    .collect()
+}
+
+#[test]
+fn local_batch_rolls_back_and_reopens_with_bundled_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("catalog");
+    let store = Store::new(state.clone());
+    let settings = dir.path().join("settings.json");
+    fs::write(&settings, b"existing preferences").unwrap();
+    let chosen = keys();
+    let default = Cancellation::default();
+    let builtin = Some(("1.0.0", "Built-in text"));
+    let index = local(dir.path(), "2.0", None);
+    let first = catalog(dir.path(), &index);
+    assert_eq!(first.skipped(), 1);
+    assert_eq!(first.search("試験 pCm", None).count(), 1);
+    assert_eq!(first.search("fixture", Some(Kind::Plugin)).count(), 1);
+    let plugin = first
+        .packages()
+        .iter()
+        .find(|p| p.key.kind == Kind::Plugin)
+        .unwrap();
+    assert!(plugin.unavailable_reason().is_some());
+    assert!(matches!(
+        store.apply(
+            store.plan_install(&first, &chosen).unwrap(),
+            "",
+            &default,
+            |_| {}
+        ),
+        Err(Error::Confirmation("INSTALL"))
+    ));
+    assert!(store.installed().unwrap().is_empty());
+    let installed = store
+        .apply(
+            store.plan_install(&first, &chosen).unwrap(),
+            "INSTALL",
+            &default,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(installed.len(), 3);
+    let old = fs::read(state.join("installed.json")).unwrap();
+    assert_eq!(Store::new(state.clone()).installed().unwrap(), installed);
+    assert!(
+        store
+            .skill_text("gain-staging", builtin)
+            .unwrap()
+            .unwrap()
+            .contains("Release 2.0")
+    );
+    assert!(
+        store
+            .theme_text("local-theme")
+            .unwrap()
+            .unwrap()
+            .contains("#112233")
+    );
+    let sample = installed
+        .iter()
+        .find(|p| p.key.kind == Kind::SamplePack)
+        .unwrap();
+    assert_eq!(
+        fs::read(store.data_path(sample).join("打音.wav")).unwrap(),
+        wav(0)
+    );
+    assert!(!store.data_path(sample).join("setup.sh").exists());
+    assert_eq!(sample.attribution, "Generated for testing");
+    assert_eq!(sample.license, "CC0-1.0");
+    assert_eq!(
+        sample.asset_source,
+        dir.path()
+            .join("kit.zip")
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        sample.catalog_sha256,
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&index).unwrap()))
+    );
+
+    let broken = local(dir.path(), "3.0", Some(("../escape.txt", b"bad")));
+    let plan = store
+        .plan_install(&catalog(dir.path(), &broken), &chosen)
+        .unwrap();
+    assert!(matches!(
+        store.apply(plan, "INSTALL", &default, |_| {}),
+        Err(Error::Invalid("Archive contains an unsafe path"))
+    ));
+    assert!(!dir.path().join("escape.txt").exists());
+    assert_eq!(fs::read(state.join("installed.json")).unwrap(), old);
+
+    let mut broken = local(dir.path(), "3.0", None);
+    broken["skills"][0]["sha256"] = json!("f0".repeat(32));
+    let plan = store
+        .plan_install(&catalog(dir.path(), &broken), &chosen)
+        .unwrap();
+    assert!(matches!(
+        store.apply(plan, "INSTALL", &default, |_| {}),
+        Err(Error::Invalid("Asset SHA-256 does not match the catalog"))
+    ));
+    assert_eq!(fs::read(state.join("installed.json")).unwrap(), old);
+
+    let good = catalog(dir.path(), &local(dir.path(), "3.0", None));
+    let stale = store.plan_remove(&[chosen[1].clone()]).unwrap();
+    let cancel = Cancellation::default();
+    let plan = store.plan_install(&good, &chosen).unwrap();
+    assert!(matches!(
+        store.apply(plan, "INSTALL", &cancel, |status| {
+            if status.package == "Gain staging" && status.received > 0 {
+                cancel.cancel();
+            }
+        }),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(fs::read(state.join("installed.json")).unwrap(), old);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 5);
+    let updated = store
+        .apply(
+            store.plan_install(&good, &chosen).unwrap(),
+            "INSTALL",
+            &default,
+            |_| {},
+        )
+        .unwrap();
+    assert!(updated.iter().all(|item| item.version == "3.0"));
+    assert!(!store.data_path(sample).exists());
+    assert!(matches!(
+        store.apply(stale, "REMOVE", &default, |_| {}),
+        Err(Error::Changed)
+    ));
+
+    let skill = updated
+        .iter()
+        .find(|item| item.key.kind == Kind::Skill)
+        .unwrap();
+    fs::write(store.data_path(skill).join("SKILL.md"), b"locally changed").unwrap();
+    assert!(matches!(
+        store.skill_text("gain-staging", builtin),
+        Err(Error::Invalid(
+            "Stored package data no longer matches its verified SHA-256"
+        ))
+    ));
+    let remove = store.plan_remove(&chosen).unwrap();
+    assert!(
+        store
+            .apply(remove, "REMOVE", &default, |_| {})
+            .unwrap()
+            .is_empty()
+    );
+    let reopened = Store::new(state);
+    assert!(reopened.installed().unwrap().is_empty());
+    assert_eq!(
+        reopened
+            .skill_text("gain-staging", builtin)
+            .unwrap()
+            .unwrap(),
+        "Built-in text"
+    );
+    assert!(reopened.theme_text("local-theme").unwrap().is_none());
+    assert_eq!(fs::read(settings).unwrap(), b"existing preferences");
+}
+
+#[test]
+fn validates_license_sizes_and_archive_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("store"));
+    let ids = keys();
+    let mut index = local(dir.path(), "2.0", None);
+    index["packs"][0]["license"] = json!("unknown");
+    assert!(matches!(
+        store.plan_install(&catalog(dir.path(), &index), &ids[..1]),
+        Err(Error::Unavailable)
+    ));
+    index["packs"][0]["license"] = json!("CC0-1.0");
+    index["packs"][0]["versions"][0]["asset"]["unpackedSize"] = json!(1_u64 << 50);
+    assert!(matches!(
+        store.plan_install(&catalog(dir.path(), &index), &ids[..1]),
+        Err(Error::Unavailable)
+    ));
+    index["packs"][0]["versions"][0]["asset"]["unpackedSize"] = json!(8);
+    let cancel = Cancellation::default();
+    assert!(matches!(
+        store.apply(
+            store
+                .plan_install(&catalog(dir.path(), &index), &ids[..1])
+                .unwrap(),
+            "INSTALL",
+            &cancel,
+            |_| {}
+        ),
+        Err(Error::Invalid(
+            "Sample file count or expanded size does not match the catalog"
+        ))
+    ));
+    for (path, expected) in [
+        (
+            "run.sh",
+            "Skill contains a hidden, oversized or unsupported file",
+        ),
+        (
+            ".hidden.txt",
+            "Skill contains a hidden, oversized or unsupported file",
+        ),
+        (
+            "References/Data.json",
+            "Archive has duplicate or case-colliding paths",
+        ),
+        ("cＯn.txt", "Archive contains an unsafe path"),
+    ] {
+        let index = local(dir.path(), "2.0", Some((path, b"{}")));
+        let plan = store
+            .plan_install(&catalog(dir.path(), &index), &ids[1..2])
+            .unwrap();
+        assert!(
+            matches!(store.apply(plan, "INSTALL", &cancel, |_| {}), Err(Error::Invalid(reason)) if reason == expected)
+        );
+    }
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .add_symlink(
+            "reference.txt",
+            "../outside-target",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+    let skill_zip = writer.finish().unwrap().into_inner();
+    let index = make_index("2.0", &skill_zip, b"unused");
+    fs::write(dir.path().join("gain.zip"), skill_zip).unwrap();
+    let plan = store
+        .plan_install(&catalog(dir.path(), &index), &ids[1..2])
+        .unwrap();
+    assert!(matches!(
+        store.apply(plan, "INSTALL", &cancel, |_| {}),
+        Err(Error::Invalid(
+            "Links and special files are forbidden in packages"
+        ))
+    ));
+    assert!(store.installed().unwrap().is_empty());
+}
+
+type Routes = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+#[test]
+fn loopback_batch_can_cancel_and_commit_and_refuses_redirects() {
+    let pending = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", pending.local_addr().unwrap());
+    pending.set_nonblocking(true).unwrap();
+    let cancel_server = Cancellation::default();
+    let server_cancel = cancel_server.clone();
+    let routes = Routes::default();
+    let server_routes = routes.clone();
+    let server = std::thread::spawn(move || {
+        while server_cancel.check().is_ok() {
+            let Ok((mut socket, _)) = pending.accept() else {
+                std::thread::sleep(Duration::from_millis(3));
+                continue;
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            let mut reader = BufReader::new(&socket);
+            if reader.read_line(&mut request).is_err() {
+                continue;
+            }
+            let mut header = String::new();
+            loop {
+                header.clear();
+                if !matches!(reader.read_line(&mut header), Ok(1..)) || header == "\r\n" {
+                    break;
+                }
+            }
+            let path = request.split_whitespace().nth(1).unwrap_or("");
+            if path == "/redirect" {
+                let _ = socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /index.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if let Some(body) = server_routes.lock().unwrap().get(path) {
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(body);
+            } else {
+                let _ = socket.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("store"));
+    let sample = zip(&[("kit-folder/hit.wav", &wav(100))]);
+    for version in ["2.0", "3.0"] {
+        let skill = skill(version, None);
+        let index = make_index(version, &skill, &sample);
+        *routes.lock().unwrap() = BTreeMap::from([
+            (
+                "/index.json".to_owned(),
+                serde_json::to_vec(&index).unwrap(),
+            ),
+            ("/gain.zip".to_owned(), skill),
+            ("/kit.zip".to_owned(), sample.clone()),
+        ]);
+        let default = Cancellation::default();
+        let catalog = Catalog::load(
+            Source::loopback(&format!("{endpoint}/index.json")).unwrap(),
+            &default,
+        )
+        .unwrap();
+        let selected = keys();
+        let before = store.installed().unwrap();
+        let cancel = Cancellation::default();
+        assert!(matches!(
+            store.apply(
+                store.plan_install(&catalog, &selected).unwrap(),
+                "INSTALL",
+                &cancel,
+                |status| {
+                    if status.package == "Gain staging" && status.received > 0 {
+                        cancel.cancel();
+                    }
+                }
+            ),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(store.installed().unwrap(), before);
+        let installed = store
+            .apply(
+                store.plan_install(&catalog, &selected).unwrap(),
+                "INSTALL",
+                &default,
+                |_| {},
+            )
+            .unwrap();
+        assert!(
+            installed
+                .iter()
+                .all(|item| item.version == version && item.asset_source.starts_with(&endpoint))
+        );
+    }
+    let default = Cancellation::default();
+    assert!(
+        Catalog::load(
+            Source::loopback(&format!("{endpoint}/redirect")).unwrap(),
+            &default
+        )
+        .is_err()
+    );
+    assert!(Source::loopback("http://localhost:9000/index").is_err());
+    assert!(Source::loopback("http://user:pass@127.0.0.1:9000/index").is_err());
+    assert!(Source::loopback("http://192.0.2.10:9000/index").is_err());
+    store
+        .apply(
+            store.plan_remove(&keys()).unwrap(),
+            "REMOVE",
+            &default,
+            |_| {},
+        )
+        .unwrap();
+    assert!(
+        Store::new(dir.path().join("store"))
+            .installed()
+            .unwrap()
+            .is_empty()
+    );
+    cancel_server.cancel();
+    server.join().unwrap();
+}

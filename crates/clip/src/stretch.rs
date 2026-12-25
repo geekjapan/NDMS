@@ -3,8 +3,8 @@
 
 // Signalsmith setup and cache feed from WarpStream.cpp at Nota ea4778c2.
 
-use audio_stretch::{AudioInput, AudioOutput, AudioStretch};
 use ndms_media::Audio;
+use std::{ffi::c_void, ptr::NonNull};
 
 use crate::{ClipError, invalid, warp::WarpPlan};
 
@@ -47,35 +47,24 @@ pub(crate) fn render(
         return Err(invalid("pitch exceeds the supported stretch range"));
     }
 
-    let channels = usize::from(channels);
-    let mut stretch = AudioStretch::<f32>::with_seed(0);
-    match mode {
-        Mode::Beats => stretch.configure(
-            channels,
-            (output_rate * 0.06) as usize,
-            (output_rate * 0.012) as usize,
-            false,
-        ),
-        Mode::Tones => stretch.configure(
-            channels,
-            (output_rate * 0.10) as usize,
-            (output_rate * 0.025) as usize,
-            false,
-        ),
-        Mode::Texture => stretch.configure(
-            channels,
-            (output_rate * 0.22) as usize,
-            (output_rate * 0.055) as usize,
-            false,
-        ),
-        Mode::Complex | Mode::ComplexPro => {
-            stretch.preset_default(channels, device_rate as f32, false)
-        }
-    }
-    stretch.set_transpose_factor(pitch_factor, 0.0);
-    if matches!(mode, Mode::ComplexPro) {
-        stretch.set_formant_factor(rate_ratio as f32, true);
-    }
+    let (window, hop) = match mode {
+        Mode::Beats => (0.06, 0.012),
+        Mode::Tones => (0.10, 0.025),
+        Mode::Texture => (0.22, 0.055),
+        Mode::Complex | Mode::ComplexPro => (0.12, 0.03),
+    };
+    let formant = if matches!(mode, Mode::ComplexPro) {
+        rate_ratio as f32
+    } else {
+        0.0
+    };
+    let mut stretch = Stretch::new(
+        i32::from(channels),
+        (output_rate * window) as i32,
+        (output_rate * hop) as i32,
+        pitch_factor,
+        formant,
+    )?;
 
     let mut cache = Vec::new();
     cache
@@ -95,9 +84,8 @@ pub(crate) fn render(
         frames: &audio.frames,
         start: start.round() as i64,
         reversed: plan.reverse_source(),
-        channels,
     };
-    stretch.output_seek(&input, lookahead);
+    stretch.seek(&input, lookahead)?;
     input.start += lookahead as i64;
     let lead = input.start as f64 - start;
     let mut next_frame = 0;
@@ -105,16 +93,12 @@ pub(crate) fn render(
         next_frame += chunk.len();
         let source_end = (source_at(next_frame as f64) + lead).round() as i64;
         let input_length = (source_end - input.start).clamp(0, INPUT_LIMIT as i64) as usize;
-        let frames = chunk.len();
-        stretch.process(
-            &input,
-            input_length,
-            &mut Output {
-                frames: chunk,
-                channels,
-            },
-            frames,
-        );
+        stretch.process(&input, input_length, chunk)?;
+        if channels == 1 {
+            for frame in chunk {
+                frame[1] = frame[0];
+            }
+        }
         input.start += input_length as i64;
     }
 
@@ -128,45 +112,112 @@ struct Input<'a> {
     frames: &'a [[f32; 2]],
     start: i64,
     reversed: bool,
-    channels: usize,
 }
 
-impl AudioInput<f32> for Input<'_> {
-    fn channels(&self) -> usize {
-        self.channels
+struct Stretch(NonNull<c_void>);
+
+impl Stretch {
+    fn new(
+        channels: i32,
+        window: i32,
+        hop: i32,
+        pitch: f32,
+        formant: f32,
+    ) -> Result<Self, ClipError> {
+        // Inputs are bounded by render. The bridge catches exceptions and returns null on failure.
+        let pointer = unsafe { ndms_stretch_create(channels, window, hop, pitch, formant) };
+        NonNull::new(pointer)
+            .map(Self)
+            .ok_or_else(|| invalid("unable to configure the stretch processor"))
     }
 
-    fn sample(&self, channel: usize, offset: usize) -> f32 {
-        let frame = self.start + offset as i64;
-        let frame = if self.reversed {
-            self.frames.len() as i64 - 1 - frame
-        } else {
-            frame
+    fn input_latency(&self) -> usize {
+        // The pointer remains valid until this owned handle is dropped.
+        unsafe { ndms_stretch_input_latency(self.0.as_ptr()) as usize }
+    }
+
+    fn output_latency(&self) -> usize {
+        // The pointer remains valid until this owned handle is dropped.
+        unsafe { ndms_stretch_output_latency(self.0.as_ptr()) as usize }
+    }
+
+    fn seek(&mut self, input: &Input<'_>, count: usize) -> Result<(), ClipError> {
+        // The bridge reads the borrowed input only during the call and zero pads outside it.
+        let success = unsafe {
+            ndms_stretch_seek(
+                self.0.as_ptr(),
+                input.frames.as_ptr(),
+                input.frames.len() as i64,
+                input.start,
+                input.reversed,
+                count as i32,
+            )
         };
-        self.frames
-            .get(frame as usize)
-            .map_or(0.0, |sample| sample[channel])
+        success
+            .then_some(())
+            .ok_or_else(|| invalid("unable to seek the stretch processor"))
+    }
+
+    fn process(
+        &mut self,
+        input: &Input<'_>,
+        count: usize,
+        output: &mut [[f32; 2]],
+    ) -> Result<(), ClipError> {
+        // The bridge reads the input and writes exactly the given output length.
+        // The block sizes fit in i32, and the bridge retains neither slice.
+        let success = unsafe {
+            ndms_stretch_process(
+                self.0.as_ptr(),
+                input.frames.as_ptr(),
+                input.frames.len() as i64,
+                input.start,
+                input.reversed,
+                count as i32,
+                output.as_mut_ptr(),
+                output.len() as i32,
+            )
+        };
+        success
+            .then_some(())
+            .ok_or_else(|| invalid("unable to render the stretch cache"))
     }
 }
 
-struct Output<'a> {
-    frames: &'a mut [[f32; 2]],
-    channels: usize,
+impl Drop for Stretch {
+    fn drop(&mut self) {
+        // This handle exclusively owns the processor from ndms_stretch_create.
+        unsafe { ndms_stretch_destroy(self.0.as_ptr()) };
+    }
 }
 
-impl AudioOutput<f32> for Output<'_> {
-    fn channels(&self) -> usize {
-        self.channels
-    }
-
-    fn sample(&self, channel: usize, frame: usize) -> f32 {
-        self.frames[frame][channel]
-    }
-
-    fn set_sample(&mut self, channel: usize, frame: usize, value: f32) {
-        self.frames[frame][channel] = value;
-        if self.channels == 1 {
-            self.frames[frame][1] = value;
-        }
-    }
+unsafe extern "C" {
+    fn ndms_stretch_create(
+        channels: i32,
+        window: i32,
+        hop: i32,
+        pitch: f32,
+        formant: f32,
+    ) -> *mut c_void;
+    fn ndms_stretch_destroy(stretch: *mut c_void);
+    fn ndms_stretch_input_latency(stretch: *const c_void) -> i32;
+    fn ndms_stretch_output_latency(stretch: *const c_void) -> i32;
+    fn ndms_stretch_seek(
+        stretch: *mut c_void,
+        source: *const [f32; 2],
+        length: i64,
+        start: i64,
+        reverse: bool,
+        input_size: i32,
+    ) -> bool;
+    fn ndms_stretch_process(
+        stretch: *mut c_void,
+        source: *const [f32; 2],
+        length: i64,
+        start: i64,
+        reverse: bool,
+        input_size: i32,
+        output: *mut [f32; 2],
+        output_size: i32,
+    ) -> bool;
 }

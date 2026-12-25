@@ -15,6 +15,7 @@ use crate::TransportView;
 mod arrangement;
 mod automation;
 mod device;
+mod project_settings;
 
 const GROUPS: &[&str] = &[
     "core",
@@ -107,6 +108,11 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         "raw" => json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
             "index":{"type":"integer"},"id":{"type":"string"},"value":{"type":"number"}
         },"required":["value"],"additionalProperties":false}}),
+        "sections" => {
+            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            "startBeat":{"type":"number"},"lengthBeats":{"type":"number"},"name":{"type":"string"},"automatic":{"type":"boolean"}
+        },"required":["startBeat","lengthBeats","name"],"additionalProperties":false}})
+        }
         "controller_points" => {
             json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
             "beat":{"type":"number"},"value":{"type":"number"}
@@ -174,7 +180,8 @@ impl Tool {
                 "boolean" => value.is_boolean(),
                 "string" => value.is_string(),
                 "object" | "device" => value.is_object(),
-                "array" | "raw" | "points" | "controller_points" | "notes" | "edits" => value
+                "array" | "raw" | "points" | "controller_points" | "sections" | "notes"
+                | "edits" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "any" => true,
@@ -196,6 +203,25 @@ macro_rules! tool {
 }
 
 static TOOLS: &[Tool] = &[
+    tool!("set_sections", ["project"], Change, "Replace the arrangement sections in one undo step.", "sections":"sections"),
+    tool!("set_time_signature", ["core"], Change, "Set the project's initial time signature.", "numerator":"integer","denominator":"integer"),
+    tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
+    tool!("set_loop", ["core"], Change, "Set the arrangement loop region and enabled state.", "enabled":"boolean","startBeat":"number","endBeat":"number"),
+    tool!("set_master_volume", ["mixer"], Change, "Set the master linear fader gain from 0 to 1.", "volume":"number"),
+    tool!("set_master_pan", ["mixer"], Change, "Set the master pan between -1 and 1.", "pan":"number"),
+    tool!("set_track_color", ["arrangement"], Change, "Set a track's colour index.", "trackId":"integer","colorIndex":"integer"),
+    tool!("set_piano_fold", ["arrangement"], Change, "Set the saved piano-roll fold flag without adding a project undo step.", "trackId":"integer","on":"boolean"),
+    tool!("set_group_link", ["arrangement"], Change, "Set a group's saved edit-link flag.", "trackId":"integer","on":"boolean"),
+    tool!("add_automation_lane", ["arrangement"], Change, "Create an empty editable built-in or mixer automation lane.", "trackId":"integer","target":"string","deviceIndex":"integer?","paramIndex":"integer?","ctl":"string?"),
+    tool!("remove_automation_lane", ["arrangement"], Destroy, "Remove the selected automation lane.", "trackId":"integer","laneIndex":"integer"),
+    tool!(
+        "list_dsp_library",
+        ["scripting"],
+        Reference,
+        "List the supported built-in DSP intrinsics and their arguments."
+    ),
+    tool!("check_dsp", ["scripting"], Reference, "Check supported text DSP source without running or applying it.", "source":"string"),
+    tool!("set_track_arm", ["mixer"], Change, "Change the saved track arming flag.", "trackId":"integer","armed":"boolean"),
     tool!(
         "play",
         ["core"],
@@ -667,7 +693,12 @@ pub(crate) fn edit(
             apply(session, &commands)?;
             Ok(Value::Null)
         }
-        "set_automation_points" => automation::edit(args, session, expected),
+        "set_automation_points" | "add_automation_lane" | "remove_automation_lane" => {
+            automation::edit(name, args, session, expected)
+        }
+        "set_sections" | "set_time_signature" | "set_loop" | "set_metronome"
+        | "set_master_volume" | "set_master_pan" | "set_track_color" | "set_group_link"
+        | "set_piano_fold" => project_settings::edit(name, args, session, expected),
         "set_clip_controller"
         | "set_record_input"
         | "set_input_channels"
@@ -724,6 +755,10 @@ fn project_command(name: &str, args: &Value, session: &ProjectSession) -> Result
     }
     let track = track_id(args)?;
     match name {
+        "set_track_arm" => Ok(Command::SetArmed {
+            track,
+            value: args["armed"] == true,
+        }),
         "rename_track" => Ok(Command::RenameTrack {
             track,
             name: args["name"].as_str().unwrap_or_default().into(),
@@ -818,6 +853,25 @@ pub(crate) fn read_resource(uri: &str) -> Option<Value> {
 }
 
 pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
+    if name == "list_dsp_library" {
+        return Ok(json!(ndms_custom::intrinsics::all().iter().filter(|intrinsic| intrinsic.is_supported()).map(|intrinsic| {
+            let args = intrinsic.args.iter().map(|arg| match arg.default {
+                Some(default) => format!("{}={default}",arg.name),
+                None => arg.name.to_owned(),
+            }).collect::<Vec<_>>();
+            json!({"name":intrinsic.name,"family":intrinsic.family,"args":args,"outputs":intrinsic.outputs,"description":intrinsic.description})
+        }).collect::<Vec<_>>()));
+    }
+    if name == "check_dsp" {
+        let source = args["source"].as_str().unwrap_or_default();
+        if source.len() > 64 * 1024 {
+            return Err("DSP source must be at most 64 KiB".into());
+        }
+        return Ok(match ndms_custom::compiler::compile(source) {
+            Ok(_) => json!([]),
+            Err(error) => json!([error.to_string()]),
+        });
+    }
     if name == "search_manual" {
         let limit = args
             .get("limit")

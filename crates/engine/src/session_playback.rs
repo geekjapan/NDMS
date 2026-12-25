@@ -26,6 +26,26 @@ pub struct SessionTransition {
 }
 
 impl Renderer {
+    pub fn arrangement_active(&self) -> bool {
+        self.arrangement_running
+    }
+
+    /// Begin Session-only playback, including while recording the first empty audio slot.
+    pub fn set_session_only(&mut self) {
+        self.set_session_only_with_session_changes(|_| {});
+    }
+
+    pub fn set_session_only_with_session_changes(&mut self, emit: impl FnMut(SessionTransition)) {
+        if let Some(midi) = &mut self.midi {
+            midi.emit_stops(self.position, self.tracks.len(), emit);
+        }
+        self.reset_instruments(self.position);
+        if let Some(midi) = &mut self.midi {
+            midi.start_session_only(self.position);
+        }
+        self.arrangement_running = false;
+    }
+
     pub fn queue_scene(&mut self, scene: usize) -> Result<u64, SceneError> {
         self.queue_scene_with_arrangement(scene, true)
     }
@@ -66,6 +86,43 @@ impl Renderer {
             midi.emit_stops(self.position, self.tracks.len(), emit);
             midi.player.return_to_arrangement();
         }
+    }
+
+    /// Return this track at the next render boundary, without launch quantization.
+    pub fn return_track_to_arrangement(&mut self, track: usize) -> Result<(), SceneError> {
+        self.validate_slot_track(track)?;
+        self.midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .return_track_to_arrangement(track, true)?;
+        Ok(())
+    }
+
+    /// Report the immediate stop at the current frame, including while the endpoint is paused.
+    pub fn return_track_to_arrangement_with_session_changes(
+        &mut self,
+        track: usize,
+        mut emit: impl FnMut(SessionTransition),
+    ) -> Result<(), SceneError> {
+        self.validate_slot_track(track)?;
+        if let Some(scene) = self
+            .midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .return_track_to_arrangement(track, false)?
+        {
+            emit(SessionTransition {
+                track,
+                scene,
+                frame: self.position,
+                started: false,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn active_slot_position(&self, track: usize) -> Option<f64> {
+        self.midi.as_ref()?.active_slot_position(track)
     }
 
     pub fn pending_scene(&self) -> Option<usize> {

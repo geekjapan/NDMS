@@ -14,7 +14,7 @@ struct ControllerPoint {
     value: f64,
 }
 
-fn controller_id(name: &str) -> Result<u16, String> {
+pub(super) fn controller_id(name: &str) -> Result<u16, String> {
     let name = name.trim().to_ascii_lowercase().replace(' ', "_");
     let number = name
         .strip_prefix("cc")
@@ -35,7 +35,7 @@ fn controller_id(name: &str) -> Result<u16, String> {
     Ok(id)
 }
 
-fn controller_name(id: u64) -> String {
+pub(super) fn controller_name(id: u64) -> String {
     match id {
         1 => "Mod wheel".into(),
         2 => "Breath".into(),

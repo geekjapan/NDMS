@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Run with the SDK installed: python3 crates/mcp/tests/sdk_probe.py path/to/sdk_probe"""
 
+import argparse
 import asyncio
 from importlib.metadata import version
 import json
@@ -9,7 +10,6 @@ from pathlib import Path
 import re
 import socket
 import subprocess
-import sys
 import time
 
 from mcp import ClientSession
@@ -34,7 +34,7 @@ def stats(samples):
     }
 
 
-async def run(endpoint):
+async def run(endpoint, playback):
     async with streamable_http_client(f"http://{endpoint}/") as (read, write, _):
         async with ClientSession(read, write) as client:
             protocol = (await client.initialize()).protocolVersion
@@ -46,6 +46,15 @@ async def run(endpoint):
             assert expected <= names
             assert "load_device_file" not in names
             assert all(not name.startswith("user_") for name in names)
+            controls = {"play", "stop", "seek"}
+            assert (controls <= names) if playback else not (controls & names)
+            if playback:
+                assert tool_result(await client.call_tool("seek", {"beat": 3.5})) is None
+                assert tool_result(await client.call_tool("play")) is None
+                transport = tool_result(await client.call_tool("get_transport"))
+                assert transport["positionBeats"] == 3.5 and transport["playing"]
+                assert tool_result(await client.call_tool("stop")) is None
+                assert not tool_result(await client.call_tool("get_transport"))["playing"]
             assert len((await client.list_resource_templates()).resourceTemplates) == 2
             resource = await client.read_resource("nota://skills/gain-staging")
             assert "Reference material" in resource.contents[0].text
@@ -106,36 +115,72 @@ async def run(endpoint):
             return {
                 "mcp_sdk": version("mcp"),
                 "protocol": protocol,
+                "playback_enabled": playback,
                 "tools": sorted(names),
+                "published_annotations": {
+                    item.name: {
+                        "readOnlyHint": item.annotations.readOnlyHint,
+                        "destructiveHint": item.annotations.destructiveHint,
+                    }
+                    for item in tools if item.annotations
+                },
                 "tools_list": stats(list_samples),
                 "set_device_params": stats(edit_samples),
                 "validation": "all measured calls succeeded, invalid batch unchanged, rack sibling isolated, undo confirmed",
             }
 
 
-def compare_catalog(reference, names):
+def compare_catalog(reference, names, annotations):
     head = subprocess.check_output(["git", "-C", reference, "rev-parse", "HEAD"], text=True).strip()
-    assert head == NOTA_HEAD
+    if head != NOTA_HEAD:
+        raise ValueError(f"Expected pinned Nota {NOTA_HEAD}, got {head}")
     source_dir = Path(reference, "src/managed/Nota.Mcp/Tools")
-    pattern = re.compile(r'McpServerTool\(Name\s*=\s*"([^"]+)"')
-    original = {name for source in source_dir.glob("*.cs") for name in pattern.findall(source.read_text())}
-    assert original
+    pattern = re.compile(r'McpServerTool\(Name\s*=\s*"([^"]+)"\),\s*ToolSafety\(Safety\.(Read|Change|Destroy)\)')
+    declared = {}
+    by_class = {}
     published = set(names)
+    for source in sorted(source_dir.glob("*.cs")):
+        declarations = dict(pattern.findall(source.read_text()))
+        if not declarations:
+            continue
+        declared.update(declarations)
+        class_names = set(declarations)
+        by_class[source.stem] = {
+            "matched": sorted(class_names & published),
+            "absent": sorted(class_names - published),
+        }
+    if len(declared) != 339:
+        raise ValueError(f"Expected 339 explicit pinned tool declarations, got {len(declared)}")
+    original = set(declared)
+    safety_gaps = {}
+    for name in sorted(original & published):
+        safety = declared[name]
+        expected = {"readOnlyHint": safety == "Read", "destructiveHint": safety == "Destroy"}
+        if annotations.get(name) != expected:
+            safety_gaps[name] = {"nota": expected, "ndms": annotations.get(name)}
     return {
         "nota_head": head,
         "explicit_nota_names": len(original),
         "matching_names": sorted(published & original),
         "ndms_extensions": sorted(published - original),
         "remaining_nota_names": len(original - published),
+        "matches_by_nota_class": by_class,
+        "annotation_gaps": safety_gaps,
     }
 
 
 def main():
-    with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("nota", nargs="?")
+    parser.add_argument("--playback", action="store_true")
+    args = parser.parse_args()
+    command = [args.binary] + (["--playback"] if args.playback else [])
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
         endpoint = server.stdout.readline().strip()
         assert endpoint.startswith("127.0.0.1:")
         try:
-            outcome = asyncio.run(asyncio.wait_for(run(endpoint), timeout=30))
+            outcome = asyncio.run(asyncio.wait_for(run(endpoint, args.playback), timeout=30))
         finally:
             server.stdin.write("q")
             server.stdin.flush()
@@ -145,8 +190,8 @@ def main():
         connection.settimeout(2)
         assert connection.connect_ex((host, int(port))) != 0
     outcome["listener_closed"] = True
-    if len(sys.argv) > 2:
-        outcome["catalog"] = compare_catalog(sys.argv[2], outcome["tools"])
+    if args.nota:
+        outcome["catalog"] = compare_catalog(args.nota, outcome["tools"], outcome["published_annotations"])
     print(json.dumps(outcome, indent=2))
 
 

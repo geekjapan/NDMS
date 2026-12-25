@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Schema-1 fields follow Nota's RegistryIndex, SampleIndex, ThemeRegistry and SkillStore.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSE.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use unicode_normalization::UnicodeNormalization as _;
+
+use crate::{Cancellation, Error, Source, source};
+
+const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
+pub(crate) const MAX_THEME_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_SKILL_ZIP_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_SKILL_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_PACK_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Plugin,
+    SamplePack,
+    Theme,
+    Skill,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plugin => "Plug-in",
+            Self::SamplePack => "Sample pack",
+            Self::Theme => "Theme",
+            Self::Skill => "Skill",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub struct Key {
+    pub kind: Kind,
+    pub id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub key: Key,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    pub license: String,
+    pub publisher_source: String,
+    pub attribution: String,
+    pub tags: Vec<String>,
+    pub platforms: Vec<String>,
+    pub detail: String,
+    pub(crate) asset: Option<Asset>,
+}
+
+impl Package {
+    pub fn size(&self) -> Option<u64> {
+        self.asset.as_ref().map(|asset| asset.size)
+    }
+
+    pub fn sha256(&self) -> Option<&str> {
+        self.asset.as_ref().map(|asset| asset.sha256.as_str())
+    }
+
+    pub fn asset_location(&self) -> Option<&str> {
+        self.asset.as_ref().map(|asset| asset.location.as_str())
+    }
+
+    pub fn unavailable_reason(&self) -> Option<&'static str> {
+        if !valid_license(&self.license) {
+            return Some("A supported license must be declared");
+        }
+        if self.author.is_empty() || self.publisher_source.is_empty() {
+            return Some("Publisher and source must be declared");
+        }
+        let asset = match &self.asset {
+            Some(asset) => asset,
+            None => return Some("No payload for this platform"),
+        };
+        if !valid_hash(&asset.sha256) || asset.size == 0 {
+            return Some("A valid SHA-256 and nonzero size are required");
+        }
+        if !matches!(self.key.kind, Kind::Theme | Kind::Plugin) && asset.location.is_empty() {
+            return Some("A usable asset source is required");
+        }
+        match self.key.kind {
+            Kind::Plugin => Some("External plug-in binaries are listed for reference"),
+            Kind::Skill if asset.size <= MAX_SKILL_ZIP_BYTES => None,
+            Kind::Theme if asset.size <= MAX_THEME_BYTES => None,
+            Kind::SamplePack if asset.archive != "zip" => {
+                Some("This sample archive type is listed for reference")
+            }
+            Kind::SamplePack
+                if asset.size <= MAX_PACK_BYTES
+                    && (1..=MAX_PACK_EXPANDED_BYTES).contains(&asset.unpacked_size)
+                    && (1..=crate::payload::MAX_FILES).contains(&asset.files) =>
+            {
+                None
+            }
+            _ => Some("Package exceeds its size limit or has an invalid file count"),
+        }
+    }
+
+    pub fn is_newer_than(&self, version: &str, sha256: &str) -> bool {
+        match (parse_version(&self.version), parse_version(version)) {
+            (Some(newer), Some(older)) => {
+                let precedence = newer.cmp_precedence(&older);
+                precedence.is_gt()
+                    || (self.key.kind == Kind::Theme
+                        && precedence.is_eq()
+                        && self.sha256().is_some_and(|sha| sha != sha256))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Asset {
+    pub location: String,
+    pub size: u64,
+    pub sha256: String,
+    pub archive: String,
+    pub root: Option<String>,
+    pub unpacked_size: u64,
+    pub files: usize,
+    pub inline: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    pub(crate) source: Source,
+    pub(crate) sha256: String,
+    packages: Vec<Package>,
+    skipped: usize,
+}
+
+impl Catalog {
+    pub fn load(source: Source, cancel: &Cancellation) -> Result<Self, Error> {
+        cancel.check()?;
+        let mut bytes = Vec::new();
+        source::copy(
+            &mut *source.reader()?,
+            &mut bytes,
+            MAX_CATALOG_BYTES,
+            cancel,
+            |_| {},
+        )?;
+        let index: Index = serde_json::from_slice(&bytes)?;
+        if index.schema != 1 {
+            return Err(Error::Invalid("Unsupported catalog schema"));
+        }
+        let count =
+            index.plugins.len() + index.packs.len() + index.themes.len() + index.skills.len();
+        if count > MAX_ENTRIES {
+            return Err(Error::Invalid("Too many catalog entries"));
+        }
+        let packages = [
+            (Kind::Plugin, index.plugins),
+            (Kind::SamplePack, index.packs),
+            (Kind::Theme, index.themes),
+            (Kind::Skill, index.skills),
+        ];
+        let mut found = Vec::new();
+        let mut keys = BTreeSet::new();
+        for (kind, list) in packages {
+            for entry in list {
+                cancel.check()?;
+                if let Ok(package) = parse_package(kind, entry)
+                    && keys.insert(package.key.clone())
+                {
+                    found.push(package);
+                }
+            }
+        }
+        let skipped = count - found.len();
+        Ok(Self {
+            source,
+            sha256: source::sha256(&bytes),
+            packages: found,
+            skipped,
+        })
+    }
+
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    pub fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+
+    pub fn search(&self, query: &str, kind: Option<Kind>) -> impl Iterator<Item = &Package> {
+        let words: Vec<_> = folded(query)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        self.packages.iter().filter(move |package| {
+            kind.is_none_or(|kind| kind == package.key.kind)
+                && (words.is_empty() || {
+                    let corpus = folded(&format!(
+                        "{} {} {} {} {} {} {}",
+                        package.name,
+                        package.key.id,
+                        package.description,
+                        package.author,
+                        package.license,
+                        package.detail,
+                        package.tags.join(" ")
+                    ));
+                    words.iter().all(|word| corpus.contains(word))
+                })
+        })
+    }
+}
+
+fn folded(text: &str) -> String {
+    text.nfkc().flat_map(char::to_lowercase).collect()
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && id.bytes().any(|c| c.is_ascii_alphanumeric())
+}
+
+pub(crate) fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub(crate) fn valid_license(license: &str) -> bool {
+    matches!(
+        license,
+        "0BSD"
+            | "Apache-2.0"
+            | "BSD-2-Clause"
+            | "BSD-3-Clause"
+            | "MIT"
+            | "ISC"
+            | "MPL-2.0"
+            | "GPL-2.0-only"
+            | "GPL-2.0-or-later"
+            | "GPL-3.0-only"
+            | "GPL-3.0-or-later"
+            | "LGPL-2.1-only"
+            | "LGPL-2.1-or-later"
+            | "LGPL-3.0-only"
+            | "LGPL-3.0-or-later"
+            | "AGPL-3.0-only"
+            | "AGPL-3.0-or-later"
+            | "CC0-1.0"
+            | "CC-BY-3.0"
+            | "CC-BY-4.0"
+            | "CC-BY-SA-3.0"
+            | "CC-BY-SA-4.0"
+            | "CC-BY-NC-4.0"
+            | "CC-BY-NC-SA-4.0"
+            | "Unlicense"
+            | "Zlib"
+    )
+}
+
+pub(crate) fn parse_version(input: &str) -> Option<semver::Version> {
+    if input.len() > 64 {
+        return None;
+    }
+    let version = input.strip_prefix('v').unwrap_or(input);
+    semver::Version::parse(version).ok().or_else(|| {
+        let parts: Vec<_> = version.split('.').collect();
+        match parts.as_slice() {
+            [major] => Some(semver::Version::new(major.parse().ok()?, 0, 0)),
+            [major, minor] => Some(semver::Version::new(
+                major.parse().ok()?,
+                minor.parse().ok()?,
+                0,
+            )),
+            _ => None,
+        }
+    })
+}
+
+fn current_platforms() -> Vec<String> {
+    let cpu = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => return vec![],
+    };
+    let os = std::env::consts::OS;
+    match os {
+        "macos" => vec![format!("{os}-{cpu}"), "macos-universal".into()],
+        "linux" | "windows" => vec![format!("{os}-{cpu}")],
+        _ => vec![],
+    }
+}
+
+#[derive(Deserialize)]
+struct Index {
+    schema: u32,
+    #[serde(default)]
+    plugins: Vec<Value>,
+    #[serde(default)]
+    packs: Vec<Value>,
+    #[serde(default)]
+    themes: Vec<Value>,
+    #[serde(default)]
+    skills: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    developer: String,
+    #[serde(default)]
+    license: String,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    attribution: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    provides: Vec<Provides>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    versions: Vec<Version>,
+    theme: Option<Value>,
+    #[serde(flatten)]
+    skill_asset: Option<RawAsset>,
+}
+
+#[derive(Deserialize)]
+struct Provides {
+    format: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Version {
+    version: String,
+    asset: Option<RawAsset>,
+    #[serde(default)]
+    assets: BTreeMap<String, RawAsset>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAsset {
+    url: String,
+    size: u64,
+    sha256: String,
+    archive: Option<String>,
+    root: Option<String>,
+    #[serde(default)]
+    unpacked_size: u64,
+    #[serde(default)]
+    files: usize,
+}
+
+impl RawAsset {
+    fn asset(self) -> Asset {
+        let archive = self.archive.unwrap_or_else(|| {
+            let lower = self.url.to_ascii_lowercase();
+            if [".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+            {
+                "tar".into()
+            } else {
+                Path::new(&lower)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("")
+                    .into()
+            }
+        });
+        Asset {
+            location: cleaned_location(self.url),
+            size: self.size,
+            sha256: self.sha256.to_ascii_lowercase(),
+            archive,
+            root: self.root,
+            unpacked_size: self.unpacked_size,
+            files: self.files,
+            inline: None,
+        }
+    }
+}
+
+fn parse_package(kind: Kind, entry: Value) -> Result<Package, Error> {
+    let mut entry: Entry = serde_json::from_value(entry)?;
+    if !valid_id(&entry.id) {
+        return Err(Error::Invalid("Invalid catalog ID"));
+    }
+    let mut platforms = Vec::new();
+    let version;
+    let asset = match kind {
+        Kind::Plugin | Kind::SamplePack => {
+            let mut latest = entry
+                .versions
+                .into_iter()
+                .next()
+                .ok_or(Error::Invalid("Missing version"))?;
+            version = latest.version;
+            if kind == Kind::Plugin {
+                platforms.extend(latest.assets.keys().cloned());
+                current_platforms()
+                    .into_iter()
+                    .find_map(|key| latest.assets.remove(&key))
+                    .map(RawAsset::asset)
+            } else {
+                latest.asset.map(RawAsset::asset)
+            }
+        }
+        Kind::Skill => {
+            if !matches!(
+                entry.kind.as_str(),
+                "device" | "plugin" | "genre" | "workflow"
+            ) {
+                return Err(Error::Invalid("Unknown skill kind"));
+            }
+            version = entry.version;
+            entry.skill_asset.map(RawAsset::asset)
+        }
+        Kind::Theme => {
+            let data = entry
+                .theme
+                .filter(Value::is_object)
+                .ok_or(Error::Invalid("Missing inline theme"))?;
+            let bytes = serde_json::to_vec(&data)?;
+            version = if entry.version.is_empty() {
+                "1.0.0".into()
+            } else {
+                entry.version
+            };
+            Some(Asset {
+                location: String::new(),
+                size: bytes.len() as u64,
+                sha256: source::sha256(&bytes),
+                archive: "json".into(),
+                root: None,
+                unpacked_size: bytes.len() as u64,
+                files: 1,
+                inline: Some(bytes),
+            })
+        }
+    };
+    if parse_version(&version).is_none() {
+        return Err(Error::Invalid("Invalid catalog version"));
+    }
+    if entry.author.is_empty() {
+        entry.author = entry.developer;
+    }
+    if entry.source.is_empty() {
+        entry.source = if !entry.repo.is_empty() {
+            entry.repo
+        } else if kind == Kind::Skill {
+            asset
+                .as_ref()
+                .map(|asset| asset.location.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+    }
+    if entry.name.is_empty() {
+        entry.name = entry.title;
+    }
+    if entry.name.trim().is_empty() || entry.name.len() > 256 {
+        return Err(Error::Invalid("Missing or oversized package title"));
+    }
+    if [
+        entry.description.as_str(),
+        entry.summary.as_str(),
+        entry.attribution.as_str(),
+        entry.author.as_str(),
+        entry.source.as_str(),
+    ]
+    .iter()
+    .any(|field| field.len() > 4096)
+        || entry.tags.len() > 40
+        || entry.tags.iter().any(|tag| tag.len() > 128)
+        || entry.kind.len() > 128
+        || entry.license.len() > 128
+        || platforms.len() > 32
+        || platforms.iter().any(|platform| platform.len() > 128)
+    {
+        return Err(Error::Invalid("Package metadata exceeds its size limit"));
+    }
+    let detail = if kind == Kind::Plugin {
+        entry
+            .provides
+            .into_iter()
+            .filter(|item| item.format == "VST3")
+            .map(|item| item.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        entry.kind
+    };
+    Ok(Package {
+        key: Key { kind, id: entry.id },
+        name: entry.name,
+        version,
+        description: if entry.description.is_empty() {
+            entry.summary
+        } else {
+            entry.description
+        },
+        author: entry.author.trim().to_owned(),
+        license: entry.license,
+        publisher_source: cleaned_location(entry.source),
+        attribution: entry.attribution,
+        tags: entry.tags,
+        platforms,
+        detail,
+        asset,
+    })
+}
+
+fn cleaned_location(location: String) -> String {
+    if location.len() > 4096 || location.chars().any(char::is_control) {
+        return String::new();
+    }
+    if location.contains("://") {
+        let Ok(url) = url::Url::parse(&location) else {
+            return String::new();
+        };
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return String::new();
+        }
+    }
+    location
+}

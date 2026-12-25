@@ -857,3 +857,91 @@ fn session_readiness_matches_the_prepared_clock_and_sources() {
         Err(SceneError::IncompatibleClock)
     );
 }
+
+#[test]
+fn session_only_can_suppress_arrangement_before_first_slot_is_recorded() {
+    let mut renderer = Renderer::prepare(&reference(), RATE).unwrap();
+    assert!(renderer.arrangement_active());
+    assert!(!renderer.session_available());
+    renderer.set_session_only();
+    assert!(!renderer.arrangement_active());
+    let mut audio = [[0.0; 2]; 1024];
+    renderer.process(&mut audio);
+    assert_eq!(audio, [[0.0; 2]; 1024]);
+    renderer.seek(0);
+    assert!(renderer.arrangement_active());
+    renderer.process(&mut audio);
+    assert_pcm(&audio, &golden()[..1024]);
+}
+
+#[test]
+fn track_return_cancels_its_launch_without_stopping_other_tracks() {
+    use ndms_engine::SessionTransition;
+
+    let doc = midi_session_project(false);
+    let mut manifest = doc.manifest().clone();
+    manifest["session"]["scenes"] = json!([]);
+    let mut track = manifest["tracks"][0].clone();
+    track["sessionSlots"][0]["lengthBeats"] = json!(60.0 / 24_000.0);
+    track["sessionSlots"][0]["notes"][0]["length"] = json!(30.0 / 24_000.0);
+    manifest["tracks"] = json!([track.clone(), track]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    renderer.queue_slot(0, 0).unwrap();
+    renderer.queue_slot(1, 0).unwrap();
+    renderer.process(&mut [[0.0; 2]; 80]);
+    for track in 0..2 {
+        assert_eq!(renderer.active_slot(track), Some(0));
+        assert!((renderer.active_slot_position(track).unwrap() - 20.0 / 24_000.0).abs() < 1e-12);
+    }
+
+    assert_eq!(renderer.queue_slot(0, 1).unwrap(), 24_000);
+    let mut changes = Vec::new();
+    renderer
+        .return_track_to_arrangement_with_session_changes(0, |change| changes.push(change))
+        .unwrap();
+    assert_eq!(renderer.pending_slot(0), None);
+    assert_eq!(renderer.active_slot(0), None);
+    assert_eq!(renderer.active_slot_position(0), None);
+    assert_eq!(renderer.active_slot(1), Some(0));
+    renderer.process_with_session_changes(&mut [[0.0; 2]; 1], |change| changes.push(change));
+    assert_eq!(
+        changes,
+        [SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 80,
+            started: false
+        }]
+    );
+
+    renderer.return_track_to_arrangement(1).unwrap();
+    renderer.process_with_session_changes(&mut [[0.0; 2]; 1], |change| changes.push(change));
+    assert_eq!(
+        changes[1],
+        SessionTransition {
+            track: 1,
+            scene: 0,
+            frame: 81,
+            started: false
+        }
+    );
+    assert!(renderer.arrangement_active());
+}
+
+#[test]
+fn session_slot_position_includes_legato_carry() {
+    let doc = midi_session_project(false);
+    let mut manifest = doc.manifest().clone();
+    manifest["session"]["launchQuant"] = json!(0.0);
+    manifest["session"]["scenes"] = json!([]);
+    manifest["tracks"][0]["sessionSlots"][1]["legato"] = json!(true);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    renderer.queue_slot(0, 0).unwrap();
+    renderer.process(&mut [[0.0; 2]; 73]);
+    renderer.queue_slot(0, 1).unwrap();
+    renderer.process(&mut [[0.0; 2]; 1]);
+    assert_eq!(renderer.active_slot(0), Some(1));
+    assert!((renderer.active_slot_position(0).unwrap() - 74.0 / 24_000.0).abs() < 1e-12);
+}

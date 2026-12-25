@@ -114,6 +114,7 @@ pub struct MidiPlayer {
     sources: Vec<Source>,
     launches: Vec<Option<TrackLaunch>>,
     repeats: Vec<Option<Repetition>>,
+    return_tracks: Vec<Option<bool>>,
     chase: Vec<bool>,
     scratch: Vec<Scheduled>,
     changes: Vec<SlotChange>,
@@ -143,6 +144,7 @@ impl MidiPlayer {
             sources: vec![Source::Arrangement; count],
             launches: vec![None; count],
             repeats: vec![None; count],
+            return_tracks: vec![None; count],
             chase: vec![false; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
             changes: Vec::with_capacity(count.saturating_mul(4)),
@@ -187,12 +189,43 @@ impl MidiPlayer {
 
     pub fn active_slot(&self, timeline: &MidiTimeline, track: usize) -> Option<(usize, f64)> {
         self.ensure_timeline(timeline).ok()?;
+        if self.return_tracks.get(track)?.is_some() {
+            return None;
+        }
         match *self.sources.get(track)? {
             Source::Slot {
                 index, launched, ..
             } => Some((timeline.tracks[track].slots[index].scene, launched)),
             _ => None,
         }
+    }
+
+    /// The active slot's position in local beats, including loop and legato phase.
+    pub fn active_slot_position(&self, timeline: &MidiTimeline, track: usize) -> Option<f64> {
+        self.active_slot(timeline, track)?;
+        let Source::Slot { index, start, .. } = self.sources[track] else {
+            return None;
+        };
+        let length = timeline.tracks[track].slots[index].length();
+        Some((self.beat() - start).rem_euclid(length))
+    }
+
+    /// Return one track at the current callback boundary, without launch quantization.
+    /// The caller may report the stopped slot itself when it publishes synchronous changes.
+    pub fn return_track_to_arrangement(
+        &mut self,
+        timeline: &MidiTimeline,
+        track: usize,
+        report_change: bool,
+    ) -> Result<Option<usize>, MidiError> {
+        self.launchable_track(timeline, track)?;
+        self.cancel_slot(track);
+        self.repeats[track] = None;
+        let stopped = self.active_slot(timeline, track).map(|(scene, _)| scene);
+        if stopped.is_some() {
+            self.return_tracks[track] = Some(report_change);
+        }
+        Ok(stopped)
     }
 
     pub fn pending_scene(&self) -> Option<usize> {
@@ -451,6 +484,7 @@ impl MidiPlayer {
         self.scene_follow = None;
         self.launches.fill(None);
         self.repeats.fill(None);
+        self.return_tracks.fill(None);
     }
 
     pub fn seek(&mut self, frame: u64) {
@@ -596,6 +630,16 @@ impl MidiPlayer {
                     self.record_slot_change(track, self.sources[index], false, frame_offset);
                     self.sources[index] = Source::Arrangement;
                     self.chase[index] = true;
+                }
+            }
+
+            for (index, track) in timeline.tracks.iter().enumerate() {
+                if let Some(report) = self.return_tracks[index].take() {
+                    let previous = self.sources[index];
+                    self.change_source(index, track, None, beat, false)?;
+                    if report {
+                        self.record_slot_change(track, previous, false, frame_offset);
+                    }
                 }
             }
 

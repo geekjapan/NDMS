@@ -12,7 +12,9 @@ pub use live_midi::{
     ControllerReceipts, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent, LiveMidiKind,
     MidiWireEvent,
 };
+mod metronome;
 mod modulation;
+pub use metronome::ClickDestination;
 mod prepare;
 mod rack;
 mod session_playback;
@@ -142,6 +144,7 @@ pub struct Renderer {
     mixer: Mixer,
     effects: Effects,
     modulation: Option<Modulation>,
+    metronome: Option<metronome::Metronome>,
     tempo: ndms_transport::TempoMap,
     midi: Option<MidiRender>,
     faulted: bool,
@@ -385,10 +388,13 @@ impl Renderer {
     ) {
         self.custom_fault = false;
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
-        if self.modulation.is_none() && (preview || (!self.loop_armed && !player)) {
+        if self.modulation.is_none()
+            && (preview || (self.metronome.is_none() && !self.loop_armed && !player))
+        {
             self.render_span(output, cue, (tap, meter), preview);
             return;
         }
+        self.mixer.begin_callback(output.len());
         let mut cursor = 0;
         while cursor < output.len() {
             let remaining = (output.len() - cursor).min(MIX_FRAMES);
@@ -436,6 +442,9 @@ impl Renderer {
                 if let Some(modulation) = &mut self.modulation {
                     modulation.chase();
                 }
+                if let Some(metronome) = &mut self.metronome {
+                    metronome.reset_pulse(self.tempo.frame_to_beat(start, self.sample_rate));
+                }
                 self.position = start;
             }
             cursor = end;
@@ -468,6 +477,7 @@ impl Renderer {
                 mixer,
                 effects,
                 modulation,
+                metronome,
                 tracks,
                 tempo,
                 midi,
@@ -483,10 +493,17 @@ impl Renderer {
                 modulation.as_mut().map_or((None, None), |modulation| {
                     (Some(&mut modulation.level), Some(&mut modulation.midi))
                 });
-            mixer.process_inserts_observed(
+            let click = (!preview)
+                .then_some(metronome.as_mut())
+                .flatten()
+                .map(|metronome| {
+                    let clocks = midi.as_ref().map_or(&[][..], MidiRender::clocks);
+                    metronome.render(start, output.len(), tempo, clocks)
+                });
+            mixer.process_inserts_with_aux(
                 start,
                 output,
-                cue.as_deref_mut(),
+                (cue.as_deref_mut(), click),
                 |index, start, frames| match &mut tracks[index] {
                     TrackSource::Instrument(instrument) => {
                         if let Some(midi) = midi.as_mut() {
@@ -600,6 +617,19 @@ impl Renderer {
             .map_or(0, |modulation| modulation.scope(index, id, out))
     }
 
+    /// Apply runtime click preferences to the prepared metronome.
+    pub fn set_click_output(&mut self, destination: ClickDestination, gain: f32) -> bool {
+        if !gain.is_finite() {
+            return false;
+        }
+        if let Some(metronome) = &mut self.metronome {
+            metronome.set_output(destination, gain);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_pan_law(&mut self, law: PanLaw, checkpoint: bool) {
         self.mixer.set_pan_law(law, checkpoint);
     }
@@ -646,6 +676,9 @@ impl Renderer {
         self.reset_instruments(frame);
         if let Some(modulation) = &mut self.modulation {
             modulation.reset();
+        }
+        if let Some(metronome) = &mut self.metronome {
+            metronome.seek(self.tempo.frame_to_beat(frame, self.sample_rate));
         }
         self.loop_armed = self
             .loop_window

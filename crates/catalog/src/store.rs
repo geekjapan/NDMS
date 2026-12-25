@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Write},
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Cancellation, Catalog, Error, Key, Kind, Package, Source,
+    catalog::{MAX_SKILL_BYTES, parse_version, valid_hash, valid_id, valid_license},
+    payload, source,
+};
+
+const REGISTRY: &str = "installed.json";
+const DIRECTORY_PREFIX: &str = ".package-";
+const MAX_RECEIPTS: usize = 256;
+const MAX_RECEIPT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SELECTION: usize = 16;
+const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Installed {
+    pub key: Key,
+    pub name: String,
+    pub version: String,
+    pub license: String,
+    pub author: String,
+    pub attribution: String,
+    pub publisher_source: String,
+    pub catalog_source: String,
+    pub catalog_sha256: String,
+    pub asset_source: String,
+    pub sha256: String,
+    pub size: u64,
+    pub installed_at: u64,
+    directory: String,
+    primary_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+struct Snapshot {
+    installed: Vec<Installed>,
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    root: PathBuf,
+    previous: Snapshot,
+    change: Changes,
+}
+
+#[derive(Debug)]
+enum Changes {
+    Acquire {
+        packages: Vec<Package>,
+        source: Source,
+        sha256: String,
+    },
+    Remove(Vec<Installed>),
+}
+
+impl Plan {
+    pub fn confirmation(&self) -> &'static str {
+        match self.change {
+            Changes::Acquire { .. } => "INSTALL",
+            Changes::Remove(_) => "REMOVE",
+        }
+    }
+
+    pub fn catalog_provenance(&self) -> Option<(&Source, &str)> {
+        match &self.change {
+            Changes::Acquire { source, sha256, .. } => Some((source, sha256)),
+            Changes::Remove(_) => None,
+        }
+    }
+
+    pub fn packages(&self) -> &[Package] {
+        match &self.change {
+            Changes::Acquire { packages, .. } => packages,
+            Changes::Remove(_) => &[],
+        }
+    }
+
+    pub fn removed(&self) -> &[Installed] {
+        match &self.change {
+            Changes::Acquire { .. } => &[],
+            Changes::Remove(installed) => installed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub package: String,
+    pub position: usize,
+    pub count: usize,
+    pub received: u64,
+    pub expected: u64,
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn installed(&self) -> Result<Vec<Installed>, Error> {
+        let _lock = self.lock()?;
+        let snapshot = self.snapshot()?;
+        self.collect_unreferenced(&snapshot);
+        Ok(snapshot.installed)
+    }
+
+    pub fn data_path(&self, package: &Installed) -> PathBuf {
+        self.root.join(&package.directory)
+    }
+
+    pub fn skill_text<'a>(
+        &self,
+        id: &str,
+        bundled: Option<(&str, &'a str)>,
+    ) -> Result<Option<Cow<'a, str>>, Error> {
+        let _lock = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let installed = snapshot
+            .installed
+            .iter()
+            .find(|item| item.key.kind == Kind::Skill && item.key.id == id);
+        if let Some(item) = installed
+            && bundled
+                .is_none_or(|(version, _)| parse_version(&item.version) > parse_version(version))
+        {
+            return self
+                .read_data(item, "SKILL.md", MAX_SKILL_BYTES)
+                .map(|text| Some(Cow::Owned(text)));
+        }
+        Ok(bundled.map(|(_, text)| Cow::Borrowed(text)))
+    }
+
+    pub fn theme_text(&self, id: &str) -> Result<Option<String>, Error> {
+        let _lock = self.lock()?;
+        let snapshot = self.snapshot()?;
+        snapshot
+            .installed
+            .iter()
+            .find(|item| item.key.kind == Kind::Theme && item.key.id == id)
+            .map(|item| self.read_data(item, "theme.json", crate::catalog::MAX_THEME_BYTES))
+            .transpose()
+    }
+
+    fn read_data(&self, item: &Installed, file: &str, limit: u64) -> Result<String, Error> {
+        let mut bytes = Vec::new();
+        let file = self.data_path(item).join(file);
+        source::copy(
+            &mut source::regular_file(&file)?,
+            &mut bytes,
+            limit,
+            &Cancellation::default(),
+            |_| {},
+        )?;
+        if item.primary_sha256.as_deref() != Some(source::sha256(&bytes).as_str()) {
+            return Err(Error::Invalid(
+                "Stored package data no longer matches its verified SHA-256",
+            ));
+        }
+        String::from_utf8(bytes).map_err(|_| Error::Invalid("Stored package data is not UTF-8"))
+    }
+
+    pub fn plan_install(&self, catalog: &Catalog, selected: &[Key]) -> Result<Plan, Error> {
+        let selected = selection(selected)?;
+        let _lock = self.lock()?;
+        let previous = self.snapshot()?;
+        let mut retained = previous.installed.len();
+        let mut bytes = 0;
+        let mut packages = Vec::with_capacity(selected.len());
+        for key in selected {
+            let package = catalog
+                .packages()
+                .iter()
+                .find(|package| &package.key == key)
+                .ok_or(Error::Unavailable)?;
+            if package.unavailable_reason().is_some() {
+                return Err(Error::Unavailable);
+            }
+            if let Some(installed) = previous.installed.iter().find(|item| &item.key == key) {
+                if !package.is_newer_than(&installed.version, &installed.sha256) {
+                    return Err(Error::Invalid("Select a newer package version to update"));
+                }
+            } else {
+                retained += 1;
+            }
+            bytes += package.size().ok_or(Error::Unavailable)?;
+            packages.push(package.clone());
+        }
+        if retained > MAX_RECEIPTS || bytes > MAX_TRANSFER_BYTES {
+            return Err(Error::Invalid(
+                "Installed packages or this selection would exceed the store limit",
+            ));
+        }
+        Ok(Plan {
+            root: self.root.clone(),
+            previous,
+            change: Changes::Acquire {
+                packages,
+                source: catalog.source.clone(),
+                sha256: catalog.sha256.clone(),
+            },
+        })
+    }
+
+    pub fn plan_remove(&self, selected: &[Key]) -> Result<Plan, Error> {
+        let selected = selection(selected)?;
+        let _lock = self.lock()?;
+        let previous = self.snapshot()?;
+        let removed = selected
+            .into_iter()
+            .map(|key| {
+                previous
+                    .installed
+                    .iter()
+                    .find(|item| &item.key == key)
+                    .cloned()
+                    .ok_or(Error::Unavailable)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Plan {
+            root: self.root.clone(),
+            previous,
+            change: Changes::Remove(removed),
+        })
+    }
+
+    pub fn apply(
+        &self,
+        plan: Plan,
+        typed: &str,
+        cancel: &Cancellation,
+        mut progress: impl FnMut(Progress),
+    ) -> Result<Vec<Installed>, Error> {
+        if typed != plan.confirmation() {
+            return Err(Error::Confirmation(plan.confirmation()));
+        }
+        if self.root != plan.root {
+            return Err(Error::Changed);
+        }
+        cancel.check()?;
+        let _lock = self.lock()?;
+        let mut snapshot = self.snapshot()?;
+        if snapshot != plan.previous {
+            return Err(Error::Changed);
+        }
+        self.collect_unreferenced(&snapshot);
+        let mut staged = Vec::new();
+        match plan.change {
+            Changes::Acquire {
+                packages,
+                source,
+                sha256,
+            } => {
+                let count = packages.len();
+                for (index, package) in packages.into_iter().enumerate() {
+                    cancel.check()?;
+                    let asset = package.asset.as_ref().ok_or(Error::Unavailable)?;
+                    let directory = tempfile::Builder::new()
+                        .prefix(DIRECTORY_PREFIX)
+                        .rand_bytes(12)
+                        .tempdir_in(&self.root)?;
+                    let mut status = Progress {
+                        package: package.name.clone(),
+                        position: index + 1,
+                        count,
+                        received: 0,
+                        expected: asset.size,
+                    };
+                    progress(status.clone());
+                    let (asset_source, primary_sha256) =
+                        payload::stage(&package, &source, directory.path(), cancel, |received| {
+                            status.received = received;
+                            progress(status.clone());
+                        })?;
+                    payload::sync_tree(directory.path())?;
+                    snapshot.installed.retain(|item| item.key != package.key);
+                    snapshot.installed.push(Installed {
+                        key: package.key,
+                        name: package.name,
+                        version: package.version,
+                        license: package.license,
+                        author: package.author,
+                        attribution: package.attribution,
+                        publisher_source: package.publisher_source,
+                        catalog_source: source.description(),
+                        catalog_sha256: sha256.clone(),
+                        asset_source,
+                        primary_sha256,
+                        sha256: asset.sha256.clone(),
+                        size: asset.size,
+                        installed_at: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs(),
+                        directory: directory
+                            .path()
+                            .file_name()
+                            .ok_or(Error::Invalid("Missing package directory"))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    });
+                    staged.push(directory);
+                }
+            }
+            Changes::Remove(items) => {
+                snapshot
+                    .installed
+                    .retain(|item| !items.iter().any(|other| item.key == other.key));
+            }
+        }
+        snapshot.installed.sort_by(|a, b| a.key.cmp(&b.key));
+        let bytes = serde_json::to_vec(&snapshot)?;
+        if bytes.len() as u64 > MAX_RECEIPT_BYTES {
+            return Err(Error::Invalid("Installed metadata exceeds the store limit"));
+        }
+        let mut candidate = tempfile::NamedTempFile::new_in(&self.root)?;
+        candidate.write_all(&bytes)?;
+        candidate.as_file().sync_all()?;
+        payload::sync_dir(&self.root)?;
+        cancel.check()?;
+        candidate
+            .persist(self.root.join(REGISTRY))
+            .map_err(|error| error.error)?;
+        for directory in staged {
+            let _ = directory.keep();
+        }
+        if payload::sync_dir(&self.root).is_ok() {
+            self.collect_unreferenced(&snapshot);
+        }
+        Ok(snapshot.installed)
+    }
+
+    fn lock(&self) -> Result<File, Error> {
+        fs::create_dir_all(&self.root)?;
+        if !fs::symlink_metadata(&self.root)?.is_dir() {
+            return Err(Error::Invalid("Catalog storage must be a directory"));
+        }
+        let path = self.root.join(".lock");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .mode(0o600);
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
+            return Err(Error::Invalid("Catalog lock is not a regular file"));
+        }
+        let file = options.open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(Error::Busy),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, Error> {
+        let file = source::regular_file(&self.root.join(REGISTRY));
+        let mut file = match file {
+            Ok(file) => file,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Snapshot::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        source::copy(
+            &mut file,
+            &mut bytes,
+            MAX_RECEIPT_BYTES,
+            &Cancellation::default(),
+            |_| {},
+        )?;
+        let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+        let mut keys = BTreeSet::new();
+        let mut directories = BTreeSet::new();
+        if snapshot.installed.len() > MAX_RECEIPTS
+            || snapshot.installed.iter().any(|item| {
+                !valid_id(&item.key.id)
+                    || !valid_hash(&item.sha256)
+                    || !valid_hash(&item.catalog_sha256)
+                    || !valid_license(&item.license)
+                    || parse_version(&item.version).is_none()
+                    || match item.key.kind {
+                        Kind::Skill | Kind::Theme => item
+                            .primary_sha256
+                            .as_deref()
+                            .is_none_or(|hash| !valid_hash(hash)),
+                        Kind::SamplePack => item.primary_sha256.is_some(),
+                        Kind::Plugin => true,
+                    }
+                    || !valid_directory(&item.directory)
+                    || !directories.insert(&item.directory)
+                    || !keys.insert(&item.key)
+                    || !fs::symlink_metadata(self.data_path(item)).is_ok_and(|meta| meta.is_dir())
+            })
+        {
+            return Err(Error::Invalid("Invalid installed catalog record"));
+        }
+        Ok(snapshot)
+    }
+
+    fn collect_unreferenced(&self, snapshot: &Snapshot) {
+        // The lock protects unpublished directories; a valid snapshot protects the live ones.
+        let referenced: BTreeSet<_> = snapshot
+            .installed
+            .iter()
+            .map(|item| item.directory.as_str())
+            .collect();
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|name| valid_directory(name) && !referenced.contains(name))
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+}
+
+fn selection(keys: &[Key]) -> Result<BTreeSet<&Key>, Error> {
+    let selected: BTreeSet<_> = keys.iter().collect();
+    if keys.is_empty()
+        || keys.len() > MAX_SELECTION
+        || selected.len() != keys.len()
+        || keys.iter().any(|key| !valid_id(&key.id))
+    {
+        return Err(Error::Invalid("Select between 1 and 16 distinct items"));
+    }
+    Ok(selected)
+}
+
+fn valid_directory(name: &str) -> bool {
+    name.strip_prefix(DIRECTORY_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 12 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}

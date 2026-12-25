@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// MIDI Learn dispatch behavior adapted from Nota DAW Team and contributors.
+
+use std::collections::BTreeMap;
+
+use ndms_io::{MidiEvent, MidiPortInfo};
+use ndms_session::{Command, ProjectSession, TrackId};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Port {
+    pub id: i32,
+    pub name: String,
+}
+
+impl From<&MidiPortInfo> for Port {
+    fn from(port: &MidiPortInfo) -> Self {
+        Self {
+            id: port.id,
+            name: port.name.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) enum Kind {
+    Cc,
+    Note,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) struct Control {
+    pub kind: Kind,
+    pub channel: u8,
+    pub number: u8,
+}
+
+impl Control {
+    fn is_valid(self) -> bool {
+        self.channel < 16
+            && self.number
+                < match self.kind {
+                    Kind::Cc => 120,
+                    Kind::Note => 128,
+                }
+    }
+
+    pub fn label(self) -> String {
+        let kind = match self.kind {
+            Kind::Cc => "CC",
+            Kind::Note => "Note",
+        };
+        format!("{kind} {} · Ch {}", self.number, self.channel + 1)
+    }
+
+    pub fn word(self, value: u8) -> u32 {
+        let status = match self.kind {
+            Kind::Cc => 0xB0,
+            Kind::Note => 0x90,
+        };
+        u32::from_be_bytes([0x20, status | self.channel, self.number, value])
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Signal {
+    pub control: Control,
+    pub value: f64,
+}
+
+impl Signal {
+    pub fn decode(event: MidiEvent) -> Option<Self> {
+        let words = event.words();
+        let [header, status, number, data] = words[0].to_be_bytes();
+        let category = status & 0xF0;
+        let kind = match category {
+            0x80 | 0x90 => Kind::Note,
+            0xB0 => Kind::Cc,
+            _ => return None,
+        };
+        let control = Control {
+            kind,
+            channel: status & 0x0F,
+            number,
+        };
+        if !control.is_valid() {
+            return None;
+        }
+        let value = match (header >> 4, category) {
+            (2, 0x80 | 0x90 | 0xB0) if data >= 128 => return None,
+            (2 | 4, 0x80) => 0.0,
+            (2, _) => f64::from(data) / 127.0,
+            (4, 0x90) => f64::from(words[1] >> 16) / f64::from(u16::MAX),
+            (4, _) => f64::from(words[1]) / f64::from(u32::MAX),
+            _ => return None,
+        };
+        Some(Self { control, value })
+    }
+
+    pub fn feedback_value(self) -> u8 {
+        (self.value * 127.0).round() as u8
+    }
+
+    pub fn learnable(self) -> bool {
+        self.control.kind == Kind::Cc || self.value > 0.0
+    }
+
+    pub fn pressed(self) -> bool {
+        if self.control.kind == Kind::Note {
+            self.value > 0.0
+        } else {
+            self.value >= 0.5
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) enum Parameter {
+    #[default]
+    Gain,
+    Pan,
+    Mute,
+    Solo,
+}
+
+impl Parameter {
+    pub const ALL: [Self; 4] = [Self::Gain, Self::Pan, Self::Mute, Self::Solo];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gain => "Gain",
+            Self::Pan => "Pan",
+            Self::Mute => "Mute",
+            Self::Solo => "Solo",
+        }
+    }
+
+    fn is_button(self) -> bool {
+        matches!(self, Self::Mute | Self::Solo)
+    }
+
+    fn value(self, track: &Value) -> f64 {
+        match self {
+            Self::Gain => track["volume"].as_f64().unwrap_or(1.0) / 1.5,
+            Self::Pan => (track["pan"].as_f64().unwrap_or(0.0) + 1.0) / 2.0,
+            Self::Mute => u8::from(track["mute"].as_bool().unwrap_or(false)).into(),
+            Self::Solo => u8::from(track["solo"].as_bool().unwrap_or(false)).into(),
+        }
+        .clamp(0.0, 1.0)
+    }
+
+    fn command(self, track: TrackId, value: f64) -> Command {
+        match self {
+            Self::Gain => Command::SetVolume {
+                track,
+                value: value * 1.5,
+            },
+            Self::Pan => Command::SetPan {
+                track,
+                value: value * 2.0 - 1.0,
+            },
+            Self::Mute => Command::SetMute {
+                track,
+                value: value >= 0.5,
+            },
+            Self::Solo => Command::SetSolo {
+                track,
+                value: value >= 0.5,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LearnTarget {
+    Selected(Parameter),
+    Fixed(TrackId, Parameter),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TrackLocation {
+    project: String,
+    index: usize,
+    name: String,
+    kind: u64,
+}
+
+fn project_path(session: &ProjectSession) -> Option<&str> {
+    session
+        .document()
+        .root()
+        .to_str()
+        .filter(|path| !path.is_empty())
+}
+
+fn tracks(session: &ProjectSession) -> &[Value] {
+    crate::song::array(&session.document().manifest()["tracks"])
+}
+
+impl TrackLocation {
+    fn capture(session: &ProjectSession, track: TrackId) -> Option<Self> {
+        let index = session.track_index(track)?;
+        let node = tracks(session).get(index)?;
+        let location = Self {
+            project: project_path(session)?.to_owned(),
+            index,
+            name: node["name"].as_str().unwrap_or_default().to_owned(),
+            kind: node["type"].as_u64().unwrap_or_default(),
+        };
+        (location.resolve(session) == Some(track)).then_some(location)
+    }
+
+    fn resolve(&self, session: &ProjectSession) -> Option<TrackId> {
+        if project_path(session) != Some(&self.project) {
+            return None;
+        }
+        let mut matches = tracks(session).iter().enumerate().filter(|(_, track)| {
+            track["type"].as_u64().unwrap_or_default() == self.kind
+                && track["name"].as_str().unwrap_or_default() == self.name
+        });
+        let (index, _) = matches.next()?;
+        // Session IDs are process-local. Refuse to guess after an external track change.
+        if index != self.index || matches.next().is_some() {
+            return None;
+        }
+        session.track_id(index)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum Scope {
+    Selected,
+    Fixed {
+        location: Option<TrackLocation>,
+        #[serde(skip)]
+        id: Option<TrackId>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Binding {
+    port: Port,
+    pub control: Control,
+    parameter: Parameter,
+    scope: Scope,
+}
+
+impl Binding {
+    pub fn belongs_to(&self, port: &Port, session: Option<&ProjectSession>) -> bool {
+        self.port == *port
+            && match &self.scope {
+                Scope::Selected => true,
+                Scope::Fixed { id, location } => {
+                    id.is_some()
+                        || location.as_ref().is_some_and(|location| {
+                            session.and_then(project_path) == Some(&location.project)
+                        })
+                }
+            }
+    }
+
+    fn track(&self, selected: Option<TrackId>) -> Option<TrackId> {
+        match self.scope {
+            Scope::Selected => selected,
+            Scope::Fixed { id, .. } => id,
+        }
+    }
+
+    pub fn label(&self, session: Option<&ProjectSession>) -> String {
+        let track = match &self.scope {
+            Scope::Selected => "Selected track".into(),
+            Scope::Fixed { id, location } => id
+                .and_then(|id| session.and_then(|session| track_name(session, id)))
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    location.as_ref().map_or_else(
+                        || "Missing track".into(),
+                        |location| format!("Missing track ({})", location.name),
+                    )
+                }),
+        };
+        format!("{track} · {}", self.parameter.label())
+    }
+}
+
+pub(super) fn track_name(session: &ProjectSession, track: TrackId) -> Option<&str> {
+    let index = session.track_index(track)?;
+    let node = tracks(session).get(index)?;
+    Some(node["name"].as_str().unwrap_or("Unnamed track"))
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    pub source: Option<Port>,
+    pub destination: Option<Port>,
+    pub auto_mixer: bool,
+    pub bindings: Vec<Binding>,
+}
+
+impl Preferences {
+    pub fn validate(&mut self) {
+        self.bindings.retain(|binding| {
+            binding.control.is_valid()
+                && !matches!(binding.scope, Scope::Fixed { location: None, .. })
+        });
+    }
+
+    pub fn sync(&mut self, session: Option<&ProjectSession>, changed_project: bool) {
+        if changed_project {
+            self.validate();
+        }
+        for binding in &mut self.bindings {
+            let Scope::Fixed { id, location } = &mut binding.scope else {
+                continue;
+            };
+            if changed_project {
+                *id = session.and_then(|session| location.as_ref()?.resolve(session));
+            }
+            if let (Some(session), Some(id)) = (session, *id) {
+                *location = TrackLocation::capture(session, id);
+            }
+        }
+    }
+
+    pub fn bind(
+        &mut self,
+        source: Port,
+        control: Control,
+        target: LearnTarget,
+        session: &ProjectSession,
+    ) {
+        let (parameter, scope) = match target {
+            LearnTarget::Selected(parameter) => (parameter, Scope::Selected),
+            LearnTarget::Fixed(id, parameter) => {
+                if session.track_index(id).is_none() {
+                    return;
+                }
+                (
+                    parameter,
+                    Scope::Fixed {
+                        id: Some(id),
+                        location: TrackLocation::capture(session, id),
+                    },
+                )
+            }
+        };
+        self.bindings.retain(|binding| {
+            !binding.belongs_to(&source, Some(session))
+                || (binding.control != control
+                    && (binding.parameter != parameter
+                        || match (&binding.scope, &scope) {
+                            (Scope::Selected, Scope::Selected) => false,
+                            (Scope::Fixed { id: a, .. }, Scope::Fixed { id: b, .. }) => a != b,
+                            _ => true,
+                        }))
+        });
+        self.bindings.push(Binding {
+            port: source,
+            control,
+            parameter,
+            scope,
+        });
+    }
+
+    fn route(
+        &self,
+        port: &Port,
+        control: Control,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+    ) -> Option<(TrackId, Parameter)> {
+        if let Some(binding) =
+            self.bindings.iter().rev().find(|binding| {
+                binding.control == control && binding.belongs_to(port, Some(session))
+            })
+        {
+            return Some((binding.track(selected)?, binding.parameter));
+        }
+        let parameter = match control {
+            Control {
+                kind: Kind::Cc,
+                channel: 0,
+                number: 7,
+            } if self.auto_mixer => Parameter::Gain,
+            Control {
+                kind: Kind::Cc,
+                channel: 0,
+                number: 10,
+            } if self.auto_mixer => Parameter::Pan,
+            _ => return None,
+        };
+        let track = selected?;
+        let replaced = self.bindings.iter().any(|binding| {
+            binding.belongs_to(port, Some(session))
+                && binding.parameter == parameter
+                && binding.track(selected) == Some(track)
+        });
+        (!replaced).then_some((track, parameter))
+    }
+
+    pub fn feedback(
+        &self,
+        port: &Port,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+    ) -> BTreeMap<Control, u8> {
+        let mapped = self.bindings.iter().filter_map(|binding| {
+            binding
+                .belongs_to(port, Some(session))
+                .then_some(binding.control)
+        });
+        let auto = [7, 10].map(|number| Control {
+            kind: Kind::Cc,
+            channel: 0,
+            number,
+        });
+        mapped
+            .chain(auto)
+            .filter_map(|control| {
+                let (track, parameter) = self.route(port, control, session, selected)?;
+                let value = current(session, track, parameter)?;
+                Some((control, Signal { control, value }.feedback_value()))
+            })
+            .collect()
+    }
+
+    pub fn apply(
+        &self,
+        port: &Port,
+        signal: Signal,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+        was_pressed: bool,
+        edits: &mut Edits,
+    ) {
+        let Some((track, parameter)) = self.route(port, signal.control, session, selected) else {
+            return;
+        };
+        let Some(current) = current(session, track, parameter) else {
+            return;
+        };
+        if parameter.is_button() {
+            if signal.pressed() && !was_pressed {
+                let position = edits
+                    .0
+                    .entry((track, parameter))
+                    .or_insert((current, current));
+                position.1 = 1.0 - position.1;
+            }
+        } else if signal.learnable() {
+            edits.0.insert((track, parameter), (current, signal.value));
+        }
+    }
+}
+
+fn current(session: &ProjectSession, track: TrackId, parameter: Parameter) -> Option<f64> {
+    Some(parameter.value(tracks(session).get(session.track_index(track)?)?))
+}
+
+#[derive(Default)]
+pub(super) struct Edits(BTreeMap<(TrackId, Parameter), (f64, f64)>);
+
+impl Edits {
+    pub fn commands(self) -> Vec<Command> {
+        self.0
+            .into_iter()
+            .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
+            .map(|((track, parameter), (_, new))| parameter.command(track, new))
+            .collect()
+    }
+}

@@ -40,6 +40,12 @@ pub struct Sidechain<'a> {
     pub mix: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct AuxInput<'a> {
+    pub main: Option<&'a [Frame]>,
+    pub cue: Option<&'a [Frame]>,
+}
+
 #[derive(Debug, Error)]
 pub enum MixerError {
     #[error("sample rate and maximum block length must be positive")]
@@ -68,6 +74,7 @@ pub struct Mixer {
     silent: Vec<Frame>,
     fade: Option<PanFade>,
     master_law: PanLaw,
+    master_block: Option<(usize, usize)>,
     last_beat: f64,
 }
 
@@ -152,6 +159,8 @@ impl Mixer {
         )?;
         Ok(Self {
             master_law: graph.law,
+            master_block: None,
+
             last_beat: 0.0,
             graph,
             fade: None,
@@ -219,7 +228,28 @@ impl Mixer {
         &mut self,
         start_frame: u64,
         main: &mut [Frame],
-        mut cue: Option<&mut [Frame]>,
+        cue: Option<&mut [Frame]>,
+        source: impl FnMut(usize, u64, &mut [Frame]),
+        effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        observers: (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
+    ) {
+        self.process_inserts_with_aux(start_frame, main, (cue, None), source, effects, observers);
+    }
+
+    /// Keep a Master pan-law transition aligned to a complete device callback.
+    pub fn begin_callback(&mut self, frames: usize) {
+        self.master_block =
+            (frames != 0 && self.master_law != self.graph.law).then_some((0, frames));
+    }
+
+    pub fn process_inserts_with_aux(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
+        (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
         mut source: impl FnMut(usize, u64, &mut [Frame]),
         mut effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
         (mut before, mut after): (
@@ -230,9 +260,15 @@ impl Mixer {
         if let Some(output) = cue.as_ref() {
             assert_eq!(output.len(), main.len());
         }
+        if let Some(aux) = aux {
+            for input in [aux.main, aux.cue].into_iter().flatten() {
+                assert_eq!(input.len(), main.len());
+            }
+        }
         let max_block = self.beats.len();
         let law = self.graph.law;
         let main_len = main.len();
+        let (elapsed, callback_len) = self.master_block.unwrap_or((0, main_len));
         for (block_index, block) in main.chunks_mut(max_block).enumerate() {
             let offset = block_index * max_block;
             let start = start_frame.saturating_add(offset as u64);
@@ -247,8 +283,8 @@ impl Mixer {
             let silent = &self.silent[..block.len()];
             let master_fade = (self.master_law != law).then_some(PanFade {
                 from: self.master_law,
-                elapsed: offset as f64 + 1.0,
-                duration: main_len as f64,
+                elapsed: (elapsed + offset) as f64 + 1.0,
+                duration: callback_len as f64,
             });
             for i in 0..self.graph.stages.len() {
                 let (ready, rest) = self.graph.stages.split_at_mut(i);
@@ -272,6 +308,23 @@ impl Mixer {
                 }
                 for input in inputs {
                     input.add(&ready[input.from].buffer[..block.len()], buffer);
+                }
+                if let Some(aux) = aux {
+                    let add = if i == self.graph.main_input {
+                        aux.main
+                    } else if i == self.graph.cue {
+                        aux.cue
+                    } else {
+                        None
+                    };
+                    if let Some(add) = add {
+                        for (frame, value) in
+                            buffer.iter_mut().zip(&add[offset..offset + block.len()])
+                        {
+                            frame[0] += value[0];
+                            frame[1] += value[1];
+                        }
+                    }
                 }
                 match operation {
                     graph::Operation::Source(_) => {}
@@ -317,7 +370,12 @@ impl Mixer {
             }
         }
         if main_len != 0 {
-            self.master_law = law;
+            if elapsed + main_len >= callback_len {
+                self.master_law = law;
+                self.master_block = None;
+            } else {
+                self.master_block = Some((elapsed + main_len, callback_len));
+            }
             self.last_beat = self.beats[(main_len - 1) % max_block];
         }
     }
@@ -337,6 +395,7 @@ impl Mixer {
         if !checkpoint {
             self.graph.law = law;
             self.master_law = law;
+            self.master_block = None;
             self.fade = None;
         } else if law != self.graph.law {
             let duration = f64::from(self.sample_rate) * 0.010;
@@ -354,6 +413,7 @@ impl Mixer {
     /// effect processors separately.
     pub fn reset(&mut self) {
         self.master_law = self.graph.law;
+        self.master_block = None;
         for stage in &mut self.graph.stages {
             stage.own_delay.reset();
             for input in &mut stage.inputs {

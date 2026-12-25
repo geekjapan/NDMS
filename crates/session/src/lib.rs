@@ -9,6 +9,7 @@ mod device;
 mod edit;
 mod hosted;
 mod identity;
+mod properties;
 mod rack_edit;
 mod recording;
 mod routing;
@@ -20,9 +21,10 @@ pub use command::{
     ExpressionDimension, RecordInput, TrackKind, TrackOutput, WarpMarker,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId};
+pub use properties::Section;
 pub use studio::{CvLinkIdentity, CvOwner};
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -89,6 +91,7 @@ pub struct ProjectSession {
     saved: Arc<ProjectDocument>,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
+    piano_folds: HashMap<TrackId, bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +105,8 @@ struct Snapshot {
 pub struct EditPreview {
     stamp: Stamp,
     snapshot: Snapshot,
+    piano_folds: HashMap<TrackId, bool>,
+    record_history: bool,
 }
 
 impl EditPreview {
@@ -133,6 +138,7 @@ impl ProjectSession {
             },
             undo: VecDeque::new(),
             redo: Vec::new(),
+            piano_folds: HashMap::new(),
         }
     }
 
@@ -266,11 +272,24 @@ impl ProjectSession {
         commands: &[Command],
     ) -> Result<EditPreview, SessionError> {
         self.check_stamp(expected)?;
-        self.build_preview(
+        let mut preview = self.build_preview(
             expected,
             |candidate| candidate.apply_all(commands),
             commands.is_empty(),
-        )
+        )?;
+        preview
+            .piano_folds
+            .extend(commands.iter().filter_map(|command| match command {
+                Command::SetPianoFold { track, on } => Some((*track, *on)),
+                _ => None,
+            }));
+        if !preview.piano_folds.is_empty() {
+            preview.record_history = commands
+                .iter()
+                .any(|command| !matches!(command, Command::SetPianoFold { .. }))
+                && self.changes_beyond_piano_fold(&preview);
+        }
+        Ok(preview)
     }
 
     fn build_preview(
@@ -298,6 +317,8 @@ impl ProjectSession {
         Ok(EditPreview {
             stamp: expected,
             snapshot,
+            piano_folds: HashMap::new(),
+            record_history: true,
         })
     }
 
@@ -409,12 +430,15 @@ impl ProjectSession {
             return Ok(self.stamp);
         }
         let revision = self.next_revision()?;
-        self.undo
-            .push_back(std::mem::replace(&mut self.current, preview.snapshot));
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.pop_front();
+        let previous = std::mem::replace(&mut self.current, preview.snapshot);
+        if preview.record_history {
+            self.undo.push_back(previous);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.pop_front();
+            }
+            self.redo.clear();
         }
-        self.redo.clear();
+        self.piano_folds.extend(preview.piano_folds);
         self.stamp.revision = revision;
         Ok(self.stamp)
     }
@@ -427,7 +451,8 @@ impl ProjectSession {
     pub fn undo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
-        let previous = self.undo.pop_back().ok_or(SessionError::NoUndo)?;
+        let previous = self.restore_piano_folds(self.undo.back().ok_or(SessionError::NoUndo)?)?;
+        self.undo.pop_back();
         self.redo
             .push(std::mem::replace(&mut self.current, previous));
         self.stamp.revision = revision;
@@ -437,11 +462,55 @@ impl ProjectSession {
     pub fn redo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
-        let next = self.redo.pop().ok_or(SessionError::NoRedo)?;
+        let next = self.restore_piano_folds(self.redo.last().ok_or(SessionError::NoRedo)?)?;
+        self.redo.pop();
         self.undo
             .push_back(std::mem::replace(&mut self.current, next));
         self.stamp.revision = revision;
         Ok(self.stamp)
+    }
+
+    fn changes_beyond_piano_fold(&self, preview: &EditPreview) -> bool {
+        if self.current.ids != preview.snapshot.ids {
+            return true;
+        }
+        let mut candidate = preview.document().manifest().clone();
+        for (index, track) in self.current.ids.0.iter().enumerate() {
+            if preview.piano_folds.contains_key(&track.id)
+                && let Some(row) = candidate["tracks"][index].as_object_mut()
+            {
+                if let Some(original) = self.document().manifest()["tracks"][index].get("pianoFold")
+                {
+                    row.insert("pianoFold".into(), original.clone());
+                } else {
+                    row.remove("pianoFold");
+                }
+            }
+        }
+        &candidate != self.document().manifest()
+    }
+
+    fn restore_piano_folds(&self, snapshot: &Snapshot) -> Result<Snapshot, SessionError> {
+        let mut snapshot = snapshot.clone();
+        if self.piano_folds.is_empty() {
+            return Ok(snapshot);
+        }
+        let mut manifest = None;
+        for (index, track) in snapshot.ids.0.iter().enumerate() {
+            if let Some(&on) = self.piano_folds.get(&track.id)
+                && snapshot.document.manifest()["tracks"][index]["pianoFold"]
+                    .as_bool()
+                    .unwrap_or(false)
+                    != on
+            {
+                let value = manifest.get_or_insert_with(|| snapshot.document.manifest().clone());
+                properties::set_piano_fold(&mut value["tracks"][index], on)?;
+            }
+        }
+        if let Some(manifest) = manifest {
+            snapshot.document = Arc::new(snapshot.document.with_manifest(manifest)?);
+        }
+        Ok(snapshot)
     }
 
     fn check_stamp(&self, expected: Stamp) -> Result<(), SessionError> {

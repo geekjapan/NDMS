@@ -7,6 +7,7 @@ license = "AGPL-3.0-only"
 [dependencies]
 eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "x11", "wayland"] }
 ndms-assistant = { path = "../../crates/assistant" }
+ndms-catalog = { path = "../../crates/catalog" }
 ndms-effects = { path = "../../crates/effects" }
 ndms-engine = { path = "../../crates/engine" }
 ndms-export = { path = "../../crates/export" }

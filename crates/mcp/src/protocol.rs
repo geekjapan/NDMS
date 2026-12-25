@@ -14,6 +14,11 @@ const EXPECTED_KEY: &str = "ndms.dev/expectedStamp";
 pub(crate) enum Dispatch {
     Notify,
     Reply(Value),
+    Reference {
+        id: Value,
+        name: &'static str,
+        arguments: Value,
+    },
     Project(Call),
 }
 
@@ -160,10 +165,11 @@ pub(crate) fn dispatch(
                 return Dispatch::Reply(success(id, tool_result(Err(message), None)));
             }
             if tool.access == Access::Reference {
-                return Dispatch::Reply(success(
+                return Dispatch::Reference {
                     id,
-                    tool_result(tools::reference(name, &arguments), None),
-                ));
+                    name: tool.name,
+                    arguments,
+                };
             }
             return Dispatch::Project(Call {
                 id,

@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Controller feedback behavior adapted from Nota DAW Team and contributors.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use eframe::egui::{self, Context, RichText, Ui};
+use ndms_io::{
+    MidiEvent, MidiInput, MidiInputPoll, MidiInventory, MidiOutput, MidiPortInfo,
+    midi_host_delta_frames, midi_host_time,
+};
+use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+
+use super::mapping::{
+    Control, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, track_name,
+};
+use crate::theme::*;
+
+const STORAGE_KEY: &str = "midi-controller-mappings";
+
+#[derive(Default)]
+pub(super) struct Controller {
+    preferences: Preferences,
+    input: Option<MidiInput>,
+    feedback: Option<Feedback>,
+    recent_feedback: SentFeedback,
+    project_stamp: Option<Stamp>,
+    cutoff: u64,
+    was_enabled: bool,
+    pending: Option<LearnTarget>,
+    parameter: Parameter,
+    follow_selection: bool,
+    held: BTreeSet<Control>,
+    received: u64,
+    last: Option<MidiEvent>,
+    error: Option<String>,
+    serial: u8,
+    channel: u8,
+    last_test: Option<(Control, u8, u64)>,
+}
+
+impl Controller {
+    pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut preferences: Preferences = storage
+            .and_then(|storage| eframe::get_value(storage, STORAGE_KEY))
+            .unwrap_or_default();
+        preferences.validate();
+        Self {
+            preferences,
+            ..Self::default()
+        }
+    }
+
+    pub fn save(&self, storage: &mut dyn eframe::Storage) {
+        let mut preferences = self.preferences.clone();
+        preferences.validate();
+        eframe::set_value(storage, STORAGE_KEY, &preferences);
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        devices: &MidiInventory,
+        session: Option<&ProjectSession>,
+        selected: Option<TrackId>,
+    ) {
+        self.sync_project(session);
+        if self.feedback.is_some() && !available(&self.preferences.destination, &devices.outputs) {
+            self.stop_feedback();
+            self.error = Some(
+                "MIDI feedback output unavailable. Refresh devices before reconnecting.".into(),
+            );
+        }
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            if port(ui, "Input", &mut self.preferences.source, &devices.inputs) {
+                self.disconnect();
+                self.error = None;
+            }
+            let available = available(&self.preferences.source, &devices.inputs);
+            if self.input.is_some() {
+                if ui.add(quiet_button("Disconnect input")).clicked() {
+                    self.disconnect();
+                }
+            } else if ui
+                .add_enabled(available, quiet_button("Connect MIDI input"))
+                .clicked()
+                && let Some(port) = &self.preferences.source
+            {
+                match MidiInput::open(port.id) {
+                    Ok(input) => {
+                        self.input = Some(input);
+                        self.cutoff = midi_host_time();
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        });
+        if let Some(last) = self.last {
+            let words = last
+                .words()
+                .iter()
+                .map(|word| format!("{word:08X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            ui.label(digits(
+                format!("{} packets  ·  {}", self.received, words),
+                11.0,
+            ));
+            ui.label(secondary(format!("Host time {}", last.host_time)));
+        } else if self.input.is_some() {
+            ui.label(secondary("Waiting for MIDI input."));
+        }
+        self.mapping_ui(ui, session, selected);
+        ui.horizontal(|ui| {
+            if port(
+                ui,
+                "Output",
+                &mut self.preferences.destination,
+                &devices.outputs,
+            ) {
+                self.stop_feedback();
+                self.error = None;
+            }
+            let available = available(&self.preferences.destination, &devices.outputs);
+            if self.feedback.is_some() {
+                if ui.add(quiet_button("Disable feedback")).clicked() {
+                    self.stop_feedback();
+                }
+            } else if ui
+                .add_enabled(
+                    available && self.input.is_some(),
+                    quiet_button("Enable feedback"),
+                )
+                .clicked()
+                && let Some(port) = &self.preferences.destination
+            {
+                match MidiOutput::open(port.id) {
+                    Ok(output) => {
+                        self.feedback = Some(Feedback {
+                            output,
+                            sent: SentFeedback::default(),
+                        });
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        });
+        if self.feedback.is_some() {
+            ui.label(secondary(
+                "Feedback sends mapped MIDI values to the selected output.",
+            ));
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.channel)
+                    .prefix("Ch ")
+                    .range(1..=16),
+            )
+            .on_hover_text("MIDI channel for the test packet");
+            if ui
+                .add_enabled(
+                    self.pending.is_none()
+                        && available(&self.preferences.destination, &devices.outputs),
+                    quiet_button("Send test CC"),
+                )
+                .on_hover_text("Send MIDI controller 119 to the selected port")
+                .clicked()
+                && let Some(id) = self.preferences.destination.as_ref().map(|port| port.id)
+            {
+                let channel = self.channel.clamp(1, 16);
+                let value = self.serial % 127 + 1;
+                let control = Control {
+                    kind: Kind::Cc,
+                    channel: channel - 1,
+                    number: 119,
+                };
+                let result = MidiOutput::open(id).and_then(|mut output| {
+                    let now = midi_host_time();
+                    output.send(MidiEvent::new(0, &[control.word(value)])?)?;
+                    Ok(now)
+                });
+                match result {
+                    Ok(now) => {
+                        self.last_test = Some((control, value, now));
+                        self.serial = value;
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        });
+        if self.serial != 0 {
+            ui.label(secondary(format!(
+                "Last test sent  ·  CC 119  ·  value {}",
+                self.serial
+            )));
+        }
+        if let Some(error) = &devices.error {
+            ui.label(RichText::new(error).size(12.0).color(DANGER));
+        }
+        if let Some(error) = &self.error {
+            ui.label(RichText::new(error).size(12.0).color(DANGER));
+        }
+    }
+
+    fn mapping_ui(
+        &mut self,
+        ui: &mut Ui,
+        session: Option<&ProjectSession>,
+        selected: Option<TrackId>,
+    ) {
+        ui.label(strong("MIDI Learn", 14.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.preferences.auto_mixer, "Auto-map gain and pan")
+                .on_hover_text("MIDI channel 1 · CC 7 gain and CC 10 pan on the selected track");
+        });
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("midi-learn-parameter")
+                .selected_text(self.parameter.label())
+                .show_ui(ui, |ui| {
+                    for parameter in Parameter::ALL {
+                        ui.selectable_value(&mut self.parameter, parameter, parameter.label());
+                    }
+                });
+            ui.checkbox(&mut self.follow_selection, "Follow track selection");
+            let target = session
+                .zip(selected)
+                .filter(|(session, track)| session.track_index(*track).is_some())
+                .map(|(session, track)| {
+                    if self.follow_selection {
+                        (LearnTarget::Selected(self.parameter), "Selected track")
+                    } else {
+                        (
+                            LearnTarget::Fixed(track, self.parameter),
+                            track_name(session, track).unwrap_or("Unnamed track"),
+                        )
+                    }
+                });
+            if let Some((_, label)) = target {
+                ui.label(secondary(label));
+            }
+            if self.pending.is_some() {
+                if ui.add(quiet_button("Cancel learning")).clicked() {
+                    self.pending = None;
+                }
+                ui.label(secondary("Move a control or press a button."));
+            } else if ui
+                .add_enabled(
+                    self.input.is_some() && target.is_some(),
+                    quiet_button("Learn"),
+                )
+                .clicked()
+                && let Some((target, _)) = target
+            {
+                self.pending = Some(target);
+                self.cutoff = midi_host_time();
+            }
+        });
+        if let Some(source) = &self.preferences.source {
+            let mut remove = None;
+            egui::ScrollArea::vertical()
+                .id_salt("midi-learn-bindings")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for (index, binding) in self.preferences.bindings.iter().enumerate() {
+                        if binding.belongs_to(source, session) {
+                            ui.push_id(index, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let label = binding.label(session);
+                                    ui.label(secondary(format!(
+                                        "{} → {label}",
+                                        binding.control.label()
+                                    )));
+                                    if ui
+                                        .add(quiet_button("Remove"))
+                                        .on_hover_text(format!("Remove mapping to {label}"))
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+            if let Some(index) = remove {
+                self.preferences.bindings.remove(index);
+            }
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.input = None;
+        self.feedback = None;
+        self.recent_feedback = SentFeedback::default();
+        self.pending = None;
+        self.held.clear();
+        self.received = 0;
+        self.last = None;
+    }
+
+    fn stop_feedback(&mut self) {
+        if let Some(feedback) = self.feedback.take() {
+            self.recent_feedback = feedback.sent;
+        }
+    }
+
+    fn sync_project(&mut self, session: Option<&ProjectSession>) {
+        let stamp = session.map(ProjectSession::stamp);
+        if stamp == self.project_stamp {
+            return;
+        }
+        let generation = |stamp: Stamp| stamp.generation;
+        let changed_project = stamp.map(generation) != self.project_stamp.map(generation);
+        if changed_project {
+            self.pending = None;
+            self.cutoff = midi_host_time();
+        }
+        self.project_stamp = stamp;
+        self.preferences.sync(session, changed_project);
+    }
+
+    pub fn poll(
+        &mut self,
+        ctx: &Context,
+        session: Option<&ProjectSession>,
+        selected: Option<TrackId>,
+        enabled: bool,
+    ) -> Vec<Command> {
+        self.sync_project(session);
+        let session = session.filter(|_| enabled);
+        if !enabled {
+            self.pending = None;
+        }
+        if !enabled || !self.was_enabled {
+            self.cutoff = midi_host_time();
+        }
+        self.was_enabled = enabled;
+        let mut edits = Edits::default();
+        for _ in 0..128 {
+            let Some(input) = &mut self.input else { break };
+            match input.poll() {
+                MidiInputPoll::Event(packet) => {
+                    self.last = Some(packet);
+                    self.received = self.received.saturating_add(1);
+                    let Some(signal) = Signal::decode(packet) else {
+                        continue;
+                    };
+                    if self.last_test.is_some_and(|(control, value, sent)| {
+                        signal.control == control
+                            && signal.feedback_value() == value
+                            && in_echo_window(sent, packet.host_time)
+                    }) {
+                        continue;
+                    }
+                    if self
+                        .feedback
+                        .as_ref()
+                        .is_some_and(|feedback| feedback.sent.is_echo(signal, packet.host_time))
+                        || self.recent_feedback.is_echo(signal, packet.host_time)
+                    {
+                        if signal.control.kind == Kind::Note && !signal.pressed() {
+                            self.held.remove(&signal.control);
+                        }
+                        continue;
+                    }
+                    let was_pressed = if signal.pressed() {
+                        !self.held.insert(signal.control)
+                    } else {
+                        self.held.remove(&signal.control)
+                    };
+                    if packet.host_time < self.cutoff {
+                        continue;
+                    }
+                    if let (Some(session), Some(port)) = (session, &self.preferences.source) {
+                        if signal.learnable()
+                            && let Some(target) = self.pending.take()
+                        {
+                            self.preferences
+                                .bind(port.clone(), signal.control, target, session);
+                        } else {
+                            self.preferences.apply(
+                                port,
+                                signal,
+                                session,
+                                selected,
+                                was_pressed,
+                                &mut edits,
+                            );
+                        }
+                    }
+                }
+                MidiInputPoll::Empty => break,
+                MidiInputPoll::Disconnected => {
+                    self.disconnect();
+                    self.error = Some(
+                        "MIDI input disconnected. Refresh devices before reconnecting.".into(),
+                    );
+                    break;
+                }
+                MidiInputPoll::Overrun => {
+                    self.last = None;
+                    self.pending = None;
+                    self.error = Some("MIDI input fell behind. Some packets were dropped.".into());
+                    break;
+                }
+            }
+        }
+        let commands = edits.commands();
+        if commands.is_empty()
+            && enabled
+            && let (Some(feedback), Some(source)) = (&mut self.feedback, &self.preferences.source)
+        {
+            let values = session.map_or_else(BTreeMap::new, |session| {
+                self.preferences.feedback(source, session, selected)
+            });
+            if let Err(error) = feedback
+                .sent
+                .send(values, |packet| feedback.output.send(packet))
+            {
+                self.stop_feedback();
+                self.error = Some(format!("MIDI feedback stopped: {error}"));
+            }
+        }
+        if self.input.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+        commands
+    }
+}
+
+struct Feedback {
+    output: MidiOutput,
+    sent: SentFeedback,
+}
+
+#[derive(Default)]
+struct SentFeedback(BTreeMap<Control, (u8, u64)>);
+
+fn in_echo_window(sent: u64, received: u64) -> bool {
+    received >= sent && midi_host_delta_frames(sent, received, 1_000).is_ok_and(|ms| ms <= 100)
+}
+
+impl SentFeedback {
+    fn is_echo(&self, signal: Signal, received: u64) -> bool {
+        self.0.get(&signal.control).is_some_and(|(value, sent)| {
+            *value == signal.feedback_value() && in_echo_window(*sent, received)
+        })
+    }
+
+    fn send(
+        &mut self,
+        mut values: BTreeMap<Control, u8>,
+        mut send: impl FnMut(MidiEvent) -> Result<(), ndms_io::IoError>,
+    ) -> Result<(), ndms_io::IoError> {
+        for (control, (value, _)) in &self.0 {
+            if control.kind == Kind::Note && *value != 0 {
+                values.entry(*control).or_insert(0);
+            }
+        }
+        for (control, &value) in &values {
+            if self.0.get(control).is_some_and(|(old, _)| value == *old) {
+                continue;
+            }
+            let now = midi_host_time();
+            send(MidiEvent::new(0, &[control.word(value)])?)?;
+            self.0.insert(*control, (value, now));
+        }
+        let now = midi_host_time();
+        self.0.retain(|control, (_, sent)| {
+            values.contains_key(control) || in_echo_window(*sent, now)
+        });
+        Ok(())
+    }
+}
+
+fn available(selected: &Option<Port>, devices: &[MidiPortInfo]) -> bool {
+    devices.iter().any(|port| {
+        selected
+            .as_ref()
+            .is_some_and(|selected| selected.id == port.id && selected.name == port.name)
+    })
+}
+
+fn port(ui: &mut Ui, label: &str, selection: &mut Option<Port>, devices: &[MidiPortInfo]) -> bool {
+    ui.label(secondary(label));
+    let prior = selection.clone();
+    let name = match selection.as_ref() {
+        Some(port) if available(selection, devices) => port.name.clone(),
+        Some(port) => format!("{} (unavailable)", port.name),
+        None => "Select port".into(),
+    };
+    egui::ComboBox::from_id_salt(("midi-port", label))
+        .selected_text(name)
+        .width(174.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selection, None, "No port");
+            for port in devices {
+                ui.selectable_value(selection, Some(Port::from(port)), &port.name);
+            }
+        });
+    *selection != prior
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Storage(BTreeMap<String, String>);
+
+    impl eframe::Storage for Storage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    fn source() -> Port {
+        Port {
+            id: 1,
+            name: "Synthetic controller".into(),
+        }
+    }
+
+    fn session(path: &std::path::Path, name: &str) -> ProjectSession {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+            path.join("project.json"),
+            serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [{ "type": 0, "name": name }],
+                "transport": {"bpm": 120},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        ProjectSession::new(ndms_project::ProjectDocument::open(path).unwrap())
+    }
+
+    fn decode(words: &[u32]) -> Signal {
+        Signal::decode(MidiEvent::new(1, words).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_packet_encodes_the_selected_channel_and_cc() {
+        let test = |channel| Control {
+            kind: Kind::Cc,
+            channel,
+            number: 119,
+        };
+        assert_eq!(test(0).word(1), 0x20B0_7701);
+        assert_eq!(test(15).word(127), 0x20BF_777F);
+    }
+
+    #[test]
+    fn learned_control_takes_priority_over_automatic_mixer_assignment() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = session(temp.path(), "Audio");
+        let track = session.track_id(0).unwrap();
+        let control = decode(&[0x20B0_077F]);
+        let mut preferences = Preferences {
+            auto_mixer: true,
+            ..Preferences::default()
+        };
+        let port = source();
+        let mut edits = Edits::default();
+        preferences.apply(&port, control, &session, Some(track), false, &mut edits);
+        assert_eq!(edits.commands(), [Command::SetVolume { track, value: 1.5 }]);
+
+        preferences.bind(
+            port.clone(),
+            control.control,
+            LearnTarget::Selected(Parameter::Pan),
+            &session,
+        );
+        let mut edits = Edits::default();
+        preferences.apply(&port, control, &session, Some(track), false, &mut edits);
+        let commands = edits.commands();
+        assert_eq!(commands, [Command::SetPan { track, value: 1.0 }]);
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            preferences.feedback(&port, &session, Some(track)),
+            BTreeMap::from([(control.control, 127)]),
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            preferences.feedback(&port, &session, Some(track))[&control.control],
+            64
+        );
+    }
+
+    #[test]
+    fn note_release_and_repeat_do_not_toggle_the_mapped_button() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = session(temp.path(), "Audio");
+        let track = session.track_id(0).unwrap();
+        let press = decode(&[0x4090_3400, 0xFFFF_0000]);
+        let release = decode(&[0x2090_3400]);
+        assert!(press.pressed());
+        assert!(!release.learnable());
+        assert_eq!(press.control, release.control);
+        assert_eq!(decode(&[0x40B0_0700, 0x8000_0000]).feedback_value(), 64);
+        assert!(Signal::decode(MidiEvent::new(1, &[0x20B0_0780]).unwrap()).is_none());
+        assert!(Signal::decode(MidiEvent::new(1, &[0x20B0_787F]).unwrap()).is_none());
+        let port = source();
+        let mut preferences = Preferences::default();
+        preferences.bind(
+            port.clone(),
+            press.control,
+            LearnTarget::Fixed(track, Parameter::Mute),
+            &session,
+        );
+
+        let mut edits = Edits::default();
+        preferences.apply(&port, press, &session, None, false, &mut edits);
+        preferences.apply(&port, press, &session, None, true, &mut edits);
+        preferences.apply(&port, release, &session, None, true, &mut edits);
+        assert_eq!(edits.commands(), [Command::SetMute { track, value: true }]);
+    }
+
+    #[test]
+    fn fixed_bindings_reopen_with_new_track_ids_and_skip_missing_tracks() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("one.nota");
+        let original = session(&path, "Audio");
+        let old_track = original.track_id(0).unwrap();
+        let signal = decode(&[0x20B2_097F]);
+        let port = source();
+        let mut controller = Controller::default();
+        controller.preferences.source = Some(port.clone());
+        controller.preferences.bind(
+            port.clone(),
+            signal.control,
+            LearnTarget::Fixed(old_track, Parameter::Gain),
+            &original,
+        );
+        let mut storage = Storage::default();
+        controller.save(&mut storage);
+
+        let mut reopened = session(&path, "Audio");
+        let new_track = reopened.track_id(0).unwrap();
+        assert_ne!(old_track, new_track);
+        let mut loaded = Controller::load(Some(&storage));
+        assert!(loaded.input.is_none() && loaded.feedback.is_none());
+        let commands = |controller: &mut Controller, session: &ProjectSession| {
+            controller.sync_project(Some(session));
+            let mut edits = Edits::default();
+            controller
+                .preferences
+                .apply(&port, signal, session, None, false, &mut edits);
+            edits.commands()
+        };
+        assert!(
+            commands(
+                &mut loaded,
+                &session(&temp.path().join("two.nota"), "Audio")
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            commands(&mut loaded, &reopened),
+            [Command::SetVolume {
+                track: new_track,
+                value: 1.5
+            }]
+        );
+        reopened
+            .apply(
+                reopened.stamp(),
+                &[Command::DeleteTrack { track: new_track }],
+            )
+            .unwrap();
+        assert!(commands(&mut loaded, &reopened).is_empty());
+        reopened.undo(reopened.stamp()).unwrap();
+        assert_eq!(
+            commands(&mut loaded, &reopened),
+            [Command::SetVolume {
+                track: new_track,
+                value: 1.5
+            }]
+        );
+        assert!(commands(&mut loaded, &session(&path, "Different track")).is_empty());
+
+        storage.0.insert(STORAGE_KEY.into(), "invalid RON".into());
+        assert!(
+            Controller::load(Some(&storage))
+                .preferences
+                .bindings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn feedback_retries_failed_values_sends_changes_once_and_clears_removed_leds() {
+        let note = decode(&[0x2091_347F]).control;
+        let desired = || BTreeMap::from([(note, 127)]);
+        let mut sent = SentFeedback::default();
+        assert!(
+            sent.send(desired(), |_| Err(ndms_io::IoError::InvalidMidiEvent))
+                .is_err()
+        );
+        assert!(sent.0.is_empty());
+        let mut packets = Vec::new();
+        let mut record = |packet: MidiEvent| {
+            packets.push(packet);
+            Ok(())
+        };
+        sent.send(desired(), &mut record).unwrap();
+        sent.send(desired(), &mut record).unwrap();
+        let signal = decode(&[0x2091_347F]);
+        assert!(sent.is_echo(signal, sent.0[&note].1));
+        assert!(!sent.is_echo(signal, sent.0[&note].1 - 1));
+        sent.send(BTreeMap::new(), &mut record).unwrap();
+        sent.send(BTreeMap::new(), &mut record).unwrap();
+        assert_eq!(
+            packets
+                .iter()
+                .map(|packet| packet.words()[0])
+                .collect::<Vec<_>>(),
+            [0x2091_347F, 0x2091_3400],
+        );
+    }
+}

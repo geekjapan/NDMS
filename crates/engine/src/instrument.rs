@@ -21,10 +21,10 @@ enum Schedule {
     Session,
 }
 
-struct ClockPoint {
-    offset: usize,
-    beat: f64,
-    bpm: f64,
+pub(crate) struct ClockPoint {
+    pub offset: usize,
+    pub beat: f64,
+    pub bpm: f64,
 }
 
 pub(crate) struct PlayedInstrument {
@@ -143,6 +143,20 @@ impl MidiRender {
         })
     }
 
+    pub(crate) fn start_session_only(&mut self, frame: u64) {
+        self.player.sync_session_only(frame);
+        self.mode = Schedule::Session;
+        self.dispatched_stops = false;
+    }
+
+    pub(crate) fn clocks(&self) -> &[ClockPoint] {
+        if self.uses_player() {
+            &self.clocks
+        } else {
+            &[]
+        }
+    }
+
     pub fn uses_player(&self) -> bool {
         self.mode != Schedule::Indexed
     }
@@ -249,6 +263,23 @@ impl MidiRender {
         self.player
             .active_slot(&self.timeline, track)
             .map(|(scene, _)| scene)
+    }
+
+    pub(crate) fn active_slot_position(&self, track: usize) -> Option<f64> {
+        if self.dispatched_stops {
+            return None;
+        }
+        self.player.active_slot_position(&self.timeline, track)
+    }
+
+    pub(crate) fn return_track_to_arrangement(
+        &mut self,
+        track: usize,
+        report_change: bool,
+    ) -> Result<Option<usize>, SceneError> {
+        self.player
+            .return_track_to_arrangement(&self.timeline, track, report_change)
+            .map_err(scene_error)
     }
 
     pub fn schedule(

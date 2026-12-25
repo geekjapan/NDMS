@@ -20,6 +20,7 @@ pub(crate) struct Graph {
     pub automated: bool,
     pub law: PanLaw,
     pub main: usize,
+    pub main_input: usize,
     pub cue: usize,
     tracks: Vec<usize>,
 }
@@ -512,8 +513,9 @@ impl Graph {
             });
         }
         let main = taps[master_index].post;
+        let main_input = taps[master_index].dry;
         let tracks = taps.iter().map(|tap| tap.post).collect();
-        builder.finish(main, cue, tracks, automated, law)
+        builder.finish((main, main_input), cue, tracks, automated, law)
     }
 
     pub fn track_latency(&self, track: usize) -> Option<usize> {
@@ -566,7 +568,7 @@ impl Builder {
 
     fn finish(
         self,
-        main: usize,
+        (main, main_input): (usize, usize),
         cue: usize,
         tracks: Vec<usize>,
         automated: bool,
@@ -589,6 +591,7 @@ impl Builder {
         let mut graph = Graph {
             stages: Vec::<Stage>::with_capacity(order.len()),
             main: positions[main],
+            main_input: positions[main_input],
             cue: positions[cue],
             tracks: tracks.iter().map(|&i| positions[i]).collect(),
             automated,

@@ -1,0 +1,3 @@
+# Preserve the three upstream headers byte for byte, including whitespace.
+signalsmith-linear/*.h -text whitespace=-blank-at-eol linguist-vendored
+signalsmith-stretch/*.h -text whitespace=-blank-at-eol linguist-vendored

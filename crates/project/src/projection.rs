@@ -27,7 +27,8 @@ struct Transport {
     bpm: f64,
     #[serde(rename = "loopOn")]
     _loop_on: Option<bool>,
-    metronome_on: Option<bool>,
+    #[serde(rename = "metronomeOn")]
+    _metronome_on: Option<bool>,
     #[serde(rename = "masterVolume")]
     _master_volume: f64,
     #[serde(rename = "timeSigNumerator")]
@@ -262,9 +263,6 @@ pub(crate) fn inspect(document: &ProjectDocument) -> Result<Vec<String>, Project
         "master.",
         &["modulators", "cvLinks", "nestedSidechains"],
     );
-    if manifest.transport.metronome_on == Some(true) {
-        report.unsupported("transport.metronomeOn", "metronome");
-    }
     report.devices("master.devices", &manifest.master.devices, 30);
     for (index, track) in manifest.tracks.iter().enumerate() {
         report.track(track, &value["tracks"][index], &format!("tracks[{index}]"));

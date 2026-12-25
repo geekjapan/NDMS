@@ -136,6 +136,7 @@ impl Language {
             "Paste linked at playhead" => "再生位置にリンクして貼り付ける",
             "Rename track…" => "トラック名を変更…",
             "Sample browser" => "素材ブラウザー",
+            "Downloads…" => "ダウンロード…",
             "Assistant…" => "アシスタント…",
             "Scripts…" => "スクリプト…",
             "Devices" => "デバイス",

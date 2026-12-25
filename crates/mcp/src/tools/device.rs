@@ -143,6 +143,10 @@ pub(super) fn name_for(kind: DeviceKind, code: i32) -> Option<&'static str> {
     }
 }
 
+fn is_supported_audio_insert(kind: u32) -> bool {
+    kind == 5 || ndms_effects::builtin_is_supported(kind)
+}
+
 fn builtin_kind(value: &Value, kind: DeviceKind) -> Option<i32> {
     let field = if kind == DeviceKind::Audio {
         "builtinKind"
@@ -545,7 +549,7 @@ pub(super) fn query(
             definitions(&AUDIO_NAMES)
                 .into_iter()
                 .enumerate()
-                .filter(|(kind, _)| ndms_effects::builtin_is_supported(*kind as u32))
+                .filter(|(kind, _)| is_supported_audio_insert(*kind as u32))
                 .map(|(_, definition)| definition)
                 .collect::<Vec<_>>()
         )),
@@ -759,8 +763,7 @@ pub(super) fn edit(
                 .ok_or("Invalid built-in kind")?;
             let kind = match name {
                 "add_device"
-                    if u32::try_from(builtin_kind)
-                        .is_ok_and(ndms_effects::builtin_is_supported) =>
+                    if u32::try_from(builtin_kind).is_ok_and(is_supported_audio_insert) =>
                 {
                     DeviceKind::Audio
                 }

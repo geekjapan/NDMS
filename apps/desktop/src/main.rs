@@ -4,13 +4,13 @@ mod arrangement;
 mod browser;
 mod connections;
 mod devices_editor;
+mod downloads;
 mod editor;
 mod files;
 #[cfg(target_os = "macos")]
 mod mac_quit;
 #[cfg(target_os = "macos")]
 mod mcp_scripts;
-#[cfg(target_os = "macos")]
 mod midi_monitor;
 mod mixer;
 mod playback;
@@ -290,6 +290,7 @@ struct Desktop {
     workspace: Option<Workspace>,
     playback: Playback,
     devices: Devices,
+    midi_monitor: midi_monitor::Monitor,
     recovery: Option<RecoverySession>,
     recovery_offer: Option<RecoveryInfo>,
     autosave_at: Option<Instant>,
@@ -307,6 +308,8 @@ struct Desktop {
     assistant_visible: bool,
     browser: browser::BrowserState,
     browser_visible: bool,
+    downloads: downloads::Downloads,
+    downloads_visible: bool,
     editor_visible: bool,
     view: View,
     studio: studio::StudioState,
@@ -348,6 +351,7 @@ impl Desktop {
             state_root.or_else(|| eframe::storage_dir(APP_ID)),
         );
         app.settings.current = settings::Preferences::load(creation.storage);
+        app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
         theme::apply(&creation.egui_ctx, app.settings.current.classic);
         #[cfg(target_os = "macos")]
         let app = Self {
@@ -369,6 +373,7 @@ impl Desktop {
             workspace: None,
             playback: Playback::default(),
             devices: Devices::default(),
+            midi_monitor: midi_monitor::Monitor::default(),
             recovery: None,
             recovery_offer: None,
             autosave_at: None,
@@ -386,6 +391,8 @@ impl Desktop {
             assistant_visible: false,
             browser: browser::BrowserState::default(),
             browser_visible: false,
+            downloads: downloads::Downloads::new(state_root.as_deref()),
+            downloads_visible: false,
             editor_visible: false,
             view: View::Arrangement,
             studio: studio::StudioState::default(),
@@ -1510,6 +1517,20 @@ impl eframe::App for Desktop {
         for action in actions {
             self.dispatch(action, ctx);
         }
+        let workspace = self.workspace.as_ref();
+        let controls = self.midi_monitor.poll(
+            ctx,
+            workspace.map(|ws| &ws.session),
+            workspace.and_then(Workspace::selected_track),
+            !self.exit_approved
+                && self.modal.is_none()
+                && !self.settings.is_open()
+                && !self.recording.busy()
+                && self.after_export.is_none(),
+        );
+        if !controls.is_empty() {
+            self.dispatch(Action::Commands(controls), ctx);
+        }
         if !self.browser_visible || self.recording.busy() {
             self.browser.stop_audition();
         }
@@ -1535,6 +1556,7 @@ impl eframe::App for Desktop {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "recent", &self.recent);
         eframe::set_value(storage, "preferences", &self.settings.current);
+        self.midi_monitor.save(storage);
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {

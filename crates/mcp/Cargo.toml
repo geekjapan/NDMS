@@ -10,6 +10,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ndms-assistant = { path = "../assistant" }
+ndms-custom = { path = "../custom" }
 ndms-effects = { path = "../effects" }
 ndms-instruments = { path = "../instruments" }
 ndms-midi-effects = { path = "../midi-effects" }

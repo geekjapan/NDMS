@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ClipId, ClipSnapshot, CvLinkIdentity, CvOwner, DeviceId, NoteId, TrackId};
+use crate::{ClipId, ClipSnapshot, CvLinkIdentity, CvOwner, DeviceId, NoteId, Section, TrackId};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +135,9 @@ pub enum AutomationTarget {
     Send { track: TrackId, bus: u8 },
     Device { device: DeviceId, param: usize },
     MasterVolume,
+    MasterPan,
+    MasterDevice { index: usize, param: usize },
+    MidiController { track: TrackId, controller: u16 },
     Tempo,
 }
 
@@ -159,6 +162,39 @@ pub enum Command {
     },
     SetTempo {
         bpm: f64,
+    },
+    SetTimeSignature {
+        numerator: u8,
+        denominator: u8,
+    },
+    SetLoop {
+        enabled: bool,
+        start_beat: f64,
+        end_beat: f64,
+    },
+    SetMetronome {
+        enabled: bool,
+    },
+    SetMasterVolume {
+        volume: f64,
+    },
+    SetMasterPan {
+        pan: f64,
+    },
+    SetSections {
+        sections: Vec<Section>,
+    },
+    SetTrackColor {
+        track: TrackId,
+        color_index: i32,
+    },
+    SetPianoFold {
+        track: TrackId,
+        on: bool,
+    },
+    SetGroupLink {
+        track: TrackId,
+        on: bool,
     },
     RenameTrack {
         track: TrackId,
@@ -373,6 +409,13 @@ pub enum Command {
         target: AutomationTarget,
         beat: f64,
         point: Option<AutomationPoint>,
+    },
+    AddAutomationLane {
+        target: AutomationTarget,
+    },
+    RemoveAutomationLane {
+        track: Option<TrackId>,
+        index: usize,
     },
     SetControllerPoint {
         clip: ClipId,

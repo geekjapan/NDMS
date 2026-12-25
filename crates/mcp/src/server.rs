@@ -22,6 +22,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::protocol::{self, Call, Target};
+use crate::tools;
 use crate::user_tool::{Publications, SharedPublications};
 use crate::{Toolsets, TransportCommand, TransportView, UserTool, UserToolInvocation};
 
@@ -357,6 +358,11 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
     let outcome = match dispatch {
         protocol::Dispatch::Notify => return empty(StatusCode::ACCEPTED),
         protocol::Dispatch::Reply(value) => value,
+        protocol::Dispatch::Reference {
+            id,
+            name,
+            arguments,
+        } => protocol::tool_response(id, tools::reference(name, &arguments), None),
         protocol::Dispatch::Project(call) => queue_call(state, call, observed).await,
     };
     let payload = outcome.to_string();

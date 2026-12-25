@@ -642,6 +642,24 @@ fn rack_address_changes_only_the_selected_child_and_undoes() {
             None,
         ));
         assert_eq!(copied["chains"].as_array().unwrap().len(), 3);
+        let kinds = result(&client.tool("list_device_kinds", json!({}), None));
+        assert!(
+            kinds
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|kind| kind["kind"] == 5 && kind["name"] == "Effect Rack")
+        );
+        assert_eq!(
+            result(&client.tool("add_device", json!({"trackId":track,"kind":5}), None)),
+            1
+        );
+        let new_rack = result(&client.tool(
+            "get_effect_rack",
+            json!({"trackId":track,"deviceIndex":1}),
+            None,
+        ));
+        assert_eq!(new_rack["chains"], json!([]));
     });
 }
 
@@ -894,5 +912,180 @@ fn bundled_session_notes_and_ungroup_preserve_child_identity() {
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         let tracks = result(&client.tool("get_overview", json!({}), None))["tracks"].clone();
         assert_eq!(tracks[2]["groupId"], json!(inner));
+    });
+}
+
+#[test]
+fn project_setup_and_automation_use_the_session_history() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::CreateTrack {
+                    kind: TrackKind::Group,
+                    name: "Group".into(),
+                },
+                Command::CreateTrack {
+                    kind: TrackKind::Instrument,
+                    name: "MIDI".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let group = session.track_id(0).unwrap();
+    let track = session.track_id(1).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let sections = result(&client.tool(
+            "set_sections",
+            json!({"sections":[
+                {"startBeat":12,"lengthBeats":4,"name":" Chorus "},
+                {"startBeat":0,"lengthBeats":8,"name":"old label","automatic":true},
+            ]}),
+            None,
+        ));
+        assert_eq!(sections[0]["name"], "Section 1");
+        assert_eq!(sections[1]["name"], " Chorus ");
+        let invalid = client.tool(
+            "set_sections",
+            json!({"sections":[
+                {"startBeat":0,"lengthBeats":16,"name":"Verse"},
+                {"startBeat":16,"lengthBeats":-1,"name":"Invalid"},
+            ]}),
+            None,
+        );
+        assert_eq!(invalid["result"]["isError"], true);
+        assert_eq!(
+            result(&client.tool("list_sections", json!({}), None)),
+            sections
+        );
+        result(&client.tool(
+            "set_time_signature",
+            json!({"numerator":7,"denominator":8}),
+            None,
+        ));
+        result(&client.tool(
+            "set_loop",
+            json!({"enabled":true,"startBeat":1,"endBeat":8}),
+            None,
+        ));
+        result(&client.tool("set_metronome", json!({"enabled":true}), None));
+        let transport = result(&client.tool("get_transport", json!({}), None));
+        assert_eq!(transport["loopEnabled"], true);
+        assert_eq!(transport["loopStart"], 1.0);
+        assert_eq!(transport["loopEnd"], 8.0);
+        result(&client.tool("set_master_volume", json!({"volume":0.75}), None));
+        result(&client.tool("set_master_pan", json!({"pan":0.25}), None));
+        result(&client.tool(
+            "set_track_color",
+            json!({"trackId":track,"colorIndex":3}),
+            None,
+        ));
+        let overview = result(&client.tool("get_overview", json!({}), None));
+        assert_eq!(overview["tracks"][1]["colorIndex"], 3);
+        assert_eq!(
+            result(&client.tool("set_group_link", json!({"trackId":group,"on":true}), None)),
+            true
+        );
+        assert_eq!(
+            result(&client.tool("get_group_link", json!({"trackId":group}), None)),
+            true
+        );
+        result(&client.tool("set_track_arm", json!({"trackId":track,"armed":true}), None));
+
+        let add = json!({"trackId":track,"target":"midi_cc","ctl":"Expression"});
+        let added = client.tool("add_automation_lane", add.clone(), None);
+        assert_eq!(result(&added), 0);
+        let repeated = client.tool("add_automation_lane", add, None);
+        assert_eq!(result(&repeated), 0);
+        assert_eq!(recent(&added), recent(&repeated));
+        result(&client.tool(
+            "set_automation_points",
+            json!({"trackId":track,"laneIndex":0,"points":[
+                {"beat":0,"value":0.25,"curve":0},{"beat":2,"value":1,"curve":0}
+            ]}),
+            None,
+        ));
+        let lanes = result(&client.tool("list_automation", json!({"trackId":track}), None));
+        assert_eq!(lanes[0]["controller"], "Expression");
+        assert_eq!(lanes[0]["pointCount"], 2);
+        result(&client.tool(
+            "remove_automation_lane",
+            json!({"trackId":track,"laneIndex":0}),
+            None,
+        ));
+        assert_eq!(
+            result(&client.tool("list_automation", json!({"trackId":track}), None)),
+            json!([])
+        );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(
+            result(&client.tool("list_automation", json!({"trackId":track}), None)),
+            lanes
+        );
+    });
+    let manifest = session.document().manifest();
+    assert_eq!(manifest["transport"]["metronomeOn"], true);
+    assert_eq!(manifest["transport"]["timeSigNumerator"], 7);
+    assert_eq!(manifest["transport"]["timeSigDenominator"], 8);
+    assert_eq!(manifest["transport"]["masterVolume"], 0.75);
+    assert_eq!(manifest["master"]["pan"], 0.25);
+    assert_eq!(manifest["tracks"][1]["armed"], true);
+}
+
+#[test]
+fn dsp_tools_inspect_bounded_source_without_editing_or_executing() {
+    let server = McpServer::start_with_toolsets(0, Toolsets::parse("scripting").unwrap()).unwrap();
+    let client = Client(server.local_addr());
+    let entries = result(&client.tool("list_dsp_library", json!({}), None));
+    assert!(
+        entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "lowpass" && entry["family"] == "filters")
+    );
+    let ok=result(&client.tool("check_dsp",json!({"source":r#"export default device({kind:"audio",name:"Pass",process(l,r) { return [l,r]; }});"#}),None));
+    assert_eq!(ok, json!([]));
+    let bad=result(&client.tool("check_dsp",json!({"source":r#"export default device({kind:"audio",name:"Invalid",process(l,r) { return eval(l); }});"#}),None));
+    assert_eq!(bad.as_array().unwrap().len(), 1);
+    assert!(bad[0].as_str().unwrap().starts_with("line "));
+}
+
+#[test]
+fn piano_fold_survives_the_next_arrangement_undo() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Untitled".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        result(&client.tool(
+            "rename_track",
+            json!({"trackId":track,"name":"Renamed"}),
+            None,
+        ));
+        result(&client.tool("set_piano_fold", json!({"trackId":track,"on":true}), None));
+        assert_eq!(
+            result(&client.tool("get_piano_fold", json!({"trackId":track}), None)),
+            true
+        );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(
+            result(&client.tool("get_overview", json!({}), None))["tracks"][0]["name"],
+            "Untitled"
+        );
+        assert_eq!(
+            result(&client.tool("get_piano_fold", json!({"trackId":track}), None)),
+            true
+        );
     });
 }

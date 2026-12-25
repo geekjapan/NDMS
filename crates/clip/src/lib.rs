@@ -133,6 +133,9 @@ impl Clip {
         } else {
             None
         };
+        let start_beat = retained
+            .as_ref()
+            .map_or(start_beat, |timing| tempo.beat_at(timing.seconds.start));
         let start = retained
             .as_ref()
             .map_or_else(|| tempo.seconds_at(start_beat), |t| t.seconds.start)

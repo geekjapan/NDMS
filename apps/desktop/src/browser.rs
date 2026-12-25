@@ -72,6 +72,7 @@ pub(crate) struct BrowserState {
     state_root: Option<PathBuf>,
     ephemeral: Option<tempfile::TempDir>,
     preferences: Preferences,
+    pack_roots: Vec<PathBuf>,
     settings_error: Option<String>,
     dirty: bool,
     library: Vec<Entry>,
@@ -104,6 +105,41 @@ impl BrowserState {
 
     pub(crate) fn request_import(&mut self) {
         self.requests.push(Request::ChooseFile);
+    }
+
+    pub(crate) fn set_pack_roots(&mut self, ctx: &Context, mut roots: Vec<PathBuf>) {
+        roots.sort();
+        roots.dedup();
+        if self.pack_roots == roots {
+            return;
+        }
+        self.pack_roots = roots;
+        self.prune_folders();
+        if !self
+            .requests
+            .iter()
+            .any(|request| matches!(request, Request::Refresh))
+        {
+            for root in self.pack_roots.clone() {
+                self.scan_folder(ctx, root);
+            }
+        }
+    }
+
+    fn roots(&self) -> impl Iterator<Item = &PathBuf> {
+        self.preferences.roots.iter().chain(&self.pack_roots)
+    }
+
+    fn prune_folders(&mut self) {
+        let roots = self.roots().cloned().collect::<Vec<_>>();
+        self.scans.retain(|(path, _)| roots.contains(path));
+        let approved = |path: &Path| roots.iter().any(|root| path.starts_with(root));
+        self.library.retain(|entry| approved(&entry.path));
+        if self.selected.as_deref().is_some_and(|path| !approved(path)) {
+            self.selected = None;
+            self.preview = None;
+            self.stop_audition();
+        }
     }
 
     pub(crate) fn request_insert(
@@ -286,7 +322,7 @@ impl BrowserState {
         let height =
             (ui.available_height() - if self.selected.is_some() { 172.0 } else { 12.0 }).max(70.0);
         if entries.is_empty() {
-            ui.label(theme::secondary(if self.preferences.roots.is_empty() {
+            ui.label(theme::secondary(if self.roots().next().is_none() {
                 "Add a local folder to browse audio."
             } else {
                 "No matching audio files."
@@ -472,10 +508,7 @@ impl BrowserState {
                 self.requests.push(Request::ChooseFolder);
             }
             if ui
-                .add_enabled(
-                    !self.preferences.roots.is_empty(),
-                    theme::quiet_button("Rescan"),
-                )
+                .add_enabled(self.roots().next().is_some(), theme::quiet_button("Rescan"))
                 .clicked()
             {
                 self.requests.push(Request::Refresh);
@@ -495,6 +528,12 @@ impl BrowserState {
                                 .on_hover_text(root.display().to_string());
                         });
                     });
+                }
+                for root in &self.pack_roots {
+                    ui.label(theme::secondary(format!(
+                        "Installed pack · {}",
+                        root.file_name().unwrap_or_default().to_string_lossy()
+                    )));
                 }
             });
         ui.separator();
@@ -609,28 +648,14 @@ impl BrowserState {
                     Ok(())
                 }
                 Request::Refresh => {
-                    for root in self.preferences.roots.clone() {
+                    for root in self.roots().cloned().collect::<Vec<_>>() {
                         self.scan_folder(ctx, root);
                     }
                     Ok(())
                 }
                 Request::RemoveFolder(root) => {
                     self.preferences.roots.retain(|path| path != &root);
-                    self.scans.retain(|(path, _)| path != &root);
-                    self.library.retain(|entry| {
-                        self.preferences
-                            .roots
-                            .iter()
-                            .any(|approved| entry.path.starts_with(approved))
-                    });
-                    if self
-                        .selected
-                        .as_ref()
-                        .is_some_and(|path| !self.library.iter().any(|entry| &entry.path == path))
-                    {
-                        self.selected = None;
-                        self.preview = None;
-                    }
+                    self.prune_folders();
                     self.dirty = true;
                     Ok(())
                 }
@@ -810,13 +835,7 @@ impl BrowserState {
         if from_library {
             let canonical = fs::canonicalize(&source)
                 .map_err(|error| format!("Could not read the selected sample: {error}"))?;
-            if canonical != source
-                || !self
-                    .preferences
-                    .roots
-                    .iter()
-                    .any(|root| source.starts_with(root))
-            {
+            if canonical != source || !self.roots().any(|root| source.starts_with(root)) {
                 return Err("The sample is outside its approved folder.".into());
             }
         }
@@ -912,6 +931,45 @@ mod tests {
     use ndms_project::ProjectDocument;
     use ndms_session::{Command, TrackKind};
     use std::time::Instant;
+
+    #[test]
+    fn installed_packs_are_scanned_and_withdrawn_without_becoming_user_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("素材.wav");
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]],
+        }
+        .write_wav(&source)
+        .unwrap();
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let mut browser = BrowserState::default();
+        browser.set_pack_roots(&ctx, vec![root.clone(), root.clone()]);
+        assert_eq!(browser.scans.len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !browser.scans.is_empty() {
+            browser.pump(&ctx, &mut session, None, 0.0).unwrap();
+            assert!(Instant::now() < deadline, "sample pack scan timed out");
+            std::thread::yield_now();
+        }
+        assert_eq!(browser.library[0].path, source);
+        assert!(browser.preferences.roots.is_empty());
+        browser.selected = Some(source.clone());
+        browser.set_pack_roots(&ctx, vec![]);
+        assert!(browser.library.is_empty());
+        assert!(browser.selected.is_none());
+        assert!(
+            browser
+                .prepare(&ctx, &session, source, true, Intent::Waveform)
+                .is_err()
+        );
+        browser.approve_folder(&ctx, &root).unwrap();
+        browser.set_pack_roots(&ctx, vec![root.clone()]);
+        browser.set_pack_roots(&ctx, vec![]);
+        assert_eq!(browser.preferences.roots, [root]);
+    }
 
     #[test]
     fn drawer_tabs_stay_within_their_minimum_window_layout() {

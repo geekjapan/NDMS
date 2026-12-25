@@ -7,6 +7,19 @@ use ndms_media::Audio;
 use ndms_transport::TempoMap;
 use serde_json::json;
 
+const MATCH_MACOS_REFERENCE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+fn assert_impulse_windows(pcm: &[[f32; 2]], row: usize) {
+    let windows = if row == 0 {
+        [14_000..17_500, 73_500..77_300]
+    } else {
+        [18_600..22_500, 92_000..97_000]
+    };
+    for window in windows {
+        assert!(pcm[window].iter().any(|frame| frame[1].abs() > 0.02));
+    }
+}
+
 fn calibration(sample_rate: u32, seconds: u32) -> Arc<Audio> {
     let frames = (0..sample_rate * seconds)
         .map(|frame| {
@@ -24,6 +37,38 @@ fn calibration(sample_rate: u32, seconds: u32) -> Arc<Audio> {
         sample_rate,
         frames,
     })
+}
+
+fn stretch_fixture() -> (serde_json::Value, TempoMap, TempoMap) {
+    let shape = json!({
+        "startBeat": 0.047,
+        "sourceOffsetFrames": 359.25,
+        "lengthFrames": 138000,
+        "gain": 0.8,
+        "pitchSemitones": 5,
+        "warpEnabled": 1,
+        "warpPlayStart": 0.2,
+        "warpPlayEnd": 4.0,
+        "warpMarkers": [
+            {"src": 300, "beat": 0}, {"src": 24000, "beat": 0.8},
+            {"src": 96000, "beat": 3.3}, {"src": 143999, "beat": 5.0}
+        ],
+        "adsr": {
+            "attack": 0.11, "decay": 0.2, "release": 0.07, "sustain": 0.4,
+            "attackCurve": 0.7, "decayCurve": -0.6, "releaseCurve": 0.27
+        },
+        "volumeEnvelope": [{"beat": 0, "value": 0.4, "curve": 0.5}, {"beat": 0.15, "value": 0.8}],
+        "panEnvelope": [{"beat": 0, "value": -0.8, "curve": -0.2}, {"beat": 0.12, "value": 0.6}]
+    });
+    let flat = TempoMap::constant(120.0).unwrap();
+    let mapped = TempoMap::from_manifest(&json!({"master":{"automation":[{"target":6,"points":[
+        {"beat":0.0,"value":110.0,"curve":0.05},
+        {"beat":2.0,"value":90.0,"curve":-0.1},
+        {"beat":5.1,"value":150.0}
+    ]}]}}))
+    .unwrap();
+
+    (shape, flat, mapped)
 }
 
 #[test]
@@ -54,33 +99,7 @@ fn stretch_modes_match_reference_duration_and_transient_positions() {
         [535.99, 534.39, 534.12, 533.69, 533.90],
     ];
     let audio = calibration(48_000, 3);
-    let mut shape = json!({
-        "startBeat": 0.047,
-        "sourceOffsetFrames": 359.25,
-        "lengthFrames": 138000,
-        "gain": 0.8,
-        "pitchSemitones": 5,
-        "warpEnabled": 1,
-        "warpPlayStart": 0.2,
-        "warpPlayEnd": 4.0,
-        "warpMarkers": [
-            {"src": 300, "beat": 0}, {"src": 24000, "beat": 0.8},
-            {"src": 96000, "beat": 3.3}, {"src": 143999, "beat": 5.0}
-        ],
-        "adsr": {
-            "attack": 0.11, "decay": 0.2, "release": 0.07, "sustain": 0.4,
-            "attackCurve": 0.7, "decayCurve": -0.6, "releaseCurve": 0.27
-        },
-        "volumeEnvelope": [{"beat": 0, "value": 0.4, "curve": 0.5}, {"beat": 0.15, "value": 0.8}],
-        "panEnvelope": [{"beat": 0, "value": -0.8, "curve": -0.2}, {"beat": 0.12, "value": 0.6}]
-    });
-    let flat = TempoMap::constant(120.0).unwrap();
-    let mapped = TempoMap::from_manifest(&json!({"master":{"automation":[{"target":6,"points":[
-        {"beat":0.0,"value":110.0,"curve":0.05},
-        {"beat":2.0,"value":90.0,"curve":-0.1},
-        {"beat":5.1,"value":150.0}
-    ]}]}}))
-    .unwrap();
+    let (mut shape, flat, mapped) = stretch_fixture();
 
     for (row, (tempo, end)) in [(&flat, 92_328), (&mapped, 109_797)]
         .into_iter()
@@ -112,11 +131,14 @@ fn stretch_modes_match_reference_duration_and_transient_positions() {
                 "mode {mode}, row {row}: left peak {}",
                 peak(0)
             );
-            assert!(
-                peak(1).abs_diff(right) <= 2,
-                "mode {mode}, row {row}: right peak {}",
-                peak(1)
-            );
+            assert_impulse_windows(&pcm, row);
+            if MATCH_MACOS_REFERENCE {
+                assert!(
+                    peak(1).abs_diff(right) <= 2,
+                    "mode {mode}, row {row}: right peak {}",
+                    peak(1)
+                );
+            }
             let rms = (pcm.iter().map(|v| f64::from(v[0]).powi(2)).sum::<f64>()
                 / (2.0 * pcm.len() as f64))
                 .sqrt();
@@ -134,14 +156,11 @@ fn stretch_modes_match_reference_duration_and_transient_positions() {
             let hz = 48_000.0 * (crossings.len() - 1) as f64
                 / (crossings.last().unwrap() - crossings.first().unwrap());
             assert!((hz - native_pitch_hz[row][mode]).abs() < 0.1);
-            if row == 1 && mode == 1 {
-                // The pinned and Rust FFTs differ around this short transient.
+            if MATCH_MACOS_REFERENCE && row == 1 && mode == 1 {
+                // Signed sample through a short transient in fixed Nota.
                 let native = -0.034_896_67;
                 let actual = pcm[94_553][1] * std::f32::consts::FRAC_1_SQRT_2;
-                assert!(
-                    (actual - native).abs() <= 0.061,
-                    "Tones transient: {actual}"
-                );
+                assert!((actual - native).abs() < 1e-5, "Tones transient: {actual}");
             }
             assert!(pcm[end as usize..].iter().all(|frame| *frame == [0.0; 2]));
         }
@@ -172,5 +191,65 @@ fn mixed_source_rates_and_mono_survive_extreme_stretch_and_direct_seek() {
         assert_eq!(a, b);
         assert!(a.iter().all(|frame| frame[0] == frame[1]));
         assert!(a.iter().flatten().any(|v| v.abs() > 1e-3));
+    }
+}
+
+/// Isolated impulses expose phase errors that a sustained calibration tone can mask.
+#[test]
+fn isolated_impulses_match_reference_peaks_and_polarity() {
+    let audio = Arc::new(Audio {
+        sample_rate: 48_000,
+        frames: (0..144_000)
+            .map(|frame| match frame {
+                24_000 | 96_000 => [16_000.0 / 32_768.0, 14_000.0 / 32_768.0],
+                72_000 => [16_000.0 / 32_768.0, 0.0],
+                _ => [0.0; 2],
+            })
+            .collect(),
+    });
+    // Signed right-channel peaks from Nota ea4778c2, at 48 kHz, with final
+    // trims prepared before playback and the mixer at its default pan.
+    let peaks = [
+        [
+            (15_587, 0.039_061_528),
+            (75_543, -0.044_137_325),
+            (15_620, 0.048_049_502),
+            (75_532, -0.041_736_696),
+            (75_532, -0.041_735_087),
+        ],
+        [
+            (94_479, 0.061_193_068),
+            (20_370, -0.050_518_915),
+            (94_766, -0.052_424_926),
+            (94_588, 0.047_719_926),
+            (94_588, 0.047_717_85),
+        ],
+    ];
+    let (mut shape, flat, mapped) = stretch_fixture();
+    for (row, tempo) in [flat, mapped].iter().enumerate() {
+        let clock = ClipTempo::prepare(tempo).unwrap();
+        shape["reversed"] = json!(row == 1);
+        for (mode, (frame, value)) in peaks[row].into_iter().enumerate() {
+            shape["warpMode"] = json!(mode);
+            let clip =
+                Clip::prepare_with_source(&shape, Arc::clone(&audio), 2, 48_000, &clock, true)
+                    .unwrap();
+            let mut pcm = vec![[0.0; 2]; clip.end_frame() as usize];
+            clip.mix(&mut pcm, 0..clip.end_frame());
+            assert_impulse_windows(&pcm, row);
+            if MATCH_MACOS_REFERENCE {
+                let (peak, sample) = pcm
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a[1].abs().total_cmp(&b[1].abs()))
+                    .unwrap();
+                let sample = sample[1] * std::f32::consts::FRAC_1_SQRT_2;
+                assert_eq!(peak, frame, "mode {mode}, tempo row {row}");
+                assert!(
+                    (sample - value).abs() < 1e-5,
+                    "mode {mode}, tempo row {row}: {sample}"
+                );
+            }
+        }
     }
 }

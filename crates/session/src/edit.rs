@@ -140,6 +140,15 @@ impl<'a> Candidate<'a> {
                 validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
                 set_number(&mut self.manifest["transport"], "bpm", *bpm, 120.)?;
             }
+            SetTimeSignature { .. }
+            | SetLoop { .. }
+            | SetMetronome { .. }
+            | SetMasterVolume { .. }
+            | SetMasterPan { .. }
+            | SetSections { .. }
+            | SetTrackColor { .. }
+            | SetPianoFold { .. }
+            | SetGroupLink { .. } => crate::properties::apply(self, command)?,
             RenameTrack { track, name } => {
                 validate_name(name)?;
                 object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
@@ -367,6 +376,10 @@ impl<'a> Candidate<'a> {
                 beat,
                 point,
             } => crate::curves::automation(self, *target, *beat, *point)?,
+            AddAutomationLane { target } => crate::curves::add_automation(self, *target)?,
+            RemoveAutomationLane { track, index } => {
+                crate::curves::remove_automation(self, *track, *index)?
+            }
             SetControllerPoint {
                 clip,
                 controller,

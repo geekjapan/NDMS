@@ -1239,8 +1239,6 @@ pub struct Devices {
     drafts: [OutputSettings; 2],
     active_draft: usize,
     inventory: Option<Result<DeviceInventory, String>>,
-    #[cfg(target_os = "macos")]
-    midi: crate::midi_monitor::Monitor,
 }
 
 impl Devices {
@@ -1257,11 +1255,14 @@ impl Devices {
         &mut self,
         ctx: &Context,
         playback: &Playback,
-        has_project: bool,
+        session: Option<&ProjectSession>,
+        _selected_track: Option<ndms_session::TrackId>,
+        _midi: &mut crate::midi_monitor::Monitor,
     ) -> Option<OutputSettings> {
         if !self.visible {
             return None;
         }
+        let has_project = session.is_some();
         let mut visible = self.visible;
         let mut apply = false;
         let mut refresh = false;
@@ -1269,6 +1270,7 @@ impl Devices {
             .open(&mut visible)
             .default_width(500.0)
             .resizable(true)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.label(strong("Audio output", 16.0));
                 ui.horizontal(|ui| {
@@ -1362,8 +1364,12 @@ impl Devices {
                             "MIDI enumeration is unavailable on this platform.",
                         ));
                     } else {
-                        #[cfg(target_os = "macos")]
-                        self.midi.show(ui, &inventory.midi);
+                        #[cfg(any(
+                            target_os = "macos",
+                            target_os = "linux",
+                            target_os = "windows"
+                        ))]
+                        _midi.show(ui, &inventory.midi, session, _selected_track);
                     }
                 }
             });
@@ -1371,10 +1377,6 @@ impl Devices {
             self.refresh();
         }
         self.visible = visible;
-        #[cfg(target_os = "macos")]
-        if !visible {
-            self.midi.disconnect();
-        }
         apply.then(|| self.drafts[self.active_draft].clone())
     }
 }

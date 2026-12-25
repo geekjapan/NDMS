@@ -5,8 +5,139 @@ use serde_json::{Value, json};
 use crate::edit::{Candidate, list, object, set_number, validate_number, validate_position};
 use crate::identity::items;
 use crate::{
-    AutomationPoint, AutomationTarget, ClipId, ClipKind, DeviceKind, SessionError, device,
+    AutomationPoint, AutomationTarget, ClipId, ClipKind, DeviceKind, SessionError, TrackId, device,
 };
+
+struct LaneAddress {
+    track: Option<usize>,
+    kind: i64,
+    device: i64,
+    param: i64,
+    range: (f64, f64),
+}
+
+impl LaneAddress {
+    fn read(edit: &Candidate<'_>, target: AutomationTarget) -> Result<Self, SessionError> {
+        use AutomationTarget::*;
+        let (track, kind, device, param, range) = match target {
+            MasterVolume => {
+                return Err(SessionError::InvalidEdit(
+                    "master volume has a dedicated curve",
+                ));
+            }
+            MasterPan => (None, 1, -1, -1, (-1.0, 1.0)),
+            Tempo => (None, 6, -1, -1, (20.0, 300.0)),
+            Volume { track } => (Some(edit.track_index(track)?), 0, -1, -1, (0.0, 2.0)),
+            Pan { track } => (Some(edit.track_index(track)?), 1, -1, -1, (-1.0, 1.0)),
+            Send { track, bus } => {
+                crate::routing::check_bus(edit, bus)?;
+                (
+                    Some(edit.track_index(track)?),
+                    5,
+                    i64::from(bus),
+                    -1,
+                    (0.0, 2.0),
+                )
+            }
+            MidiController { track, controller } => {
+                let index = edit.track_index(track)?;
+                if edit.manifest["tracks"][index]["type"].as_i64() != Some(1) {
+                    return Err(SessionError::InvalidEdit(
+                        "MIDI controller automation needs an instrument track",
+                    ));
+                }
+                if matches!(controller, 6 | 38 | 96..=101 | 120..=127 | 130..) {
+                    return Err(SessionError::InvalidEdit(
+                        "MIDI controller is out of range or reserved",
+                    ));
+                }
+                let min = if controller == 128 { -1.0 } else { 0.0 };
+                (Some(index), 7, -1, i64::from(controller), (min, 1.0))
+            }
+            MasterDevice { index, param } => {
+                let node = edit.manifest["master"]["devices"]
+                    .get(index)
+                    .ok_or(SessionError::InvalidEdit("master device no longer exists"))?;
+                let range = device::parameter_range(node, DeviceKind::Audio, param)?;
+                (None, 2, index as i64, param as i64, range)
+            }
+            Device { device, param } => {
+                let pos = device::position(edit, device)?;
+                let range = device::parameter_range(device::get(edit, pos), pos.kind, param)?;
+                let (kind, address) = match pos.kind {
+                    DeviceKind::Instrument => (2, -1),
+                    DeviceKind::Audio => (2, pos.index as i64),
+                    DeviceKind::Midi => (4, pos.index as i64),
+                };
+                (Some(pos.track), kind, address, param as i64, range)
+            }
+        };
+        Ok(Self {
+            track,
+            kind,
+            device,
+            param,
+            range,
+        })
+    }
+
+    fn matching(&self, owner: &Value) -> Result<Option<usize>, SessionError> {
+        let mut matches = items(&owner["automation"])
+            .iter()
+            .enumerate()
+            .filter(|(_, lane)| {
+                lane.is_object()
+                    && lane["chain"].is_null()
+                    && lane["slot"].is_null()
+                    && lane["target"].as_i64().unwrap_or(0) == self.kind
+                    && lane["deviceIndex"].as_i64().unwrap_or(-1) == self.device
+                    && lane["paramIndex"].as_i64().unwrap_or(-1) == self.param
+            });
+        let first = matches.next().map(|(index, _)| index);
+        if matches.next().is_some() {
+            return Err(SessionError::InvalidEdit(
+                "automation target resolves to more than one lane",
+            ));
+        }
+        Ok(first)
+    }
+
+    fn new_row(&self) -> Value {
+        json!({"target":self.kind, "deviceIndex":self.device, "paramIndex":self.param, "points":[]})
+    }
+}
+
+fn automation_owner(manifest: &Value, track: Option<usize>) -> &Value {
+    match track {
+        Some(track) => &manifest["tracks"][track],
+        None => &manifest["master"],
+    }
+}
+
+fn automation_owner_mut(
+    manifest: &mut Value,
+    track: Option<usize>,
+) -> Result<&mut Value, SessionError> {
+    if let Some(track) = track {
+        return Ok(&mut manifest["tracks"][track]);
+    }
+    let master = object(manifest, "project")?
+        .entry("master")
+        .or_insert_with(|| json!({}));
+    if master.is_null() {
+        *master = json!({});
+    }
+    Ok(master)
+}
+
+fn insert_lane(owner: &mut Value, row: Value) -> Result<&mut Value, SessionError> {
+    if owner["automation"].is_null() {
+        owner["automation"] = json!([]);
+    }
+    let lanes = list(owner, "automation")?;
+    lanes.push(row);
+    Ok(lanes.last_mut().expect("automation lane was inserted"))
+}
 
 pub(crate) fn automation(
     edit: &mut Candidate<'_>,
@@ -14,78 +145,75 @@ pub(crate) fn automation(
     beat: f64,
     value: Option<AutomationPoint>,
 ) -> Result<(), SessionError> {
-    use AutomationTarget::*;
     validate_position(beat)?;
-    let (track, kind, address, param, min, max) = match target {
-        MasterVolume => {
-            let (min, max) = (0., 2.);
-            validate_point(value, min, max)?;
-            return update_points(&mut edit.manifest, "masterVolumeAutomation", beat, value);
-        }
-        Tempo => (None, 6, -1, -1, 20., 300.),
-        Volume { track } => (Some(edit.track_index(track)?), 0, -1, -1, 0., 2.),
-        Pan { track } => (Some(edit.track_index(track)?), 1, -1, -1, -1., 1.),
-        Send { track, bus } => {
-            crate::routing::check_bus(edit, bus)?;
-            edit.validate_audio_routes = true;
-            (
-                Some(edit.track_index(track)?),
-                5,
-                i64::from(bus),
-                -1,
-                0.,
-                2.,
-            )
-        }
-        Device { device, param } => {
-            let pos = device::position(edit, device)?;
-            let (min, max) = device::parameter_range(device::get(edit, pos), pos.kind, param)?;
-            let (kind, address) = match pos.kind {
-                DeviceKind::Instrument => (2, -1),
-                DeviceKind::Audio => (2, pos.index as i64),
-                DeviceKind::Midi => (4, pos.index as i64),
-            };
-            (Some(pos.track), kind, address, param as i64, min, max)
-        }
-    };
-    validate_point(value, min, max)?;
-    let owner = if let Some(track) = track {
-        &mut edit.manifest["tracks"][track]
-    } else {
-        let master = object(&mut edit.manifest, "project")?
-            .entry("master")
-            .or_insert_with(|| json!({}));
-        if master.is_null() {
-            *master = json!({});
-        }
-        master
-    };
-    let mut matching = items(&owner["automation"])
-        .iter()
-        .enumerate()
-        .filter(|(_, lane)| {
-            lane["chain"].is_null()
-                && lane["slot"].is_null()
-                && lane["target"].as_i64().unwrap_or(0) == kind
-                && lane["deviceIndex"].as_i64().unwrap_or(-1) == address
-                && lane["paramIndex"].as_i64().unwrap_or(-1) == param
-        });
-    let index = matching.next().map(|(index, _)| index);
-    if matching.next().is_some() {
-        return Err(SessionError::InvalidEdit(
-            "automation target resolves to more than one lane",
-        ));
+    if target == AutomationTarget::MasterVolume {
+        validate_point(value, 0.0, 2.0)?;
+        return update_points(&mut edit.manifest, "masterVolumeAutomation", beat, value);
     }
-    let lane = match (index, value) {
-        (Some(index), _) => &mut list(owner, "automation")?[index],
-        (None, Some(_)) => {
-            let lanes = list(owner, "automation")?;
-            lanes.push(json!({"target":kind,"deviceIndex":address,"paramIndex":param,"points":[]}));
-            lanes.last_mut().expect("automation lane was inserted")
-        }
-        (None, None) => return Ok(()),
+    let address = LaneAddress::read(edit, target)?;
+    validate_point(value, address.range.0, address.range.1)?;
+    let index = address.matching(automation_owner(&edit.manifest, address.track))?;
+    if index.is_none() && value.is_none() {
+        return Ok(());
+    }
+    if matches!(target, AutomationTarget::Send { .. }) {
+        edit.validate_audio_routes = true;
+    }
+    let owner = automation_owner_mut(&mut edit.manifest, address.track)?;
+    let lane = if let Some(index) = index {
+        &mut list(owner, "automation")?[index]
+    } else {
+        insert_lane(owner, address.new_row())?
     };
     update_points(lane, "points", beat, value)
+}
+
+pub(crate) fn add_automation(
+    edit: &mut Candidate<'_>,
+    target: AutomationTarget,
+) -> Result<(), SessionError> {
+    if matches!(target, AutomationTarget::Send { .. }) {
+        return Err(SessionError::InvalidEdit(
+            "send automation lanes cannot be added",
+        ));
+    }
+    let address = LaneAddress::read(edit, target)?;
+    let node = automation_owner(&edit.manifest, address.track);
+    if address.kind == 2
+        && address.device >= 0
+        && node["devices"][address.device as usize]["builtinKind"]
+            .as_u64()
+            .and_then(|kind| u32::try_from(kind).ok())
+            .and_then(ndms_effects::builtin_parameters)
+            .and_then(|parameters| parameters.get(address.param as usize))
+            .is_some_and(|parameter| parameter.flags & ndms_effects::ParameterInfo::CONFIG != 0)
+    {
+        return Err(SessionError::InvalidEdit(
+            "device configuration cannot be automated",
+        ));
+    }
+    if address.matching(node)?.is_none() {
+        let owner = automation_owner_mut(&mut edit.manifest, address.track)?;
+        insert_lane(owner, address.new_row())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_automation(
+    edit: &mut Candidate<'_>,
+    track: Option<TrackId>,
+    index: usize,
+) -> Result<(), SessionError> {
+    let track = track.map(|track| edit.track_index(track)).transpose()?;
+    let owner = automation_owner(&edit.manifest, track);
+    if index >= items(&owner["automation"]).len() {
+        return Err(SessionError::InvalidEdit(
+            "automation lane no longer exists",
+        ));
+    }
+    let owner = automation_owner_mut(&mut edit.manifest, track)?;
+    list(owner, "automation")?.remove(index);
+    Ok(())
 }
 
 fn validate_point(point: Option<AutomationPoint>, min: f64, max: f64) -> Result<(), SessionError> {
