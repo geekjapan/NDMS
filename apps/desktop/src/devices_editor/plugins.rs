@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{self, Context, Ui};
-use ndms_plugins::{PluginDescriptor, PluginHost, PluginId};
+use ndms_plugins::{
+    ApprovedBinary, ParameterInfo, PluginDescriptor, PluginError, PluginHost, PluginId,
+    StagedBinary,
+};
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
 
-use super::{Card, HostedApproval, array, read_hosted_state};
-use crate::theme;
+use super::{BinarySelection, Card, HostedApproval, array, read_hosted_state};
+use crate::{mixer, theme};
+
+mod binaries;
+
+use binaries::BinaryInspector;
 
 const APPROVED: PluginId = PluginId::AppleLowPass;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,7 +32,8 @@ pub(super) struct PluginInspector {
     editor: Option<ActiveEditor>,
     pending_open: Option<Target>,
     approval: Option<HostedApproval>,
-    allowed: HashSet<(u64, DeviceId)>,
+    allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
+    binaries: BinaryInspector,
     notice: Option<(DeviceId, String)>,
 }
 
@@ -34,14 +42,17 @@ struct ActiveEditor {
     request: SyncSender<HostCommand>,
     events: Receiver<HostEvent>,
     phase: Phase,
+    parameters: Vec<(ParameterInfo, f32)>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct Target {
     track: TrackId,
     device: DeviceId,
     generation: u64,
     reference: Option<String>,
+    plugin: PluginId,
+    binary: Option<ApprovedBinary>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -49,12 +60,21 @@ enum Phase {
     Opening,
     EditorOpen,
     EditorClosed,
+    Parameters(NativeWindow),
     Saving,
     Closing,
 }
 
+#[derive(PartialEq, Eq)]
+enum NativeWindow {
+    Closed,
+    Open,
+    Unavailable,
+}
+
 enum HostCommand {
     Reopen,
+    SetParameter { id: u32, value: f32 },
     Save,
     Close,
 }
@@ -63,6 +83,15 @@ enum HostEvent {
     Window {
         open: bool,
     },
+    Parameters {
+        values: Vec<(ParameterInfo, f32)>,
+        native_error: Option<String>,
+    },
+    Parameter {
+        id: u32,
+        value: f32,
+    },
+    EditorUnavailable(String),
     Saved {
         bytes: Vec<u8>,
         close_warning: Option<String>,
@@ -74,16 +103,36 @@ enum HostEvent {
 impl PluginInspector {
     pub(super) fn take_approval(&mut self) -> Option<HostedApproval> {
         let approval = self.approval.take()?;
-        self.allowed
-            .insert((approval.stamp.generation, approval.device));
+        self.allowed.insert(
+            (approval.stamp.generation, approval.device),
+            approval.binary.clone(),
+        );
         Some(approval)
     }
 
     pub(super) fn processing_allowed(&self, session: &ProjectSession, card: Card<'_>) -> bool {
-        supported(card)
-            && self
-                .allowed
-                .contains(&(session.stamp().generation, card.id))
+        let Some(plugin) = plugin_id(card) else {
+            return false;
+        };
+        let permission = self.allowed.get(&(session.stamp().generation, card.id));
+        match (permission, self.binaries.approved(plugin)) {
+            (Some(None), None) => plugin == APPROVED,
+            (Some(Some(approved)), Some(current)) => approved.same_approval(current),
+            _ => false,
+        }
+    }
+
+    pub(super) fn take_binary_selection_request(&mut self) -> Option<BinarySelection> {
+        self.binaries.take_request()
+    }
+
+    pub(super) fn set_binary_candidate(
+        &mut self,
+        request: BinarySelection,
+        candidate: Result<StagedBinary, String>,
+        session: Option<&ProjectSession>,
+    ) {
+        self.binaries.set_candidate(request, candidate, session);
     }
 
     pub(super) fn poll(
@@ -91,11 +140,13 @@ impl PluginInspector {
         ctx: &Context,
         session: Option<&ProjectSession>,
     ) -> Option<Command> {
+        self.binaries.poll(ctx, session);
         let generation = session.map(|session| session.stamp().generation);
         self.allowed
-            .retain(|(approved, _)| Some(*approved) == generation);
+            .retain(|(approved, _), _| Some(*approved) == generation);
         if self
             .approval
+            .as_ref()
             .is_some_and(|approval| Some(approval.stamp.generation) != generation)
         {
             self.approval = None;
@@ -111,7 +162,7 @@ impl PluginInspector {
 
         if let Some(target) = self.pending_open.take()
             && self.editor.is_none()
-            && let Some(session) = session.filter(|session| target.matches(session))
+            && let Some(session) = session.filter(|session| target.matches(session, &self.binaries))
         {
             let device = target.device;
             match start_editor(session.document(), target) {
@@ -138,7 +189,7 @@ impl PluginInspector {
         }
 
         let editor = self.editor.as_mut()?;
-        if !session.is_some_and(|session| editor.target.matches(session)) {
+        if !session.is_some_and(|session| editor.target.matches(session, &self.binaries)) {
             self.notice = Some((
                 editor.target.device,
                 "The project or saved device state changed. Plug-in editing ended.".into(),
@@ -154,12 +205,47 @@ impl PluginInspector {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 if !matches!(editor.phase, Phase::Saving | Phase::Closing) {
-                    editor.phase = if open {
+                    editor.phase = if editor.target.binary.is_some() {
+                        Phase::Parameters(if open {
+                            NativeWindow::Open
+                        } else {
+                            NativeWindow::Closed
+                        })
+                    } else if open {
                         Phase::EditorOpen
                     } else {
                         Phase::EditorClosed
                     };
                 }
+                ctx.request_repaint_after(POLL);
+                None
+            }
+            Ok(HostEvent::Parameters {
+                values,
+                native_error,
+            }) => {
+                editor.parameters = values;
+                editor.phase = if let Some(error) = native_error {
+                    self.notice = Some((device, error));
+                    Phase::Parameters(NativeWindow::Unavailable)
+                } else {
+                    Phase::Parameters(NativeWindow::Closed)
+                };
+                ctx.request_repaint_after(POLL);
+                None
+            }
+            Ok(HostEvent::Parameter { id, value }) => {
+                if let Some((_, current)) =
+                    editor.parameters.iter_mut().find(|(info, _)| info.id == id)
+                {
+                    *current = value;
+                }
+                ctx.request_repaint_after(POLL);
+                None
+            }
+            Ok(HostEvent::EditorUnavailable(error)) => {
+                self.notice = Some((device, error));
+                editor.phase = Phase::Parameters(NativeWindow::Unavailable);
                 ctx.request_repaint_after(POLL);
                 None
             }
@@ -206,10 +292,12 @@ impl PluginInspector {
     pub(super) fn catalog(
         &mut self,
         ui: &mut Ui,
+        session: &ProjectSession,
         track: TrackId,
         index: usize,
         commands: &mut Vec<Command>,
     ) {
+        self.binaries.catalog(ui, session, track, index, commands);
         ui.collapsing("Audio Units", |ui| {
             if ui
                 .add_enabled(
@@ -253,16 +341,32 @@ impl PluginInspector {
         track: TrackId,
         card: Card<'_>,
     ) {
+        let Some(plugin) = plugin_id(card) else {
+            return;
+        };
+        let binary = self.binaries.approved(plugin).cloned();
+        if plugin.binary_format().is_some() && binary.is_none() {
+            self.binaries.choose_for_device(ui, session, track, plugin);
+            return;
+        }
         if self.processing_allowed(session, card) {
             ui.label(theme::secondary(
                 "Processing allowed for this project session.",
             ));
-        } else if ui.button("Allow Apple Lowpass processing").clicked() {
+        } else if ui
+            .button(if plugin == APPROVED {
+                "Allow Apple Lowpass processing"
+            } else {
+                "Allow this plug-in to process audio"
+            })
+            .clicked()
+        {
             self.approval = Some(HostedApproval {
                 stamp: session.stamp(),
                 track,
                 device: card.id,
-                plugin_id: APPROVED,
+                plugin_id: plugin,
+                binary: binary.clone(),
             });
             ui.ctx().request_repaint();
         }
@@ -299,12 +403,44 @@ impl PluginInspector {
                         "Closing editor…"
                     }));
                 }
-                Phase::EditorOpen | Phase::EditorClosed => {
-                    if editor.phase == Phase::EditorClosed
-                        && ui.button("Reopen native window").clicked()
+                Phase::EditorOpen | Phase::EditorClosed | Phase::Parameters(_) => {
+                    let can_open_window = matches!(
+                        editor.phase,
+                        Phase::EditorClosed | Phase::Parameters(NativeWindow::Closed)
+                    );
+                    if can_open_window
+                        && ui.button("Open native window").clicked()
                         && editor.request.try_send(HostCommand::Reopen).is_ok()
                     {
                         editor.phase = Phase::Opening;
+                    }
+
+                    if matches!(editor.phase, Phase::Parameters(_)) {
+                        ui.collapsing("Plug-in parameters", |ui| {
+                            for (parameter, value) in &editor.parameters {
+                                ui.push_id(parameter.id, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let change = mixer::number(
+                                            ui,
+                                            f64::from(*value),
+                                            f64::from(parameter.min)..=f64::from(parameter.max),
+                                            f64::from(parameter.max - parameter.min) / 250.0,
+                                            3,
+                                            &parameter.name,
+                                        );
+                                        ui.label(theme::secondary(&parameter.name));
+                                        if let Some(value) = change {
+                                            let _ = editor.request.try_send(
+                                                HostCommand::SetParameter {
+                                                    id: parameter.id,
+                                                    value: value as f32,
+                                                },
+                                            );
+                                        }
+                                    });
+                                });
+                            }
+                        });
                     }
                     if ui.button("Save plug-in settings").clicked()
                         && editor.request.try_send(HostCommand::Save).is_ok()
@@ -318,8 +454,15 @@ impl PluginInspector {
                     }
                 }
             }
-        } else if ui.button("Open Apple Lowpass editor").clicked() {
-            match Target::from_card(session, track, card) {
+        } else if ui
+            .button(if plugin == APPROVED {
+                "Open Apple Lowpass editor"
+            } else {
+                "Edit plug-in parameters"
+            })
+            .clicked()
+        {
+            match Target::from_card(session, track, card, plugin, binary) {
                 Ok(target) => {
                     self.pending_open = Some(target);
                     ui.ctx().request_repaint();
@@ -331,26 +474,41 @@ impl PluginInspector {
 }
 
 pub(super) fn supported(card: Card<'_>) -> bool {
-    card.stage == DeviceKind::Audio
-        && card.value["builtinKind"].as_i64() == Some(-1)
-        && card.value["pluginId"]
-            .as_str()
-            .and_then(|id| id.parse::<PluginId>().ok())
-            == Some(APPROVED)
+    plugin_id(card).is_some()
+}
+
+pub(super) fn plugin_id(card: Card<'_>) -> Option<PluginId> {
+    if card.stage != DeviceKind::Audio || card.value["builtinKind"].as_i64() != Some(-1) {
+        return None;
+    }
+    card.value["pluginId"].as_str()?.parse().ok()
 }
 
 impl Target {
-    fn from_card(session: &ProjectSession, track: TrackId, card: Card<'_>) -> Result<Self, String> {
+    fn from_card(
+        session: &ProjectSession,
+        track: TrackId,
+        card: Card<'_>,
+        plugin: PluginId,
+        binary: Option<ApprovedBinary>,
+    ) -> Result<Self, String> {
         Ok(Self {
             track,
             device: card.id,
             generation: session.stamp().generation,
             reference: state_reference(card.value)?,
+            plugin,
+            binary,
         })
     }
 
-    fn matches(&self, session: &ProjectSession) -> bool {
-        if session.stamp().generation != self.generation {
+    fn matches(&self, session: &ProjectSession, binaries: &BinaryInspector) -> bool {
+        let same_binary = match (self.binary.as_ref(), binaries.approved(self.plugin)) {
+            (None, None) => self.plugin == APPROVED,
+            (Some(selected), Some(current)) => selected.same_approval(current),
+            _ => false,
+        };
+        if session.stamp().generation != self.generation || !same_binary {
             return false;
         }
         let Some(index) = session.track_index(self.track) else {
@@ -363,12 +521,13 @@ impl Target {
                 session.device_id(self.track, DeviceKind::Audio, *slot) == Some(self.device)
             })
             .is_some_and(|(slot, value)| {
-                supported(Card {
+                plugin_id(Card {
                     id: self.device,
                     stage: DeviceKind::Audio,
                     slot,
                     value,
-                }) && state_reference(value).is_ok_and(|reference| reference == self.reference)
+                }) == Some(self.plugin)
+                    && state_reference(value).is_ok_and(|reference| reference == self.reference)
             })
     }
 }
@@ -417,12 +576,21 @@ fn scan_plugins() -> Result<Receiver<Result<Vec<PluginDescriptor>, String>>, Str
 fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, String> {
     let doc = doc.clone();
     let initial = target.reference.clone();
+    let plugin = target.plugin;
+    let binary = target.binary.clone();
     let (request, requests) = mpsc::sync_channel(1);
     let (event, events) = mpsc::channel();
     std::thread::Builder::new()
         .name("ndms-plugin-editor-ui".into())
         .spawn(move || {
-            if let Err(error) = run_editor(&doc, initial.as_deref(), requests, &event) {
+            if let Err(error) = run_editor(
+                &doc,
+                initial.as_deref(),
+                plugin,
+                binary.as_ref(),
+                requests,
+                &event,
+            ) {
                 let _ = event.send(HostEvent::Failed(error));
             }
         })
@@ -432,28 +600,33 @@ fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, S
         request,
         events,
         phase: Phase::Opening,
+        parameters: Vec::new(),
     })
 }
 
 fn run_editor(
     doc: &ProjectDocument,
     reference: Option<&str>,
+    plugin: PluginId,
+    binary: Option<&ApprovedBinary>,
     commands: Receiver<HostCommand>,
     event: &mpsc::Sender<HostEvent>,
 ) -> Result<(), String> {
     let initial = reference
-        .map(|reference| read_hosted_state(doc, APPROVED, reference))
+        .map(|reference| read_hosted_state(doc, plugin, reference))
         .transpose()?;
     if open_cancelled(&commands) {
         let _ = event.send(HostEvent::Closed);
         return Ok(());
     }
-    let mut host = PluginHost::open(
-        &worker("ndms-plugin-host")?,
-        APPROVED,
-        48_000,
-        WORKER_TIMEOUT,
-    )
+    let worker = worker("ndms-plugin-host")?;
+    let mut host = match binary {
+        Some(binary) => PluginHost::open_binary(&worker, plugin, binary, 48_000, WORKER_TIMEOUT),
+        None if plugin == APPROVED => PluginHost::open(&worker, plugin, 48_000, WORKER_TIMEOUT),
+        None => {
+            return Err("Select and approve the plug-in binary before opening its editor.".into());
+        }
+    }
     .map_err(|error| error.to_string())?;
     if let Some(state) = initial {
         host.restore_state(&state)
@@ -464,17 +637,50 @@ fn run_editor(
         let _ = event.send(HostEvent::Closed);
         return Ok(());
     }
-    host.open_editor().map_err(|error| error.to_string())?;
-    let mut open = true;
-    if event.send(HostEvent::Window { open }).is_err() {
+    let mut open = false;
+    let initial_event = if binary.is_some() {
+        HostEvent::Parameters {
+            values: read_parameters(&mut host)?,
+            native_error: None,
+        }
+    } else {
+        match host.open_editor() {
+            Ok(_) => {
+                open = true;
+                HostEvent::Window { open }
+            }
+            Err(PluginError::Rejected(error)) => HostEvent::Parameters {
+                values: read_parameters(&mut host)?,
+                native_error: Some(error),
+            },
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    if event.send(initial_event).is_err() {
         return host.close().map_err(|error| error.to_string());
     }
     loop {
         match commands.recv_timeout(POLL) {
             Ok(HostCommand::Reopen) => {
-                host.open_editor().map_err(|error| error.to_string())?;
-                open = true;
-                if event.send(HostEvent::Window { open }).is_err() {
+                let status = match host.open_editor() {
+                    Ok(_) => {
+                        open = true;
+                        HostEvent::Window { open }
+                    }
+                    Err(PluginError::Rejected(error)) if binary.is_some() => {
+                        HostEvent::EditorUnavailable(error)
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                if event.send(status).is_err() {
+                    break;
+                }
+            }
+            Ok(HostCommand::SetParameter { id, value }) => {
+                host.set_parameter(id, value)
+                    .map_err(|error| error.to_string())?;
+                let value = host.parameter(id).map_err(|error| error.to_string())?;
+                if event.send(HostEvent::Parameter { id, value }).is_err() {
                     break;
                 }
             }
@@ -503,6 +709,20 @@ fn run_editor(
     host.close().map_err(|error| error.to_string())?;
     let _ = event.send(HostEvent::Closed);
     Ok(())
+}
+
+fn read_parameters(host: &mut PluginHost) -> Result<Vec<(ParameterInfo, f32)>, String> {
+    host.info()
+        .parameters
+        .clone()
+        .into_iter()
+        .filter(|info| info.min < info.max)
+        .map(|info| {
+            host.parameter(info.id)
+                .map(|value| (info, value))
+                .map_err(|error| error.to_string())
+        })
+        .collect()
 }
 
 fn open_cancelled(commands: &Receiver<HostCommand>) -> bool {

@@ -7,6 +7,8 @@ use crate::format::{Buffer, Entry, Image, MAX_PARAMETERS, MAX_REGISTERS, Op};
 use crate::intrinsics::{self, IntrinsicContext, SampleView};
 use crate::verify::MAX_LOOP_DEPTH;
 
+pub(crate) const TAP_LENGTH: usize = 512;
+
 pub(crate) struct AudioBuffer {
     data: Vec<f32>,
     length: usize,
@@ -102,7 +104,9 @@ pub(crate) struct Machine {
     pub(crate) targets: [f64; MAX_PARAMETERS],
     smoothed: [f64; MAX_PARAMETERS],
     coefficients: [f64; MAX_PARAMETERS],
-    pub(crate) taps: [f32; intrinsics::MAX_TAPS as usize],
+    taps: [f32; intrinsics::MAX_TAPS as usize],
+    tap_frames: [[f32; TAP_LENGTH]; intrinsics::MAX_TAPS as usize],
+    tap_count: [u64; intrinsics::MAX_TAPS as usize],
 }
 
 impl Machine {
@@ -121,6 +125,8 @@ impl Machine {
             smoothed: [0.0; MAX_PARAMETERS],
             coefficients: [0.0; MAX_PARAMETERS],
             taps: [0.0; intrinsics::MAX_TAPS as usize],
+            tap_frames: [[0.0; TAP_LENGTH]; intrinsics::MAX_TAPS as usize],
+            tap_count: [0; intrinsics::MAX_TAPS as usize],
         };
         for p in &image.params {
             let slot = usize::from(p.slot);
@@ -155,6 +161,20 @@ impl Machine {
 
     pub(crate) fn snap_smoothing(&mut self) {
         self.smoothed = self.targets;
+    }
+
+    pub(crate) fn taps(&self) -> &[f32] {
+        &self.taps
+    }
+
+    pub(crate) fn visit_tap(&self, tap: usize, cursor: u64, mut emit: impl FnMut(f32)) -> u64 {
+        let Some(&end) = self.tap_count.get(tap) else {
+            return cursor;
+        };
+        for position in cursor.max(end.saturating_sub(TAP_LENGTH as u64))..end {
+            emit(self.tap_frames[tap][position as usize % TAP_LENGTH]);
+        }
+        end
     }
 
     pub(crate) fn advance_buffers(&mut self) {
@@ -303,8 +323,13 @@ pub(crate) fn run(
                 let outputs = usize::from(intrinsic.outputs);
                 input[..inputs].copy_from_slice(&r[a..a + inputs]);
                 let mut tap_write = |tap: i32, value| {
-                    if let Some(slot) = machine.taps.get_mut(tap as usize) {
-                        *slot = sample(f64::from(value));
+                    let index = tap as usize;
+                    if let Some(slot) = machine.taps.get_mut(index) {
+                        let value = sample(f64::from(value));
+                        *slot = value;
+                        let count = &mut machine.tap_count[index];
+                        machine.tap_frames[index][*count as usize % TAP_LENGTH] = value;
+                        *count = count.saturating_add(1);
                     }
                 };
                 let mut context = IntrinsicContext {

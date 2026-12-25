@@ -75,7 +75,10 @@ pub(crate) fn set_state(
             "plugin state changed since it was captured",
         ));
     }
-    if !(40..=32 * 1024).contains(&bytes.len()) || !bytes.starts_with(b"bplist00") {
+    if bytes.len() > 32 * 1024
+        || (plugin == PluginId::AppleLowPass
+            && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
+    {
         return Err(PluginError::InvalidState.into());
     }
     PluginState::from_bytes(plugin, bytes.to_vec())?;

@@ -11,7 +11,12 @@ use ndms_racks::{AudioRack, RackKind};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
-use crate::{Frame, HostedInserts, RenderError, rack};
+use crate::{
+    Frame, HostedInserts, MIX_FRAMES, RenderError,
+    custom::{CustomDevice, CustomPrograms},
+    prepare::custom_device,
+    rack,
+};
 #[cfg(unix)]
 use crate::{HostedTelemetry, hosted::HostedProcessor};
 
@@ -23,6 +28,7 @@ const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 enum Insert {
     Leaf(Effect),
     Rack(Box<AudioRack>),
+    Custom(Box<CustomDevice>),
     #[cfg(unix)]
     Hosted(Box<HostedProcessor>),
 }
@@ -31,6 +37,7 @@ impl Insert {
     fn latency_frames(&self) -> usize {
         match self {
             Self::Leaf(leaf) => leaf.latency_frames(),
+            Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack) => rack.latency_frames(),
             #[cfg(unix)]
             Self::Hosted(hosted) => hosted.latency_frames(),
@@ -40,6 +47,9 @@ impl Insert {
     fn tail_frames(&self) -> u64 {
         match self {
             Self::Leaf(leaf) => leaf.tail_frames(),
+            Self::Custom(custom) => custom
+                .tail_frames()
+                .saturating_sub(custom.latency_frames() as u64),
             #[cfg(unix)]
             Self::Hosted(_) => 0,
             Self::Rack(rack) => rack
@@ -51,6 +61,7 @@ impl Insert {
     fn supports_parameter(&self, index: u32) -> bool {
         match self {
             Self::Leaf(leaf) => leaf.supports_parameter(index),
+            Self::Custom(custom) => custom.supports_parameter(index),
             Self::Rack(rack) => rack.supports_parameter(index),
             #[cfg(unix)]
             Self::Hosted(_) => false,
@@ -60,6 +71,7 @@ impl Insert {
     fn set_parameter(&mut self, index: u32, value: f32) {
         match self {
             Self::Leaf(leaf) => leaf.set_parameter(index, value),
+            Self::Custom(custom) => custom.set_parameter(index, value),
             Self::Rack(rack) => rack.set_parameter(index, value),
             #[cfg(unix)]
             Self::Hosted(_) => unreachable!("validated hosted automation"),
@@ -69,6 +81,7 @@ impl Insert {
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         match self {
             Self::Leaf(leaf) => leaf.process(frames, context),
+            Self::Custom(custom) => custom.process(frames, context),
             Self::Rack(rack) => rack.process(frames, context),
             #[cfg(unix)]
             Self::Hosted(hosted) => hosted.process(frames),
@@ -78,6 +91,7 @@ impl Insert {
     fn reset(&mut self) {
         match self {
             Self::Leaf(leaf) => leaf.reset(),
+            Self::Custom(custom) => custom.reset(),
             Self::Rack(rack) => rack.reset(),
             #[cfg(unix)]
             Self::Hosted(hosted) => hosted.reset(),
@@ -97,8 +111,8 @@ impl Effects {
         doc: &ProjectDocument,
         tempo: &TempoMap,
         sample_rate: u32,
-        max_block: usize,
         mut hosted: HostedInserts,
+        custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
         let manifest = doc.manifest();
         let tracks = array(manifest, "tracks")?
@@ -116,8 +130,7 @@ impl Effects {
                     NodeId::Track(index),
                     &location,
                     sample_rate,
-                    max_block,
-                    &mut hosted,
+                    (&mut hosted, custom),
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -127,8 +140,7 @@ impl Effects {
             NodeId::Master,
             "Master",
             sample_rate,
-            max_block,
-            &mut hosted,
+            (&mut hosted, custom),
         )?;
         #[cfg(unix)]
         if !hosted.is_empty() {
@@ -240,13 +252,15 @@ impl Effects {
         frames: &mut [Frame],
         key: MixerSidechain<'_>,
         automation: ParameterBlock<'_>,
-    ) {
-        let Some(slot) = id.slot else { return };
+    ) -> bool {
+        let Some(slot) = id.slot else { return false };
         let strip = match id.node {
             NodeId::Track(index) => &mut self.tracks[index],
             NodeId::Master => &mut self.master,
         };
-        let effect = strip[slot].as_mut().expect("prepared insert");
+        let Some(effect) = strip[slot].as_mut() else {
+            return false;
+        };
         let mut offset = 0;
         while offset < frames.len() {
             let frame = start.saturating_add(offset as u64);
@@ -288,6 +302,7 @@ impl Effects {
             effect.process(&mut frames[offset..end], context);
             offset = end;
         }
+        matches!(effect, Insert::Custom(custom) if custom.faulted())
     }
 }
 
@@ -378,8 +393,7 @@ fn prepare_strip(
     node: NodeId,
     location: &str,
     sample_rate: u32,
-    max_block: usize,
-    hosted: &mut HostedInserts,
+    (hosted, custom): (&mut HostedInserts, &CustomPrograms),
 ) -> Result<Vec<Option<Insert>>, RenderError> {
     let processors = array(owner, "devices")?
         .iter()
@@ -395,8 +409,7 @@ fn prepare_strip(
                 },
                 &location,
                 sample_rate,
-                max_block,
-                hosted,
+                (hosted, custom),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -410,8 +423,7 @@ fn prepare_insert(
     _id: EffectId,
     location: &str,
     sample_rate: u32,
-    max_block: usize,
-    _hosted: &mut HostedInserts,
+    (_hosted, custom): (&mut HostedInserts, &CustomPrograms),
 ) -> Result<Option<Insert>, RenderError> {
     if !device.is_object() {
         return Err(invalid(location, "device must be an object"));
@@ -432,6 +444,23 @@ fn prepare_insert(
     }
     let kind =
         u32::try_from(kind).map_err(|_| unsupported(location, format!("effect kind {kind}")))?;
+    if kind == 28 {
+        if device["ndmsCustomDisabled"].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        if integer(device, "sidechainSource", -1, location)? >= 0 {
+            return Err(unsupported(location, "custom device sidechain"));
+        }
+        return custom_device(
+            custom,
+            doc,
+            device,
+            ndms_custom::Kind::Audio,
+            sample_rate,
+            location,
+        )
+        .map(|custom| Some(Insert::Custom(custom)));
+    }
     if kind == 5 {
         if integer(device, "sidechainSource", -1, location)? >= 0 {
             return Err(unsupported(location, "effect rack host sidechain"));
@@ -439,7 +468,7 @@ fn prepare_insert(
         let state = rack::load(doc, device, RackKind::Audio, location)?;
         let spec = PrepareSpec {
             sample_rate,
-            max_block,
+            max_block: MIX_FRAMES,
         };
         let rack =
             AudioRack::prepare(&state, spec).map_err(|source| rack::error(location, source))?;
@@ -473,7 +502,7 @@ fn prepare_insert(
             ));
         }
     };
-    Effect::prepare_with_state(device, bytes.as_deref(), sample_rate, max_block)
+    Effect::prepare_with_state(device, bytes.as_deref(), sample_rate, MIX_FRAMES)
         .map(|effect| Some(Insert::Leaf(effect)))
         .map_err(|error| effect_error(location, error))
 }

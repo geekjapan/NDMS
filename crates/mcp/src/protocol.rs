@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::tools::{self, Access, Tool};
 use crate::user_tool::Publications;
-use crate::{Toolsets, TransportView};
+use crate::{Toolsets, TransportCommand, TransportView};
 
 const CURRENT: &str = "2025-11-25";
 const STAMP_KEY: &str = "ndms.dev/projectStamp";
@@ -45,7 +45,12 @@ fn success(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-pub(crate) fn dispatch(body: &[u8], toolsets: &Toolsets, publications: &Publications) -> Dispatch {
+pub(crate) fn dispatch(
+    body: &[u8],
+    toolsets: &Toolsets,
+    publications: &Publications,
+    transport_allowed: bool,
+) -> Dispatch {
     let request: Value = match serde_json::from_slice(body) {
         Ok(request) => request,
         Err(_) => return Dispatch::Reply(error(Value::Null, -32700, "Parse error")),
@@ -66,6 +71,10 @@ pub(crate) fn dispatch(body: &[u8], toolsets: &Toolsets, publications: &Publicat
     if !params.is_object() {
         return invalid("params must be an object");
     }
+    let available = || {
+        tools::catalog(toolsets)
+            .filter(|tool| tool.access != Access::Transport || transport_allowed)
+    };
     let result = match method {
         "initialize" => {
             let (Some(version), true, Some(_), Some(_)) = (
@@ -87,7 +96,7 @@ pub(crate) fn dispatch(body: &[u8], toolsets: &Toolsets, publications: &Publicat
         }
         "ping" => json!({}),
         "tools/list" if params.get("cursor").is_none() => {
-            json!({"tools": tools::catalog(toolsets).map(|tool| tool.definition(toolsets)).chain(publications.definitions()).collect::<Vec<_>>()})
+            json!({"tools": available().map(|tool| tool.definition(toolsets)).chain(publications.definitions()).collect::<Vec<_>>()})
         }
         "resources/list" if params.get("cursor").is_none() => json!({"resources": []}),
         "resources/templates/list" if params.get("cursor").is_none() => tools::resource_templates(),
@@ -121,8 +130,7 @@ pub(crate) fn dispatch(body: &[u8], toolsets: &Toolsets, publications: &Publicat
                 },
                 None => None,
             };
-            let target = if let Some(tool) = tools::catalog(toolsets).find(|tool| tool.name == name)
-            {
+            let target = if let Some(tool) = available().find(|tool| tool.name == name) {
                 Target::Builtin(tool)
             } else if let Some(version) = publications.resolve(name) {
                 if !publications.accepts(name, &arguments) {
@@ -174,14 +182,15 @@ impl Call {
     pub(crate) fn run(
         self,
         session: &mut ProjectSession,
-        transport: TransportView,
+        transport: &mut TransportView,
         observed: Option<Stamp>,
+        mut owner: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
     ) -> Value {
         let Target::Builtin(tool) = self.target else {
             unreachable!("user tools dispatch through the owner approval")
         };
         let result = match tool.access {
-            Access::Read => tools::query(tool.name, &self.arguments, session, transport),
+            Access::Read => tools::query(tool.name, &self.arguments, session, *transport),
             Access::Change | Access::Destroy => match self.expected.or(observed) {
                 Some(stamp) if stamp == session.stamp() => tools::edit(
                     tool.name,
@@ -189,16 +198,39 @@ impl Call {
                     session,
                     stamp,
                     self.toolsets,
-                    transport,
+                    *transport,
                 ),
                 Some(_) => {
                     Err("Stale project generation or revision. Read get_overview and retry.".into())
                 }
                 None => Err("Project owner has not published a revision yet.".into()),
             },
+            Access::Transport => {
+                if self.expected.or(observed) != Some(session.stamp()) {
+                    Err("Stale project generation or revision. Read get_overview and retry.".into())
+                } else {
+                    transport_command(tool.name, &self.arguments).and_then(|command| {
+                        *transport = owner(session, command)?;
+                        Ok(Value::Null)
+                    })
+                }
+            }
             Access::Reference => unreachable!("reference tools dispatch without a project"),
         };
         tool_response(self.id, result, Some(session.stamp()))
+    }
+}
+
+fn transport_command(name: &str, args: &Value) -> Result<TransportCommand, String> {
+    match name {
+        "play" => Ok(TransportCommand::Play),
+        "stop" => Ok(TransportCommand::Stop),
+        "seek" => args["beat"]
+            .as_f64()
+            .filter(|beat| (0.0..=1e8).contains(beat))
+            .map(|beat| TransportCommand::Seek { beat })
+            .ok_or_else(|| "Beat must be between 0 and 100000000".into()),
+        _ => Err("Unknown transport command".into()),
     }
 }
 

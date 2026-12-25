@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Device settings and result codes follow Nota ea4778c2.
+
+mod midi;
+mod mpe;
+mod parser;
+
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char};
+use std::ptr;
+use std::sync::Mutex;
+
+use ndms_io::{AudioDeviceInfo, OutputConfig, OutputSettings};
+
+use crate::{NotaEngine, NotaResult, access, change, guarded};
+
+#[derive(Default)]
+pub(crate) struct AudioState {
+    output_uid: String,
+    input_uid: String,
+    sample_rate: f64,
+    buffer_frames: i32,
+    exclusive: bool,
+    output: Option<OutputConfig>,
+    output_error: String,
+    exclusive_fallback: bool,
+    silent_fallback: bool,
+    device_event: i32,
+    midi: midi::MidiState,
+}
+
+impl AudioState {
+    pub(crate) fn output_settings(&self) -> Result<OutputSettings, NotaResult> {
+        let sample_rate = if self.sample_rate == 0.0 {
+            None
+        } else {
+            Some(crate::sample_rate(self.sample_rate)?)
+        };
+        Ok(OutputSettings {
+            device_id: (!self.output_uid.is_empty()).then(|| self.output_uid.clone()),
+            buffer_frames: u32::try_from(self.buffer_frames)
+                .ok()
+                .filter(|&frames| frames > 0),
+            sample_rate,
+            ..OutputSettings::default()
+        })
+    }
+
+    pub(crate) fn set_output_state(
+        &mut self,
+        output: Option<OutputConfig>,
+        reason: String,
+        exclusive_fallback: bool,
+        silent_fallback: bool,
+    ) {
+        self.output = output;
+        self.output_error = reason;
+        self.exclusive_fallback = exclusive_fallback;
+        self.silent_fallback = silent_fallback;
+        self.device_event = 0;
+    }
+}
+
+struct Device {
+    parameters: AudioDeviceInfo,
+    uid: CString,
+    name: CString,
+}
+
+impl Device {
+    fn new(parameters: AudioDeviceInfo) -> Option<Self> {
+        let uid = CString::new(parameters.id.as_str()).ok()?;
+        let name = CString::new(parameters.name.as_str()).ok()?;
+        Some(Self {
+            parameters,
+            uid,
+            name,
+        })
+    }
+}
+
+static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static TEXT: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn text(value: &str) -> *const c_char {
+    TEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        *slot = CString::new(value).unwrap_or_default();
+        slot.as_ptr()
+    })
+}
+
+unsafe fn utf8<'a>(value: *const c_char) -> Result<&'a str, NotaResult> {
+    if value.is_null() {
+        return Err(NotaResult::InvalidArg);
+    }
+    unsafe { CStr::from_ptr(value) }
+        .to_str()
+        .map_err(|_| NotaResult::InvalidArg)
+}
+
+fn visible(device: &Device, input: bool) -> bool {
+    let channels = if input {
+        device.parameters.input_channels
+    } else {
+        device.parameters.output_channels
+    };
+    channels.is_some_and(|channels| channels > 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_refresh_devices() {
+    guarded((), || {
+        if let Ok(inventory) = ndms_io::enumerate()
+            && let Ok(mut devices) = DEVICES.lock()
+        {
+            *devices = inventory
+                .audio
+                .into_iter()
+                .filter_map(Device::new)
+                .collect();
+        }
+    });
+}
+
+fn device_count(input: bool) -> i32 {
+    guarded(0, || {
+        DEVICES.lock().map_or(0, |devices| {
+            devices
+                .iter()
+                .filter(|device| visible(device, input))
+                .count() as i32
+        })
+    })
+}
+
+fn device_field(index: i32, input: bool, uid: bool) -> *const c_char {
+    guarded(ptr::null(), || {
+        let Ok(index) = usize::try_from(index) else {
+            return ptr::null();
+        };
+        let Ok(devices) = DEVICES.lock() else {
+            return ptr::null();
+        };
+        devices
+            .iter()
+            .filter(|device| visible(device, input))
+            .nth(index)
+            .map_or(ptr::null(), |device| {
+                if uid {
+                    device.uid.as_ptr()
+                } else {
+                    device.name.as_ptr()
+                }
+            })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_output_device_count() -> i32 {
+    device_count(false)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_input_device_count() -> i32 {
+    device_count(true)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_output_device_uid(index: i32) -> *const c_char {
+    device_field(index, false, true)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_output_device_name(index: i32) -> *const c_char {
+    device_field(index, false, false)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_input_device_uid(index: i32) -> *const c_char {
+    device_field(index, true, true)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_input_device_name(index: i32) -> *const c_char {
+    device_field(index, true, false)
+}
+
+unsafe fn set_device(handle: *mut NotaEngine, value: *const c_char, input: bool) -> NotaResult {
+    change(handle, |engine| {
+        let uid = if value.is_null() {
+            ""
+        } else {
+            unsafe { utf8(value)? }
+        };
+        let field = if input {
+            &mut engine.audio.input_uid
+        } else {
+            &mut engine.audio.output_uid
+        };
+        *field = uid.to_owned();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// A non-null UID must point to a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_set_output_device(
+    handle: *mut NotaEngine,
+    uid: *const c_char,
+) -> NotaResult {
+    unsafe { set_device(handle, uid, false) }
+}
+
+/// # Safety
+/// A non-null UID must point to a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_set_input_device(
+    handle: *mut NotaEngine,
+    uid: *const c_char,
+) -> NotaResult {
+    unsafe { set_device(handle, uid, true) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_output_device(handle: *const NotaEngine) -> *const c_char {
+    access(handle, c"".as_ptr(), c"".as_ptr(), |engine| {
+        text(&engine.audio.output_uid)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_input_device(handle: *const NotaEngine) -> *const c_char {
+    access(handle, c"".as_ptr(), c"".as_ptr(), |engine| {
+        text(&engine.audio.input_uid)
+    })
+}
+
+unsafe fn effective_uid(handle: *const NotaEngine, out: *mut c_char, cap: i32, input: bool) -> i32 {
+    access(handle, 0, 0, |engine| {
+        let chosen = if input {
+            &engine.audio.input_uid
+        } else {
+            &engine.audio.output_uid
+        };
+        let Ok(devices) = DEVICES.lock() else {
+            return 0;
+        };
+        let found = devices
+            .iter()
+            .find(|device| visible(device, input) && &device.parameters.id == chosen)
+            .or_else(|| {
+                devices.iter().find(|device| {
+                    visible(device, input)
+                        && if input {
+                            device.parameters.is_default_input
+                        } else {
+                            device.parameters.is_default_output
+                        }
+                })
+            });
+        let output = engine.audio.output.as_ref().filter(|_| !input);
+        let value = found
+            .map(|device| device.uid.as_bytes())
+            .or_else(|| output.map(|device| device.device_id.as_bytes()))
+            .unwrap_or_default();
+        if !out.is_null() && cap > 0 {
+            let len = value.len().min(cap as usize - 1);
+            unsafe {
+                ptr::copy_nonoverlapping(value.as_ptr(), out.cast(), len);
+                out.add(len).write(0);
+            }
+        }
+        value.len().min(i32::MAX as usize) as i32
+    })
+}
+
+/// # Safety
+/// A non-null output must be writable for `cap` bytes when `cap` is positive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_effective_input_uid(
+    handle: *const NotaEngine,
+    out: *mut c_char,
+    cap: i32,
+) -> i32 {
+    unsafe { effective_uid(handle, out, cap, true) }
+}
+
+/// # Safety
+/// A non-null output must be writable for `cap` bytes when `cap` is positive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_effective_output_uid(
+    handle: *const NotaEngine,
+    out: *mut c_char,
+    cap: i32,
+) -> i32 {
+    unsafe { effective_uid(handle, out, cap, false) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_set_sample_rate(handle: *mut NotaEngine, rate: f64) -> NotaResult {
+    change(handle, |engine| {
+        engine.audio.sample_rate = if rate > 0.0 { rate } else { 0.0 };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_set_buffer_frames(handle: *mut NotaEngine, frames: i32) -> NotaResult {
+    change(handle, |engine| {
+        engine.audio.buffer_frames = frames.max(0);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_set_wasapi_exclusive(handle: *mut NotaEngine, on: i32) -> NotaResult {
+    change(handle, |engine| {
+        engine.audio.exclusive = on != 0;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_apply(handle: *mut NotaEngine) -> NotaResult {
+    change(handle, |engine| engine.start_runtime(true))
+}
+
+macro_rules! audio_getter {
+    ($name:ident, $ty:ty, $default:expr, |$audio:ident| $expr:expr) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(handle: *const NotaEngine) -> $ty {
+            access(handle, $default, $default, |engine| {
+                let $audio = &engine.audio;
+                $expr
+            })
+        }
+    };
+}
+
+audio_getter!(nota_audio_sample_rate, f64, 0.0, |audio| audio.sample_rate);
+audio_getter!(nota_audio_buffer_frames, i32, 0, |audio| audio
+    .buffer_frames);
+audio_getter!(nota_audio_wasapi_exclusive, i32, 0, |audio| i32::from(
+    audio.exclusive
+));
+audio_getter!(nota_audio_negotiated_sample_rate, f64, 0.0, |audio| audio
+    .output
+    .as_ref()
+    .map_or(0.0, |output| f64::from(output.sample_rate)));
+audio_getter!(nota_audio_negotiated_buffer_frames, i32, 0, |audio| audio
+    .output
+    .as_ref()
+    .and_then(|output| i32::try_from(output.buffer_frames?).ok())
+    .unwrap_or(0));
+audio_getter!(nota_audio_exclusive_fallback, i32, 0, |audio| i32::from(
+    audio.exclusive_fallback
+));
+audio_getter!(nota_audio_silent_fallback, i32, 0, |audio| i32::from(
+    audio.silent_fallback
+));
+audio_getter!(
+    nota_audio_fallback_reason,
+    *const c_char,
+    c"".as_ptr(),
+    |audio| text(&audio.output_error)
+);
+audio_getter!(nota_audio_output_latency_frames, i32, 0, |audio| audio
+    .output
+    .as_ref()
+    .and_then(|output| i32::try_from(output.latency_frames?).ok())
+    .unwrap_or(0));
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_poll_device_event(handle: *mut NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| {
+        let event = engine.runtime.device_event();
+        let previous = std::mem::replace(&mut engine.audio.device_event, event);
+        if event == previous { 0 } else { event }
+    })
+}

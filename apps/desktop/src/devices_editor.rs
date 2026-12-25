@@ -13,12 +13,23 @@ mod racks;
 use parameters::{AutomationEditor, parameter_groups, parameters};
 use racks::{RackInspector, rack_kind};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct HostedApproval {
     pub(crate) stamp: Stamp,
     pub(crate) track: TrackId,
     pub(crate) device: DeviceId,
     pub(crate) plugin_id: ndms_plugins::PluginId,
+    #[cfg(unix)]
+    pub(crate) binary: Option<ndms_plugins::ApprovedBinary>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BinarySelection {
+    pub(crate) stamp: Stamp,
+    pub(crate) track: TrackId,
+    pub(crate) format: ndms_plugins::BinaryFormat,
+    pub(crate) expected: Option<ndms_plugins::PluginId>,
 }
 
 #[derive(Default)]
@@ -72,6 +83,22 @@ impl DeviceEditor {
         return self.plugins.take_approval();
         #[cfg(not(target_os = "macos"))]
         None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_binary_selection_request(&mut self) -> Option<BinarySelection> {
+        self.plugins.take_binary_selection_request()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_binary_candidate(
+        &mut self,
+        request: BinarySelection,
+        candidate: Result<ndms_plugins::StagedBinary, String>,
+        session: Option<&ProjectSession>,
+    ) {
+        self.plugins
+            .set_binary_candidate(request, candidate, session);
     }
 
     pub(crate) fn refresh(&mut self, session: &ProjectSession, track: Option<TrackId>) {
@@ -182,7 +209,8 @@ impl DeviceEditor {
 
                         #[cfg(target_os = "macos")]
                         if stage == DeviceKind::Audio {
-                            self.plugins.catalog(ui, track, values.len(), commands);
+                            self.plugins
+                                .catalog(ui, session, track, values.len(), commands);
                         }
 
                         if values.is_empty() {
@@ -462,7 +490,7 @@ fn midi_kind(kind: i32) -> Option<ndms_midi_effects::MidiEffectKind> {
 
 fn card_name(card: Card<'_>) -> String {
     #[cfg(target_os = "macos")]
-    if plugins::supported(card) {
+    if plugins::plugin_id(card) == Some(ndms_plugins::PluginId::AppleLowPass) {
         return "Apple Lowpass".into();
     }
     if kind(card) == Some(-1) || card.value["pluginId"].is_string() {
@@ -1075,15 +1103,12 @@ mod tests {
         let enable = text_position(&shapes, "Allow Apple Lowpass processing");
         let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(enable));
         assert!(commands.is_empty());
-        assert_eq!(
-            editor.poll_runtime_approval(),
-            Some(HostedApproval {
-                stamp: session.stamp(),
-                track,
-                device,
-                plugin_id,
-            })
-        );
+        let approval = editor.poll_runtime_approval().unwrap();
+        assert_eq!(approval.stamp, session.stamp());
+        assert_eq!(approval.track, track);
+        assert_eq!(approval.device, device);
+        assert_eq!(approval.plugin_id, plugin_id);
+        assert!(approval.binary.is_none());
         assert!(editor.poll_runtime_approval().is_none());
         let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
         let bypass = text_position(&shapes, "Bypass");

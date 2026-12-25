@@ -7,6 +7,7 @@ use eframe::egui::{
 use ndms_export::ExportFormat;
 use ndms_session::Command;
 
+use crate::settings::{Preferences, Shortcut};
 use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{
@@ -56,14 +57,22 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             self.scripts_window(ctx, actions);
             self.connections_windows(ctx, actions);
+            self.settings.show(ctx);
         }
         self.dialog(ctx, actions);
     }
 
     fn top(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let mut open_settings = false;
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         egui::TopBottomPanel::top("project-bar")
             .exact_height(60.0)
-            .frame(panel(PANEL, 16, 0))
+            .frame(panel(
+                surface(PANEL, self.settings.preview().classic),
+                16,
+                0,
+            ))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let compact_title = ui.available_width() < 1000.0;
@@ -72,18 +81,25 @@ impl Desktop {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
-                    ui.menu_button("File", |ui| {
+                    ui.menu_button(tr("File"), |ui| {
                         menu(
                             ui,
-                            "New project",
-                            "⌘N",
+                            tr("New project"),
+                            &self.settings.current.label(ctx, Shortcut::New),
                             true,
                             Action::Transition(Transition::New),
                             actions,
                         );
-                        menu(ui, "Open project…", "⌘O", true, Action::OpenPicker, actions);
+                        menu(
+                            ui,
+                            tr("Open project…"),
+                            &self.settings.current.label(ctx, Shortcut::Open),
+                            true,
+                            Action::OpenPicker,
+                            actions,
+                        );
                         if !self.recent.is_empty() {
-                            ui.menu_button("Open recent", |ui| {
+                            ui.menu_button(tr("Open recent"), |ui| {
                                 for path in &self.recent {
                                     if ui
                                         .button(files::title(path))
@@ -100,7 +116,7 @@ impl Desktop {
                         }
                         menu(
                             ui,
-                            "Import audio…",
+                            tr("Import audio…"),
                             "",
                             self.workspace.is_some(),
                             Action::ImportAudio,
@@ -108,15 +124,15 @@ impl Desktop {
                         );
                         menu(
                             ui,
-                            "Save as…",
-                            "⌘S",
+                            tr("Save as…"),
+                            &self.settings.current.label(ctx, Shortcut::SaveAs),
                             self.workspace.is_some(),
                             Action::SaveAs { version: false },
                             actions,
                         );
                         menu(
                             ui,
-                            "Save version as…",
+                            tr("Save version as…"),
                             "",
                             self.workspace.is_some(),
                             Action::SaveAs { version: true },
@@ -124,7 +140,7 @@ impl Desktop {
                         );
                         menu(
                             ui,
-                            "Version history…",
+                            tr("Version history…"),
                             "",
                             self.path().is_some(),
                             Action::History,
@@ -133,15 +149,15 @@ impl Desktop {
                         ui.separator();
                         menu(
                             ui,
-                            "Export audio…",
-                            "⌘E",
+                            tr("Export audio…"),
+                            &self.settings.current.label(ctx, Shortcut::Export),
                             self.export_ready(),
                             Action::Export,
                             actions,
                         );
                         menu(
                             ui,
-                            "Crash recovery…",
+                            tr("Crash recovery…"),
                             "",
                             self.recovery_offer.is_some(),
                             Action::Recovery,
@@ -149,21 +165,26 @@ impl Desktop {
                         );
                         menu(
                             ui,
-                            "Quit NDMS",
-                            "⌘Q",
+                            tr("Quit NDMS"),
+                            &self.settings.current.label(ctx, Shortcut::Quit),
                             true,
                             Action::Transition(Transition::Quit),
                             actions,
                         );
                     });
-                    ui.menu_button("Tools", |ui| {
+                    ui.menu_button(tr("Tools"), |ui| {
+                        if ui.button(tr("Settings…")).clicked() {
+                            open_settings = true;
+                            ui.close();
+                        }
+                        ui.separator();
                         ui.add_enabled_ui(self.workspace.is_some(), |ui| {
-                            ui.checkbox(&mut self.browser_visible, "Sample browser")
+                            ui.checkbox(&mut self.browser_visible, tr("Sample browser"))
                         });
                         #[cfg(target_os = "macos")]
                         menu(
                             ui,
-                            "Scripts…",
+                            tr("Scripts…"),
                             "",
                             self.workspace.is_some(),
                             Action::OpenScripts,
@@ -184,22 +205,29 @@ impl Desktop {
                             "Remote Control…"
                         };
                         menu(ui, label, "", true, Action::OpenRemote, actions);
-                        menu(ui, "Assistant…", "", true, Action::OpenAssistant, actions);
+                        menu(
+                            ui,
+                            tr("Assistant…"),
+                            "",
+                            true,
+                            Action::OpenAssistant,
+                            actions,
+                        );
                     });
                     if let Some(workspace) = &self.workspace {
-                        ui.menu_button("Edit", |ui| {
+                        ui.menu_button(tr("Edit"), |ui| {
                             menu(
                                 ui,
-                                "Undo",
-                                "⌘Z",
+                                tr("Undo"),
+                                &self.settings.current.label(ctx, Shortcut::Undo),
                                 workspace.session.can_undo(),
                                 Action::Undo,
                                 actions,
                             );
                             menu(
                                 ui,
-                                "Redo",
-                                "⇧⌘Z",
+                                tr("Redo"),
+                                &self.settings.current.label(ctx, Shortcut::Redo),
                                 workspace.session.can_redo(),
                                 Action::Redo,
                                 actions,
@@ -207,8 +235,8 @@ impl Desktop {
                             ui.separator();
                             menu(
                                 ui,
-                                "Rename track…",
-                                "F2",
+                                tr("Rename track…"),
+                                &self.settings.current.label(ctx, Shortcut::Rename),
                                 workspace.arrangement.selection.is_some(),
                                 Action::Rename,
                                 actions,
@@ -229,7 +257,7 @@ impl Desktop {
                                 .map_or("Untitled".into(), |path| path.to_string_lossy()),
                         );
                         if workspace.session.is_dirty() {
-                            ui.label(RichText::new("Unsaved").size(11.0).color(AMBER));
+                            ui.label(RichText::new(tr("Unsaved")).size(11.0).color(AMBER));
                         }
                     }
                     if let Some(workspace) = &self.workspace {
@@ -238,7 +266,7 @@ impl Desktop {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add(quiet_button("Devices"))
+                            .add(quiet_button(tr("Devices")))
                             .on_hover_text("Audio output and MIDI ports")
                             .clicked()
                         {
@@ -258,22 +286,30 @@ impl Desktop {
                                     actions.push(Action::CancelExport);
                                 }
                             } else if ui
-                                .add_enabled(self.export_ready(), quiet_button("Export audio…"))
+                                .add_enabled(self.export_ready(), quiet_button(tr("Export audio…")))
                                 .on_disabled_hover_text(self.render_block_reason())
                                 .clicked()
                             {
                                 actions.push(Action::Export);
                             }
                             if ui
-                                .add(primary_button("Save as…"))
-                                .on_hover_text("Save a new .nota bundle  ·  ⌘S")
+                                .add(primary_button(tr("Save as…")))
+                                .on_hover_text(format!(
+                                    "{}  ·  {}",
+                                    tr("Save a new .nota bundle"),
+                                    self.settings.current.label(ctx, Shortcut::SaveAs)
+                                ))
                                 .clicked()
                             {
                                 actions.push(Action::SaveAs { version: false });
                             }
                         } else if ui
-                            .add(quiet_button("Open…"))
-                            .on_hover_text("Open a .nota bundle  ·  ⌘O")
+                            .add(quiet_button(tr("Open…")))
+                            .on_hover_text(format!(
+                                "{}  ·  {}",
+                                tr("Open a .nota bundle"),
+                                self.settings.current.label(ctx, Shortcut::Open)
+                            ))
                             .clicked()
                         {
                             actions.push(Action::OpenPicker);
@@ -284,9 +320,14 @@ impl Desktop {
                 ui.painter()
                     .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE));
             });
+        if open_settings {
+            self.settings.open();
+        }
     }
 
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         let play_ready = self.play_ready();
         let Some(workspace) = &mut self.workspace else {
             return;
@@ -311,19 +352,23 @@ impl Desktop {
         );
         egui::TopBottomPanel::top("transport")
             .exact_height(68.0)
-            .frame(panel(BASE, 15, 0))
+            .frame(panel(surface(BASE, self.settings.preview().classic), 15, 0))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let rewind = ui
                         .add_sized([38.0, 34.0], quiet_button("|<"))
-                        .on_hover_text("Return to the start  ·  Home");
+                        .on_hover_text(format!(
+                            "{}  ·  {}",
+                            tr("Return to the start"),
+                            self.settings.current.label(ctx, Shortcut::Home)
+                        ));
                     rewind.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Return to start")
                     });
                     if rewind.clicked() {
                         actions.push(Action::Seek(0.0));
                     }
-                    let play = if playing { "Pause" } else { "Play" };
+                    let play = if playing { tr("Pause") } else { tr("Play") };
                     let button = if playing {
                         primary_button(play)
                     } else {
@@ -334,14 +379,18 @@ impl Desktop {
                             ui.add_sized([64.0, 34.0], button)
                         })
                         .inner
-                        .on_hover_text("Playback  ·  Space")
+                        .on_hover_text(format!(
+                            "{}  ·  {}",
+                            tr("Playback"),
+                            self.settings.current.label(ctx, Shortcut::Play)
+                        ))
                         .on_disabled_hover_text("Play needs a supported audio arrangement")
                         .clicked()
                     {
                         actions.push(Action::PlayStop);
                     }
                     if ui
-                        .add_sized([52.0, 34.0], quiet_button("Stop"))
+                        .add_sized([52.0, 34.0], quiet_button(tr("Stop")))
                         .on_hover_text("Stop and rewind")
                         .clicked()
                     {
@@ -396,24 +445,32 @@ impl Desktop {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .toggle_value(&mut self.show_inspector, "Inspector")
+                            .toggle_value(&mut self.show_inspector, tr("Inspector"))
                             .changed()
                         {
                             ctx.request_repaint();
                         }
-                        if ui.toggle_value(&mut self.show_mixer, "Mixer").changed() {
+                        if ui.toggle_value(&mut self.show_mixer, tr("Mixer")).changed() {
                             ctx.request_repaint();
                         }
                         if ui
-                            .add_enabled(workspace.session.can_redo(), quiet_button("Redo"))
-                            .on_hover_text("Redo  ·  ⇧⌘Z")
+                            .add_enabled(workspace.session.can_redo(), quiet_button(tr("Redo")))
+                            .on_hover_text(format!(
+                                "{}  ·  {}",
+                                tr("Redo"),
+                                self.settings.current.label(ctx, Shortcut::Redo)
+                            ))
                             .clicked()
                         {
                             actions.push(Action::Redo);
                         }
                         if ui
-                            .add_enabled(workspace.session.can_undo(), quiet_button("Undo"))
-                            .on_hover_text("Undo  ·  ⌘Z")
+                            .add_enabled(workspace.session.can_undo(), quiet_button(tr("Undo")))
+                            .on_hover_text(format!(
+                                "{}  ·  {}",
+                                tr("Undo"),
+                                self.settings.current.label(ctx, Shortcut::Undo)
+                            ))
                             .clicked()
                         {
                             actions.push(Action::Undo);
@@ -424,17 +481,23 @@ impl Desktop {
     }
 
     fn timeline(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         let Some(workspace) = &mut self.workspace else {
             return;
         };
         egui::CentralPanel::default()
-            .frame(panel(CANVAS, 0, 0))
+            .frame(panel(
+                surface(CANVAS, self.settings.preview().classic),
+                0,
+                0,
+            ))
             .show(ctx, |ui| {
-                panel(BASE, 11, 3).show(ui, |ui| {
+                panel(surface(BASE, self.settings.preview().classic), 11, 3).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.view, View::Arrangement, "Arrangement");
-                        ui.selectable_value(&mut self.view, View::Session, "Session");
-                        ui.selectable_value(&mut self.view, View::Modular, "Modular");
+                        ui.selectable_value(&mut self.view, View::Arrangement, tr("Arrangement"));
+                        ui.selectable_value(&mut self.view, View::Session, tr("Session"));
+                        ui.selectable_value(&mut self.view, View::Modular, tr("Modular"));
                     });
                 });
                 if self.view != View::Arrangement {
@@ -468,15 +531,15 @@ impl Desktop {
                     return;
                 }
                 let compact = ui.available_width() < 580.0;
-                panel(PANEL, 13, 8).show(ui, |ui| {
+                panel(surface(PANEL, self.settings.preview().classic), 13, 8).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(strong("Tracks", 15.0));
+                        ui.label(strong(tr("Tracks"), 15.0));
                         ui.add_space(8.0);
                         if ui
                             .add(quiet_button(if compact {
                                 "Add track"
                             } else {
-                                "Add audio track"
+                                tr("Add audio track")
                             }))
                             .clicked()
                         {
@@ -548,7 +611,7 @@ impl Desktop {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         ui.label(strong("No tracks in this project", 21.0));
                         ui.add_space(6.0);
-                        if ui.add(primary_button("Add audio track")).clicked() {
+                        if ui.add(primary_button(tr("Add audio track"))).clicked() {
                             actions.push(Action::AddTrack);
                         }
                     });
@@ -564,7 +627,11 @@ impl Desktop {
         egui::SidePanel::left("sample-browser")
             .exact_width(232.0)
             .resizable(false)
-            .frame(panel(PANEL, 10, 7))
+            .frame(panel(
+                surface(PANEL, self.settings.preview().classic),
+                10,
+                7,
+            ))
             .show(ctx, |ui| {
                 self.browser.show(
                     ui,
@@ -583,7 +650,7 @@ impl Desktop {
         let height = (ctx.content_rect().height() * 0.34).clamp(178.0, 310.0);
         egui::TopBottomPanel::bottom("clip-editor-dock")
             .exact_height(height)
-            .frame(panel(BASE, 13, 5))
+            .frame(panel(surface(BASE, self.settings.preview().classic), 13, 5))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(strong("Clip editor", 16.0));
@@ -631,12 +698,20 @@ impl Desktop {
             return;
         };
         if self.scripts_visible {
+            let mcp_scripting_available = self.mcp.server.is_some()
+                && self.mcp.toolsets.split(',').any(|group| {
+                    let group = group.trim();
+                    group.eq_ignore_ascii_case("all") || group.eq_ignore_ascii_case("scripting")
+                });
             egui::Window::new("Scripts")
                 .open(&mut self.scripts_visible)
                 .default_size([660.0, 466.0])
                 .vscroll(true)
                 .show(ctx, |ui| {
-                    if let Some(action) = self.scripts.show(ui, &workspace.session) {
+                    if let Some(action) =
+                        self.scripts
+                            .show(ui, &workspace.session, mcp_scripting_available)
+                    {
                         actions.push(Action::Script(action));
                     }
                 });
@@ -650,7 +725,7 @@ impl Desktop {
             .expect("a dock requires a workspace");
         egui::TopBottomPanel::bottom("mixer-dock")
             .exact_height(196.0)
-            .frame(panel(BASE, 13, 5))
+            .frame(panel(surface(BASE, self.settings.preview().classic), 13, 5))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 ui.painter()
@@ -727,7 +802,11 @@ impl Desktop {
                     egui::Window::new("Mixer").show(ctx, &mut content);
                 } else {
                     egui::CentralPanel::default()
-                        .frame(panel(BASE, 13, 10))
+                        .frame(panel(
+                            surface(BASE, self.settings.preview().classic),
+                            13,
+                            10,
+                        ))
                         .show(ctx, &mut content);
                 }
             },
@@ -741,6 +820,8 @@ impl Desktop {
     }
 
     fn inspect(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         let workspace = self
             .workspace
             .as_ref()
@@ -748,21 +829,25 @@ impl Desktop {
         egui::SidePanel::right("inspector")
             .exact_width(254.0)
             .resizable(false)
-            .frame(panel(PANEL, 14, 11))
+            .frame(panel(
+                surface(PANEL, self.settings.preview().classic),
+                14,
+                11,
+            ))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 ui.painter()
                     .vline(rect.left() - 0.5, rect.y_range(), Stroke::new(1.0, LINE));
-                ui.label(strong("Inspector", 16.0));
+                ui.label(strong(tr("Inspector"), 16.0));
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.inspector, Inspector::Selection, "Selection");
-                    ui.selectable_value(&mut self.inspector, Inspector::Project, "Project");
-                    ui.selectable_value(&mut self.inspector, Inspector::Devices, "Devices");
+                    ui.selectable_value(&mut self.inspector, Inspector::Selection, tr("Selection"));
+                    ui.selectable_value(&mut self.inspector, Inspector::Project, tr("Project"));
+                    ui.selectable_value(&mut self.inspector, Inspector::Devices, tr("Devices"));
                     let issues = workspace.issue_count();
                     let label = if issues == 0 {
-                        "Issues".into()
+                        tr("Issues").into()
                     } else {
-                        format!("Issues ({issues})")
+                        format!("{} ({issues})", tr("Issues"))
                     };
                     ui.selectable_value(&mut self.inspector, Inspector::Issues, label);
                 });
@@ -785,7 +870,9 @@ impl Desktop {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         match self.inspector {
-                            Inspector::Selection => inspect_selection(ui, workspace, actions),
+                            Inspector::Selection => {
+                                inspect_selection(ui, workspace, actions, &self.settings.current)
+                            }
                             Inspector::Project => {
                                 ui.label(strong(workspace.title(), 20.0));
                                 let document = workspace.session.document();
@@ -794,7 +881,11 @@ impl Desktop {
                                     "Project format",
                                     &format!("v{}", document.original_version()),
                                 );
-                                property(ui, "Tracks", &workspace.song.tracks.len().to_string());
+                                property(
+                                    ui,
+                                    tr("Tracks"),
+                                    &workspace.song.tracks.len().to_string(),
+                                );
                                 property(
                                     ui,
                                     "Arrangement clips",
@@ -814,7 +905,7 @@ impl Desktop {
                                             .size(11.0)
                                             .color(MUTED),
                                     );
-                                    if ui.add(quiet_button("Version history…")).clicked() {
+                                    if ui.add(quiet_button(tr("Version history…"))).clicked() {
                                         actions.push(Action::History);
                                     }
                                 }
@@ -833,7 +924,11 @@ impl Desktop {
     fn footer(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         egui::TopBottomPanel::bottom("status")
             .exact_height(31.0)
-            .frame(panel(PANEL, 13, 0))
+            .frame(panel(
+                surface(PANEL, self.settings.preview().classic),
+                13,
+                0,
+            ))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let end = self.playback.summary();
@@ -916,8 +1011,14 @@ impl Desktop {
     }
 
     fn welcome(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         egui::CentralPanel::default()
-            .frame(panel(CANVAS, 0, 0))
+            .frame(panel(
+                surface(CANVAS, self.settings.preview().classic),
+                0,
+                0,
+            ))
             .show(ctx, |ui| {
                 let frame = ui.available_rect_before_wrap();
                 let width = frame.width().min(1000.0);
@@ -949,15 +1050,15 @@ impl Desktop {
                     ui.add_space(24.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add(primary_button("Open project…"))
-                            .on_hover_text("⌘O")
+                            .add(primary_button(tr("Open project…")))
+                            .on_hover_text(self.settings.current.label(ctx, Shortcut::Open))
                             .clicked()
                         {
                             actions.push(Action::OpenPicker);
                         }
                         if ui
-                            .add(quiet_button("New project"))
-                            .on_hover_text("⌘N")
+                            .add(quiet_button(tr("New project")))
+                            .on_hover_text(self.settings.current.label(ctx, Shortcut::New))
                             .clicked()
                         {
                             actions.push(Action::Transition(Transition::New));
@@ -1055,6 +1156,9 @@ impl Desktop {
                 if let Some(server) = server {
                     let endpoint = format!("http://{}/mcp", server.local_addr());
                     property(ui, "Toolsets", &self.mcp.toolsets);
+                    if self.mcp.allow_transport {
+                        ui.label(secondary("Playback commands allowed"));
+                    }
                     ui.horizontal(|ui| {
                         ui.label(digits(&endpoint, 12.0))
                             .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
@@ -1093,9 +1197,8 @@ impl Desktop {
                             });
                             ui.end_row();
                         });
-                    if let Some(error) = &self.mcp.error {
-                        ui.label(RichText::new(error).color(DANGER));
-                    }
+                    ui.checkbox(&mut self.mcp.allow_transport, "Allow playback commands")
+                        .on_hover_text("Allow local clients to play, stop, and seek.");
                     if ui
                         .add_enabled(
                             self.workspace.is_some(),
@@ -1106,6 +1209,9 @@ impl Desktop {
                     {
                         actions.push(Action::StartMcp);
                     }
+                }
+                if let Some(error) = &self.mcp.error {
+                    ui.label(RichText::new(error).color(DANGER));
                 }
             });
         self.mcp.visible = visible;
@@ -1542,7 +1648,12 @@ fn take_mixer(input: mixer::MixerInput, actions: &mut Vec<Action>) {
     }
 }
 
-fn inspect_selection(ui: &mut Ui, workspace: &Workspace, actions: &mut Vec<Action>) {
+fn inspect_selection(
+    ui: &mut Ui,
+    workspace: &Workspace,
+    actions: &mut Vec<Action>,
+    prefs: &Preferences,
+) {
     let Some(selection) = workspace.arrangement.selection else {
         ui.label(secondary("Select a track or clip in the arrangement."));
         return;
@@ -1590,8 +1701,8 @@ fn inspect_selection(ui: &mut Ui, workspace: &Workspace, actions: &mut Vec<Actio
     )));
     ui.label(strong(&track.title, 20.0).color(tone));
     if ui
-        .add(quiet_button("Rename track…"))
-        .on_hover_text("F2")
+        .add(quiet_button(prefs.language.text("Rename track…")))
+        .on_hover_text(prefs.label(ui.ctx(), Shortcut::Rename))
         .clicked()
     {
         actions.push(Action::Rename);

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::TransportView;
 
+mod arrangement;
 mod automation;
 mod device;
 
@@ -76,6 +77,7 @@ impl Toolsets {
 pub(crate) enum Access {
     Read,
     Reference,
+    Transport,
     Change,
     Destroy,
 }
@@ -105,6 +107,11 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         "raw" => json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
             "index":{"type":"integer"},"id":{"type":"string"},"value":{"type":"number"}
         },"required":["value"],"additionalProperties":false}}),
+        "controller_points" => {
+            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            "beat":{"type":"number"},"value":{"type":"number"}
+        },"required":["beat","value"],"additionalProperties":false}})
+        }
         "points" => {
             json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
             "beat":{"type":"number"},"value":{"type":"number"},"curve":{"type":"number"}
@@ -167,7 +174,7 @@ impl Tool {
                 "boolean" => value.is_boolean(),
                 "string" => value.is_string(),
                 "object" | "device" => value.is_object(),
-                "array" | "raw" | "points" | "notes" | "edits" => value
+                "array" | "raw" | "points" | "controller_points" | "notes" | "edits" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "any" => true,
@@ -189,6 +196,46 @@ macro_rules! tool {
 }
 
 static TOOLS: &[Tool] = &[
+    tool!(
+        "play",
+        ["core"],
+        Transport,
+        "Start playback from the current playhead."
+    ),
+    tool!("stop", ["core"], Transport, "Stop playback."),
+    tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
+    tool!("get_effect_rack_macros", ["devices"], Read, "Read the audio rack's macro knobs.", "trackId":"integer","deviceIndex":"integer"),
+    tool!("list_effect_rack_mappings", ["devices"], Read, "List the audio rack's macro mappings.", "trackId":"integer","deviceIndex":"integer"),
+    tool!("duplicate_effect_rack_chain", ["devices"], Change, "Copy an audio rack chain and its macro mappings.", "trackId":"integer","deviceIndex":"integer","chain":"integer"),
+    tool!("get_midi_rack_macros", ["devices"], Read, "Read the MIDI rack's macro knobs.", "trackId":"integer","midiIndex":"integer"),
+    tool!("list_midi_rack_mappings", ["devices"], Read, "List the MIDI rack's macro mappings.", "trackId":"integer","midiIndex":"integer"),
+    tool!("duplicate_midi_rack_chain", ["devices"], Change, "Copy a MIDI rack chain and its macro mappings.", "trackId":"integer","midiIndex":"integer","chain":"integer"),
+    tool!("move_midi_rack_chain_device", ["devices"], Change, "Move a MIDI effect within its rack chain.", "trackId":"integer","midiIndex":"integer","chain":"integer","from":"integer","to":"integer"),
+    tool!("get_macros", ["instruments"], Read, "Read an instrument rack's macro knobs.", "trackId":"integer"),
+    tool!("list_macro_mappings", ["instruments"], Read, "List an instrument rack's macro mappings.", "trackId":"integer"),
+    tool!("duplicate_rack_chain", ["instruments"], Change, "Copy an instrument rack chain and its macro mappings.", "trackId":"integer","chain":"integer"),
+    tool!("list_rack_chain_midi_fx", ["instruments"], Read, "List ordered MIDI effects in an instrument rack chain.", "trackId":"integer","chain":"integer"),
+    tool!("move_rack_chain_midi_fx", ["instruments"], Change, "Move a MIDI effect within an instrument rack chain.", "trackId":"integer","chain":"integer","from":"integer","to":"integer"),
+    tool!("get_session_notes", ["session"], Read, "Read the notes in a Session MIDI slot.", "trackId":"integer","scene":"integer"),
+    tool!("ungroup", ["arrangement"], Change, "Dissolve a group and reparent its children to the group's parent.", "groupId":"integer"),
+    tool!("get_clip_controllers", ["arrangement"], Read, "Read channel-one controller curves in a MIDI clip.", "trackId":"integer","clipIndex":"integer"),
+    tool!("set_clip_controller", ["arrangement"], Change, "Replace a channel-one controller curve in a MIDI clip atomically.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
+    tool!(
+        "list_sections",
+        ["project"],
+        Read,
+        "Read arrangement sections in start order."
+    ),
+    tool!("get_piano_fold", ["arrangement"], Read, "Read the piano-roll fold flag.", "trackId":"integer"),
+    tool!("get_group_link", ["arrangement"], Read, "Read the group edit-link flag.", "trackId":"integer"),
+    tool!("get_track_monitor", ["mixer"], Read, "Read the saved track input-monitor flag.", "trackId":"integer"),
+    tool!("get_input_channels", ["mixer"], Read, "Read a track's legacy first-pair input channel setting.", "trackId":"integer"),
+    tool!("get_record_input", ["mixer"], Read, "Read a track's input source index.", "trackId":"integer"),
+    tool!("set_record_input", ["mixer"], Change, "Select a track's saved recording route.", "trackId":"integer","source":"integer"),
+    tool!("set_input_channels", ["mixer"], Change, "Select an audio track's saved first-pair input channels.", "trackId":"integer","channels":"integer"),
+    tool!("set_track_input", ["mixer"], Change, "Select the saved one-based hardware-input channel or aligned stereo pair.", "trackId":"integer","first":"integer","width":"integer"),
+    tool!("get_device_sidechain", ["devices"], Read, "Read built-in device sidechain routing.", "trackId":"integer","deviceIndex":"integer"),
+    tool!("set_device_sidechain", ["devices"], Change, "Select the whole-track sidechain source for a built-in device.", "trackId":"integer","deviceIndex":"integer","sourceTrackId":"integer","tapPre":"boolean?","gainDb":"number?","sourcePart":"integer?"),
     tool!("get_effect_rack", ["devices"], Read, "Read an audio effect rack and its chain layout.", "trackId":"integer", "deviceIndex":"integer"),
     tool!("get_midi_rack", ["devices"], Read, "Read a MIDI effect rack and its chain layout.", "trackId":"integer", "midiIndex":"integer"),
     tool!("get_rack", ["instruments"], Read, "Read an instrument rack or its nested Drum Rack layout.", "trackId":"integer", "nestedChain":"integer?"),
@@ -451,6 +498,8 @@ pub(crate) fn query(
             })).collect::<Vec<_>>()))
         }
         "list_automation" | "get_automation_points" => automation::query(name, args, session),
+        "get_clip_controllers" | "get_session_notes" | "list_sections" | "get_piano_fold" | "get_group_link" |
+        "get_track_monitor" | "get_input_channels" | "get_record_input" => arrangement::query(name, args, session),
         _ => device::query(name, args, session, state),
     }
 }
@@ -543,20 +592,25 @@ pub(crate) fn edit(
             let clip = session
                 .clip_id(track, kind, index)
                 .ok_or("Unknown clip index")?;
-            let mut commands = vec![Command::MoveClip {
-                clip,
-                track,
-                start_beat: number(&args["newStartBeat"], f64::NAN),
-            }];
-            if name == "trim_clip" {
+            let start_beat = number(&args["newStartBeat"], f64::NAN);
+            let commands = if name == "trim_clip" {
                 if kind != ClipKind::Midi {
                     return Err("Audio clip trimming by beat is unavailable".into());
                 }
-                commands.push(Command::ResizeMidiClip {
+                vec![
+                    Command::TrimMidiClipStart { clip, start_beat },
+                    Command::ResizeMidiClip {
+                        clip,
+                        length_beats: number(&args["newLengthBeats"], f64::NAN),
+                    },
+                ]
+            } else {
+                vec![Command::MoveClip {
                     clip,
-                    length_beats: number(&args["newLengthBeats"], f64::NAN),
-                });
-            }
+                    track,
+                    start_beat,
+                }]
+            };
             apply(session, &commands)?;
             Ok(Value::Null)
         }
@@ -614,6 +668,11 @@ pub(crate) fn edit(
             Ok(Value::Null)
         }
         "set_automation_points" => automation::edit(args, session, expected),
+        "set_clip_controller"
+        | "set_record_input"
+        | "set_input_channels"
+        | "set_track_input"
+        | "ungroup" => arrangement::edit(name, args, session, expected),
         "set_device_params"
         | "add_device"
         | "remove_device"
@@ -622,7 +681,13 @@ pub(crate) fn edit(
         | "add_midi_fx"
         | "remove_midi_fx"
         | "set_midi_fx_bypass"
-        | "set_track_instrument" => device::edit(name, args, session, expected, transport),
+        | "set_track_instrument"
+        | "set_device_sidechain"
+        | "duplicate_effect_rack_chain"
+        | "duplicate_midi_rack_chain"
+        | "move_midi_rack_chain_device"
+        | "duplicate_rack_chain"
+        | "move_rack_chain_midi_fx" => device::edit(name, args, session, expected, transport),
         "apply_edits" => {
             let edits = items(&args["edits"]);
             if edits.is_empty() {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -11,12 +11,11 @@ use std::{
     time::Duration,
 };
 
-use crate::wire;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{
-    AudioBlock, BLOCK_FRAMES, EditorInfo, PluginError, PluginHost, PluginId, PluginInfo,
-    PluginState,
+    ApprovedBinary, AudioBlock, BLOCK_FRAMES, EditorInfo, PluginError, PluginHost, PluginId,
+    PluginInfo, PluginState,
 };
 
 const MAX_CALLBACK_FRAMES: usize = 65_536;
@@ -248,22 +247,27 @@ pub fn start_playback_for_callback(
 /// Starts playback for the exact binary or bundle approved by the caller.
 pub fn start_binary_playback_for_callback(
     config: PlaybackConfig,
-    path: &Path,
+    approval: &ApprovedBinary,
     max_callback_frames: usize,
 ) -> Result<(PluginControl, PluginEffect), PluginError> {
-    let format = config
-        .id
-        .binary_format()
-        .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?;
-    let path = wire::select_binary(format, path)?;
-    start_worker(config, Some(path), max_callback_frames)
+    if config.id.binary_format() != Some(approval.format()) {
+        return Err(PluginError::InvalidRequest(
+            "plugin ID and approved binary format do not match",
+        ));
+    }
+    start_worker(config, Some(approval.clone()), max_callback_frames)
 }
 
 fn start_worker(
     config: PlaybackConfig,
-    path: Option<PathBuf>,
+    approval: Option<ApprovedBinary>,
     max_callback_frames: usize,
 ) -> Result<(PluginControl, PluginEffect), PluginError> {
+    if config.id.binary_format().is_some() && approval.is_none() {
+        return Err(PluginError::InvalidRequest(
+            "binary plugins require explicit approval",
+        ));
+    }
     if !(1..=MAX_CALLBACK_FRAMES).contains(&max_callback_frames) {
         return Err(PluginError::InvalidRequest(
             "invalid maximum device callback size",
@@ -299,7 +303,7 @@ fn start_worker(
                 commands: control_input,
                 events: events_out,
             };
-            let result = worker.run(config, path.as_deref());
+            let result = worker.run(config, approval.as_ref());
             worker.status.revision.store(0, Ordering::Release);
             if let Err(error) = result {
                 let _ = worker.events.push(PluginEvent::Failed(error));
@@ -342,12 +346,16 @@ struct PlaybackWorker {
 }
 
 impl PlaybackWorker {
-    fn run(&mut self, config: PlaybackConfig, path: Option<&Path>) -> Result<(), PluginError> {
-        let mut host = match path {
-            Some(path) => PluginHost::open_binary(
+    fn run(
+        &mut self,
+        config: PlaybackConfig,
+        approval: Option<&ApprovedBinary>,
+    ) -> Result<(), PluginError> {
+        let mut host = match approval {
+            Some(approval) => PluginHost::open_binary(
                 &config.worker,
                 config.id,
-                path,
+                approval,
                 config.sample_rate,
                 config.timeout,
             ),

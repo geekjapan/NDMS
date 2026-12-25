@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// MIDI device ABI adapted from Nota.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::borrow::Cow;
+use std::ffi::c_char;
+
+use ndms_midi_effects::{MidiEffectKind, Parameter};
+use serde_json::{Value, json};
+
+use super::{Node, empty_text, node_index, row_list, text};
+use crate::state::Engine;
+use crate::{NotaEngine, NotaResult, access, change};
+
+fn kind(row: &Value) -> Option<i32> {
+    i32::try_from(row["kind"].as_i64()?).ok()
+}
+
+fn builtin(code: i32) -> Option<MidiEffectKind> {
+    MidiEffectKind::ALL
+        .get(usize::try_from(code).ok()?)
+        .copied()
+}
+
+fn parameter_count(code: i32) -> usize {
+    if code == 6 {
+        8
+    } else {
+        builtin(code).map_or(0, MidiEffectKind::param_count)
+    }
+}
+
+fn param(code: i32, parameter: i32) -> Option<Parameter> {
+    let index = usize::try_from(parameter).ok()?;
+    if code == 6 && index < 8 {
+        return Some(Parameter {
+            name: Cow::Owned(format!("Macro {}", index + 1)),
+            unit: "ratio",
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+        });
+    }
+    builtin(code)?.param(index)
+}
+
+fn node(engine: &Engine, track: i32) -> Option<Node> {
+    let node = node_index(engine, track)?;
+    (node.read(engine.document().manifest())["type"].as_i64() == Some(1)).then_some(node)
+}
+
+pub(super) fn row(engine: &Engine, track: i32, index: i32) -> Option<&Value> {
+    node(engine, track)?.read(engine.document().manifest())["midiEffects"]
+        .get(usize::try_from(index).ok()?)
+}
+
+fn read<T: Copy>(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+    fallback: T,
+    f: impl FnOnce(&Value, i32) -> T,
+) -> T {
+    access(handle, fallback, fallback, |engine| {
+        let Some(row) = row(engine, track, index) else {
+            return fallback;
+        };
+        kind(row).map_or(fallback, |kind| f(row, kind))
+    })
+}
+
+const LABELS: [&str; 8] = [
+    "Nota Arp",
+    "Nota Chord",
+    "Nota Scale",
+    "Nota Length",
+    "Nota Velocity",
+    "Nota Random",
+    "Nota MIDI Effect Rack",
+    "Custom",
+];
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_add_midi_effect(
+    handle: *mut NotaEngine,
+    track: i32,
+    code: i32,
+) -> i32 {
+    access(handle, -1, -1, |engine| {
+        let Some(node) = node(engine, track) else {
+            return -1;
+        };
+        if code == 7 {
+            return engine
+                .edit_manifest(|manifest| {
+                    let rows = row_list(node.get_mut(manifest), "midiEffects")?;
+                    let index = i32::try_from(rows.len()).map_err(|_| NotaResult::InvalidArg)?;
+                    rows.push(crate::custom::empty_row(ndms_custom::Kind::Midi));
+                    Ok(index)
+                })
+                .unwrap_or(-1);
+        }
+        if code == 6 {
+            return engine
+                .edit_document(true, |doc| {
+                    let (doc, row) = crate::midi_rack::midi_rack_row(doc)?;
+                    let mut manifest = doc.manifest().clone();
+                    let rows = row_list(node.get_mut(&mut manifest), "midiEffects")?;
+                    let index = i32::try_from(rows.len()).map_err(|_| NotaResult::InvalidArg)?;
+                    rows.push(row);
+                    Ok((
+                        doc.with_manifest(manifest)
+                            .map_err(|_| NotaResult::InvalidArg)?,
+                        index,
+                    ))
+                })
+                .unwrap_or(-1);
+        }
+        let Some(builtin) = builtin(code) else {
+            return -1;
+        };
+        let values: Vec<_> = (0..builtin.param_count())
+            .filter_map(|index| builtin.param(index).map(|p| p.default))
+            .collect();
+        engine
+            .edit_manifest(|manifest| {
+                let rows = row_list(node.get_mut(manifest), "midiEffects")?;
+                let index = i32::try_from(rows.len()).map_err(|_| NotaResult::InvalidArg)?;
+                rows.push(json!({"kind":code,"params":values,"bypassed":false}));
+                Ok(index)
+            })
+            .unwrap_or(-1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_midi_effect_count(handle: *const NotaEngine, track: i32) -> i32 {
+    access(handle, 0, 0, |engine| {
+        node(engine, track)
+            .and_then(|node| node.read(engine.document().manifest())["midiEffects"].as_array())
+            .map_or(0, |effects| effects.len() as i32)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_move_midi_effect(
+    handle: *mut NotaEngine,
+    track: i32,
+    from: i32,
+    to: i32,
+) -> NotaResult {
+    change(handle, |engine| {
+        let node = node(engine, track).ok_or(NotaResult::Unknown)?;
+        engine.edit_manifest(|manifest| {
+            let rows = row_list(node.get_mut(manifest), "midiEffects")?;
+            let from = from as usize;
+            if from >= rows.len() {
+                return Err(NotaResult::Unknown);
+            }
+            let to = (to.max(0) as usize).min(rows.len() - 1);
+            let row = rows.remove(from);
+            rows.insert(to, row);
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_remove_midi_effect(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+) -> NotaResult {
+    change(handle, |engine| {
+        let node = node(engine, track).ok_or(NotaResult::Unknown)?;
+        engine.edit_manifest(|manifest| {
+            let rows = row_list(node.get_mut(manifest), "midiEffects")?;
+            if index as usize >= rows.len() {
+                return Err(NotaResult::Unknown);
+            }
+            rows.remove(index as usize);
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_kind(handle: *const NotaEngine, track: i32, index: i32) -> i32 {
+    read(handle, track, index, -1, |_, code| code)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_name(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> *const c_char {
+    read(handle, track, index, empty_text(), |_, code| {
+        LABELS
+            .get(code as usize)
+            .map_or_else(empty_text, |&name| text(name))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_param_count(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> i32 {
+    read(handle, track, index, 0, |_, code| {
+        parameter_count(code) as i32
+    })
+}
+
+macro_rules! midi_info {
+    ($symbol:ident, $type:ty, $default:expr, $read:expr) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $symbol(
+            handle: *const NotaEngine,
+            track: i32,
+            index: i32,
+            parameter: i32,
+        ) -> $type {
+            read(handle, track, index, $default, |_, kind| {
+                param(kind, parameter).map_or($default, $read)
+            })
+        }
+    };
+}
+
+midi_info!(
+    nota_midi_effect_param_name,
+    *const c_char,
+    empty_text(),
+    |p| text(&p.name)
+);
+midi_info!(nota_midi_effect_param_min, f32, 0.0, |p| p.min);
+midi_info!(nota_midi_effect_param_max, f32, 1.0, |p| p.max);
+midi_info!(nota_midi_effect_param_default, f32, 0.0, |p| p.default);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_get_param(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+    parameter: i32,
+) -> f32 {
+    access(handle, 0.0, 0.0, |engine| {
+        let Some(row) = row(engine, track, index) else {
+            return 0.0;
+        };
+        let Some(code) = kind(row) else { return 0.0 };
+        if code == 6 {
+            return crate::midi_rack::rack_macro_get(engine, track, index, parameter)
+                .unwrap_or(0.0);
+        }
+        param(code, parameter).map_or(0.0, |p| {
+            row["params"][parameter as usize]
+                .as_f64()
+                .map_or(p.default, |v| v as f32)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_set_param(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    parameter: i32,
+    value: f32,
+) -> NotaResult {
+    change(handle, |engine| {
+        let Some(code) = row(engine, track, index).and_then(kind) else {
+            return Ok(());
+        };
+        let Some(param) = param(code, parameter) else {
+            return Ok(());
+        };
+        if !value.is_finite() {
+            return Ok(());
+        }
+        if code == 6 {
+            return crate::midi_rack::rack_macro_set(
+                engine,
+                track,
+                index,
+                parameter,
+                value.clamp(param.min, param.max),
+            );
+        }
+        edit_row(engine, track, index, |row| {
+            let params = row_list(row, "params")?;
+            params.extend(
+                (params.len()..parameter_count(code))
+                    .filter_map(|index| builtin(code)?.param(index).map(|p| json!(p.default))),
+            );
+            params[parameter as usize] = json!(value);
+            Ok(())
+        })
+    })
+}
+
+fn edit_row(
+    engine: &mut Engine,
+    track: i32,
+    index: i32,
+    edit: impl FnOnce(&mut Value) -> Result<(), NotaResult>,
+) -> Result<(), NotaResult> {
+    let Some(node) = node(engine, track) else {
+        return Ok(());
+    };
+    engine.edit_live_manifest(|manifest| {
+        if let Some(row) = node.get_mut(manifest)["midiEffects"].get_mut(index as usize) {
+            edit(row)?;
+        }
+        Ok(())
+    })
+}
+
+macro_rules! midi_flag {
+    ($get:ident, $set:ident, $key:literal) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $get(handle: *const NotaEngine, track: i32, index: i32) -> i32 {
+            read(handle, track, index, 0, |row, _| {
+                i32::from(row[$key].as_bool().unwrap_or(false))
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $set(handle: *mut NotaEngine, track: i32, index: i32, on: i32) {
+            let _ = change(handle, |engine| {
+                edit_row(engine, track, index, |row| {
+                    row[$key] = json!(on != 0);
+                    Ok(())
+                })
+            });
+        }
+    };
+}
+
+midi_flag!(
+    nota_midi_effect_bypassed,
+    nota_midi_effect_set_bypassed,
+    "bypassed"
+);
+midi_flag!(
+    nota_midi_effect_folded,
+    nota_midi_effect_set_folded,
+    "folded"
+);

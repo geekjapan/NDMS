@@ -239,7 +239,11 @@ impl Device {
                 );
             },
             move |error| match error.kind() {
-                ErrorKind::Xrun | ErrorKind::RealtimeDenied => {
+                ErrorKind::Xrun => {
+                    errors.notify_xrun();
+                    errors.error_count.fetch_add(1, Relaxed);
+                }
+                ErrorKind::RealtimeDenied => {
                     errors.error_count.fetch_add(1, Relaxed);
                 }
                 ErrorKind::DeviceNotAvailable | ErrorKind::HostUnavailable => {

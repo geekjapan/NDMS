@@ -23,7 +23,7 @@ use tokio::time::timeout;
 
 use crate::protocol::{self, Call, Target};
 use crate::user_tool::{Publications, SharedPublications};
-use crate::{Toolsets, TransportView, UserTool, UserToolInvocation};
+use crate::{Toolsets, TransportCommand, TransportView, UserTool, UserToolInvocation};
 
 const DEADLINE: Duration = Duration::from_secs(3);
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(10);
@@ -36,6 +36,7 @@ type Reply = Response<Full<Bytes>>;
 pub struct McpServer {
     addr: SocketAddr,
     toolsets: Toolsets,
+    transport_allowed: Arc<AtomicBool>,
     publications: SharedPublications,
     queue: mpsc::Receiver<Pending>,
     stamp: Arc<Mutex<Option<Stamp>>>,
@@ -57,6 +58,7 @@ struct HttpState {
     queue: mpsc::Sender<Pending>,
     stamp: Arc<Mutex<Option<Stamp>>>,
     toolsets: Toolsets,
+    transport_allowed: Arc<AtomicBool>,
 }
 
 impl McpServer {
@@ -80,9 +82,11 @@ impl McpServer {
         let (stop, stopped) = oneshot::channel();
         let stamp = Arc::new(Mutex::new(None));
         let publications = Arc::new(Mutex::new(Publications::default()));
+        let transport_allowed = Arc::new(AtomicBool::new(false));
         let state = HttpState {
             addr,
             publications: publications.clone(),
+            transport_allowed: transport_allowed.clone(),
             queue: send,
             stamp: stamp.clone(),
             toolsets,
@@ -94,6 +98,7 @@ impl McpServer {
             addr,
             toolsets,
             publications,
+            transport_allowed,
             queue,
             stamp,
             stop: Some(stop),
@@ -120,6 +125,11 @@ impl McpServer {
             .replace(tools)
     }
 
+    /// Publish playback controls after the owner has installed a working transport callback.
+    pub fn enable_transport_commands(&mut self, enabled: bool) {
+        self.transport_allowed.store(enabled, Ordering::Release);
+    }
+
     /// Dispatches queued requests against the owner thread's project. Returns true after an edit.
     pub fn poll(&mut self, session: &mut ProjectSession) -> bool {
         self.poll_with_transport(session, TransportView::default())
@@ -143,6 +153,22 @@ impl McpServer {
         &mut self,
         session: &mut ProjectSession,
         transport: TransportView,
+        invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
+    ) -> bool {
+        self.poll_with_handlers(
+            session,
+            transport,
+            |_, _| Err("Transport owner is unavailable".into()),
+            invoke,
+        )
+    }
+
+    /// Apply playback commands and approved user calls on the same owner thread as project edits.
+    pub fn poll_with_handlers(
+        &mut self,
+        session: &mut ProjectSession,
+        mut transport: TransportView,
+        mut playback: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
         mut invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
     ) -> bool {
         let before = session.stamp();
@@ -154,7 +180,18 @@ impl McpServer {
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
                 match pending.call.target {
                     Target::Builtin(_) => {
-                        let response = pending.call.run(session, transport, pending.observed);
+                        let response = pending.call.run(
+                            session,
+                            &mut transport,
+                            pending.observed,
+                            |session, command| {
+                                if self.transport_allowed.load(Ordering::Acquire) {
+                                    playback(session, command)
+                                } else {
+                                    Err("Transport commands are disabled".into())
+                                }
+                            },
+                        );
                         *self.stamp.lock().expect("MCP stamp lock") = Some(session.stamp());
                         let _ = pending.reply.send(response);
                     }
@@ -310,7 +347,12 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
     };
     let dispatch = {
         let publications = state.publications.lock().expect("MCP publications lock");
-        protocol::dispatch(&body, &state.toolsets, &publications)
+        protocol::dispatch(
+            &body,
+            &state.toolsets,
+            &publications,
+            state.transport_allowed.load(Ordering::Acquire),
+        )
     };
     let outcome = match dispatch {
         protocol::Dispatch::Notify => return empty(StatusCode::ACCEPTED),

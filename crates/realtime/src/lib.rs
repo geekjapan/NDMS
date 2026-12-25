@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+mod live_midi;
 mod session;
+
+pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
 
 use std::any::Any;
 use std::cell::Cell;
@@ -327,6 +330,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let (pending_out, pending_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY);
     // One extra slot for a panic payload and one for the active graph at shutdown.
     let (retired_out, retired_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY + 2);
+    let (live_control, live_audio) = live_midi::connect(&renderer);
     let graph = Graph { stamp, renderer };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -349,6 +353,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             pending: pending_out,
             retired: retired_in,
             session: session_control,
+            live: live_control,
             shared: Arc::clone(&shared),
             intent,
             rejected: 0,
@@ -359,6 +364,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             pending: pending_in,
             retired: retired_out,
             session: session_audio,
+            live: live_audio,
             active: Some(Box::new(graph)),
             shared,
             seek_version: 0,
@@ -374,6 +380,7 @@ pub struct Control {
     pending: Producer<Box<Graph>>,
     retired: Consumer<Retired>,
     session: SessionControl,
+    live: live_midi::LiveControl,
     shared: Arc<Shared>,
     intent: Intent,
     rejected: u64,
@@ -385,6 +392,7 @@ impl Control {
     /// Queue a prepared graph. A new generation resets the transport. Rejected graphs are
     /// dropped here, and the caller can retry the same stamp with a newly prepared renderer.
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
+        let receipts = renderer.controller_receipts();
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
         } else if stamp <= self.intent.stamp {
@@ -400,6 +408,7 @@ impl Control {
 
         match result {
             Ok(()) => {
+                self.live.receipts = receipts;
                 let changed_generation = stamp.generation != self.intent.stamp.generation;
                 self.intent.stamp = stamp;
                 if changed_generation {
@@ -411,6 +420,33 @@ impl Control {
             Err(_) => self.rejected = self.rejected.saturating_add(1),
         }
         result
+    }
+
+    /// Submit an atomic group of offset-zero events for the current graph and playhead.
+    pub fn enqueue_live_midi(
+        &mut self,
+        stamp: GraphStamp,
+        events: &[ndms_engine::LiveMidiEvent],
+    ) -> Result<(), LiveMidiSubmitError> {
+        let result = if !self.shared.accepting_graphs.load(Acquire) {
+            Err(LiveMidiSubmitError::Closed)
+        } else if stamp != self.intent.stamp {
+            Err(LiveMidiSubmitError::Stale)
+        } else {
+            self.live.enqueue(stamp, self.intent.seek_version, events)
+        };
+        if result.is_err() {
+            self.live.reject();
+        }
+        result
+    }
+
+    pub fn delivered_controller(&self, track: usize, controller: u8) -> Option<f32> {
+        self.live.receipts.as_ref()?.get(track, controller)
+    }
+
+    pub fn live_midi_stats(&self) -> LiveMidiStats {
+        self.live.stats()
     }
 
     pub fn play(&mut self) {
@@ -585,6 +621,7 @@ pub struct AudioEndpoint {
     pending: Consumer<Box<Graph>>,
     retired: Producer<Retired>,
     session: SessionAudio,
+    live: live_midi::LiveAudio,
     active: Option<Box<Graph>>,
     shared: Arc<Shared>,
     seek_version: u64,
@@ -641,7 +678,13 @@ impl AudioEndpoint {
 
         if channels != 0
             && !self.faulted
-            && (self.playing || (monitor.is_some() && self.shared.control_alive.load(Acquire)))
+            && self.shared.control_alive.load(Acquire)
+            && (self.playing
+                || monitor.is_some()
+                || self
+                    .active
+                    .as_ref()
+                    .is_some_and(|graph| graph.renderer.has_live_preview()))
         {
             let mut scratch = [[0.0; 2]; SCRATCH_FRAMES];
             for chunk in output.chunks_mut(channels.saturating_mul(SCRATCH_FRAMES)) {
@@ -685,6 +728,7 @@ impl AudioEndpoint {
         }
         // Acquire the request tail before reading the transport intent that precedes those requests.
         let requests = self.session.count();
+        let live_count = self.live.count();
         for _ in 0..GRAPH_QUEUE_CAPACITY {
             if self.retired.slots() <= 2 {
                 break;
@@ -770,16 +814,32 @@ impl AudioEndpoint {
                 break;
             }
         }
+        if !self.faulted {
+            let graph = self.active.as_mut().expect("active graph");
+            self.live.drain(
+                active,
+                intent.stamp,
+                intent.seek_version,
+                live_count,
+                &mut graph.renderer,
+            );
+        }
     }
 
     fn render_frames(&mut self, frames: &mut [[f32; 2]], peak: &mut [f32; 2]) {
-        if !self.playing
+        let playing = self.playing;
+        if self.faulted
+            || !self.shared.control_alive.load(Acquire)
             || !self.run_renderer(|renderer, session, stamp| {
                 let position = renderer.position();
                 let faulted = renderer.faulted();
-                renderer.process_with_session_changes(frames, |change| {
-                    session.transition(stamp, change)
-                });
+                if playing {
+                    renderer.process_with_session_changes(frames, |change| {
+                        session.transition(stamp, change)
+                    });
+                } else {
+                    renderer.process_live_preview(frames, None);
+                }
                 if !faulted && renderer.faulted() {
                     session.render_fault(stamp, position);
                 }

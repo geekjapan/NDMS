@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Context, ScrollArea, Ui};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     BundleScript, BundleScriptKind, Cancellation, RunResult, ScriptError, ScriptHost,
-    ScriptInspection, StagedRun, review_bundle_script,
+    ScriptInspection, StagedRun, ToolAccess, ToolDeclaration, review_bundle_script,
 };
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::Value;
@@ -35,6 +35,8 @@ enum Intent {
     Approve,
     Revoke,
     Inspect,
+    Publish,
+    Unpublish,
     Run,
     Cancel,
 }
@@ -46,6 +48,13 @@ struct Review {
     arguments: String,
     approval: Option<ScriptHost>,
     inspection: Option<ScriptInspection>,
+    publication: Option<Arc<ScriptPublication>>,
+}
+
+pub(crate) struct ScriptPublication {
+    pub(crate) host: ScriptHost,
+    pub(crate) bundle: BundleScript,
+    pub(crate) declaration: ToolDeclaration,
 }
 
 struct Completion {
@@ -120,6 +129,7 @@ impl Review {
             arguments: "{}".into(),
             approval: None,
             inspection: None,
+            publication: None,
         })
     }
 
@@ -131,6 +141,7 @@ impl Review {
 
     fn revoke(&mut self) {
         self.inspection = None;
+        self.publication = None;
         if let Some(host) = self.approval.take() {
             host.revoke(self.bundle.fingerprint());
         }
@@ -194,7 +205,22 @@ impl ScriptPanel {
         }
     }
 
-    pub(crate) fn show(&mut self, ui: &mut Ui, session: &ProjectSession) -> Option<ScriptAction> {
+    pub(crate) fn mcp_publication(&self) -> Option<Arc<ScriptPublication>> {
+        self.review.as_ref()?.publication.clone()
+    }
+
+    pub(crate) fn clear_mcp_publication(&mut self) {
+        if let Some(review) = &mut self.review {
+            review.publication = None;
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        mcp_scripting_available: bool,
+    ) -> Option<ScriptAction> {
         self.sync_project(session);
         let mut intent = None;
         let scripts = entries(session.document());
@@ -390,6 +416,43 @@ impl ScriptPanel {
                     }
                 });
             }
+            if let Some(publication) = &review.publication {
+                ui.label(theme::secondary(format!(
+                    "Available on local MCP as {}",
+                    publication.declaration.mcp_name(),
+                )));
+                if ui.add(theme::quiet_button("Withdraw from MCP")).clicked() {
+                    intent = Some(Intent::Unpublish);
+                }
+            } else if let Some(tool) = review
+                .inspection
+                .as_ref()
+                .filter(|inspection| inspection.stamp == session.stamp())
+                .and_then(|inspection| inspection.tool.as_ref())
+                .filter(|tool| tool.can != ToolAccess::Destroy)
+            {
+                let permission = if tool.can == ToolAccess::Read {
+                    "read the project"
+                } else {
+                    "read and change the project"
+                };
+                ui.label(theme::secondary(format!(
+                    "Publishing lets local MCP clients call {} and {permission}.",
+                    tool.mcp_name(),
+                )));
+                if ui
+                    .add_enabled(
+                        mcp_scripting_available,
+                        theme::quiet_button("Publish to MCP"),
+                    )
+                    .on_disabled_hover_text(
+                        "Start the local MCP server with the scripting toolset.",
+                    )
+                    .clicked()
+                {
+                    intent = Some(Intent::Publish);
+                }
+            }
             ui.collapsing("Script arguments", |ui| {
                 ui.label(theme::secondary(
                     "JSON object. Omitted values use the script’s defaults.",
@@ -449,7 +512,10 @@ impl ScriptPanel {
         ctx.request_repaint();
         if action.stamp.generation != session.stamp().generation
             || (action.stamp != session.stamp()
-                && !matches!(action.intent, Intent::Cancel | Intent::Revoke))
+                && !matches!(
+                    action.intent,
+                    Intent::Cancel | Intent::Revoke | Intent::Unpublish
+                ))
         {
             self.feedback = Some(Err("The project changed. Try the action again.".into()));
             return;
@@ -489,6 +555,25 @@ impl ScriptPanel {
                     pending.cancel.cancel();
                 }
             }
+            Intent::Unpublish => self.clear_mcp_publication(),
+            Intent::Publish => {
+                let review = self.verified_review(session.document())?;
+                let declaration = review
+                    .inspection
+                    .as_ref()
+                    .filter(|inspection| inspection.stamp == session.stamp())
+                    .and_then(|inspection| inspection.tool.as_ref())
+                    .filter(|tool| tool.can != ToolAccess::Destroy)
+                    .ok_or("Inspect a read or change tool before publishing.")?;
+                review.publication = Some(Arc::new(ScriptPublication {
+                    host: review
+                        .approval
+                        .clone()
+                        .ok_or("Approve these bytes first.")?,
+                    declaration: declaration.clone(),
+                    bundle: review.bundle.clone(),
+                }));
+            }
             Intent::Approve | Intent::Inspect | Intent::Run => {
                 if self.pending.is_some() {
                     return Err("A script is already running.".into());
@@ -504,6 +589,7 @@ impl ScriptPanel {
                     let inspect = matches!(intent, Intent::Inspect);
                     let run = if inspect {
                         review.inspection = None;
+                        review.publication = None;
                         host.prepare_bundle_inspection(session, &review.bundle)
                     } else {
                         let arguments = serde_json::from_str(&review.arguments)
@@ -595,3 +681,6 @@ impl ScriptPanel {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod mcp_tests;

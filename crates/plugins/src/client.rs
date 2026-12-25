@@ -6,14 +6,14 @@ use std::{
         fd::{AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 use crate::{
-    AudioBlock, BinaryFormat, EditorInfo, ParameterEvent, ParameterTiming, PluginDescriptor,
+    ApprovedBinary, AudioBlock, EditorInfo, ParameterEvent, ParameterTiming, PluginDescriptor,
     PluginError, PluginId, PluginInfo, PluginState,
     wire::{self, MAX_EVENTS, Reply, Request, WORKER_ARGUMENT},
 };
@@ -30,6 +30,11 @@ pub fn scan(worker: &Path, timeout: Duration) -> Result<Vec<PluginDescriptor>, P
 
 /// Opens the selected plugin in the separate scanner worker at 48 kHz to inspect it.
 pub fn probe(worker: &Path, id: PluginId, timeout: Duration) -> Result<PluginInfo, PluginError> {
+    if id.binary_format().is_some() {
+        return Err(PluginError::InvalidRequest(
+            "binary plugins require explicit approval",
+        ));
+    }
     let mut process = Worker::spawn(worker, timeout)?;
     let Reply::Info(info) = process.request(&Request::Probe { id })? else {
         return Err(PluginError::Protocol("expected plugin information"));
@@ -41,12 +46,11 @@ pub fn probe(worker: &Path, id: PluginId, timeout: Duration) -> Result<PluginInf
 /// Scans one explicitly approved artifact in the scanner worker.
 pub fn scan_binary(
     worker: &Path,
-    format: BinaryFormat,
-    path: &Path,
+    approval: &ApprovedBinary,
     timeout: Duration,
 ) -> Result<Vec<PluginDescriptor>, PluginError> {
-    let path = wire::select_binary(format, path)?;
-    let mut process = Worker::spawn(worker, timeout)?;
+    let format = approval.format();
+    let (mut process, path) = Worker::spawn_binary(worker, approval, timeout)?;
     let Reply::Catalog(catalog) = process.request(&Request::ScanBinary { format, path })? else {
         return Err(PluginError::Protocol("expected a catalog"));
     };
@@ -67,15 +71,11 @@ pub fn scan_binary(
 pub fn probe_binary(
     worker: &Path,
     id: PluginId,
-    path: &Path,
+    approval: &ApprovedBinary,
     timeout: Duration,
 ) -> Result<PluginInfo, PluginError> {
-    let path = wire::select_binary(
-        id.binary_format()
-            .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?,
-        path,
-    )?;
-    let mut process = Worker::spawn(worker, timeout)?;
+    check_format(id, approval)?;
+    let (mut process, path) = Worker::spawn_binary(worker, approval, timeout)?;
     let Reply::Info(info) = process.request(&Request::ProbeBinary { id, path })? else {
         return Err(PluginError::Protocol("expected plugin information"));
     };
@@ -84,6 +84,15 @@ pub fn probe_binary(
     }
     process.finish()?;
     Ok(info)
+}
+
+fn check_format(id: PluginId, approval: &ApprovedBinary) -> Result<(), PluginError> {
+    if id.binary_format() != Some(approval.format()) {
+        return Err(PluginError::InvalidRequest(
+            "plugin ID and approved binary format do not match",
+        ));
+    }
+    Ok(())
 }
 
 /// An isolated plugin instance. Methods block and allocate, so use a control or offline thread.
@@ -101,14 +110,13 @@ impl PluginHost {
     ) -> Result<Self, PluginError> {
         if id.binary_format().is_some() {
             return Err(PluginError::InvalidRequest(
-                "binary plugins require an explicitly selected path",
+                "binary plugins require explicit approval",
             ));
         }
         Self::open_request(
-            worker,
+            Worker::spawn(worker, timeout)?,
             id,
             sample_rate,
-            timeout,
             Request::Open { id, sample_rate },
         )
     }
@@ -116,20 +124,16 @@ impl PluginHost {
     pub fn open_binary(
         worker: &Path,
         id: PluginId,
-        path: &Path,
+        approval: &ApprovedBinary,
         sample_rate: u32,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
-        let path = wire::select_binary(
-            id.binary_format()
-                .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?,
-            path,
-        )?;
+        check_format(id, approval)?;
+        let (process, path) = Worker::spawn_binary(worker, approval, timeout)?;
         Self::open_request(
-            worker,
+            process,
             id,
             sample_rate,
-            timeout,
             Request::OpenBinary {
                 id,
                 path,
@@ -139,13 +143,11 @@ impl PluginHost {
     }
 
     fn open_request(
-        worker: &Path,
+        mut process: Worker,
         id: PluginId,
         sample_rate: u32,
-        timeout: Duration,
         request: Request,
     ) -> Result<Self, PluginError> {
-        let mut process = Worker::spawn(worker, timeout)?;
         let Reply::Info(info) = process.request(&request)? else {
             return Err(PluginError::Protocol("expected plugin information"));
         };
@@ -287,12 +289,25 @@ struct Worker {
     socket: UnixStream,
     child: Child,
     timeout: Duration,
+    _approval: Option<ApprovedBinary>,
 }
 
 impl Worker {
     fn spawn(executable: &Path, timeout: Duration) -> Result<Self, PluginError> {
         let executable = executable.canonicalize()?;
         Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), timeout)
+    }
+
+    fn spawn_binary(
+        executable: &Path,
+        approval: &ApprovedBinary,
+        timeout: Duration,
+    ) -> Result<(Self, PathBuf), PluginError> {
+        let executable = executable.canonicalize()?;
+        let path = approval.validate_for_launch()?.to_owned();
+        let mut worker = Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), timeout)?;
+        worker._approval = Some(approval.clone());
+        Ok((worker, path))
     }
 
     fn launch(command: &mut Command, timeout: Duration) -> Result<Self, PluginError> {
@@ -316,6 +331,7 @@ impl Worker {
             socket,
             child,
             timeout,
+            _approval: None,
         })
     }
 

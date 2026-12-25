@@ -6,7 +6,8 @@ use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_transport::TempoMap;
 
 use crate::{
-    Frame, MIX_FRAMES, RenderError,
+    Frame, LIVE_MIDI_CAPACITY, MIX_FRAMES, RenderError,
+    live_midi::LiveMidi,
     rack::{TrackInstrument, TrackMidi},
     session_playback::{SceneError, SessionTransition, scene_error},
 };
@@ -33,6 +34,10 @@ pub(crate) struct PlayedInstrument {
 }
 
 impl PlayedInstrument {
+    pub fn custom_faulted(&self) -> bool {
+        self.instrument.custom_faulted() || self.chain.custom_faulted()
+    }
+
     pub fn reset(&mut self) {
         self.chain.reset();
         self.instrument.reset();
@@ -94,6 +99,7 @@ pub(crate) struct MidiRender {
     input: Vec<MidiEvent>,
     output: Vec<MidiEvent>,
     intermediate: Vec<MidiEvent>,
+    pub(crate) live: LiveMidi,
 }
 
 impl MidiRender {
@@ -102,10 +108,13 @@ impl MidiRender {
         effects: bool,
         staged: bool,
         audio: bool,
+        tracks: usize,
     ) -> Result<Self, RenderError> {
         let input = timeline
             .arrangement_max_track_events(MIX_FRAMES as u32)
-            .max(PLAYER_EVENTS);
+            .max(PLAYER_EVENTS)
+            .checked_add(LIVE_MIDI_CAPACITY)
+            .ok_or(RenderError::MidiCapacity)?;
         let player = if audio {
             timeline.new_player_with_audio()
         } else {
@@ -130,6 +139,7 @@ impl MidiRender {
             input: allocated(input)?,
             output: allocated(output)?,
             intermediate: allocated(if staged { output } else { 0 })?,
+            live: LiveMidi::new(tracks)?,
         })
     }
 
@@ -138,6 +148,7 @@ impl MidiRender {
     }
 
     pub fn seek(&mut self, frame: u64) {
+        self.live.reset();
         if frame == 0 {
             self.player.sync_arrangement(frame);
             self.mode = Schedule::Indexed;
@@ -361,7 +372,9 @@ impl MidiRender {
     ) -> bool {
         let mut overflow = false;
         self.input.clear();
-        if self.uses_player() {
+        if self.live.preview {
+            // The transport is stopped. Only the live input runs through this graph.
+        } else if self.uses_player() {
             let first = self
                 .ordered
                 .partition_point(|(_, event)| event.track < track);
@@ -377,16 +390,17 @@ impl MidiRender {
                     overflow |= !push_bounded(&mut self.input, event);
                 });
         }
-        if overflow {
+        if overflow || !self.live.merge(&mut self.input, track, start) {
             return false;
         }
         let events = if instrument.chain.is_empty() {
             &mut self.input
         } else {
             self.output.clear();
+            let beat = tempo.frame_to_beat(start, rate);
             overflow |= !instrument.chain.process(
                 &self.timeline,
-                start,
+                (start, beat, tempo.bpm_at(beat)),
                 frames.len() as u32,
                 &self.input,
                 &mut self.output,
@@ -395,10 +409,13 @@ impl MidiRender {
             &mut self.output
         };
         if !overflow {
-            if self.mode == Schedule::Session && !instrument.dynamic_clock {
+            if !self.live.preview && self.mode == Schedule::Session && !instrument.dynamic_clock {
                 render_session(instrument, &self.clocks, rate, start, frames, events);
             } else {
                 instrument.render(tempo, rate, start, frames, events);
+            }
+            if !instrument.custom_faulted() {
+                self.live.observe(track, events);
             }
         }
         !overflow

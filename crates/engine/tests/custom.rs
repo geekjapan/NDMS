@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::Arc;
+
+use ndms_custom::{Approval, Program, ProgramDigest};
+use ndms_engine::Renderer;
+use ndms_engine::custom::{CustomPrograms, CustomTelemetry, DIGEST_FIELD, INSTANCE_FIELD};
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+
+const RATE: u32 = 48_000;
+const GAIN: &[u8] = include_bytes!("../../../tools/abi/groups/custom/scope_gain.ncdp");
+const VOICE: &[u8] = include_bytes!("../../../tools/abi/groups/custom/pitch_voice.ncdp");
+const TRANSPOSE: &[u8] = include_bytes!("../../../tools/abi/groups/custom/transpose.ncdp");
+
+fn grant(programs: &mut CustomPrograms, id: u64, bytes: &[u8]) -> (Approval, Arc<CustomTelemetry>) {
+    let approval = Approval::for_reviewed_digest(ProgramDigest::of(bytes));
+    let program = Program::load(bytes, Some(approval.clone())).unwrap();
+    let telemetry = Arc::new(CustomTelemetry::default());
+    programs
+        .register(id, program, Default::default(), telemetry.clone())
+        .unwrap();
+    (approval, telemetry)
+}
+
+fn reference(kind_field: &str, kind: u32, id: u64, bytes: &[u8]) -> Value {
+    json!({kind_field: kind, INSTANCE_FIELD: id, DIGEST_FIELD: ProgramDigest::of(bytes).to_string()})
+}
+
+#[test]
+fn custom_audio_graph_requires_exact_grant_and_revokes_to_dry() {
+    let folder = tempfile::tempdir().unwrap();
+    let song = folder.path().join("custom.nota");
+    std::fs::create_dir(&song).unwrap();
+    Audio {
+        sample_rate: RATE,
+        frames: vec![[0.125, -0.25]; 4096],
+    }
+    .write_pcm16(&song.join("input.wav"))
+    .unwrap();
+    let manifest = json!({"formatVersion":39, "tracks":[{
+        "type":0, "volume":1.0, "pan":0.0,
+        "audioClips":[{"sample":"input.wav","startBeat":0.0}],
+        "devices":[reference("builtinKind",28,1,GAIN)],
+    }]});
+    std::fs::write(
+        song.join("project.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let document = ProjectDocument::open(&song).unwrap();
+    assert!(Renderer::prepare(&document, RATE).is_err());
+
+    let mut wrong = manifest.clone();
+    wrong["tracks"][0]["devices"][0][DIGEST_FIELD] = json!(ProgramDigest::of(VOICE).to_string());
+    let mut programs = CustomPrograms::default();
+    let (approval, telemetry) = grant(&mut programs, 1, GAIN);
+    assert!(
+        Renderer::prepare_with_custom(&document.with_manifest(wrong).unwrap(), RATE, &programs)
+            .is_err()
+    );
+
+    let mut disabled = manifest;
+    disabled["tracks"][0]["devices"][0]["ndmsCustomDisabled"] = json!(true);
+    let disabled = document.with_manifest(disabled).unwrap();
+    let mut baseline = Renderer::prepare(&disabled, RATE).unwrap();
+    let mut dry = [[0.0; 2]; 128];
+    let mut pre_fader = [[0.0; 2]; 128];
+    baseline
+        .process_track_tap(&mut dry, 0, &mut pre_fader)
+        .unwrap();
+
+    let mut renderer = Renderer::prepare_with_custom(&document, RATE, &programs).unwrap();
+    let mut wet = [[0.0; 2]; 128];
+    renderer.process(&mut wet);
+    for (wet, dry) in wet.into_iter().flatten().zip(dry.iter().flatten()) {
+        assert!((wet - dry * 2.0).abs() < 1e-6);
+    }
+    assert_eq!(telemetry.fault().0, 0);
+    let mut scope = [0.0; 8];
+    assert_eq!(telemetry.read_tap(0, &mut scope), 8);
+    for (sample, dry) in scope.into_iter().zip(&pre_fader[120..]) {
+        assert!((sample - dry[0] * 2.0).abs() < 1e-6);
+    }
+
+    approval.revoke();
+    renderer.process(&mut wet);
+    assert_eq!(telemetry.fault().0, 3);
+    baseline.process(&mut dry);
+    assert_eq!(wet, dry);
+}
+
+#[test]
+fn custom_midi_and_instrument_render_in_normal_arrangement() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1, "volume":1.0, "pan":0.0,
+        "instrument": reference("kind",20,1,VOICE),
+        "midiEffects":[reference("kind",7,2,TRANSPOSE)],
+        "midiClips":[{"startBeat":0.0,"lengthBeats":1.0,
+            "notes":[{"pitch":60,"start":0.0,"length":0.25,"velocity":1.0}]}]
+    }]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut grants = CustomPrograms::default();
+    grant(&mut grants, 1, VOICE);
+    let (_, midi) = grant(&mut grants, 2, TRANSPOSE);
+    let mut with_midi = Renderer::prepare_with_custom(&doc, RATE, &grants).unwrap();
+    let mut shifted = [[0.0; 2]; 128];
+    with_midi.process(&mut shifted);
+    assert_eq!(midi.fault().0, 0);
+
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["midiEffects"][0]["ndmsCustomDisabled"] = json!(true);
+    let dry = doc.with_manifest(manifest.clone()).unwrap();
+    let mut without_midi = Renderer::prepare_with_custom(&dry, RATE, &grants).unwrap();
+    let mut plain = [[0.0; 2]; 128];
+    without_midi.process(&mut plain);
+    let scale = std::f32::consts::FRAC_1_SQRT_2;
+    assert!(
+        (shifted[32][0] - 67.0 / 127.0 * scale).abs() < 1e-6,
+        "{:?}",
+        shifted[32]
+    );
+    assert!(
+        (plain[32][0] - 60.0 / 127.0 * scale).abs() < 1e-6,
+        "{:?}",
+        plain[32]
+    );
+
+    manifest["tracks"][0]["instrument"]["ndmsCustomDisabled"] = json!(true);
+    let inactive = doc.with_manifest(manifest).unwrap();
+    let mut disabled = Renderer::prepare(&inactive, RATE).unwrap();
+    disabled.process(&mut plain);
+    assert_eq!(plain, [[0.0; 2]; 128]);
+}

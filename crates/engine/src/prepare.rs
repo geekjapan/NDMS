@@ -2,7 +2,12 @@
 // Nota project field semantics adapted from ProjectModel and AudioClipState.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use crate::effects::Effects;
 use ndms_clip::{Clip, ClipError, ClipTempo};
@@ -16,6 +21,7 @@ use serde_json::Value;
 
 use crate::{
     HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource,
+    custom::{CustomDevice, CustomPrograms},
     instrument::{MidiRender, PlayedInstrument, SessionClip},
     rack::{TrackInstrument, TrackMidi},
 };
@@ -23,8 +29,9 @@ use crate::{
 pub(crate) fn renderer(
     doc: &ProjectDocument,
     sample_rate: u32,
-    mut frozen: Option<(usize, Arc<Audio>)>,
+    mut frozen: BTreeMap<usize, Arc<Audio>>,
     hosted: HostedInserts,
+    custom: &CustomPrograms,
 ) -> Result<Renderer, RenderError> {
     if sample_rate == 0 {
         return Err(RenderError::InvalidSampleRate);
@@ -38,9 +45,8 @@ pub(crate) fn renderer(
     let tempo = TempoMap::from_manifest(manifest)?;
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
-    let mixer_doc = frozen
-        .as_ref()
-        .map(|(track, _)| without_frozen_inserts(doc, *track))
+    let mixer_doc = (!frozen.is_empty())
+        .then(|| without_frozen_inserts(doc, frozen.keys().copied()))
         .transpose()?;
 
     let mut audio_by_path = HashMap::new();
@@ -57,8 +63,7 @@ pub(crate) fn renderer(
             _ => format!("Track {}", index + 1),
         };
         let track_type = setting::<i32>(track, "type", 0)?;
-        if frozen.as_ref().is_some_and(|(track, _)| *track == index) {
-            let (_, audio) = frozen.take().expect("selected frozen track");
+        if let Some(audio) = frozen.remove(&index) {
             let audio = frozen_audio(audio, sample_rate)?;
             duration = duration.max(audio.frames.len() as u64);
             prepared.push(TrackSource::Frozen(audio));
@@ -106,13 +111,14 @@ pub(crate) fn renderer(
                     "MIDI effect audio parameter routing",
                 ));
             }
-            let instrument = TrackInstrument::prepare(doc, track, sample_rate, &tempo, &location)?;
-            let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location)?;
+            let instrument =
+                TrackInstrument::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
+            let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
             has_instruments = true;
             has_midi_effects |= !chain.is_empty();
             staged_midi |= chain.uses_intermediate();
             let dynamic_clock = tempo.has_tempo_lane()
-                && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.is_rack());
+                && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.follows_tempo());
             prepared.push(TrackSource::Instrument(Box::new(PlayedInstrument {
                 instrument,
                 chain,
@@ -184,7 +190,7 @@ pub(crate) fn renderer(
         ));
     }
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
-    let effects = Effects::prepare(routed_doc, &tempo, sample_rate, MIX_FRAMES, hosted)?;
+    let effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
     let has_audio_slots = list(routed_doc.manifest(), "tracks")?.iter().any(|track| {
         track["sessionSlots"]
             .as_array()
@@ -293,6 +299,7 @@ pub(crate) fn renderer(
             has_midi_effects,
             staged_midi,
             allow_audio_session,
+            tracks.len(),
         )?)
     } else {
         None
@@ -326,6 +333,7 @@ pub(crate) fn renderer(
         tempo,
         midi,
         faulted: false,
+        custom_fault: false,
         loop_armed: loop_window.is_some(),
         loop_window,
         arrangement_running: true,
@@ -358,37 +366,43 @@ fn loop_window(
 
 fn without_frozen_inserts(
     doc: &ProjectDocument,
-    index: usize,
+    indices: impl Iterator<Item = usize>,
 ) -> Result<ProjectDocument, RenderError> {
     let mut manifest = doc.manifest().clone();
-    let track = manifest
+    let tracks = manifest
         .get_mut("tracks")
         .and_then(Value::as_array_mut)
-        .and_then(|tracks| tracks.get_mut(index))
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| RenderError::InvalidSetting("invalid frozen track index".into()))?;
-    if !matches!(
-        track.get("type").and_then(Value::as_i64).unwrap_or(0),
-        0 | 1
-    ) {
-        return Err(unsupported("Frozen track", "group or return"));
-    }
-    if let Some(Value::Array(devices)) = track.get_mut("devices") {
-        for device in devices {
-            let device = device
-                .as_object_mut()
-                .ok_or_else(|| RenderError::InvalidSetting("invalid frozen device".into()))?;
-            device.insert("bypassed".into(), Value::Bool(true));
+        .ok_or_else(|| RenderError::InvalidSetting("missing frozen tracks".into()))?;
+    for index in indices {
+        let track = tracks
+            .get_mut(index)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| {
+                RenderError::InvalidSetting(format!("invalid frozen track index {index}"))
+            })?;
+        if !matches!(
+            track.get("type").and_then(Value::as_i64).unwrap_or(0),
+            0 | 1
+        ) {
+            return Err(unsupported("Frozen track", "group or return"));
         }
-    }
-    track.remove("instrument");
-    track.remove("midiClips");
-    track.remove("midiEffects");
-    track.remove("sessionSlots");
-    track.remove("nestedSidechains");
-    track.remove("nestedCcRoutes");
-    if let Some(Value::Array(lanes)) = track.get_mut("automation") {
-        lanes.retain(|lane| !matches!(lane["target"].as_i64(), Some(2 | 3 | 4 | 7)));
+        if let Some(Value::Array(devices)) = track.get_mut("devices") {
+            for device in devices {
+                let device = device
+                    .as_object_mut()
+                    .ok_or_else(|| RenderError::InvalidSetting("invalid frozen device".into()))?;
+                device.insert("bypassed".into(), Value::Bool(true));
+            }
+        }
+        track.remove("instrument");
+        track.remove("midiClips");
+        track.remove("midiEffects");
+        track.remove("sessionSlots");
+        track.remove("nestedSidechains");
+        track.remove("nestedCcRoutes");
+        if let Some(Value::Array(lanes)) = track.get_mut("automation") {
+            lanes.retain(|lane| !matches!(lane["target"].as_i64(), Some(2 | 3 | 4 | 7)));
+        }
     }
     doc.with_manifest(manifest)
         .map_err(|error| RenderError::InvalidSetting(error.to_string()))
@@ -556,4 +570,22 @@ fn unsupported(location: &str, feature: impl Into<String>) -> RenderError {
         location: location.into(),
         feature: feature.into(),
     }
+}
+
+pub(crate) fn custom_device(
+    custom: &CustomPrograms,
+    doc: &ProjectDocument,
+    row: &Value,
+    kind: ndms_custom::Kind,
+    sample_rate: u32,
+    location: &str,
+) -> Result<Box<CustomDevice>, RenderError> {
+    custom
+        .prepare(doc, row, kind, sample_rate, MIX_FRAMES)
+        .map_err(|source| RenderError::Custom {
+            location: location.into(),
+            source,
+        })?
+        .map(Box::new)
+        .ok_or_else(|| unsupported(location, "custom program without an approved binding"))
 }

@@ -399,3 +399,23 @@ fn crash_child(root: PathBuf) -> ! {
     thread::sleep(Duration::from_secs(20));
     panic!("snapshot child was never stopped");
 }
+
+#[cfg(unix)]
+#[test]
+fn checkout_rejects_a_symlink_in_unversioned_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    fixture(&source, 39);
+    let version = commit_version(&source, None).unwrap().unwrap();
+    let outside = temp.path().join("outside.txt");
+    fs::write(&outside, "external sentinel").unwrap();
+    std::os::unix::fs::symlink(&outside, source.join("opaque/unsafe-link")).unwrap();
+
+    let output = temp.path().join("checkout.nota");
+    assert!(matches!(
+        checkout_version(&source, &version.id, &output),
+        Err(HistoryError::UnsafePath(_))
+    ));
+    assert!(!output.exists());
+    assert_eq!(fs::read_to_string(outside).unwrap(), "external sentinel");
+}

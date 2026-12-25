@@ -2,17 +2,28 @@
 // Audio mixing, pan gains and clip playback adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+pub mod custom;
 mod effects;
 #[cfg(unix)]
 mod hosted;
 mod instrument;
+mod live_midi;
+pub use live_midi::{
+    ControllerReceipts, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent, LiveMidiKind,
+    MidiWireEvent,
+};
 mod prepare;
 mod rack;
 mod session_playback;
 
-use std::{collections::TryReserveError, fmt, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, TryReserveError},
+    fmt,
+    ops::Range,
+    sync::Arc,
+};
 
-use crate::effects::Effects;
+use crate::{custom::CustomPrograms, effects::Effects};
 use ndms_clip::Clip;
 pub use ndms_mixer::{AutomationError, MixTarget, NodeId, PanLaw};
 use ndms_mixer::{Mixer, MixerError};
@@ -85,6 +96,14 @@ pub enum RenderError {
     MidiAllocation(#[source] TryReserveError),
     #[error("MIDI processing exceeded its prepared event capacity")]
     MidiCapacity,
+    #[error("{location} cannot prepare custom device: {source}")]
+    Custom {
+        location: String,
+        #[source]
+        source: custom::CustomError,
+    },
+    #[error("custom device fault during processing")]
+    CustomFault,
     #[cfg(unix)]
     #[error(transparent)]
     Hosted(#[from] HostedInsertError),
@@ -110,6 +129,7 @@ pub struct Renderer {
     tempo: ndms_transport::TempoMap,
     midi: Option<MidiRender>,
     faulted: bool,
+    custom_fault: bool,
     loop_window: Option<Range<u64>>,
     loop_armed: bool,
     arrangement_running: bool,
@@ -133,7 +153,22 @@ impl fmt::Debug for Renderer {
 impl Renderer {
     /// Resolve assets, decode PCM and validate the arrangement before processing starts.
     pub fn prepare(doc: &ProjectDocument, sample_rate: u32) -> Result<Self, RenderError> {
-        prepare::renderer(doc, sample_rate, None, HostedInserts::default())
+        Self::prepare_with_custom(doc, sample_rate, &CustomPrograms::default())
+    }
+
+    /// Resolve custom device identities against programs independently approved by the host.
+    pub fn prepare_with_custom(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        custom: &CustomPrograms,
+    ) -> Result<Self, RenderError> {
+        prepare::renderer(
+            doc,
+            sample_rate,
+            BTreeMap::new(),
+            HostedInserts::default(),
+            custom,
+        )
     }
 
     /// Build a live graph using only the explicitly supplied, already-opened endpoints.
@@ -153,7 +188,13 @@ impl Renderer {
         rate: u32,
         hosted: HostedInserts,
     ) -> Result<Self, RenderError> {
-        prepare::renderer(doc, rate, None, hosted)
+        prepare::renderer(
+            doc,
+            rate,
+            BTreeMap::new(),
+            hosted,
+            &CustomPrograms::default(),
+        )
     }
 
     #[cfg(unix)]
@@ -173,11 +214,29 @@ impl Renderer {
         track: usize,
         audio: Arc<Audio>,
     ) -> Result<Self, RenderError> {
+        Self::prepare_frozen_tracks(doc, sample_rate, [(track, audio)])
+    }
+
+    /// Replace the selected tracks' post-insert, pre-fader signals with PCM from frame zero.
+    pub fn prepare_frozen_tracks(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio>)>,
+    ) -> Result<Self, RenderError> {
+        let mut tracks = BTreeMap::new();
+        for (track, audio) in frozen {
+            if tracks.insert(track, audio).is_some() {
+                return Err(RenderError::InvalidSetting(format!(
+                    "duplicate frozen track index {track}"
+                )));
+            }
+        }
         prepare::renderer(
             doc,
             sample_rate,
-            Some((track, audio)),
+            tracks,
             HostedInserts::default(),
+            &CustomPrograms::default(),
         )
     }
 
@@ -227,7 +286,7 @@ impl Renderer {
             ),
             |_| {},
         );
-        if self.faulted {
+        if self.faulted() {
             tap.fill([0.0; 2]);
         }
         self.check_fault()
@@ -239,7 +298,9 @@ impl Renderer {
     }
 
     fn check_fault(&self) -> Result<(), RenderError> {
-        if self.faulted {
+        if self.custom_fault {
+            Err(RenderError::CustomFault)
+        } else if self.faulted {
             Err(RenderError::MidiCapacity)
         } else {
             Ok(())
@@ -265,8 +326,9 @@ impl Renderer {
         ),
         mut emit: impl FnMut(SessionTransition),
     ) {
+        self.custom_fault = false;
         if !self.loop_armed && !self.midi.as_ref().is_some_and(MidiRender::uses_player) {
-            self.process_block(output, cue, (tap, meter));
+            self.process_block(output, cue, (tap, meter), false);
             return;
         }
         let mut cursor = 0;
@@ -279,7 +341,7 @@ impl Renderer {
             } else {
                 remaining
             };
-            if !self.faulted
+            if !self.faulted()
                 && let Some(midi) = &mut self.midi
             {
                 self.faulted |= !midi.schedule(self.position, frames as u32, &mut emit);
@@ -289,6 +351,7 @@ impl Renderer {
                 &mut output[cursor..end],
                 cue.as_deref_mut().map(|cue| &mut cue[cursor..end]),
                 (&mut tap, &mut meter),
+                false,
             );
             if let Some(midi) = &mut self.midi {
                 midi.finish_block();
@@ -313,10 +376,14 @@ impl Renderer {
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
         ),
+        preview: bool,
     ) {
         let start = self.position;
         self.position = start.saturating_add(output.len() as u64);
-        if !self.faulted {
+        if let Some(midi) = &mut self.midi {
+            midi.live.begin_block(start, preview);
+        }
+        if !self.faulted() {
             let Self {
                 mixer,
                 effects,
@@ -325,10 +392,12 @@ impl Renderer {
                 midi,
                 sample_rate,
                 faulted,
+                custom_fault,
                 arrangement_running,
                 session_audio,
                 ..
             } = self;
+            let mut insert_fault = false;
             mixer.process_inserts_observed(
                 start,
                 output,
@@ -344,10 +413,12 @@ impl Renderer {
                                 start,
                                 frames,
                             );
+                            *custom_fault |= instrument.custom_faulted();
                         }
                     }
                     TrackSource::Clips(clips)
-                        if session_audio.is_some()
+                        if !preview
+                            && session_audio.is_some()
                             && midi.as_ref().is_some_and(MidiRender::uses_player) =>
                     {
                         if let Some(midi) = midi.as_ref()
@@ -356,14 +427,22 @@ impl Renderer {
                             midi.render_audio(index, start, frames, clips, &slots[index]);
                         }
                     }
-                    source if *arrangement_running => source.process_audio(start, frames),
+                    source if !preview && *arrangement_running => {
+                        source.process_audio(start, frames)
+                    }
                     _ => {}
                 },
-                |id, start, frames, key, params| effects.process(id, start, frames, key, params),
+                |id, start, frames, key, params| {
+                    insert_fault |= effects.process(id, start, frames, key, params);
+                },
                 observers,
             );
+            *custom_fault |= insert_fault;
         }
-        if self.faulted {
+        if let Some(midi) = &mut self.midi {
+            midi.live.finish_block(output.len());
+        }
+        if self.faulted() {
             output.fill([0.0; 2]);
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);
@@ -378,12 +457,23 @@ impl Renderer {
         cue: &mut [[f32; 2]],
         emit: impl FnMut(NodeId, u64, &[[f32; 2]]),
     ) -> Result<(), RenderError> {
+        self.process_with_meters_and_session_changes(output, cue, emit, |_| {})
+    }
+
+    /// Report post-fader PCM and sample-positioned Session transitions from one pass.
+    pub fn process_with_meters_and_session_changes(
+        &mut self,
+        output: &mut [[f32; 2]],
+        cue: &mut [[f32; 2]],
+        emit_meter: impl FnMut(NodeId, u64, &[[f32; 2]]),
+        emit_session: impl FnMut(SessionTransition),
+    ) -> Result<(), RenderError> {
         if output.len() != cue.len() {
             return Err(RenderError::InvalidSetting(
                 "Main and Cue lengths must match".into(),
             ));
         }
-        self.process_outputs(output, Some(cue), (|_, _, _| {}, emit), |_| {});
+        self.process_outputs(output, Some(cue), (|_, _, _| {}, emit_meter), emit_session);
         self.check_fault()
     }
 
@@ -436,6 +526,7 @@ impl Renderer {
             .as_ref()
             .is_some_and(|window| frame < window.end);
         self.faulted = false;
+        self.custom_fault = false;
         self.arrangement_running = true;
         self.position = frame;
     }

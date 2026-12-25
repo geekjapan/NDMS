@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Frozen audio wire layout and tempo placement adapted from Nota.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::sync::Arc;
+
+use ndms_engine::RenderError;
+use ndms_media::Audio;
+use ndms_transport::{TempoMap, TempoPoint};
+use serde_json::Value;
+
+const FTM1: u32 = u32::from_ne_bytes(*b"FTM1");
+const FTM2: u32 = u32::from_ne_bytes(*b"FTM2");
+const FTM3: u32 = u32::from_ne_bytes(*b"FTM3");
+const FRT1: u32 = u32::from_ne_bytes(*b"FRT1");
+const POINT_BYTES: usize = size_of::<[f64; 4]>();
+const TEMPO_MIN_GAP: f64 = 1e-6;
+const HEADER_BYTES: usize = 16;
+const FRAME_BYTES: usize = size_of::<[f32; 2]>();
+pub(super) const MAX_FRAMES: usize = (i32::MAX as usize - HEADER_BYTES) / FRAME_BYTES;
+
+pub(super) struct Frozen {
+    pub(super) audio: Arc<Audio>,
+    pub(super) samples_per_beat: f64,
+    pub(super) mapping: Option<Mapping>,
+    pub(super) routing: Option<Routing>,
+}
+
+pub(super) struct Mapping {
+    rate: f64,
+    start: f64,
+    capture: Vec<Point>,
+    playback: Option<Playback>,
+}
+
+struct Playback {
+    bpm: f64,
+    points: Vec<Point>,
+}
+
+pub(super) struct Routing {
+    latency: i32,
+    rate: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Point {
+    beat: f64,
+    bpm: f64,
+    incoming: f64,
+    curve: f64,
+}
+
+impl Frozen {
+    pub(super) fn size(&self) -> Option<i32> {
+        let mut count = HEADER_BYTES + self.audio.frames.len() * FRAME_BYTES;
+        if let Some(mapping) = &self.mapping {
+            count += 24 + mapping.capture.len() * POINT_BYTES;
+            if let Some(playback) = &mapping.playback {
+                count += 12 + playback.points.len() * POINT_BYTES;
+            }
+        }
+        if self.routing.is_some() {
+            count += 16;
+        }
+        i32::try_from(count).ok()
+    }
+
+    pub(super) fn encode(&self, size: usize) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).ok()?;
+        let sign = if self.mapping.is_some() { -1.0 } else { 1.0 };
+        bytes.extend_from_slice(&(self.samples_per_beat * sign).to_ne_bytes());
+        bytes.extend_from_slice(&(self.audio.frames.len() as i64).to_ne_bytes());
+        if let Some(mapping) = &self.mapping {
+            let magic = if mapping.playback.is_some() {
+                FTM3
+            } else {
+                FTM2
+            };
+            bytes.extend_from_slice(&magic.to_ne_bytes());
+            bytes.extend_from_slice(&(mapping.capture.len() as u32).to_ne_bytes());
+            bytes.extend_from_slice(&mapping.rate.to_ne_bytes());
+            bytes.extend_from_slice(&mapping.start.to_ne_bytes());
+            write_points(&mut bytes, &mapping.capture);
+            if let Some(playback) = &mapping.playback {
+                bytes.extend_from_slice(&(playback.points.len() as u32).to_ne_bytes());
+                bytes.extend_from_slice(&playback.bpm.to_ne_bytes());
+                write_points(&mut bytes, &playback.points);
+            }
+        }
+        for sample in self.audio.frames.as_flattened() {
+            bytes.extend_from_slice(&sample.to_ne_bytes());
+        }
+        if let Some(routing) = &self.routing {
+            bytes.extend_from_slice(&FRT1.to_ne_bytes());
+            bytes.extend_from_slice(&routing.latency.to_ne_bytes());
+            bytes.extend_from_slice(&routing.rate.to_ne_bytes());
+        }
+        Some(bytes)
+    }
+
+    pub(super) fn decode(bytes: &[u8], fallback_rate: u32) -> Option<Self> {
+        let mut read = Blob(bytes);
+        let spb = read.f64()?;
+        let frame_count = usize::try_from(i64::from_ne_bytes(read.bytes()?)).ok()?;
+        if !spb.is_finite() || spb == 0.0 || !(1..=MAX_FRAMES).contains(&frame_count) {
+            return None;
+        }
+        let mapping = if spb < 0.0 {
+            Some(Mapping::decode(&mut read)?)
+        } else {
+            None
+        };
+        let (pcm, footer) = read.0.split_at_checked(frame_count * FRAME_BYTES)?;
+        let routing = Routing::decode(footer)?;
+        let rate = mapping
+            .as_ref()
+            .map(|timing| timing.rate)
+            .or_else(|| routing.as_ref().map(|routing| routing.rate))
+            .unwrap_or(f64::from(fallback_rate));
+        let sample_rate = valid_rate(rate)?;
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(frame_count).ok()?;
+        for bytes in pcm.chunks_exact(FRAME_BYTES) {
+            let l = f32::from_ne_bytes(bytes[..4].try_into().ok()?);
+            let r = f32::from_ne_bytes(bytes[4..].try_into().ok()?);
+            if !l.is_finite() || !r.is_finite() {
+                return None;
+            }
+            frames.push([l, r]);
+        }
+        Some(Self {
+            audio: Arc::new(Audio {
+                sample_rate,
+                frames,
+            }),
+            samples_per_beat: spb.abs(),
+            mapping,
+            routing,
+        })
+    }
+
+    pub(super) fn for_playback(
+        &self,
+        tempo: &TempoMap,
+        rate: u32,
+    ) -> Result<Arc<Audio>, RenderError> {
+        if rate == 0 {
+            return Err(RenderError::InvalidSampleRate);
+        }
+        let timing = self.mapping.as_ref();
+        let start = timing.map_or(0.0, |m| m.start);
+        let capture_rate = timing.map_or(f64::from(self.audio.sample_rate), |m| m.rate);
+        let source_clock = compile(timing.map_or(&[], |m| m.capture.as_slice()))?;
+        let retained_clock = timing
+            .and_then(|timing| timing.playback.as_ref())
+            .map(|playback| {
+                compile(&playback.points)?.map_or_else(|| TempoMap::constant(playback.bpm), Ok)
+            })
+            .transpose()?;
+        let playback_clock = retained_clock.as_ref().unwrap_or(tempo);
+        if source_clock.is_none()
+            && start == 0.0
+            && !playback_clock.has_tempo_lane()
+            && self.audio.sample_rate == rate
+            && (self.samples_per_beat * playback_clock.bpm_at(0.0) / 60.0 - f64::from(rate)).abs()
+                < 1e-8
+        {
+            return Ok(Arc::clone(&self.audio));
+        }
+        let frames = self.audio.frames.len() as f64;
+        let origin = source_clock
+            .as_ref()
+            .map_or(0.0, |clock| clock.seconds_at(start));
+        let end_beat = source_clock.as_ref().map_or_else(
+            || start + frames / self.samples_per_beat,
+            |clock| clock.beat_at_seconds(origin + frames / capture_rate),
+        );
+        let length = (playback_clock.seconds_at(end_beat) * f64::from(rate)).ceil();
+        if !(1.0..=MAX_FRAMES as f64).contains(&length) {
+            return Err(RenderError::InvalidSetting(
+                "frozen audio length is out of range".into(),
+            ));
+        }
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(length as usize)
+            .map_err(RenderError::OutputAllocation)?;
+        for frame in 0..length as u64 {
+            let beat = playback_clock.frame_to_beat(frame, rate);
+            let source = source_clock.as_ref().map_or_else(
+                || (beat - start) * self.samples_per_beat,
+                |clock| (clock.seconds_at(beat) - origin) * capture_rate,
+            );
+            output.push(interpolate(&self.audio.frames, source));
+        }
+        Ok(Arc::new(Audio {
+            sample_rate: rate,
+            frames: output,
+        }))
+    }
+}
+
+fn valid_rate(rate: f64) -> Option<u32> {
+    (1.0..=f64::from(u32::MAX))
+        .contains(&rate)
+        .then_some(rate.round() as u32)
+}
+
+impl Mapping {
+    fn decode(read: &mut Blob<'_>) -> Option<Self> {
+        let magic = read.u32()?;
+        if !matches!(magic, FTM1 | FTM2 | FTM3) {
+            return None;
+        }
+        let count = read.u32()?;
+        let rate = read.f64()?;
+        valid_rate(rate)?;
+        let start = read.f64()?;
+        if !start.is_finite() || start < 0.0 {
+            return None;
+        }
+        let capture = read.points(count, magic == FTM1)?;
+        let playback = if magic == FTM3 {
+            let count = read.u32()?;
+            let bpm = read.f64()?;
+            if !(1.0..=999.0).contains(&bpm) {
+                return None;
+            }
+            Some(Playback {
+                bpm,
+                points: read.points(count, false)?,
+            })
+        } else {
+            None
+        };
+        Some(Self {
+            rate,
+            start,
+            capture,
+            playback,
+        })
+    }
+}
+
+impl Routing {
+    fn decode(bytes: &[u8]) -> Option<Option<Self>> {
+        let mut read = Blob(bytes);
+        if read.u32() != Some(FRT1) {
+            return Some(None);
+        }
+        let latency = i32::from_ne_bytes(read.bytes()?);
+        let rate = read.f64()?;
+        valid_rate(rate)?;
+        (latency >= 0).then_some(Some(Self { latency, rate }))
+    }
+}
+
+struct Blob<'a>(&'a [u8]);
+
+impl Blob<'_> {
+    fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (field, remaining) = self.0.split_at_checked(N)?;
+        self.0 = remaining;
+        field.try_into().ok()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_ne_bytes(self.bytes()?))
+    }
+
+    fn f64(&mut self) -> Option<f64> {
+        Some(f64::from_ne_bytes(self.bytes()?))
+    }
+
+    fn points(&mut self, count: u32, v1: bool) -> Option<Vec<Point>> {
+        if count as usize > TempoMap::MAX_POINTS {
+            return None;
+        }
+        let mut points: Vec<Point> = Vec::with_capacity(count as usize);
+        let mut previous_shape = 1;
+        for i in 0..count {
+            let beat = self.f64()?;
+            let bpm = self.f64()?;
+            let (bpm, incoming, curve) = if v1 {
+                let shape = self.f64()?;
+                if !(0.0..=2.0).contains(&shape) {
+                    return None;
+                }
+                let _: [u8; 32] = self.bytes()?;
+                let incoming = self.f64()?;
+                let bpm = clamp(bpm);
+                let incoming = match (i, previous_shape) {
+                    (0, _) => bpm,
+                    (_, 0) => points.last()?.bpm,
+                    _ => clamp(if incoming > 0.0 { incoming } else { bpm }),
+                };
+                previous_shape = shape as i32;
+                (bpm, incoming, 0.0)
+            } else {
+                (bpm, self.f64()?, f64::from(self.f64()? as f32))
+            };
+            if !beat.is_finite()
+                || beat > 1e8
+                || (i == 0 && beat != 0.0)
+                || points
+                    .last()
+                    .is_some_and(|previous| beat - previous.beat < TEMPO_MIN_GAP)
+                || !(20.0..=300.0).contains(&bpm)
+                || !(20.0..=300.0).contains(&incoming)
+                || !(-1.0..=1.0).contains(&curve)
+            {
+                return None;
+            }
+            points.push(Point {
+                beat,
+                bpm,
+                incoming,
+                curve,
+            });
+        }
+        Some(points)
+    }
+}
+
+fn clamp(bpm: f64) -> f64 {
+    if bpm.is_finite() {
+        bpm.clamp(20.0, 300.0)
+    } else {
+        20.0
+    }
+}
+
+fn write_points(bytes: &mut Vec<u8>, points: &[Point]) {
+    for point in points {
+        for value in [point.beat, point.bpm, point.incoming, point.curve] {
+            bytes.extend_from_slice(&value.to_ne_bytes());
+        }
+    }
+}
+
+fn compile(points: &[Point]) -> Result<Option<TempoMap>, ndms_transport::TimeError> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let mut source = Vec::with_capacity(points.len() * 2);
+    for &point in points {
+        if point.incoming != point.bpm {
+            source.push(TempoPoint {
+                beat: point.beat,
+                bpm: point.incoming,
+                curve: point.curve,
+            });
+        }
+        source.push(TempoPoint {
+            beat: point.beat,
+            bpm: point.bpm,
+            curve: point.curve,
+        });
+    }
+    TempoMap::from_points(&source).map(Some)
+}
+
+pub(super) fn capture_profile(manifest: &Value, rate: u32, start: f64) -> Option<Option<Mapping>> {
+    let raw = manifest["master"]["automation"]
+        .as_array()
+        .and_then(|lanes| lanes.iter().find(|lane| lane["target"].as_i64() == Some(6)))
+        .and_then(|lane| lane["points"].as_array());
+    let mut ordered = Vec::new();
+    if let Some(raw) = raw {
+        for value in raw {
+            let beat = value["beat"].as_f64()?.max(0.0);
+            let bpm = clamp(f64::from(value["value"].as_f64()? as f32));
+            let curve = f64::from(value["curve"].as_f64().unwrap_or(0.0) as f32).clamp(-1.0, 1.0);
+            ordered.push(Point {
+                beat,
+                bpm,
+                incoming: bpm,
+                curve,
+            });
+        }
+        ordered.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    }
+    if ordered.is_empty() && start == 0.0 {
+        return Some(None);
+    }
+    let mut capture: Vec<Point> = Vec::new();
+    for point in ordered {
+        if let Some(previous) = capture.last_mut() {
+            if point.beat - previous.beat < TEMPO_MIN_GAP {
+                previous.bpm = point.bpm;
+                previous.curve = point.curve;
+                continue;
+            }
+        } else if point.beat > 0.0 {
+            capture.push(Point {
+                beat: 0.0,
+                curve: 0.0,
+                ..point
+            });
+        }
+        capture.push(point);
+    }
+    (capture.len() <= TempoMap::MAX_POINTS).then_some(Some(Mapping {
+        rate: f64::from(rate),
+        start,
+        capture,
+        playback: None,
+    }))
+}
+
+fn interpolate(frames: &[[f32; 2]], index: f64) -> [f32; 2] {
+    if !(0.0..frames.len() as f64).contains(&index) {
+        return [0.0; 2];
+    }
+    let at = index as usize;
+    let frac = (index - at as f64) as f32;
+    let first = frames[at];
+    let next = frames.get(at + 1).copied().unwrap_or(first);
+    [
+        first[0] + (next[0] - first[0]) * frac,
+        first[1] + (next[1] - first[1]) * frac,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat_point(bpm: f64) -> Point {
+        Point {
+            beat: 0.0,
+            bpm,
+            incoming: bpm,
+            curve: 0.0,
+        }
+    }
+
+    #[test]
+    fn retained_frozen_clock_survives_binary_roundtrip() {
+        let frozen = Frozen {
+            audio: Arc::new(Audio {
+                sample_rate: 8,
+                frames: vec![[0.0; 2], [0.25; 2], [0.5; 2], [0.75; 2]],
+            }),
+            samples_per_beat: 4.0,
+            mapping: Some(Mapping {
+                rate: 8.0,
+                start: 0.0,
+                capture: vec![flat_point(120.0)],
+                playback: Some(Playback {
+                    bpm: 60.0,
+                    points: Vec::new(),
+                }),
+            }),
+            routing: Some(Routing {
+                latency: 8,
+                rate: 8.0,
+            }),
+        };
+        let size = frozen.size().unwrap() as usize;
+        let bytes = frozen.encode(size).unwrap();
+        assert_eq!(bytes.len(), size);
+        assert_eq!(&bytes[16..20], b"FTM3");
+        let restored = Frozen::decode(&bytes, 48_000).unwrap();
+        assert_eq!(restored.encode(size).unwrap(), bytes);
+        let timeline = TempoMap::constant(180.0).unwrap();
+        let output = restored.for_playback(&timeline, 8).unwrap();
+        assert_eq!(
+            output.frames,
+            [
+                [0.0; 2], [0.125; 2], [0.25; 2], [0.375; 2], [0.5; 2], [0.625; 2], [0.75; 2],
+                [0.75; 2],
+            ]
+        );
+        assert!(Frozen::decode(&bytes[..bytes.len() - 1], 48_000).is_none());
+    }
+
+    #[test]
+    fn legacy_freeze_without_timing_tracks_project_beats() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&4.0_f64.to_ne_bytes());
+        bytes.extend_from_slice(&2_i64.to_ne_bytes());
+        for sample in [0.25_f32, -0.5, 0.75, 0.5] {
+            bytes.extend_from_slice(&sample.to_ne_bytes());
+        }
+        let frozen = Frozen::decode(&bytes, 8).unwrap();
+        assert_eq!(frozen.encode(bytes.len()).unwrap(), bytes);
+        let tempo = TempoMap::constant(60.0).unwrap();
+        let resampled = frozen.for_playback(&tempo, 8).unwrap();
+        assert_eq!(
+            resampled.frames,
+            [[0.25, -0.5], [0.5, 0.0], [0.75, 0.5], [0.75, 0.5]]
+        );
+    }
+}

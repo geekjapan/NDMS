@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// The normalized controller contract follows Nota ea4778c2.
+
+use ndms_engine::LiveMidiEvent;
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
+
+use crate::{NotaEngine, NotaResult, access, change, state::Engine};
+
+#[derive(Default)]
+pub(crate) struct LiveMidi {
+    audition: Option<i32>,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Broadcast,
+    Track(i32),
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Note {
+        pitch: u8,
+        velocity: u8,
+        down: bool,
+    },
+    Expression {
+        pitch: u8,
+        dimension: ExpressionDimension,
+        value: f32,
+    },
+    Control(MidiEventKind),
+    AddressedControl(MidiEventKind),
+}
+
+fn takes_keyboard_input(track: &serde_json::Value) -> bool {
+    !track["midiInputs"].is_array()
+        && track["midiInputUid"].as_str().is_none_or(str::is_empty)
+        && track["midiInputAllChannels"].as_u64() != Some(0)
+}
+
+fn submit(
+    engine: &mut Engine,
+    target: Target,
+    event: Event,
+    channel: u8,
+) -> Result<(), NotaResult> {
+    let mut events = Vec::new();
+    let mut selected = Vec::new();
+    for index in 0..engine.track_count() as usize {
+        let Some(info) = engine.track_info(index) else {
+            continue;
+        };
+        if info.r#type != 1 {
+            continue;
+        }
+        let track = &engine.document().manifest()["tracks"][index];
+        let instrument = &track["instrument"];
+        if instrument.get("kind").and_then(serde_json::Value::as_i64) == Some(-2)
+            || instrument
+                .get("bypassed")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            continue;
+        }
+        let route = match target {
+            Target::Broadcast => {
+                (info.armed != 0 && takes_keyboard_input(track))
+                    || engine.live_midi.audition == Some(info.id)
+            }
+            Target::Track(id) => info.id == id,
+        };
+        if !route {
+            continue;
+        }
+        let note_id = |pitch: u8| (1 << 63) | (u64::from(info.id as u32) << 8) | u64::from(pitch);
+        let kind = match event {
+            Event::Note {
+                pitch,
+                velocity,
+                down: true,
+            } => MidiEventKind::NoteOn {
+                note_id: note_id(pitch),
+                pitch,
+                velocity,
+            },
+            Event::Note {
+                pitch,
+                velocity,
+                down: false,
+            } => MidiEventKind::NoteOff {
+                note_id: note_id(pitch),
+                pitch,
+                velocity,
+            },
+            Event::Expression {
+                pitch,
+                dimension,
+                value,
+            } => MidiEventKind::Expression {
+                note_id: note_id(pitch),
+                pitch,
+                dimension,
+                value,
+            },
+            Event::Control(event) | Event::AddressedControl(event) => event,
+        };
+        selected.push(info.id);
+        let wire = MidiEvent {
+            frame_offset: 0,
+            track: index,
+            role: 0,
+            channel,
+            kind,
+        };
+        events.push(if matches!(event, Event::AddressedControl(_)) {
+            LiveMidiEvent::addressed_controller(wire)
+        } else {
+            LiveMidiEvent::new(wire)
+        });
+    }
+    if events.is_empty() {
+        return Ok(());
+    }
+    engine.route_live_midi(&events)?;
+    if let Event::Note {
+        pitch,
+        velocity,
+        down,
+    } = event
+    {
+        for id in selected {
+            crate::recording::record_midi(engine, id, pitch, velocity, down && velocity != 0, -1);
+        }
+    }
+    Ok(())
+}
+
+fn note(
+    handle: *mut NotaEngine,
+    target: Target,
+    pitch: i32,
+    velocity: f32,
+    down: bool,
+) -> NotaResult {
+    if !(0..=127).contains(&pitch) {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        if !velocity.is_finite() {
+            return Ok(());
+        }
+        submit(
+            engine,
+            target,
+            Event::Note {
+                pitch: pitch as u8,
+                velocity: midi_velocity(velocity),
+                down,
+            },
+            0,
+        )
+    })
+}
+
+fn midi_velocity(normalized: f32) -> u8 {
+    (normalized.clamp(0.0, 1.0) * 127.0).round() as u8
+}
+
+fn valid_controller(controller: i32) -> bool {
+    (0..130).contains(&controller) && !matches!(controller, 6 | 38 | 96..=101 | 120..=127)
+}
+
+fn controller_event(controller: i32, value: f32) -> MidiEventKind {
+    match controller {
+        128 => MidiEventKind::PitchBend {
+            value: (8192.0 + 8192.0 * value.clamp(-1.0, 1.0))
+                .round()
+                .min(16383.0) as u16,
+        },
+        129 => MidiEventKind::ChannelPressure {
+            value: midi_velocity(value),
+        },
+        _ => MidiEventKind::ControlChange {
+            controller: controller as u8,
+            value: midi_velocity(value),
+        },
+    }
+}
+
+fn send_controller(
+    handle: *mut NotaEngine,
+    target: Target,
+    controller: i32,
+    value: f32,
+) -> NotaResult {
+    if !valid_controller(controller) || !value.is_finite() {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        submit(
+            engine,
+            target,
+            Event::Control(controller_event(controller, value)),
+            0,
+        )
+    })
+}
+
+fn send_expression(
+    handle: *mut NotaEngine,
+    target: Target,
+    pitch: i32,
+    dim: i32,
+    value: f32,
+) -> NotaResult {
+    if !(-1..=127).contains(&pitch) || !(0..=3).contains(&dim) || (dim == 3 && pitch >= 0) {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        // The original accepts these C arguments but drops the nonfinite event.
+        if !value.is_finite() {
+            return Ok(());
+        }
+        let event = if pitch == -1 {
+            let controller = [128, 129, 74, 64][dim as usize];
+            Event::Control(controller_event(controller, value))
+        } else {
+            let dimension = [
+                ExpressionDimension::Pitch,
+                ExpressionDimension::Pressure,
+                ExpressionDimension::Timbre,
+            ][dim as usize];
+            Event::Expression {
+                pitch: pitch as u8,
+                dimension,
+                value,
+            }
+        };
+        submit(engine, target, event, 0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_note_on(
+    handle: *mut NotaEngine,
+    pitch: i32,
+    velocity: f32,
+) -> NotaResult {
+    note(handle, Target::Broadcast, pitch, velocity, true)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_note_off(handle: *mut NotaEngine, pitch: i32) -> NotaResult {
+    note(handle, Target::Broadcast, pitch, 0.0, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_note_off_velocity(
+    handle: *mut NotaEngine,
+    pitch: i32,
+    release_velocity: f32,
+) -> NotaResult {
+    note(handle, Target::Broadcast, pitch, release_velocity, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_note_on(
+    handle: *mut NotaEngine,
+    track: i32,
+    pitch: i32,
+    velocity: f32,
+) -> NotaResult {
+    note(handle, Target::Track(track), pitch, velocity, true)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_note_off(
+    handle: *mut NotaEngine,
+    track: i32,
+    pitch: i32,
+) -> NotaResult {
+    note(handle, Target::Track(track), pitch, 0.0, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_note_off_velocity(
+    handle: *mut NotaEngine,
+    track: i32,
+    pitch: i32,
+    release_velocity: f32,
+) -> NotaResult {
+    note(handle, Target::Track(track), pitch, release_velocity, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_note_expression(
+    handle: *mut NotaEngine,
+    pitch: i32,
+    dim: i32,
+    value: f32,
+) -> NotaResult {
+    send_expression(handle, Target::Broadcast, pitch, dim, value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_note_expression(
+    handle: *mut NotaEngine,
+    track: i32,
+    pitch: i32,
+    dim: i32,
+    value: f32,
+) -> NotaResult {
+    send_expression(handle, Target::Track(track), pitch, dim, value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_controller(
+    handle: *mut NotaEngine,
+    controller: i32,
+    value: f32,
+) -> NotaResult {
+    send_controller(handle, Target::Broadcast, controller, value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_controller(
+    handle: *mut NotaEngine,
+    track: i32,
+    controller: i32,
+    value: f32,
+) -> NotaResult {
+    send_controller(handle, Target::Track(track), controller, value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_cc(
+    handle: *mut NotaEngine,
+    track: i32,
+    cc: i32,
+    value: i32,
+    channel: i32,
+) -> NotaResult {
+    if track < 0
+        || !(0..=127).contains(&cc)
+        || !valid_controller(cc)
+        || !(0..=127).contains(&value)
+        || !(1..=16).contains(&channel)
+    {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        submit(
+            engine,
+            Target::Track(track),
+            Event::AddressedControl(MidiEventKind::ControlChange {
+                controller: cc as u8,
+                value: value as u8,
+            }),
+            channel as u8 - 1,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_delivered_controller(
+    handle: *const NotaEngine,
+    track: i32,
+    controller: i32,
+) -> f32 {
+    if !(0..130).contains(&controller) {
+        return f32::NAN;
+    }
+    access(handle, f32::NAN, f32::NAN, |engine| {
+        engine
+            .track_index(track)
+            .and_then(|index| engine.delivered_live_midi(index, controller as u8))
+            .unwrap_or(f32::NAN)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_set_audition_track(handle: *mut NotaEngine, track: i32) {
+    access(handle, (), (), |engine| {
+        engine.live_midi.audition = (track >= 0).then_some(track);
+    });
+}

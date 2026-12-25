@@ -12,4 +12,7 @@ thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
+sha2 = "0.10"
+tempfile = "3"
 rtrb = "0.4.1"

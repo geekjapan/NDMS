@@ -12,6 +12,7 @@ members = [
     "crates/effects",
     "crates/engine",
     "crates/export",
+    "crates/ffi",
     "crates/history",
     "crates/import",
     "crates/instruments",

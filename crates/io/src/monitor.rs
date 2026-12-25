@@ -19,6 +19,7 @@ pub(crate) struct MonitorEndpoint {
     pending: Consumer<Option<OutputMonitor>>,
     retired: Producer<OutputMonitor>,
     pub(crate) active: Option<OutputMonitor>,
+    pub(crate) mix: Option<crate::OutputMix>,
 }
 
 pub(crate) fn connect() -> (MonitorControl, MonitorEndpoint) {
@@ -33,6 +34,7 @@ pub(crate) fn connect() -> (MonitorControl, MonitorEndpoint) {
             pending: pending_rx,
             retired: retired_tx,
             active: None,
+            mix: None,
         },
     )
 }

@@ -343,7 +343,12 @@ impl Instance {
     }
 
     pub fn taps(&self) -> &[f32] {
-        &self.machine.taps
+        self.machine.taps()
+    }
+
+    /// Visits recent tap writes since the previous cursor and returns the new cursor.
+    pub fn visit_tap(&self, tap: usize, cursor: u64, emit: impl FnMut(f32)) -> u64 {
+        self.machine.visit_tap(tap, cursor, emit)
     }
 
     pub fn parameters(&self) -> &[crate::Parameter] {

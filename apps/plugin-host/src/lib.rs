@@ -16,8 +16,8 @@ mod macos {
     use std::{env, io, path::Path, sync::mpsc, thread, time::Duration};
 
     use ndms_plugins::{
-        BLOCK_FRAMES, BinaryFormat, PluginError, PluginHost, PluginId, probe, probe_binary, scan,
-        scan_binary,
+        BLOCK_FRAMES, BinaryFormat, PluginError, PluginHost, PluginId, StagedBinary, probe,
+        probe_binary, scan, scan_binary,
         wire::{self, Reply, Request, WORKER_ARGUMENT},
     };
 
@@ -47,18 +47,18 @@ mod macos {
                 Ok(())
             }
             ["list", format, path] => {
-                let descriptors = scan_binary(
-                    &env::current_exe()?,
-                    format.parse()?,
-                    Path::new(path),
-                    TIMEOUT,
-                )?;
+                let approval = StagedBinary::stage(format.parse()?, Path::new(path))?.approve();
+                let descriptors = scan_binary(&env::current_exe()?, &approval, TIMEOUT)?;
                 println!("{}", serde_json::to_string(&descriptors)?);
                 Ok(())
             }
             ["probe", id, path] => {
-                let info =
-                    probe_binary(&env::current_exe()?, id.parse()?, Path::new(path), TIMEOUT)?;
+                let id: PluginId = id.parse()?;
+                let format = id
+                    .binary_format()
+                    .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?;
+                let approval = StagedBinary::stage(format, Path::new(path))?.approve();
+                let info = probe_binary(&env::current_exe()?, id, &approval, TIMEOUT)?;
                 println!("{}", serde_json::to_string(&info)?);
                 Ok(())
             }
@@ -79,13 +79,20 @@ mod macos {
                 SAMPLE_RATE,
                 TIMEOUT,
             )?),
-            ["impulse", id, path] => impulse(PluginHost::open_binary(
-                &env::current_exe()?,
-                id.parse()?,
-                Path::new(path),
-                SAMPLE_RATE,
-                TIMEOUT,
-            )?),
+            ["impulse", id, path] => {
+                let id: PluginId = id.parse()?;
+                let format = id
+                    .binary_format()
+                    .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?;
+                let approval = StagedBinary::stage(format, Path::new(path))?.approve();
+                impulse(PluginHost::open_binary(
+                    &env::current_exe()?,
+                    id,
+                    &approval,
+                    SAMPLE_RATE,
+                    TIMEOUT,
+                )?)
+            }
             ["editor", id] => {
                 let mut host =
                     PluginHost::open(&env::current_exe()?, id.parse()?, SAMPLE_RATE, TIMEOUT)?;

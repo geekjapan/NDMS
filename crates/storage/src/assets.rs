@@ -35,9 +35,13 @@ impl Asset {
     }
 
     fn read(self, path: &Path) -> Result<Content, SaveError> {
+        let input = File::open(path).map_err(|error| SaveError::io(path, error))?;
+        self.read_file(path, &input)
+    }
+
+    fn read_file(self, path: &Path, mut input: &File) -> Result<Content, SaveError> {
         let mut hash = Sha256::new();
         if self == Self::State {
-            let mut input = File::open(path).map_err(|error| SaveError::io(path, error))?;
             if io::copy(&mut input, &mut hash).map_err(|error| SaveError::io(path, error))? == 0 {
                 return Err(SaveError::Reference(path.display().to_string()));
             }
@@ -47,11 +51,10 @@ impl Asset {
             });
         }
 
-        let (audio, channels) =
-            Audio::read_with_channels(path).map_err(|source| SaveError::Media {
-                path: path.to_owned(),
-                source,
-            })?;
+        let (audio, channels) = Audio::read_wav_file(input).map_err(|source| SaveError::Media {
+            path: path.to_owned(),
+            source,
+        })?;
         if audio.frames.is_empty() || (self == Self::Wavetable && channels != 1) {
             return Err(SaveError::Reference(path.display().to_string()));
         }
@@ -60,6 +63,14 @@ impl Asset {
             hash.update(i32::from(channels).to_le_bytes());
             hash.update(audio.sample_rate.to_le_bytes());
             hash.update((audio.frames.len() as u64).to_le_bytes());
+        }
+        #[cfg(target_endian = "little")]
+        if channels == 2 {
+            hash.update(audio.stereo_pcm_le());
+            return Ok(Content {
+                digest: hash.finalize().into(),
+                wav: Some((audio, channels)),
+            });
         }
         let channels = usize::from(channels);
         let mut bytes = [0_u8; 8192];
@@ -88,12 +99,13 @@ struct Content {
 enum InputFile {
     Bundle(PathBuf),
     Temporary(tempfile::NamedTempFile),
+    ExternalSample(PathBuf),
 }
 
 impl InputFile {
     fn path(&self) -> &Path {
         match self {
-            Self::Bundle(path) => path,
+            Self::Bundle(path) | Self::ExternalSample(path) => path,
             Self::Temporary(file) => file.path(),
         }
     }
@@ -209,20 +221,25 @@ impl Assets<'_, '_> {
         let input = if let Some(path) = staged {
             InputFile::Temporary(self.stage.copy_external(path)?)
         } else if is_sample && Path::new(&normalized).is_absolute() {
-            self.import_sample(reference)?
+            self.import_sample(kind, reference)?
         } else {
             let local = self.stage.path().join(relative_asset_path(reference)?);
             match fs::symlink_metadata(&local) {
                 Ok(info) if info.is_file() => InputFile::Bundle(local),
                 Ok(_) => return Err(SaveError::UnsafePath(local)),
                 Err(error) if is_sample && error.kind() == io::ErrorKind::NotFound => {
-                    self.import_sample(reference)?
+                    self.import_sample(kind, reference)?
                 }
                 Err(error) => return Err(SaveError::io(&local, error)),
             }
         };
         let from = input.path();
-        let content = kind.read(from)?;
+        let content = if matches!(input, InputFile::ExternalSample(_)) {
+            self.stage
+                .read_external(from, |file| kind.read_file(from, file))?
+        } else {
+            kind.read(from)?
+        };
         let name = if kind == Asset::Sample
             && matches!(input, InputFile::Bundle(_))
             && original_sample_name(&normalized)
@@ -256,7 +273,7 @@ impl Assets<'_, '_> {
         Ok(name)
     }
 
-    fn import_sample(&self, reference: &str) -> Result<InputFile, SaveError> {
+    fn import_sample(&self, kind: Asset, reference: &str) -> Result<InputFile, SaveError> {
         let source = self.document.resolve_sample(reference)?;
         let root = self.document.root();
         if !root.as_os_str().is_empty()
@@ -267,6 +284,9 @@ impl Assets<'_, '_> {
                 return Err(SaveError::InputChanged(source));
             }
             return Ok(InputFile::Bundle(local));
+        }
+        if kind == Asset::Sample {
+            return Ok(InputFile::ExternalSample(source));
         }
         Ok(InputFile::Temporary(self.stage.copy_external(&source)?))
     }

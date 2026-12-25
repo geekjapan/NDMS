@@ -19,7 +19,8 @@ use ndms_io::{AudioDeviceInfo, DeviceInventory, Output, OutputNegotiation, Outpu
 use ndms_plugins::PluginId;
 #[cfg(unix)]
 use ndms_plugins::{
-    PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost, PluginState,
+    ApprovedBinary, PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost,
+    PluginState,
 };
 use ndms_project::ProjectDocument;
 use ndms_realtime::{GraphStamp, SessionEvent, SessionOutcome, SessionRequestId, Snapshot};
@@ -63,12 +64,13 @@ enum GraphDestination {
     },
 }
 
-#[derive(Clone, Copy)]
 struct Consent {
     track: TrackId,
     device: DeviceId,
     id: PluginId,
     generation: u64,
+    #[cfg(unix)]
+    binary: Option<ApprovedBinary>,
 }
 
 #[derive(Clone)]
@@ -79,6 +81,8 @@ struct HostedBinding {
     device: DeviceId,
     id: PluginId,
     state: Option<String>,
+    #[cfg(unix)]
+    binary: Option<ApprovedBinary>,
 }
 
 #[derive(Clone)]
@@ -155,21 +159,27 @@ impl HostedPlan {
                 item.binding.device == binding.device
                     && item.binding.id == binding.id
                     && item.binding.state == binding.state
+                    && same_binary(item.binding.binary.as_ref(), binding.binary.as_ref())
             });
             let state = match current {
                 Some(current) => Some(capture_host_state(&current.control, cancelled)?),
                 None => initial_state(document, &binding)?,
             };
-            let (mut control, effect) = ndms_plugins::start_playback_for_callback(
-                PlaybackConfig {
-                    worker: worker.clone(),
-                    id: binding.id,
-                    sample_rate: rate,
-                    initial_state: state,
-                    timeout: HOST_WAIT,
-                },
-                frames as usize,
-            )
+            let config = PlaybackConfig {
+                worker: worker.clone(),
+                id: binding.id,
+                sample_rate: rate,
+                initial_state: state,
+                timeout: HOST_WAIT,
+            };
+            let (mut control, effect) = match &binding.binary {
+                Some(binary) => ndms_plugins::start_binary_playback_for_callback(
+                    config,
+                    binary,
+                    frames as usize,
+                ),
+                None => ndms_plugins::start_playback_for_callback(config, frames as usize),
+            }
             .map_err(|error| error.to_string())?;
             wait_ready(&mut control, binding.id, cancelled)?;
             let control = Arc::new(Mutex::new(control));
@@ -223,8 +233,13 @@ impl HostedPlan {
             if cancelled.load(Ordering::Acquire) {
                 return Err(ndms_export::ExportError::Cancelled);
             }
-            let mut host = PluginHost::open(&worker, binding.id, rate, HOST_WAIT)
-                .map_err(|error| make_error(error.to_string()))?;
+            let mut host = match &binding.binary {
+                Some(binary) => {
+                    PluginHost::open_binary(&worker, binding.id, binary, rate, HOST_WAIT)
+                }
+                None => PluginHost::open(&worker, binding.id, rate, HOST_WAIT),
+            }
+            .map_err(|error| make_error(error.to_string()))?;
             if let Some(state) = initial_state(document, binding).map_err(make_error)? {
                 host.restore_state(&state)
                     .map_err(|error| make_error(error.to_string()))?;
@@ -241,6 +256,15 @@ impl HostedPlan {
             );
         }
         HostedOfflineRenderer::prepare(document, rate, inserts).map_err(Into::into)
+    }
+}
+
+#[cfg(unix)]
+fn same_binary(left: Option<&ApprovedBinary>, right: Option<&ApprovedBinary>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left.same_approval(right),
+        _ => false,
     }
 }
 
@@ -331,10 +355,10 @@ fn capture_host_state(
     Err("The plug-in worker did not return its state in time.".into())
 }
 
-fn resolve_consent(
-    session: &ProjectSession,
-    consent: Consent,
-) -> Option<(usize, usize, &serde_json::Value)> {
+fn resolve_consent<'a>(
+    session: &'a ProjectSession,
+    consent: &Consent,
+) -> Option<(usize, usize, &'a serde_json::Value)> {
     if session.stamp().generation != consent.generation {
         return None;
     }
@@ -359,13 +383,21 @@ impl Playback {
         if session.stamp() != approval.stamp {
             return Err("The project changed before the plug-in was approved.".into());
         }
+        #[cfg(unix)]
+        if approval.plugin_id.binary_format()
+            != approval.binary.as_ref().map(ApprovedBinary::format)
+        {
+            return Err("This plug-in needs approval for an exact binary of its format.".into());
+        }
         let consent = Consent {
             track: approval.track,
             device: approval.device,
             id: approval.plugin_id,
             generation: approval.stamp.generation,
+            #[cfg(unix)]
+            binary: approval.binary,
         };
-        resolve_consent(session, consent)
+        resolve_consent(session, &consent)
             .ok_or("The approved plug-in is no longer on the selected device.")?;
         self.hosted_permissions
             .retain(|approval| approval.device != consent.device);
@@ -377,7 +409,7 @@ impl Playback {
         let inserts: Result<_, _> = self
             .hosted_permissions
             .iter()
-            .filter_map(|&permission| {
+            .filter_map(|permission| {
                 let (track, slot, effect) = resolve_consent(session, permission)?;
                 if effect["bypassed"].as_bool() == Some(true) {
                     return None;
@@ -397,6 +429,8 @@ impl Playback {
                     device: permission.device,
                     id: permission.id,
                     state,
+                    #[cfg(unix)]
+                    binary: permission.binary.clone(),
                 }))
             })
             .collect();
@@ -591,7 +625,7 @@ impl Playback {
 
     pub fn update_graph(&mut self, ctx: &Context, session: &ProjectSession) {
         self.hosted_permissions
-            .retain(|permission| resolve_consent(session, *permission).is_some());
+            .retain(|permission| resolve_consent(session, permission).is_some());
         let previous_connect = self.pending.take().and_then(|job| match job.destination {
             GraphDestination::Open {
                 settings, start_at, ..
@@ -1383,6 +1417,8 @@ mod hosted_tests {
             track,
             device,
             plugin_id: PluginId::AppleLowPass,
+            #[cfg(unix)]
+            binary: None,
         };
         let approved_at = approval.stamp;
         playback.approve_hosted(&session, approval)?;
@@ -1403,8 +1439,147 @@ mod hosted_tests {
             track,
             device,
             plugin_id: PluginId::AppleLowPass,
+            #[cfg(unix)]
+            binary: None,
         };
         assert!(playback.approve_hosted(&session, stale).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires self-built NDMS VST2/VST3 fixtures and sibling ndms-plugin-host"]
+    fn selected_binary_uses_the_same_approval_and_state_for_live_and_offline_rendering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use serde_json::json;
+
+        for (format, variable, id) in [
+            (
+                BinaryFormat::Vst2,
+                "NDMS_TEST_VST2_FIXTURE",
+                "vst2:4e444732",
+            ),
+            (
+                BinaryFormat::Vst3,
+                "NDMS_TEST_VST3_FIXTURE",
+                "vst3:4e444d53544553544741494e56335431",
+            ),
+        ] {
+            let source = std::path::PathBuf::from(
+                std::env::var_os(variable).expect("self-built fixture path"),
+            );
+            let plugin_id: PluginId = id.parse()?;
+            let binary = StagedBinary::stage(format, &source)?.approve();
+            let scratch = tempfile::tempdir()?;
+            let bundle = scratch.path().join("Input.nota");
+            std::fs::create_dir_all(bundle.join("samples"))?;
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.4, -0.2]; 4096],
+            }
+            .write_wav(&bundle.join("samples/input.wav"))?;
+            std::fs::write(
+                bundle.join("project.json"),
+                json!({
+                    "formatVersion": 39,
+                    "transport": {"bpm":120},
+                    "tracks": [{
+                        "type": 0,
+                        "audioClips": [{"sample":"samples/input.wav","startBeat":0}],
+                    }],
+                })
+                .to_string(),
+            )?;
+            let document = ProjectDocument::open(&bundle)?;
+            let reference = Renderer::prepare(&document, 48_000)?.render(1024, 128)?;
+            let mut session = ProjectSession::new(document);
+            let track = session.track_id(0).unwrap();
+            session.apply(
+                session.stamp(),
+                &[Command::InsertHostedPlugin {
+                    track,
+                    index: 0,
+                    plugin_id,
+                }],
+            )?;
+            let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+            let mut plugin =
+                PluginHost::open_binary(&installed_host()?, plugin_id, &binary, 48_000, HOST_WAIT)?;
+            plugin.set_parameter(0, 0.25)?;
+            let state = plugin.save_state()?;
+            plugin.close()?;
+            session.apply(
+                session.stamp(),
+                &[Command::SetHostedPluginState {
+                    device,
+                    expected_state: None,
+                    bytes: state.as_bytes().to_vec(),
+                }],
+            )?;
+            let mut playback = Playback::default();
+            let mut approval = crate::devices_editor::HostedApproval {
+                stamp: session.stamp(),
+                track,
+                device,
+                plugin_id,
+                binary: None,
+            };
+            assert!(playback.approve_hosted(&session, approval.clone()).is_err());
+            approval.binary = Some(binary);
+            playback.approve_hosted(&session, approval)?;
+            assert!(!playback.hosted_plan(&session)?.is_active());
+            session.apply(
+                session.stamp(),
+                &[Command::SetDeviceBypass {
+                    device,
+                    bypassed: false,
+                }],
+            )?;
+
+            let plan = playback.hosted_plan(&session)?;
+            let cancel = AtomicBool::new(false);
+            let destination = scratch.path().join("Wet.wav");
+            let export = crate::files::ExportJob::start(
+                &Context::default(),
+                session.document(),
+                destination.clone(),
+                crate::files::ExportMode::Mix,
+                ndms_export::ExportOptions::default(),
+                Some(plan.clone()),
+            )?;
+            let until = Instant::now() + Duration::from_secs(4);
+            loop {
+                if let Some(result) = export.poll() {
+                    assert_eq!(result?.files, std::slice::from_ref(&destination));
+                    break;
+                }
+                assert!(Instant::now() < until, "hosted export did not finish");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let wet = ndms_media::Audio::read(&destination)?;
+            for (sample, dry) in wet.frames[512].iter().zip(reference.frames[512]) {
+                assert!((sample - dry * 0.25).abs() < 1.0e-6);
+            }
+            let mut graph =
+                plan.prepare_live(session.document(), 48_000, Some(128), Vec::new(), &cancel)?;
+            assert_eq!(graph.renderer.hosted_telemetry().inserts, 1);
+            assert_eq!(
+                graph.renderer.hosted_telemetry().minimum_pipeline_frames,
+                128
+            );
+            let mut output = [[0.0; 2]; 128];
+            for _ in 0..4 {
+                graph.renderer.process(&mut output);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            for (sample, dry) in output[32].iter().zip(reference.frames[512]) {
+                assert!((sample - dry * 0.25).abs() < 1.0e-6);
+            }
+
+            let reopened = ProjectSession::new(session.document().clone());
+            assert!(!playback.hosted_plan(&reopened)?.is_active());
+        }
         Ok(())
     }
 }

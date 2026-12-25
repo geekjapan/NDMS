@@ -145,7 +145,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), HistoryError
 pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), HistoryError> {
     let mut file = File::create_new(path).map_err(|e| io_at(path, e))?;
     file.write_all(bytes)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| ndms_storage::sync_staged_entry(&file))
         .map_err(|e| io_at(path, e))
 }
 
@@ -239,46 +239,134 @@ pub(crate) fn publish_bundle(stage: &Path, destination: &Path) -> Result<(), His
     sync_dir(destination.parent().expect("destination has parent"))
 }
 
-fn copy_file(root: &Path, relative: &Path, to: &Path) -> Result<(), HistoryError> {
-    let mut source = required_file(root, relative)?;
+pub(crate) fn sync_staged_dir(path: &Path) -> Result<(), HistoryError> {
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|directory| ndms_storage::sync_staged_entry(&directory))
+        .map_err(|e| io_at(path, e))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn copy_file(
+    mut source: File,
+    metadata: &Metadata,
+    from: &Path,
+    to: &Path,
+) -> Result<(), HistoryError> {
+    if !metadata.is_file() {
+        return Err(HistoryError::UnsafePath(from.to_owned()));
+    }
     let mut target = File::create_new(to).map_err(|e| io_at(to, e))?;
-    let metadata = source
-        .metadata()
-        .map_err(|e| io_at(&root.join(relative), e))?;
     let written = io::copy(&mut source, &mut target).map_err(|e| io_at(to, e))?;
-    let current = source
-        .metadata()
-        .map_err(|e| io_at(&root.join(relative), e))?;
-    if written != metadata.len() || current.modified().ok() != metadata.modified().ok() {
-        return Err(HistoryError::Changed(root.join(relative)));
+    let current = source.metadata().map_err(|e| io_at(from, e))?;
+    if written != metadata.len()
+        || written != current.len()
+        || current.modified().ok() != metadata.modified().ok()
+    {
+        return Err(HistoryError::Changed(from.to_owned()));
     }
     ndms_storage::sync_staged_entry(&target).map_err(|e| io_at(to, e))
 }
 
-pub(crate) fn copy_tree(
-    root: &Path,
-    relative: &Path,
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) fn copy_tree(root: &Path, name: &Path, to: &Path) -> Result<(), HistoryError> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+
+    let directory = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|e| io_at(root, e.into()))?;
+    copy_entry(&directory, root, name, to, 0)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn copy_entry(
+    parent: &File,
+    directory: &Path,
+    name: &Path,
     to: &Path,
     depth: usize,
 ) -> Result<(), HistoryError> {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = directory.join(name);
+    if depth == 64 {
+        return Err(HistoryError::SizeLimit(from));
+    }
+    if depth == 1 && directory.ends_with(".history") && name == Path::new("versions.json") {
+        return Ok(());
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let source = openat(parent, name, flags, Mode::empty())
+        .map(File::from)
+        .map_err(|err| {
+            if err == rustix::io::Errno::LOOP {
+                HistoryError::UnsafePath(from.clone())
+            } else {
+                io_at(&from, err.into())
+            }
+        })?;
+    let metadata = source.metadata().map_err(|e| io_at(&from, e))?;
+    if !metadata.is_dir() {
+        return copy_file(source, &metadata, &from, to);
+    }
+    fs::create_dir(to).map_err(|e| io_at(to, e))?;
+    let mut entries = Dir::read_from(&source).map_err(|e| io_at(&from, e.into()))?;
+    for entry in &mut entries {
+        let entry = entry.map_err(|e| io_at(&from, e.into()))?;
+        let name = entry.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
+            continue;
+        }
+        let name = Path::new(std::ffi::OsStr::from_bytes(name));
+        copy_entry(&source, &from, name, &to.join(name), depth + 1)?;
+    }
+    let after = source.metadata().map_err(|e| io_at(&from, e))?;
+    if after.modified().ok() != metadata.modified().ok() {
+        return Err(HistoryError::Changed(from));
+    }
+    if !(depth == 0 && name == Path::new(".history")) {
+        sync_staged_dir(to)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub(crate) fn copy_tree(root: &Path, relative: &Path, to: &Path) -> Result<(), HistoryError> {
+    copy_tree_at(root, relative, to, 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn copy_tree_at(root: &Path, relative: &Path, to: &Path, depth: usize) -> Result<(), HistoryError> {
     let source = root.join(relative);
     if depth == 64 {
         return Err(HistoryError::SizeLimit(source));
     }
+    if relative == Path::new(".history").join("versions.json") {
+        return Ok(());
+    }
     let metadata = checked_metadata(root, relative)?
         .ok_or_else(|| io_at(&source, io::Error::from(io::ErrorKind::NotFound)))?;
     if metadata.is_file() {
-        return copy_file(root, relative, to);
+        let input = required_file(root, relative)?;
+        let metadata = input.metadata().map_err(|e| io_at(&source, e))?;
+        return copy_file(input, &metadata, &source, to);
     }
     fs::create_dir(to).map_err(|e| io_at(to, e))?;
     for entry in fs::read_dir(&source).map_err(|e| io_at(&source, e))? {
         let name = entry.map_err(|e| io_at(&source, e))?.file_name();
-        copy_tree(root, &relative.join(&name), &to.join(name), depth + 1)?;
+        copy_tree_at(root, &relative.join(&name), &to.join(name), depth + 1)?;
     }
-    #[cfg(unix)]
-    File::open(to)
-        .and_then(|directory| ndms_storage::sync_staged_entry(&directory))
-        .map_err(|e| io_at(to, e))?;
+    if relative != Path::new(".history") {
+        sync_staged_dir(to)?;
+    }
     Ok(())
 }
 

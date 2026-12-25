@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use ndms_transport::TempoMap;
+use serde_json::{Value, json};
+
+use crate::{NotaEngine, access};
+
+use super::media::{region, source_sample};
+use super::{ClipAddress, field, items, valid_slice};
+
+fn source_at(markers: &[Value], beat: f64) -> f64 {
+    let next = markers.partition_point(|m| field(m, "beat", 0.0) <= beat);
+    if next == 0 {
+        return field(&markers[0], "src", 0.0);
+    }
+    let left = &markers[next - 1];
+    let source = field(left, "src", 0.0);
+    let Some(right) = markers.get(next) else {
+        return source;
+    };
+    let a = field(left, "beat", 0.0);
+    let b = field(right, "beat", 0.0);
+    source + (field(right, "src", 0.0) - source) * (beat - a) / (b - a)
+}
+
+pub(super) fn range_levels(frames: &[[f32; 2]], channel: i32) -> (f32, f32, f32) {
+    if frames.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let (low, high, square) = frames.iter().fold(
+        (1.0_f32, -1.0_f32, 0.0_f64),
+        |(lo, hi, total), [left, right]| {
+            let v = if channel & 0x200 != 0 {
+                *left
+            } else if channel & 0x400 != 0 {
+                *right
+            } else {
+                (left + right) * 0.5
+            };
+            (lo.min(v), hi.max(v), total + f64::from(v).powi(2))
+        },
+    );
+    (low, high, (square / frames.len() as f64).sqrt() as f32)
+}
+
+#[derive(Clone, Copy)]
+struct Requested {
+    view: i32,
+    a: f64,
+    b: f64,
+    cap: i32,
+}
+
+fn retained_clock(clip: &Value) -> Option<TempoMap> {
+    let saved = &clip["retainedTiming"];
+    let bpm = saved["flatBpm"].as_f64()?;
+    if items(&saved["tempoPoints"]).is_empty() {
+        return None;
+    }
+    TempoMap::from_manifest(&json!({"transport":{"bpm":bpm},
+        "master":{"automation":[{"target":6,"points":saved["tempoPoints"]}]}}))
+    .ok()
+}
+
+fn read(
+    engine: *const NotaEngine,
+    track: i32,
+    clip: i32,
+    request: Requested,
+    out: *mut f32,
+    rms: *mut f32,
+) -> i32 {
+    let Requested { view, a, b, cap } = request;
+    if cap <= 0
+        || !a.is_finite()
+        || !b.is_finite()
+        || !valid_slice(out, 2 * cap as usize)
+        || !rms.is_null() && !valid_slice(rms, cap as usize)
+    {
+        return 0;
+    }
+    access(engine, 0, 0, |e| {
+        let Ok(address) = ClipAddress::resolve(e, track, clip).and_then(ClipAddress::audio) else {
+            return 0;
+        };
+        let clip = address.get(e);
+        let Some(sample) = source_sample(e, clip) else {
+            return 0;
+        };
+        let samples = &sample.audio.frames;
+        let total = samples.len() as f64;
+        let markers = items(&clip["warpMarkers"]);
+        let length = field(clip, "warpBeats", 0.0);
+        let warped =
+            clip["warpEnabled"].as_i64().unwrap_or(0) != 0 && markers.len() >= 2 && length > 0.0;
+        let reverse = clip["reversed"].as_bool().unwrap_or(false);
+        let played_start = field(clip, "warpPlayStart", 0.0);
+        let played_end = clip["warpPlayEnd"]
+            .as_f64()
+            .filter(|v| *v > played_start)
+            .unwrap_or(length);
+        let view_id = view & 0xff;
+        let retained = view_id == 5 || view_id == 0 && warped && clip["retainedTiming"].is_object();
+        let clock = if retained { retained_clock(clip) } else { None };
+        let (begin, end, bins, mirror, mapped) = match view_id {
+            0 if retained => (0.0, 1.0, cap.min(2048), false, true),
+            0 if warped => (played_start, played_end, cap.min(2048), reverse, true),
+            0 => {
+                let Some((base, frames)) = region(clip, sample) else {
+                    return 0;
+                };
+                let bins = cap.min(frames as i32);
+                let stride = (frames / f64::from(bins)).floor();
+                (
+                    base.floor(),
+                    base.floor() + stride * f64::from(bins),
+                    bins,
+                    reverse,
+                    false,
+                )
+            }
+            1 => {
+                let bins = cap.min(total as i32);
+                (
+                    0.0,
+                    (total / f64::from(bins)).floor() * f64::from(bins),
+                    bins,
+                    false,
+                    false,
+                )
+            }
+            2 if warped => (0.0, length, cap.min(2048), false, true),
+            3 if warped => (
+                a.clamp(0.0, length),
+                b.clamp(0.0, length),
+                cap.min(8192),
+                false,
+                true,
+            ),
+            4 => (
+                a.clamp(0.0, total),
+                b.clamp(0.0, total),
+                cap.min(8192),
+                false,
+                false,
+            ),
+            5 if warped && clip["retainedTiming"].is_object() => (
+                a.clamp(0.0, 1.0),
+                b.clamp(0.0, 1.0),
+                cap.min(8192),
+                false,
+                true,
+            ),
+            _ => return 0,
+        };
+        if bins <= 0 || end <= begin {
+            return 0;
+        }
+        let stride = (end - begin) / f64::from(bins);
+        let mapped_beat = |value| {
+            if !retained {
+                return value;
+            }
+            let saved = &clip["retainedTiming"];
+            let start = field(saved, "startSeconds", 0.0);
+            let t = start + (field(saved, "endSeconds", start) - start) * value;
+            let local = clock.as_ref().map_or_else(
+                || (t - start) * field(saved, "flatBpm", 120.0) / 60.0,
+                |map| map.beat_at_seconds(t) - field(saved, "originalStartBeat", 0.0),
+            );
+            if reverse {
+                played_end - local
+            } else {
+                played_start + local
+            }
+        };
+        for i in 0..bins as usize {
+            let (a, b) = (begin + stride * i as f64, begin + stride * (i + 1) as f64);
+            let (low, high) = if mapped {
+                let p = source_at(markers, mapped_beat(a)) as usize;
+                let q = source_at(markers, mapped_beat(b)) as usize;
+                (p.min(q), p.max(q).saturating_add(1))
+            } else {
+                let first = a as usize;
+                (first, (b as usize).max(first + 1))
+            };
+            let low = low.min(samples.len());
+            let high = high.min(samples.len());
+            let (min, max, energy) = range_levels(&samples[low..high], view);
+            let index = if mirror { bins as usize - 1 - i } else { i };
+            unsafe {
+                out.add(2 * index).write(min);
+                out.add(2 * index + 1).write(max);
+                if !rms.is_null() {
+                    rms.add(index).write(energy);
+                }
+            }
+        }
+        bins
+    })
+}
+
+/// # Safety
+/// The peak buffer requires 2*cap writable, aligned floats. A non-null RMS buffer requires cap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_clip_get_levels(
+    engine: *const NotaEngine,
+    track: i32,
+    clip: i32,
+    view: i32,
+    a: f64,
+    b: f64,
+    peaks: *mut f32,
+    rms: *mut f32,
+    cap: i32,
+) -> i32 {
+    read(
+        engine,
+        track,
+        clip,
+        Requested { view, a, b, cap },
+        peaks,
+        rms,
+    )
+}
+
+macro_rules! full_view {
+    ($name:ident,$view:expr) => {
+        /// # Safety
+        /// A non-null peak buffer requires 2*cap writable, aligned floats.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            engine: *const NotaEngine,
+            track: i32,
+            clip: i32,
+            peaks: *mut f32,
+            cap: i32,
+        ) -> i32 {
+            read(
+                engine,
+                track,
+                clip,
+                Requested {
+                    view: $view,
+                    a: 0.0,
+                    b: 0.0,
+                    cap,
+                },
+                peaks,
+                std::ptr::null_mut(),
+            )
+        }
+    };
+}
+
+full_view!(nota_clip_get_peaks, 0);
+full_view!(nota_clip_get_source_peaks, 1);
+full_view!(nota_clip_get_warp_full_peaks, 2);
+
+macro_rules! partial_view {
+    ($name:ident,$view:expr) => {
+        /// # Safety
+        /// A non-null peak buffer requires 2*cap writable, aligned floats.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            engine: *const NotaEngine,
+            track: i32,
+            clip: i32,
+            a: f64,
+            b: f64,
+            peaks: *mut f32,
+            cap: i32,
+        ) -> i32 {
+            read(
+                engine,
+                track,
+                clip,
+                Requested {
+                    view: $view,
+                    a,
+                    b,
+                    cap,
+                },
+                peaks,
+                std::ptr::null_mut(),
+            )
+        }
+    };
+}
+
+partial_view!(nota_clip_get_warp_peaks_range, 3);
+partial_view!(nota_clip_get_source_peaks_range, 4);
+
+/// # Safety
+/// The peak buffer requires 2*cap writable, aligned floats. A non-null RMS buffer requires cap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_clip_retained_warp_peaks(
+    engine: *const NotaEngine,
+    track: i32,
+    clip: i32,
+    a: f64,
+    b: f64,
+    peaks: *mut f32,
+    cap: i32,
+    rms: *mut f32,
+) -> i32 {
+    read(
+        engine,
+        track,
+        clip,
+        Requested { view: 5, a, b, cap },
+        peaks,
+        rms,
+    )
+}

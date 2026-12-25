@@ -120,9 +120,14 @@ impl Audio {
 
     /// Read WAV audio and report the original channel count before duplicating mono.
     pub fn read_with_channels(path: &Path) -> Result<(Self, u16), MediaError> {
-        let file = File::open(path)?;
+        Self::read_wav_file(&File::open(path)?)
+    }
+
+    /// Read the WAV from the beginning of an already opened input file.
+    pub fn read_wav_file(file: &File) -> Result<(Self, u16), MediaError> {
         let file_size = file.metadata()?.len();
         let mut input = BufReader::new(file);
+        input.seek(SeekFrom::Start(0))?;
         let header = read_bytes::<12>(&mut input)?;
         if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
             return Err(MediaError::UnsupportedWav(
@@ -206,14 +211,59 @@ impl Audio {
         if !matches!(channels, 1 | 2) {
             return Err(MediaError::UnsupportedWav("expected mono or stereo"));
         }
-        Self::write_frames_with_channels(
-            path,
+        write_new(path, |output| self.write_wav_to(output, channels))
+    }
+
+    /// The exact interleaved stereo float samples on a little-endian host.
+    #[cfg(target_endian = "little")]
+    pub fn stereo_pcm_le(&self) -> &[u8] {
+        let samples = self.frames.as_flattened();
+        // A slice of initialized f32 samples is contiguous, and each byte is readable.
+        unsafe {
+            std::slice::from_raw_parts(samples.as_ptr().cast(), std::mem::size_of_val(samples))
+        }
+    }
+
+    /// Write canonical IEEE float32 WAV to an open writer. The caller owns publication and sync.
+    pub fn write_wav_to(&self, mut output: impl Write, channels: u16) -> Result<(), MediaError> {
+        if !matches!(channels, 1 | 2) {
+            return Err(MediaError::UnsupportedWav("expected mono or stereo"));
+        }
+        if self.sample_rate == 0 {
+            return Err(MediaError::InvalidSampleRate(self.sample_rate));
+        }
+        let header = wav_header(
             self.sample_rate,
             self.frames.len(),
-            OutputFormat::Wav,
             channels,
-            self.frames.iter().copied(),
-        )
+            Encoding::Float32,
+        )?;
+        #[cfg(target_endian = "little")]
+        if channels == 2 {
+            self.validate()?;
+            output.write_all(&header)?;
+            output.write_all(self.stereo_pcm_le())?;
+            return Ok(());
+        }
+        output.write_all(&header)?;
+
+        let channels = usize::from(channels);
+        let mut bytes = [0_u8; 64 * 1024];
+        let block_size = bytes.len() / (4 * channels);
+        for (block, frames) in self.frames.chunks(block_size).enumerate() {
+            for (index, frame) in frames.iter().copied().enumerate() {
+                validate_frame(frame, block * block_size + index)?;
+            }
+            for (sample, destination) in frames
+                .iter()
+                .flat_map(|frame| &frame[..channels])
+                .zip(bytes.chunks_exact_mut(4))
+            {
+                destination.copy_from_slice(&sample.to_le_bytes());
+            }
+            output.write_all(&bytes[..frames.len() * channels * 4])?;
+        }
+        Ok(())
     }
 
     /// Write headerless, interleaved little-endian float32 samples.

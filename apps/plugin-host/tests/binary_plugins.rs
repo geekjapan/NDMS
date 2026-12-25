@@ -10,7 +10,7 @@ use std::{
 
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, BinaryFormat, ParameterEvent, ParameterTiming, PlaybackConfig,
-    PluginEvent, PluginHost, PluginId, probe_binary, scan_binary,
+    PluginEvent, PluginHost, PluginId, StagedBinary, probe_binary, scan_binary,
     start_binary_playback_for_callback,
 };
 
@@ -57,19 +57,17 @@ fn exercise(
     let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
     let id = native_id.parse::<PluginId>().unwrap();
     assert!(PluginHost::open(worker, id, RATE, TIMEOUT).is_err());
-    let catalog = scan_binary(scanner, format, path, TIMEOUT).unwrap();
+    let approval = StagedBinary::stage(format, path).unwrap().approve();
+    let catalog = scan_binary(scanner, &approval, TIMEOUT).unwrap();
     assert_eq!(catalog.len(), 1);
     assert_eq!(catalog[0].id, id);
-    assert_eq!(
-        catalog,
-        scan_binary(scanner, format, path, TIMEOUT).unwrap()
-    );
-    let info = probe_binary(scanner, id, path, TIMEOUT).unwrap();
+    assert_eq!(catalog, scan_binary(scanner, &approval, TIMEOUT).unwrap());
+    let info = probe_binary(scanner, id, &approval, TIMEOUT).unwrap();
     assert_eq!(info.descriptor, catalog[0]);
     assert_eq!(info.parameter_timing, timing);
     assert_eq!(info.latency_frames, 0);
 
-    let mut original = PluginHost::open_binary(worker, id, path, RATE, TIMEOUT).unwrap();
+    let mut original = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
     let input = [[1.0, -0.5]; BLOCK_FRAMES];
     assert_eq!(original.parameter(0).unwrap(), 0.5);
     assert_eq!(
@@ -96,7 +94,7 @@ fn exercise(
     assert_eq!(offline, [[0.25, -0.125]; BLOCK_FRAMES]);
     original.close().unwrap();
 
-    let mut restored = PluginHost::open_binary(worker, id, path, RATE, TIMEOUT).unwrap();
+    let mut restored = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
     assert_eq!(restored.parameter(0).unwrap(), 0.5);
     restored.restore_state(&state).unwrap();
     assert_eq!(restored.parameter(0).unwrap(), 0.25);
@@ -111,7 +109,7 @@ fn exercise(
             timeout: TIMEOUT,
         };
         let (mut control, mut audio) =
-            start_binary_playback_for_callback(config, path, callback_frames).unwrap();
+            start_binary_playback_for_callback(config, &approval, callback_frames).unwrap();
         let timeout = Instant::now() + TIMEOUT;
         loop {
             match control.poll_event() {
@@ -132,5 +130,16 @@ fn exercise(
             assert_eq!(audio.process(&silence), offline);
         }
     }
+    let approval = StagedBinary::stage(format, path).unwrap().approve();
+    let leased_snapshot = approval.validate_for_launch().unwrap().to_owned();
+    let mut leased = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+    drop(approval);
+    assert!(leased_snapshot.exists());
+    assert_eq!(
+        leased.process(&input, &[]).unwrap(),
+        [[0.5, -0.25]; BLOCK_FRAMES]
+    );
+    leased.close().unwrap();
+    assert!(!leased_snapshot.exists());
     output
 }

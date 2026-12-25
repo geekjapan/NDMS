@@ -162,6 +162,31 @@ pub fn install(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
+    apply(ctx, false);
+}
+
+// Classic Ember Graphite palette from Nota, © 2026 Nota DAW Team and contributors.
+pub fn surface(fill: Color32, classic: bool) -> Color32 {
+    if !classic {
+        return fill;
+    }
+    match fill {
+        BASE => Color32::from_rgb(11, 10, 9),
+        PANEL => Color32::from_rgb(20, 19, 16),
+        CANVAS => Color32::from_rgb(18, 17, 16),
+        CONTROL => Color32::from_rgb(28, 26, 22),
+        SELECTED => Color32::from_rgb(37, 34, 25),
+        LINE => Color32::from_rgb(44, 41, 35),
+        WELL => Color32::from_rgb(16, 15, 13),
+        AMBER => Color32::from_rgb(216, 160, 61),
+        AMBER_WELL => Color32::from_rgb(36, 31, 23),
+        INK => Color32::from_rgb(233, 228, 216),
+        _ => fill,
+    }
+}
+
+pub fn apply(ctx: &egui::Context, classic: bool) {
+    let shade = |fill| surface(fill, classic);
     let mut style = (*ctx.style()).clone();
     style.visuals = Visuals::dark();
     style.text_styles.insert(TextStyle::Body, readable(13.0));
@@ -175,14 +200,14 @@ pub fn install(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(9.0, 4.0);
     style.spacing.interact_size = Vec2::new(36.0, 28.0);
     let visuals = &mut style.visuals;
-    visuals.override_text_color = Some(INK);
-    visuals.panel_fill = BASE;
-    visuals.window_fill = PANEL;
+    visuals.override_text_color = Some(shade(INK));
+    visuals.panel_fill = shade(BASE);
+    visuals.window_fill = shade(PANEL);
     visuals.window_stroke = Stroke::new(1.0, LINE);
-    visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.extreme_bg_color = WELL;
-    visuals.faint_bg_color = CANVAS;
-    visuals.selection.bg_fill = AMBER_WELL;
+    visuals.window_corner_radius = CornerRadius::same(if classic { 1 } else { 8 });
+    visuals.extreme_bg_color = shade(WELL);
+    visuals.faint_bg_color = shade(CANVAS);
+    visuals.selection.bg_fill = shade(AMBER_WELL);
     visuals.selection.stroke = Stroke::new(1.0, AMBER);
     let widgets = &mut visuals.widgets;
     for (widget, fill, outline, ink) in [
@@ -192,11 +217,11 @@ pub fn install(ctx: &egui::Context) {
         (&mut widgets.active, AMBER_WELL, AMBER, INK),
         (&mut widgets.open, CONTROL, AMBER, INK),
     ] {
-        widget.bg_fill = fill;
-        widget.weak_bg_fill = fill;
-        widget.bg_stroke = Stroke::new(1.0, outline);
-        widget.fg_stroke = Stroke::new(1.0, ink);
-        widget.corner_radius = CornerRadius::same(4);
+        widget.bg_fill = shade(fill);
+        widget.weak_bg_fill = shade(fill);
+        widget.bg_stroke = Stroke::new(1.0, shade(outline));
+        widget.fg_stroke = Stroke::new(1.0, shade(ink));
+        widget.corner_radius = CornerRadius::same(if classic { 1 } else { 4 });
         widget.expansion = 0.0;
     }
     ctx.set_style(style);

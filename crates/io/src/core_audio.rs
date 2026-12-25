@@ -4,6 +4,7 @@ use crate::{
     AudioDeviceInfo, Counters, IoError, MonitorEndpoint, OutputConfig, OutputProblem,
     OutputSettings, backend_error, verify_setting, write_output,
 };
+use block2::RcBlock;
 use coreaudio::audio_unit::{
     AudioUnit, Element, IOType, Scope,
     macos_helpers::{get_audio_device_ids, get_default_device_id},
@@ -15,7 +16,9 @@ use objc2_audio_toolbox::{
     kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat,
 };
 use objc2_core_audio::{
-    AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress,
+    AudioObjectAddPropertyListenerBlock, AudioObjectGetPropertyData,
+    AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress,
+    AudioObjectRemovePropertyListenerBlock, kAudioDeviceProcessorOverload,
     kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceIsAlive,
     kAudioDevicePropertyDeviceUID, kAudioDevicePropertyLatency,
     kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertySafetyOffset,
@@ -287,9 +290,11 @@ impl Device {
         counters: Arc<Counters>,
         monitor: MonitorEndpoint,
     ) -> Result<(Stream, OutputConfig), IoError> {
+        let overload = XrunListener::new(self.id, counters.clone());
         let mut stream = Stream {
             unit: AudioUnit::new_uninitialized(IOType::HalOutput)
                 .map_err(|error| backend_error("HAL output unit creation", error))?,
+            _overload: overload,
             callback: Box::new(UnsafeCell::new(Callback {
                 endpoint,
                 config: config.clone(),
@@ -375,6 +380,7 @@ impl Device {
 pub(crate) struct Stream {
     // Dropping the unit stops and disposes CoreAudio before the callback storage is freed.
     unit: AudioUnit,
+    _overload: Option<XrunListener>,
     callback: Box<UnsafeCell<Callback>>,
     device: u32,
     expected_rate: u32,
@@ -393,6 +399,65 @@ impl Stream {
             return Some(OutputProblem::StreamInvalidated);
         }
         None
+    }
+}
+
+type XrunBlock = RcBlock<dyn Fn(u32, NonNull<AudioObjectPropertyAddress>)>;
+
+struct XrunListener {
+    device: u32,
+    block: XrunBlock,
+}
+
+// This specific block captures only Arc<Counters>, whose state is atomic. CoreAudio retains
+// its own block reference and can deliver an in-flight notification during stream teardown.
+unsafe impl Send for XrunListener {}
+
+impl XrunListener {
+    fn new(device: u32, counters: Arc<Counters>) -> Option<Self> {
+        let mut property = address(
+            kAudioDeviceProcessorOverload,
+            kAudioObjectPropertyScopeGlobal,
+        );
+        let block: XrunBlock = RcBlock::new(
+            move |count, properties: NonNull<AudioObjectPropertyAddress>| {
+                // CoreAudio provides this array for the duration of the notification.
+                let properties =
+                    unsafe { slice::from_raw_parts(properties.as_ptr(), count as usize) };
+                if properties
+                    .iter()
+                    .any(|property| property.mSelector == kAudioDeviceProcessorOverload)
+                {
+                    counters.notify_xrun();
+                }
+            },
+        );
+        let result = unsafe {
+            AudioObjectAddPropertyListenerBlock(
+                device,
+                NonNull::from(&mut property),
+                None,
+                RcBlock::as_ptr(&block),
+            )
+        };
+        (result == 0).then(|| Self { device, block })
+    }
+}
+
+impl Drop for XrunListener {
+    fn drop(&mut self) {
+        let mut property = address(
+            kAudioDeviceProcessorOverload,
+            kAudioObjectPropertyScopeGlobal,
+        );
+        unsafe {
+            AudioObjectRemovePropertyListenerBlock(
+                self.device,
+                NonNull::from(&mut property),
+                None,
+                RcBlock::as_ptr(&self.block),
+            );
+        }
     }
 }
 

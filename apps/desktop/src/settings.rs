@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Context, Event, InputState, Key, KeyboardShortcut, Modifiers};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::theme;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum Shortcut {
+    New,
+    Open,
+    SaveAs,
+    Export,
+    Quit,
+    Undo,
+    Redo,
+    Rename,
+    Home,
+    Play,
+    ZoomOut,
+    ZoomIn,
+}
+
+use Shortcut::*;
+
+const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 12] = [
+    (
+        New,
+        "New project",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::N),
+    ),
+    (
+        Open,
+        "Open project…",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::O),
+    ),
+    (
+        SaveAs,
+        "Save as…",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::S),
+    ),
+    (
+        Export,
+        "Export audio…",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::E),
+    ),
+    (
+        Quit,
+        "Quit NDMS",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Q),
+    ),
+    (
+        Undo,
+        "Undo",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Z),
+    ),
+    (
+        Redo,
+        "Redo",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z),
+    ),
+    (
+        Rename,
+        "Rename track…",
+        KeyboardShortcut::new(Modifiers::NONE, Key::F2),
+    ),
+    (
+        Home,
+        "Return to the start",
+        KeyboardShortcut::new(Modifiers::NONE, Key::Home),
+    ),
+    (
+        Play,
+        "Playback",
+        KeyboardShortcut::new(Modifiers::NONE, Key::Space),
+    ),
+    (
+        ZoomOut,
+        "Zoom out",
+        KeyboardShortcut::new(Modifiers::NONE, Key::Minus),
+    ),
+    (
+        ZoomIn,
+        "Zoom in",
+        KeyboardShortcut::new(Modifiers::NONE, Key::Equals),
+    ),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    English,
+    Japanese,
+}
+
+impl Language {
+    pub fn text(self, english: &str) -> &str {
+        if self == Self::English {
+            return english;
+        }
+        match english {
+            "File" => "ファイル",
+            "Edit" => "編集",
+            "Tools" => "ツール",
+            "Settings…" => "設定…",
+            "Settings" => "設定",
+            "Appearance" => "外観",
+            "Current" => "標準",
+            "Classic" => "クラシック",
+            "Language" => "表示言語",
+            "Keyboard shortcuts" => "キーボードショートカット",
+            "Restore defaults" => "初期設定に戻す",
+            "Apply" => "適用",
+            "Cancel" => "キャンセル",
+            "Press keys…" => "キーを入力…",
+            "Already assigned to" => "割り当て済み",
+            "Reserved shortcut" => "予約済みのキーです",
+            "New project" => "新規プロジェクト",
+            "Open project…" => "プロジェクトを開く…",
+            "Open…" => "開く…",
+            "Open recent" => "最近の項目",
+            "Import audio…" => "音声を読み込む…",
+            "Save as…" => "別名で保存…",
+            "Save version as…" => "版を付けて保存…",
+            "Version history…" => "版履歴…",
+            "Export audio…" => "音声を書き出す…",
+            "Crash recovery…" => "作業を復元…",
+            "Quit NDMS" => "NDMS を終了",
+            "Undo" => "取り消す",
+            "Redo" => "やり直す",
+            "Rename track…" => "トラック名を変更…",
+            "Sample browser" => "素材ブラウザー",
+            "Assistant…" => "アシスタント…",
+            "Scripts…" => "スクリプト…",
+            "Devices" => "デバイス",
+            "Mixer" => "ミキサー",
+            "Inspector" => "詳細",
+            "Return to the start" => "先頭に戻る",
+            "Playback" | "Play" => "再生",
+            "Pause" => "一時停止",
+            "Playing" => "再生中",
+            "Stop" => "停止",
+            "Zoom out" => "縮小",
+            "Zoom in" => "拡大",
+            "Arrangement" => "アレンジ",
+            "Session" => "セッション",
+            "Modular" => "モジュラー",
+            "Tracks" => "トラック",
+            "Add audio track" => "音声トラックを追加",
+            "Selection" => "選択項目",
+            "Project" => "プロジェクト",
+            "Issues" => "確認項目",
+            "Unsaved" => "未保存",
+            _ => english,
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub language: Language,
+    pub classic: bool,
+    shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
+}
+
+impl Preferences {
+    pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut prefs: Self = storage
+            .and_then(|s| eframe::get_value(s, "preferences"))
+            .unwrap_or_default();
+        if prefs.conflict().is_some() {
+            prefs.shortcuts.clear();
+        }
+        prefs
+    }
+
+    fn binding(&self, command: Shortcut) -> KeyboardShortcut {
+        self.shortcuts.get(&command).copied().unwrap_or_else(|| {
+            COMMANDS
+                .iter()
+                .find(|(id, ..)| *id == command)
+                .expect("registered shortcut")
+                .2
+        })
+    }
+
+    pub fn label(&self, ctx: &Context, command: Shortcut) -> String {
+        ctx.format_shortcut(&self.binding(command))
+    }
+
+    pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
+        let binding = self.binding(command);
+        let mut found = false;
+        input.events.retain(|event| {
+            let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
+                if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers));
+            found |= matches;
+            !matches
+        });
+        found
+    }
+
+    fn conflict(&self) -> Option<&'static str> {
+        for (index, &(id, _, default)) in COMMANDS.iter().enumerate() {
+            let binding = self.binding(id);
+            if binding != default && (id == Quit || !valid_replacement(binding)) {
+                return Some("Reserved shortcut");
+            }
+            if let Some((_, label, _)) = COMMANDS[..index]
+                .iter()
+                .find(|(previous, ..)| self.binding(*previous) == binding)
+            {
+                return Some(label);
+            }
+        }
+        None
+    }
+}
+
+fn valid_replacement(binding: KeyboardShortcut) -> bool {
+    let m = binding.modifiers;
+    let key = binding.logical_key;
+    if m.ctrl
+        || m.mac_cmd
+        || matches!(
+            key,
+            Key::Escape | Key::Tab | Key::Enter | Key::Delete | Key::Backspace
+        )
+    {
+        return false;
+    }
+    if m.command {
+        return !matches!(
+            key,
+            Key::A | Key::C | Key::V | Key::X | Key::Q | Key::W | Key::H | Key::M
+        );
+    }
+    matches!(
+        key,
+        Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+    )
+}
+
+#[derive(Default)]
+pub struct Settings {
+    pub current: Preferences,
+    draft: Option<Preferences>,
+    listening: Option<Shortcut>,
+    error: Option<String>,
+}
+
+impl Settings {
+    pub fn open(&mut self) {
+        self.draft = Some(self.current.clone());
+        self.listening = None;
+        self.error = None;
+    }
+
+    pub fn preview(&self) -> &Preferences {
+        self.draft.as_ref().unwrap_or(&self.current)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    pub fn capture(&mut self, ctx: &Context) {
+        let (Some(command), Some(draft)) = (self.listening, &mut self.draft) else {
+            return;
+        };
+        let Some((key, modifiers)) = ctx.input_mut(|input| {
+            let index = input.events.iter().position(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })?;
+            let Event::Key { key, modifiers, .. } = input.events.remove(index) else {
+                unreachable!()
+            };
+            Some((key, modifiers))
+        }) else {
+            return;
+        };
+        self.listening = None;
+        self.error = None;
+        if key == Key::Escape {
+            return;
+        }
+        let binding = KeyboardShortcut::new(
+            Modifiers {
+                command: modifiers.command,
+                alt: modifiers.alt,
+                shift: modifiers.shift,
+                ..Modifiers::NONE
+            },
+            key,
+        );
+        let text = |s: &'static str| draft.language.text(s);
+        if let Some((_, name, _)) = COMMANDS
+            .iter()
+            .find(|(id, ..)| *id != command && draft.binding(*id) == binding)
+        {
+            self.error = Some(format!("{} · {}", text("Already assigned to"), text(name)));
+        } else if (!valid_replacement(binding)
+            && !COMMANDS
+                .iter()
+                .any(|(id, _, b)| *id == command && *b == binding))
+            || (cfg!(target_os = "macos") && modifiers.ctrl)
+        {
+            self.error = Some(text("Reserved shortcut").to_owned());
+        } else {
+            draft.shortcuts.insert(command, binding);
+        }
+    }
+
+    pub fn show(&mut self, ctx: &Context) {
+        let Some(draft) = self.draft.as_mut() else {
+            return;
+        };
+        let before = draft.classic;
+        let mut apply = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new("ndms.settings".into()).show(ctx, |ui| {
+            let lang = draft.language;
+            let tr = |s: &'static str| lang.text(s);
+            ui.set_width(398.0);
+            ui.heading(tr("Settings"));
+            ui.horizontal(|ui| {
+                ui.label(tr("Appearance"));
+                ui.selectable_value(&mut draft.classic, false, tr("Current"));
+                ui.selectable_value(&mut draft.classic, true, tr("Classic"));
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr("Language"));
+                ui.selectable_value(&mut draft.language, Language::English, "English");
+                ui.selectable_value(&mut draft.language, Language::Japanese, "日本語");
+            });
+            ui.separator();
+            ui.strong(tr("Keyboard shortcuts"));
+            egui::ScrollArea::vertical()
+                .max_height(275.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("shortcuts")
+                        .min_col_width(165.0)
+                        .show(ui, |ui| {
+                            for (id, name, _) in COMMANDS {
+                                let label = ui.label(tr(name));
+                                let caption = if self.listening == Some(id) {
+                                    tr("Press keys…").to_owned()
+                                } else {
+                                    draft.label(ctx, id)
+                                };
+                                if ui
+                                    .add_enabled(id != Quit, egui::Button::new(caption))
+                                    .labelled_by(label.id)
+                                    .clicked()
+                                {
+                                    self.listening = Some(id);
+                                    self.error = None;
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(error) = &self.error {
+                ui.colored_label(theme::WARNING, error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(tr("Restore defaults")).clicked() {
+                    *draft = Preferences::default();
+                    self.listening = None;
+                    self.error = None;
+                }
+                cancel = ui.button(tr("Cancel")).clicked();
+                apply = ui
+                    .add_enabled(
+                        self.listening.is_none() && self.error.is_none(),
+                        theme::primary_button(tr("Apply")),
+                    )
+                    .clicked();
+            });
+        });
+        if before != draft.classic {
+            theme::apply(ctx, draft.classic);
+        }
+        if apply {
+            self.current = self.draft.take().unwrap();
+        } else if cancel || modal.should_close() {
+            self.draft = None;
+            theme::apply(ctx, self.current.classic);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binding_conflict_cancellation_and_persistence() {
+        let ctx = Context::default();
+        let mut settings = Settings::default();
+        settings.open();
+        let mut capture = |key| {
+            settings.listening = Some(Open);
+            let event = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| settings.capture(ctx),
+            );
+            (
+                settings.error.is_some(),
+                settings.preview().binding(Open).logical_key,
+            )
+        };
+        assert_eq!(capture(Key::S), (true, Key::O));
+        assert_eq!(capture(Key::Escape), (false, Key::O));
+        assert_eq!(capture(Key::K), (false, Key::K));
+        assert_eq!(settings.current.binding(Open).logical_key, Key::O);
+        let bytes = serde_json::to_vec(settings.preview()).unwrap();
+        let decoded: Preferences = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.binding(Open).logical_key, Key::K);
+        assert_eq!(decoded.conflict(), None);
+        assert_eq!(Language::Japanese.text("fallback"), "fallback");
+    }
+
+    #[test]
+    fn custom_shortcut_does_not_consume_a_more_specific_binding() {
+        let prefs = Preferences::default();
+        let mut input = InputState::default();
+        input.events.push(Event::Key {
+            key: Key::Z,
+            pressed: true,
+            repeat: false,
+            physical_key: None,
+            modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+        });
+        assert!(!prefs.consume(&mut input, Undo));
+        assert!(prefs.consume(&mut input, Redo));
+        assert!(!prefs.consume(&mut input, Redo));
+    }
+}

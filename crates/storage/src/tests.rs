@@ -716,3 +716,29 @@ fn exact_audio_grant_materializes_only_the_selected_file() {
     assert!(save_as(&edited, &refused).is_err());
     assert!(!refused.exists());
 }
+
+#[test]
+fn an_external_audio_file_changed_while_it_is_open_is_rejected() {
+    let root = tempdir().unwrap();
+    let external = root.path().join("input.wav");
+    fs::write(&external, wave()).unwrap();
+    let destination = Destination::open(&root.path().join("output.nota"), Path::new("")).unwrap();
+    let stage = Stage::new(&destination, &sync_staged_entry).unwrap();
+    let error = stage
+        .read_external(&external, |opened| {
+            assert!(ndms_media::Audio::read_wav_file(opened).is_ok());
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&external)
+                .unwrap()
+                .write_all(b"changed")
+                .unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(error, SaveError::InputChanged(path) if path == external.canonicalize().unwrap())
+    );
+    assert!(!destination.path().exists());
+}

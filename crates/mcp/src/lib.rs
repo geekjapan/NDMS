@@ -16,3 +16,11 @@ pub struct TransportView {
     pub playing: bool,
     pub position_beats: f64,
 }
+
+/// Commands available only when the app opts into MCP playback control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransportCommand {
+    Play,
+    Stop,
+    Seek { beat: f64 },
+}

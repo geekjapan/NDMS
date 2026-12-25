@@ -8,6 +8,11 @@ use std::{fmt, io, str::FromStr};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
+mod approval;
+#[cfg(unix)]
+pub use approval::{ApprovedBinary, StagedBinary};
+
+#[cfg(unix)]
 mod client;
 #[cfg(unix)]
 mod playback;

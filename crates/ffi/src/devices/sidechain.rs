@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Flat sidechain behavior adapted from Nota.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::ptr;
+
+use serde_json::{Value, json};
+
+use super::{audio_code, device, device_mut, node_index, with_device};
+use crate::device_links::{SIDECHAIN_CAPACITY, sidechain_routes};
+use crate::{NotaEngine, NotaResult, access, change};
+
+fn source(engine: &crate::state::Engine, row: &Value) -> Option<i32> {
+    let index = usize::try_from(row["sidechainSource"].as_i64()?).ok()?;
+    engine.track_id(index)
+}
+
+fn key(handle: *mut NotaEngine, track: i32, index: i32, source: i32, part: i32) -> i32 {
+    access(handle, -1, -1, |engine| {
+        let Some(node) = node_index(engine, track) else {
+            return -1;
+        };
+        let source_index = if source < 0 {
+            -1
+        } else {
+            if index == -1 || part != -1 || source == track {
+                return -1;
+            }
+            let Some(source) = engine.track_index(source) else {
+                return -1;
+            };
+            source as i64
+        };
+        let result = engine.edit_live_manifest(|manifest| {
+            let row = device_mut(node.get_mut(manifest), index).ok_or(NotaResult::InvalidArg)?;
+            row["sidechainSource"] = json!(source_index);
+            row["sidechainPart"] = json!(-1);
+            if sidechain_routes(manifest).len() > SIDECHAIN_CAPACITY {
+                return Err(NotaResult::AudioDevice);
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => 0,
+            Err(NotaResult::AudioDevice) => -2,
+            Err(_) => -1,
+        }
+    })
+}
+
+fn get_key(handle: *const NotaEngine, track: i32, index: i32) -> Option<(i32, i32)> {
+    access(handle, None, None, |engine| {
+        let row = device(
+            node_index(engine, track)?.read(engine.document().manifest()),
+            index,
+        )?;
+        let source = source(engine, row).unwrap_or(-1);
+        let part = if source >= 0 {
+            row["sidechainPart"].as_i64().unwrap_or(-1) as i32
+        } else {
+            -1
+        };
+        Some((source, part))
+    })
+}
+
+fn settings(handle: *mut NotaEngine, track: i32, index: i32, field: &'static str, value: Value) {
+    if index < 0 {
+        return;
+    }
+    let _ = change(handle, |engine| {
+        let node = node_index(engine, track).ok_or(NotaResult::InvalidArg)?;
+        engine.edit_live_manifest(|manifest| {
+            device_mut(node.get_mut(manifest), index).ok_or(NotaResult::InvalidArg)?[field] = value;
+            Ok(())
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_set_sidechain_source(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    source: i32,
+) {
+    let _ = key(handle, track, index, source, -1);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_sidechain_source(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> i32 {
+    get_key(handle, track, index).map_or(-1, |(source, _)| source)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_accepts_sidechain(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> i32 {
+    with_device(handle, track, index, 0, |row| {
+        i32::from(
+            audio_code(row)
+                .and_then(ndms_effects::builtin_accepts_sidechain)
+                .unwrap_or(false),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_set_sidechain_gain(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    gain: f32,
+) {
+    if gain.is_finite() {
+        settings(handle, track, index, "sidechainGain", json!(gain));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_sidechain_gain(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> f32 {
+    with_device(handle, track, index, 0.0, |row| {
+        row["sidechainGain"].as_f64().unwrap_or(0.0) as f32
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_set_sidechain_mix(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    mix: f32,
+) {
+    if mix.is_finite() {
+        settings(
+            handle,
+            track,
+            index,
+            "sidechainMix",
+            json!(mix.clamp(0.0, 1.0)),
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_sidechain_mix(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> f32 {
+    with_device(handle, track, index, 1.0, |row| {
+        row["sidechainMix"].as_f64().unwrap_or(1.0) as f32
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_set_sidechain_tap_pre(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    pre: i32,
+) {
+    settings(handle, track, index, "sidechainTapPre", json!(pre != 0));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_sidechain_tap_pre(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> i32 {
+    with_device(handle, track, index, 0, |row| {
+        i32::from(row["sidechainTapPre"].as_bool().unwrap_or(false))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_device_set_sidechain_key(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    source: i32,
+    part: i32,
+) -> i32 {
+    key(handle, track, index, source, part)
+}
+
+/// # Safety
+/// Each non-null output is valid and aligned for one writable integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_device_sidechain_key(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+    source: *mut i32,
+    part: *mut i32,
+) -> i32 {
+    if (!source.is_null() && !source.is_aligned()) || (!part.is_null() && !part.is_aligned()) {
+        return -1;
+    }
+    let Some((track, input_part)) = get_key(handle, track, index) else {
+        return -1;
+    };
+    if !source.is_null() {
+        unsafe { ptr::write(source, track) };
+    }
+    if !part.is_null() {
+        unsafe { ptr::write(part, input_part) };
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_sidechain_route_capacity(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |_| SIDECHAIN_CAPACITY as i32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_sidechain_routes_free(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| {
+        SIDECHAIN_CAPACITY.saturating_sub(sidechain_routes(engine.document().manifest()).len())
+            as i32
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_sidechain_route_in_use(
+    handle: *const NotaEngine,
+    track: i32,
+    part: i32,
+) -> i32 {
+    access(handle, 0, 0, |engine| {
+        let Some(index) = engine.track_index(track) else {
+            return 0;
+        };
+        i32::from(sidechain_routes(engine.document().manifest()).contains(&(index, part)))
+    })
+}

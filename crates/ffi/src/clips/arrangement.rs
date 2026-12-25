@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use serde_json::{Value, json};
+
+use crate::state::Engine;
+use crate::{NotaEngine, NotaResult, access, change};
+
+use super::media::{region, source_sample};
+use super::{AUDIO, ClipAddress, INVALID, MIDI, array_mut, field, finite, items, kind};
+
+const MIN_BEATS: f64 = 0.0001;
+const EPS: f64 = 0.000_001;
+
+pub(super) fn clip_end(engine: &Engine, kind: &str, clip: &Value) -> Option<f64> {
+    let start = field(clip, "startBeat", 0.0);
+    if kind == MIDI {
+        return Some(start + field(clip, "lengthBeats", 0.0));
+    }
+    if let Some(length) = clip["loop"]["duration"].as_f64() {
+        return Some(start + length);
+    }
+    if let Some(end) = clip["retainedTiming"]["endSeconds"].as_f64() {
+        return Some(engine.beat_at_seconds(end));
+    }
+    if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+        let width = field(clip, "warpBeats", 0.0);
+        let a = field(clip, "warpPlayStart", 0.0);
+        let b = clip["warpPlayEnd"]
+            .as_f64()
+            .filter(|v| *v > a)
+            .unwrap_or(width);
+        return Some(start + b - a);
+    }
+    let sample = source_sample(engine, clip)?;
+    let (_, length) = region(clip, sample)?;
+    let rate = source_rate(clip, f64::from(sample.audio.sample_rate));
+    Some(engine.beat_at_seconds(engine.seconds_at_beat(start) + length / rate))
+}
+
+fn source_rate(clip: &Value, sample_rate: f64) -> f64 {
+    sample_rate * (field(clip, "pitchSemitones", 0.0) / 12.0).exp2()
+}
+
+fn shaped_value(a: &Value, b: &Value, t: f64) -> f64 {
+    let k = -8.0 * field(a, "curve", 0.0);
+    let t = if k.abs() < 1e-6 {
+        t
+    } else {
+        (t * k).exp_m1() / k.exp_m1()
+    };
+    let left = field(a, "value", 0.0);
+    left + (field(b, "value", 0.0) - left) * t
+}
+
+fn boundary(points: &[Value], at: f64) -> Value {
+    let upper = points.partition_point(|point| field(point, "beat", 0.0) <= at);
+    let low = upper.saturating_sub(1);
+    let mut point = points[low].clone();
+    let left = field(&point, "beat", 0.0);
+    if left < at
+        && let Some(next) = points.get(upper)
+    {
+        let t = (at - left) / (field(next, "beat", 0.0) - left);
+        point["value"] = json!(shaped_value(&point, next, t));
+        point["curve"] = json!(field(&point, "curve", 0.0) * (1.0 - t));
+    }
+    point["beat"] = json!(at);
+    point
+}
+
+fn lane_slice(points: &[Value], from: f64, to: f64) -> Vec<Value> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut result = vec![boundary(points, from)];
+    result.extend(
+        points
+            .iter()
+            .filter(|p| (from..to).contains(&field(p, "beat", 0.0)) && field(p, "beat", 0.0) > from)
+            .cloned(),
+    );
+    result.push(boundary(points, to));
+    for pair in 0..result.len().saturating_sub(1) {
+        let (left, right) = (
+            field(&result[pair], "beat", 0.0),
+            field(&result[pair + 1], "beat", 0.0),
+        );
+        let upper = points.partition_point(|point| field(point, "beat", 0.0) <= left);
+        if upper > 0 && upper < points.len() {
+            let a = &points[upper - 1];
+            let original_len = field(&points[upper], "beat", 0.0) - field(a, "beat", 0.0);
+            result[pair]["curve"] = json!(field(a, "curve", 0.0) * (right - left) / original_len);
+        }
+    }
+    for point in &mut result {
+        point["beat"] = json!(field(point, "beat", 0.0) - from);
+    }
+    result
+}
+
+fn reshape_midi_time(clip: &mut Value, shift: f64, scale: f64) {
+    let transform = |v: f64| (v + shift) * scale;
+    if let Some(notes) = clip["notes"].as_array_mut() {
+        for note in notes {
+            note["start"] = json!(transform(field(note, "start", 0.0)));
+            if scale != 1.0 {
+                note["length"] = json!(field(note, "length", 0.0) * scale);
+                if let Some(mpe) = note["mpe"].as_object_mut() {
+                    for key in [
+                        "bend",
+                        "pressure",
+                        "slide",
+                        "liltVibrato",
+                        "liltExpression",
+                        "liltRelease",
+                        "liltDrift",
+                    ] {
+                        if let Some(list) = mpe.get_mut(key).and_then(Value::as_array_mut) {
+                            for at in list.iter_mut().step_by(2) {
+                                if let Some(value) = at.as_f64() {
+                                    *at = json!(value * scale);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(lanes) = clip["controllers"].as_array_mut() {
+        for lane in lanes {
+            if let Some(points) = lane["beats"].as_array_mut() {
+                for point in points {
+                    if let Some(value) = point.as_f64() {
+                        *point = json!(transform(value));
+                    }
+                }
+            }
+        }
+    }
+    for key in ["volumeEnvelope", "velocityEnvelope", "events"] {
+        if let Some(points) = clip[key].as_array_mut() {
+            for point in points {
+                point["beat"] = json!(transform(field(point, "beat", 0.0)));
+            }
+        }
+    }
+}
+
+fn slice_midi_events(result: &mut Value, clip: &Value, from: f64, to: f64) {
+    if clip["notes"].is_array() {
+        result["notes"] = Value::Array(
+            items(&clip["notes"])
+                .iter()
+                .filter_map(|original| {
+                    let start = field(original, "start", 0.0);
+                    if start < from || start >= to {
+                        return None;
+                    }
+                    let mut note = original.clone();
+                    note["start"] = json!(start - from);
+                    note["length"] = json!(field(original, "length", 0.0).min(to - start));
+                    Some(note)
+                })
+                .collect(),
+        );
+    }
+    if clip["events"].is_array() {
+        result["events"] = Value::Array(
+            items(&clip["events"])
+                .iter()
+                .filter_map(|original| {
+                    let beat = field(original, "beat", 0.0);
+                    if !(from..to).contains(&beat) {
+                        return None;
+                    }
+                    let mut event = original.clone();
+                    event["beat"] = json!(beat - from);
+                    Some(event)
+                })
+                .collect(),
+        );
+    }
+    if clip["controllers"].is_array() {
+        result["controllers"] = Value::Array(items(&clip["controllers"]).iter().cloned().map(|mut lane| {
+            let points: Vec<_> = items(&lane["beats"]).iter().zip(items(&lane["values"]))
+                .enumerate().map(|(i,(beat,value))| json!({"beat":beat,"value":value,"curve":lane["curves"][i].as_f64().unwrap_or(0.0)})).collect();
+            let points = lane_slice(&points, from, to);
+            lane["beats"] = Value::Array(points.iter().map(|p| p["beat"].clone()).collect());
+            lane["values"] = Value::Array(points.iter().map(|p| p["value"].clone()).collect());
+            lane["curves"] = Value::Array(points.iter().map(|p| p["curve"].clone()).collect());
+            lane
+        }).collect());
+    }
+}
+
+pub(super) fn slice_clip(
+    engine: &Engine,
+    kind: &str,
+    clip: &Value,
+    start: f64,
+    end: f64,
+) -> Result<Value, NotaResult> {
+    let original_start = field(clip, "startBeat", 0.0);
+    let original_end = clip_end(engine, kind, clip).ok_or(INVALID)?;
+    if end <= start || start < original_start - EPS || end > original_end + EPS {
+        return Err(INVALID);
+    }
+    let from = start - original_start;
+    let to = end - original_start;
+    let mut result = clip.clone();
+    result["startBeat"] = json!(start);
+    if !clip["loop"].is_null() {
+        result["loop"]["offset"] = json!(field(&clip["loop"], "offset", 0.0) + from);
+        if kind == AUDIO {
+            result["loop"]["duration"] = json!(end - start);
+            let offset = field(&clip["loopTiming"], "offset", 0.0) + from;
+            let duration = field(
+                &clip["loopTiming"],
+                "duration",
+                original_end - original_start,
+            );
+            let fades = clip["loopTiming"]["fades"].as_i64().unwrap_or(3);
+            result["loopTiming"] = json!({"offset":offset,"duration":duration,"fades":fades});
+        }
+    } else if kind == MIDI {
+        slice_midi_events(&mut result, clip, from, to);
+        result
+            .as_object_mut()
+            .ok_or(INVALID)?
+            .remove("clipSourceId");
+    } else {
+        if !clip["retainedTiming"].is_null() {
+            return Err(INVALID);
+        }
+        let reverse = clip["reversed"].as_bool().unwrap_or(false);
+        if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 && items(&clip["warpMarkers"]).len() >= 2
+        {
+            let first = field(clip, "warpPlayStart", 0.0);
+            let last = clip["warpPlayEnd"]
+                .as_f64()
+                .filter(|v| *v > first)
+                .unwrap_or(field(clip, "warpBeats", 0.0));
+            let (a, b) = if reverse {
+                (last - to, last - from)
+            } else {
+                (first + from, first + to)
+            };
+            result["warpPlayStart"] = json!(a);
+            result["warpPlayEnd"] = json!(b);
+        } else {
+            let sample = source_sample(engine, clip).ok_or(INVALID)?;
+            let (offset, length) = region(clip, sample).ok_or(INVALID)?;
+            let rate = source_rate(clip, f64::from(sample.audio.sample_rate));
+            let seconds = engine.seconds_at_beat(original_start);
+            let frame = |beat| {
+                ((engine.seconds_at_beat(beat) - seconds) * rate)
+                    .round()
+                    .clamp(0.0, length)
+            };
+            let a = frame(start);
+            let b = frame(end);
+            if b - a < 1.0 {
+                return Err(INVALID);
+            }
+            result["sourceOffsetFrames"] = json!(offset + if reverse { length - b } else { a });
+            result["lengthFrames"] = json!((b - a) as i64);
+            result.as_object_mut().ok_or(INVALID)?.remove("warpMarkers");
+        }
+        if result["adsr"].is_object() {
+            if from > EPS {
+                for key in ["attack", "attackCurve", "decay", "decayCurve"] {
+                    result["adsr"][key] = json!(0);
+                }
+            }
+            if end < original_end - EPS {
+                for key in ["release", "releaseCurve"] {
+                    result["adsr"][key] = json!(0);
+                }
+            }
+        }
+        let joins = result["joinedEdges"].as_i64().unwrap_or(0)
+            & if from > EPS { 2 } else { 3 }
+            & if end < original_end - EPS { 1 } else { 3 };
+        result["joinedEdges"] = json!(joins);
+    }
+    if kind == MIDI {
+        result["lengthBeats"] = json!(end - start);
+    }
+    let properties = if kind == MIDI {
+        ["velocityEnvelope", "volumeEnvelope"]
+    } else {
+        ["volumeEnvelope", "panEnvelope"]
+    };
+    for key in properties {
+        if let Some(points) = clip[key].as_array().filter(|points| !points.is_empty()) {
+            result[key] = Value::Array(lane_slice(points, from, to));
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn overwrite(
+    engine: &Engine,
+    kind: &str,
+    clips: &[Value],
+    start: f64,
+    end: f64,
+) -> Result<Vec<Value>, NotaResult> {
+    let mut result = Vec::new();
+    for clip in clips {
+        let a = field(clip, "startBeat", 0.0);
+        let b = clip_end(engine, kind, clip).ok_or(INVALID)?;
+        if b <= start + EPS || a >= end - EPS {
+            result.push(clip.clone());
+            continue;
+        }
+        if start > a + EPS {
+            result.push(slice_clip(engine, kind, clip, a, start)?);
+        }
+        if end < b - EPS {
+            result.push(slice_clip(engine, kind, clip, end, b)?);
+        }
+    }
+    Ok(result)
+}
+
+fn automation_locked(engine: &Engine) -> bool {
+    engine.document().manifest()["transport"]["automationLock"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+fn move_placement(
+    e: &mut Engine,
+    from: i32,
+    clip: i32,
+    to: i32,
+    target: f64,
+) -> Result<(), NotaResult> {
+    let start = finite(target)?.max(0.0);
+    let a = ClipAddress::arrangement(e, from, clip)?;
+    let dest = e.track_index(to).ok_or(INVALID)?;
+    let manifest = e.document().manifest();
+    let source = a.row(manifest);
+    let destination = &manifest["tracks"][dest];
+    if kind(destination)? != a.kind {
+        return Err(INVALID);
+    }
+    let mut source_clips = items(&source[a.kind]).to_vec();
+    let mut moved = source_clips.remove(a.index);
+    if !moved["retainedTiming"].is_null() || (a.track != dest && !moved["takeId"].is_null()) {
+        return Err(INVALID);
+    }
+    let old_start = field(&moved, "startBeat", 0.0);
+    let old_end = clip_end(e, a.kind, &moved).ok_or(INVALID)?;
+    moved["startBeat"] = json!(start);
+    let end = clip_end(e, a.kind, &moved).ok_or(INVALID)?;
+    let mut landing = overwrite(
+        e,
+        a.kind,
+        if a.track == dest {
+            &source_clips
+        } else {
+            items(&destination[a.kind])
+        },
+        start,
+        end,
+    )?;
+    landing.push(moved);
+    let follow = !automation_locked(e) && (a.track != dest || (start - old_start).abs() > 1e-9);
+    e.edit_manifest(|manifest| {
+        if a.track != dest {
+            manifest["tracks"][a.track][a.kind] = Value::Array(source_clips);
+        }
+        manifest["tracks"][dest][a.kind] = Value::Array(landing);
+        if follow {
+            move_automation(
+                manifest, a.track, dest, old_start, old_end, start, end, false,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Timeline source and destination spans are independent under tempo automation"
+)]
+pub(super) fn move_automation(
+    manifest: &mut Value,
+    from: usize,
+    to: usize,
+    old_start: f64,
+    old_end: f64,
+    start: f64,
+    end: f64,
+    copy: bool,
+) -> Result<(), NotaResult> {
+    let same_layout = from == to
+        || manifest["tracks"][from]["devices"] == manifest["tracks"][to]["devices"]
+            && manifest["tracks"][from]["instrument"] == manifest["tracks"][to]["instrument"];
+    let target_match = |a: &Value, b: &Value| {
+        [
+            "target",
+            "deviceIndex",
+            "paramIndex",
+            "pluginParamId",
+            "chain",
+            "slot",
+            "bus",
+        ]
+        .iter()
+        .all(|key| a[*key] == b[*key])
+    };
+    let lanes = items(&manifest["tracks"][from]["automation"]).to_vec();
+    for lane in lanes {
+        let target = lane["target"].as_i64().unwrap_or(0);
+        if !same_layout && !matches!(target, 0 | 1) {
+            continue;
+        }
+        let points = items(&lane["points"]);
+        if !points
+            .iter()
+            .any(|p| (old_start..old_end).contains(&field(p, "beat", 0.0)))
+        {
+            continue;
+        }
+        let moved: Vec<_> = points
+            .iter()
+            .filter(|p| (old_start..old_end).contains(&field(p, "beat", 0.0)))
+            .cloned()
+            .map(|mut p| {
+                p["beat"] = json!(
+                    start
+                        + (field(&p, "beat", 0.0) - old_start) * (end - start)
+                            / (old_end - old_start)
+                );
+                p
+            })
+            .collect();
+        if !copy {
+            let origin = array_mut(&mut manifest["tracks"][from], "automation")?
+                .iter_mut()
+                .find(|row| target_match(row, &lane))
+                .ok_or(INVALID)?;
+            array_mut(origin, "points")?
+                .retain(|p| !(old_start..old_end).contains(&field(p, "beat", 0.0)));
+        }
+        let target_lanes = array_mut(&mut manifest["tracks"][to], "automation")?;
+        let index = target_lanes
+            .iter()
+            .position(|row| target_match(row, &lane))
+            .unwrap_or(target_lanes.len());
+        if index == target_lanes.len() {
+            let mut new = lane;
+            new["points"] = json!([]);
+            target_lanes.push(new);
+        }
+        let points = array_mut(&mut target_lanes[index], "points")?;
+        points.retain(|p| !(start..end).contains(&field(p, "beat", 0.0)));
+        points.extend(moved);
+        points.sort_by(|a, b| field(a, "beat", 0.0).total_cmp(&field(b, "beat", 0.0)));
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_move(
+    engine: *mut NotaEngine,
+    track: i32,
+    clip: i32,
+    target: f64,
+) -> NotaResult {
+    change(engine, |e| move_placement(e, track, clip, track, target))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_move_to_track(
+    engine: *mut NotaEngine,
+    from: i32,
+    clip: i32,
+    to: i32,
+    target: f64,
+) -> NotaResult {
+    change(engine, |e| move_placement(e, from, clip, to, target))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_delete(engine: *mut NotaEngine, track: i32, clip: i32) -> NotaResult {
+    change(engine, |e| {
+        let a = ClipAddress::arrangement(e, track, clip)?;
+        e.edit_manifest(|m| {
+            array_mut(&mut m["tracks"][a.track], a.kind)?.remove(a.index);
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_duplicate(engine: *mut NotaEngine, track: i32, clip: i32) -> i32 {
+    access(engine, -1, -1, |e| {
+        let result = (|| {
+            let a = ClipAddress::arrangement(e, track, clip)?;
+            let manifest = e.document().manifest();
+            let row = a.row(manifest);
+            let mut copy = a.get(e).clone();
+            if !copy["retainedTiming"].is_null() {
+                return Err(INVALID);
+            }
+            let old_start = field(&copy, "startBeat", 0.0);
+            let start = clip_end(e, a.kind, &copy).ok_or(INVALID)?;
+            copy["startBeat"] = json!(start);
+            copy.as_object_mut().ok_or(INVALID)?.remove("clipSourceId");
+            let end = clip_end(e, a.kind, &copy).ok_or(INVALID)?;
+            let mut clips = overwrite(e, a.kind, items(&row[a.kind]), start, end)?;
+            let index = i32::try_from(clips.len()).map_err(|_| INVALID)?;
+            clips.push(copy);
+            e.edit_manifest(|m| {
+                m["tracks"][a.track][a.kind] = Value::Array(clips);
+                move_automation(m, a.track, a.track, old_start, start, start, end, true)?;
+                Ok(index)
+            })
+        })();
+        result.unwrap_or(-1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_split(engine: *mut NotaEngine, track: i32, clip: i32, at: f64) -> i32 {
+    access(engine, -1, -1, |e| {
+        let result = (|| {
+            finite(at)?;
+            let a = ClipAddress::arrangement(e, track, clip)?;
+            let original = a.get(e);
+            let start = field(original, "startBeat", 0.0);
+            let end = clip_end(e, a.kind, original).ok_or(INVALID)?;
+            if at <= start || at >= end {
+                return Err(INVALID);
+            }
+            let mut left = slice_clip(e, a.kind, original, start, at)?;
+            let mut right = slice_clip(e, a.kind, original, at, end)?;
+            if a.kind == AUDIO
+                && original["loop"].is_null()
+                && e.document().manifest()["transport"]["splitFades"]
+                    .as_bool()
+                    .unwrap_or(true)
+            {
+                let fade = e.bpm() * (0.004 / 60.0);
+                let tail = fade.min((at - start) / 2.0);
+                let head = fade.min((end - at) / 2.0);
+                for (clip, edge, length) in
+                    [(&mut left, "release", tail), (&mut right, "attack", head)]
+                {
+                    if clip["adsr"].is_null() {
+                        clip["adsr"] = json!({"attack":0,"decay":0,"release":0,"sustain":1});
+                    }
+                    clip["adsr"][edge] = json!(length);
+                }
+            }
+            let index = clip.checked_add(1).ok_or(INVALID)?;
+            e.edit_manifest(|m| {
+                let clips = array_mut(&mut m["tracks"][a.track], a.kind)?;
+                clips[a.index] = left;
+                clips.insert(a.index + 1, right);
+                Ok(index)
+            })
+        })();
+        result.unwrap_or(-1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_trim(
+    engine: *mut NotaEngine,
+    track: i32,
+    clip: i32,
+    start: f64,
+    length: f64,
+) -> NotaResult {
+    change(engine, |e| {
+        let start = finite(start)?.max(0.0);
+        let length = finite(length)?.max(MIN_BEATS);
+        finite(start + length)?;
+        let a = ClipAddress::resolve(e, track, clip)?;
+        let current = a.get(e);
+        let mut result = current.clone();
+        let previous = field(current, "startBeat", 0.0);
+        let delta = start - previous;
+        result["startBeat"] = json!(start);
+        if !result["loop"].is_null() {
+            result["loop"]["offset"] = json!(field(&result["loop"], "offset", 0.0) + delta);
+            if a.kind == AUDIO {
+                result["loop"]["duration"] = json!(length);
+                if result["loopTiming"].is_object() {
+                    result["loopTiming"]["offset"] =
+                        json!(field(&result["loopTiming"], "offset", 0.0) + delta);
+                }
+            }
+        } else if a.kind == MIDI {
+            if delta != 0.0 {
+                result
+                    .as_object_mut()
+                    .ok_or(INVALID)?
+                    .remove("clipSourceId");
+                reshape_midi_time(&mut result, -delta, 1.0);
+            }
+        } else {
+            if !current["retainedTiming"].is_null()
+                || current["warpEnabled"].as_i64().unwrap_or(0) != 0
+            {
+                return Err(INVALID);
+            }
+            let sample = source_sample(e, current).ok_or(INVALID)?;
+            let (offset, span) = region(current, sample).ok_or(INVALID)?;
+            let rate = source_rate(current, f64::from(sample.audio.sample_rate));
+            let change = (e.seconds_at_beat(start) - e.seconds_at_beat(previous)) * rate;
+            let frames =
+                ((e.seconds_at_beat(start + length) - e.seconds_at_beat(start)) * rate).round();
+            let total = sample.audio.frames.len() as f64;
+            let (offset, frames) = if current["reversed"].as_bool().unwrap_or(false) {
+                let boundary = (offset + span - change).clamp(1.0, total);
+                let first = (boundary - frames).max(0.0).min(boundary - 1.0);
+                (first, (boundary - first).round())
+            } else {
+                let offset = (offset + change).clamp(0.0, total - 1.0);
+                (offset, frames.clamp(1.0, (total - offset).floor()))
+            };
+            result["sourceOffsetFrames"] = json!(offset);
+            result["lengthFrames"] = json!(frames as i64);
+        }
+        if a.kind == MIDI {
+            result["lengthBeats"] = json!(length);
+        }
+        e.edit_manifest(|m| {
+            *a.content_mut(m)? = result;
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_stretch_midi(
+    engine: *mut NotaEngine,
+    track: i32,
+    clip: i32,
+    start: f64,
+    length: f64,
+) -> NotaResult {
+    change(engine, |e| {
+        let a = ClipAddress::arrangement(e, track, clip)?;
+        let current = a.get(e);
+        let previous = field(current, "lengthBeats", 0.0);
+        if a.kind != MIDI
+            || start < 0.0
+            || !(start + length).is_finite()
+            || previous <= 0.0
+            || length < previous.min(MIN_BEATS)
+            || !current["loop"].is_null()
+            || current["clipSourceId"].as_u64().unwrap_or(0) != 0
+        {
+            return Err(INVALID);
+        }
+        e.edit_manifest(|m| {
+            let clip = a.content_mut(m)?;
+            clip["startBeat"] = json!(start);
+            clip["lengthBeats"] = json!(length);
+            reshape_midi_time(clip, 0.0, length / previous);
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_resize_audio(
+    engine: *mut NotaEngine,
+    track: i32,
+    clip: i32,
+    target: f64,
+    length: f64,
+) -> NotaResult {
+    change(engine, |e| {
+        let start = finite(target)?.max(0.0);
+        let length = finite(length)?.max(MIN_BEATS);
+        let request_end = finite(start + length)?;
+        let a = ClipAddress::resolve(e, track, clip)?.audio()?;
+        let original = a.get(e);
+        let old_start = field(original, "startBeat", 0.0);
+        let delta = start - old_start;
+        let mut result = original.clone();
+        result["startBeat"] = json!(start);
+        if original["loop"].is_object() {
+            result["loop"]["offset"] = json!(field(&original["loop"], "offset", 0.0) + delta);
+            result["loop"]["duration"] = json!(length);
+            if original["loopTiming"].is_object() {
+                result["loopTiming"]["offset"] =
+                    json!(field(&original["loopTiming"], "offset", 0.0) + delta);
+            }
+        } else if original["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+            let width = field(original, "warpBeats", 0.0);
+            if width <= 0.0 || !original["retainedTiming"].is_null() {
+                return Err(INVALID);
+            }
+            let minimum = MIN_BEATS.min(width);
+            let first = field(original, "warpPlayStart", 0.0);
+            let last = original["warpPlayEnd"]
+                .as_f64()
+                .filter(|v| *v > first)
+                .unwrap_or(width);
+            let (actual, first, last) = if original["reversed"].as_bool().unwrap_or(false) {
+                let new_end = (last - delta).clamp(minimum, width);
+                let actual = (old_start + last - new_end).max(0.0);
+                let len = (request_end - actual).max(minimum);
+                (
+                    actual,
+                    (new_end - len).clamp(0.0, (new_end - minimum).max(0.0)),
+                    new_end,
+                )
+            } else {
+                let new_start = (first + delta).clamp(0.0, (width - minimum).max(0.0));
+                let actual = (old_start + new_start - first).max(0.0);
+                let len = (request_end - actual).max(minimum);
+                (actual, new_start, (new_start + len).min(width))
+            };
+            result["startBeat"] = json!(actual);
+            result["warpPlayStart"] = json!(first);
+            result["warpPlayEnd"] = json!(last);
+        } else {
+            if !original["retainedTiming"].is_null() {
+                return Err(INVALID);
+            }
+            let sample = source_sample(e, original).ok_or(INVALID)?;
+            let (offset, old_length) = region(original, sample).ok_or(INVALID)?;
+            let rate = source_rate(original, f64::from(sample.audio.sample_rate));
+            let head_seconds = e.seconds_at_beat(old_start);
+            let change = (e.seconds_at_beat(start) - head_seconds) * rate;
+            let total = sample.audio.frames.len() as f64;
+            let earlier = |frames: f64| e.beat_at_seconds((head_seconds - frames / rate).max(0.0));
+            let frames = |start| {
+                ((e.seconds_at_beat(request_end.max(start + MIN_BEATS)) - e.seconds_at_beat(start))
+                    * rate)
+                    .round()
+            };
+            let (actual, new_offset, length) = if original["reversed"].as_bool().unwrap_or(false) {
+                let old_head = offset + old_length;
+                let head = (old_head - change).clamp(1.0, total);
+                let actual = if old_head - change > total {
+                    earlier(total - old_head)
+                } else {
+                    start
+                };
+                let length = frames(actual).clamp(1.0, head.floor());
+                (actual, head - length, length)
+            } else {
+                let new_offset = (offset + change).clamp(0.0, total - 1.0);
+                let actual = if offset + change < 0.0 {
+                    earlier(offset)
+                } else {
+                    start
+                };
+                (
+                    actual,
+                    new_offset,
+                    frames(actual).clamp(1.0, (total - new_offset).floor()),
+                )
+            };
+            result["startBeat"] = json!(actual);
+            result["sourceOffsetFrames"] = json!(new_offset);
+            result["lengthFrames"] = json!(length as i64);
+        }
+        e.edit_manifest(|m| {
+            *a.content_mut(m)? = result;
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_stretch_audio(
+    engine: *mut NotaEngine,
+    track: i32,
+    clip: i32,
+    start: f64,
+    length: f64,
+) -> NotaResult {
+    change(engine, |e| {
+        let a = ClipAddress::arrangement(e, track, clip)?.audio()?;
+        let original = a.get(e);
+        let old_start = field(original, "startBeat", 0.0);
+        let old_length = clip_end(e, AUDIO, original).ok_or(INVALID)? - old_start;
+        if start < 0.0
+            || !(start + length).is_finite()
+            || old_length <= 0.0
+            || length < old_length.min(MIN_BEATS)
+            || !original["loop"].is_null()
+            || original["clipSourceId"].as_u64().unwrap_or(0) != 0
+        {
+            return Err(INVALID);
+        }
+        if start == old_start && (old_length - length).abs() <= 1e-12 {
+            return Ok(());
+        }
+        let sample = source_sample(e, original).ok_or(INVALID)?;
+        let (offset, frames) = region(original, sample).ok_or(INVALID)?;
+        let scale = length / old_length;
+        let mut clip = original.clone();
+        clip.as_object_mut()
+            .ok_or(INVALID)?
+            .remove("retainedTiming");
+        clip["startBeat"] = json!(start);
+        let width = field(original, "warpBeats", 0.0);
+        let first = field(original, "warpPlayStart", 0.0);
+        let last = original["warpPlayEnd"]
+            .as_f64()
+            .filter(|v| *v > first)
+            .unwrap_or(width);
+        let enabled = original["warpEnabled"].as_i64().unwrap_or(0) != 0 && width > 0.0;
+        let trimmed = enabled && (first > 0.0 || last < width);
+        let warp_scale = if enabled && last > first {
+            length / (last - first)
+        } else {
+            scale
+        };
+        let full = if trimmed { width * warp_scale } else { length };
+        if enabled && items(&original["warpMarkers"]).len() >= 2 {
+            let markers = clip["warpMarkers"].as_array_mut().ok_or(INVALID)?;
+            for marker in markers.iter_mut() {
+                marker["beat"] = json!(field(marker, "beat", 0.0) * warp_scale);
+            }
+            markers.last_mut().ok_or(INVALID)?["beat"] = json!(full);
+        } else {
+            clip["warpMarkers"] =
+                json!([{"src":offset,"beat":0.0},{"src":offset+frames,"beat":full}]);
+        }
+        if clip["warpMode"].is_null() {
+            clip["warpMode"] = json!(3);
+        }
+        clip["warpEnabled"] = json!(1);
+        clip["warpBeats"] = json!(full);
+        clip["warpPlayStart"] = json!(if trimmed { first * warp_scale } else { 0.0 });
+        clip["warpPlayEnd"] = json!(if trimmed {
+            first * warp_scale + length
+        } else {
+            0.0
+        });
+        for key in ["volumeEnvelope", "panEnvelope"] {
+            if let Some(points) = clip[key].as_array_mut() {
+                for point in points {
+                    point["beat"] = json!(field(point, "beat", 0.0) * scale);
+                }
+            }
+        }
+        e.edit_manifest(|m| {
+            *a.content_mut(m)? = clip;
+            Ok(())
+        })
+    })
+}

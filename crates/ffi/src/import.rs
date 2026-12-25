@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota audio import and analysis, Copyright (c) 2026 Nota DAW Team and contributors.
+
+mod analysis;
+mod sf2;
+
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char};
+use std::mem::{align_of, offset_of, size_of};
+use std::path::Path;
+use std::ptr;
+use std::sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use ndms_import::{AudioMetadata, Preview};
+use ndms_media::Audio;
+use serde_json::json;
+
+use crate::{NotaEngine, NotaResult, access, guarded};
+use analysis::{analyze, detect_tempo};
+
+const BLOCK: usize = 512;
+const MAX_FRAMES: usize = 32 * 1024 * 1024;
+const EMPTY: [f32; 2] = [1.0, -1.0];
+
+#[repr(C)]
+pub struct NotaAudioImport {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct NotaAudioImportInfo {
+    channels: i32,
+    sample_rate: f64,
+    total_frames: i64,
+    decoded_frames: i64,
+    done: i32,
+}
+
+#[repr(C)]
+pub struct NotaSampleAnalysis {
+    duration_sec: f64,
+    sample_rate: f64,
+    bpm: f64,
+    channels: i32,
+    key_tonic: i32,
+    key_mode: i32,
+    key_confidence: f32,
+    tail_ratio: f32,
+    peak_db: f32,
+    rms_db: f32,
+    timbre: [f32; 16],
+}
+
+const _: () = {
+    if align_of::<f64>() == 8 {
+        assert!(size_of::<NotaAudioImportInfo>() == 40 && align_of::<NotaAudioImportInfo>() == 8);
+        assert!(offset_of!(NotaAudioImportInfo, channels) == 0);
+        assert!(offset_of!(NotaAudioImportInfo, sample_rate) == 8);
+        assert!(offset_of!(NotaAudioImportInfo, total_frames) == 16);
+        assert!(offset_of!(NotaAudioImportInfo, decoded_frames) == 24);
+        assert!(offset_of!(NotaAudioImportInfo, done) == 32);
+        assert!(size_of::<NotaSampleAnalysis>() == 120 && align_of::<NotaSampleAnalysis>() == 8);
+    }
+    assert!(offset_of!(NotaSampleAnalysis, duration_sec) == 0);
+    assert!(offset_of!(NotaSampleAnalysis, sample_rate) == 8);
+    assert!(offset_of!(NotaSampleAnalysis, bpm) == 16);
+    assert!(offset_of!(NotaSampleAnalysis, channels) == 24);
+    assert!(offset_of!(NotaSampleAnalysis, key_tonic) == 28);
+    assert!(offset_of!(NotaSampleAnalysis, key_mode) == 32);
+    assert!(offset_of!(NotaSampleAnalysis, key_confidence) == 36);
+    assert!(offset_of!(NotaSampleAnalysis, tail_ratio) == 40);
+    assert!(offset_of!(NotaSampleAnalysis, peak_db) == 44);
+    assert!(offset_of!(NotaSampleAnalysis, rms_db) == 48);
+    assert!(offset_of!(NotaSampleAnalysis, timbre) == 52);
+};
+
+struct Job {
+    source: Option<Preview>,
+    metadata: AudioMetadata,
+    frames: Vec<[f32; 2]>,
+    total: usize,
+    table: Vec<[f32; 2]>,
+    seeded: bool,
+    failed: bool,
+}
+
+static NEXT_JOB: AtomicUsize = AtomicUsize::new(1);
+static JOBS: LazyLock<Mutex<HashMap<usize, Arc<Mutex<Job>>>>> = LazyLock::new(Mutex::default);
+
+impl Job {
+    fn open(path: &Path) -> Option<Self> {
+        let preview = Preview::open(path).ok()?;
+        let metadata = preview.metadata();
+        let (source, metadata, frames, total) = if let Some(total) = metadata.frames {
+            let total = usize::try_from(total).ok()?;
+            if total == 0 || total > MAX_FRAMES {
+                return None;
+            }
+            (Some(preview), metadata, Vec::new(), total)
+        } else {
+            let decoded = ndms_import::decode_with_metadata(path).ok()?;
+            let total = decoded.audio.frames.len();
+            if total > MAX_FRAMES {
+                return None;
+            }
+            (None, decoded.metadata, decoded.audio.frames, total)
+        };
+        let mut job = Self {
+            source,
+            metadata,
+            frames,
+            total,
+            table: vec![EMPTY; total.div_ceil(BLOCK)],
+            seeded: false,
+            failed: false,
+        };
+        if job.done() {
+            job.update_table(0);
+        }
+        Some(job)
+    }
+
+    fn done(&self) -> bool {
+        !self.failed && self.frames.len() == self.total
+    }
+
+    fn step(&mut self, max_frames: i64) -> i32 {
+        if self.failed {
+            return -1;
+        }
+        if self.done() {
+            return 0;
+        }
+        let start = self.frames.len();
+        let count = usize::try_from(max_frames.max(1))
+            .unwrap_or(usize::MAX)
+            .min(self.total - start);
+        let Some(source) = self.source.as_mut() else {
+            return -1;
+        };
+        let Ok(decoded) = source.read_frames(start as u64, count) else {
+            self.failed = true;
+            return -1;
+        };
+        if decoded.len() != count || self.frames.try_reserve(count).is_err() {
+            self.failed = true;
+            return -1;
+        }
+        self.frames.extend(decoded);
+        if self.done() {
+            self.source = None;
+            self.update_table(if self.seeded { 0 } else { start });
+            0
+        } else {
+            if !self.seeded {
+                self.update_table(start);
+            }
+            1
+        }
+    }
+
+    fn update_table(&mut self, start: usize) {
+        let decoded = self.frames.len();
+        for (bucket, frames) in self.table[start / BLOCK..]
+            .iter_mut()
+            .zip(self.frames[start / BLOCK * BLOCK..].chunks(BLOCK))
+        {
+            *bucket = peak(frames);
+        }
+        if decoded < self.total && !decoded.is_multiple_of(BLOCK) {
+            let bucket = &mut self.table[decoded / BLOCK];
+            bucket[0] = bucket[0].min(0.0);
+            bucket[1] = bucket[1].max(0.0);
+        }
+    }
+
+    fn preview_peaks(&self, out: *mut f32, count: usize) {
+        for index in 0..count {
+            let start = self.total * index / count;
+            let end = self.total * (index + 1) / count;
+            let pair = if self.seeded && !self.done() {
+                self.table[start / BLOCK..end.div_ceil(BLOCK)]
+                    .iter()
+                    .copied()
+                    .fold(EMPTY, merge)
+            } else if start < self.frames.len() {
+                peak(&self.frames[start..end.min(self.frames.len())])
+            } else {
+                EMPTY
+            };
+            // The caller owns `2 * count` aligned writable floats, validated by the export.
+            unsafe { ptr::copy_nonoverlapping(pair.as_ptr(), out.add(index * 2), 2) };
+        }
+    }
+}
+
+fn mix([left, right]: [f32; 2]) -> f32 {
+    0.5 * left + 0.5 * right
+}
+fn merge([lo, hi]: [f32; 2], [other_lo, other_hi]: [f32; 2]) -> [f32; 2] {
+    [lo.min(other_lo), hi.max(other_hi)]
+}
+fn peak(frames: &[[f32; 2]]) -> [f32; 2] {
+    frames
+        .iter()
+        .copied()
+        .map(mix)
+        .fold(EMPTY, |acc, s| merge(acc, [s, s]))
+}
+
+fn with_job<T: Copy>(
+    handle: *const NotaAudioImport,
+    fallback: T,
+    invoke: impl FnOnce(&mut Job) -> T,
+) -> T {
+    guarded(fallback, || {
+        let Some(job) = JOBS
+            .lock()
+            .ok()
+            .and_then(|jobs| jobs.get(&handle.addr()).cloned())
+        else {
+            return fallback;
+        };
+        let Ok(mut job) = job.lock() else {
+            return fallback;
+        };
+        invoke(&mut job)
+    })
+}
+
+fn valid<T>(ptr: *const T, count: usize) -> bool {
+    !ptr.is_null() && ptr.is_aligned() && count <= (isize::MAX as usize) / size_of::<T>()
+}
+
+/// # Safety
+/// `path` must be null or a readable NUL terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_import_open(path: *const c_char) -> *mut NotaAudioImport {
+    guarded(ptr::null_mut(), || {
+        if path.is_null() {
+            return ptr::null_mut();
+        }
+        let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+            return ptr::null_mut();
+        };
+        let Some(job) = Job::open(Path::new(path)) else {
+            return ptr::null_mut();
+        };
+        let Ok(token) = NEXT_JOB.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        }) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut jobs) = JOBS.lock() else {
+            return ptr::null_mut();
+        };
+        jobs.insert(token, Arc::new(Mutex::new(job)));
+        ptr::without_provenance_mut(token)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_import_close(job: *mut NotaAudioImport) {
+    guarded((), || {
+        if let Ok(mut jobs) = JOBS.lock() {
+            jobs.remove(&job.addr());
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_import_step(job: *mut NotaAudioImport, max_frames: i64) -> i32 {
+    with_job(job, -1, |job| job.step(max_frames))
+}
+
+/// # Safety
+/// `out` must point to writable storage for one `NotaAudioImportInfo` or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_import_info(
+    job: *const NotaAudioImport,
+    out: *mut NotaAudioImportInfo,
+) -> NotaResult {
+    if !valid(out, 1) {
+        return NotaResult::InvalidArg;
+    }
+    with_job(job, NotaResult::InvalidArg, |job| {
+        unsafe {
+            out.write(NotaAudioImportInfo {
+                channels: i32::from(job.metadata.channels),
+                sample_rate: f64::from(job.metadata.sample_rate),
+                total_frames: job.total as i64,
+                decoded_frames: job.frames.len() as i64,
+                done: i32::from(job.done()),
+            })
+        };
+        NotaResult::Ok
+    })
+}
+
+/// # Safety
+/// `out` must be null or point to `2 * max_points` writable floats for a positive capacity.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_import_peaks(
+    job: *const NotaAudioImport,
+    out: *mut f32,
+    max_points: i32,
+) -> i32 {
+    let Ok(max_points) = usize::try_from(max_points) else {
+        return 0;
+    };
+    let Some(capacity) = max_points.checked_mul(2) else {
+        return 0;
+    };
+    if max_points == 0 || !valid(out, capacity) {
+        return 0;
+    }
+    with_job(job, 0, |job| {
+        let count = max_points.min(job.total);
+        job.preview_peaks(out, count);
+        count as i32
+    })
+}
+
+/// # Safety
+/// `out` must be null for a size query or point to `max_floats` writable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_import_peak_table(
+    job: *const NotaAudioImport,
+    out: *mut f32,
+    max_floats: i64,
+) -> i64 {
+    with_job(job, 0, |job| {
+        let total = job.table.len() * 2;
+        if out.is_null() {
+            return total as i64;
+        }
+        let Ok(cap) = usize::try_from(max_floats) else {
+            return 0;
+        };
+        let count = cap.min(total);
+        if !valid(out, cap) {
+            return 0;
+        }
+        unsafe { ptr::copy_nonoverlapping(job.table.as_ptr().cast::<f32>(), out, count) };
+        count as i64
+    })
+}
+
+/// # Safety
+/// `table` must be null or point to `count` readable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_import_seed_peak_table(
+    job: *mut NotaAudioImport,
+    table: *const f32,
+    count: i64,
+) -> i32 {
+    let Ok(count) = usize::try_from(count) else {
+        return 0;
+    };
+    if !valid(table, count) {
+        return 0;
+    }
+    with_job(job, 0, |job| {
+        if job.done() || job.failed || count != job.table.len() * 2 {
+            return 0;
+        }
+        let values = unsafe { std::slice::from_raw_parts(table, count) };
+        if values.iter().any(|value| !value.is_finite()) {
+            return 0;
+        }
+        for (pair, values) in job.table.iter_mut().zip(values.chunks_exact(2)) {
+            *pair = [values[0], values[1]];
+        }
+        job.seeded = true;
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_import_detect_tempo(job: *const NotaAudioImport) -> f64 {
+    with_job(job, 0.0, |job| {
+        if job.done() {
+            detect_tempo(&job.frames, job.metadata.sample_rate)
+        } else {
+            0.0
+        }
+    })
+}
+
+/// # Safety
+/// `out` must point to writable storage for one `NotaSampleAnalysis` or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_audio_import_analyze(
+    job: *const NotaAudioImport,
+    out: *mut NotaSampleAnalysis,
+) -> NotaResult {
+    if !valid(out, 1) {
+        return NotaResult::InvalidArg;
+    }
+    with_job(job, NotaResult::InvalidArg, |job| {
+        if !job.done() {
+            return NotaResult::InvalidArg;
+        }
+        let Some(result) = analyze(&job.frames, job.metadata, job.total) else {
+            return NotaResult::Unknown;
+        };
+        unsafe { out.write(result) };
+        NotaResult::Ok
+    })
+}
+
+fn head(path: &Path, seconds: f64) -> Option<(Audio, AudioMetadata, usize)> {
+    let mut preview = Preview::open(path).ok()?;
+    let metadata = preview.metadata();
+    let count_for = |total: usize| {
+        if seconds > 0.0 {
+            total.min((seconds * f64::from(metadata.sample_rate)).max(1.0) as usize)
+        } else {
+            total
+        }
+    };
+    if let Some(total) = metadata.frames {
+        let total = usize::try_from(total).ok()?;
+        let count = count_for(total);
+        if count == 0 || count > MAX_FRAMES {
+            return None;
+        }
+        let frames = preview.read_frames(0, count).ok()?;
+        Some((
+            Audio {
+                sample_rate: metadata.sample_rate,
+                frames,
+            },
+            metadata,
+            total,
+        ))
+    } else {
+        let mut decoded = ndms_import::decode_with_metadata(path).ok()?;
+        let total = decoded.audio.frames.len();
+        let count = count_for(total);
+        if count > MAX_FRAMES {
+            return None;
+        }
+        decoded.audio.frames.truncate(count);
+        Some((decoded.audio, decoded.metadata, total))
+    }
+}
+
+/// # Safety
+/// `path` must be null or a NUL terminated readable string. `out` is null or writable storage for one analysis.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_sample_analyze_file(
+    path: *const c_char,
+    max_seconds: f64,
+    out: *mut NotaSampleAnalysis,
+) -> NotaResult {
+    guarded(NotaResult::Unknown, || {
+        if path.is_null() || !valid(out, 1) || !max_seconds.is_finite() {
+            return NotaResult::InvalidArg;
+        }
+        let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+            return NotaResult::InvalidArg;
+        };
+        let Some((audio, metadata, total)) = head(Path::new(path), max_seconds) else {
+            return NotaResult::Unknown;
+        };
+        let Some(result) = analyze(&audio.frames, metadata, total) else {
+            return NotaResult::Unknown;
+        };
+        unsafe { out.write(result) };
+        NotaResult::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_auto_warp_bpm(
+    handle: *mut NotaEngine,
+    track_id: i32,
+    clip_index: i32,
+    bpm: f64,
+) -> f64 {
+    if clip_index < 0 || !bpm.is_finite() {
+        return 0.0;
+    }
+    access(handle, 0.0, 0.0, |engine| {
+        let Some(index) = engine.track_index(track_id) else {
+            return 0.0;
+        };
+        let track = &engine.document().manifest()["tracks"][index];
+        if track["type"].as_i64() != Some(0) {
+            return 0.0;
+        }
+        let clip = &track["audioClips"][clip_index as usize];
+        let Some(sample) = clip["sample"].as_str() else {
+            return 0.0;
+        };
+        let Some((audio, _)) = engine
+            .document()
+            .resolve_sample(sample)
+            .ok()
+            .and_then(|path| ndms_import::decode(&path).ok())
+        else {
+            return 0.0;
+        };
+        let start = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
+        if start < 0.0 || start >= audio.frames.len() as f64 {
+            return 0.0;
+        }
+        let remaining = audio.frames.len() - start as usize;
+        let length = clip["lengthFrames"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(remaining)
+            .min(remaining);
+        let detected = if bpm > 0.0 {
+            bpm
+        } else {
+            detect_tempo(
+                &audio.frames[start as usize..start as usize + length],
+                audio.sample_rate,
+            )
+        };
+        if detected <= 0.0 || length == 0 {
+            return 0.0;
+        }
+        let beats = (length as f64 / f64::from(audio.sample_rate) * detected / 60.0)
+            .round()
+            .max(1.0);
+        if !beats.is_finite() {
+            return 0.0;
+        }
+        engine.edit_manifest(|manifest| {
+            let clip = &mut manifest["tracks"][index]["audioClips"][clip_index as usize];
+            clip["warpEnabled"] = json!(1);
+            clip["warpBeats"] = json!(beats);
+            clip["warpPlayStart"] = json!(0.0);
+            clip["warpPlayEnd"] = json!(0.0);
+            clip["warpMarkers"] = json!([{"src": start, "beat": 0.0}, {"src": start + length as f64, "beat": beats}]);
+            Ok(())
+        }).map_or(0.0, |()| detected)
+    })
+}
+
+/// # Safety
+/// `path` must be null or a readable C string. Non-null `out` and `sample_rate` must
+/// provide `cap` writable floats and one writable double, respectively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_file_decode_mono(
+    path: *const c_char,
+    max_seconds: f64,
+    out: *mut f32,
+    cap: i64,
+    sample_rate: *mut f64,
+) -> i64 {
+    guarded(0, || {
+        if path.is_null()
+            || !max_seconds.is_finite()
+            || (!sample_rate.is_null() && !valid(sample_rate, 1))
+        {
+            return 0;
+        }
+        let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+            return 0;
+        };
+        let Some((audio, _, _)) = head(Path::new(path), max_seconds) else {
+            return 0;
+        };
+        if !sample_rate.is_null() {
+            unsafe { sample_rate.write(f64::from(audio.sample_rate)) };
+        }
+        if out.is_null() {
+            return audio.frames.len() as i64;
+        }
+        let Ok(cap) = usize::try_from(cap) else {
+            return 0;
+        };
+        if !valid(out, cap) {
+            return 0;
+        }
+        let count = cap.min(audio.frames.len());
+        for (index, &frame) in audio.frames[..count].iter().enumerate() {
+            unsafe { out.add(index).write(mix(frame)) };
+        }
+        count as i64
+    })
+}

@@ -264,11 +264,7 @@ impl ProjectSession {
         self.check_stamp(expected)?;
         self.build_preview(
             expected,
-            |candidate| {
-                commands
-                    .iter()
-                    .try_for_each(|command| candidate.apply(command))
-            },
+            |candidate| candidate.apply_all(commands),
             commands.is_empty(),
         )
     }

@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use ndms_engine::LiveMidiKind as MidiEventKind;
+use ndms_engine::{LIVE_MIDI_CAPACITY, LiveMidiEvent, Renderer};
+use ndms_project::ProjectDocument;
+use ndms_realtime::{GraphStamp, LiveMidiSubmitError, connect};
+use serde_json::json;
+
+fn renderer() -> Renderer {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0}}]}))
+        .unwrap();
+    Renderer::prepare(&doc, 48_000).unwrap()
+}
+
+fn event(kind: MidiEventKind) -> LiveMidiEvent {
+    LiveMidiEvent::new(ndms_engine::MidiWireEvent {
+        frame_offset: 0,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind,
+    })
+}
+
+#[test]
+fn stopped_endpoint_consumes_live_events_and_rejects_superseded_events() {
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let (mut control, mut audio) = connect(renderer(), stamp);
+    let press = event(MidiEventKind::NoteOn {
+        note_id: u64::MAX,
+        pitch: 69,
+        velocity: 91,
+    });
+    let controller = event(MidiEventKind::ControlChange {
+        controller: 1,
+        value: 91,
+    });
+    control
+        .enqueue_live_midi(stamp, &[press, controller])
+        .unwrap();
+    assert_eq!(control.delivered_controller(0, 1), None);
+    let mut output = [0.0; 512];
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert!(output.iter().any(|value| value.abs() > 1e-4));
+    assert_eq!(control.delivered_controller(0, 1), Some(91.0 / 127.0));
+    assert_eq!(control.snapshot().position, 0);
+    assert!(!control.snapshot().playing);
+
+    control.enqueue_live_midi(stamp, &[controller]).unwrap();
+    control.stop();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert_eq!(output, [0.0; 512]);
+    assert_eq!(control.delivered_controller(0, 1), None);
+    assert_eq!(control.live_midi_stats().stale_batches, 1);
+
+    let replacement = GraphStamp {
+        generation: 2,
+        revision: 1,
+    };
+    control.publish(replacement, renderer()).unwrap();
+    assert_eq!(
+        control.enqueue_live_midi(stamp, &[press]),
+        Err(LiveMidiSubmitError::Stale)
+    );
+    control
+        .enqueue_live_midi(replacement, &[press; LIVE_MIDI_CAPACITY])
+        .unwrap();
+    assert_eq!(
+        control.enqueue_live_midi(replacement, &[press]),
+        Err(LiveMidiSubmitError::Full)
+    );
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert!(output.iter().any(|value| value.abs() > 1e-4));
+    assert_eq!(control.live_midi_stats().rejected, 2);
+}
+
+thread_local! {
+    static MEMORY: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct TestAllocator;
+
+#[global_allocator]
+static ALLOCATOR: TestAllocator = TestAllocator;
+
+fn count_operation() {
+    let _ = MEMORY.try_with(|state| {
+        if let Some(count) = state.get() {
+            state.set(Some(count + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for TestAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_operation();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count_operation();
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count_operation();
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+fn check_callback(operation: impl FnOnce()) {
+    MEMORY.set(Some(0));
+    operation();
+    assert_eq!(MEMORY.replace(None), Some(0));
+}

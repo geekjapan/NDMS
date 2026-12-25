@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+// Click synthesis, count-in and preview behavior follow Nota ea4778c2.
+
+use std::{
+    collections::HashMap,
+    f64::consts::TAU,
+    ffi::{CStr, c_char},
+    path::Path,
+    ptr,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use ndms_media::Audio;
+use ndms_transport::{ClickAccent, MeterMap, MeterMarker};
+
+use crate::{NotaEngine, NotaResult, access, change, guarded, state::Engine};
+
+use super::presentation::Publisher;
+
+const CLICK_LENGTH_SECONDS: f64 = 0.03;
+
+#[repr(C)]
+pub struct NotaClickSound {
+    _opaque: [u8; 0],
+}
+
+static NEXT_SOUND: AtomicUsize = AtomicUsize::new(1);
+static SOUNDS: LazyLock<Mutex<HashMap<usize, Arc<Audio>>>> = LazyLock::new(Mutex::default);
+
+pub(crate) struct Runtime {
+    metronome: bool,
+    destination: i32,
+    gain: f32,
+    samples: [Option<Arc<Audio>>; 2],
+    count_bars: i32,
+    count: Option<CountIn>,
+    preview: Option<Preview>,
+    meter: Option<MeterMap>,
+    last_pulse: Option<(u32, u64)>,
+    voice: Voice,
+    snapshot: Option<Publisher>,
+}
+
+struct CountIn {
+    marker: MeterMarker,
+    position: f64,
+    beats: f64,
+    last_pulse: Option<u64>,
+}
+
+struct Preview {
+    bar: u32,
+    phase: f64,
+    last_pulse: Option<u64>,
+}
+
+#[derive(Default)]
+enum Voice {
+    #[default]
+    Silent,
+    BuiltIn {
+        frequency: f64,
+        phase: f64,
+        remaining: u32,
+    },
+    Sample {
+        strong: bool,
+        position: f64,
+    },
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            metronome: false,
+            destination: 0,
+            gain: 1.0,
+            samples: [None, None],
+            count_bars: 0,
+            count: None,
+            preview: None,
+            meter: None,
+            last_pulse: None,
+            voice: Voice::Silent,
+            snapshot: None,
+        }
+    }
+}
+
+impl Runtime {
+    pub(crate) fn bind_snapshot(&mut self, handle: usize) -> bool {
+        self.snapshot = Publisher::bind(handle);
+        self.snapshot.is_some()
+    }
+
+    pub(crate) fn discontinuity(&mut self) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.invalidate();
+        }
+        self.last_pulse = None;
+        self.voice = Voice::Silent;
+    }
+
+    pub(crate) fn meter_changed(&mut self) {
+        self.meter = None;
+        self.discontinuity();
+    }
+
+    pub(crate) fn playing_changed(&mut self) {
+        self.discontinuity();
+        self.count = None;
+        self.preview = None;
+    }
+
+    pub(crate) fn reset_project(&mut self) {
+        self.playing_changed();
+        self.meter_changed();
+        self.metronome = false;
+    }
+
+    fn trigger(&mut self, accent: ClickAccent, rate: u32) {
+        self.voice = match accent {
+            ClickAccent::Muted => Voice::Silent,
+            ClickAccent::Normal if self.samples[0].is_some() => Voice::Sample {
+                strong: false,
+                position: 0.0,
+            },
+            ClickAccent::Strong if self.samples[1].is_some() => Voice::Sample {
+                strong: true,
+                position: 0.0,
+            },
+            ClickAccent::Normal | ClickAccent::Strong => Voice::BuiltIn {
+                frequency: if accent == ClickAccent::Strong {
+                    1500.0
+                } else {
+                    1000.0
+                },
+                phase: 0.0,
+                remaining: click_frames(rate),
+            },
+        };
+    }
+
+    fn mix(&mut self, rate: u32, main: &mut [f32; 2], cue: Option<&mut [f32; 2]>) {
+        let value = match &mut self.voice {
+            Voice::Silent => return,
+            Voice::BuiltIn {
+                frequency,
+                phase,
+                remaining,
+            } => {
+                if *remaining == 0 {
+                    self.voice = Voice::Silent;
+                    return;
+                }
+                let envelope = *remaining as f32 / click_frames(rate) as f32;
+                let sample = phase.sin() as f32 * envelope * 0.5 * self.gain;
+                *phase += TAU * *frequency / f64::from(rate);
+                if *phase >= TAU {
+                    *phase -= TAU;
+                }
+                *remaining -= 1;
+                [sample; 2]
+            }
+            Voice::Sample { strong, position } => {
+                let Some(sample) = &self.samples[usize::from(*strong)] else {
+                    return;
+                };
+                let index = *position as usize;
+                let Some(&current) = sample.frames.get(index) else {
+                    return;
+                };
+                let next = sample.frames.get(index + 1).copied().unwrap_or_default();
+                let fraction = (*position - index as f64) as f32;
+                *position += f64::from(sample.sample_rate) / f64::from(rate);
+                std::array::from_fn(|channel| {
+                    (current[channel] + (next[channel] - current[channel]) * fraction) * self.gain
+                })
+            }
+        };
+        if self.destination != 1 {
+            mix_frame(main, value);
+        }
+        if self.destination != 0
+            && let Some(cue) = cue
+        {
+            mix_frame(cue, value);
+        }
+    }
+
+    fn refresh_meter(&mut self, engine: &Engine) -> Result<(), NotaResult> {
+        if self.meter.is_none() {
+            self.meter = Some(
+                MeterMap::from_manifest(engine.document().manifest())
+                    .map_err(|_| NotaResult::InvalidArg)?,
+            );
+        }
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        engine: &mut Engine,
+        output: &mut [[f32; 2]],
+        mut cue: Option<&mut [[f32; 2]]>,
+    ) -> Result<(), NotaResult> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        let mut leading = 0;
+        let frames = output.len();
+        let start_frame = engine.frame();
+        let rate = engine.sample_rate();
+        if let Some(mut count) = self.count.take() {
+            let frames_per_beat =
+                240.0 * f64::from(rate) / (engine.bpm() * f64::from(count.marker.denominator));
+            let nominal = ((count.beats - count.position) * frames_per_beat).round() as usize;
+            leading = nominal.min(output.len());
+            let prefix = &mut output[..leading];
+            prefix.fill([0.0; 2]);
+            if let Some(cue) = cue.as_deref_mut() {
+                cue[..leading].fill([0.0; 2]);
+            }
+            for (index, frame) in prefix.iter_mut().enumerate() {
+                let position = count.position + index as f64 / frames_per_beat;
+                let pulse = position * f64::from(count.marker.pulses_per_bar())
+                    / f64::from(count.marker.numerator);
+                let pulse = (pulse + 1e-9).floor() as u64;
+                if count.last_pulse != Some(pulse) {
+                    self.trigger(count.marker.click_accent(pulse), rate);
+                    count.last_pulse = Some(pulse);
+                }
+                self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
+            }
+            count.position += leading as f64 / frames_per_beat;
+            if leading == nominal {
+                engine.set_playing(true);
+                self.last_pulse = None;
+            } else {
+                self.count = Some(count);
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot.publish(engine, start_frame, leading, frames);
+                }
+                return Ok(());
+            }
+        }
+
+        let song_start = engine.frame();
+        let output = &mut output[leading..];
+        let mut cue = cue.map(|cue| &mut cue[leading..]);
+        if !output.is_empty() {
+            engine.render_arrangement(output, cue.as_deref_mut())?;
+        }
+        if engine.playing() {
+            self.preview = None;
+            if self.metronome {
+                self.refresh_meter(engine)?;
+                self.mix_playing(engine, song_start, output, cue);
+            }
+        } else if self.preview.is_some() {
+            self.refresh_meter(engine)?;
+            self.mix_preview(engine, output, cue);
+        }
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.publish(engine, start_frame, leading, frames);
+        }
+        Ok(())
+    }
+
+    fn mix_playing(
+        &mut self,
+        engine: &Engine,
+        mut song_frame: u64,
+        output: &mut [[f32; 2]],
+        mut cue: Option<&mut [[f32; 2]]>,
+    ) {
+        let rate = engine.sample_rate();
+        let loop_range = loop_frames(engine).filter(|range| song_frame < range.end);
+        for (index, frame) in output.iter_mut().enumerate() {
+            if let Some(range) = &loop_range
+                && song_frame == range.end
+            {
+                song_frame = range.start;
+                self.last_pulse = None;
+            }
+            let beat = engine.beat_at_seconds(song_frame as f64 / f64::from(rate));
+            let region = self
+                .meter
+                .as_ref()
+                .expect("prepared meter")
+                .at_beat(beat + 1e-10);
+            let pulse = (beat - region.start_beat).max(0.0)
+                * f64::from(region.marker.pulses_per_bar())
+                / region.marker.beats_per_bar();
+            let previous = self.last_pulse.is_some();
+            let local = (pulse + 1e-10).floor() as u64;
+            let id = (region.marker.bar, local);
+            if self.last_pulse != Some(id) && (previous || pulse - pulse.floor() < 1e-8) {
+                self.trigger(region.marker.click_accent(local), rate);
+            }
+            self.last_pulse = Some(id);
+            self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
+            song_frame = song_frame.saturating_add(1);
+        }
+    }
+
+    fn mix_preview(
+        &mut self,
+        engine: &Engine,
+        output: &mut [[f32; 2]],
+        mut cue: Option<&mut [[f32; 2]]>,
+    ) {
+        let Some(mut preview) = self.preview.take() else {
+            return;
+        };
+        let region = self
+            .meter
+            .as_ref()
+            .expect("prepared meter")
+            .at_bar(preview.bar);
+        if region.marker.bar != preview.bar {
+            return;
+        }
+        let rate = engine.sample_rate();
+        let increase = engine.bpm() / (60.0 * f64::from(rate) * region.marker.beats_per_bar());
+        for (index, frame) in output.iter_mut().enumerate() {
+            let pulse =
+                (preview.phase * f64::from(region.marker.pulses_per_bar()) + 1e-9).floor() as u64;
+            if preview.last_pulse != Some(pulse) {
+                self.trigger(region.marker.click_accent(pulse), rate);
+                preview.last_pulse = Some(pulse);
+            }
+            self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
+            preview.phase += increase;
+            if preview.phase >= 1.0 - 1e-10 {
+                preview.phase = (preview.phase - 1.0).max(0.0);
+                preview.last_pulse = None;
+            }
+        }
+        self.preview = Some(preview);
+    }
+}
+
+fn click_frames(rate: u32) -> u32 {
+    (CLICK_LENGTH_SECONDS * f64::from(rate)) as u32
+}
+
+fn mix_frame(target: &mut [f32; 2], click: [f32; 2]) {
+    for (target, sample) in target.iter_mut().zip(click) {
+        *target = (*target + sample).clamp(-1.0, 1.0);
+    }
+}
+
+pub(crate) fn loop_frames(engine: &Engine) -> Option<std::ops::Range<u64>> {
+    let transport = &engine.document().manifest()["transport"];
+    if transport["loopOn"].as_bool() != Some(true) {
+        return None;
+    }
+    let rate = f64::from(engine.sample_rate());
+    let start = (engine.seconds_at_beat(transport["loopStart"].as_f64()?) * rate).round() as u64;
+    let end = (engine.seconds_at_beat(transport["loopEnd"].as_f64()?) * rate).round() as u64;
+    (start < end).then_some(start..end)
+}
+
+pub(crate) fn render(
+    engine: &mut Engine,
+    main: &mut [[f32; 2]],
+    cue: Option<&mut [[f32; 2]]>,
+) -> Result<(), NotaResult> {
+    let mut runtime = std::mem::take(&mut engine.transport_runtime);
+    let result = runtime.render(engine, main, cue);
+    engine.transport_runtime = runtime;
+    result
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_set_count_in(handle: *mut NotaEngine, bars: i32) -> NotaResult {
+    if bars < 0 {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        engine.transport_runtime.count_bars = bars.min(8);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_play_count_in(handle: *mut NotaEngine) -> NotaResult {
+    change(handle, |engine| {
+        if engine.transport_runtime.count.is_some() {
+            return Ok(());
+        }
+        let count_bars = engine.transport_runtime.count_bars;
+        if count_bars == 0 || engine.playing() {
+            engine.set_playing(true);
+            return Ok(());
+        }
+        let meter = MeterMap::from_manifest(engine.document().manifest())
+            .map_err(|_| NotaResult::InvalidArg)?;
+        let marker = meter.at_beat(engine.position()).marker;
+        let runtime = &mut engine.transport_runtime;
+        runtime.playing_changed();
+        runtime.count = Some(CountIn {
+            marker,
+            position: 0.0,
+            beats: f64::from(count_bars) * f64::from(marker.numerator),
+            last_pulse: None,
+        });
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_count_in_beats(handle: *const NotaEngine) -> f64 {
+    access(handle, 0.0, 0.0, |engine| {
+        engine
+            .transport_runtime
+            .count
+            .as_ref()
+            .map_or(0.0, |count| (count.beats - count.position).max(0.0))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_set_metronome(
+    handle: *mut NotaEngine,
+    enabled: i32,
+) -> NotaResult {
+    change(handle, |engine| {
+        engine.transport_runtime.metronome = enabled != 0;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_set_click_destination(
+    handle: *mut NotaEngine,
+    dest: i32,
+) -> NotaResult {
+    if !(0..=2).contains(&dest) {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        engine.transport_runtime.destination = dest;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_click_destination(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| engine.transport_runtime.destination)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_set_click_volume(
+    handle: *mut NotaEngine,
+    gain: f32,
+) -> NotaResult {
+    if !gain.is_finite() {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        engine.transport_runtime.gain = gain.clamp(0.0, 2.0);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_set_click_preview(
+    handle: *mut NotaEngine,
+    bar: i32,
+) -> NotaResult {
+    if bar < -1 {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        let runtime = &mut engine.transport_runtime;
+        if let Ok(bar) = u32::try_from(bar) {
+            if runtime
+                .preview
+                .as_ref()
+                .is_none_or(|preview| preview.bar != bar)
+            {
+                runtime.preview = Some(Preview {
+                    bar,
+                    phase: 0.0,
+                    last_pulse: None,
+                });
+            }
+        } else {
+            runtime.preview = None;
+            runtime.voice = Voice::Silent;
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_click_preview_step(handle: *const NotaEngine) -> i32 {
+    access(handle, -1, -1, |engine| {
+        engine
+            .transport_runtime
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.last_pulse)
+            .map_or(-1, |step| step as i32)
+    })
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// If non-null, path must point to a readable NUL-terminated UTF-8 string.
+pub unsafe extern "C" fn nota_click_sound_prepare(path: *const c_char) -> *mut NotaClickSound {
+    guarded(ptr::null_mut(), || {
+        if path.is_null() {
+            return ptr::null_mut();
+        }
+        let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+            return ptr::null_mut();
+        };
+        let Ok(mut preview) = ndms_import::Preview::open(Path::new(path)) else {
+            return ptr::null_mut();
+        };
+        let metadata = preview.metadata();
+        let max_frames = 2 * usize::try_from(metadata.sample_rate).unwrap_or_default();
+        if !matches!(metadata.sample_rate, 1..=384_000)
+            || !matches!(metadata.channels, 1..=8)
+            || metadata
+                .frames
+                .is_some_and(|frames| frames > max_frames as u64)
+        {
+            return ptr::null_mut();
+        }
+        let Ok(frames) = preview.read_frames(0, max_frames + 1) else {
+            return ptr::null_mut();
+        };
+        if frames.is_empty() || frames.len() > max_frames {
+            return ptr::null_mut();
+        }
+        let Ok(id) =
+            NEXT_SOUND.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        else {
+            return ptr::null_mut();
+        };
+        let Ok(mut sounds) = SOUNDS.lock() else {
+            return ptr::null_mut();
+        };
+        sounds.insert(
+            id,
+            Arc::new(Audio {
+                frames,
+                sample_rate: metadata.sample_rate,
+            }),
+        );
+        ptr::without_provenance_mut(id)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_click_sound_destroy(sound: *mut NotaClickSound) {
+    guarded((), || {
+        if let Ok(mut sounds) = SOUNDS.lock() {
+            sounds.remove(&sound.addr());
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_set_click_sound(
+    handle: *mut NotaEngine,
+    strong: i32,
+    sound: *const NotaClickSound,
+) -> NotaResult {
+    if !matches!(strong, 0 | 1) {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        let sample = if sound.is_null() {
+            None
+        } else {
+            let sounds = SOUNDS.lock().map_err(|_| NotaResult::Unknown)?;
+            Some(
+                sounds
+                    .get(&sound.addr())
+                    .cloned()
+                    .ok_or(NotaResult::InvalidArg)?,
+            )
+        };
+        let runtime = &mut engine.transport_runtime;
+        if matches!(runtime.voice, Voice::Sample { strong: active, .. } if active == (strong == 1))
+        {
+            runtime.voice = Voice::Silent;
+        }
+        runtime.samples[strong as usize] = sample;
+        Ok(())
+    })
+}

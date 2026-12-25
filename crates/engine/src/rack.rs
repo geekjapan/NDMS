@@ -9,11 +9,17 @@ use ndms_racks::{InstrumentRack, MidiRack, RackKind, RackState};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
-use crate::{Frame, MIX_FRAMES, RenderError, instrument::push_bounded};
+use crate::{
+    Frame, MIX_FRAMES, RenderError,
+    custom::{CustomDevice, CustomPrograms},
+    instrument::push_bounded,
+    prepare::custom_device,
+};
 
 pub(crate) enum TrackInstrument {
     Leaf(Instrument),
     Rack(Box<InstrumentRack>, MeterMap),
+    Custom(Box<CustomDevice>),
 }
 
 impl TrackInstrument {
@@ -23,8 +29,28 @@ impl TrackInstrument {
         rate: u32,
         tempo: &TempoMap,
         location: &str,
+        custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
         let instrument = &track["instrument"];
+        if instrument["kind"].as_i64() == Some(20) {
+            if instrument["bypassed"].as_bool() == Some(true)
+                || instrument["ndmsCustomDisabled"].as_bool() == Some(true)
+            {
+                let mut silent = track.clone();
+                silent["instrument"] = serde_json::json!({"kind": -2});
+                return prepare_leaf(doc, &silent, rate, location);
+            }
+            return custom_device(
+                custom,
+                doc,
+                instrument,
+                ndms_custom::Kind::Instrument,
+                rate,
+                location,
+            )
+            .map(Self::Custom);
+        }
+
         let kind = match instrument["kind"].as_i64() {
             Some(3) => RackKind::Instrument,
             Some(4) => RackKind::Drum,
@@ -42,13 +68,18 @@ impl TrackInstrument {
         ))
     }
 
-    pub(crate) fn is_rack(&self) -> bool {
-        matches!(self, Self::Rack(..))
+    pub(crate) fn follows_tempo(&self) -> bool {
+        matches!(self, Self::Rack(..) | Self::Custom(_))
+    }
+
+    pub(crate) fn custom_faulted(&self) -> bool {
+        matches!(self, Self::Custom(custom) if custom.faulted())
     }
 
     pub(crate) fn latency_frames(&self) -> usize {
         match self {
             Self::Leaf(_) => 0,
+            Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack, _) => rack.latency_frames(),
         }
     }
@@ -56,6 +87,7 @@ impl TrackInstrument {
     pub(crate) fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
         match self {
             Self::Leaf(leaf) => Some(leaf.tail_frames()),
+            Self::Custom(custom) => Some(custom.tail_frames()),
             Self::Rack(rack, _) => {
                 let intrinsic = rack
                     .tail_frames()
@@ -68,6 +100,7 @@ impl TrackInstrument {
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Leaf(leaf) => leaf.reset(),
+            Self::Custom(custom) => custom.reset(),
             Self::Rack(rack, _) => rack.reset(),
         }
     }
@@ -85,6 +118,18 @@ impl TrackInstrument {
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, f64::from(rate) * 60.0 / bpm, true);
                 leaf.process(frames, events);
+            }
+            Self::Custom(custom) => {
+                let _ = custom.process_instrument(
+                    frames,
+                    events,
+                    ndms_custom::ProcessContext {
+                        start_frame: start,
+                        beat,
+                        bpm,
+                        playing: true,
+                    },
+                );
             }
             Self::Rack(rack, meter) => rack.process(
                 frames,
@@ -118,6 +163,7 @@ fn prepare_leaf(
 enum MidiStage {
     Leaf(MidiChain),
     Rack(Box<MidiRack>),
+    Custom(Box<CustomDevice>),
 }
 
 pub(crate) struct TrackMidi {
@@ -131,6 +177,7 @@ impl TrackMidi {
         rate: u32,
         tempo: &TempoMap,
         location: &str,
+        custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
         let devices = track["midiEffects"]
             .as_array()
@@ -145,7 +192,7 @@ impl TrackMidi {
         };
         if !devices
             .iter()
-            .any(|device| device["kind"].as_i64() == Some(6))
+            .any(|device| matches!(device["kind"].as_i64(), Some(6 | 7)))
         {
             let leaf = prepare_leaf(track)?;
             if matches!(&leaf, MidiStage::Leaf(chain) if chain.is_empty()) {
@@ -160,15 +207,28 @@ impl TrackMidi {
         let mut stages = Vec::new();
         let mut first = 0;
         for (index, device) in devices.iter().enumerate() {
-            if device["kind"].as_i64() != Some(6) {
-                continue;
-            }
+            let kind = match device["kind"].as_i64() {
+                Some(kind @ (6 | 7)) => kind,
+                _ => continue,
+            };
             if first < index {
                 leaf_track["midiEffects"] = Value::Array(devices[first..index].to_vec());
                 stages.push(prepare_leaf(&leaf_track)?);
             }
             let rack_location = format!("{location}, MIDI insert {}", index + 1);
             match device.get("bypassed") {
+                None | Some(Value::Null | Value::Bool(false)) if kind == 7 => {
+                    if device["ndmsCustomDisabled"].as_bool() != Some(true) {
+                        stages.push(MidiStage::Custom(custom_device(
+                            custom,
+                            doc,
+                            device,
+                            ndms_custom::Kind::Midi,
+                            rate,
+                            &rack_location,
+                        )?));
+                    }
+                }
                 None | Some(Value::Null | Value::Bool(false)) => {
                     let state = load(doc, device, RackKind::Midi, &rack_location)?;
                     let rack = MidiRack::prepare(&state, rate, tempo)
@@ -204,6 +264,7 @@ impl TrackMidi {
         for stage in &self.stages {
             let tail = match stage {
                 MidiStage::Leaf(chain) => chain.tail_frames(max_note_beats),
+                MidiStage::Custom(custom) => Some(custom.tail_frames()),
                 MidiStage::Rack(rack) => rack.tail_frames(max_note_beats),
             }?;
             sum = sum.checked_add(tail)?;
@@ -215,15 +276,22 @@ impl TrackMidi {
         for stage in &mut self.stages {
             match stage {
                 MidiStage::Leaf(chain) => chain.reset(),
+                MidiStage::Custom(custom) => custom.reset(),
                 MidiStage::Rack(rack) => rack.reset(),
             }
         }
     }
 
+    pub(crate) fn custom_faulted(&self) -> bool {
+        self.stages
+            .iter()
+            .any(|stage| matches!(stage, MidiStage::Custom(custom) if custom.faulted()))
+    }
+
     pub(crate) fn process(
         &mut self,
         timeline: &MidiTimeline,
-        start: u64,
+        (start, beat, bpm): (u64, f64, f64),
         frames: u32,
         input: &[MidiEvent],
         output: &mut Vec<MidiEvent>,
@@ -251,6 +319,20 @@ impl TrackMidi {
                     duration,
                     emit,
                 ),
+                MidiStage::Custom(custom) => {
+                    let _ = custom.process_midi(
+                        frames as usize,
+                        source,
+                        ndms_custom::ProcessContext {
+                            start_frame: start,
+                            beat,
+                            bpm,
+                            playing: true,
+                        },
+                        emit,
+                    );
+                    true
+                }
                 MidiStage::Rack(rack) => rack.process_limited_checked(
                     start,
                     frames,

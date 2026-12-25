@@ -48,6 +48,17 @@ pub fn pick_bundle(parent: Option<&Path>) -> Option<PathBuf> {
     picked.map(bundle_from_path)
 }
 
+#[cfg(target_os = "macos")]
+pub fn pick_plugin_binary(format: ndms_plugins::BinaryFormat) -> Option<PathBuf> {
+    let title = match format {
+        ndms_plugins::BinaryFormat::Vst2 => "Choose a VST2 plug-in",
+        ndms_plugins::BinaryFormat::Vst3 => "Choose a VST3 plug-in",
+    };
+    rfd::FileDialog::new()
+        .set_title(title)
+        .pick_file_or_folder()
+}
+
 pub fn bundle_from_path(path: PathBuf) -> PathBuf {
     if path.file_name().is_some_and(|name| name == "project.json") {
         let parent = path.parent().expect("a filename has a parent");

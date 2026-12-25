@@ -9,12 +9,15 @@ mod files;
 #[cfg(target_os = "macos")]
 mod mac_quit;
 #[cfg(target_os = "macos")]
+mod mcp_scripts;
+#[cfg(target_os = "macos")]
 mod midi_monitor;
 mod mixer;
 mod playback;
 mod record;
 #[cfg(target_os = "macos")]
 mod scripting;
+mod settings;
 mod song;
 mod studio;
 mod theme;
@@ -23,10 +26,10 @@ mod workspace_ui;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Context, Event, ImeEvent, Key, Modifiers, ViewportCommand};
+use eframe::egui::{self, Context, Event, ImeEvent, ViewportCommand};
 use ndms_export::{ExportError, ExportOptions};
 use ndms_history::{HistoryIndex, RecoveryInfo, RecoverySession, RecoveryStore};
-use ndms_mcp::{McpServer, Toolsets, TransportView};
+use ndms_mcp::{McpServer, Toolsets, TransportCommand, TransportView};
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, TrackId, TrackKind};
 
@@ -253,8 +256,11 @@ struct McpSettings {
     visible: bool,
     port: u16,
     toolsets: String,
+    allow_transport: bool,
     error: Option<String>,
     server: Option<McpServer>,
+    #[cfg(target_os = "macos")]
+    scripts: mcp_scripts::McpScripts,
 }
 
 impl Default for McpSettings {
@@ -263,13 +269,23 @@ impl Default for McpSettings {
             visible: false,
             port: 0,
             toolsets: "core".into(),
+            allow_transport: false,
             error: None,
             server: None,
+            #[cfg(target_os = "macos")]
+            scripts: mcp_scripts::McpScripts::default(),
         }
     }
 }
 
+#[cfg(target_os = "macos")]
+struct PendingBinarySelection {
+    request: devices_editor::BinarySelection,
+    result: std::sync::mpsc::Receiver<Result<ndms_plugins::StagedBinary, String>>,
+}
+
 struct Desktop {
+    settings: settings::Settings,
     workspace: Option<Workspace>,
     playback: Playback,
     devices: Devices,
@@ -295,6 +311,8 @@ struct Desktop {
     studio: studio::StudioState,
     recording: record::RecordingState,
     device_editor: devices_editor::DeviceEditor,
+    #[cfg(target_os = "macos")]
+    pending_binary: Option<PendingBinarySelection>,
     #[cfg(target_os = "macos")]
     scripts: scripting::ScriptPanel,
     #[cfg(target_os = "macos")]
@@ -322,12 +340,14 @@ impl Desktop {
             .unwrap_or_default();
         #[cfg(target_os = "macos")]
         let quit = mac_quit::QuitMenu::install(&creation.egui_ctx)?;
-        let app = Self::initialize(
+        let mut app = Self::initialize(
             &creation.egui_ctx,
             recent,
             path,
             state_root.or_else(|| eframe::storage_dir(APP_ID)),
         );
+        app.settings.current = settings::Preferences::load(creation.storage);
+        theme::apply(&creation.egui_ctx, app.settings.current.classic);
         #[cfg(target_os = "macos")]
         let app = Self {
             mac_quit: Some(quit),
@@ -344,6 +364,7 @@ impl Desktop {
     ) -> Self {
         theme::install(ctx);
         let mut app = Self {
+            settings: settings::Settings::default(),
             workspace: None,
             playback: Playback::default(),
             devices: Devices::default(),
@@ -369,6 +390,8 @@ impl Desktop {
             studio: studio::StudioState::default(),
             recording: record::RecordingState::with_recovery_root(state_root.as_deref()),
             device_editor: devices_editor::DeviceEditor::default(),
+            #[cfg(target_os = "macos")]
+            pending_binary: None,
             #[cfg(target_os = "macos")]
             scripts: scripting::ScriptPanel::default(),
             #[cfg(target_os = "macos")]
@@ -448,8 +471,14 @@ impl Desktop {
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.pending_binary = None;
+        }
         self.playback.replace_project();
         self.browser.cancel_or_reset();
+        #[cfg(target_os = "macos")]
+        self.withdraw_mcp_scripts();
         self.reset_connections();
         self.editor_visible = false;
         self.view = View::Arrangement;
@@ -564,8 +593,15 @@ impl Desktop {
                 self.browser.cancel_or_reset();
                 self.reset_connections();
                 #[cfg(target_os = "macos")]
-                self.scripts.reset();
+                {
+                    self.withdraw_mcp_scripts();
+                    self.scripts.reset();
+                }
                 self.mcp.server = None;
+                #[cfg(target_os = "macos")]
+                {
+                    self.pending_binary = None;
+                }
                 self.exit_approved = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -622,6 +658,8 @@ impl Desktop {
                 workspace.assets.refresh(workspace.session.document(), ctx);
                 workspace.refresh();
                 self.playback.update_graph(ctx, &workspace.session);
+                #[cfg(target_os = "macos")]
+                self.withdraw_mcp_scripts();
                 self.reset_connections();
                 self.remember(path);
                 self.clear_snapshot();
@@ -774,7 +812,8 @@ impl Desktop {
         match Toolsets::parse(&self.mcp.toolsets)
             .and_then(|toolsets| McpServer::start_with_toolsets(self.mcp.port, toolsets))
         {
-            Ok(server) => {
+            Ok(mut server) => {
+                server.enable_transport_commands(self.mcp.allow_transport);
                 self.mcp.error = None;
                 self.mcp.server = Some(server);
                 self.status("Local MCP server running");
@@ -785,23 +824,137 @@ impl Desktop {
     }
 
     fn tick_mcp(&mut self, ctx: &Context) {
+        let can_play = self.play_ready();
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
         };
-        if self.modal.is_none()
-            && !self.recording.capturing()
-            && self.after_export.is_none()
-            && server.poll_with_transport(
+        #[cfg(target_os = "macos")]
+        let published = self.scripts.mcp_publication();
+        #[cfg(target_os = "macos")]
+        if let Err(error) = self.mcp.scripts.sync(server, published, &workspace.session) {
+            self.scripts.clear_mcp_publication();
+            self.mcp.error = Some(error);
+        }
+        if self.modal.is_none() && !self.recording.capturing() && self.after_export.is_none() {
+            let end_beat = workspace.end_beat();
+            let tempo = &workspace.song.tempo;
+            let playback = &mut self.playback;
+            let before = workspace.session.stamp();
+            #[cfg(target_os = "macos")]
+            let scripts = &mut self.mcp.scripts;
+            server.poll_with_handlers(
                 &mut workspace.session,
                 TransportView {
-                    playing: self.playback.playing,
-                    position_beats: self.playback.beat,
+                    playing: playback.playing,
+                    position_beats: playback.beat,
                 },
-            )
-        {
-            self.revision_changed(ctx);
+                |session, command| {
+                    match command {
+                        TransportCommand::Play if playback.playing => {}
+                        TransportCommand::Play if !can_play => {
+                            return Err("The project is not ready to play.".into());
+                        }
+                        TransportCommand::Play => playback.play(ctx, session, tempo, end_beat)?,
+                        TransportCommand::Stop => playback.stop(),
+                        TransportCommand::Seek { beat } => playback.seek(beat, tempo),
+                    }
+                    Ok(TransportView {
+                        playing: playback.playing,
+                        position_beats: playback.beat,
+                    })
+                },
+                |session, invocation| {
+                    #[cfg(target_os = "macos")]
+                    scripts.submit(session, invocation, ctx);
+                    #[cfg(not(target_os = "macos"))]
+                    invocation.finish(Err("No user tool published.".into()), session.stamp());
+                },
+            );
+            #[cfg(target_os = "macos")]
+            scripts.finish(&mut workspace.session);
+            if workspace.session.stamp() != before {
+                self.revision_changed(ctx);
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            self.mcp.scripts.cancel_run();
         }
         ctx.request_repaint_after(Duration::from_millis(25));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn withdraw_mcp_scripts(&mut self) {
+        self.scripts.clear_mcp_publication();
+        if let Some(server) = &mut self.mcp.server
+            && let Err(error) = self.mcp.scripts.withdraw(server)
+        {
+            self.mcp.server = None;
+            self.mcp.error = Some(error);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tick_binary_selection(&mut self, ctx: &Context) {
+        if self.exit_approved {
+            return;
+        }
+        let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        if let Some(pending) = &self.pending_binary {
+            use std::sync::mpsc::TryRecvError;
+
+            let candidate = match pending.result.try_recv() {
+                Ok(candidate) => candidate,
+                Err(TryRecvError::Disconnected) => Err("Plug-in preparation stopped.".into()),
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(25));
+                    return;
+                }
+            };
+            self.device_editor
+                .set_binary_candidate(pending.request, candidate, session);
+            self.pending_binary = None;
+            ctx.request_repaint();
+            return;
+        }
+        if self.modal.is_some() || self.recording.capturing() {
+            return;
+        }
+        let Some(request) = self.device_editor.take_binary_selection_request() else {
+            return;
+        };
+        if session.is_none_or(|session| session.stamp() != request.stamp) {
+            self.device_editor.set_binary_candidate(
+                request,
+                Err("The project changed before a plug-in could be selected.".into()),
+                session,
+            );
+            return;
+        }
+        let Some(path) = files::pick_plugin_binary(request.format) else {
+            self.device_editor.set_binary_candidate(
+                request,
+                Err("Plug-in selection canceled.".into()),
+                session,
+            );
+            ctx.request_repaint();
+            return;
+        };
+        let (sender, result) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("ndms-plugin-selection".into())
+            .spawn(move || {
+                let result = ndms_plugins::StagedBinary::stage(request.format, &path)
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(result);
+                wake.request_repaint();
+            })
+        {
+            self.device_editor
+                .set_binary_candidate(request, Err(error.to_string()), session);
+        } else {
+            self.pending_binary = Some(PendingBinarySelection { request, result });
+        }
     }
 
     fn dispatch(&mut self, action: Action, ctx: &Context) {
@@ -879,6 +1032,8 @@ impl Desktop {
             }
             Action::StartMcp => self.start_mcp(ctx),
             Action::StopMcp => {
+                #[cfg(target_os = "macos")]
+                self.withdraw_mcp_scripts();
                 self.mcp.server = None;
                 self.mcp.error = None;
                 self.status("Local MCP server stopped");
@@ -898,8 +1053,12 @@ impl Desktop {
             Action::OpenClipEditor => self.editor_visible = true,
             Action::HostedApproval(approval) => {
                 if let Some(workspace) = &self.workspace {
+                    let plugin = approval.plugin_id;
                     match self.playback.approve_hosted(&workspace.session, approval) {
-                        Ok(()) => self.status("Apple Lowpass approved for this project session"),
+                        Ok(()) => {
+                            self.playback.update_graph(ctx, &workspace.session);
+                            self.status(format!("Plug-in approved for this session: {plugin}"));
+                        }
                         Err(error) => self.error("Could not approve plug-in playback", error),
                     }
                 }
@@ -1226,53 +1385,47 @@ impl Desktop {
         if self.modal.is_some() || self.ime_active || self.ime_input {
             return;
         }
+        if self.settings.is_open() {
+            self.settings.capture(ctx);
+            return;
+        }
+        use settings::Shortcut::*;
         let text_active = focused_text(ctx);
         let prior_actions = actions.len();
+        let shortcuts = &self.settings.current;
         ctx.input_mut(|input| {
-            for (modifiers, key, action) in [
-                (
-                    Modifiers::COMMAND,
-                    Key::N,
-                    Action::Transition(Transition::New),
-                ),
-                (Modifiers::COMMAND, Key::O, Action::OpenPicker),
-                (
-                    Modifiers::COMMAND,
-                    Key::S,
-                    Action::SaveAs { version: false },
-                ),
-                (Modifiers::COMMAND, Key::E, Action::Export),
-                (
-                    Modifiers::COMMAND,
-                    Key::Q,
-                    Action::Transition(Transition::Quit),
-                ),
+            for (id, action) in [
+                (New, Action::Transition(Transition::New)),
+                (Open, Action::OpenPicker),
+                (SaveAs, Action::SaveAs { version: false }),
+                (Export, Action::Export),
+                (Quit, Action::Transition(Transition::Quit)),
             ] {
-                if input.consume_key(modifiers, key) {
+                if shortcuts.consume(input, id) {
                     actions.push(action);
                 }
             }
             if text_active.is_some() {
                 return;
             }
-            for (modifiers, key, action) in [
-                (Modifiers::COMMAND | Modifiers::SHIFT, Key::Z, Action::Redo),
-                (Modifiers::COMMAND, Key::Z, Action::Undo),
-                (Modifiers::NONE, Key::F2, Action::Rename),
-                (Modifiers::NONE, Key::Home, Action::Seek(0.0)),
+            for (id, action) in [
+                (Redo, Action::Redo),
+                (Undo, Action::Undo),
+                (Rename, Action::Rename),
+                (Home, Action::Seek(0.0)),
             ] {
-                if input.consume_key(modifiers, key) {
+                if shortcuts.consume(input, id) {
                     actions.push(action);
                 }
             }
-            if self.workspace.is_some() && input.consume_key(Modifiers::NONE, Key::Space) {
-                actions.push(Action::PlayStop);
-            }
             if let Some(workspace) = &mut self.workspace {
-                if input.consume_key(Modifiers::NONE, Key::Minus) {
+                if shortcuts.consume(input, Play) {
+                    actions.push(Action::PlayStop);
+                }
+                if shortcuts.consume(input, ZoomOut) {
                     workspace.arrangement.zoom_at(0.8, 0.0);
                 }
-                if input.consume_key(Modifiers::NONE, Key::Equals) {
+                if shortcuts.consume(input, ZoomIn) {
                     workspace.arrangement.zoom_at(1.25, 0.0);
                 }
             }
@@ -1344,6 +1497,8 @@ impl eframe::App for Desktop {
             self.browser.stop_audition();
         }
         self.poll_panels(ctx);
+        #[cfg(target_os = "macos")]
+        self.tick_binary_selection(ctx);
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
@@ -1362,6 +1517,7 @@ impl eframe::App for Desktop {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "recent", &self.recent);
+        eframe::set_value(storage, "preferences", &self.settings.current);
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {
@@ -1455,6 +1611,64 @@ mod tests {
         app.dispatch(Action::StopMcp, &ctx);
         assert!(app.mcp.server.is_none());
         assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(150)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_mcp_transport_requires_opt_in_and_seeks_the_desktop_playhead()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpStream};
+
+        let fixture = tempfile::tempdir()?;
+        let source = project_at(fixture.path())?;
+        let ctx = Context::default();
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None);
+        let call = |app: &mut Desktop, name: &'static str, arguments: serde_json::Value| {
+            let endpoint: SocketAddr = app.mcp.server.as_ref().unwrap().local_addr();
+            let client = std::thread::spawn(move || {
+                let body = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                })
+                .to_string();
+                let mut connection =
+                    TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).unwrap();
+                connection
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                write!(connection, "POST /mcp HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                let mut response = String::new();
+                connection.read_to_string(&mut response).unwrap();
+                let (_, body) = response.split_once("\r\n\r\n").unwrap();
+                serde_json::from_str::<serde_json::Value>(body).unwrap()
+            });
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !client.is_finished() && Instant::now() < deadline {
+                app.tick_mcp(&ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            client.join().unwrap()
+        };
+
+        app.dispatch(Action::StartMcp, &ctx);
+        let denied = call(&mut app, "seek", serde_json::json!({"beat": 7.5}));
+        assert_ne!(denied["result"]["isError"], false);
+        assert_eq!(app.playback.beat, 0.0);
+        app.dispatch(Action::StopMcp, &ctx);
+        app.mcp.allow_transport = true;
+        app.dispatch(Action::StartMcp, &ctx);
+        let seek = call(&mut app, "seek", serde_json::json!({"beat": 7.5}));
+        assert_eq!(seek["result"]["isError"], false);
+        assert_eq!(app.playback.beat, 7.5);
+        assert!(!app.playback.playing);
+        let stop = call(&mut app, "stop", serde_json::json!({}));
+        assert_eq!(stop["result"]["isError"], false);
+        assert_eq!(app.playback.beat, 0.0);
+        let play = call(&mut app, "play", serde_json::json!({}));
+        assert_eq!(play["result"]["isError"], true);
+        assert!(!app.playback.playing);
+        assert!(!app.dirty());
         Ok(())
     }
 

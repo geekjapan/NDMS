@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_session::{ClipKind, Command, ProjectSession, RecordInput, Stamp, TrackId};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{MAX_EDITS, clip_at, items, number, session_error, track_at};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControllerPoint {
+    beat: f64,
+    value: f64,
+}
+
+fn controller_id(name: &str) -> Result<u16, String> {
+    let name = name.trim().to_ascii_lowercase().replace(' ', "_");
+    let number = name
+        .strip_prefix("cc")
+        .unwrap_or(&name)
+        .trim_start_matches('_');
+    let id = match number {
+        "sustain" | "sustain_pedal" | "pedal" => 64,
+        "mod" | "mod_wheel" | "modwheel" | "modulation" => 1,
+        "pitch_wheel" | "pitchwheel" | "pitch_bend" | "bend" | "wheel" => 128,
+        "channel_pressure" | "pressure" | "aftertouch" => 129,
+        "breath" => 2,
+        "expression" => 11,
+        _ => number.parse().map_err(|_| "Unknown MIDI controller")?,
+    };
+    if matches!(id, 6 | 38 | 96..=101 | 120..=127 | 130..) {
+        return Err("Unknown or reserved MIDI controller".into());
+    }
+    Ok(id)
+}
+
+fn controller_name(id: u64) -> String {
+    match id {
+        1 => "Mod wheel".into(),
+        2 => "Breath".into(),
+        11 => "Expression".into(),
+        64 => "Sustain".into(),
+        128 => "Pitch wheel".into(),
+        129 => "Channel pressure".into(),
+        _ => format!("CC {id}"),
+    }
+}
+
+fn controller_curves(clip: &Value) -> impl Iterator<Item = &Value> {
+    items(&clip["controllers"])
+        .iter()
+        .filter(|curve| curve["channel"].as_u64().unwrap_or(1) == 1)
+}
+
+fn hardware_pick(node: &Value) -> (u16, u8) {
+    let legacy = match node["inputChannels"].as_u64() {
+        Some(1) => (1, 1),
+        Some(2) => (2, 1),
+        _ => (1, 2),
+    };
+    let first = node["inputFirst"]
+        .as_u64()
+        .and_then(|first| u16::try_from(first).ok())
+        .unwrap_or(legacy.0);
+    let width = node["inputWidth"]
+        .as_u64()
+        .and_then(|width| u8::try_from(width).ok())
+        .unwrap_or(legacy.1);
+    (first, width)
+}
+
+pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
+    if name == "list_sections" {
+        let mut sections = items(&session.document().manifest()["sections"])
+            .iter()
+            .collect::<Vec<_>>();
+        sections.sort_by(|a, b| number(&a["start"], 0.).total_cmp(&number(&b["start"], 0.)));
+        return Ok(json!(sections.into_iter().enumerate().map(|(index, section)| {
+            let custom = section["name"].as_str().filter(|name| !name.trim().is_empty());
+            let name = custom.map(str::to_owned).unwrap_or_else(|| format!("Section {}", index + 1));
+            json!({"startBeat":section["start"],"lengthBeats":section["length"],"name":name,"automatic":custom.is_none()})
+        }).collect::<Vec<_>>()));
+    }
+    let (_, node) = track_at(session, args)?;
+    match name {
+        "get_piano_fold" => Ok(json!(node["pianoFold"] == true)),
+        "get_group_link" => Ok(json!(node["type"] == 3 && node["editLink"] == true)),
+        "get_track_monitor" => Ok(json!(node["monitor"] == true)),
+        "get_input_channels" => Ok(json!(match hardware_pick(node) {
+            (1, 2) => 0,
+            (1, 1) => 1,
+            (2, 1) => 2,
+            _ => -1,
+        })),
+        "get_record_input" => {
+            let source = node["recordInput"].as_i64().unwrap_or(0);
+            Ok(match source {
+                -1 | 0 => json!(source),
+                2.. => usize::try_from(source - 2)
+                    .ok()
+                    .and_then(|index| session.track_id(index))
+                    .map(|track| json!(track))
+                    .ok_or("Unknown recording source")?,
+                _ => return Err("Invalid recording source".into()),
+            })
+        }
+        "get_session_notes" => {
+            let scene = super::index(args, "scene")?;
+            let slot = items(&node["sessionSlots"])
+                .iter()
+                .find(|slot| slot["scene"] == scene);
+            Ok(json!(slot.map_or(&[][..], |slot| items(&slot["notes"])).iter().map(|note| json!({
+                "pitch":note["pitch"],"start":note["start"],"length":note["length"],
+                "velocity":note["velocity"],"articulation":note["articulation"].as_u64().unwrap_or(0)
+            })).collect::<Vec<_>>()))
+        }
+        "get_clip_controllers" => {
+            let (kind, _, clip) = clip_at(node, args)?;
+            if kind != ClipKind::Midi {
+                return Err("Clip does not contain MIDI controllers".into());
+            }
+            let curves = controller_curves(clip)
+                .map(|curve| {
+                    let id = curve["ctl"].as_u64().ok_or("Invalid MIDI controller")?;
+                    let beats = items(&curve["beats"]);
+                    let values = items(&curve["values"]);
+                    if beats.len() != values.len() {
+                        return Err("MIDI controller arrays have different lengths");
+                    }
+                    let points = beats
+                        .iter()
+                        .zip(values)
+                        .map(|(beat, value)| json!({"beat":beat,"value":value}))
+                        .collect::<Vec<_>>();
+                    Ok(json!({"ctl":id,"name":controller_name(id),"points":points}))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!(curves))
+        }
+        _ => Err("Unsupported arrangement query".into()),
+    }
+}
+
+pub(super) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    if name == "ungroup" {
+        let group: TrackId =
+            serde_json::from_value(args["groupId"].clone()).map_err(|_| "Invalid group id")?;
+        let group_index = session.track_index(group).ok_or("Unknown group id")?;
+        let tracks = items(&session.document().manifest()["tracks"]);
+        let node = &tracks[group_index];
+        if node["type"] != 3 {
+            return Err("The selected track is not a group".into());
+        }
+        let parent = node["groupId"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| session.track_id(index));
+        let mut commands = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| track["groupId"] == group_index)
+            .filter_map(|(index, _)| session.track_id(index))
+            .map(|track| Command::SetTrackGroup {
+                track,
+                group: parent,
+            })
+            .collect::<Vec<_>>();
+        commands.push(Command::DeleteTrack { track: group });
+        session.apply(stamp, &commands).map_err(session_error)?;
+        return Ok(Value::Null);
+    }
+    let (track, node) = track_at(session, args)?;
+    let commands = if name == "set_clip_controller" {
+        let (kind, index, node) = clip_at(node, args)?;
+        if kind != ClipKind::Midi {
+            return Err("Clip does not contain MIDI controllers".into());
+        }
+        let clip = session
+            .clip_id(track, kind, index)
+            .ok_or("Unknown MIDI clip")?;
+        let controller = controller_id(args["ctl"].as_str().unwrap_or_default())?;
+        let mut points: Vec<ControllerPoint> = serde_json::from_value(args["points"].clone())
+            .map_err(|_| "Controller points need beat and value numbers")?;
+        points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        if points.windows(2).any(|pair| pair[0].beat == pair[1].beat) {
+            return Err("Controller point beats must be unique".into());
+        }
+        let previous = controller_curves(node)
+            .find(|curve| curve["ctl"] == controller)
+            .map_or(&[][..], |curve| items(&curve["beats"]));
+        if previous.len() > MAX_EDITS {
+            return Err("Existing curve exceeds the MCP edit limit".into());
+        }
+        let mut commands = Vec::with_capacity(previous.len() + points.len());
+        for beat in previous {
+            commands.push(Command::SetControllerPoint {
+                clip,
+                controller,
+                beat: beat.as_f64().ok_or("Invalid existing controller beat")?,
+                value: None,
+            });
+        }
+        commands.extend(points.into_iter().map(|point| Command::SetControllerPoint {
+            clip,
+            controller,
+            beat: point.beat,
+            value: Some(point.value),
+        }));
+        commands
+    } else {
+        let (first, width) = hardware_pick(node);
+        let input = match name {
+            "set_record_input" => match args["source"].as_i64() {
+                Some(-1) => RecordInput::Master,
+                Some(0) => RecordInput::Hardware { first, width },
+                _ => RecordInput::Track {
+                    track: serde_json::from_value(args["source"].clone())
+                        .map_err(|_| "Invalid recording source")?,
+                },
+            },
+            "set_input_channels" | "set_track_input" => {
+                if node["recordInput"].as_i64().unwrap_or(0) != 0 {
+                    return Err(
+                        "Select hardware recording input before editing its channel pair".into(),
+                    );
+                }
+                let (first, width) = if name == "set_input_channels" {
+                    match args["channels"].as_u64() {
+                        Some(0) => (1, 2),
+                        Some(1) => (1, 1),
+                        Some(2) => (2, 1),
+                        _ => return Err("Channel option must be 0, 1 or 2".into()),
+                    }
+                } else {
+                    let first = args["first"]
+                        .as_u64()
+                        .and_then(|first| u16::try_from(first).ok())
+                        .ok_or("Invalid input channel")?;
+                    let width = args["width"]
+                        .as_u64()
+                        .and_then(|width| u8::try_from(width).ok())
+                        .ok_or("Invalid input width")?;
+                    if first == 0
+                        || !matches!(width, 1 | 2)
+                        || u32::from(first) + u32::from(width) > 65
+                    {
+                        return Err(
+                            "Input must select one channel or a stereo pair within channels 1–64"
+                                .into(),
+                        );
+                    }
+                    if width == 2 && first % 2 == 0 {
+                        return Err("Stereo input must start on an odd-numbered channel".into());
+                    }
+                    (first, width)
+                };
+                RecordInput::Hardware { first, width }
+            }
+            _ => return Err("Unsupported arrangement edit".into()),
+        };
+        vec![Command::SetTrackRecordInput { track, input }]
+    };
+    session.apply(stamp, &commands).map_err(session_error)?;
+    Ok(Value::Null)
+}

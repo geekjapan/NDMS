@@ -2924,6 +2924,7 @@ name = "ndms-engine"
 version = "0.1.0"
 dependencies = [
  "ndms-clip",
+ "ndms-custom",
  "ndms-effects",
  "ndms-instruments",
  "ndms-media",
@@ -2958,6 +2959,32 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ndms-ffi"
+version = "0.1.0"
+dependencies = [
+ "ndms-analysis",
+ "ndms-custom",
+ "ndms-effects",
+ "ndms-engine",
+ "ndms-export",
+ "ndms-import",
+ "ndms-instruments",
+ "ndms-io",
+ "ndms-media",
+ "ndms-midi",
+ "ndms-midi-effects",
+ "ndms-plugins",
+ "ndms-project",
+ "ndms-racks",
+ "ndms-realtime",
+ "ndms-transport",
+ "roxmltree",
+ "rtrb",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3114,8 +3141,11 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rtrb",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.24",
 ]
 
@@ -3491,6 +3521,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
 dependencies = [
+ "block2 0.6.2",
  "dispatch2",
  "objc2 0.6.5",
  "objc2-core-audio-types",
@@ -4223,6 +4254,15 @@ dependencies = [
  "serde",
  "serde_derive",
  "unicode-ident",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

@@ -355,16 +355,104 @@ fn rack_parameters(child: &Child, address: RackRef) -> Result<Vec<Value>, String
     })
 }
 
-fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
+fn rack_id(session: &ProjectSession, args: &Value) -> Result<DeviceId, String> {
     let (track, _) = track_at(session, args)?;
-    let (kind, slot) = match name {
-        "get_effect_rack" => (DeviceKind::Audio, index(args, "deviceIndex")?),
-        "get_midi_rack" => (DeviceKind::Midi, index(args, "midiIndex")?),
-        _ => (DeviceKind::Instrument, 0),
+    let (kind, slot) = if args.get("deviceIndex").is_some() {
+        (DeviceKind::Audio, index(args, "deviceIndex")?)
+    } else if args.get("midiIndex").is_some() {
+        (DeviceKind::Midi, index(args, "midiIndex")?)
+    } else {
+        (DeviceKind::Instrument, 0)
     };
-    let rack_id = session
+    session
         .device_id(track, kind, slot)
-        .ok_or("Unknown rack device")?;
+        .ok_or_else(|| "Unknown rack device".into())
+}
+
+fn curve_name(curve: i32) -> &'static str {
+    usize::try_from(curve)
+        .ok()
+        .and_then(|curve| ["lin", "exp", "log", "s"].get(curve))
+        .copied()
+        .unwrap_or("lin")
+}
+
+fn rack_controls(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
+    let rack = session
+        .rack_state(rack_id(session, args)?)
+        .map_err(session_error)?;
+    if name.starts_with("list_") {
+        let midi = name == "list_midi_rack_mappings";
+        return Ok(json!(rack.mappings.iter().enumerate().map(|(index, item)| {
+            let mut dto = json!({"index":index,"macro":item.macro_index,"chain":item.chain,"curve":curve_name(item.curve)});
+            let fields = if midi { ["device","param","min","max"] } else { ["deviceIndex","paramIndex","rangeMin","rangeMax"] };
+            for (key, value) in fields.into_iter().zip([json!(item.device),json!(item.parameter),json!(item.min),json!(item.max)]) {
+                dto[key] = value;
+            }
+            dto
+        }).collect::<Vec<_>>()));
+    }
+    Ok(json!(
+        rack.macro_values
+            .iter()
+            .zip(&rack.macro_names)
+            .enumerate()
+            .map(|(index, (value, name))| {
+                let mut mappings = rack
+                    .mappings
+                    .iter()
+                    .filter(|item| item.macro_index == index as i32);
+                let first = mappings.next().map(|item| curve_name(item.curve));
+                let mut targets = usize::from(first.is_some());
+                let mut curve = first.unwrap_or("none");
+                for mapping in mappings {
+                    targets += 1;
+                    if curve_name(mapping.curve) != curve {
+                        curve = "mixed";
+                    }
+                }
+                json!({"index":index,"name":name,"value":value,"curve":curve,"targets":targets})
+            })
+            .collect::<Vec<_>>()
+    ))
+}
+
+fn rack_edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let rack = rack_id(session, args)?;
+    let chain = index(args, "chain")?;
+    let (command, result) = if name.starts_with("duplicate_") {
+        let next = chain.checked_add(1).ok_or("Invalid chain index")?;
+        (
+            Command::DuplicateRackChain {
+                rack,
+                chain,
+                index: next,
+            },
+            json!(next),
+        )
+    } else {
+        (
+            Command::MoveRackChild {
+                rack,
+                chain,
+                kind: DeviceKind::Midi,
+                slot: index(args, "from")?,
+                index: index(args, "to")?,
+            },
+            json!(true),
+        )
+    };
+    session.apply(stamp, &[command]).map_err(session_error)?;
+    Ok(result)
+}
+
+fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
+    let rack_id = rack_id(session, args)?;
     let top = session.rack_state(rack_id).map_err(session_error)?;
     let rack = match (name, args["nestedChain"].as_i64()) {
         ("get_rack", Some(nested)) if nested >= 0 => {
@@ -396,7 +484,8 @@ fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Va
             })).collect::<Vec<_>>()
         })).collect::<Vec<_>>();
         return Ok(
-            json!({"mode":mode,"selector":rack.selector,"merge":rack.merge,"thru":rack.thru,"chains":chains}),
+            json!({"mode":if rack.mode == 2 { "select" } else { "parallel" },
+            "selector":(rack.selector * 127.0).round_ties_even() as i32,"merge":rack.merge,"thru":rack.thru,"chains":chains}),
         );
     }
     let chains = rack.chains.iter().enumerate().map(|(index, chain)| {
@@ -431,6 +520,26 @@ pub(super) fn query(
             .collect::<Vec<_>>()
     };
     match name {
+        "get_effect_rack_macros"
+        | "get_midi_rack_macros"
+        | "get_macros"
+        | "list_effect_rack_mappings"
+        | "list_midi_rack_mappings"
+        | "list_macro_mappings" => rack_controls(name, args, session),
+        "list_rack_chain_midi_fx" => {
+            let rack = session
+                .rack_state(rack_id(session, args)?)
+                .map_err(session_error)?;
+            let chain = rack
+                .chains
+                .get(index(args, "chain")?)
+                .ok_or("Unknown rack chain")?;
+            Ok(json!(chain.midi.iter().enumerate().map(|(index, child)| json!({
+                "index":index,"kind":child.kind,"name":name_for(DeviceKind::Midi,child.kind).unwrap_or_default(),
+                "bypassed":child.bypassed
+            })).collect::<Vec<_>>()))
+        }
+        "get_device_sidechain" => sidechain_read(args, session),
         "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session),
         "list_device_kinds" => Ok(json!(
             definitions(&AUDIO_NAMES)
@@ -545,6 +654,19 @@ pub(super) fn edit(
     stamp: Stamp,
     transport: crate::TransportView,
 ) -> Result<Value, String> {
+    if matches!(
+        name,
+        "duplicate_effect_rack_chain"
+            | "duplicate_midi_rack_chain"
+            | "duplicate_rack_chain"
+            | "move_midi_rack_chain_device"
+            | "move_rack_chain_midi_fx"
+    ) {
+        return rack_edit(name, args, session, stamp);
+    }
+    if name == "set_device_sidechain" {
+        return sidechain_edit(args, session, stamp);
+    }
     if name == "set_device_params" {
         if !args["values"].is_null() || !args["part"].is_null() || !args["partIndex"].is_null() {
             return Err("This device interface requires raw parameter edits".into());
@@ -716,4 +838,103 @@ pub(super) fn edit(
     };
     session.apply(stamp, &commands).map_err(session_error)?;
     Ok(result)
+}
+
+fn sidechain_read(args: &Value, session: &ProjectSession) -> Result<Value, String> {
+    let (_, track) = track_at(session, args)?;
+    let device = items(&track["devices"])
+        .get(index(args, "deviceIndex")?)
+        .ok_or("Unknown audio effect")?;
+    let kind = device["builtinKind"]
+        .as_u64()
+        .and_then(|kind| u32::try_from(kind).ok());
+    let accepts = kind
+        .and_then(ndms_effects::builtin_accepts_sidechain)
+        .unwrap_or(false);
+    if !device["pluginId"].is_null() {
+        return Err("Hosted plug-in sidechain capabilities require the host".into());
+    }
+    let index = device["sidechainSource"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok());
+    let source = index.and_then(|index| session.track_id(index));
+    let part = device["sidechainPart"].as_i64().unwrap_or(-1);
+    let tracks = &session.document().manifest()["tracks"];
+    let source_name = index
+        .and_then(|index| tracks[index]["name"].as_str())
+        .unwrap_or("none");
+    let source_name = match (source, part) {
+        (Some(_), -2) => format!("{source_name} · missing"),
+        (Some(source), part @ 0..) => {
+            let rack = session
+                .device_id(source, DeviceKind::Instrument, 0)
+                .and_then(|rack| session.rack_state(rack).ok());
+            let rack_name = rack
+                .as_ref()
+                .and_then(|rack| {
+                    usize::try_from(part)
+                        .ok()
+                        .and_then(|part| rack.chains.get(part))
+                })
+                .map(|chain| chain.name.as_str())
+                .filter(|name| !name.is_empty());
+            rack_name.map_or_else(
+                || source_name.to_owned(),
+                |name| format!("{source_name} · {name}"),
+            )
+        }
+        _ => source_name.to_owned(),
+    };
+    Ok(
+        json!({"accepts":accepts,"sourceTrackId":source.map_or(json!(-1), |id| json!(id)),
+            "sourcePart":part,"sourceName":source_name,"tapPre":device["sidechainTapPre"] == true,
+            "gainDb":device["sidechainGain"].as_f64().unwrap_or(0.),"mix":device["sidechainMix"].as_f64().unwrap_or(1.)
+        }),
+    )
+}
+
+fn sidechain_edit(
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    if !args["tapPre"].is_null()
+        || !args["gainDb"].is_null()
+        || (!args["sourcePart"].is_null() && args["sourcePart"] != -1)
+    {
+        return Err("This tool can change the whole-track source only".into());
+    }
+    let (track, node) = track_at(session, args)?;
+    let index = index(args, "deviceIndex")?;
+    let device = session
+        .device_id(track, DeviceKind::Audio, index)
+        .ok_or("Unknown audio effect")?;
+    let node = &node["devices"][index];
+    if !node["pluginId"].is_null() {
+        return Err("Hosted plug-in sidechain control requires the host".into());
+    }
+    let source = if args["sourceTrackId"] == -1 {
+        None
+    } else {
+        Some(
+            serde_json::from_value(args["sourceTrackId"].clone())
+                .map_err(|_| "Invalid source track id")?,
+        )
+    };
+    let mut edits = Vec::new();
+    if node["sidechainPart"]
+        .as_i64()
+        .is_some_and(|part| part != -1)
+        && source
+            .and_then(|source| session.track_index(source))
+            .is_some_and(|index| node["sidechainSource"] == index)
+    {
+        edits.push(Command::SetDeviceSidechain {
+            device,
+            source: None,
+        });
+    }
+    edits.push(Command::SetDeviceSidechain { device, source });
+    session.apply(stamp, &edits).map_err(session_error)?;
+    Ok(Value::Null)
 }

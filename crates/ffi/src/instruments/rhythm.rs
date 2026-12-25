@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::{
+    cell::RefCell,
+    ffi::{CString, c_char},
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use ndms_effects::{Effect, ParameterInfo, builtin_parameters};
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+
+use super::{INVALID, instrument_at, put_state, state, text};
+use crate::{NotaEngine, NotaResult, access};
+
+const VOICES: usize = 8;
+const CHAIN_LIMIT: usize = 8;
+const STEP_BYTES: usize = 4 * VOICES * 16 * 3;
+const MACRO: usize = 85;
+const BANK: usize = 93;
+const COUNT: usize = 95;
+
+const NAMES: [&str; 31] = [
+    "Nota EQ-8",
+    "Nota Compressor",
+    "Nota Reverb",
+    "Nota Delay",
+    "Nota Utility",
+    "Effect Rack",
+    "Nota Valve",
+    "Nota Auto Filter",
+    "Nota Vintage",
+    "Nota Orbit",
+    "Nota Auto Shift",
+    "Nota Beat Repeat",
+    "Nota Crush",
+    "Nota Dynamic EQ-8",
+    "Nota Ceiling",
+    "Nota Strata",
+    "Nota EQ-3",
+    "Nota Forge",
+    "Nota Level",
+    "Nota Shutter",
+    "Nota Chamber",
+    "Nota Prism",
+    "Nota Lens",
+    "Nota Flanger",
+    "Nota Phaser",
+    "Nota Chorus",
+    "Nota Vocoder",
+    "Nota Color",
+    "Custom",
+    "Nota Fusion",
+    "Nota Shifter",
+];
+
+struct Device {
+    id: u64,
+    kind: u32,
+    bypassed: bool,
+    values: Vec<f32>,
+}
+
+impl Device {
+    fn metadata(&self) -> &[ParameterInfo] {
+        builtin_parameters(self.kind).unwrap_or_default()
+    }
+
+    fn parameter(&self, index: i32) -> Option<(&ParameterInfo, f32)> {
+        let index = usize::try_from(index).ok()?;
+        let parameter = self.metadata().get(index)?;
+        let value = self
+            .values
+            .get(index)
+            .copied()
+            .filter(|value| value.is_finite())
+            .unwrap_or(parameter.default);
+        Some((parameter, value))
+    }
+
+    fn set(&mut self, index: i32, value: f32) -> Result<(), NotaResult> {
+        let parameter = *self.parameter(index).ok_or(INVALID)?.0;
+        let index = index as usize;
+        let mut values = std::mem::take(&mut self.values);
+        for default in self.metadata().iter().take(index + 1).skip(values.len()) {
+            values.push(default.default);
+        }
+        values[index] = value.clamp(parameter.minimum, parameter.maximum);
+        self.values = values;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mapping {
+    mac: i32,
+    voice: i32,
+    device: i32,
+    parameter: i32,
+    low: f32,
+    high: f32,
+    curve: i32,
+}
+
+struct RhythmState {
+    params: Vec<f32>,
+    pattern: Vec<u8>,
+    sources: [u8; VOICES],
+    devices: [Vec<Device>; VOICES],
+    kit: String,
+    names: [String; 8],
+    mappings: Vec<Mapping>,
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], NotaResult> {
+        let (head, tail) = self.0.split_at_checked(len).ok_or(INVALID)?;
+        self.0 = tail;
+        Ok(head)
+    }
+    fn byte(&mut self) -> Result<u8, NotaResult> {
+        Ok(self.bytes(1)?[0])
+    }
+    fn word(&mut self) -> Result<u32, NotaResult> {
+        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn string(&mut self, limit: usize) -> Result<String, NotaResult> {
+        let len = self.word()? as usize;
+        if len > limit {
+            return Err(INVALID);
+        }
+        std::str::from_utf8(self.bytes(len)?)
+            .map(str::to_owned)
+            .map_err(|_| INVALID)
+    }
+}
+
+impl RhythmState {
+    fn read(doc: &ProjectDocument, track: usize, id: i32) -> Result<Self, NotaResult> {
+        let instrument = instrument_at(doc, track, 12)?;
+        let bytes = state(doc, instrument)?;
+        let mut result = Self {
+            params: ndms_instruments::REGISTRATIONS
+                .iter()
+                .find(|r| r.kind == 12)
+                .ok_or(INVALID)?
+                .parameters
+                .iter()
+                .map(|p| p.default)
+                .collect(),
+            pattern: vec![0; 4 + STEP_BYTES],
+            sources: [0; VOICES],
+            devices: Default::default(),
+            kit: String::new(),
+            names: Default::default(),
+            mappings: Vec::new(),
+        };
+        if bytes.is_empty() {
+            for step in (0..16).step_by(4) {
+                result.pattern[4 + step * 3..][..3].copy_from_slice(&[1, 200, 0]);
+                result.pattern[4 + (4 * 16 + step + 2) * 3..][..3].copy_from_slice(&[1, 150, 0]);
+            }
+            return Ok(result);
+        }
+        let mut input = Reader(&bytes);
+        let count = match input.bytes(4)? {
+            b"RTH1" => 60,
+            b"RTH2" => MACRO,
+            b"RTH3" => BANK,
+            b"RTH4" => COUNT,
+            _ => return Err(INVALID),
+        };
+        for value in &mut result.params[..count] {
+            let stored = f32::from_bits(input.word()?);
+            if stored.is_finite() {
+                *value = stored.clamp(0.0, 1.0);
+            }
+        }
+        result.pattern.copy_from_slice(input.bytes(4 + STEP_BYTES)?);
+        if count < COUNT {
+            result.params[BANK] = f32::from(result.pattern[0].min(3)) / 3.0;
+        }
+        for source in &mut result.sources {
+            if input.0.is_empty() || input.0.starts_with(b"RFX1") || input.0.starts_with(b"RMC1") {
+                break;
+            }
+            *source = input.byte()?;
+        }
+        let identities = instrument["rhythmDeviceIds"].as_array();
+        if input.0.starts_with(b"RFX1") {
+            input.bytes(4)?;
+            for (voice, chain) in result.devices.iter_mut().enumerate() {
+                let count = input.byte()? as usize;
+                if count > CHAIN_LIMIT {
+                    return Err(INVALID);
+                }
+                for device in 0..count {
+                    let kind = input.word()?;
+                    let bypassed = input.byte()? != 0;
+                    let len = input.word()? as usize;
+                    if len > 4096 {
+                        return Err(INVALID);
+                    }
+                    let mut values = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        values.push(f32::from_bits(input.word()?));
+                    }
+                    let line = identities
+                        .and_then(|ids| ids.get(voice))
+                        .and_then(|chain| chain[device].as_u64())
+                        .filter(|id| *id != 0)
+                        .unwrap_or(
+                            ((id as u32 as u64) << 16) | (voice * CHAIN_LIMIT + device + 1) as u64,
+                        );
+                    chain.push(Device {
+                        id: line,
+                        kind,
+                        bypassed,
+                        values,
+                    });
+                }
+            }
+            result.kit = input.string(64)?;
+        }
+        if input.0.starts_with(b"RMC1") {
+            input.bytes(4)?;
+            let count = input.word()? as usize;
+            if count > 4096 {
+                return Err(INVALID);
+            }
+            for _ in 0..count {
+                result.mappings.push(Mapping {
+                    mac: input.word()? as i32,
+                    voice: input.word()? as i32,
+                    device: input.word()? as i32,
+                    parameter: input.word()? as i32,
+                    low: f32::from_bits(input.word()?),
+                    high: f32::from_bits(input.word()?),
+                    curve: input.word()? as i32,
+                });
+            }
+            for name in &mut result.names {
+                *name = input.string(32)?;
+            }
+        }
+        if !input.0.is_empty() {
+            return Err(INVALID);
+        }
+        Ok(result)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = b"RTH4".to_vec();
+        bytes.extend(self.params.iter().flat_map(|value| value.to_le_bytes()));
+        bytes.extend(&self.pattern);
+        bytes.extend(self.sources);
+        bytes.extend(b"RFX1");
+        for chain in &self.devices {
+            bytes.push(chain.len() as u8);
+            for device in chain {
+                bytes.extend(device.kind.to_le_bytes());
+                bytes.push(u8::from(device.bypassed));
+                bytes.extend((device.values.len() as u32).to_le_bytes());
+                bytes.extend(device.values.iter().flat_map(|value| value.to_le_bytes()));
+            }
+        }
+        push_text(&mut bytes, &self.kit);
+        bytes.extend(b"RMC1");
+        bytes.extend((self.mappings.len() as u32).to_le_bytes());
+        for map in &self.mappings {
+            for value in [
+                map.mac as u32,
+                map.voice as u32,
+                map.device as u32,
+                map.parameter as u32,
+                map.low.to_bits(),
+                map.high.to_bits(),
+                map.curve as u32,
+            ] {
+                bytes.extend(value.to_le_bytes());
+            }
+        }
+        for name in &self.names {
+            push_text(&mut bytes, name);
+        }
+        bytes
+    }
+}
+
+fn push_text(bytes: &mut Vec<u8>, text: &str) {
+    bytes.extend((text.len() as u32).to_le_bytes());
+    bytes.extend(text.as_bytes());
+}
+
+fn bounded(text: &str, bytes: usize) -> String {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1_u64 << 63);
+
+thread_local! {
+    static RETURN_STRING: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn keep_text(text: &str) -> *const c_char {
+    RETURN_STRING.with(|buffer| {
+        let text = text.split('\0').next().unwrap_or_default();
+        *buffer.borrow_mut() = CString::new(text).unwrap_or_default();
+        buffer.borrow().as_ptr()
+    })
+}
+
+fn inspect<T: Copy>(
+    handle: *const NotaEngine,
+    id: i32,
+    fallback: T,
+    read: impl FnOnce(&RhythmState) -> T,
+) -> T {
+    access(handle, fallback, fallback, |engine| {
+        let Some(index) = engine.track_index(id) else {
+            return fallback;
+        };
+        RhythmState::read(engine.document(), index, id)
+            .as_ref()
+            .map_or(fallback, read)
+    })
+}
+
+fn read_device<T: Copy>(
+    handle: *const NotaEngine,
+    id: i32,
+    voice: i32,
+    offset: i32,
+    fallback: T,
+    read: impl FnOnce(&Device) -> T,
+) -> T {
+    inspect(handle, id, fallback, |state| {
+        state
+            .devices
+            .get(voice as usize)
+            .and_then(|chain| chain.get(offset as usize))
+            .map_or(fallback, read)
+    })
+}
+
+fn mutate<T: Copy>(
+    handle: *mut NotaEngine,
+    id: i32,
+    checkpoint: bool,
+    fallback: T,
+    edit: impl FnOnce(&mut RhythmState, u32) -> Result<T, NotaResult>,
+) -> T {
+    access(handle, fallback, fallback, |engine| {
+        let Some(index) = engine.track_index(id) else {
+            return fallback;
+        };
+        let rate = engine.sample_rate();
+        engine
+            .edit_document(checkpoint, |doc| {
+                let mut state = RhythmState::read(doc, index, id)?;
+                let value = edit(&mut state, rate)?;
+                let ids = state
+                    .devices
+                    .each_ref()
+                    .map(|list| list.iter().map(|effect| effect.id).collect::<Vec<_>>());
+                let doc = put_state(doc, index, &state.encode(), |instrument: &mut Value| {
+                    instrument["rhythmDeviceIds"] = json!(ids);
+                })?;
+                Ok((doc, value))
+            })
+            .unwrap_or(fallback)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_count(
+    handle: *const NotaEngine,
+    id: i32,
+    voice: i32,
+) -> i32 {
+    inspect(handle, id, 0, |state| {
+        state
+            .devices
+            .get(voice as usize)
+            .map_or(0, |chain| chain.len() as i32)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_id(
+    handle: *const NotaEngine,
+    id: i32,
+    voice: i32,
+    offset: i32,
+) -> u64 {
+    read_device(handle, id, voice, offset, 0, |device| device.id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_add_voice_device(
+    handle: *mut NotaEngine,
+    id: i32,
+    voice: i32,
+    kind: i32,
+) -> i32 {
+    mutate(handle, id, true, -1, |state, rate| {
+        let chain = state.devices.get_mut(voice as usize).ok_or(INVALID)?;
+        if chain.len() >= CHAIN_LIMIT || kind < 0 {
+            return Err(INVALID);
+        }
+        let effect =
+            Effect::prepare(&json!({"builtinKind": kind}), rate, 128).map_err(|_| INVALID)?;
+        if effect.latency_frames() != 0 {
+            return Err(INVALID);
+        }
+        let kind = kind as u32;
+        let params = builtin_parameters(kind).ok_or(INVALID)?;
+        let id = NEXT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| INVALID)?;
+        let index = chain.len() as i32;
+        chain.push(Device {
+            id,
+            kind,
+            bypassed: false,
+            values: params.iter().map(|p| p.default).collect(),
+        });
+        Ok(index)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_remove_voice_device(
+    handle: *mut NotaEngine,
+    id: i32,
+    voice: i32,
+    device: i32,
+) -> i32 {
+    mutate(handle, id, true, 0, |state, _| {
+        let chain = state.devices.get_mut(voice as usize).ok_or(INVALID)?;
+        if device < 0 || device as usize >= chain.len() {
+            return Err(INVALID);
+        }
+        chain.remove(device as usize);
+        state
+            .mappings
+            .retain(|mapping| mapping.voice != voice || mapping.device != device);
+        for mapping in &mut state.mappings {
+            if mapping.voice == voice && mapping.device > device {
+                mapping.device -= 1;
+            }
+        }
+        Ok(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_move_voice_device(
+    handle: *mut NotaEngine,
+    id: i32,
+    voice: i32,
+    from: i32,
+    to: i32,
+) -> i32 {
+    mutate(handle, id, true, 0, |state, _| {
+        let chain = state.devices.get_mut(voice as usize).ok_or(INVALID)?;
+        if from < 0 || from as usize >= chain.len() {
+            return Err(INVALID);
+        }
+        let to = to.clamp(0, chain.len() as i32 - 1);
+        if from != to {
+            let effect = chain.remove(from as usize);
+            chain.insert(to as usize, effect);
+            for mapping in &mut state.mappings {
+                if mapping.voice != voice || mapping.device < 0 {
+                    continue;
+                }
+                mapping.device = match mapping.device {
+                    d if d == from => to,
+                    d if from < d && d <= to => d - 1,
+                    d if to <= d && d < from => d + 1,
+                    d => d,
+                };
+            }
+        }
+        Ok(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_name(
+    handle: *const NotaEngine,
+    id: i32,
+    voice: i32,
+    device: i32,
+) -> *const c_char {
+    let fallback = keep_text("");
+    read_device(handle, id, voice, device, fallback, |device| {
+        keep_text(NAMES.get(device.kind as usize).copied().unwrap_or_default())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_builtin_kind(
+    handle: *const NotaEngine,
+    id: i32,
+    voice: i32,
+    device: i32,
+) -> i32 {
+    read_device(handle, id, voice, device, -1, |device| device.kind as i32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_param_count(
+    handle: *const NotaEngine,
+    id: i32,
+    voice: i32,
+    device: i32,
+) -> i32 {
+    read_device(handle, id, voice, device, 0, |device| {
+        device.metadata().len() as i32
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_param_name(
+    handle: *const NotaEngine,
+    id: i32,
+    voice: i32,
+    device: i32,
+    param: i32,
+) -> *const c_char {
+    let fallback = keep_text("");
+    read_device(handle, id, voice, device, fallback, |device| {
+        keep_text(
+            device
+                .parameter(param)
+                .map_or("", |(metadata, _)| metadata.name),
+        )
+    })
+}
+
+macro_rules! query_param {
+    ($function:ident, $default:expr, $read:expr) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $function(
+            handle: *const NotaEngine,
+            id: i32,
+            voice: i32,
+            device: i32,
+            param: i32,
+        ) -> f32 {
+            read_device(handle, id, voice, device, $default, |device| {
+                device.parameter(param).map_or($default, $read)
+            })
+        }
+    };
+}
+query_param!(nota_rhythm_voice_device_param_min, 0.0, |(metadata, _)| {
+    metadata.minimum
+});
+query_param!(nota_rhythm_voice_device_param_max, 1.0, |(metadata, _)| {
+    metadata.maximum
+});
+query_param!(nota_rhythm_voice_device_param_get, 0.0, |(_, value)| value);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_param_set(
+    handle: *mut NotaEngine,
+    id: i32,
+    voice: i32,
+    device: i32,
+    param: i32,
+    value: f32,
+) {
+    if !value.is_finite() {
+        return;
+    }
+    mutate(handle, id, false, (), |state, rate| {
+        let effect = state
+            .devices
+            .get_mut(voice as usize)
+            .and_then(|chain| chain.get_mut(device as usize))
+            .ok_or(INVALID)?;
+        effect.set(param, value)?;
+        if !effect.bypassed {
+            let audio = Effect::prepare(
+                &json!({"builtinKind":effect.kind, "params":effect.values}),
+                rate,
+                128,
+            )
+            .map_err(|_| INVALID)?;
+            if audio.latency_frames() != 0 {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_bypassed(
+    handle: *const NotaEngine,
+    id: i32,
+    voice: i32,
+    device: i32,
+) -> i32 {
+    read_device(handle, id, voice, device, 0, |device| {
+        i32::from(device.bypassed)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_set_voice_device_bypassed(
+    handle: *mut NotaEngine,
+    id: i32,
+    voice: i32,
+    device: i32,
+    bypassed: i32,
+) {
+    mutate(handle, id, false, (), |state, rate| {
+        let effect = state
+            .devices
+            .get_mut(voice as usize)
+            .and_then(|chain| chain.get_mut(device as usize))
+            .ok_or(INVALID)?;
+        if bypassed == 0 {
+            let audio = Effect::prepare(
+                &json!({"builtinKind": effect.kind, "params": effect.values}),
+                rate,
+                128,
+            )
+            .map_err(|_| INVALID)?;
+            if audio.latency_frames() != 0 {
+                return Err(INVALID);
+            }
+        }
+        effect.bypassed = bypassed != 0;
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_kit_name(handle: *const NotaEngine, id: i32) -> *const c_char {
+    inspect(handle, id, keep_text(""), |state| keep_text(&state.kit))
+}
+
+/// # Safety
+/// A non-null name must be a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_set_kit_name(
+    handle: *mut NotaEngine,
+    id: i32,
+    name: *const c_char,
+) {
+    mutate(handle, id, false, (), |state, _| {
+        state.kit = bounded(unsafe { text(name) }?, 64);
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_macro_name(
+    handle: *const NotaEngine,
+    id: i32,
+    index: i32,
+) -> *const c_char {
+    let fallback = keep_text("");
+    inspect(handle, id, fallback, |state| {
+        let Some(name) = state.names.get(index as usize) else {
+            return fallback;
+        };
+        if name.is_empty() {
+            keep_text(&format!("Macro {}", index + 1))
+        } else {
+            keep_text(name)
+        }
+    })
+}
+
+/// # Safety
+/// A non-null name must be a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_set_macro_name(
+    handle: *mut NotaEngine,
+    id: i32,
+    index: i32,
+    name: *const c_char,
+) {
+    mutate(handle, id, false, (), |state, _| {
+        *state.names.get_mut(index as usize).ok_or(INVALID)? = bounded(unsafe { text(name) }?, 32);
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_macro_mapping_count(handle: *const NotaEngine, id: i32) -> i32 {
+    inspect(handle, id, 0, |state| state.mappings.len() as i32)
+}
+
+/// # Safety
+/// Each non-null output must be aligned and writable for one value. Outputs must not overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_macro_mapping_info(
+    handle: *const NotaEngine,
+    id: i32,
+    index: i32,
+    mac: *mut i32,
+    voice: *mut i32,
+    device: *mut i32,
+    parameter: *mut i32,
+    low: *mut f32,
+    high: *mut f32,
+    curve: *mut i32,
+) -> i32 {
+    inspect(handle, id, 0, |state| {
+        let Some(map) = state.mappings.get(index as usize) else {
+            return 0;
+        };
+        for (output, value) in [
+            (mac, map.mac),
+            (voice, map.voice),
+            (device, map.device),
+            (parameter, map.parameter),
+            (curve, map.curve),
+        ] {
+            if !output.is_null() && output.is_aligned() {
+                unsafe { ptr::write(output, value) };
+            }
+        }
+        for (output, value) in [(low, map.low), (high, map.high)] {
+            if !output.is_null() && output.is_aligned() {
+                unsafe { ptr::write(output, value) };
+            }
+        }
+        1
+    })
+}
+
+impl RhythmState {
+    fn apply_macro(&mut self, mac: i32, rate: u32) -> Result<(), NotaResult> {
+        let value = self.params[MACRO + mac as usize];
+        for mapping in self.mappings.iter().filter(|mapping| mapping.mac == mac) {
+            let curve = match mapping.curve {
+                1 => value * value,
+                2 => value.sqrt(),
+                3 => value * value * (3.0 - 2.0 * value),
+                _ => value,
+            };
+            let target = mapping.low + curve * (mapping.high - mapping.low);
+            if !target.is_finite() {
+                return Err(INVALID);
+            }
+            if mapping.device < 0 {
+                *self
+                    .params
+                    .get_mut(mapping.parameter as usize)
+                    .ok_or(INVALID)? = target.clamp(0.0, 1.0);
+            } else {
+                let effect = self
+                    .devices
+                    .get_mut(mapping.voice as usize)
+                    .and_then(|chain| chain.get_mut(mapping.device as usize))
+                    .ok_or(INVALID)?;
+                effect.set(mapping.parameter, target)?;
+                if !effect.bypassed {
+                    let prepared = Effect::prepare(
+                        &json!({"builtinKind":effect.kind, "params":effect.values}),
+                        rate,
+                        128,
+                    )
+                    .map_err(|_| INVALID)?;
+                    if prepared.latency_frames() != 0 {
+                        return Err(INVALID);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_add_macro_mapping(
+    handle: *mut NotaEngine,
+    id: i32,
+    mac: i32,
+    voice: i32,
+    device: i32,
+    parameter: i32,
+    low: f32,
+    high: f32,
+) -> i32 {
+    mutate(handle, id, true, -1, |state, rate| {
+        if !(0..8).contains(&mac)
+            || !low.is_finite()
+            || !high.is_finite()
+            || state.mappings.len() >= 4096
+        {
+            return Err(INVALID);
+        }
+        let voice = if device < 0 {
+            if !(0..MACRO as i32).contains(&parameter) {
+                return Err(INVALID);
+            }
+            match parameter {
+                0..56 => parameter / 7,
+                60..84 => (parameter - 60) / 3,
+                _ => -1,
+            }
+        } else {
+            let metadata = state
+                .devices
+                .get(voice as usize)
+                .and_then(|chain| chain.get(device as usize))
+                .and_then(|effect| effect.parameter(parameter))
+                .ok_or(INVALID)?
+                .0;
+            if metadata.flags & ParameterInfo::CONFIG != 0 {
+                return Err(INVALID);
+            }
+            voice
+        };
+        let index = state.mappings.len() as i32;
+        state.mappings.push(Mapping {
+            mac,
+            voice,
+            device,
+            parameter,
+            low,
+            high,
+            curve: 0,
+        });
+        state.apply_macro(mac, rate)?;
+        Ok(index)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_remove_macro_mapping(
+    handle: *mut NotaEngine,
+    id: i32,
+    index: i32,
+) -> i32 {
+    mutate(handle, id, true, 0, |state, _| {
+        if index < 0 || index as usize >= state.mappings.len() {
+            return Err(INVALID);
+        }
+        state.mappings.remove(index as usize);
+        Ok(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_set_macro_mapping_range(
+    handle: *mut NotaEngine,
+    id: i32,
+    index: i32,
+    low: f32,
+    high: f32,
+) -> i32 {
+    mutate(handle, id, false, 0, |state, rate| {
+        if !low.is_finite() || !high.is_finite() {
+            return Err(INVALID);
+        }
+        let mapping = state.mappings.get_mut(index as usize).ok_or(INVALID)?;
+        mapping.low = low;
+        mapping.high = high;
+        let mac = mapping.mac;
+        if !(0..8).contains(&mac) {
+            return Err(INVALID);
+        }
+        state.apply_macro(mac, rate)?;
+        Ok(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_set_macro_mapping_curve(
+    handle: *mut NotaEngine,
+    id: i32,
+    index: i32,
+    curve: i32,
+) -> i32 {
+    mutate(handle, id, false, 0, |state, rate| {
+        let mapping = state.mappings.get_mut(index as usize).ok_or(INVALID)?;
+        mapping.curve = curve.clamp(0, 3);
+        let mac = mapping.mac;
+        if !(0..8).contains(&mac) {
+            return Err(INVALID);
+        }
+        state.apply_macro(mac, rate)?;
+        Ok(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_clear_macros(handle: *mut NotaEngine, id: i32) {
+    mutate(handle, id, true, (), |state, _| {
+        state.mappings.clear();
+        state.names.fill(String::new());
+        Ok(())
+    });
+}

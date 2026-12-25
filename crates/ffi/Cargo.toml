@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[lib]
+name = "nota_engine"
+crate-type = ["cdylib"]
+
+[dependencies]
+ndms-analysis = { path = "../analysis" }
+ndms-custom = { path = "../custom" }
+ndms-effects = { path = "../effects" }
+ndms-engine = { path = "../engine" }
+ndms-export = { path = "../export" }
+ndms-import = { path = "../import" }
+ndms-instruments = { path = "../instruments" }
+ndms-io = { path = "../io" }
+ndms-media = { path = "../media" }
+ndms-midi = { path = "../midi" }
+ndms-midi-effects = { path = "../midi-effects" }
+ndms-plugins = { path = "../plugins" }
+ndms-project = { path = "../project" }
+ndms-racks = { path = "../racks" }
+ndms-realtime = { path = "../realtime" }
+ndms-transport = { path = "../transport" }
+roxmltree = "0.21"
+rtrb = "0.4.1"
+serde_json = "1"
+tempfile = "3"

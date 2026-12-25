@@ -365,3 +365,38 @@ fn pinned_nota_evidence_matches_all_frames() {
         assert!((samples(left) - samples(right)).abs() <= 1e-6);
     }
 }
+
+#[test]
+fn file_handle_reads_from_the_start_and_streaming_writer_matches_standalone_output() {
+    use std::io::{Seek, SeekFrom};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sample.wav");
+    let audio = Audio {
+        sample_rate: 48000,
+        frames: vec![[0.25, -0.5], [0.0, 0.125]],
+    };
+    for channels in [1, 2] {
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        audio.write_wav_with_channels(&path, channels).unwrap();
+        let mut streamed = Vec::new();
+        audio.write_wav_to(&mut streamed, channels).unwrap();
+        assert_eq!(streamed, fs::read(&path).unwrap());
+
+        let mut opened = fs::File::open(&path).unwrap();
+        opened.seek(SeekFrom::End(0)).unwrap();
+        let (decoded, native_channels) = Audio::read_wav_file(&opened).unwrap();
+        assert_eq!(native_channels, channels);
+        assert_eq!(decoded.sample_rate, 48_000);
+        for (actual, expected) in decoded.frames.iter().zip(&audio.frames) {
+            let expected = if channels == 1 {
+                [expected[0]; 2]
+            } else {
+                *expected
+            };
+            assert_eq!(*actual, expected);
+        }
+    }
+}

@@ -137,8 +137,13 @@ impl<'a> Stage<'a> {
         {
             return Err(SaveError::InputChanged(source.to_owned()));
         }
-        crate::sync_staged_entry(&File::open(target).map_err(|error| SaveError::io(target, error))?)
-            .map_err(|error| SaveError::io(target, error))
+        if target != self.path() {
+            crate::sync_staged_entry(
+                &File::open(target).map_err(|error| SaveError::io(target, error))?,
+            )
+            .map_err(|error| SaveError::io(target, error))?;
+        }
+        Ok(())
     }
 
     #[cfg(not(unix))]
@@ -175,7 +180,13 @@ impl<'a> Stage<'a> {
             .open(to)
             .map_err(|error| SaveError::io(to, error))?;
         copy_contents(&mut input, from, &mut output, to)?;
-        (self.sync_file)(&output).map_err(|error| SaveError::io(to, error))
+        // The source manifest is read for preservation checks, then replaced before publication.
+        if to.parent() != Some(self.path())
+            || to.file_name() != Some(std::ffi::OsStr::new(MANIFEST))
+        {
+            (self.sync_file)(&output).map_err(|error| SaveError::io(to, error))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn copy_external(&self, from: &Path) -> Result<tempfile::NamedTempFile, SaveError> {
@@ -183,24 +194,30 @@ impl<'a> Stage<'a> {
             .prefix(".import-")
             .tempfile_in(self.path())
             .map_err(|error| SaveError::io(self.path(), error))?;
-        let (parent, directory) = open_directory_path(
-            from.parent()
-                .ok_or_else(|| SaveError::UnsafePath(from.to_owned()))?,
-        )?;
-        let name = from
-            .file_name()
-            .ok_or_else(|| SaveError::UnsafePath(from.to_owned()))?;
-        let source = parent.join(name);
-        #[cfg(unix)]
-        let mut input = open_entry(&directory, name, &source)?;
-        #[cfg(not(unix))]
-        let mut input = {
-            drop(directory);
-            open_entry(&source)?
-        };
+        let (source, mut input) = open_external(from)?;
         let target = temporary.path().to_owned();
         copy_contents(&mut input, &source, temporary.as_file_mut(), &target)?;
         Ok(temporary)
+    }
+
+    pub(crate) fn read_external<T>(
+        &self,
+        from: &Path,
+        read: impl FnOnce(&File) -> Result<T, SaveError>,
+    ) -> Result<T, SaveError> {
+        let (source, input) = open_external(from)?;
+        let before = input
+            .metadata()
+            .map_err(|error| SaveError::io(&source, error))?;
+        validate_regular(&input, &before, &source)?;
+        let value = read(&input)?;
+        let after = input
+            .metadata()
+            .map_err(|error| SaveError::io(&source, error))?;
+        if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+            return Err(SaveError::InputChanged(source));
+        }
+        Ok(value)
     }
 
     pub(crate) fn write_sample(
@@ -210,13 +227,13 @@ impl<'a> Stage<'a> {
         channels: u16,
     ) -> Result<(), SaveError> {
         create_asset_parent(path)?;
+        let file = File::create_new(path).map_err(|error| SaveError::io(path, error))?;
         audio
-            .write_wav_with_channels(path, channels)
+            .write_wav_to(&file, channels)
             .map_err(|source| SaveError::Media {
                 path: path.to_owned(),
                 source,
             })?;
-        let file = File::open(path).map_err(|error| SaveError::io(path, error))?;
         (self.sync_file)(&file).map_err(|error| SaveError::io(path, error))
     }
 
@@ -265,7 +282,6 @@ impl<'a> Stage<'a> {
     }
 
     pub(crate) fn publish(self, destination: &Destination) -> Result<(), SaveError> {
-        destination.sync()?;
         let from = self.path();
         let to = destination.path();
         #[cfg(unix)]
@@ -327,6 +343,25 @@ impl<'a> Stage<'a> {
             Err(error) => Err(SaveError::io(to, error)),
         }
     }
+}
+
+fn open_external(from: &Path) -> Result<(PathBuf, File), SaveError> {
+    let (parent, directory) = open_directory_path(
+        from.parent()
+            .ok_or_else(|| SaveError::UnsafePath(from.to_owned()))?,
+    )?;
+    let name = from
+        .file_name()
+        .ok_or_else(|| SaveError::UnsafePath(from.to_owned()))?;
+    let source = parent.join(name);
+    #[cfg(unix)]
+    let input = open_entry(&directory, name, &source)?;
+    #[cfg(not(unix))]
+    let input = {
+        drop(directory);
+        open_entry(&source)?
+    };
+    Ok((source, input))
 }
 
 fn create_asset_parent(path: &Path) -> Result<(), SaveError> {

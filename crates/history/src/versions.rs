@@ -160,7 +160,7 @@ pub fn commit_version(bundle: &Path, note: Option<&str>) -> Result<Option<Versio
     if read_index_bytes(&root)? != original {
         return Err(HistoryError::Changed(root.join(INDEX)));
     }
-    write_index(&root, &index)?;
+    write_index(&root, &index, io::atomic_write)?;
     Ok(Some(version))
 }
 
@@ -206,7 +206,7 @@ pub fn checkout_version(
         if ty.is_file() && name.to_str().is_some_and(snapshot_name) {
             continue;
         }
-        io::copy_tree(&root, Path::new(&name), &prepared.join(&name), 0)?;
+        io::copy_tree(&root, Path::new(&name), &prepared.join(&name))?;
     }
     let mut budget = MAX_SNAPSHOT;
     for (name, hash) in version
@@ -240,7 +240,8 @@ pub fn checkout_version(
         return Err(HistoryError::Changed(root.join(INDEX)));
     }
     index.head = Some(version_id.to_owned());
-    write_index(&prepared, &index)?;
+    write_index(&prepared, &index, io::write_new)?;
+    io::sync_staged_dir(&prepared.join(".history"))?;
     io::sync_dir(&prepared)?;
     io::publish_bundle(&prepared, &destination)?;
     Ok(ProjectDocument::open(&destination)?)
@@ -325,14 +326,18 @@ fn parse_index(bytes: Option<&[u8]>) -> Result<HistoryIndex, HistoryError> {
     Ok(index)
 }
 
-fn write_index(root: &Path, index: &HistoryIndex) -> Result<(), HistoryError> {
+fn write_index(
+    root: &Path,
+    index: &HistoryIndex,
+    write: impl FnOnce(&Path, &[u8]) -> Result<(), HistoryError>,
+) -> Result<(), HistoryError> {
     let bytes =
         serde_json::to_vec_pretty(index).map_err(|e| HistoryError::InvalidIndex(e.to_string()))?;
     let path = root.join(INDEX);
     if bytes.len() as u64 > MAX_INDEX {
         return Err(HistoryError::SizeLimit(path));
     }
-    io::atomic_write(&path, &bytes)
+    write(&path, &bytes)
 }
 
 struct Snapshot {

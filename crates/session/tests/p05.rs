@@ -693,6 +693,94 @@ fn legacy_solo_keeps_saved_mute_and_restores_it_on_unsolo() {
 }
 
 #[test]
+fn consecutive_note_moves_keep_batch_order_and_failed_edits_keep_redo() {
+    let mut manifest = get(&fixture()).clone();
+    let clips = manifest["tracks"][0]["midiClips"].as_array_mut().unwrap();
+    clips[0]["clipSourceId"] = Value::Null;
+    clips[0]["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"pitch":61,"start":0.5,"length":0.5,"velocity":0.75}));
+    clips.push(clips[1].clone());
+    let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let mut session = ProjectSession::new(document);
+    let (track, clip, first) = targets(&session);
+    let second = session.note_id(clip, 1).unwrap();
+    let linked = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    let linked_note = session.note_id(linked, 0).unwrap();
+    let original = get(&session).clone();
+    let initial = session.stamp();
+    let commands = [
+        Command::MoveNote {
+            note: second,
+            start: 1.,
+        },
+        Command::MoveNote {
+            note: first,
+            start: 2.,
+        },
+        Command::MoveNote {
+            note: second,
+            start: 3.,
+        },
+        Command::MoveNote {
+            note: linked_note,
+            start: 4.,
+        },
+        Command::MoveNote {
+            note: first,
+            start: 5.,
+        },
+        Command::SetNotePitch {
+            note: first,
+            pitch: 62,
+        },
+    ];
+    let preview = session.preview(initial, &commands).unwrap();
+    let edited = preview.document().manifest().clone();
+    drop(preview);
+    assert_eq!(get(&session), &original);
+    let clips = &edited["tracks"][0]["midiClips"];
+    assert_eq!(clips[0]["notes"][0]["start"].as_f64(), Some(5.));
+    assert_eq!(clips[0]["notes"][0]["pitch"], 62);
+    assert_eq!(clips[0]["notes"][0]["futureNoteData"]["id"], 11);
+    assert_eq!(clips[0]["notes"][1]["start"].as_f64(), Some(3.));
+    assert_eq!(clips[0]["notes"][1]["pitch"], 61);
+    assert_eq!(clips[1]["notes"][0]["start"].as_f64(), Some(4.));
+    assert_eq!(clips[2]["notes"][0]["start"].as_f64(), Some(4.));
+
+    let committed = session.apply(initial, &commands).unwrap();
+    assert_eq!(committed.revision, initial.revision + 1);
+    assert_eq!(get(&session), &edited);
+    let undone = session.undo(committed).unwrap();
+    assert_eq!(get(&session), &original);
+    assert!(!session.can_undo());
+    assert!(matches!(
+        session.apply(
+            undone,
+            &[
+                Command::MoveNote {
+                    note: first,
+                    start: 6.
+                },
+                Command::MoveNote {
+                    note: second,
+                    start: -1.
+                },
+            ]
+        ),
+        Err(SessionError::InvalidEdit(_))
+    ));
+    assert_eq!(session.stamp(), undone);
+    assert_eq!(get(&session), &original);
+    assert!(session.can_redo());
+    session.redo(undone).unwrap();
+    assert_eq!(get(&session), &edited);
+    assert_eq!(session.note_id(clip, 0), Some(first));
+    assert_eq!(session.note_id(clip, 1), Some(second));
+}
+
+#[test]
 #[ignore = "performance probe; run this test in release mode with --ignored --nocapture"]
 fn p05_commit_and_undo_one_thousand_note_moves() {
     let mut manifest = get(&fixture()).clone();

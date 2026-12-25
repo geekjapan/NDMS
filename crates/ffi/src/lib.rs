@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// ABI names and record layouts follow Nota's public nota_engine.h.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+mod audio;
+mod audition;
+mod automation;
+mod clips;
+mod custom;
+mod device_links;
+mod devices;
+mod encoding;
+mod freeze;
+mod gestures;
+mod history;
+mod import;
+mod instruments;
+mod live_midi;
+mod midi_rack;
+mod mixer;
+mod plugin_host;
+mod rack;
+mod rack_dev;
+mod recording;
+mod runtime;
+mod session;
+mod state;
+mod track_clip;
+mod track_instrument;
+mod track_io;
+mod tracks;
+mod transport;
+
+pub use custom::NotaCustomError;
+pub use encoding::*;
+pub use freeze::*;
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::{CStr, CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    ptr,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use serde_json::json;
+use state::{Engine, MASTER_TRACK_ID};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub enum NotaResult {
+    Ok = 0,
+    Unknown = 1,
+    InvalidArg = 2,
+    AudioDevice = 3,
+    AlreadyRunning = 4,
+    NotRunning = 5,
+}
+
+#[repr(C)]
+pub struct NotaEngine {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct NotaTrackInfo {
+    id: i32,
+    r#type: i32,
+    clip_count: i32,
+    muted: i32,
+    soloed: i32,
+    armed: i32,
+    volume: f32,
+    pan: f32,
+    group_id: i32,
+}
+
+#[repr(C)]
+pub struct NotaClipInfo {
+    start_beat: f64,
+    length_beats: f64,
+    kind: i32,
+    active: i32,
+}
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NotaResult>() == 4);
+    assert!(size_of::<NotaTrackInfo>() == 36 && align_of::<NotaTrackInfo>() == 4);
+    assert!(offset_of!(NotaTrackInfo, id) == 0);
+    assert!(offset_of!(NotaTrackInfo, r#type) == 4);
+    assert!(offset_of!(NotaTrackInfo, clip_count) == 8);
+    assert!(offset_of!(NotaTrackInfo, muted) == 12);
+    assert!(offset_of!(NotaTrackInfo, soloed) == 16);
+    assert!(offset_of!(NotaTrackInfo, armed) == 20);
+    assert!(offset_of!(NotaTrackInfo, volume) == 24);
+    assert!(offset_of!(NotaTrackInfo, pan) == 28);
+    assert!(offset_of!(NotaTrackInfo, group_id) == 32);
+    if align_of::<f64>() == 8 {
+        assert!(size_of::<NotaClipInfo>() == 24 && align_of::<NotaClipInfo>() == 8);
+    }
+    assert!(offset_of!(NotaClipInfo, start_beat) == 0);
+    assert!(offset_of!(NotaClipInfo, length_beats) == 8);
+    assert!(offset_of!(NotaClipInfo, kind) == 16);
+    assert!(offset_of!(NotaClipInfo, active) == 20);
+};
+
+static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
+static ENGINES: LazyLock<Mutex<HashMap<usize, Arc<Mutex<Engine>>>>> = LazyLock::new(Mutex::default);
+static DATA_DIR: Mutex<Option<CString>> = Mutex::new(None);
+thread_local! {
+    static DATA_DIR_RETURN: RefCell<CString> = RefCell::new(CString::default());
+}
+
+pub(crate) fn guarded<T>(fallback: T, invoke: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(invoke)).unwrap_or(fallback)
+}
+
+fn access<T>(
+    handle: *const NotaEngine,
+    missing: T,
+    failed: T,
+    invoke: impl FnOnce(&mut Engine) -> T,
+) -> T
+where
+    T: Copy,
+{
+    guarded(failed, || {
+        let Ok(registry) = ENGINES.lock() else {
+            return failed;
+        };
+        let engine = registry.get(&handle.addr()).cloned();
+        drop(registry);
+        let Some(engine) = engine else { return missing };
+        let Ok(mut engine) = engine.lock() else {
+            return failed;
+        };
+        invoke(&mut engine)
+    })
+}
+
+fn change(
+    handle: *mut NotaEngine,
+    invoke: impl FnOnce(&mut Engine) -> Result<(), NotaResult>,
+) -> NotaResult {
+    access(
+        handle,
+        NotaResult::InvalidArg,
+        NotaResult::Unknown,
+        |engine| invoke(engine).err().unwrap_or(NotaResult::Ok),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "-ndms\0")
+        .as_ptr()
+        .cast()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_create() -> *mut NotaEngine {
+    guarded(ptr::null_mut(), || {
+        let Ok(id) =
+            NEXT_HANDLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        else {
+            return ptr::null_mut();
+        };
+        let Ok(mut registry) = ENGINES.lock() else {
+            return ptr::null_mut();
+        };
+        let mut engine = Engine::new();
+        if !engine.transport_runtime.bind_snapshot(id) {
+            return ptr::null_mut();
+        }
+        registry.insert(id, Arc::new(Mutex::new(engine)));
+        ptr::without_provenance_mut(id)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_destroy(handle: *mut NotaEngine) {
+    guarded((), || {
+        transport::hide_snapshot(handle);
+        let engine = ENGINES
+            .lock()
+            .ok()
+            .and_then(|mut registry| registry.remove(&handle.addr()));
+        drop(engine);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_reset(handle: *mut NotaEngine) {
+    access(handle, (), (), Engine::reset);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_poll(handle: *mut NotaEngine) -> NotaResult {
+    change(handle, recording::drain_input)
+}
+
+/// # Safety
+/// A non-null path must point to a readable, NUL-terminated byte string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_set_data_dir(path: *const c_char) -> NotaResult {
+    guarded(NotaResult::Unknown, || {
+        let mut dir = match DATA_DIR.lock() {
+            Ok(dir) => dir,
+            Err(_) => return NotaResult::Unknown,
+        };
+        if path.is_null() {
+            *dir = None;
+        } else {
+            let path = unsafe { CStr::from_ptr(path) };
+            if path.to_str().is_err() {
+                return NotaResult::InvalidArg;
+            }
+            *dir = (!path.is_empty()).then(|| path.to_owned());
+        }
+        NotaResult::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_get_data_dir() -> *const c_char {
+    guarded(c"".as_ptr(), || {
+        let configured = DATA_DIR.lock().ok().and_then(|dir| dir.clone());
+        let path = configured
+            .or_else(|| {
+                std::env::var("NOTA_DATA_DIR")
+                    .ok()
+                    .and_then(|dir| CString::new(dir).ok())
+            })
+            .unwrap_or_default();
+        DATA_DIR_RETURN.with(|buffer| {
+            let mut buffer = buffer.borrow_mut();
+            *buffer = path;
+            buffer.as_ptr()
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_master_track_id(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |_| MASTER_TRACK_ID)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_add_audio_track(handle: *mut NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| engine.add_track().unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_remove_track(handle: *mut NotaEngine, id: i32) -> NotaResult {
+    change(handle, |engine| engine.remove_track(id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_track_count(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| engine.track_count())
+}
+
+/// # Safety
+/// If provided, `out` must point to writable memory for one `NotaTrackInfo`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_get_track_info(
+    handle: *const NotaEngine,
+    index: i32,
+    out: *mut NotaTrackInfo,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() || index < 0 {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        let Some(info) = engine.track_info(index as usize) else {
+            return 0;
+        };
+        unsafe { out.write(info) };
+        1
+    })
+}
+
+/// # Safety
+/// If provided, `out` must point to writable memory for one `NotaClipInfo`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_track_get_clip_info(
+    handle: *const NotaEngine,
+    track: i32,
+    clip: i32,
+    out: *mut NotaClipInfo,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() || clip < 0 {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        let Some(info) = engine.clip_info(track, clip as usize) else {
+            return 0;
+        };
+        unsafe { out.write(info) };
+        1
+    })
+}
+
+/// # Safety
+/// A non-null path must point to a readable, NUL-terminated byte string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_track_add_audio_clip(
+    handle: *mut NotaEngine,
+    id: i32,
+    path: *const c_char,
+    beat: f64,
+) -> i32 {
+    if path.is_null() {
+        return -1;
+    }
+    access(handle, -1, -1, |engine| {
+        let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+            return -1;
+        };
+        if path.is_empty() {
+            return -1;
+        }
+        engine.add_audio(id, Path::new(path), beat).unwrap_or(-1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_set_volume(
+    handle: *mut NotaEngine,
+    id: i32,
+    value: f32,
+) -> NotaResult {
+    if !value.is_finite() {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        engine.set_track_field(id, "volume", json!(value))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_set_pan(handle: *mut NotaEngine, id: i32, value: f32) -> NotaResult {
+    if !value.is_finite() {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        engine.set_track_field(id, "pan", json!(value.clamp(-1.0, 1.0)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_set_mute(handle: *mut NotaEngine, id: i32, mute: i32) -> NotaResult {
+    change(handle, |engine| {
+        engine.set_track_field(id, "mute", json!(mute != 0))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_set_solo(handle: *mut NotaEngine, id: i32, solo: i32) -> NotaResult {
+    change(handle, |engine| {
+        engine.set_track_field(id, "solo", json!(solo != 0))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_set_mute_before_solo(
+    handle: *mut NotaEngine,
+    id: i32,
+    mute: i32,
+) -> NotaResult {
+    change(handle, |engine| engine.set_mute_before_solo(id, mute != 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_get_mute_before_solo(handle: *const NotaEngine, id: i32) -> i32 {
+    access(handle, 0, 0, |engine| {
+        i32::from(engine.mute_before_solo(id))
+    })
+}
+
+/// # Safety
+/// A non-null name must point to a readable, NUL-terminated byte string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_track_set_name(
+    handle: *mut NotaEngine,
+    id: i32,
+    name: *const c_char,
+) -> NotaResult {
+    change(handle, |engine| {
+        let value = if name.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(name) }
+                .to_str()
+                .map_err(|_| NotaResult::InvalidArg)?
+        };
+        engine.set_track_field(id, "name", json!(value))
+    })
+}
+
+/// # Safety
+/// For a positive capacity, a non-null output must be writable for `capacity` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_track_get_name(
+    handle: *mut NotaEngine,
+    id: i32,
+    out: *mut c_char,
+    capacity: i32,
+) -> i32 {
+    access(handle, 0, 0, |engine| {
+        let name = engine.track_name(id).as_bytes();
+        let Ok(length) = i32::try_from(name.len()) else {
+            return 0;
+        };
+        if !out.is_null() && capacity > 0 {
+            let written = name.len().min(capacity as usize - 1);
+            unsafe {
+                ptr::copy_nonoverlapping(name.as_ptr(), out.cast(), written);
+                out.add(written).write(0);
+            }
+        }
+        length
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_set_bpm(handle: *mut NotaEngine, bpm: f64) -> NotaResult {
+    change(handle, |engine| engine.set_bpm(bpm))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_bpm(handle: *const NotaEngine) -> f64 {
+    access(handle, 120.0, 120.0, |engine| engine.bpm())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_tempo_automated(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| i32::from(engine.tempo_automated()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_seek(handle: *mut NotaEngine, beat: f64) -> NotaResult {
+    change(handle, |engine| engine.seek(beat))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_play(handle: *mut NotaEngine) -> NotaResult {
+    change(handle, |engine| {
+        engine.set_playing(true);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_stop(handle: *mut NotaEngine) -> NotaResult {
+    change(handle, |engine| {
+        engine.set_playing(false);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_is_playing(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| i32::from(engine.playing()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_position_beats(handle: *const NotaEngine) -> f64 {
+    access(handle, 0.0, 0.0, |engine| engine.position())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_tempo_beat_to_seconds(handle: *const NotaEngine, beat: f64) -> f64 {
+    access(handle, 0.0, 0.0, |engine| {
+        if beat.is_finite() {
+            engine.seconds_at_beat(beat)
+        } else {
+            0.0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_tempo_seconds_to_beat(handle: *const NotaEngine, seconds: f64) -> f64 {
+    access(handle, 0.0, 0.0, |engine| {
+        if seconds.is_finite() {
+            engine.beat_at_seconds(seconds)
+        } else {
+            0.0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_tempo_bpm_at(handle: *const NotaEngine, beat: f64) -> f64 {
+    access(handle, 120.0, 120.0, |engine| {
+        if beat.is_finite() {
+            engine.tempo_at(beat)
+        } else {
+            120.0
+        }
+    })
+}
+
+fn sample_rate(rate: f64) -> Result<u32, NotaResult> {
+    if !(1.0..=f64::from(u32::MAX)).contains(&rate) || rate.fract() != 0.0 {
+        return Err(NotaResult::InvalidArg);
+    }
+    Ok(rate as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_set_offline_render(
+    handle: *mut NotaEngine,
+    offline: i32,
+    rate: f64,
+) -> NotaResult {
+    let rate = if rate == 0.0 {
+        None
+    } else {
+        match sample_rate(rate) {
+            Ok(rate) => Some(rate),
+            Err(error) => return error,
+        }
+    };
+    change(handle, |engine| {
+        if engine.runtime.running() {
+            return Err(NotaResult::AlreadyRunning);
+        }
+        engine.set_mode(offline != 0, rate)
+    })
+}
+
+unsafe fn render(
+    handle: *mut NotaEngine,
+    out: *mut f32,
+    cue: *mut f32,
+    frames: i32,
+    rate: Option<u32>,
+    must_be_stopped: bool,
+) -> NotaResult {
+    if out.is_null()
+        || !out.is_aligned()
+        || !cue.is_aligned()
+        || frames <= 0
+        || (frames as usize) > isize::MAX as usize / 8
+    {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        if must_be_stopped && engine.runtime.running() {
+            return Err(NotaResult::AlreadyRunning);
+        }
+        const BLOCK: usize = 512;
+        let frames = frames as usize;
+        let mut block = [[0.0; 2]; BLOCK];
+        let mut cue_block = [[0.0; 2]; BLOCK];
+        for start in (0..frames).step_by(BLOCK) {
+            let chunk = &mut block[..(frames - start).min(BLOCK)];
+            let cue_chunk = (!cue.is_null()).then(|| &mut cue_block[..chunk.len()]);
+            engine.render(chunk, cue_chunk, rate)?;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    out.cast::<[f32; 2]>().add(start),
+                    chunk.len(),
+                )
+            };
+            if !cue.is_null() {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        cue_block.as_ptr(),
+                        cue.cast::<[f32; 2]>().add(start),
+                        chunk.len(),
+                    )
+                };
+            }
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// A non-null output must be writable for `2 * frames` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_render_offline(
+    handle: *mut NotaEngine,
+    out: *mut f32,
+    frames: i32,
+) -> NotaResult {
+    unsafe { render(handle, out, ptr::null_mut(), frames, None, false) }
+}
+
+/// # Safety
+/// A non-null output must be writable for `2 * frames` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_render_offline_at(
+    handle: *mut NotaEngine,
+    out: *mut f32,
+    frames: i32,
+    rate: f64,
+) -> NotaResult {
+    match sample_rate(rate) {
+        Ok(rate) => unsafe { render(handle, out, ptr::null_mut(), frames, Some(rate), true) },
+        Err(error) => error,
+    }
+}
+
+/// # Safety
+/// A non-null output must be writable for `2 * frames` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_render_device_block(
+    handle: *mut NotaEngine,
+    out: *mut f32,
+    frames: i32,
+) -> NotaResult {
+    unsafe { render(handle, out, ptr::null_mut(), frames, None, true) }
+}
+
+/// # Safety
+/// Each non-null output must be writable for `2 * frames` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_render_device_block_cue(
+    handle: *mut NotaEngine,
+    main: *mut f32,
+    cue: *mut f32,
+    frames: i32,
+) -> NotaResult {
+    unsafe { render(handle, main, cue, frames, None, true) }
+}

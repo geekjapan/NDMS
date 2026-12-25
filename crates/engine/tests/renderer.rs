@@ -703,3 +703,87 @@ fn meters_observe_post_fader_main_and_tracks_with_independent_cue() {
     assert!((pan + 749.0 / 750.0).abs() < 1e-6);
     assert_eq!(volume, 0.5);
 }
+
+#[test]
+fn grouped_freeze_replaces_independent_tracks_in_one_graph() {
+    use ndms_media::Audio;
+    use std::sync::Arc;
+
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type":0, "volume":0.5, "pan":-1, "devices":[{"builtinKind":99}]},
+                {"type":1, "volume":0.25, "pan":1, "devices":[{"builtinKind":99}]}
+            ]
+        }))
+        .unwrap();
+    let a = Arc::new(Audio {
+        frames: vec![[0.5, 0.0]],
+        sample_rate: RATE,
+    });
+    let b = Arc::new(Audio {
+        frames: vec![[0.0; 2], [0.0, 0.5]],
+        sample_rate: RATE,
+    });
+    let mut renderer =
+        Renderer::prepare_frozen_tracks(&doc, RATE, [(1, b.clone()), (0, a.clone())]).unwrap();
+    assert_eq!(renderer.duration_frames(), 2);
+    let mut main = [[0.0; 2]; 3];
+    let mut tap = [[0.0; 2]; 3];
+    renderer.process_track_tap(&mut main, 1, &mut tap).unwrap();
+    assert_eq!(main, [[0.25, 0.0], [0.0, 0.125], [0.0; 2]]);
+    assert_eq!(tap, [[0.0; 2], [0.0, 0.5], [0.0; 2]]);
+    assert_eq!(doc.manifest()["tracks"][0]["devices"][0]["builtinKind"], 99);
+    assert!(matches!(
+        Renderer::prepare_frozen_tracks(&doc, RATE, [(0, a.clone()), (0, b.clone())]),
+        Err(RenderError::InvalidSetting(message)) if message.contains("duplicate")
+    ));
+    assert!(matches!(
+        Renderer::prepare_frozen_tracks(&doc, RATE, [(2, a)]),
+        Err(RenderError::InvalidSetting(message)) if message.contains("index 2")
+    ));
+}
+
+#[test]
+fn meters_and_session_transitions_share_one_render_pass() {
+    use ndms_engine::{NodeId, SessionTransition};
+
+    let mut renderer = Renderer::prepare(&midi_session_project(false), RATE).unwrap();
+    renderer.queue_slot(0, 0).unwrap();
+    let mut main = [[0.0; 2]; 128];
+    let mut cue = [[0.0; 2]; 128];
+    let mut master_peak = 0.0_f32;
+    let mut switches = Vec::new();
+    renderer
+        .process_with_meters_and_session_changes(
+            &mut main,
+            &mut cue,
+            |node, frame, pcm| {
+                if node == NodeId::Master {
+                    assert_eq!(frame, 0);
+                    for sample in pcm.as_flattened() {
+                        master_peak = master_peak.max(sample.abs());
+                    }
+                }
+            },
+            |switch| switches.push(switch),
+        )
+        .unwrap();
+    assert_eq!(renderer.position(), 128);
+    assert_eq!(
+        switches,
+        [SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 0,
+            started: true
+        }]
+    );
+    let peak = main
+        .as_flattened()
+        .iter()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    assert_eq!(master_peak, peak);
+    assert!(peak > 0.0);
+}

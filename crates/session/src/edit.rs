@@ -40,7 +40,70 @@ impl<'a> Candidate<'a> {
         Ok((self.document, self.manifest, self.ids))
     }
 
-    pub fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
+    pub fn apply_all(&mut self, mut commands: &[Command]) -> Result<(), SessionError> {
+        while let Some((command, remaining)) = commands.split_first() {
+            if let [
+                Command::MoveNote { note, start },
+                Command::MoveNote { .. },
+                ..,
+            ] = commands
+            {
+                let (position, index) = self.note_position(*note)?;
+                let count = if source_id(self.clip(position)).is_ok_and(|group| group.is_none()) {
+                    self.move_note_run(position, index, commands)?
+                } else {
+                    self.move_note_at(position, index, *start)?;
+                    1
+                };
+                commands = &commands[count..];
+                continue;
+            }
+            self.apply(command)?;
+            commands = remaining;
+        }
+        Ok(())
+    }
+
+    fn move_note_run(
+        &mut self,
+        position: ClipPosition,
+        first_index: usize,
+        commands: &[Command],
+    ) -> Result<usize, SessionError> {
+        let note_ids = &self.ids.clip(position).notes;
+        let track = list(&mut self.manifest, "tracks")?
+            .get_mut(position.track)
+            .ok_or(SessionError::MalformedField("tracks"))?;
+        let clip = list(track, "midiClips")?
+            .get_mut(position.index)
+            .ok_or(SessionError::MalformedField("midiClips"))?;
+        let notes = list(clip, "notes")?;
+        let mut processed = 0;
+        let mut index = first_index;
+        for command in commands {
+            let Command::MoveNote { note, start } = command else {
+                break;
+            };
+            if processed != 0 {
+                if note_ids.get(index + 1) == Some(note) {
+                    index += 1;
+                } else if let Ok(found) = note_ids.binary_search(note) {
+                    index = found;
+                } else {
+                    break;
+                }
+            }
+            let target = notes
+                .get_mut(index)
+                .ok_or(SessionError::MalformedField("notes"))?;
+            validate_note_move(target, *start)?;
+            set_number(target, "start", *start, 0.)?;
+            processed += 1;
+        }
+        Ok(processed)
+    }
+
+    fn apply(&mut self, command: &Command) -> Result<(), SessionError> {
         use Command::*;
         match command {
             SetVolume { track, value } => {
@@ -155,14 +218,7 @@ impl<'a> Candidate<'a> {
             }
             MoveNote { note, start } => {
                 let (position, index) = self.note_position(*note)?;
-                validate_span(*start, note_length(&self.clip(position)["notes"][index])?)?;
-                self.edit_notes(
-                    position,
-                    NoteEdit::Move {
-                        index,
-                        start: *start,
-                    },
-                )?;
+                self.move_note_at(position, index, *start)?;
             }
             DuplicateNote { note, start } => {
                 let (position, index) = self.note_position(*note)?;
@@ -646,6 +702,16 @@ impl<'a> Candidate<'a> {
         }
         Ok(())
     }
+
+    fn move_note_at(
+        &mut self,
+        position: ClipPosition,
+        index: usize,
+        start: f64,
+    ) -> Result<(), SessionError> {
+        validate_note_move(&self.clip(position)["notes"][index], start)?;
+        self.edit_notes(position, NoteEdit::Move { index, start })
+    }
 }
 
 fn track_is_return(track: &Value) -> bool {
@@ -727,6 +793,10 @@ fn note_length(note: &Value) -> Result<f64, SessionError> {
     note["length"]
         .as_f64()
         .ok_or(SessionError::MalformedField("note.length"))
+}
+
+fn validate_note_move(note: &Value, start: f64) -> Result<(), SessionError> {
+    validate_span(start, note_length(note)?)
 }
 
 fn validate_expression(
@@ -945,8 +1015,12 @@ pub(crate) fn set_number(
     default: f64,
 ) -> Result<(), SessionError> {
     let object = object(value, field)?;
-    if object.get(field).map_or(Some(default), Value::as_f64) != Some(number) {
-        object.insert(field.into(), json!(number));
+    if let Some(current) = object.get_mut(field) {
+        if current.as_f64() != Some(number) {
+            *current = Value::from(number);
+        }
+    } else if number != default {
+        object.insert(field.into(), Value::from(number));
     }
     Ok(())
 }

@@ -28,7 +28,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
+use std::time::Instant;
 use thiserror::Error;
+
+/// Optional auxiliary output mix. The callback runs on the audio thread and must be realtime-safe.
+pub type OutputMix = Box<dyn FnMut(&mut [[f32; 2]]) + Send>;
 
 #[derive(Debug, Error)]
 pub enum IoError {
@@ -243,6 +247,8 @@ struct Counters {
     error_count: AtomicU64,
     callback_frames: AtomicU32,
     latency_frames: AtomicU32,
+    xruns: AtomicU64,
+    cpu_load: AtomicU32,
 }
 
 impl Counters {
@@ -266,6 +272,16 @@ impl Counters {
         {
             self.error_count.fetch_add(1, Relaxed);
         }
+    }
+
+    fn notify_xrun(&self) {
+        self.xruns.fetch_add(1, Relaxed);
+    }
+
+    fn record_load(&self, value: f32) {
+        let old = f32::from_bits(self.cpu_load.load(Relaxed));
+        let load = 0.9 * old + 0.1 * value.clamp(0.0, 1.0);
+        self.cpu_load.store(load.to_bits(), Relaxed);
     }
 
     fn record_callback(&self, frames: u32) {
@@ -295,8 +311,17 @@ impl OutputNegotiation {
     }
 
     pub fn open_prepared(self, renderer: Renderer, stamp: GraphStamp) -> Result<Output, IoError> {
+        self.open_prepared_with_mix(renderer, stamp, None)
+    }
+
+    pub fn open_prepared_with_mix(
+        self,
+        renderer: Renderer,
+        stamp: GraphStamp,
+        mix: Option<OutputMix>,
+    ) -> Result<Output, IoError> {
         self.validate_prepared(&renderer)?;
-        self.start(renderer, stamp)
+        self.start(renderer, stamp, mix)
     }
 
     fn validate_prepared(&self, renderer: &Renderer) -> Result<(), IoError> {
@@ -306,10 +331,16 @@ impl OutputNegotiation {
         Ok(())
     }
 
-    fn start(self, renderer: Renderer, stamp: GraphStamp) -> Result<Output, IoError> {
+    fn start(
+        self,
+        renderer: Renderer,
+        stamp: GraphStamp,
+        mix: Option<OutputMix>,
+    ) -> Result<Output, IoError> {
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
         let counters = Arc::new(Counters::default());
-        let (monitor, monitor_endpoint) = monitor::connect();
+        let (monitor, mut monitor_endpoint) = monitor::connect();
+        monitor_endpoint.mix = mix;
         let (stream, config) = self.device.start(
             self.config,
             endpoint,
@@ -372,7 +403,7 @@ impl Output {
         negotiation.validate_prepared(&renderer)?;
         self.control.stop();
         drop(self.stream.take());
-        match negotiation.start(renderer, stamp) {
+        match negotiation.start(renderer, stamp, None) {
             Ok(replacement) => {
                 *self = replacement;
                 Ok(self.config.clone())
@@ -410,6 +441,30 @@ impl Output {
         self.status().error_count
     }
 
+    /// A started stream whose backend has not reported invalidation.
+    pub fn is_available(&self) -> bool {
+        self.stream.is_some() && self.counters.problem().is_none()
+    }
+
+    pub fn snapshot(&self) -> ndms_realtime::Snapshot {
+        self.control.snapshot()
+    }
+
+    pub fn xrun_count(&self) -> u64 {
+        self.counters.xruns.load(Relaxed)
+    }
+
+    pub fn cpu_load(&self) -> f32 {
+        f32::from_bits(self.counters.cpu_load.load(Relaxed))
+    }
+
+    /// Inject one synthetic dropout notification into the same counter as the native callback.
+    pub fn xrun_selftest(&self) -> bool {
+        let before = self.xrun_count();
+        self.counters.notify_xrun();
+        self.xrun_count() > before
+    }
+
     pub fn status(&self) -> OutputStatus {
         if self.counters.problem().is_none()
             && let Some(problem) = self.stream.as_ref().and_then(audio::Stream::problem)
@@ -430,6 +485,13 @@ impl Output {
                 .or(self.config.latency_frames),
         }
     }
+}
+
+/// Exercise the native notification counter without opening an audio device.
+pub fn xrun_counter_selftest() -> bool {
+    let counters = Counters::default();
+    counters.notify_xrun();
+    counters.xruns.load(Relaxed) == 1
 }
 
 fn verify_renderer_rate(output_rate: u32, renderer_rate: u32) -> Result<(), IoError> {
@@ -483,14 +545,20 @@ fn write_output<T: Copy>(
         output.fill(silence);
         return;
     }
+    let started = Instant::now();
     monitor.refresh();
-    if let Some(active) = &mut monitor.active {
+    if monitor.active.is_some() || monitor.mix.is_some() {
         endpoint.process_interleaved_with_monitor(
             output,
             channels,
             |sample| convert(normalized(sample)),
             |_, _, _, frames| {
-                active.sink.mix(active.generation, frames, active.gain);
+                if let Some(active) = &mut monitor.active {
+                    active.sink.mix(active.generation, frames, active.gain);
+                }
+                if let Some(mix) = &mut monitor.mix {
+                    mix(frames);
+                }
             },
         );
     } else {
@@ -498,6 +566,11 @@ fn write_output<T: Copy>(
     }
     if config.pair != ChannelPair::default() {
         route_pair(output, channels, config.pair, silence);
+    }
+    let frames = output.len() / channels;
+    if frames > 0 {
+        let ratio = started.elapsed().as_secs_f64() * f64::from(config.sample_rate) / frames as f64;
+        counters.record_load(ratio as f32);
     }
 }
 

@@ -63,6 +63,26 @@ impl SavedState {
         }
     }
 
+    pub fn from_parts(
+        source_fingerprint: [u8; 32],
+        values: Vec<(u32, f32)>,
+        sample_fingerprints: Option<[[u8; 32]; MAX_SAMPLES]>,
+    ) -> Result<Self, Error> {
+        if values.len() > MAX_PARAMETERS {
+            return Err(Error::Limit("saved parameter count"));
+        }
+        if values.iter().enumerate().any(|(i, (id, value))| {
+            !value.is_finite() || values[..i].iter().any(|(old, _)| old == id)
+        }) {
+            return Err(Error::Format("invalid saved parameter values"));
+        }
+        let values = values
+            .into_iter()
+            .map(|(id, value)| (id, value.clamp(0.0, 1.0)))
+            .collect();
+        Ok(Self::new(source_fingerprint, values, sample_fingerprints))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(40 + 8 * self.values.len());
         bytes.extend_from_slice(b"NCDS");
