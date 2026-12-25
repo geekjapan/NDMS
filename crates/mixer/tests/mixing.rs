@@ -462,3 +462,85 @@ fn static_stereo_pan_keeps_master_clipping_and_nonfinite_handling() {
     assert_eq!(output[1][1], 1.0);
     assert_eq!(output[2], [0.0, 0.0]);
 }
+
+#[test]
+fn source_latency_compensates_incoming_audio_without_delaying_the_source_twice() {
+    let doc = document(json!([{"mainOutput":1,"pan":-1}, {}]));
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let mut mixer = Mixer::prepare_inserts_with_source_latency(
+        &doc,
+        &tempo,
+        48_000,
+        7,
+        |track| if track == 1 { 16 } else { 0 },
+        |_| 0,
+    )
+    .unwrap();
+    assert_eq!(mixer.main_latency(), 16);
+    let mut main = [[0.0; 2]; 32];
+    mixer.process_inserts(
+        0,
+        &mut main,
+        None,
+        |track, start, frames| {
+            let onset: u64 = if track == 0 { 0 } else { 16 };
+            if let Some(offset) = onset.checked_sub(start)
+                && let Some(frame) = frames.get_mut(offset as usize)
+            {
+                frame[track] = 0.5;
+            }
+        },
+        |_, _, _, _, _| {},
+    );
+    close(main[16], [0.5 * std::f32::consts::FRAC_1_SQRT_2; 2]);
+    assert!(
+        main.iter()
+            .enumerate()
+            .all(|(index, frame)| index == 16 || *frame == [0.0; 2])
+    );
+}
+
+#[test]
+fn pan_law_checkpoint_ramps_tracks_for_ten_ms_and_master_for_one_block() {
+    use ndms_mixer::PanLaw;
+
+    fn render(mixer: &mut Mixer, output: &mut [Frame]) {
+        mixer.process_inserts(
+            0,
+            output,
+            None,
+            |_, _, frames| frames.fill([0.0, 0.5]),
+            |_, _, _, _, _| {},
+        );
+    }
+
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let doc = document(json!([{"pan":-1}]));
+    let mut track = Mixer::prepare_inserts(&doc, &tempo, 48_000, 73, |_| 0).unwrap();
+    track.set_pan_law(PanLaw::Stereo, true);
+    let mut first = [[0.0; 2]; 240];
+    render(&mut track, &mut first);
+    close(first[0], [0.0; 2]);
+    close(first[239], [0.25 * 239.0 / 480.0, 0.0]);
+    track.set_pan_law(PanLaw::Balance, true);
+    let mut reversed = [[0.0; 2]; 241];
+    render(&mut track, &mut reversed);
+    close(reversed[0], [0.125, 0.0]);
+    close(reversed[240], [0.0; 2]);
+    track.set_pan_law(PanLaw::Stereo, false);
+    render(&mut track, &mut first);
+    close(first[0], [0.25, 0.0]);
+
+    let mut manifest = document(json!([{}])).manifest().clone();
+    manifest["master"]["pan"] = json!(-1);
+    let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let mut master = Mixer::prepare_inserts(&doc, &tempo, 48_000, 73, |_| 0).unwrap();
+    master.set_pan_law(PanLaw::Stereo, true);
+    render(&mut master, &mut first);
+    close(first[0], [0.25 / 240.0, 0.0]);
+    close(first[239], [0.25, 0.0]);
+    master.set_pan_law(PanLaw::Balance, true);
+    master.reset();
+    render(&mut master, &mut first);
+    close(first[0], [0.0; 2]);
+}

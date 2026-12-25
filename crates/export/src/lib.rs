@@ -5,6 +5,7 @@
 mod codec;
 mod peak;
 mod publish;
+mod renderer;
 mod streaming;
 mod track;
 
@@ -23,6 +24,7 @@ use thiserror::Error;
 
 use codec::Output;
 use peak::TruePeak;
+pub use renderer::ExportRenderer;
 pub use streaming::StreamingEncoder;
 pub use track::{FrozenTrack, bounce_range, freeze_track};
 
@@ -112,8 +114,20 @@ pub fn export_mix(
     options: &ExportOptions,
     cancel: &AtomicBool,
 ) -> Result<ExportReport, ExportError> {
+    export_mix_with_renderer(doc, destination, options, cancel, prepare_renderer)
+}
+
+/// Renders with a fresh offline renderer, which may host blocking plug-in workers.
+/// A preparation or processing error prevents publication.
+pub fn export_mix_with_renderer<R: ExportRenderer>(
+    doc: &ProjectDocument,
+    destination: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
+    mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+) -> Result<ExportReport, ExportError> {
     let parent = publish::destination_parent(destination, cancel)?;
-    let mut render = Offline::new(doc, options, cancel)?;
+    let mut render = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
     let mut stage = NamedTempFile::new_in(parent)?;
     let gain = if options.normalize {
         render.normalized(stage.as_file_mut(), parent)?
@@ -142,8 +156,20 @@ pub fn export_stems(
     options: &ExportOptions,
     cancel: &AtomicBool,
 ) -> Result<ExportReport, ExportError> {
+    export_stems_with_renderer(doc, destination, options, cancel, prepare_renderer)
+}
+
+/// Prepares a fresh renderer for the mix and each isolated stem, keeping graph
+/// and hosted plug-in state independent between renders.
+pub fn export_stems_with_renderer<R: ExportRenderer>(
+    doc: &ProjectDocument,
+    destination: &Path,
+    options: &ExportOptions,
+    cancel: &AtomicBool,
+    mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+) -> Result<ExportReport, ExportError> {
     let parent = publish::destination_parent(destination, cancel)?;
-    let mut mix = Offline::new(doc, options, cancel)?;
+    let mut mix = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
     let stem_options = ExportOptions {
         range: Some(mix.range.clone()),
         one_bar_tail: false,
@@ -190,7 +216,7 @@ pub fn export_stems(
             options.format.extension()
         );
         let mut file = File::create_new(stage.path().join(&name))?;
-        let mut render = Offline::new(&isolated, &stem_options, cancel)?;
+        let mut render = Offline::with_renderer(&isolated, &stem_options, cancel, &mut prepare)?;
         render.encode(&mut file, gain)?;
         file.sync_all()?;
         files.push(destination.join(name));
@@ -214,21 +240,35 @@ fn clear_track_sources(track: &mut Value) {
     }
 }
 
-struct Offline<'a> {
-    renderer: Renderer,
+struct Offline<'a, R> {
+    renderer: R,
     range: Range<u64>,
     block: Vec<Frame>,
     options: &'a ExportOptions,
     cancel: &'a AtomicBool,
 }
 
-impl<'a> Offline<'a> {
+impl<'a> Offline<'a, Renderer> {
     fn new(
         doc: &ProjectDocument,
         options: &'a ExportOptions,
         cancel: &'a AtomicBool,
     ) -> Result<Self, ExportError> {
+        Self::with_renderer(doc, options, cancel, &mut prepare_renderer)
+    }
+}
+
+impl<'a, R: ExportRenderer> Offline<'a, R> {
+    fn with_renderer(
+        doc: &ProjectDocument,
+        options: &'a ExportOptions,
+        cancel: &'a AtomicBool,
+        prepare: &mut impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
+    ) -> Result<Self, ExportError> {
         check_cancel(cancel)?;
+        if options.sample_rate == 0 {
+            return Err(RenderError::InvalidSampleRate.into());
+        }
         if options.block_size == 0 || options.block_size > 65_536 {
             return Err(ExportError::Invalid("block size must be in 1..=65536"));
         }
@@ -240,10 +280,16 @@ impl<'a> Offline<'a> {
             let mut manifest = doc.manifest().clone();
             manifest["transport"]["loopOn"] = json!(false);
             manifest["transport"]["metronomeOn"] = json!(false);
-            Renderer::prepare(&doc.with_manifest(manifest)?, options.sample_rate)?
+            prepare(&doc.with_manifest(manifest)?, options.sample_rate)?
         } else {
-            Renderer::prepare(doc, options.sample_rate)?
+            prepare(doc, options.sample_rate)?
         };
+        renderer.validate_for_export()?;
+        if renderer.position() != 0 || renderer.sample_rate() != options.sample_rate {
+            return Err(ExportError::Invalid(
+                "offline renderer must begin at zero at the export sample rate",
+            ));
+        }
         let mut range = options
             .range
             .clone()
@@ -285,28 +331,42 @@ impl<'a> Offline<'a> {
         mut write: impl FnMut(&[Frame]) -> Result<(), ExportError>,
     ) -> Result<(), ExportError> {
         self.render_blocks(|renderer, frames| {
-            process_checked(renderer, frames)?;
+            renderer.render_block(frames)?;
             write(frames)
         })
     }
 
     fn render_blocks(
         &mut self,
-        mut process: impl FnMut(&mut Renderer, &mut [Frame]) -> Result<(), ExportError>,
+        mut process: impl FnMut(&mut R, &mut [Frame]) -> Result<(), ExportError>,
     ) -> Result<(), ExportError> {
         // MIDI voices and DSP state must be the same as playback through the range start.
         while self.renderer.position() < self.range.start {
-            check_cancel(self.cancel)?;
-            let count = (self.range.start - self.renderer.position()).min(self.block.len() as u64);
-            process_checked(&mut self.renderer, &mut self.block[..count as usize])?;
+            self.render_next(self.range.start, |renderer, frames| {
+                Ok(renderer.render_block(frames)?)
+            })?;
         }
         while self.renderer.position() < self.range.end {
-            check_cancel(self.cancel)?;
-            let count = (self.range.end - self.renderer.position()).min(self.block.len() as u64);
-            let block = &mut self.block[..count as usize];
-            process(&mut self.renderer, block)?;
+            self.render_next(self.range.end, &mut process)?;
         }
         check_cancel(self.cancel)
+    }
+
+    fn render_next(
+        &mut self,
+        limit: u64,
+        process: impl FnOnce(&mut R, &mut [Frame]) -> Result<(), ExportError>,
+    ) -> Result<(), ExportError> {
+        check_cancel(self.cancel)?;
+        let start = self.renderer.position();
+        let count = (limit - start).min(self.block.len() as u64);
+        process(&mut self.renderer, &mut self.block[..count as usize])?;
+        if self.renderer.position() != start + count {
+            return Err(ExportError::Invalid(
+                "offline renderer advanced by a different frame count",
+            ));
+        }
+        Ok(())
     }
 
     fn encode(&mut self, file: &mut File, gain: f32) -> Result<(), ExportError> {
@@ -359,12 +419,8 @@ impl<'a> Offline<'a> {
     }
 }
 
-fn process_checked(renderer: &mut Renderer, frames: &mut [Frame]) -> Result<(), ExportError> {
-    renderer.process(frames);
-    if renderer.faulted() {
-        return Err(RenderError::MidiCapacity.into());
-    }
-    Ok(())
+fn prepare_renderer(doc: &ProjectDocument, rate: u32) -> Result<Renderer, ExportError> {
+    Ok(Renderer::prepare(doc, rate)?)
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), ExportError> {

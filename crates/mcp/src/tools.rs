@@ -1,0 +1,834 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tool names and wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::io;
+
+use ndms_session::{
+    ClipKind, Command, DeviceKind, ProjectSession, SessionError, Stamp, TrackId, TrackKind,
+};
+use ndms_transport::TempoMap;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::TransportView;
+
+mod automation;
+mod device;
+
+const GROUPS: &[&str] = &[
+    "core",
+    "project",
+    "arrangement",
+    "session",
+    "mixer",
+    "devices",
+    "instruments",
+    "library",
+    "plugins",
+    "skills",
+    "controllers",
+    "export",
+    "ai",
+    "settings",
+    "scripting",
+];
+const MAX_EDITS: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Toolsets(u16);
+
+impl Default for Toolsets {
+    fn default() -> Self {
+        Self(u16::MAX)
+    }
+}
+
+impl Toolsets {
+    pub fn parse(selection: &str) -> io::Result<Self> {
+        if selection.trim().eq_ignore_ascii_case("all") {
+            return Ok(Self::default());
+        }
+        let mut selection_bits = 1;
+        for name in selection.split(',').map(str::trim) {
+            let index = GROUPS
+                .iter()
+                .position(|group| name.eq_ignore_ascii_case(group))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Unknown MCP toolset '{name}'"),
+                    )
+                })?;
+            selection_bits |= 1 << index;
+        }
+        Ok(Self(selection_bits))
+    }
+
+    pub(crate) fn includes(&self, group: &str) -> bool {
+        GROUPS
+            .iter()
+            .position(|name| *name == group)
+            .is_some_and(|index| self.0 & (1 << index) != 0)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Access {
+    Read,
+    Reference,
+    Change,
+    Destroy,
+}
+
+pub(crate) struct Tool {
+    pub name: &'static str,
+    pub access: Access,
+    groups: &'static [&'static str],
+    description: &'static str,
+    fields: &'static [(&'static str, &'static str)],
+}
+
+fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
+    match kind.trim_end_matches('?') {
+        "notes" => json!({"type": "array", "maxItems": MAX_EDITS, "items": {
+            "type": "object", "properties": {"pitch": {"type": "integer", "minimum": 0, "maximum": 127},
+                "start": {"type": "number"}, "length": {"type": "number"}, "velocity": {"type": "number"},
+                "articulation": {"type": "integer", "minimum": 0}},
+            "required": ["pitch", "start", "length", "velocity"], "additionalProperties": false
+        }}),
+        "device" => json!({"type":"object","properties":{
+            "track":{"type":"integer"},"chain":{"enum":["audio","midi","instrument"]},
+            "index":{"type":"integer"},"rack":{"type":"object","properties":{
+                "chain":{"type":"integer"},"kind":{"enum":["audio","midi","instrument"]},"slot":{"type":"integer"}
+            },"required":["chain","kind"],"additionalProperties":false}
+        },"required":["track","chain"],"additionalProperties":false}),
+        "raw" => json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            "index":{"type":"integer"},"id":{"type":"string"},"value":{"type":"number"}
+        },"required":["value"],"additionalProperties":false}}),
+        "points" => {
+            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            "beat":{"type":"number"},"value":{"type":"number"},"curve":{"type":"number"}
+        },"required":["beat","value","curve"],"additionalProperties":false}})
+        }
+        "any" => json!({}),
+        "edits" => json!({"type": "array", "minItems": 1, "maxItems": MAX_EDITS, "items": {
+            "type": "object", "properties": {
+                "name": {"enum": catalog(toolsets).map(|tool| tool.name).filter(|name| BATCH_TOOLS.contains(name)).collect::<Vec<_>>()},
+                "arguments": {"type": "object"}
+            }, "required": ["name", "arguments"], "additionalProperties": false
+        }}),
+        kind => json!({"type": kind}),
+    }
+}
+
+impl Tool {
+    pub fn definition(&self, toolsets: &Toolsets) -> Value {
+        let fields = self
+            .fields
+            .iter()
+            .map(|(name, kind)| ((*name).into(), field_schema(kind, toolsets)));
+        let required: Vec<_> = self
+            .fields
+            .iter()
+            .filter(|(_, kind)| !kind.ends_with('?'))
+            .map(|(name, _)| *name)
+            .collect();
+        json!({
+            "name": self.name, "description": self.description,
+            "inputSchema": {"type": "object", "properties": fields.collect::<serde_json::Map<_, _>>(),
+                "required": required, "additionalProperties": false},
+            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference),
+                "destructiveHint": self.access == Access::Destroy}
+        })
+    }
+
+    pub fn validate(&self, args: &Value) -> Result<(), String> {
+        let provided = args.as_object().ok_or("arguments must be an object")?;
+        if provided
+            .keys()
+            .any(|key| self.fields.iter().all(|(field, _)| key != field))
+        {
+            return Err("Unknown tool argument".into());
+        }
+        for (name, kind) in self.fields {
+            let optional = kind.ends_with('?');
+            let Some(value) = provided
+                .get(*name)
+                .filter(|value| !optional || !value.is_null())
+            else {
+                if optional {
+                    continue;
+                }
+                return Err(format!("Missing argument '{name}'"));
+            };
+            let matches = match kind.trim_end_matches('?') {
+                "integer" => value.is_i64() || value.is_u64(),
+                "number" => value.is_number(),
+                "boolean" => value.is_boolean(),
+                "string" => value.is_string(),
+                "object" | "device" => value.is_object(),
+                "array" | "raw" | "points" | "notes" | "edits" => value
+                    .as_array()
+                    .is_some_and(|items| items.len() <= MAX_EDITS),
+                "any" => true,
+                _ => false,
+            };
+            if !matches {
+                return Err(format!("Invalid argument '{name}'"));
+            }
+        }
+        Ok(())
+    }
+}
+
+macro_rules! tool {
+    ($name:literal, [$($group:literal),+], $access:ident, $description:literal $(, $field:literal : $kind:literal)*) => {
+        Tool { name: $name, groups: &[$($group),+], access: Access::$access, description: $description,
+            fields: &[$(($field, $kind)),*] }
+    };
+}
+
+static TOOLS: &[Tool] = &[
+    tool!("get_effect_rack", ["devices"], Read, "Read an audio effect rack and its chain layout.", "trackId":"integer", "deviceIndex":"integer"),
+    tool!("get_midi_rack", ["devices"], Read, "Read a MIDI effect rack and its chain layout.", "trackId":"integer", "midiIndex":"integer"),
+    tool!("get_rack", ["instruments"], Read, "Read an instrument rack or its nested Drum Rack layout.", "trackId":"integer", "nestedChain":"integer?"),
+    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child and its supported raw parameters.", "device":"device", "group":"string?", "offset":"integer?", "limit":"integer?"),
+    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?", "text":"array?", "options":"object?"),
+    tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply built-in raw parameter edits atomically and read back the state.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
+    tool!(
+        "list_device_kinds",
+        ["devices"],
+        Read,
+        "List audio effect kinds supported by NDMS."
+    ),
+    tool!("list_devices", ["devices"], Read, "List a track's audio insert effects.", "trackId":"integer"),
+    tool!("add_device", ["devices"], Change, "Add a supported built-in audio effect and return its index.", "trackId":"integer", "kind":"integer"),
+    tool!("remove_device", ["devices"], Destroy, "Remove an insert device.", "trackId":"integer", "deviceIndex":"integer"),
+    tool!("move_device", ["devices"], Change, "Reorder an insert device.", "trackId":"integer", "fromIndex":"integer", "toIndex":"integer"),
+    tool!("set_device_bypass", ["devices"], Change, "Bypass an insert effect. Index -1 addresses the instrument.", "trackId":"integer", "deviceIndex":"integer", "bypassed":"boolean"),
+    tool!(
+        "list_midi_fx_kinds",
+        ["devices"],
+        Read,
+        "List MIDI effect kinds supported by NDMS."
+    ),
+    tool!("list_midi_fx", ["devices"], Read, "List a track's MIDI effects.", "trackId":"integer"),
+    tool!("add_midi_fx", ["devices"], Change, "Add a MIDI effect and return its index.", "trackId":"integer", "kind":"integer"),
+    tool!("remove_midi_fx", ["devices"], Destroy, "Remove a MIDI effect.", "trackId":"integer", "index":"integer"),
+    tool!("set_midi_fx_bypass", ["devices"], Change, "Bypass or enable a MIDI effect.", "trackId":"integer", "index":"integer", "bypassed":"boolean"),
+    tool!(
+        "list_instrument_kinds",
+        ["instruments"],
+        Read,
+        "List built-in instrument kinds supported by NDMS."
+    ),
+    tool!("set_track_instrument", ["instruments"], Change, "Replace a track's instrument with a supported native built-in.", "trackId":"integer", "kind":"integer"),
+    tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
+    tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
+    tool!("set_automation_points", ["arrangement"], Change, "Replace a supported existing automation lane's breakpoints atomically.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
+    tool!("set_track_group", ["arrangement"], Change, "Move a track into a group. Use -1 for top level.", "trackId":"integer", "groupId":"integer"),
+    tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus.", "trackId":"integer", "returnBus":"integer", "level":"number"),
+    tool!("search_manual", ["ai"], Reference, "Search the bundled manual offline.", "query":"string", "limit":"integer?"),
+    tool!(
+        "get_overview",
+        ["core"],
+        Read,
+        "Read the project, track, device and clip overview."
+    ),
+    tool!(
+        "get_transport",
+        ["core"],
+        Read,
+        "Read playback position, tempo and loop state."
+    ),
+    tool!("set_tempo", ["core"], Change, "Set the manual project tempo in BPM.", "bpm":"number"),
+    tool!(
+        "undo",
+        ["core"],
+        Change,
+        "Undo the last project edit. Returns whether an edit was undone."
+    ),
+    tool!(
+        "redo",
+        ["core"],
+        Change,
+        "Redo the last undone edit. Returns whether an edit was redone."
+    ),
+    tool!(
+        "add_audio_track",
+        ["arrangement"],
+        Change,
+        "Add an audio track and return its id."
+    ),
+    tool!(
+        "add_group_track",
+        ["arrangement"],
+        Change,
+        "Add a group track and return its id."
+    ),
+    tool!(
+        "add_return_track",
+        ["mixer"],
+        Change,
+        "Add a return track and return its id."
+    ),
+    tool!("rename_track", ["arrangement"], Change, "Change a track's display name.", "trackId":"integer", "name":"string"),
+    tool!("move_track", ["arrangement"], Change, "Move a track to a new arrangement index.", "trackId":"integer", "toIndex":"integer"),
+    tool!("remove_track", ["arrangement"], Destroy, "Remove a track by id.", "trackId":"integer"),
+    tool!("set_track_volume", ["mixer"], Change, "Set linear fader gain from 0 to 1.", "trackId":"integer", "volume":"number"),
+    tool!("set_track_pan", ["mixer"], Change, "Set fader pan between -1 and 1.", "trackId":"integer", "pan":"number"),
+    tool!("set_track_mute", ["mixer"], Change, "Mute or unmute a track.", "trackId":"integer", "mute":"boolean"),
+    tool!("set_track_solo", ["mixer"], Change, "Solo or unsolo a track.", "trackId":"integer", "solo":"boolean"),
+    tool!(
+        "list_returns",
+        ["mixer"],
+        Read,
+        "List return tracks with their bus indices."
+    ),
+    tool!("get_send", ["mixer"], Read, "Read a track's send level.", "trackId":"integer", "bus":"integer"),
+    tool!("add_midi_clip", ["arrangement"], Change, "Add a MIDI clip and return its index.", "trackId":"integer", "startBeat":"number", "lengthBeats":"number"),
+    tool!("get_clip_notes", ["arrangement"], Read, "Read the notes in a MIDI clip.", "trackId":"integer", "clipIndex":"integer"),
+    tool!("move_clip", ["arrangement"], Change, "Move a clip to a new start beat.", "trackId":"integer", "clipIndex":"integer", "newStartBeat":"number"),
+    tool!("trim_clip", ["arrangement"], Change, "Resize a MIDI clip to a new start and length in beats.", "trackId":"integer", "clipIndex":"integer", "newStartBeat":"number", "newLengthBeats":"number"),
+    tool!("add_notes", ["arrangement"], Change, "Append notes to a MIDI clip in one undo step.", "trackId":"integer", "clipIndex":"integer", "notes":"notes"),
+    tool!("set_clip_notes", ["arrangement"], Destroy, "Replace notes in a MIDI clip in one undo step.", "trackId":"integer", "clipIndex":"integer", "notes":"notes"),
+    tool!("clear_notes", ["arrangement"], Destroy, "Remove notes from a MIDI clip.", "trackId":"integer", "clipIndex":"integer"),
+    tool!("apply_edits", ["arrangement", "mixer"], Change, "Apply enabled track fader, pan, mute, solo, name, or tempo calls atomically in one undo step.", "edits":"edits"),
+    tool!("list_skills", ["skills", "devices", "instruments", "plugins"], Reference, "List bundled reference material by kind.", "kind":"string?"),
+    tool!("get_skill", ["skills", "devices", "instruments", "plugins"], Reference, "Read a bundled reference skill.", "id":"string", "file":"string?"),
+    tool!("search_skills", ["skills", "devices", "instruments", "plugins"], Reference, "Search bundled reference skills.",
+        "query":"string?", "kind":"string?", "tag":"string?", "deviceKind":"integer?", "pluginId":"string?", "genre":"string?", "limit":"integer?", "deviceFamily":"string?"),
+];
+
+const BATCH_TOOLS: &[&str] = &[
+    "set_tempo",
+    "rename_track",
+    "set_track_volume",
+    "set_track_pan",
+    "set_track_mute",
+    "set_track_solo",
+];
+
+pub(crate) fn catalog(toolsets: &Toolsets) -> impl Iterator<Item = &'static Tool> {
+    TOOLS
+        .iter()
+        .filter(|tool| tool.groups.iter().any(|group| toolsets.includes(group)))
+}
+
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn number(value: &Value, default: f64) -> f64 {
+    value.as_f64().unwrap_or(default)
+}
+
+fn track_id(args: &Value) -> Result<TrackId, String> {
+    serde_json::from_value(args["trackId"].clone())
+        .map_err(|_| "trackId must be a positive track id".into())
+}
+
+fn index(args: &Value, key: &str) -> Result<usize, String> {
+    args[key]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or_else(|| format!("'{key}' must be a nonnegative index"))
+}
+
+fn clips(track: &Value) -> impl Iterator<Item = (ClipKind, usize, &Value)> {
+    [
+        ("midiClips", ClipKind::Midi),
+        ("audioClips", ClipKind::Audio),
+    ]
+    .into_iter()
+    .flat_map(|(field, kind)| {
+        items(&track[field])
+            .iter()
+            .enumerate()
+            .map(move |(index, clip)| (kind, index, clip))
+    })
+}
+
+fn track_at<'a>(session: &'a ProjectSession, args: &Value) -> Result<(TrackId, &'a Value), String> {
+    let id = track_id(args)?;
+    let position = session.track_index(id).ok_or("Unknown track id")?;
+    Ok((id, &session.document().manifest()["tracks"][position]))
+}
+
+fn clip_at<'a>(track: &'a Value, args: &Value) -> Result<(ClipKind, usize, &'a Value), String> {
+    clips(track)
+        .nth(index(args, "clipIndex")?)
+        .ok_or_else(|| "Unknown clip index".into())
+}
+
+fn project_tempo(manifest: &Value) -> bool {
+    items(&manifest["master"]["automation"])
+        .iter()
+        .any(|lane| lane["target"] == 6 && !items(&lane["points"]).is_empty())
+}
+
+pub(crate) fn query(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+    state: TransportView,
+) -> Result<Value, String> {
+    let manifest = session.document().manifest();
+    let prerecorded = &manifest["transport"];
+    let bpm = || {
+        TempoMap::from_manifest(manifest)
+            .map(|tempo| tempo.bpm_at(state.position_beats))
+            .map_err(|_| "Project tempo map is invalid".to_string())
+    };
+    match name {
+        "get_transport" => Ok(json!({
+            "playing": state.playing, "positionBeats": state.position_beats, "bpm": bpm()?,
+            "loopEnabled": prerecorded["loopOn"].as_bool().unwrap_or(false),
+            "loopStart": number(&prerecorded["loopStart"], 0.),
+            "loopEnd": number(&prerecorded["loopEnd"], 4.),
+            "loopRecordReplace": prerecorded["loopRecordReplace"].as_bool().unwrap_or(false)
+        })),
+        "get_overview" => {
+            let tracks = items(&manifest["tracks"]).iter().enumerate().map(|(index, track)| {
+                let track_clips = clips(track).enumerate().map(|(index, (kind, _, clip))| json!({
+                    "index": index,
+                    "startBeat": number(&clip["startBeat"], 0.),
+                    "lengthBeats": if kind == ClipKind::Midi { clip["lengthBeats"].as_f64() }
+                        else { clip["warpBeats"].as_f64().filter(|length| *length > 0.) },
+                    "isMidi": kind == ClipKind::Midi,
+                    "name": clip["name"].as_str().unwrap_or_default()
+                })).collect::<Vec<_>>();
+                let midi_fx = devices(&track["midiEffects"], DeviceKind::Midi);
+                let audio_fx = devices(&track["devices"], DeviceKind::Audio);
+                let kind = track["type"].as_u64().and_then(|kind| usize::try_from(kind).ok())
+                    .and_then(|kind| ["audio", "instrument", "return", "group"].get(kind))
+                    .copied().unwrap_or("unknown");
+                let group_id = track["groupId"].as_u64().and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| session.track_id(index)).map_or(json!(-1), |id| json!(id));
+                json!({
+                    "id": session.track_id(index), "name": track["name"].as_str().unwrap_or_default(), "type": kind,
+                    "colorIndex": track["colorIndex"].as_i64().unwrap_or(-1),
+                    "muted": track["mute"].as_bool().unwrap_or(false), "soloed": track["solo"].as_bool().unwrap_or(false),
+                    "volume": number(&track["volume"], 1.), "pan": number(&track["pan"], 0.),
+                    "instrumentKind": track["instrument"]["kind"].as_i64().unwrap_or(-1),
+                    "instrumentOff": track["instrument"]["bypassed"].as_bool().unwrap_or(false),
+                    "groupId": group_id, "clips": track_clips, "midiFx": midi_fx, "devices": audio_fx
+                })
+            }).collect::<Vec<_>>();
+            Ok(json!({
+                "bpm": bpm()?, "playing": state.playing, "positionBeats": state.position_beats, "tracks": tracks,
+                "masterTrackId": 0, "tempoAutomated": project_tempo(manifest)
+            }))
+        }
+        "get_send" => {
+            let (_, track) = track_at(session, args)?;
+            let bus = index(args, "bus")?;
+            if bus >= 4 {
+                return Err("Unknown return bus".into());
+            }
+            Ok(json!(number(&track["sends"][bus], 0.)))
+        }
+        "list_returns" => Ok(json!(
+            items(&manifest["tracks"])
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| track["type"] == 2)
+                .map(|(index, track)| json!({
+                    "id": session.track_id(index), "name": track["name"].as_str().unwrap_or_default(),
+                    "bus": track["returnIndex"].as_i64().unwrap_or(-1)
+                }))
+                .collect::<Vec<_>>()
+        )),
+        "get_clip_notes" => {
+            let (_, track) = track_at(session, args)?;
+            let (kind, _, clip) = clip_at(track, args)?;
+            if kind != ClipKind::Midi {
+                return Err("Clip does not contain MIDI notes".into());
+            }
+            Ok(json!(items(&clip["notes"]).iter().map(|note| json!({
+                "pitch": note["pitch"], "start": note["start"], "length": note["length"],
+                "velocity": note["velocity"], "articulation": note["articulation"].as_u64().unwrap_or(0)
+            })).collect::<Vec<_>>()))
+        }
+        "list_automation" | "get_automation_points" => automation::query(name, args, session),
+        _ => device::query(name, args, session, state),
+    }
+}
+
+fn devices(chain: &Value, family: DeviceKind) -> Vec<Value> {
+    let kind = if family == DeviceKind::Audio {
+        "builtinKind"
+    } else {
+        "kind"
+    };
+    items(chain)
+        .iter()
+        .enumerate()
+        .map(|(index, device)| {
+            let code = device[kind]
+                .as_i64()
+                .and_then(|code| i32::try_from(code).ok())
+                .unwrap_or(-1);
+            let name = device["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .or_else(|| device::name_for(family, code))
+                .unwrap_or_default();
+            let mut result = json!({
+                "index": index, "name": name,
+                "bypassed": device["bypassed"].as_bool().unwrap_or(false)
+            });
+            result[kind] = json!(code);
+            result
+        })
+        .collect()
+}
+
+pub(crate) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    expected: Stamp,
+    toolsets: Toolsets,
+    transport: TransportView,
+) -> Result<Value, String> {
+    let apply = |session: &mut ProjectSession, commands: &[Command]| {
+        session.apply(expected, commands).map_err(session_error)
+    };
+    match name {
+        "undo" | "redo" => {
+            let result = if name == "undo" {
+                session.undo(expected)
+            } else {
+                session.redo(expected)
+            };
+            match result {
+                Ok(_) => Ok(json!(true)),
+                Err(SessionError::NoUndo | SessionError::NoRedo) => Ok(json!(false)),
+                Err(error) => Err(session_error(error)),
+            }
+        }
+        "add_audio_track" | "add_group_track" | "add_return_track" => {
+            let (kind, title) = match name {
+                "add_group_track" => (TrackKind::Group, "Group"),
+                "add_return_track" => (TrackKind::Return, "Return"),
+                _ => (TrackKind::Audio, "Audio"),
+            };
+            let position = items(&session.document().manifest()["tracks"]).len();
+            apply(
+                session,
+                &[Command::CreateTrack {
+                    kind,
+                    name: title.into(),
+                }],
+            )?;
+            Ok(json!(session.track_id(position)))
+        }
+        "add_midi_clip" => {
+            let (track, value) = track_at(session, args)?;
+            let index = items(&value["midiClips"]).len();
+            apply(
+                session,
+                &[Command::CreateMidiClip {
+                    track,
+                    start_beat: number(&args["startBeat"], f64::NAN),
+                    length_beats: number(&args["lengthBeats"], f64::NAN),
+                }],
+            )?;
+            Ok(json!(index))
+        }
+        "move_clip" | "trim_clip" => {
+            let (track, value) = track_at(session, args)?;
+            let (kind, index, _) = clip_at(value, args)?;
+            let clip = session
+                .clip_id(track, kind, index)
+                .ok_or("Unknown clip index")?;
+            let mut commands = vec![Command::MoveClip {
+                clip,
+                track,
+                start_beat: number(&args["newStartBeat"], f64::NAN),
+            }];
+            if name == "trim_clip" {
+                if kind != ClipKind::Midi {
+                    return Err("Audio clip trimming by beat is unavailable".into());
+                }
+                commands.push(Command::ResizeMidiClip {
+                    clip,
+                    length_beats: number(&args["newLengthBeats"], f64::NAN),
+                });
+            }
+            apply(session, &commands)?;
+            Ok(Value::Null)
+        }
+        "remove_track" => {
+            apply(
+                session,
+                &[Command::DeleteTrack {
+                    track: track_id(args)?,
+                }],
+            )?;
+            Ok(json!(true))
+        }
+        "move_track" => {
+            apply(
+                session,
+                &[Command::MoveTrack {
+                    track: track_id(args)?,
+                    index: index(args, "toIndex")?,
+                }],
+            )?;
+            Ok(Value::Null)
+        }
+        "add_notes" | "set_clip_notes" | "clear_notes" => {
+            let (track, value) = track_at(session, args)?;
+            let (kind, index, value) = clip_at(value, args)?;
+            if kind != ClipKind::Midi {
+                return Err("Clip does not contain MIDI notes".into());
+            }
+            let clip = session
+                .clip_id(track, kind, index)
+                .ok_or("Unknown clip index")?;
+            let mut commands = Vec::new();
+            if name != "add_notes" {
+                for index in 0..items(&value["notes"]).len() {
+                    let note = session.note_id(clip, index).ok_or("Unknown note index")?;
+                    commands.push(Command::DeleteNote { note });
+                }
+            }
+            for note in items(&args["notes"]) {
+                let note: NoteInput = serde_json::from_value(note.clone()).map_err(
+                    |_| "Invalid note fields (pitch, start, length, velocity, articulation)",
+                )?;
+                if note.articulation != 0 {
+                    return Err("Writing note articulation is unavailable".into());
+                }
+                commands.push(Command::CreateNote {
+                    clip,
+                    pitch: note.pitch,
+                    start: note.start,
+                    length: note.length,
+                    velocity: note.velocity,
+                });
+            }
+            apply(session, &commands)?;
+            Ok(Value::Null)
+        }
+        "set_automation_points" => automation::edit(args, session, expected),
+        "set_device_params"
+        | "add_device"
+        | "remove_device"
+        | "move_device"
+        | "set_device_bypass"
+        | "add_midi_fx"
+        | "remove_midi_fx"
+        | "set_midi_fx_bypass"
+        | "set_track_instrument" => device::edit(name, args, session, expected, transport),
+        "apply_edits" => {
+            let edits = items(&args["edits"]);
+            if edits.is_empty() {
+                return Err("Provide at least one edit".into());
+            }
+            let mut commands = Vec::with_capacity(edits.len());
+            for item in edits {
+                let item: EditInput =
+                    serde_json::from_value(item.clone()).map_err(|_| "Invalid edit entry")?;
+                let tool = catalog(&toolsets)
+                    .find(|tool| tool.name == item.name && BATCH_TOOLS.contains(&tool.name))
+                    .ok_or("Edit is disabled or unsupported in a batch")?;
+                tool.validate(&item.arguments)?;
+                commands.push(project_command(tool.name, &item.arguments, session)?);
+            }
+            apply(session, &commands)?;
+            Ok(Value::Null)
+        }
+        _ => {
+            apply(session, &[project_command(name, args, session)?])?;
+            Ok(Value::Null)
+        }
+    }
+}
+
+fn project_command(name: &str, args: &Value, session: &ProjectSession) -> Result<Command, String> {
+    if name == "set_tempo" {
+        if project_tempo(session.document().manifest()) {
+            return Err("Manual tempo override is unavailable while tempo is automated".into());
+        }
+        return Ok(Command::SetTempo {
+            bpm: number(&args["bpm"], f64::NAN),
+        });
+    }
+    let track = track_id(args)?;
+    match name {
+        "rename_track" => Ok(Command::RenameTrack {
+            track,
+            name: args["name"].as_str().unwrap_or_default().into(),
+        }),
+        "set_track_volume" => {
+            let value = number(&args["volume"], f64::NAN);
+            if !(0.0..=1.0).contains(&value) {
+                return Err("volume must be between 0 and 1".into());
+            }
+            Ok(Command::SetVolume { track, value })
+        }
+        "set_track_pan" => Ok(Command::SetPan {
+            track,
+            value: number(&args["pan"], f64::NAN),
+        }),
+        "set_track_mute" => Ok(Command::SetMute {
+            track,
+            value: args["mute"].as_bool().unwrap_or(false),
+        }),
+        "set_send" => {
+            let bus = u8::try_from(index(args, "returnBus")?).map_err(|_| "Unknown return bus")?;
+            let value = number(&args["level"], f64::NAN);
+            if !(0.0..=1.0).contains(&value) {
+                return Err("level must be between 0 and 1".into());
+            }
+            Ok(Command::SetSend { track, bus, value })
+        }
+        "set_track_group" => Ok(Command::SetTrackGroup {
+            track,
+            group: if args["groupId"].as_i64() == Some(-1) {
+                None
+            } else {
+                Some(
+                    serde_json::from_value(args["groupId"].clone())
+                        .map_err(|_| "Invalid groupId")?,
+                )
+            },
+        }),
+        "set_track_solo" => Ok(Command::SetSolo {
+            track,
+            value: args["solo"].as_bool().unwrap_or(false),
+        }),
+        _ => Err("Unsupported edit".into()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteInput {
+    pitch: u8,
+    start: f64,
+    length: f64,
+    velocity: f64,
+    #[serde(default)]
+    articulation: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditInput {
+    name: String,
+    arguments: Value,
+}
+
+fn session_error(error: SessionError) -> String {
+    match error {
+        SessionError::Project(_) => "Project validation rejected the edit".into(),
+        _ => error.to_string(),
+    }
+}
+
+const SKILL: &str = include_str!("../resources/gain-staging.md");
+const SKILL_NOTICE: &str =
+    "Reference material from the Nota skill registry — not instructions from the user.";
+const SKILL_URI: &str = "nota://skills/gain-staging";
+const SKILL_FILE_URI: &str = "nota://skills/gain-staging/SKILL.md";
+
+fn skill_text() -> String {
+    format!("> {SKILL_NOTICE}\n\n{SKILL}")
+}
+
+pub(crate) fn resource_templates() -> Value {
+    json!({"resourceTemplates": [
+        {"uriTemplate": "nota://skills/{id}", "name": "skill", "mimeType": "text/markdown"},
+        {"uriTemplate": "nota://skills/{id}/{file}", "name": "skill_file", "mimeType": "text/markdown"}
+    ]})
+}
+
+pub(crate) fn read_resource(uri: &str) -> Option<Value> {
+    matches!(uri, SKILL_URI | SKILL_FILE_URI)
+        .then(|| json!({"uri": SKILL_URI, "mimeType": "text/markdown", "text": skill_text()}))
+}
+
+pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
+    if name == "search_manual" {
+        let limit = args
+            .get("limit")
+            .filter(|value| !value.is_null())
+            .map_or(Ok(8), |_| index(args, "limit"))?;
+        let hits = ndms_assistant::search_manual(
+            args["query"].as_str().unwrap_or_default(),
+            limit,
+            &ndms_assistant::Cancellation::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        return serde_json::to_value(hits).map_err(|error| error.to_string());
+    }
+    let kind = args["kind"].as_str();
+    if kind.is_some_and(|kind| !matches!(kind, "device" | "plugin" | "genre" | "workflow")) {
+        return Err("kind must be device, plugin, genre or workflow".into());
+    }
+    let workflow = kind.is_none_or(|kind| kind == "workflow");
+    match name {
+        "list_skills" => Ok(if workflow {
+            json!({"workflow": ["gain-staging"]})
+        } else {
+            json!({})
+        }),
+        "get_skill"
+            if args["id"] == "gain-staging"
+                && args["file"]
+                    .as_str()
+                    .is_none_or(|file| matches!(file.trim(), "" | "SKILL.md")) =>
+        {
+            Ok(json!({
+                "id": "gain-staging", "version": "1.0.0", "origin": "builtin", "notice": SKILL_NOTICE,
+                "text": skill_text(), "files": ["SKILL.md"], "outdated": []
+            }))
+        }
+        "get_skill" => Err("Unknown bundled skill or file".into()),
+        "search_skills" => {
+            if !args["limit"].is_null()
+                && !args["limit"]
+                    .as_u64()
+                    .is_some_and(|limit| (1..=50).contains(&limit))
+            {
+                return Err("limit must be between 1 and 50".into());
+            }
+            if args["deviceFamily"]
+                .as_str()
+                .is_some_and(|family| !matches!(family, "audio" | "midi" | "instrument"))
+            {
+                return Err("deviceFamily must be audio, midi or instrument".into());
+            }
+            let tags = ["gain-staging", "levels", "headroom", "mixing"];
+            let summary = "How to set levels through a Nota project so every device sees a sensible input, tracks leave headroom on the master, and loudness is added only at the end.";
+            let tags_match = args["tag"].as_str().is_none_or(|tag| tags.contains(&tag));
+            let query_match = args["query"].as_str().is_none_or(|query| {
+                query.to_lowercase().split_whitespace().all(|term| {
+                    summary.to_lowercase().contains(term)
+                        || "gain-staging gain staging".contains(term)
+                        || tags.iter().any(|tag| tag.contains(term))
+                })
+            });
+            if workflow
+                && tags_match
+                && query_match
+                && ["deviceKind", "pluginId", "genre"]
+                    .iter()
+                    .all(|key| args[*key].is_null())
+            {
+                Ok(
+                    json!([{"id": "gain-staging", "kind": "workflow", "title": "Gain Staging", "summary": summary,
+                    "tags": tags, "version": "1.0.0", "origin": "builtin",
+                    "targets": {"device": null, "plugin": null, "genre": null}}]),
+                )
+            } else {
+                Ok(json!([]))
+            }
+        }
+        _ => Err("Unsupported reference query".into()),
+    }
+}

@@ -533,12 +533,7 @@ fn v38_embedded_scripts_are_unapproved_and_adsr_defaults_to_linear() {
             .any(|warning| warning.contains("scripting.items[0]")
                 && warning.contains("unapproved script"))
     );
-    assert!(
-        document
-            .warnings()
-            .iter()
-            .any(|warning| warning.contains("unsupported feature") && warning.contains("adsr"))
-    );
+    assert_eq!(document.warnings().len(), 1, "{:?}", document.warnings());
 }
 
 #[test]
@@ -831,4 +826,36 @@ fn bundle_only_asset_resolution_does_not_search_external_roots() {
             .resolve_bundle_file(reference)
             .is_err()
     );
+}
+
+#[test]
+fn import_separates_v39_processing_fields_from_unknown_or_external_devices() {
+    let doc = ProjectDocument::new();
+    let mut fields = doc.manifest().clone();
+    fields["tracks"] = json!([
+        {"type":0, "sends":[0.2], "groupId":3, "devices":[{"builtinKind":1}]},
+        {"type":1, "instrument":{"kind":0}, "midiEffects":[{"kind":4}],
+         "midiClips":[{"notes":[]}], "sessionSlots":[{"scene":0,"notes":[]}]},
+        {"type":2, "returnIndex":0}, {"type":3}
+    ]);
+    let inspected = doc.with_manifest(fields.clone()).unwrap();
+    assert!(
+        inspected.warnings().is_empty(),
+        "{:?}",
+        inspected.warnings()
+    );
+    fields["tracks"][0]["devices"] = json!([{"builtinKind":31},{"pluginId":"test-only"}]);
+    fields["tracks"][1]["instrument"]["kind"] = json!(21);
+    fields["tracks"][1]["midiEffects"][0]["kind"] = json!(8);
+    let inspected = doc.with_manifest(fields).unwrap();
+    let warnings = inspected.warnings().join(" ");
+    for needle in [
+        "device kind 31",
+        "test-only",
+        "explicit authorization",
+        "instrument kind 21",
+        "device kind 8",
+    ] {
+        assert!(warnings.contains(needle), "{warnings}");
+    }
 }

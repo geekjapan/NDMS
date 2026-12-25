@@ -1,0 +1,1097 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Button, ComboBox, RichText, ScrollArea, Ui};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use serde_json::Value;
+
+use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
+
+mod parameters;
+#[cfg(target_os = "macos")]
+mod plugins;
+mod racks;
+use parameters::{AutomationEditor, parameter_groups, parameters};
+use racks::{RackInspector, rack_kind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostedApproval {
+    pub(crate) stamp: Stamp,
+    pub(crate) track: TrackId,
+    pub(crate) device: DeviceId,
+    pub(crate) plugin_id: ndms_plugins::PluginId,
+}
+
+#[derive(Default)]
+pub(crate) struct DeviceEditor {
+    selected: Option<DeviceId>,
+    instrument_values: Option<InstrumentValues>,
+    automation_support: Option<AutomationSupport>,
+    automation: AutomationEditor,
+    racks: RackInspector,
+    #[cfg(target_os = "macos")]
+    plugins: plugins::PluginInspector,
+}
+
+struct InstrumentValues {
+    stamp: Stamp,
+    track: Option<TrackId>,
+    values: Option<Result<Vec<f32>, String>>,
+}
+
+struct AutomationSupport {
+    stamp: Stamp,
+    device: DeviceId,
+    parameters: Result<Vec<usize>, String>,
+}
+
+#[derive(Clone, Copy)]
+struct Card<'a> {
+    id: DeviceId,
+    stage: DeviceKind,
+    slot: usize,
+    value: &'a Value,
+}
+
+impl DeviceEditor {
+    pub(crate) fn poll_plugin(
+        &mut self,
+        ctx: &egui::Context,
+        session: Option<&ProjectSession>,
+    ) -> Option<Command> {
+        #[cfg(target_os = "macos")]
+        return self.plugins.poll(ctx, session);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (ctx, session);
+            None
+        }
+    }
+
+    pub(crate) fn poll_runtime_approval(&mut self) -> Option<HostedApproval> {
+        #[cfg(target_os = "macos")]
+        return self.plugins.take_approval();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    pub(crate) fn refresh(&mut self, session: &ProjectSession, track: Option<TrackId>) {
+        let stamp = session.stamp();
+        let node = track
+            .and_then(|track| session.track_index(track))
+            .map(|index| &session.document().manifest()["tracks"][index]);
+        if !self
+            .instrument_values
+            .as_ref()
+            .is_some_and(|cached| cached.stamp == stamp && cached.track == track)
+        {
+            let values = node
+                .map(|track| &track["instrument"])
+                .filter(|instrument| matches!(instrument["kind"].as_i64(), Some(0 | 6 | 7)))
+                .map(|instrument| {
+                    ndms_instruments::read_parameter_values(session.document(), instrument)
+                        .map_err(|error| error.to_string())
+                });
+            self.instrument_values = Some(InstrumentValues {
+                stamp,
+                track,
+                values,
+            });
+        }
+
+        let selected = track
+            .zip(node)
+            .zip(self.selected)
+            .and_then(|((track, node), id)| {
+                [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
+                    .into_iter()
+                    .find_map(|stage| {
+                        stage_values(node, stage)
+                            .iter()
+                            .enumerate()
+                            .find(|(slot, _)| session.device_id(track, stage, *slot) == Some(id))
+                            .map(|(slot, value)| Card {
+                                id,
+                                stage,
+                                slot,
+                                value,
+                            })
+                    })
+            });
+        self.racks.refresh(session.document(), stamp, selected);
+        if let Some(card) =
+            selected.filter(|card| card.stage == DeviceKind::Audio && rack_kind(*card).is_none())
+            && !self
+                .automation_support
+                .as_ref()
+                .is_some_and(|cached| cached.stamp == stamp && cached.device == card.id)
+        {
+            self.automation_support = Some(AutomationSupport {
+                stamp,
+                device: card.id,
+                parameters: parameters::automation_support(card),
+            });
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        selected_track: Option<TrackId>,
+        commands: &mut Vec<Command>,
+    ) {
+        let Some((track, index)) =
+            selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
+        else {
+            ui.label(theme::secondary("Select a track to edit its devices."));
+            return;
+        };
+        let tracks = array(&session.document().manifest()["tracks"]);
+        let node = &tracks[index];
+
+        ui.add(egui::Label::new(theme::strong(track_name(node, index), 15.0)).truncate());
+        ui.separator();
+        ScrollArea::vertical()
+            .id_salt(("device-chain", track))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for stage in [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio] {
+                    if stage != DeviceKind::Audio && node["type"].as_u64() != Some(1) {
+                        continue;
+                    }
+                    let values = stage_values(node, stage);
+                    let insert = stage != DeviceKind::Instrument
+                        || values.is_empty()
+                        || pristine_instrument(&values[0]);
+                    ui.push_id(stage_label(stage), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(theme::strong(stage_label(stage), 13.0));
+                            if insert && let Some(builtin_kind) = add_device(ui, stage) {
+                                commands.push(Command::InsertDevice {
+                                    track,
+                                    kind: stage,
+                                    builtin_kind,
+                                    index: if stage == DeviceKind::Instrument {
+                                        0
+                                    } else {
+                                        values.len()
+                                    },
+                                });
+                            }
+                        });
+
+                        #[cfg(target_os = "macos")]
+                        if stage == DeviceKind::Audio {
+                            self.plugins.catalog(ui, track, values.len(), commands);
+                        }
+
+                        if values.is_empty() {
+                            ui.label(theme::secondary(match stage {
+                                DeviceKind::Midi => "MIDI passes through.",
+                                DeviceKind::Instrument => "No instrument.",
+                                DeviceKind::Audio => "Audio passes through.",
+                            }));
+                        }
+
+                        for (slot, value) in values.iter().enumerate() {
+                            if let Some(id) = session.device_id(track, stage, slot) {
+                                let card = Card {
+                                    id,
+                                    stage,
+                                    slot,
+                                    value,
+                                };
+                                let chain = Chain {
+                                    session,
+                                    track,
+                                    tracks,
+                                    node,
+                                    len: values.len(),
+                                };
+                                ui.push_id(id, |ui| self.card(ui, card, chain, commands));
+                            }
+                        }
+                    });
+                    ui.add_space(5.0);
+                }
+            });
+    }
+
+    fn card(&mut self, ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
+        let name = card_name(card);
+        let open = self.selected == Some(card.id);
+        let bypassed = card.value["bypassed"].as_bool().unwrap_or(false);
+        theme::panel(if open { SELECTED } else { PANEL }, 8, 6)
+            .corner_radius(4.0)
+            .stroke(egui::Stroke::new(1.0, LINE))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.spacing_mut().interact_size.y = 22.0;
+
+                let title = ui.add(
+                    Button::new(theme::strong(&name, 13.0))
+                        .selected(open)
+                        .truncate()
+                        .min_size(egui::vec2(ui.available_width(), 22.0)),
+                );
+                if title.on_hover_text(&name).clicked() {
+                    self.selected = if open { None } else { Some(card.id) };
+                    ui.ctx().request_repaint();
+                }
+
+                let mut bypass = bypassed;
+                let plugin = kind(card) == Some(-1) || card.value["pluginId"].is_string();
+                #[cfg(target_os = "macos")]
+                let can_activate =
+                    !plugin || !bypassed || self.plugins.processing_allowed(chain.session, card);
+                #[cfg(not(target_os = "macos"))]
+                let can_activate = !plugin || !bypassed;
+                let bypass_response = ui
+                    .add_enabled(can_activate, egui::Checkbox::new(&mut bypass, "Bypass"))
+                    .on_hover_text(format!("Bypass {name}"))
+                    .on_disabled_hover_text("Plug-in playback requires explicit activation.");
+                bypass_response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Checkbox,
+                        true,
+                        bypass,
+                        format!("Bypass {name}"),
+                    )
+                });
+                if bypass_response.changed() {
+                    commands.push(Command::SetDeviceBypass {
+                        device: card.id,
+                        bypassed: bypass,
+                    });
+                }
+                if !open {
+                    return;
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    if card.stage != DeviceKind::Instrument {
+                        for (label, slot) in [
+                            ("Move up", card.slot.checked_sub(1)),
+                            (
+                                "Move down",
+                                (card.slot + 1 < chain.len).then_some(card.slot + 1),
+                            ),
+                        ] {
+                            if ui.add_enabled(slot.is_some(), Button::new(label)).clicked()
+                                && let Some(index) = slot
+                            {
+                                commands.push(Command::MoveDevice {
+                                    device: card.id,
+                                    index,
+                                });
+                            }
+                        }
+                    }
+                    if ui.button("Remove").clicked() {
+                        commands.push(Command::RemoveDevice { device: card.id });
+                    }
+                });
+
+                #[cfg(target_os = "macos")]
+                if plugins::supported(card) {
+                    self.plugins.show(ui, chain.session, chain.track, card);
+                    return;
+                }
+                if rack_kind(card).is_some() {
+                    self.racks.show(ui, chain.session.stamp(), card, commands);
+                    return;
+                }
+                if let Some(reason) = unsupported(card) {
+                    ui.label(RichText::new(reason).color(WARNING).size(12.0));
+                    return;
+                }
+                if card.stage == DeviceKind::Instrument && kind(card) == Some(1) {
+                    sample_selector(ui, card, chain.tracks, commands);
+                }
+                if card.stage == DeviceKind::Audio
+                    && kind(card)
+                        .and_then(|kind| u32::try_from(kind).ok())
+                        .filter(|kind| *kind != 27)
+                        .and_then(ndms_effects::builtin_accepts_sidechain)
+                        == Some(true)
+                {
+                    sidechain(ui, card, chain, commands);
+                }
+
+                let cached = self.instrument_values.as_ref().filter(|cache| {
+                    cache.stamp == chain.session.stamp() && cache.track == Some(chain.track)
+                });
+                let instrument = cached.and_then(|cached| cached.values.as_ref());
+                match parameters(card.stage, card.value, instrument) {
+                    Ok(params) if !params.is_empty() => {
+                        ui.separator();
+                        if let Some(support) = self.automation_support.as_ref().filter(|cached| {
+                            cached.stamp == chain.session.stamp() && cached.device == card.id
+                        }) {
+                            match &support.parameters {
+                                Ok(eligible) => self.automation.show(
+                                    ui,
+                                    card,
+                                    &chain.node["automation"],
+                                    &params,
+                                    eligible,
+                                    commands,
+                                ),
+                                Err(error) => {
+                                    ui.collapsing("Automation", |ui| {
+                                        ui.label(RichText::new(error).color(WARNING).size(12.0));
+                                    });
+                                }
+                            }
+                        }
+                        parameter_groups(ui, &params, |index, value| {
+                            commands.push(Command::SetDeviceParameter {
+                                device: card.id,
+                                index,
+                                value,
+                            });
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(reason) => {
+                        ui.label(RichText::new(reason).color(WARNING).size(12.0));
+                    }
+                }
+            });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Chain<'a> {
+    session: &'a ProjectSession,
+    track: TrackId,
+    tracks: &'a [Value],
+    node: &'a Value,
+    len: usize,
+}
+
+fn stage_label(stage: DeviceKind) -> &'static str {
+    match stage {
+        DeviceKind::Midi => "MIDI Effects",
+        DeviceKind::Instrument => "Instrument",
+        DeviceKind::Audio => "Audio Effects",
+    }
+}
+
+fn stage_values(track: &Value, stage: DeviceKind) -> &[Value] {
+    match stage {
+        DeviceKind::Midi => array(&track["midiEffects"]),
+        DeviceKind::Audio => array(&track["devices"]),
+        DeviceKind::Instrument => {
+            let instrument = &track["instrument"];
+            if instrument.is_null() || instrument["kind"].as_i64() == Some(-2) {
+                &[]
+            } else {
+                std::slice::from_ref(instrument)
+            }
+        }
+    }
+}
+
+fn pristine_instrument(instrument: &Value) -> bool {
+    instrument["kind"].as_i64() == Some(0)
+        && instrument.as_object().is_some_and(|value| value.len() == 1)
+}
+
+fn kind(card: Card<'_>) -> Option<i32> {
+    builtin_kind(card.stage, card.value)
+}
+
+fn builtin_kind(stage: DeviceKind, value: &Value) -> Option<i32> {
+    let field = match stage {
+        DeviceKind::Audio => "builtinKind",
+        DeviceKind::Midi | DeviceKind::Instrument => "kind",
+    };
+    value[field]
+        .as_i64()
+        .and_then(|kind| i32::try_from(kind).ok())
+}
+
+fn array(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn track_name(track: &Value, index: usize) -> String {
+    track["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Track {}", index + 1))
+}
+
+fn device_name(slug: &str) -> String {
+    slug.split('-')
+        .map(|part| match part {
+            "eq" => "EQ".to_owned(),
+            "eq3" => "EQ Three".to_owned(),
+            "midi" => "MIDI".to_owned(),
+            _ => {
+                let mut chars = part.chars();
+                chars
+                    .next()
+                    .map(|first| format!("{}{}", first.to_uppercase(), chars.as_str()))
+                    .unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn registered_slug(stage: DeviceKind, kind: i32) -> Option<&'static str> {
+    match stage {
+        DeviceKind::Audio => u32::try_from(kind).ok().and_then(ndms_effects::builtin_id),
+        DeviceKind::Instrument => ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|registration| registration.kind == kind)
+            .map(|registration| registration.slug),
+        DeviceKind::Midi => midi_kind(kind).map(ndms_midi_effects::MidiEffectKind::slug),
+    }
+}
+
+fn midi_kind(kind: i32) -> Option<ndms_midi_effects::MidiEffectKind> {
+    usize::try_from(kind)
+        .ok()
+        .and_then(|index| ndms_midi_effects::MidiEffectKind::ALL.get(index).copied())
+}
+
+fn card_name(card: Card<'_>) -> String {
+    #[cfg(target_os = "macos")]
+    if plugins::supported(card) {
+        return "Apple Lowpass".into();
+    }
+    if kind(card) == Some(-1) || card.value["pluginId"].is_string() {
+        return card.value["pluginId"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Missing plug-in identifier")
+            .to_owned();
+    }
+    if let Some(rack) = rack_kind(card) {
+        return match rack {
+            ndms_racks::RackKind::Instrument => "Instrument Rack",
+            ndms_racks::RackKind::Drum => "Drum Rack",
+            ndms_racks::RackKind::Audio => "Audio Effect Rack",
+            ndms_racks::RackKind::Midi => "MIDI Effect Rack",
+        }
+        .into();
+    }
+    kind(card)
+        .and_then(|kind| registered_slug(card.stage, kind))
+        .map(device_name)
+        .unwrap_or_else(|| match kind(card) {
+            Some(kind) => format!("Unrecognized device ({kind})"),
+            None => "Unrecognized device".into(),
+        })
+}
+
+fn unsupported(card: Card<'_>) -> Option<&'static str> {
+    if kind(card) == Some(-1) || card.value["pluginId"].is_string() {
+        return Some(
+            "Plug-in processing and native editor are unavailable here. Saved state is retained.",
+        );
+    }
+    match (card.stage, kind(card)) {
+        (DeviceKind::Audio, Some(28)) => Some("Custom device settings are unavailable here."),
+        (DeviceKind::Audio, Some(kind))
+            if u32::try_from(kind).is_ok_and(ndms_effects::builtin_is_supported) =>
+        {
+            None
+        }
+        (DeviceKind::Audio, Some(_)) => Some("This audio processor is unavailable."),
+        (_, Some(kind)) if registered_slug(card.stage, kind).is_some() => None,
+        _ => Some("This device kind is unsupported."),
+    }
+}
+
+fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
+    match stage {
+        DeviceKind::Audio => (0..)
+            .map_while(|id| registered_slug(stage, id).map(|slug| (id, slug)))
+            .filter(|(id, _)| ndms_effects::builtin_is_supported(*id as u32))
+            .collect(),
+        DeviceKind::Instrument => ndms_instruments::REGISTRATIONS
+            .iter()
+            .map(|registration| (registration.kind, registration.slug))
+            .collect(),
+        DeviceKind::Midi => ndms_midi_effects::MidiEffectKind::ALL
+            .iter()
+            .map(|kind| (*kind as i32, kind.slug()))
+            .collect(),
+    }
+}
+
+fn add_device(ui: &mut Ui, stage: DeviceKind) -> Option<i32> {
+    let mut selected = None;
+    let label = match stage {
+        DeviceKind::Midi => "Add MIDI effect",
+        DeviceKind::Instrument => "Choose instrument",
+        DeviceKind::Audio => "Add audio effect",
+    };
+    ui.menu_button(label, |ui| {
+        ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
+            for (kind, slug) in available_devices(stage) {
+                if ui.button(device_name(slug)).clicked() {
+                    selected = Some(kind);
+                    ui.close();
+                }
+            }
+        });
+    });
+    selected
+}
+
+fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut Vec<Command>) {
+    use std::{collections::BTreeMap, path::Path};
+
+    let current = card.value["sampler"]["sample"].as_str().unwrap_or("");
+    let mut choices = BTreeMap::new();
+    for track in tracks {
+        for clip in array(&track["audioClips"]) {
+            if let Some(sample) = clip["sample"].as_str().filter(|sample| !sample.is_empty()) {
+                let name = clip["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| Path::new(sample).file_name().and_then(|path| path.to_str()))
+                    .unwrap_or(sample);
+                choices.entry(sample).or_insert(name);
+            }
+        }
+    }
+    let caption = choices
+        .get(current)
+        .copied()
+        .or_else(|| {
+            Path::new(current)
+                .file_name()
+                .and_then(|path| path.to_str())
+        })
+        .unwrap_or("No sample");
+    ui.add(egui::Label::new(theme::secondary(format!("Sample · {caption}"))).truncate())
+        .on_hover_text(if current.is_empty() {
+            "No sample"
+        } else {
+            current
+        });
+    if !card.value["state"].is_null() {
+        return;
+    }
+    if choices.is_empty() {
+        ui.label(theme::secondary("Import an audio clip to use its sample."));
+        return;
+    }
+    ComboBox::from_id_salt("sampler-source")
+        .selected_text("Choose project sample")
+        .width(ui.available_width().min(185.0))
+        .height(220.0)
+        .show_ui(ui, |ui| {
+            for (sample, name) in choices {
+                if ui
+                    .selectable_label(sample == current, name)
+                    .on_hover_text(sample)
+                    .clicked()
+                    && sample != current
+                {
+                    commands.push(Command::SetSamplerSample {
+                        device: card.id,
+                        sample: sample.into(),
+                    });
+                }
+            }
+        });
+}
+
+fn sidechain(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
+    let source_index = card.value["sidechainSource"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok());
+    let caption = match source_index {
+        Some(index) => chain
+            .tracks
+            .get(index)
+            .map(|track| track_name(track, index))
+            .unwrap_or_else(|| "Missing source".into()),
+        None => "Internal".into(),
+    };
+
+    let label = ui.label(theme::secondary("Sidechain source"));
+    ComboBox::from_id_salt("sidechain-source")
+        .selected_text(caption)
+        .width(ui.available_width().min(185.0))
+        .height(220.0)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(source_index.is_none(), "Internal")
+                .clicked()
+                && source_index.is_some()
+            {
+                commands.push(Command::SetDeviceSidechain {
+                    device: card.id,
+                    source: None,
+                });
+            }
+            for (index, node) in chain.tracks.iter().enumerate() {
+                if let Some(source) = chain
+                    .session
+                    .track_id(index)
+                    .filter(|id| *id != chain.track)
+                    && ui
+                        .selectable_label(source_index == Some(index), track_name(node, index))
+                        .clicked()
+                    && source_index != Some(index)
+                {
+                    commands.push(Command::SetDeviceSidechain {
+                        device: card.id,
+                        source: Some(source),
+                    });
+                }
+            }
+        })
+        .response
+        .labelled_by(label.id);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_hosted_state(
+    doc: &ndms_project::ProjectDocument,
+    id: ndms_plugins::PluginId,
+    reference: &str,
+) -> Result<ndms_plugins::PluginState, String> {
+    use std::{fs::File, io::Read};
+
+    if !reference.starts_with("plugin-states/") {
+        return Err("Invalid saved plug-in state reference.".into());
+    }
+    let path = doc
+        .resolve_bundle_file(reference)
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(32 * 1024 + 1).read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    ndms_plugins::PluginState::from_bytes(id, bytes).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use ndms_project::ProjectDocument;
+    use ndms_session::TrackKind;
+
+    pub(super) fn frame(
+        ctx: &Context,
+        editor: &mut DeviceEditor,
+        session: &ProjectSession,
+        track: TrackId,
+        click: Option<Pos2>,
+    ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+        let events = click.map_or_else(Vec::new, |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        });
+        frame_with_events(ctx, editor, session, track, events)
+    }
+
+    pub(super) fn frame_with_events(
+        ctx: &Context,
+        editor: &mut DeviceEditor,
+        session: &ProjectSession,
+        track: TrackId,
+        events: Vec<Event>,
+    ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+        let mut commands = Vec::new();
+        editor.refresh(session, Some(track));
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(940.0, 620.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::right("device-test")
+                    .exact_width(248.0)
+                    .show(ctx, |ui| {
+                        let right = ui.max_rect().right();
+                        editor.show(ui, session, Some(track), &mut commands);
+                        assert!(ui.min_rect().right() <= right + 1.0);
+                    });
+            },
+        );
+        (output.shapes, commands)
+    }
+
+    pub(super) fn text_position(shapes: &[egui::epaint::ClippedShape], expected: &str) -> Pos2 {
+        use egui::Shape;
+
+        fn find(shape: &Shape, expected: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(text) if text.galley.text() == expected => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                Shape::Vec(group) => group.iter().find_map(|shape| find(shape, expected)),
+                _ => None,
+            }
+        }
+
+        shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, expected))
+            .unwrap_or_else(|| panic!("missing text {expected:?}"))
+    }
+
+    pub(super) fn test_context() -> Context {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            theme::display(13.0).family,
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        ctx
+    }
+
+    #[test]
+    fn narrow_chain_bypass_commits_to_selected_device_and_undo() {
+        let ctx = test_context();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Instrument,
+                    name: "Device check".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::InsertDevice {
+                        track,
+                        kind: DeviceKind::Midi,
+                        builtin_kind: 4,
+                        index: 0,
+                    },
+                    Command::InsertDevice {
+                        track,
+                        kind: DeviceKind::Audio,
+                        builtin_kind: 4,
+                        index: 0,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut editor = DeviceEditor::default();
+        let (shapes, actions) = frame(&ctx, &mut editor, &session, track, None);
+        assert!(actions.is_empty());
+        for text in ["Velocity", "Synth", "Utility"] {
+            let position = text_position(&shapes, text);
+            assert!(position.x > 692.0 && position.x < 940.0, "{text}");
+        }
+
+        let velocity = text_position(&shapes, "Velocity");
+        let (_, actions) = frame(&ctx, &mut editor, &session, track, Some(velocity));
+        assert!(actions.is_empty());
+        let id = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+        assert_eq!(editor.selected, Some(id));
+
+        let (shapes, actions) = frame(&ctx, &mut editor, &session, track, None);
+        assert!(actions.is_empty());
+        let bypass = text_position(&shapes, "Bypass");
+        assert!(bypass.y > velocity.y && bypass.y < 620.0);
+        let (_, actions) = frame(&ctx, &mut editor, &session, track, Some(bypass));
+        assert!(matches!(
+            actions.as_slice(),
+            [Command::SetDeviceBypass { device, bypassed: true }] if *device == id
+        ));
+        session.apply(session.stamp(), &actions).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["midiEffects"][0]["bypassed"],
+            true,
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_ne!(
+            session.document().manifest()["tracks"][0]["midiEffects"][0]["bypassed"],
+            true,
+        );
+    }
+
+    #[test]
+    fn audio_automation_follows_the_selected_device_after_reorder() {
+        use ndms_session::AutomationTarget;
+
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Automation check".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::InsertDevice {
+                        track,
+                        kind: DeviceKind::Audio,
+                        builtin_kind: 4,
+                        index: 0,
+                    },
+                    Command::InsertDevice {
+                        track,
+                        kind: DeviceKind::Audio,
+                        builtin_kind: 9,
+                        index: 1,
+                    },
+                ],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let open = text_position(&shapes, "Utility");
+        frame(&ctx, &mut editor, &session, track, Some(open));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let expand = text_position(&shapes, "Automation");
+        frame(&ctx, &mut editor, &session, track, Some(expand));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let set = text_position(&shapes, "Set point");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(set));
+        assert!(matches!(commands.as_slice(), [
+            Command::SetAutomationPoint {
+                target: AutomationTarget::Device { device: edited, param: 0 },
+                point: Some(_),
+                ..
+            }
+        ] if device == *edited));
+        session.apply(session.stamp(), &commands).unwrap();
+
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let move_down = text_position(&shapes, "Move down");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(move_down));
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::MoveDevice { device: edited, index: 1 }] if device == *edited
+        ));
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(session.device_id(track, DeviceKind::Audio, 1), Some(device));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        assert_eq!(editor.selected, Some(device));
+        text_position(&shapes, "Beat 0.000 · 0.000");
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["automation"][0]["deviceIndex"],
+            1
+        );
+    }
+
+    #[test]
+    fn instrument_refresh_reads_session_staged_parameter_and_undo() {
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Instrument,
+                    name: "Native state check".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let first = |editor: &DeviceEditor| {
+            editor
+                .instrument_values
+                .as_ref()
+                .unwrap()
+                .values
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()[0]
+        };
+        editor.refresh(&session, Some(track));
+        let original = first(&editor);
+        let desired = if original == 0.25 { 0.75 } else { 0.25 };
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 0,
+                    value: f64::from(desired),
+                }],
+            )
+            .unwrap();
+        editor.refresh(&session, Some(track));
+        assert_eq!(first(&editor), desired);
+        assert!(
+            session.document().manifest()["tracks"][0]["instrument"]["state"]
+                .as_str()
+                .is_some_and(|state| state.starts_with("plugin-states/"))
+        );
+        session.undo(session.stamp()).unwrap();
+        editor.refresh(&session, Some(track));
+        assert_eq!(first(&editor), original);
+    }
+
+    #[test]
+    fn compressor_sidechain_picker_writes_and_clears_an_actual_track() {
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::CreateTrack {
+                        kind: TrackKind::Audio,
+                        name: "Main input".into(),
+                    },
+                    Command::CreateTrack {
+                        kind: TrackKind::Audio,
+                        name: "Key input".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let source = session.track_id(1).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 1,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let compressor = text_position(&shapes, "Compressor");
+        frame(&ctx, &mut editor, &session, track, Some(compressor));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let picker = text_position(&shapes, "Internal");
+        frame(&ctx, &mut editor, &session, track, Some(picker));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let key = text_position(&shapes, "Key input");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(key));
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::SetDeviceSidechain { device: edited, source: Some(key) }]
+                if device == *edited && source == *key
+        ));
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
+            1
+        );
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let picker = text_position(&shapes, "Key input");
+        frame(&ctx, &mut editor, &session, track, Some(picker));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let internal = text_position(&shapes, "Internal");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(internal));
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::SetDeviceSidechain { device: edited, source: None }] if device == *edited
+        ));
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
+            -1
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn plugin_processing_requires_an_explicit_exact_device_approval() {
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Plugin consent".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let plugin_id = ndms_plugins::PluginId::AppleLowPass;
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertHostedPlugin {
+                    track,
+                    index: 0,
+                    plugin_id,
+                }],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let card = text_position(&shapes, "Apple Lowpass");
+        frame(&ctx, &mut editor, &session, track, Some(card));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        assert!(editor.poll_plugin(&ctx, Some(&session)).is_none());
+        assert!(editor.poll_runtime_approval().is_none());
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][0]["bypassed"],
+            true
+        );
+        let enable = text_position(&shapes, "Allow Apple Lowpass processing");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(enable));
+        assert!(commands.is_empty());
+        assert_eq!(
+            editor.poll_runtime_approval(),
+            Some(HostedApproval {
+                stamp: session.stamp(),
+                track,
+                device,
+                plugin_id,
+            })
+        );
+        assert!(editor.poll_runtime_approval().is_none());
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let bypass = text_position(&shapes, "Bypass");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(bypass));
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::SetDeviceBypass { device: edited, bypassed: false }] if *edited == device
+        ));
+        assert!(editor.poll_plugin(&ctx, Some(&session)).is_none());
+    }
+}

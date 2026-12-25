@@ -25,7 +25,8 @@ struct Manifest<'a> {
 #[serde(rename_all = "camelCase")]
 struct Transport {
     bpm: f64,
-    loop_on: Option<bool>,
+    #[serde(rename = "loopOn")]
+    _loop_on: Option<bool>,
     metronome_on: Option<bool>,
     #[serde(rename = "masterVolume")]
     _master_volume: f64,
@@ -69,10 +70,13 @@ struct Track<'a> {
     _volume: Option<f64>,
     #[serde(rename = "pan")]
     _pan: Option<f64>,
-    group_id: Option<i32>,
-    main_output: Option<i32>,
+    #[serde(rename = "groupId")]
+    _group_id: Option<i32>,
+    #[serde(rename = "mainOutput")]
+    _main_output: Option<i32>,
     monitor: Option<bool>,
-    sends: Option<Vec<f64>>,
+    #[serde(rename = "sends")]
+    _sends: Option<Vec<f64>>,
     #[serde(rename = "midiFrom")]
     _midi_from_index: Option<i32>,
     #[serde(borrow)]
@@ -106,8 +110,10 @@ struct AudioClip<'a> {
     _gain: Option<f64>,
     #[serde(rename = "adsr")]
     _adsr: Option<Adsr>,
-    take_id: Option<i32>,
-    joined_edges: Option<i32>,
+    #[serde(rename = "takeId")]
+    _take_id: Option<i32>,
+    #[serde(rename = "joinedEdges")]
+    _joined_edges: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -251,32 +257,15 @@ pub(crate) fn inspect(document: &ProjectDocument) -> Result<Vec<String>, Project
     {
         report.unsupported("mixer.panLaw", law);
     }
-    report.features(value, "", &["masterVolumeAutomation"]);
     report.features(
         &value["master"],
         "master.",
         &["modulators", "cvLinks", "nestedSidechains"],
     );
-    for (field, enabled) in [
-        ("loopOn", manifest.transport.loop_on),
-        ("metronomeOn", manifest.transport.metronome_on),
-    ] {
-        if enabled == Some(true) {
-            report.unsupported(&format!("transport.{field}"), field);
-        }
+    if manifest.transport.metronome_on == Some(true) {
+        report.unsupported("transport.metronomeOn", "metronome");
     }
-    if let Some(lanes) = value["master"]["automation"].as_array() {
-        for (index, lane) in lanes.iter().enumerate() {
-            if lane["target"].as_i64() != Some(6)
-                && lane["points"]
-                    .as_array()
-                    .is_some_and(|points| !points.is_empty())
-            {
-                report.unsupported(&format!("master.automation[{index}]"), "master automation");
-            }
-        }
-    }
-    report.devices("master.devices", &manifest.master.devices);
+    report.devices("master.devices", &manifest.master.devices, 30);
     for (index, track) in manifest.tracks.iter().enumerate() {
         report.track(track, &value["tracks"][index], &format!("tracks[{index}]"));
     }
@@ -293,55 +282,27 @@ struct Report<'a> {
 
 impl Report<'_> {
     fn track(&mut self, track: &Track<'_>, value: &Value, location: &str) {
-        if track.kind != 0 {
+        if !(0..=3).contains(&track.kind) {
             self.unsupported(
                 &format!("{location}.type"),
                 &format!("track type {}", track.kind),
             );
         }
-        for (field, enabled, description) in [
-            (
-                "groupId",
-                track.group_id.is_some_and(|index| index != -1),
-                "group routing",
-            ),
-            (
-                "mainOutput",
-                track.main_output.is_some_and(|index| index != -2),
-                "custom main routing",
-            ),
-            (
-                "monitor",
-                track.monitor == Some(true),
-                "live input monitoring",
-            ),
-            (
-                "sends",
-                track
-                    .sends
-                    .as_ref()
-                    .is_some_and(|sends| sends.iter().any(|gain| *gain != 0.0)),
-                "send routing",
-            ),
-        ] {
-            if enabled {
-                self.unsupported(&format!("{location}.{field}"), description);
-            }
+        if track.monitor == Some(true) {
+            self.unsupported(&format!("{location}.monitor"), "live input monitoring");
         }
         self.features(
             value,
             &format!("{location}."),
             &[
-                "midiClips",
-                "automation",
                 "modulators",
                 "cvLinks",
-                "takes",
-                "sessionSlots",
+                "nestedCcRoutes",
+                "nestedSidechains",
             ],
         );
-        self.devices(&format!("{location}.devices"), &track.devices);
-        self.devices(&format!("{location}.midiEffects"), &track.midi_effects);
+        self.devices(&format!("{location}.devices"), &track.devices, 30);
+        self.devices(&format!("{location}.midiEffects"), &track.midi_effects, 7);
         self.bundle_asset(&format!("{location}.frozenState"), track.frozen_state);
         if track.frozen_state.is_some_and(|path| !path.is_empty()) {
             self.unsupported(&format!("{location}.frozenState"), "frozen audio");
@@ -365,11 +326,13 @@ impl Report<'_> {
         self.samples(&format!("{location}.takes"), track.takes.as_deref(), true);
         if let Some(instrument) = &track.instrument {
             let location = format!("{location}.instrument");
-            let description = instrument.plugin_id.map_or_else(
-                || format!("instrument kind {}", instrument.kind.unwrap_or(0)),
-                str::to_owned,
-            );
-            self.unsupported(&location, &description);
+            if let Some(id) = instrument.plugin_id.filter(|id| !id.is_empty()) {
+                self.plugin(&location, id);
+            } else if let Some(kind) = instrument.kind
+                && !(0..=20).contains(&kind)
+            {
+                self.unsupported(&location, &format!("instrument kind {kind}"));
+            }
             self.bundle_asset(&format!("{location}.state"), instrument.state);
             self.bundle_asset(&format!("{location}.preview"), instrument.preview);
             if let Some(reference) = instrument.sampler.as_ref().and_then(|value| value.sample)
@@ -395,29 +358,8 @@ impl Report<'_> {
         self.features(
             value,
             &format!("{location}."),
-            &[
-                "loop",
-                "loopTiming",
-                "volumeEnvelope",
-                "panEnvelope",
-                "adsr",
-                "retainedTiming",
-            ],
+            &["loop", "loopTiming", "retainedTiming"],
         );
-        for parameter in ["pitchSemitones", "warpEnabled"] {
-            if value[parameter]
-                .as_f64()
-                .is_some_and(|number| number != 0.0)
-            {
-                self.unsupported(&format!("{location}.{parameter}"), parameter);
-            }
-        }
-        if value["reversed"].as_bool() == Some(true) {
-            self.unsupported(&format!("{location}.reversed"), "reversed audio");
-        }
-        if clip.take_id.is_some() || clip.joined_edges.is_some_and(|edges| edges != 0) {
-            self.unsupported(location, "take joins");
-        }
     }
 
     fn samples(&mut self, location: &str, samples: Option<&[SampleRef<'_>]>, required: bool) {
@@ -428,19 +370,24 @@ impl Report<'_> {
         }
     }
 
-    fn devices(&mut self, location: &str, devices: &[Device<'_>]) {
+    fn plugin(&mut self, location: &str, id: &str) {
+        self.warnings.push(format!(
+            "{location}: plug-in {id:?} requires explicit authorization."
+        ));
+    }
+
+    // These bounds describe the v39 file format. Device configuration and
+    // runtime support are validated by the renderer, before audio starts.
+    fn devices(&mut self, location: &str, devices: &[Device<'_>], max_kind: i32) {
         for (index, device) in devices.iter().enumerate() {
             let location = format!("{location}[{index}]");
-            let description = device.plugin_id.map_or_else(
-                || {
-                    format!(
-                        "device kind {}",
-                        device.builtin_kind.or(device.kind).unwrap_or(0)
-                    )
-                },
-                str::to_owned,
-            );
-            self.unsupported(&location, &description);
+            if let Some(id) = device.plugin_id.filter(|id| !id.is_empty()) {
+                self.plugin(&location, id);
+            } else if let Some(kind) = device.builtin_kind.or(device.kind)
+                && !(0..=max_kind).contains(&kind)
+            {
+                self.unsupported(&location, &format!("device kind {kind}"));
+            }
             self.bundle_asset(&format!("{location}.state"), device.state);
             self.bundle_asset(&format!("{location}.preview"), device.preview);
         }

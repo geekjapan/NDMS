@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_session::{ProjectSession, Stamp};
+use serde_json::{Value, json};
+
+use crate::tools::{self, Access, Tool};
+use crate::user_tool::Publications;
+use crate::{Toolsets, TransportView};
+
+const CURRENT: &str = "2025-11-25";
+const STAMP_KEY: &str = "ndms.dev/projectStamp";
+const EXPECTED_KEY: &str = "ndms.dev/expectedStamp";
+
+pub(crate) enum Dispatch {
+    Notify,
+    Reply(Value),
+    Project(Call),
+}
+
+pub(crate) struct Call {
+    pub id: Value,
+    pub target: Target,
+    pub arguments: Value,
+    pub expected: Option<Stamp>,
+    toolsets: Toolsets,
+}
+
+pub(crate) enum Target {
+    Builtin(&'static Tool),
+    User { name: String, version: u64 },
+}
+
+pub(crate) fn supported_version(version: &str) -> bool {
+    matches!(
+        version,
+        "2024-11-05" | "2025-03-26" | "2025-06-18" | CURRENT
+    )
+}
+
+pub(crate) fn error(id: Value, code: i32, message: impl AsRef<str>) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.as_ref()}})
+}
+
+fn success(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+pub(crate) fn dispatch(body: &[u8], toolsets: &Toolsets, publications: &Publications) -> Dispatch {
+    let request: Value = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(_) => return Dispatch::Reply(error(Value::Null, -32700, "Parse error")),
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = request["method"].as_str().filter(|_| {
+        request["jsonrpc"] == "2.0"
+            && (id.is_null() || id.is_string() || id.is_i64() || id.is_u64())
+    }) else {
+        return Dispatch::Reply(error(Value::Null, -32600, "Invalid Request"));
+    };
+    if request.get("id").is_none() {
+        return Dispatch::Notify;
+    }
+
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    let invalid = |message| Dispatch::Reply(error(id.clone(), -32602, message));
+    if !params.is_object() {
+        return invalid("params must be an object");
+    }
+    let result = match method {
+        "initialize" => {
+            let (Some(version), true, Some(_), Some(_)) = (
+                params["protocolVersion"].as_str(),
+                params["capabilities"].is_object(),
+                params["clientInfo"]["name"].as_str(),
+                params["clientInfo"]["version"].as_str(),
+            ) else {
+                return invalid(
+                    "initialize requires protocolVersion, capabilities, and clientInfo",
+                );
+            };
+            json!({
+                "protocolVersion": if supported_version(version) { version } else { CURRENT },
+                "capabilities": {"tools": {}, "resources": {}},
+                "serverInfo": {"name": "NDMS", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Use get_overview before editing. Pass its _meta ndms.dev/projectStamp value as ndms.dev/expectedStamp in tools/call _meta for an exact revision check."
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" if params.get("cursor").is_none() => {
+            json!({"tools": tools::catalog(toolsets).map(|tool| tool.definition(toolsets)).chain(publications.definitions()).collect::<Vec<_>>()})
+        }
+        "resources/list" if params.get("cursor").is_none() => json!({"resources": []}),
+        "resources/templates/list" if params.get("cursor").is_none() => tools::resource_templates(),
+        "tools/list" | "resources/list" | "resources/templates/list" => {
+            return invalid("Unknown cursor");
+        }
+        "resources/read" => {
+            let Some(uri) = params["uri"].as_str() else {
+                return invalid("uri must be a string");
+            };
+            match tools::read_resource(uri) {
+                Some(resource) => json!({"contents": [resource]}),
+                None => return Dispatch::Reply(error(id, -32002, "Resource not found")),
+            }
+        }
+        "tools/call" => {
+            let Some(name) = params["name"].as_str() else {
+                return invalid("name must be a string");
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if params.get("_meta").is_some_and(|meta| !meta.is_object()) {
+                return invalid("_meta must be an object");
+            }
+            let expected = match params["_meta"].get(EXPECTED_KEY) {
+                Some(stamp) => match serde_json::from_value::<Stamp>(stamp.clone()) {
+                    Ok(stamp) => Some(stamp),
+                    Err(_) => return invalid("Invalid expected generation or revision"),
+                },
+                None => None,
+            };
+            let target = if let Some(tool) = tools::catalog(toolsets).find(|tool| tool.name == name)
+            {
+                Target::Builtin(tool)
+            } else if let Some(version) = publications.resolve(name) {
+                if !publications.accepts(name, &arguments) {
+                    return Dispatch::Reply(tool_response(
+                        id,
+                        Err("Invalid user tool arguments".into()),
+                        None,
+                    ));
+                }
+                return Dispatch::Project(Call {
+                    id,
+                    target: Target::User {
+                        name: name.into(),
+                        version,
+                    },
+                    arguments,
+                    expected,
+                    toolsets: *toolsets,
+                });
+            } else {
+                return invalid("Unknown or disabled tool");
+            };
+            let Target::Builtin(tool) = target else {
+                unreachable!()
+            };
+            if let Err(message) = tool.validate(&arguments) {
+                return Dispatch::Reply(success(id, tool_result(Err(message), None)));
+            }
+            if tool.access == Access::Reference {
+                return Dispatch::Reply(success(
+                    id,
+                    tool_result(tools::reference(name, &arguments), None),
+                ));
+            }
+            return Dispatch::Project(Call {
+                id,
+                target,
+                arguments,
+                expected,
+                toolsets: *toolsets,
+            });
+        }
+        _ => return Dispatch::Reply(error(id, -32601, "Method not found")),
+    };
+    Dispatch::Reply(success(id, result))
+}
+
+impl Call {
+    pub(crate) fn run(
+        self,
+        session: &mut ProjectSession,
+        transport: TransportView,
+        observed: Option<Stamp>,
+    ) -> Value {
+        let Target::Builtin(tool) = self.target else {
+            unreachable!("user tools dispatch through the owner approval")
+        };
+        let result = match tool.access {
+            Access::Read => tools::query(tool.name, &self.arguments, session, transport),
+            Access::Change | Access::Destroy => match self.expected.or(observed) {
+                Some(stamp) if stamp == session.stamp() => tools::edit(
+                    tool.name,
+                    &self.arguments,
+                    session,
+                    stamp,
+                    self.toolsets,
+                    transport,
+                ),
+                Some(_) => {
+                    Err("Stale project generation or revision. Read get_overview and retry.".into())
+                }
+                None => Err("Project owner has not published a revision yet.".into()),
+            },
+            Access::Reference => unreachable!("reference tools dispatch without a project"),
+        };
+        tool_response(self.id, result, Some(session.stamp()))
+    }
+}
+
+pub(crate) fn tool_response(
+    id: Value,
+    result: Result<Value, String>,
+    stamp: Option<Stamp>,
+) -> Value {
+    success(id, tool_result(result, stamp))
+}
+
+fn tool_result(result: Result<Value, String>, stamp: Option<Stamp>) -> Value {
+    let (text, is_error) = match result {
+        Ok(value) => (value.to_string(), false),
+        Err(message) => (message, true),
+    };
+    let mut result = json!({"content": [{"type": "text", "text": text}], "isError": is_error});
+    if let Some(stamp) = stamp {
+        result["_meta"] = json!({(STAMP_KEY): stamp});
+    }
+    result
+}

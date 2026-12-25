@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_engine::{RenderError, Renderer};
+
+/// A freshly prepared stereo arrangement renderer for offline export.
+pub trait ExportRenderer {
+    fn sample_rate(&self) -> u32;
+    fn position(&self) -> u64;
+    fn duration_frames(&self) -> u64;
+
+    /// Reject renderers that cannot guarantee offline processing.
+    fn validate_for_export(&self) -> Result<(), RenderError> {
+        Ok(())
+    }
+
+    /// Advance by the exact output frame count. Processing failures must be reported.
+    fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError>;
+}
+
+impl ExportRenderer for Renderer {
+    fn sample_rate(&self) -> u32 {
+        Renderer::sample_rate(self)
+    }
+
+    fn position(&self) -> u64 {
+        Renderer::position(self)
+    }
+
+    fn duration_frames(&self) -> u64 {
+        Renderer::duration_frames(self)
+    }
+
+    fn validate_for_export(&self) -> Result<(), RenderError> {
+        #[cfg(unix)]
+        if self.hosted_telemetry().inserts != 0 {
+            return Err(RenderError::Unsupported {
+                location: "Offline output".into(),
+                feature: "a live hosted insert; prepare an isolated offline instance".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
+        self.process(output);
+        if self.faulted() {
+            return Err(RenderError::MidiCapacity);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl ExportRenderer for ndms_engine::HostedOfflineRenderer {
+    fn sample_rate(&self) -> u32 {
+        ndms_engine::HostedOfflineRenderer::sample_rate(self)
+    }
+
+    fn position(&self) -> u64 {
+        ndms_engine::HostedOfflineRenderer::position(self)
+    }
+
+    fn duration_frames(&self) -> u64 {
+        ndms_engine::HostedOfflineRenderer::duration_frames(self)
+    }
+
+    fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
+        self.process(output)
+    }
+}

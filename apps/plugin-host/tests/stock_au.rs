@@ -145,3 +145,37 @@ fn render_impulse(host: &mut PluginHost) -> [AudioBlock; 3] {
         host.process(&[[0.0; 2]; BLOCK_FRAMES], &[]).unwrap(),
     ]
 }
+
+#[test]
+fn unsupported_native_offline_hint_leaves_synchronous_rendering_available() {
+    let mut instance = host();
+    // Some stock implementations accept the optional AU offline hint.
+    match instance.set_offline(true) {
+        Ok(()) => instance.set_offline(false).unwrap(),
+        Err(PluginError::Rejected(message)) => assert!(message.contains("offline-mode switch")),
+        Err(error) => panic!("unexpected native error: {error}"),
+    }
+    let processed = render_impulse(&mut instance);
+    assert!(processed[0][0][0] > 0.0);
+    instance.close().unwrap();
+}
+
+#[test]
+#[ignore = "opens a real AppKit editor in the active macOS session"]
+fn native_editor_can_close_reopen_and_render_from_the_same_worker() {
+    let mut instance = host();
+    assert!(instance.editor_status().unwrap().is_none());
+    let opened = instance.open_editor().unwrap();
+    assert_eq!(instance.open_editor().unwrap(), opened);
+    assert_eq!(instance.editor_status().unwrap(), Some(opened.clone()));
+    instance.set_parameter(CUTOFF, 350.0).unwrap();
+    let processed = render_impulse(&mut instance);
+    assert!(processed[0][0][0].is_sign_positive());
+    instance.close_editor().unwrap();
+    assert!(instance.editor_status().unwrap().is_none());
+    let reopened = instance.open_editor().unwrap();
+    assert_eq!(reopened.worker_pid, opened.worker_pid);
+    assert_ne!(reopened.window_number, opened.window_number);
+    assert_eq!(instance.parameter(CUTOFF).unwrap(), 350.0);
+    instance.close().unwrap();
+}

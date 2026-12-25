@@ -6,21 +6,34 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "x11", "wayland"] }
+ndms-assistant = { path = "../../crates/assistant" }
+ndms-effects = { path = "../../crates/effects" }
 ndms-engine = { path = "../../crates/engine" }
+ndms-export = { path = "../../crates/export" }
 ndms-history = { path = "../../crates/history" }
+ndms-import = { path = "../../crates/import" }
+ndms-instruments = { path = "../../crates/instruments" }
 ndms-io = { path = "../../crates/io" }
+ndms-mcp = { path = "../../crates/mcp" }
 ndms-media = { path = "../../crates/media" }
+ndms-midi = { path = "../../crates/midi" }
+ndms-midi-effects = { path = "../../crates/midi-effects" }
+ndms-plugins = { path = "../../crates/plugins" }
 ndms-project = { path = "../../crates/project" }
+ndms-racks = { path = "../../crates/racks" }
 ndms-realtime = { path = "../../crates/realtime" }
+ndms-recording = { path = "../../crates/recording" }
+ndms-remote = { path = "../../crates/remote" }
+ndms-scripts = { path = "../../crates/scripts" }
 ndms-session = { path = "../../crates/session" }
 ndms-storage = { path = "../../crates/storage" }
 ndms-transport = { path = "../../crates/transport" }
 rfd = "0.17.2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
+unicode-normalization = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem"] }
-
-[dev-dependencies]
-tempfile = "3"

@@ -273,6 +273,7 @@ impl<'a> Candidate<'a> {
             | SetClipActive { .. }
             | SetClipLoop { .. }
             | ResizeMidiClip { .. }
+            | TrimMidiClipStart { .. }
             | SetAudioClipTrim { .. }
             | SplitAudioClip { .. }
             | SetAudioClipWarp { .. } => crate::clip_edit::apply(self, command)?,
@@ -302,6 +303,23 @@ impl<'a> Candidate<'a> {
                 beat,
                 value,
             } => crate::curves::controller(self, *clip, *controller, *beat, *value)?,
+            MoveRackChain { .. }
+            | DuplicateRackChain { .. }
+            | MoveRackChild { .. }
+            | DuplicateRackChild { .. }
+            | SetRackDeviceParameter { .. } => crate::rack_edit::apply(self, command)?,
+            InsertHostedPlugin {
+                track,
+                index,
+                plugin_id,
+            } => crate::hosted::insert(self, *track, *index, *plugin_id)?,
+            SetHostedPluginState {
+                device,
+                expected_state,
+                bytes,
+            } => {
+                crate::hosted::set_state(self, *device, Some(expected_state.as_deref()), bytes)?;
+            }
             SetNoteExpression {
                 note,
                 dimension,

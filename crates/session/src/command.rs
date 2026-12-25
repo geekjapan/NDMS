@@ -269,6 +269,10 @@ pub enum Command {
         clip: ClipId,
         length_beats: f64,
     },
+    TrimMidiClipStart {
+        clip: ClipId,
+        start_beat: f64,
+    },
     SetAudioClipTrim {
         clip: ClipId,
         source_offset_frames: f64,
@@ -359,5 +363,48 @@ pub enum Command {
         controller: u16,
         beat: f64,
         value: Option<f64>,
+    },
+    MoveRackChain {
+        rack: DeviceId,
+        chain: usize,
+        index: usize,
+    },
+    DuplicateRackChain {
+        rack: DeviceId,
+        chain: usize,
+        index: usize,
+    },
+    MoveRackChild {
+        rack: DeviceId,
+        chain: usize,
+        kind: DeviceKind,
+        slot: usize,
+        index: usize,
+    },
+    DuplicateRackChild {
+        rack: DeviceId,
+        chain: usize,
+        kind: DeviceKind,
+        slot: usize,
+        index: usize,
+    },
+    SetRackDeviceParameter {
+        rack: DeviceId,
+        chain: usize,
+        kind: DeviceKind,
+        slot: usize,
+        index: usize,
+        value: f64,
+    },
+    InsertHostedPlugin {
+        track: TrackId,
+        index: usize,
+        plugin_id: ndms_plugins::PluginId,
+    },
+    #[serde(skip)]
+    SetHostedPluginState {
+        device: DeviceId,
+        expected_state: Option<String>,
+        bytes: Vec<u8>,
     },
 }

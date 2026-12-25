@@ -10,7 +10,7 @@ use crate::{
     EffectId, Frame, MixTarget, MixerError, NodeId, Sidechain,
     automation::{Control, ParameterLane},
     manifest::{KeySpec, Kind, Manifest, SENDS, Strip},
-    pan::{Pan, PanLaw},
+    pan::{Pan, PanFade, PanLaw},
     zeroed,
 };
 
@@ -18,6 +18,7 @@ use crate::{
 pub(crate) struct Graph {
     pub stages: Vec<Stage>,
     pub automated: bool,
+    pub law: PanLaw,
     pub main: usize,
     pub cue: usize,
     tracks: Vec<usize>,
@@ -47,13 +48,32 @@ pub(crate) enum Operation {
 pub(crate) struct Fader {
     pub id: Option<NodeId>,
     kind: Kind,
-    law: PanLaw,
+    pub meter_audible: bool,
     volume: Control,
     pan: Control,
 }
 
 impl Fader {
-    pub fn apply(&self, beats: &[f64], frames: &mut [Frame]) {
+    pub fn controls_at(&self, beat: f64) -> [f32; 2] {
+        [self.pan.at(beat).clamp(-1.0, 1.0), self.volume.at(beat)]
+    }
+
+    pub fn apply(
+        &self,
+        beats: &[f64],
+        frames: &mut [Frame],
+        law: PanLaw,
+        fades: (Option<PanFade>, Option<PanFade>),
+    ) {
+        let fade = match self.kind {
+            Kind::Master if !self.pan.is_automated() => fades.1,
+            Kind::Audio | Kind::Instrument | Kind::Return => fades.0,
+            _ => None,
+        };
+        if let Some(fade) = fade {
+            self.apply_fade(beats, frames, fade, law);
+            return;
+        }
         if !self.volume.is_automated() && !self.pan.is_automated() {
             let pan = self.pan.at(0.0);
             let volume = self.volume.at(0.0);
@@ -63,11 +83,11 @@ impl Fader {
                         *frame = frame.map(limit);
                     }
                 } else {
-                    self.coefficients(pan, volume, false)
+                    self.coefficients(pan, volume, false, law)
                         .apply_block(frames, |frame| frame.map(|sample| limit(sample * volume)));
                 }
             } else {
-                self.coefficients(pan, volume, false)
+                self.coefficients(pan, volume, false, law)
                     .apply_block(frames, |frame| frame);
             }
             return;
@@ -75,7 +95,7 @@ impl Fader {
 
         for (frame, &beat) in frames.iter_mut().zip(beats) {
             let volume = self.volume.at(beat);
-            let panning = self.coefficients(self.pan.at(beat), volume, true);
+            let panning = self.coefficients(self.pan.at(beat), volume, true, law);
             *frame = match self.kind {
                 Kind::Master => panning.apply(*frame).map(|sample| limit(sample * volume)),
                 Kind::Group => panning.apply(*frame),
@@ -86,15 +106,49 @@ impl Fader {
         }
     }
 
-    fn coefficients(&self, pan: f32, volume: f32, varying: bool) -> Pan {
+    fn apply_fade(&self, beats: &[f64], frames: &mut [Frame], fade: PanFade, law: PanLaw) {
+        let varying = self.volume.is_automated() || self.pan.is_automated();
+        let static_values = if varying {
+            None
+        } else {
+            let volume = self.volume.at(0.0);
+            let pan = self.pan.at(0.0);
+            Some((
+                self.coefficients(pan, volume, false, fade.from),
+                self.coefficients(pan, volume, false, law),
+                volume,
+            ))
+        };
+        for (index, (frame, &beat)) in frames.iter_mut().zip(beats).enumerate() {
+            let (from, to, volume) = static_values.unwrap_or_else(|| {
+                let pan = self.pan.at(beat);
+                let volume = self.volume.at(beat);
+                (
+                    self.coefficients(pan, volume, true, fade.from),
+                    self.coefficients(pan, volume, true, law),
+                    volume,
+                )
+            });
+            let wet = from.blend(to, fade.ratio(index)).apply(*frame);
+            *frame = if self.kind == Kind::Master {
+                wet.map(|sample| limit(sample * volume))
+            } else if varying {
+                wet.map(|sample| sample * volume)
+            } else {
+                wet
+            };
+        }
+    }
+
+    fn coefficients(&self, pan: f32, volume: f32, varying: bool, law: PanLaw) -> Pan {
         let pan = pan.clamp(-1.0, 1.0);
         match self.kind {
-            Kind::Master => Pan::master(pan, self.law),
+            Kind::Master => Pan::master(pan, law),
             Kind::Group => {
                 Pan::diagonal((1.0 - pan.max(0.0)) * volume, (1.0 + pan.min(0.0)) * volume)
             }
             Kind::Audio | Kind::Instrument | Kind::Return => {
-                Pan::track(pan, if varying { 1.0 } else { volume }, self.law)
+                Pan::track(pan, if varying { 1.0 } else { volume }, law)
             }
         }
     }
@@ -331,6 +385,7 @@ impl Graph {
         doc: &Value,
         block: usize,
         per_insert: bool,
+        mut source_latency: impl FnMut(usize) -> usize,
         mut latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let Manifest {
@@ -347,11 +402,22 @@ impl Graph {
         let mut taps = Vec::with_capacity(strips.len());
         let mut keys = Vec::new();
         let mut automated = false;
+        let meters: Vec<_> = strips
+            .iter()
+            .enumerate()
+            .map(|(index, strip)| {
+                strip.kind == Kind::Master
+                    || (connections.solo[index] && !connections.muted(&strips, index))
+            })
+            .collect();
         for (index, strip) in strips.iter_mut().enumerate() {
             let dry_source = (matches!(strip.kind, Kind::Audio | Kind::Instrument)
                 && (connections.own_solo[index] || strip.cue || !connections.solo[index]))
                 .then_some(index);
-            let dry = builder.stage(Operation::Source(dry_source), 0);
+            let dry = builder.stage(
+                Operation::Source(dry_source),
+                dry_source.map_or(0, &mut source_latency),
+            );
             let mut wet = dry;
             for insert in mem::take(&mut strip.effects) {
                 let id = EffectId {
@@ -377,7 +443,7 @@ impl Graph {
                 Operation::Fader(Fader {
                     id: Some(strip.id),
                     kind: strip.kind,
-                    law,
+                    meter_audible: meters[index],
                     volume: strip.volume.clone(),
                     pan: strip.pan.clone(),
                 }),
@@ -391,7 +457,7 @@ impl Graph {
             Operation::Fader(Fader {
                 id: None,
                 kind: Kind::Master,
-                law,
+                meter_audible: true,
                 volume: Control::new(cue_gain),
                 pan: Control::new(0.0),
             }),
@@ -447,7 +513,7 @@ impl Graph {
         }
         let main = taps[master_index].post;
         let tracks = taps.iter().map(|tap| tap.post).collect();
-        builder.finish(main, cue, tracks, automated)
+        builder.finish(main, cue, tracks, automated, law)
     }
 
     pub fn control(&mut self, target: MixTarget) -> Option<&mut Control> {
@@ -500,6 +566,7 @@ impl Builder {
         cue: usize,
         tracks: Vec<usize>,
         automated: bool,
+        law: PanLaw,
     ) -> Result<Graph, MixerError> {
         let mut successors = vec![Vec::new(); self.stages.len()];
         for (to, stage) in self.stages.iter().enumerate() {
@@ -521,11 +588,13 @@ impl Builder {
             cue: positions[cue],
             tracks: tracks.iter().map(|&i| positions[i]).collect(),
             automated,
+            law,
         };
         let mut stages: Vec<_> = self.stages.into_iter().map(Some).collect();
         for stage_index in order {
             let mut stage = stages[stage_index].take().unwrap();
-            let mut arrival = 0;
+            let own_source = matches!(stage.operation, Operation::Source(Some(_)));
+            let mut arrival = if own_source { stage.arrival } else { 0 };
             for input in &mut stage.inputs {
                 input.from = positions[input.from];
                 if input.enabled {
@@ -544,12 +613,14 @@ impl Builder {
                     input.delay = Delay::new(arrival - graph.stages[input.from].arrival)?;
                 }
             }
-            if matches!(stage.operation, Operation::Source(Some(_))) {
-                stage.own_delay = Delay::new(arrival)?;
+            if own_source {
+                stage.own_delay = Delay::new(arrival - stage.arrival)?;
+                stage.arrival = arrival;
+            } else {
+                stage.arrival = arrival
+                    .checked_add(stage.arrival)
+                    .ok_or(MixerError::LatencyOverflow)?;
             }
-            stage.arrival = arrival
-                .checked_add(stage.arrival)
-                .ok_or(MixerError::LatencyOverflow)?;
             stage.buffer = zeroed(self.block)?;
             graph.stages.push(stage);
         }

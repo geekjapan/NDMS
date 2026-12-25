@@ -457,6 +457,76 @@ fn monitor_receives_premonitor_stereo_even_with_transport_stopped() {
     assert_eq!(control.snapshot().peak, [0.0; 2]);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
+fn hosted_telemetry_identifies_an_oversized_device_callback_and_graph_retirement() {
+    use std::sync::{Arc, Mutex};
+
+    use ndms_engine::{HostedNode, PreparedHostedInsert};
+    use ndms_plugins::{PlaybackConfig, PluginEvent, PluginId, start_playback_for_callback};
+
+    let worker = std::env::var_os("NDMS_TEST_HOSTED_WORKER").expect("approved local host binary");
+    let (mut plugin, effect) = start_playback_for_callback(
+        PlaybackConfig {
+            worker: worker.into(),
+            id: PluginId::AppleLowPass,
+            sample_rate: RATE,
+            initial_state: None,
+            timeout: Duration::from_secs(5),
+        },
+        128,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(event) = plugin.poll_event() {
+            assert!(matches!(event, PluginEvent::Ready(_)));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    manifest["tracks"][0]["devices"] =
+        json!([{ "builtinKind": -1, "pluginId": PluginId::AppleLowPass.to_string() }]);
+    let source = source.with_manifest(manifest).unwrap();
+    let plugin = Arc::new(Mutex::new(plugin));
+    let original = Arc::downgrade(&plugin);
+    let insert = PreparedHostedInsert::new(HostedNode::Track(0), 0, effect, plugin).unwrap();
+    let renderer = Renderer::prepare_with_hosted_inserts(&source, RATE, vec![insert]).unwrap();
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    control.play();
+
+    assert_eq!(
+        memory_operations(|| audio.process_interleaved(&mut [0.0; 256], 2)),
+        (0, 0)
+    );
+    let before = control.snapshot();
+    assert_eq!(before.hosted_insert_count, 1);
+    assert_eq!(before.hosted_pipeline_frames, 128);
+    assert!(!before.hosted_callback_exceeds_pipeline);
+
+    assert_eq!(
+        memory_operations(|| audio.process_interleaved(&mut [0.0; 1024], 2)),
+        (0, 0)
+    );
+    let after = control.snapshot();
+    assert_eq!(after.stamp, FIRST);
+    assert_eq!(after.position, 640);
+    assert!(after.hosted_callback_exceeds_pipeline);
+    assert!(after.hosted_underruns >= before.hosted_underruns);
+    assert!(after.hosted_late_blocks >= before.hosted_late_blocks);
+
+    control.publish(revision(1), silent()).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert_eq!(control.snapshot().hosted_insert_count, 0);
+    assert!(original.upgrade().is_some());
+    assert_eq!(control.reclaim(), 1);
+    assert!(original.upgrade().is_none());
+}
+
 #[test]
 fn device_block_keeps_position_and_reports_peaks() {
     let doc = impulse();

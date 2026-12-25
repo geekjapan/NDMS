@@ -88,7 +88,7 @@ fn rejected_runs_and_stale_results_leave_history_intact() {
     for script in [
         "nota.set_tempo({bpm: 140}); throw new Error('synthetic error');",
         "nota.set_tempo({bpm: 140}); try { nota.set_tempo({bpm: null}); } catch (_) {}",
-        "on('synthetic', () => {}); nota.set_tempo({bpm: 140});",
+        "on('not-a-nota-event', () => {}); nota.set_tempo({bpm: 140});",
         "tool({can: 'read', run() {try {nota.set_tempo({bpm: 140})} catch (_) {}}});",
         "nota.set_tempo({bpm: 140}); tool({can: 'read', run() {}});",
         "tool({run() {import('ndms-synthetic-missing'); return 42;}});",

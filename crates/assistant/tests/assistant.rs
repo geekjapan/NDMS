@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::mpsc,
+    thread,
+};
+
+use ndms_assistant::{
+    AssistantError, Cancellation, Decision, LocalModel, Mode, propose_act, search_manual,
+};
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, ProjectSession, SessionError};
+use serde_json::{Value, json};
+
+fn fixture() -> ProjectSession {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "app": "Nota", "transport": {"bpm": 120},
+            "tracks": [{"type": 0, "name": "Impulse", "volume": 0.5, "pan": 0}]
+        }))
+        .unwrap();
+    ProjectSession::new(project)
+}
+
+#[test]
+fn offline_manual_returns_grounded_references_and_enforces_limits() {
+    let cancel = Cancellation::default();
+    for (question, expected) in [
+        ("How do I export the mix to FLAC?", "Export the mix"),
+        ("サイドチェインを設定する", "Sidechain routing"),
+        ("ワープの設定", "Warp and time-stretch"),
+        ("dither", "Dither"),
+    ] {
+        let hits = search_manual(question, 1, &cancel).unwrap();
+        assert_eq!(hits.len(), 1, "{question}");
+        assert_eq!(hits[0].title, expected, "{question}");
+        assert!(
+            hits[0]
+                .source
+                .contains("ea4778c2d0b1048340542d955fdaec28642636e7/FEATURES.md#L")
+        );
+        assert!(hits[0].excerpt.starts_with("- **"));
+    }
+    assert!(
+        search_manual("qxzwunbound_982124", 4, &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    let built_manual = search_manual("arpeggiator", 6, &cancel).unwrap();
+    assert!(
+        built_manual
+            .iter()
+            .any(|hit| hit.source.contains("/nota-docs/devices/midi-effects/arp/"))
+    );
+    assert!(matches!(
+        search_manual(&"a".repeat(513), 3, &cancel),
+        Err(AssistantError::Limit(_))
+    ));
+    assert!(matches!(
+        search_manual("warp", 13, &cancel),
+        Err(AssistantError::Limit(_))
+    ));
+    cancel.cancel();
+    assert!(matches!(
+        search_manual("warp", 3, &cancel),
+        Err(AssistantError::Cancelled)
+    ));
+}
+
+#[test]
+fn ask_and_cancel_never_change_project_and_confirm_undoes_as_one() {
+    let cancel = Cancellation::default();
+    let mut session = fixture();
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let commands = [
+        Command::SetTempo { bpm: 126.0 },
+        Command::SetVolume { track, value: 0.7 },
+    ];
+    let original = session.document().manifest().clone();
+    assert!(matches!(
+        propose_act(Mode::Ask, &session, stamp, &commands, &cancel),
+        Err(AssistantError::ReadOnly)
+    ));
+    let pending = propose_act(Mode::Act, &session, stamp, &commands, &cancel).unwrap();
+    assert_eq!(pending.commands(), &commands);
+    assert_eq!(pending.stamp(), stamp);
+    assert_eq!(
+        pending
+            .resolve(&mut session, Decision::Cancel, &cancel)
+            .unwrap(),
+        None
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+
+    let pending = propose_act(Mode::Act, &session, stamp, &commands, &cancel).unwrap();
+    let applied = pending
+        .resolve(&mut session, Decision::Confirm, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.revision, stamp.revision + 1);
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 126.0);
+    assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.7);
+    session.undo(applied).unwrap();
+    assert!(!session.can_undo());
+    assert_eq!(session.document().manifest(), &original);
+}
+
+#[test]
+fn act_rejects_disallowed_unbounded_cancelled_and_stale_proposals() {
+    let cancel = Cancellation::default();
+    let mut session = fixture();
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let checked = |commands: &[Command]| propose_act(Mode::Act, &session, stamp, commands, &cancel);
+    assert!(matches!(
+        checked(&[Command::DeleteTrack { track }]),
+        Err(AssistantError::DisallowedEdit)
+    ));
+    assert!(matches!(
+        checked(&[Command::RenameTrack {
+            track,
+            name: "large".repeat(100)
+        }]),
+        Err(AssistantError::Limit(_))
+    ));
+    assert!(matches!(
+        checked(&vec![Command::SetTempo { bpm: 125.0 }; 17]),
+        Err(AssistantError::Limit(_))
+    ));
+    assert!(matches!(
+        checked(&[Command::SetTempo { bpm: f64::NAN }]),
+        Err(AssistantError::Session(_))
+    ));
+    let pending = checked(&[Command::SetTempo { bpm: 130.0 }]).unwrap();
+    let another = checked(&[Command::SetTempo { bpm: 131.0 }]).unwrap();
+    let wrong_generation = checked(&[Command::SetTempo { bpm: 132.0 }]).unwrap();
+    let stale = checked(&[Command::SetTempo { bpm: 133.0 }]).unwrap();
+    let mut second = fixture();
+    assert!(matches!(
+        wrong_generation.resolve(&mut second, Decision::Confirm, &cancel),
+        Err(AssistantError::Session(SessionError::Stale { .. }))
+    ));
+    assert!(!second.can_undo());
+    cancel.cancel();
+    assert!(matches!(
+        pending.resolve(&mut session, Decision::Confirm, &cancel),
+        Err(AssistantError::Cancelled)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    let fresh = Cancellation::default();
+    another
+        .resolve(&mut session, Decision::Confirm, &fresh)
+        .unwrap();
+    assert!(matches!(
+        stale.resolve(&mut session, Decision::Confirm, &fresh),
+        Err(AssistantError::Session(SessionError::Stale { .. }))
+    ));
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 131.0);
+    let private = "synthetic-private-sample-path";
+    let error = AssistantError::from(SessionError::Project(
+        ndms_project::ProjectError::MissingSample(private.into()),
+    ));
+    assert!(matches!(error, AssistantError::ProjectValidation));
+    assert!(!format!("{error:?}: {error}").contains(private));
+}
+
+fn read_request(stream: &mut TcpStream) -> Value {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "POST /api/chat HTTP/1.1");
+    let mut length = 0;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line.trim().is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        assert!(!name.eq_ignore_ascii_case("authorization"));
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn opt_in_model_sends_only_the_explicit_prompt_to_a_loopback_mock() {
+    assert!(matches!(
+        LocalModel::ollama("192.0.2.1:11434".parse().unwrap(), "fixture"),
+        Err(AssistantError::InvalidModel)
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let reply =
+        r#"{"message":{"content":"Synthetic reply","tool_calls":[{"name":"delete_track"}]}}"#;
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert_eq!(
+            request["messages"],
+            json!([{"role": "user", "content": "Synthetic input"}])
+        );
+        assert_eq!(request["model"], "fixture");
+        assert!(request.get("tools").is_none());
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            reply.len(),
+            reply
+        )
+        .unwrap();
+    });
+    let model = LocalModel::ollama(address, "fixture").unwrap();
+    let cancel = Cancellation::default();
+    assert!(matches!(
+        model.reply(&"z".repeat(4097), &cancel),
+        Err(AssistantError::Limit(_))
+    ));
+    assert_eq!(
+        model.reply("Synthetic input", &cancel).unwrap(),
+        "Synthetic reply"
+    );
+    server.join().unwrap();
+    assert!(matches!(
+        model.reply("Synthetic input", &cancel),
+        Err(AssistantError::ModelUnavailable)
+    ));
+    assert!(search_manual("warp", 1, &cancel).is_ok());
+}
+
+#[test]
+fn cancelled_model_call_returns_before_the_loopback_service_replies() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model = LocalModel::ollama(listener.local_addr().unwrap(), "fixture").unwrap();
+    let cancel = Cancellation::default();
+    let (contacted, until_contacted) = mpsc::channel();
+    let (release, hold) = mpsc::channel();
+    let service = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        contacted.send(()).unwrap();
+        hold.recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+    });
+    let cancelled = cancel.clone();
+    let caller = thread::spawn(move || model.reply("Synthetic input", &cancelled));
+    until_contacted
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        caller.join().unwrap(),
+        Err(AssistantError::Cancelled)
+    ));
+    release.send(()).unwrap();
+    service.join().unwrap();
+}
+
+#[test]
+fn rejects_redirect_to_another_loopback_listener() {
+    let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let redirected: SocketAddr = receiver.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model = LocalModel::ollama(listener.local_addr().unwrap(), "fixture").unwrap();
+    let service = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream);
+        write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{redirected}/api/chat\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    assert!(matches!(
+        model.reply("Synthetic input", &Cancellation::default()),
+        Err(AssistantError::ModelUnavailable)
+    ));
+    service.join().unwrap();
+    assert_eq!(
+        receiver.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

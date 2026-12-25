@@ -7,13 +7,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ScriptError;
-use crate::wire::{MAX_REQUEST, MAX_RESPONSE, Outcome, RUN_TIME, Request};
+use crate::wire::{MAX_REQUEST, MAX_RESPONSE, Outcome, Request};
 
 pub(crate) fn evaluate(
     executable: &Path,
     request: &Request,
     check: impl Fn() -> Result<(), ScriptError>,
 ) -> Result<Outcome, ScriptError> {
+    let timeout = request.mode.timeout();
     let request = serde_json::to_vec(request)?;
     if request.len() > MAX_REQUEST {
         return Err(ScriptError::Input("script request exceeds its size limit"));
@@ -47,7 +48,7 @@ pub(crate) fn evaluate(
                 child.0.kill().ok();
                 return Err(error);
             }
-            if start.elapsed() >= RUN_TIME {
+            if start.elapsed() >= timeout {
                 child.0.kill().ok();
                 return Err(ScriptError::Timeout);
             }

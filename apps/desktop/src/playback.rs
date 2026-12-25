@@ -1,69 +1,501 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::mpsc;
+use std::collections::{BTreeMap, HashSet};
+#[cfg(unix)]
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use eframe::egui::{self, Context, RichText, Ui};
 use ndms_engine::Renderer;
-use ndms_io::{AudioDeviceInfo, DeviceInventory, Output, OutputSettings};
-use ndms_realtime::{GraphStamp, Snapshot};
-use ndms_session::ProjectSession;
+#[cfg(unix)]
+use ndms_engine::{
+    HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
+};
+use ndms_io::{AudioDeviceInfo, DeviceInventory, Output, OutputNegotiation, OutputSettings};
+use ndms_plugins::PluginId;
+#[cfg(unix)]
+use ndms_plugins::{
+    PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost, PluginState,
+};
+use ndms_project::ProjectDocument;
+use ndms_realtime::{GraphStamp, SessionEvent, SessionOutcome, SessionRequestId, Snapshot};
+use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
 use ndms_transport::TempoMap;
 
+use crate::song::array;
+use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
 use crate::theme::*;
 
-type GraphResult = (GraphStamp, Result<Renderer, String>);
+#[cfg(unix)]
+const HOST_WAIT: Duration = Duration::from_secs(3);
+
+type GraphResult = (GraphStamp, Result<PreparedGraph, String>);
+
+struct PreparedGraph {
+    renderer: Renderer,
+    workers: Vec<HostedWorker>,
+}
+
+struct GraphRequest {
+    result: mpsc::Receiver<GraphResult>,
+    destination: GraphDestination,
+    _cancel: CancelPreparation,
+}
+
+struct CancelPreparation(Arc<AtomicBool>);
+
+impl Drop for CancelPreparation {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+enum GraphDestination {
+    Publish,
+    Open {
+        negotiation: OutputNegotiation,
+        settings: OutputSettings,
+        start_at: Option<f64>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Consent {
+    track: TrackId,
+    device: DeviceId,
+    id: PluginId,
+    generation: u64,
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct HostedBinding {
+    track: usize,
+    slot: usize,
+    device: DeviceId,
+    id: PluginId,
+    state: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct HostedPlan(Vec<HostedBinding>);
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct HostedWorker {
+    binding: HostedBinding,
+    control: Arc<Mutex<PluginControl>>,
+}
+#[cfg(not(unix))]
+#[derive(Clone)]
+struct HostedWorker;
 
 #[derive(Default)]
 pub struct Playback {
     output: Option<Output>,
     settings: OutputSettings,
-    pending: Option<mpsc::Receiver<GraphResult>>,
+    pending: Option<GraphRequest>,
+    hosted_permissions: Vec<Consent>,
+    hosted_workers: Vec<HostedWorker>,
     pub beat: f64,
     pub playing: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
     pub preparing: bool,
+    snapshot: Option<Snapshot>,
+    graph_target: Option<GraphStamp>,
+    render_extent: Option<(GraphStamp, u64)>,
+    studio_requests: HashSet<SessionRequestId>,
+    slots: BTreeMap<usize, SlotState>,
+    slot_cursor: usize,
+}
+
+struct SlotState {
+    active: Option<usize>,
+    pending: Option<usize>,
+}
+
+impl HostedPlan {
+    pub fn is_active(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    #[cfg(unix)]
+    fn prepare_live(
+        self,
+        document: &ProjectDocument,
+        rate: u32,
+        frames: Option<u32>,
+        previous: Vec<HostedWorker>,
+        cancelled: &AtomicBool,
+    ) -> Result<PreparedGraph, String> {
+        if !self.is_active() {
+            return Renderer::prepare(document, rate)
+                .map(|renderer| PreparedGraph {
+                    renderer,
+                    workers: Vec::new(),
+                })
+                .map_err(|error| error.to_string());
+        }
+        let frames = frames.ok_or(
+            "The selected output did not report its callback size for the plug-in pipeline.",
+        )?;
+        let worker = installed_host()?;
+        let mut inserts = Vec::with_capacity(self.0.len());
+        let mut workers = Vec::with_capacity(self.0.len());
+        for binding in self.0 {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Audio graph preparation cancelled.".into());
+            }
+            let current = previous.iter().find(|item| {
+                item.binding.device == binding.device
+                    && item.binding.id == binding.id
+                    && item.binding.state == binding.state
+            });
+            let state = match current {
+                Some(current) => Some(capture_host_state(&current.control, cancelled)?),
+                None => initial_state(document, &binding)?,
+            };
+            let (mut control, effect) = ndms_plugins::start_playback_for_callback(
+                PlaybackConfig {
+                    worker: worker.clone(),
+                    id: binding.id,
+                    sample_rate: rate,
+                    initial_state: state,
+                    timeout: HOST_WAIT,
+                },
+                frames as usize,
+            )
+            .map_err(|error| error.to_string())?;
+            wait_ready(&mut control, binding.id, cancelled)?;
+            let control = Arc::new(Mutex::new(control));
+            inserts.push(
+                PreparedHostedInsert::new(
+                    HostedNode::Track(binding.track),
+                    binding.slot,
+                    effect,
+                    control.clone(),
+                )
+                .map_err(|error| error.to_string())?,
+            );
+            workers.push(HostedWorker { binding, control });
+        }
+        Renderer::prepare_with_hosted_inserts(document, rate, inserts)
+            .map(|renderer| PreparedGraph { renderer, workers })
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(unix))]
+    fn prepare_live(
+        self,
+        document: &ProjectDocument,
+        rate: u32,
+        _: Option<u32>,
+        _: Vec<HostedWorker>,
+        _: &AtomicBool,
+    ) -> Result<PreparedGraph, String> {
+        if self.is_active() {
+            return Err("Audio Unit playback is available on macOS.".into());
+        }
+        Renderer::prepare(document, rate)
+            .map(|renderer| PreparedGraph {
+                renderer,
+                workers: Vec::new(),
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(unix)]
+    pub fn prepare_offline(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
+        let make_error = ndms_export::ExportError::Encoding;
+        let worker = installed_host().map_err(make_error)?;
+        let mut inserts = Vec::with_capacity(self.0.len());
+        for binding in &self.0 {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(ndms_export::ExportError::Cancelled);
+            }
+            let mut host = PluginHost::open(&worker, binding.id, rate, HOST_WAIT)
+                .map_err(|error| make_error(error.to_string()))?;
+            if let Some(state) = initial_state(document, binding).map_err(make_error)? {
+                host.restore_state(&state)
+                    .map_err(|error| make_error(error.to_string()))?;
+            }
+            host.set_offline(true)
+                .map_err(|error| make_error(error.to_string()))?;
+            inserts.push(
+                PreparedOfflineHostedInsert::new(
+                    HostedNode::Track(binding.track),
+                    binding.slot,
+                    host,
+                )
+                .map_err(|error| make_error(error.to_string()))?,
+            );
+        }
+        HostedOfflineRenderer::prepare(document, rate, inserts).map_err(Into::into)
+    }
+}
+
+#[cfg(unix)]
+fn installed_host() -> Result<std::path::PathBuf, String> {
+    let executable = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(|error| error.to_string())?;
+    let path = executable
+        .parent()
+        .ok_or("NDMS installation directory is unavailable.")?
+        .join("ndms-plugin-host");
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|error| format!("Missing installed ndms-plugin-host: {error}"))?;
+    if !metadata.file_type().is_file() {
+        return Err("The installed ndms-plugin-host is not a regular file.".into());
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn initial_state(
+    document: &ProjectDocument,
+    binding: &HostedBinding,
+) -> Result<Option<PluginState>, String> {
+    binding
+        .state
+        .as_deref()
+        .map(|reference| crate::devices_editor::read_hosted_state(document, binding.id, reference))
+        .transpose()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn initial_state(_: &ProjectDocument, _: &HostedBinding) -> Result<Option<PluginState>, String> {
+    Err("Audio Unit playback is available on macOS.".into())
+}
+
+#[cfg(unix)]
+fn wait_ready(
+    control: &mut PluginControl,
+    id: PluginId,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let until = Instant::now() + HOST_WAIT;
+    while Instant::now() < until {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Audio graph preparation cancelled.".into());
+        }
+        match control.poll_event() {
+            Some(PluginEvent::Ready(info)) if info.descriptor.id == id => return Ok(()),
+            Some(PluginEvent::Ready(_)) => {
+                return Err("The plug-in worker reported a different Audio Unit.".into());
+            }
+            Some(PluginEvent::Failed(error) | PluginEvent::CommandRejected(error)) => {
+                return Err(error.to_string());
+            }
+            _ => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    Err("The plug-in worker did not report ready in time.".into())
+}
+
+#[cfg(unix)]
+fn capture_host_state(
+    control: &Arc<Mutex<PluginControl>>,
+    cancelled: &AtomicBool,
+) -> Result<PluginState, String> {
+    let mut control = control
+        .lock()
+        .map_err(|_| "The running plug-in state is unavailable.".to_owned())?;
+    control
+        .try_command(PluginCommand::SaveState)
+        .map_err(|_| "The running plug-in did not accept the state request.".to_owned())?;
+    let until = Instant::now() + HOST_WAIT;
+    while Instant::now() < until {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Audio graph preparation cancelled.".into());
+        }
+        match control.poll_event() {
+            Some(PluginEvent::StateSaved(state)) => return Ok(state),
+            Some(PluginEvent::Failed(error) | PluginEvent::CommandRejected(error)) => {
+                return Err(error.to_string());
+            }
+            _ => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    Err("The plug-in worker did not return its state in time.".into())
+}
+
+fn resolve_consent(
+    session: &ProjectSession,
+    consent: Consent,
+) -> Option<(usize, usize, &serde_json::Value)> {
+    if session.stamp().generation != consent.generation {
+        return None;
+    }
+    let track = session.track_index(consent.track)?;
+    let (slot, effect) = array(&session.document().manifest()["tracks"][track]["devices"])
+        .iter()
+        .enumerate()
+        .find(|(slot, effect)| {
+            session.device_id(consent.track, DeviceKind::Audio, *slot) == Some(consent.device)
+                && effect["builtinKind"].as_i64() == Some(-1)
+                && effect["pluginId"].as_str().and_then(|id| id.parse().ok()) == Some(consent.id)
+        })?;
+    Some((track, slot, effect))
 }
 
 impl Playback {
+    pub fn approve_hosted(
+        &mut self,
+        session: &ProjectSession,
+        approval: crate::devices_editor::HostedApproval,
+    ) -> Result<(), String> {
+        if session.stamp() != approval.stamp {
+            return Err("The project changed before the plug-in was approved.".into());
+        }
+        let consent = Consent {
+            track: approval.track,
+            device: approval.device,
+            id: approval.plugin_id,
+            generation: approval.stamp.generation,
+        };
+        resolve_consent(session, consent)
+            .ok_or("The approved plug-in is no longer on the selected device.")?;
+        self.hosted_permissions
+            .retain(|approval| approval.device != consent.device);
+        self.hosted_permissions.push(consent);
+        Ok(())
+    }
+
+    pub fn hosted_plan(&self, session: &ProjectSession) -> Result<HostedPlan, String> {
+        let inserts: Result<_, _> = self
+            .hosted_permissions
+            .iter()
+            .filter_map(|&permission| {
+                let (track, slot, effect) = resolve_consent(session, permission)?;
+                if effect["bypassed"].as_bool() == Some(true) {
+                    return None;
+                }
+                let state = match &effect["state"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(reference)
+                        if reference.starts_with("plugin-states/") =>
+                    {
+                        Some(reference.clone())
+                    }
+                    _ => return Some(Err("Invalid saved plug-in state reference.".to_owned())),
+                };
+                Some(Ok(HostedBinding {
+                    track,
+                    slot,
+                    device: permission.device,
+                    id: permission.id,
+                    state,
+                }))
+            })
+            .collect();
+        inserts.map(HostedPlan)
+    }
+
     pub fn settings(&self) -> &OutputSettings {
         &self.settings
     }
 
     pub fn connect(
         &mut self,
+        ctx: &Context,
         session: &ProjectSession,
         settings: OutputSettings,
     ) -> Result<(), String> {
-        let stamp = stamp(session);
+        self.connect_at(ctx, session, settings, None)
+    }
+
+    fn connect_at(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        settings: OutputSettings,
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
+        let plan = self.hosted_plan(session)?;
+        let target = stamp(session);
+        if plan.is_active() {
+            let negotiation = Output::negotiate(&settings).map_err(|error| error.to_string())?;
+            let config = negotiation.config();
+            let previous = if self
+                .snapshot
+                .is_some_and(|snapshot| snapshot.hosted_unavailable > 0)
+            {
+                Vec::new()
+            } else {
+                self.hosted_workers.clone()
+            };
+            self.pending = Some(prepare_graph(
+                ctx,
+                session,
+                plan,
+                config.sample_rate,
+                config.buffer_frames,
+                previous,
+                GraphDestination::Open {
+                    negotiation,
+                    settings,
+                    start_at,
+                },
+            )?);
+            self.graph_target = Some(target);
+            self.preparing = true;
+            self.error = None;
+            return Ok(());
+        }
+
         let document = session.document();
         if let Some(output) = &mut self.output {
-            let config = output.reconnect(document, stamp, &settings);
-            if let Err(error) = config {
-                let error = error.to_string();
+            if let Err(error) = output.reconnect(document, target, &settings) {
                 if output.status().needs_reconnect {
                     self.playing = false;
                     self.peak = [0.0; 2];
                 }
+                let error = error.to_string();
                 self.error = Some(error.clone());
                 return Err(error);
             }
         } else {
-            let output =
-                Output::open(document, stamp, &settings).map_err(|error| error.to_string())?;
-            self.output = Some(output);
+            self.output =
+                Some(Output::open(document, target, &settings).map_err(|error| error.to_string())?);
         }
+        self.install_stream_state(target, settings, Vec::new());
+        Ok(())
+    }
+
+    fn install_stream_state(
+        &mut self,
+        stamp: GraphStamp,
+        settings: OutputSettings,
+        workers: Vec<HostedWorker>,
+    ) {
+        self.hosted_workers = workers;
+        self.render_extent = None;
         self.settings = settings;
+        self.graph_target = Some(stamp);
+        self.snapshot = None;
+        self.slots.clear();
+        self.studio_requests.clear();
         self.playing = false;
         self.error = None;
         self.pending = None;
         self.preparing = false;
-        Ok(())
     }
 
     pub fn play(
         &mut self,
+        ctx: &Context,
         session: &ProjectSession,
         tempo: &TempoMap,
         end_beat: f64,
@@ -71,23 +503,36 @@ impl Playback {
         if self.preparing {
             return Err("The updated playback graph is still loading.".into());
         }
+        if end_beat > 0.0 && self.beat >= end_beat {
+            self.beat = 0.0;
+        }
         if self
             .output
             .as_ref()
             .is_none_or(|output| output.status().needs_reconnect)
         {
-            self.connect(session, self.settings.clone())?;
+            self.connect_at(ctx, session, self.settings.clone(), Some(self.beat))?;
+            if self.preparing {
+                return Ok(());
+            }
         }
         let output = self.output.as_mut().expect("output connected");
-        if end_beat > 0.0 && self.beat >= end_beat {
-            self.beat = 0.0;
+        if output.control().snapshot().stamp != stamp(session) {
+            return Err("The current edit has not reached the audio output.".into());
         }
-        let frame = tempo.beat_to_frame(self.beat, output.sample_rate());
+        self.start_playing(tempo, self.beat);
+        Ok(())
+    }
+
+    fn start_playing(&mut self, tempo: &TempoMap, beat: f64) {
+        let Some(output) = &mut self.output else {
+            return;
+        };
+        let frame = tempo.beat_to_frame(beat, output.sample_rate());
         output.control().seek(frame);
         output.control().play();
         self.error = None;
         self.playing = true;
-        Ok(())
     }
 
     pub fn pause(&mut self, tempo: &TempoMap) {
@@ -105,6 +550,14 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|job| matches!(job.destination, GraphDestination::Open { .. }))
+        {
+            self.pending = None;
+            self.preparing = false;
+        }
         if let Some(output) = &mut self.output {
             output.control().stop();
         }
@@ -124,65 +577,189 @@ impl Playback {
     pub fn replace_project(&mut self) {
         self.stop();
         self.output = None;
+        self.hosted_permissions.clear();
+        self.hosted_workers.clear();
+        self.snapshot = None;
+        self.graph_target = None;
+        self.render_extent = None;
+        self.slots.clear();
+        self.studio_requests.clear();
         self.pending = None;
         self.preparing = false;
         self.error = None;
     }
 
     pub fn update_graph(&mut self, ctx: &Context, session: &ProjectSession) {
+        self.hosted_permissions
+            .retain(|permission| resolve_consent(session, *permission).is_some());
+        let previous_connect = self.pending.take().and_then(|job| match job.destination {
+            GraphDestination::Open {
+                settings, start_at, ..
+            } => Some((settings, start_at)),
+            GraphDestination::Publish => None,
+        });
+        if let Some((settings, start_at)) = previous_connect {
+            match self.connect_at(ctx, session, settings, start_at) {
+                Ok(()) if !self.preparing => {
+                    if let Some(beat) = start_at
+                        && let Ok(tempo) = TempoMap::from_manifest(session.document().manifest())
+                    {
+                        self.start_playing(&tempo, beat);
+                    }
+                }
+                Ok(()) => {}
+                Err(error) => self.setup_failed(error),
+            }
+            return;
+        }
         let Some(output) = &self.output else { return };
         let rate = output.sample_rate();
-        let doc = session.document().clone();
-        let stamp = stamp(session);
-        let (sender, incoming) = mpsc::channel();
-        let ctx = ctx.clone();
-        self.pending = Some(incoming);
-        self.preparing = true;
-        std::thread::spawn(move || {
-            let result = Renderer::prepare(&doc, rate).map_err(|error| error.to_string());
-            if sender.send((stamp, result)).is_ok() {
-                ctx.request_repaint();
+        let frames = output
+            .config()
+            .buffer_frames
+            .into_iter()
+            .chain(output.status().callback_frames)
+            .max();
+        let attempt = self.hosted_plan(session).and_then(|plan| {
+            prepare_graph(
+                ctx,
+                session,
+                plan,
+                rate,
+                frames,
+                self.hosted_workers.clone(),
+                GraphDestination::Publish,
+            )
+        });
+        match attempt {
+            Ok(job) => {
+                self.pending = Some(job);
+                self.graph_target = Some(stamp(session));
+                self.slots.clear();
+                self.slot_cursor = 0;
+                self.preparing = true;
             }
+            Err(error) => self.setup_failed(error),
+        }
+    }
+
+    fn setup_failed(&mut self, error: String) {
+        self.preparing = false;
+        self.error = Some(if self.playing {
+            format!("Previous mix still playing. {error}")
+        } else {
+            error
         });
     }
 
-    pub fn tick(&mut self, ctx: &Context, tempo: &TempoMap, end_beat: f64) {
-        if let Some(receiver) = &self.pending {
-            match receiver.try_recv() {
-                Ok((stamp, result)) => {
-                    self.pending = None;
-                    self.preparing = false;
-                    if let Some(output) = &mut self.output {
-                        output.control().reclaim();
-                        let published = result.and_then(|renderer| {
-                            output
-                                .control()
-                                .publish(stamp, renderer)
-                                .map_err(|error| error.to_string())
-                        });
-                        if let Err(error) = published {
-                            self.stop();
-                            self.output = None;
-                            self.error = Some(error);
+    fn poll_graph(&mut self, session: &ProjectSession, tempo: &TempoMap) {
+        let Some(job) = &self.pending else { return };
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                self.setup_failed("Playback preparation did not finish.".into());
+                return;
+            }
+        };
+        let destination = self
+            .pending
+            .take()
+            .expect("polled prepared graph job")
+            .destination;
+        self.preparing = false;
+        let (target, result) = result;
+        if target != stamp(session) {
+            self.setup_failed("This audio graph was replaced by a newer edit.".into());
+            return;
+        }
+        let graph = match result {
+            Ok(graph) => graph,
+            Err(error) => {
+                self.setup_failed(error);
+                return;
+            }
+        };
+        let PreparedGraph { renderer, workers } = graph;
+        let duration = renderer.duration_frames();
+        match destination {
+            GraphDestination::Publish => {
+                if let Some(output) = &mut self.output {
+                    output.control().reclaim();
+                    match output.control().publish(target, renderer) {
+                        Ok(()) => {
+                            self.hosted_workers = workers;
+                            self.render_extent = Some((target, duration));
+                            self.error = None;
                         }
+                        Err(error) => self.setup_failed(error.to_string()),
                     }
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    self.preparing = false;
-                    self.stop();
-                    self.output = None;
-                    self.error = Some("Playback preparation did not finish.".into());
+            }
+            GraphDestination::Open {
+                negotiation,
+                settings,
+                start_at,
+            } => {
+                let result = if let Some(output) = &mut self.output {
+                    output
+                        .reconnect_prepared(negotiation, renderer, target)
+                        .map(|_| ())
+                } else {
+                    negotiation
+                        .open_prepared(renderer, target)
+                        .map(|output| self.output = Some(output))
+                };
+                match result {
+                    Ok(()) => {
+                        self.install_stream_state(target, settings, workers);
+                        self.render_extent = Some((target, duration));
+                        if let Some(beat) = start_at {
+                            self.start_playing(tempo, beat);
+                        }
+                    }
+                    Err(error) => {
+                        if self
+                            .output
+                            .as_ref()
+                            .is_some_and(|output| output.status().needs_reconnect)
+                        {
+                            self.playing = false;
+                            self.peak = [0.0; 2];
+                        }
+                        self.setup_failed(error.to_string());
+                    }
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+    }
+
+    pub fn tick(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        tempo: &TempoMap,
+        end_beat: f64,
+    ) {
+        self.poll_graph(session, tempo);
 
         let Some(output) = &mut self.output else {
             return;
         };
         output.control().reclaim();
         let status = output.status();
+        let snapshot = output.control().snapshot();
+        self.snapshot = Some(snapshot);
+        poll_studio(
+            output.control(),
+            session,
+            snapshot,
+            &mut self.studio_requests,
+            &mut self.slots,
+            &mut self.slot_cursor,
+            &mut self.error,
+        );
         let Snapshot {
             playing,
             position,
@@ -190,11 +767,36 @@ impl Playback {
             peak,
             faulted,
             ..
-        } = output.control().snapshot();
-        if status.needs_reconnect || faulted {
+        } = snapshot;
+        if self.playing
+            && (snapshot.hosted_unavailable > 0 || snapshot.hosted_callback_exceeds_pipeline)
+        {
+            output.control().stop();
+            self.error = Some(if snapshot.hosted_callback_exceeds_pipeline {
+                "The device callback exceeded the plug-in buffer. Reconnect the output to rebuild processing.".into()
+            } else {
+                "A hosted Audio Unit stopped responding. Playback stopped.".into()
+            });
+            self.playing = false;
+            self.peak = [0.0; 2];
+            return;
+        }
+        if self.playing && snapshot.hosted_underruns > 0 && self.error.is_none() {
+            self.error = Some("A hosted Audio Unit missed its audio deadline.".into());
+        }
+        if status.needs_reconnect || faulted || snapshot.closed || snapshot.render_faulted {
             if self.playing || self.error.is_none() {
+                if self.playing {
+                    output.control().stop();
+                }
                 self.error = Some(status.problem.map_or_else(
-                    || "Audio processing stopped.".into(),
+                    || {
+                        if snapshot.render_faulted {
+                            "Audio processing exceeded its capacity.".into()
+                        } else {
+                            "Audio processing stopped.".into()
+                        }
+                    },
                     |problem| {
                         format!(
                             "Audio output stopped ({problem:?}). Reconnect the device to continue."
@@ -206,17 +808,185 @@ impl Playback {
             self.peak = [0.0; 2];
         } else if self.playing {
             if playing {
-                self.beat = tempo.frame_to_beat(position, sample_rate);
+                let session_active = snapshot.active_scene.is_some()
+                    || snapshot.pending_scene.is_some()
+                    || self
+                        .slots
+                        .values()
+                        .any(|slot| slot.active.is_some() || slot.pending.is_some())
+                    || !self.studio_requests.is_empty();
+                self.beat = if session_active {
+                    snapshot.session_beat
+                } else {
+                    tempo.frame_to_beat(position, sample_rate)
+                };
                 self.peak = peak;
-                if end_beat > 0.0 && self.beat >= end_beat {
+                let end_frame = self
+                    .render_extent
+                    .filter(|(stamp, _)| *stamp == snapshot.stamp)
+                    .map_or_else(
+                        || tempo.beat_to_frame(end_beat, sample_rate),
+                        |(_, duration)| duration,
+                    );
+                if !session_active && end_frame > 0 && position >= end_frame {
                     self.stop();
-                    self.seek(end_beat, tempo);
+                    self.seek(tempo.frame_to_beat(end_frame, sample_rate), tempo);
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(32));
         } else {
             ctx.request_repaint_after(Duration::from_millis(400));
         }
+    }
+
+    pub fn studio_runtime(
+        &self,
+        session: &ProjectSession,
+        session_recording: bool,
+    ) -> StudioRuntime {
+        let launch = match self.snapshot.filter(|snap| {
+            self.output.is_some() && !snap.faulted && !snap.closed && !snap.render_faulted
+        }) {
+            None => Err("Start playback to launch Session clips.".into()),
+            Some(snapshot) if snapshot.stamp != stamp(session) => {
+                Err("Waiting for the revised audio graph.".into())
+            }
+            Some(snapshot) => Ok(StudioLaunch {
+                active_scene: snapshot.active_scene,
+                pending_scene: snapshot.pending_scene,
+                pending_scene_frame: snapshot.pending_scene_frame,
+                slots: Some(StudioSlots {
+                    active: self
+                        .slots
+                        .iter()
+                        .filter_map(|(track, slot)| Some((session.track_id(*track)?, slot.active?)))
+                        .collect(),
+                    pending: self
+                        .slots
+                        .iter()
+                        .filter_map(|(track, slot)| {
+                            Some((session.track_id(*track)?, slot.pending?))
+                        })
+                        .collect(),
+                }),
+                frame: snapshot.position,
+                sample_rate: snapshot.sample_rate,
+                beat: snapshot.session_beat,
+                bpm: snapshot.session_bpm,
+                playing: snapshot.playing,
+                audio_slots: snapshot.session_audio_available,
+            }),
+        };
+        StudioRuntime {
+            launch,
+            session_recording,
+        }
+    }
+
+    pub fn hosted_graph_ready(&self, session: &ProjectSession) -> bool {
+        !self.hosted_workers.is_empty()
+            && self.studio_ready(session)
+            && self.snapshot.is_some_and(|snapshot| {
+                snapshot.hosted_insert_count as usize == self.hosted_workers.len()
+                    && snapshot.hosted_unavailable == 0
+                    && !snapshot.hosted_callback_exceeds_pipeline
+            })
+    }
+
+    pub fn studio_ready(&self, session: &ProjectSession) -> bool {
+        self.output.is_some()
+            && self.snapshot.is_some_and(|snapshot| {
+                snapshot.stamp == stamp(session)
+                    && !snapshot.closed
+                    && !snapshot.faulted
+                    && !snapshot.render_faulted
+            })
+    }
+
+    pub fn studio_action(
+        &mut self,
+        session: &ProjectSession,
+        action: StudioPlayback,
+    ) -> Result<(), String> {
+        let expected = stamp(session);
+        let map_track = |track| {
+            session
+                .track_index(track)
+                .ok_or_else(|| "The Session track is no longer present.".to_owned())
+        };
+        let control = self
+            .output
+            .as_mut()
+            .ok_or("Start playback to launch a Session clip.")?
+            .control();
+        let current = control.snapshot();
+        if current.stamp != expected || current.faulted || current.closed || current.render_faulted
+        {
+            return Err("Wait for a current audio graph before sending Session actions.".into());
+        }
+        let request = match action {
+            StudioPlayback::LaunchScene(scene) => control.queue_scene(expected, scene),
+            StudioPlayback::LaunchSlot { track, scene } => {
+                control.queue_slot(expected, map_track(track)?, scene)
+            }
+            StudioPlayback::CancelScene => control.cancel_scene(expected),
+            StudioPlayback::CancelSlot(track) => control.cancel_slot(expected, map_track(track)?),
+            StudioPlayback::ReleaseSlot { track, scene } => {
+                control.release_slot(expected, map_track(track)?, scene)
+            }
+            StudioPlayback::StopSlot(track) => control.stop_slot(expected, map_track(track)?),
+            StudioPlayback::ReturnToArrangement => control.return_to_arrangement(expected),
+        }
+        .map_err(|error| error.to_string())?;
+        self.studio_requests.insert(request);
+        if !current.playing
+            && matches!(
+                action,
+                StudioPlayback::LaunchScene(_) | StudioPlayback::LaunchSlot { .. }
+            )
+        {
+            control.play();
+            self.playing = true;
+        }
+        self.error = None;
+        Ok(())
+    }
+
+    pub fn input_clock(&mut self) -> Option<(u32, u64)> {
+        let output = self.output.as_mut()?;
+        let snapshot = output.control().snapshot();
+        (!snapshot.closed
+            && !snapshot.faulted
+            && !snapshot.render_faulted
+            && self.graph_target == Some(snapshot.stamp)
+            && !output.status().needs_reconnect)
+            .then_some((snapshot.sample_rate, snapshot.position))
+    }
+
+    pub fn recording_session_event(&mut self) -> Option<SessionEvent> {
+        self.output.as_mut()?.control().poll_session_event()
+    }
+
+    pub fn recording_session_loss(&mut self) -> Option<u64> {
+        Some(self.output.as_mut()?.control().session_event_loss())
+    }
+
+    pub fn record_monitor_rate(&self) -> Option<u32> {
+        self.output
+            .as_ref()
+            .filter(|output| !output.status().needs_reconnect)
+            .map(Output::sample_rate)
+    }
+
+    pub fn set_record_monitor(
+        &mut self,
+        monitor: Option<ndms_io::OutputMonitor>,
+    ) -> Result<(), String> {
+        self.output
+            .as_mut()
+            .ok_or("Connect an audio output before enabling monitoring.")?
+            .set_monitor(monitor)
+            .map_err(|error| error.to_string())
     }
 
     pub fn summary(&self) -> String {
@@ -285,6 +1055,130 @@ impl Playback {
                     ui.end_row();
                 }
             });
+        if let Some(snapshot) = self
+            .snapshot
+            .filter(|snapshot| snapshot.hosted_insert_count > 0)
+        {
+            egui::Grid::new("hosted-output-diagnostics")
+                .num_columns(2)
+                .spacing([18.0, 7.0])
+                .show(ui, |ui| {
+                    for (label, value) in [
+                        ("Hosted inserts", snapshot.hosted_insert_count.to_string()),
+                        (
+                            "Plug-in pipeline",
+                            format!("{} frames", snapshot.hosted_pipeline_frames),
+                        ),
+                        (
+                            "Underruns / late blocks",
+                            format!(
+                                "{} / {}",
+                                snapshot.hosted_underruns, snapshot.hosted_late_blocks
+                            ),
+                        ),
+                    ] {
+                        ui.label(secondary(label));
+                        ui.label(digits(value, 11.0));
+                        ui.end_row();
+                    }
+                });
+        }
+    }
+}
+
+fn prepare_graph(
+    ctx: &Context,
+    session: &ProjectSession,
+    plan: HostedPlan,
+    rate: u32,
+    callback_frames: Option<u32>,
+    previous: Vec<HostedWorker>,
+    destination: GraphDestination,
+) -> Result<GraphRequest, String> {
+    let document = session.document().clone();
+    let target = stamp(session);
+    let ctx = ctx.clone();
+    let (sender, incoming) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    std::thread::Builder::new()
+        .name("ndms-prepare-graph".into())
+        .spawn(move || {
+            let result =
+                plan.prepare_live(&document, rate, callback_frames, previous, &worker_cancel);
+            if sender.send((target, result)).is_ok() {
+                ctx.request_repaint();
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(GraphRequest {
+        result: incoming,
+        destination,
+        _cancel: CancelPreparation(cancel),
+    })
+}
+
+fn poll_studio(
+    control: &mut ndms_realtime::Control,
+    session: &ProjectSession,
+    snapshot: Snapshot,
+    requests: &mut HashSet<SessionRequestId>,
+    slots: &mut BTreeMap<usize, SlotState>,
+    cursor: &mut usize,
+    error: &mut Option<String>,
+) {
+    let expected = stamp(session);
+    while let Some(receipt) = control.poll_session_receipt() {
+        let requested = requests.remove(&receipt.id);
+        if receipt.stamp != expected {
+            continue;
+        }
+        match receipt.outcome {
+            SessionOutcome::SlotState {
+                track,
+                active,
+                pending,
+                ..
+            } => {
+                slots.insert(track, SlotState { active, pending });
+            }
+            SessionOutcome::SlotQueued { track, scene, .. } => {
+                let slot = slots.entry(track).or_insert(SlotState {
+                    active: None,
+                    pending: None,
+                });
+                slot.pending = Some(scene);
+            }
+            SessionOutcome::SlotCanceled { track, .. } => {
+                if let Some(slot) = slots.get_mut(&track) {
+                    slot.pending = None;
+                }
+            }
+            SessionOutcome::ReturnedToArrangement => slots.clear(),
+            SessionOutcome::Rejected(reason) if requested => *error = Some(reason.to_string()),
+            SessionOutcome::Stale | SessionOutcome::Superseded | SessionOutcome::Closed
+                if requested =>
+            {
+                *error =
+                    Some("The audio graph changed before processing the Session request.".into());
+            }
+            _ => {}
+        }
+    }
+    if snapshot.stamp != expected || !snapshot.playing {
+        return;
+    }
+    let tracks = array(&session.document().manifest()["tracks"]);
+    if tracks.is_empty() {
+        return;
+    }
+    for _ in 0..tracks.len() {
+        let track = *cursor % tracks.len();
+        *cursor = (track + 1) % tracks.len();
+        if !array(&tracks[track]["sessionSlots"]).is_empty() {
+            let _ = control.read_slot(expected, track);
+            break;
+        }
     }
 }
 
@@ -465,4 +1359,52 @@ fn channel(ui: &mut Ui, label: &str, value: &mut u16, channels: u16) {
                 ui.selectable_value(value, channel, (channel + 1).to_string());
             }
         });
+}
+
+#[cfg(test)]
+mod hosted_tests {
+    use super::*;
+    use ndms_session::Command;
+
+    #[test]
+    fn approval_binds_only_the_exact_live_device_and_project_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = serde_json::json!([{"type": 0, "devices": [
+            {"builtinKind": -1, "pluginId": "au:aufx:lpas:appl", "bypassed": true}
+        ]}]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest)?);
+        let mut playback = Playback::default();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let approval = crate::devices_editor::HostedApproval {
+            stamp: session.stamp(),
+            track,
+            device,
+            plugin_id: PluginId::AppleLowPass,
+        };
+        let approved_at = approval.stamp;
+        playback.approve_hosted(&session, approval)?;
+        assert!(!playback.hosted_plan(&session)?.is_active());
+        session.apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: false,
+            }],
+        )?;
+        assert!(playback.hosted_plan(&session)?.is_active());
+
+        session.replace(ProjectDocument::new());
+        assert!(!playback.hosted_plan(&session)?.is_active());
+        let stale = crate::devices_editor::HostedApproval {
+            stamp: approved_at,
+            track,
+            device,
+            plugin_id: PluginId::AppleLowPass,
+        };
+        assert!(playback.approve_hosted(&session, stale).is_err());
+        Ok(())
+    }
 }

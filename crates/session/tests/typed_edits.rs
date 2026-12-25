@@ -439,3 +439,77 @@ fn insert_device_and_edit_midi_curves_on_real_dto_fields() {
         Some(synth)
     );
 }
+
+#[test]
+fn left_midi_trim_keeps_absolute_note_time_and_does_not_change_link_peers() {
+    let source = json!({
+        "startBeat":4,
+        "lengthBeats":4,
+        "clipSourceId":13,
+        "notes":[{
+            "start":0.5,"length":2,"pitch":60,"velocity":0.75,
+            "mpe":{"pressure":[0,0.25]},"noteExtension":13
+        }],
+        "controllers":[{"ctl":64,"beats":[0,2],"values":[1,0],"extension":true}],
+        "events":[{"beat":2,"channel":1,"program":2}],
+        "velocityEnvelope":[{"beat":1,"value":0.8}],
+        "volumeEnvelope":[{"beat":1,"value":0.5}]
+    });
+    let mut session = session(json!([{"type":1,"midiClips":[source,source]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let note = session.note_id(clip, 0).unwrap();
+    let baseline = session.document().manifest().clone();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::TrimMidiClipStart {
+                clip,
+                start_beat: 5.,
+            }],
+        )
+        .unwrap();
+    let clips = &session.document().manifest()["tracks"][0]["midiClips"];
+    let edited = &clips[0];
+    assert_eq!(edited["startBeat"].as_f64(), Some(5.));
+    assert_eq!(edited["lengthBeats"].as_f64(), Some(3.));
+    assert!(edited.get("clipSourceId").is_none());
+    assert_eq!(edited["notes"][0]["start"].as_f64(), Some(-0.5));
+    assert_eq!(edited["notes"][0]["mpe"], source["notes"][0]["mpe"]);
+    assert_eq!(edited["notes"][0]["noteExtension"], 13);
+    assert_eq!(edited["controllers"][0]["beats"], json!([-1., 1.]));
+    assert_eq!(edited["controllers"][0]["extension"], true);
+    assert_eq!(edited["events"][0]["beat"].as_f64(), Some(1.));
+    assert_eq!(edited["volumeEnvelope"][0]["beat"].as_f64(), Some(0.));
+    assert_eq!(clips[1], baseline["tracks"][0]["midiClips"][1]);
+    assert_eq!(session.note_id(clip, 0), Some(note));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &baseline);
+}
+
+#[test]
+fn left_trim_of_looped_clip_preserves_source_and_adjusts_phase() {
+    let mut session = session(json!([{"type":1,"midiClips":[{
+        "startBeat":4,"lengthBeats":8,"clipSourceId":13,
+        "loop":{"begin":0,"end":4,"offset":0,"extension":"keep"},
+        "notes":[{"start":0.5,"length":2,"pitch":60}]
+    }]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::TrimMidiClipStart {
+                clip,
+                start_beat: 5.,
+            }],
+        )
+        .unwrap();
+    let edited = &session.document().manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(edited["startBeat"].as_f64(), Some(5.));
+    assert_eq!(edited["lengthBeats"].as_f64(), Some(7.));
+    assert_eq!(edited["clipSourceId"], 13);
+    assert_eq!(edited["loop"]["offset"].as_f64(), Some(1.));
+    assert_eq!(edited["loop"]["extension"], "keep");
+    assert_eq!(edited["notes"][0]["start"].as_f64(), Some(0.5));
+}

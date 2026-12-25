@@ -7,16 +7,17 @@ use std::time::Instant;
 
 use rquickjs::{Context, Ctx, Error, Exception, Function, Runtime, Value};
 
-use crate::Fingerprint;
+use crate::listeners::MAX_LISTENERS;
 use crate::process::read_bounded;
 use crate::wire::{
-    Edit, MAX_ARGUMENTS, MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output,
-    RUN_TIME, Request,
+    Edit, MAX_ARGUMENTS, MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, OPERATIONS, Outcome,
+    Output, Request, RunMode,
 };
+use crate::{Fingerprint, ListenerSpec, StopMode, ToolAccess, ToolDeclaration};
 
 use crate::worker_heap::LimitedHeap;
 const STACK_BYTES: usize = 128 * 1024;
-const MAX_INTERRUPT_POLLS: usize = 1000;
+const MAX_METADATA_BYTES: usize = 16 * 1024;
 const MAX_LOG_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 const MAX_EDIT_BYTES: usize = 512;
@@ -42,8 +43,11 @@ fn evaluate(request: Request) -> Outcome {
     if arguments.len() > MAX_ARGUMENTS {
         return Err("tool arguments exceeded their size limit".into());
     }
+    let listener = matches!(request.mode, RunMode::Event { .. });
     let started = Instant::now();
-    let heap = LimitedHeap::default();
+    let timeout = request.mode.timeout();
+    let max_polls = if listener { 50 } else { 1000 };
+    let heap = LimitedHeap::new((if listener { 16 } else { 64 }) * 1024 * 1024);
     let heap_exceeded = heap.exceeded.clone();
     let runtime = Runtime::new_with_alloc(heap).map_err(|error| error.to_string())?;
     runtime.set_max_stack_size(STACK_BYTES);
@@ -53,18 +57,22 @@ fn evaluate(request: Request) -> Outcome {
         let mut polls = 0;
         move || {
             polls += 1;
-            if started.elapsed() >= RUN_TIME {
+            if started.elapsed() >= timeout {
                 limit.set(Some("time limit reached"));
-            } else if polls >= MAX_INTERRUPT_POLLS {
+            } else if polls >= max_polls {
                 limit.set(Some("interpreter work limit reached"));
             }
             limit.get().is_some()
         }
     })));
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
-    let state = Rc::new(RefCell::new(Staging::default()));
+    let state = Rc::new(RefCell::new(Staging {
+        allow_edits: matches!(request.mode, RunMode::Run),
+        accepting_declarations: true,
+        ..Staging::default()
+    }));
     let result = context.with(|ctx| {
-        execute(&ctx, request, &arguments, state.clone()).map_err(|error| format_error(&ctx, error))
+        execute(&ctx, request, state.clone()).map_err(|error| format_error(&ctx, error))
     });
     if runtime.is_job_pending() {
         return Err("asynchronous jobs are unsupported".into());
@@ -75,7 +83,7 @@ fn evaluate(request: Request) -> Outcome {
     if let Some(reason) = limit.get() {
         return Err(reason.into());
     }
-    if started.elapsed() >= RUN_TIME {
+    if started.elapsed() >= timeout {
         return Err("time limit reached".into());
     }
     let mut state = state.borrow_mut();
@@ -86,6 +94,9 @@ fn evaluate(request: Request) -> Outcome {
         edits: std::mem::take(&mut state.edits),
         result: result?,
         log: std::mem::take(&mut state.log),
+        declaration: state.declaration.take(),
+        listeners: std::mem::take(&mut state.listeners),
+        stop_mode: state.stop_mode,
     })
 }
 
@@ -95,7 +106,11 @@ struct Staging {
     log: Vec<String>,
     log_bytes: usize,
     rejected: Option<&'static str>,
-    read_only: bool,
+    allow_edits: bool,
+    accepting_declarations: bool,
+    declaration: Option<ToolDeclaration>,
+    listeners: Vec<ListenerSpec>,
+    stop_mode: Option<StopMode>,
 }
 
 impl Staging {
@@ -108,7 +123,6 @@ impl Staging {
 fn execute<'js>(
     ctx: &Ctx<'js>,
     request: Request,
-    arguments: &str,
     state: Rc<RefCell<Staging>>,
 ) -> rquickjs::Result<serde_json::Value> {
     let stage = Function::new(ctx.clone(), {
@@ -125,7 +139,7 @@ fn execute<'js>(
                 .transpose()?
                 .unwrap_or_default();
             let mut state = state.borrow_mut();
-            if state.read_only {
+            if !state.allow_edits {
                 return Err(state.reject(&ctx, "edit needs change capability"));
             }
             if arguments.len() > MAX_EDIT_BYTES || state.edits.len() >= MAX_EDITS {
@@ -163,40 +177,153 @@ fn execute<'js>(
     })?;
     let declare = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |ctx: Ctx<'js>, ceiling: String| {
+        move |ctx: Ctx<'js>, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
             let mut state = state.borrow_mut();
-            match ceiling.as_str() {
-                "read" if state.edits.is_empty() => state.read_only = true,
-                "read" => return Err(state.reject(&ctx, "edit needs change capability")),
-                "change" | "destroy" => (),
-                _ => return Err(state.reject(&ctx, "invalid declared tool capability")),
+            if !state.accepting_declarations || state.declaration.is_some() {
+                return Err(state.reject(&ctx, "only one top-level tool declaration is allowed"));
             }
+            if encoded.len() > MAX_METADATA_BYTES {
+                return Err(state.reject(&ctx, "tool declaration exceeds its size limit"));
+            }
+            let Ok(declaration) = serde_json::from_str::<ToolDeclaration>(&encoded) else {
+                return Err(state.reject(&ctx, "invalid tool declaration"));
+            };
+            if let Err(reason) = declaration.validate(false) {
+                return Err(state.reject(&ctx, reason));
+            }
+            if declaration.can == ToolAccess::Read {
+                if !state.edits.is_empty() {
+                    return Err(state.reject(&ctx, "edit needs change capability"));
+                }
+                state.allow_edits = false;
+            }
+            state.declaration = Some(declaration);
             Ok(())
         }
     })?;
-    let reject_listener =
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
-            Err(state
-                .borrow_mut()
-                .reject(&ctx, "event listeners require a listener host"))
-        })?;
+    let register = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, event: String, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            let mut state = state.borrow_mut();
+            if !state.accepting_declarations || state.listeners.len() >= MAX_LISTENERS {
+                return Err(state.reject(
+                    &ctx,
+                    "listener registrations exceed their scope or count limit",
+                ));
+            }
+            if encoded.len() > MAX_METADATA_BYTES {
+                return Err(state.reject(&ctx, "listener options exceed their size limit"));
+            }
+            let Ok(mut filter) =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&encoded)
+            else {
+                return Err(state.reject(&ctx, "expected listener options object"));
+            };
+            let on_stop = match filter.remove("onStop") {
+                None => StopMode::Restore,
+                Some(word) if word.as_str() == Some("restore") => StopMode::Restore,
+                Some(word) if word.as_str() == Some("keep") => StopMode::Keep,
+                _ => return Err(state.reject(&ctx, "invalid listener stop mode")),
+            };
+            let listener = ListenerSpec {
+                event,
+                filter,
+                on_stop,
+            };
+            if let Err(reason) = listener.validate() {
+                return Err(state.reject(&ctx, reason));
+            }
+            state.listeners.push(listener);
+            Ok(())
+        }
+    })?;
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
-    let tracks = serde_json::to_vec(&request.tracks).map_err(|_| Error::Unknown)?;
-    let transport = serde_json::to_vec(&request.transport).map_err(|_| Error::Unknown)?;
+    let tracks = serialize(&request.tracks)?;
+    let transport = serialize(&request.transport)?;
+    let operations = serialize(&OPERATIONS)?;
     let finish: Function = prepare.call((
         stage,
         write_log,
         declare,
-        reject_listener,
+        register,
         ctx.json_parse(tracks)?,
         ctx.json_parse(transport)?,
+        ctx.json_parse(operations)?,
     ))?;
-    let source = request.source.trim_start();
-    let source = source
-        .strip_prefix("export default ")
-        .unwrap_or(&request.source);
-    let _: Value = ctx.eval(source)?;
-    let value: Value = finish.call((ctx.json_parse(arguments)?,))?;
+    let _: Value = ctx.eval(strip_export(&request.source).as_ref())?;
+    let given = request.arguments.as_object().ok_or(Error::Unknown)?;
+    let handlers = {
+        let mut state = state.borrow_mut();
+        state.accepting_declarations = false;
+        match request.mode {
+            RunMode::Inspect => return Ok(serde_json::Value::Null),
+            RunMode::Published { expected } => {
+                if expected.can == ToolAccess::Destroy
+                    || state.declaration.as_ref() != Some(&expected)
+                {
+                    return Err(
+                        state.reject(ctx, "published tool declaration or capability changed")
+                    );
+                }
+                state.allow_edits = expected.can == ToolAccess::Change;
+                None
+            }
+            RunMode::Run => None,
+            RunMode::Event { event } => {
+                let matching: Vec<_> = state
+                    .listeners
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, listener)| listener.matches(&event, given))
+                    .map(|(index, listener)| (index, listener.on_stop))
+                    .collect();
+                if matching
+                    .first()
+                    .is_some_and(|(_, first)| matching.iter().any(|(_, mode)| mode != first))
+                {
+                    return Err(
+                        state.reject(ctx, "listeners for this event have conflicting stop modes")
+                    );
+                }
+                state.stop_mode = matching.first().map(|(_, mode)| *mode);
+                state.allow_edits = !state
+                    .declaration
+                    .as_ref()
+                    .is_some_and(|tool| tool.can == ToolAccess::Read);
+                Some(
+                    matching
+                        .into_iter()
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }
+    };
+    let arguments = {
+        let mut state = state.borrow_mut();
+        if handlers.is_none()
+            && let Some(declaration) = &state.declaration
+            && !declaration.params.is_empty()
+            && let Err(reason) = declaration.validate_arguments(given)
+        {
+            return Err(state.reject(ctx, reason));
+        }
+        let mut arguments = serde_json::Map::new();
+        if handlers.is_none()
+            && let Some(declaration) = &state.declaration
+        {
+            for (key, parameter) in &declaration.params {
+                if let Some(default) = &parameter.default {
+                    arguments.insert(key.clone(), default.clone());
+                }
+            }
+        }
+        arguments.extend(given.clone());
+        serialize(&arguments)?
+    };
+    let value: Value = finish.call((ctx.json_parse(arguments)?, handlers))?;
     if value.is_promise() {
         return Err(Exception::throw_type(
             ctx,
@@ -212,6 +339,59 @@ fn execute<'js>(
     }
     serde_json::from_str(&result)
         .map_err(|_| Exception::throw_type(ctx, "expected plain JSON result"))
+}
+
+fn encoded_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<String> {
+    ctx.json_stringify(value)?
+        .map(|value| value.to_string())
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn serialize(value: &impl serde::Serialize) -> rquickjs::Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|_| Error::Unknown)
+}
+
+fn strip_export(source: &str) -> std::borrow::Cow<'_, str> {
+    let mut body = source.trim_start();
+    loop {
+        if let Some(comment) = body.strip_prefix("//") {
+            body = comment
+                .split_once('\n')
+                .map_or("", |(_, body)| body)
+                .trim_start();
+        } else if let Some(comment) = body.strip_prefix("/*") {
+            body = comment
+                .split_once("*/")
+                .map_or("", |(_, body)| body)
+                .trim_start();
+        } else {
+            break;
+        }
+    }
+    let Some(default) = body
+        .strip_prefix("export")
+        .filter(|tail| tail.starts_with(char::is_whitespace))
+    else {
+        return source.into();
+    };
+    let Some(expression) = default
+        .trim_start()
+        .strip_prefix("default")
+        .filter(|tail| tail.starts_with(char::is_whitespace))
+    else {
+        return source.into();
+    };
+    let prefix = source.len() - body.len();
+    let end = source.len() - expression.len();
+    let mut stripped = source[..prefix].to_owned();
+    stripped.extend(
+        source[prefix..end]
+            .chars()
+            .map(|ch| if ch.is_whitespace() { ch } else { ' ' }),
+    );
+    stripped.push_str(expression);
+    stripped.into()
 }
 
 fn format_error(ctx: &Ctx<'_>, error: Error) -> String {

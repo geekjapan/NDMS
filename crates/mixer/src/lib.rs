@@ -11,6 +11,8 @@ pub use automation::{Automation, AutomationError, Point};
 use graph::{Graph, Stage};
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
+use pan::PanFade;
+pub use pan::PanLaw;
 use thiserror::Error;
 
 pub type Frame = [f32; 2];
@@ -62,6 +64,9 @@ pub struct Mixer {
     sample_rate: u32,
     beats: Vec<f64>,
     silent: Vec<Frame>,
+    fade: Option<PanFade>,
+    master_law: PanLaw,
+    last_beat: f64,
 }
 
 impl Mixer {
@@ -74,9 +79,15 @@ impl Mixer {
         max_block: usize,
         mut effect_latency: impl FnMut(NodeId) -> usize,
     ) -> Result<Self, MixerError> {
-        Self::build(doc, tempo, sample_rate, max_block, false, |id| {
-            effect_latency(id.node)
-        })
+        Self::build(
+            doc,
+            tempo,
+            sample_rate,
+            max_block,
+            false,
+            |_| 0,
+            |id| effect_latency(id.node),
+        )
     }
 
     /// Prepare one processor per enabled manifest insert. The callback reports
@@ -88,7 +99,34 @@ impl Mixer {
         max_block: usize,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
-        Self::build(doc, tempo, sample_rate, max_block, true, effect_latency)
+        Self::prepare_inserts_with_source_latency(
+            doc,
+            tempo,
+            sample_rate,
+            max_block,
+            |_| 0,
+            effect_latency,
+        )
+    }
+
+    /// Source latency is the intrinsic delay already incurred by each dry producer.
+    pub fn prepare_inserts_with_source_latency(
+        doc: &ProjectDocument,
+        tempo: &TempoMap,
+        sample_rate: u32,
+        max_block: usize,
+        source_latency: impl FnMut(usize) -> usize,
+        effect_latency: impl FnMut(EffectId) -> usize,
+    ) -> Result<Self, MixerError> {
+        Self::build(
+            doc,
+            tempo,
+            sample_rate,
+            max_block,
+            true,
+            source_latency,
+            effect_latency,
+        )
     }
 
     fn build(
@@ -97,13 +135,24 @@ impl Mixer {
         sample_rate: u32,
         max_block: usize,
         inserts: bool,
+        source_latency: impl FnMut(usize) -> usize,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         if sample_rate == 0 || max_block == 0 {
             return Err(MixerError::InvalidSpec);
         }
+        let graph = Graph::build(
+            doc.manifest(),
+            max_block,
+            inserts,
+            source_latency,
+            effect_latency,
+        )?;
         Ok(Self {
-            graph: Graph::build(doc.manifest(), max_block, inserts, effect_latency)?,
+            master_law: graph.law,
+            last_beat: 0.0,
+            graph,
+            fade: None,
             inserts,
             tempo: tempo.clone(),
             sample_rate,
@@ -154,15 +203,34 @@ impl Mixer {
         &mut self,
         start_frame: u64,
         main: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        source: impl FnMut(usize, u64, &mut [Frame]),
+        effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        tap: impl FnMut(NodeId, u64, &[Frame]),
+    ) {
+        self.process_inserts_observed(start_frame, main, cue, source, effects, (tap, |_, _, _| {}));
+    }
+
+    /// Observe each node before and after its fader. Muted or excluded nodes
+    /// report silence to the post-fader observer even when their Cue is audible.
+    pub fn process_inserts_observed(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
         mut cue: Option<&mut [Frame]>,
         mut source: impl FnMut(usize, u64, &mut [Frame]),
         mut effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
-        mut tap: impl FnMut(NodeId, u64, &[Frame]),
+        (mut before, mut after): (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
     ) {
         if let Some(output) = cue.as_ref() {
             assert_eq!(output.len(), main.len());
         }
         let max_block = self.beats.len();
+        let law = self.graph.law;
+        let main_len = main.len();
         for (block_index, block) in main.chunks_mut(max_block).enumerate() {
             let offset = block_index * max_block;
             let start = start_frame.saturating_add(offset as u64);
@@ -175,6 +243,11 @@ impl Mixer {
                 }
             }
             let silent = &self.silent[..block.len()];
+            let master_fade = (self.master_law != law).then_some(PanFade {
+                from: self.master_law,
+                elapsed: offset as f64 + 1.0,
+                duration: main_len as f64,
+            });
             for i in 0..self.graph.stages.len() {
                 let (ready, rest) = self.graph.stages.split_at_mut(i);
                 let Stage {
@@ -220,9 +293,12 @@ impl Mixer {
                     }
                     graph::Operation::Fader(fader) => {
                         if let Some(id) = fader.id {
-                            tap(id, start, buffer);
+                            before(id, start, buffer);
                         }
-                        fader.apply(beats, buffer);
+                        fader.apply(beats, buffer, law, (self.fade, master_fade));
+                        if let Some(id) = fader.id {
+                            after(id, start, if fader.meter_audible { buffer } else { silent });
+                        }
                     }
                 }
             }
@@ -231,12 +307,51 @@ impl Mixer {
                 output[offset..offset + block.len()]
                     .copy_from_slice(&self.graph.stages[self.graph.cue].buffer[..block.len()]);
             }
+            if let Some(fade) = &mut self.fade {
+                fade.elapsed += block.len() as f64;
+                if fade.elapsed >= fade.duration {
+                    self.fade = None;
+                }
+            }
+        }
+        if main_len != 0 {
+            self.master_law = law;
+            self.last_beat = self.beats[(main_len - 1) % max_block];
+        }
+    }
+
+    pub fn master_controls(&self) -> [f32; 2] {
+        match &self.graph.stages[self.graph.main].operation {
+            graph::Operation::Fader(fader) => fader.controls_at(self.last_beat),
+            _ => unreachable!("prepared master fader"),
+        }
+    }
+
+    pub fn pan_law(&self) -> PanLaw {
+        self.graph.law
+    }
+
+    pub fn set_pan_law(&mut self, law: PanLaw, checkpoint: bool) {
+        if !checkpoint {
+            self.graph.law = law;
+            self.master_law = law;
+            self.fade = None;
+        } else if law != self.graph.law {
+            let duration = f64::from(self.sample_rate) * 0.010;
+            let elapsed = self.fade.map_or(0.0, |fade| fade.duration - fade.elapsed);
+            self.fade = Some(PanFade {
+                from: self.graph.law,
+                elapsed,
+                duration,
+            });
+            self.graph.law = law;
         }
     }
 
     /// Clear routing delay history after a discontinuity. Reset the external
     /// effect processors separately.
     pub fn reset(&mut self) {
+        self.master_law = self.graph.law;
         for stage in &mut self.graph.stages {
             stage.own_delay.reset();
             for input in &mut stage.inputs {

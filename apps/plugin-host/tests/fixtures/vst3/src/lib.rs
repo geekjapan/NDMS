@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![allow(non_snake_case, non_upper_case_globals)]
+
+use std::{
+    ffi::{c_char, c_void},
+    ptr,
+    sync::atomic::{AtomicI32, AtomicU64, Ordering},
+};
+use vst3::{
+    Class, ComRef, ComWrapper,
+    Steinberg::{Vst::*, *},
+    uid,
+};
+
+const CLASS_ID: TUID = uid(0x4e444d53, 0x54455354, 0x4741494e, 0x56335431);
+const DEFAULT_GAIN: f64 = 0.5;
+const AUDIO: i32 = MediaTypes_::kAudio as i32;
+
+fn ascii(output: &mut [c_char], value: &str) {
+    for (to, from) in output.iter_mut().zip(value.bytes().chain([0])) {
+        *to = from as c_char;
+    }
+}
+
+fn utf16(output: &mut [TChar], value: &str) {
+    for (to, from) in output.iter_mut().zip(value.encode_utf16().chain([0])) {
+        *to = from as TChar;
+    }
+}
+
+struct Gain {
+    processor_gain: AtomicU64,
+    controller_gain: AtomicU64,
+    mode: AtomicI32,
+}
+
+impl Gain {
+    fn new() -> Self {
+        Self {
+            processor_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
+            controller_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
+            mode: AtomicI32::new(ProcessModes_::kRealtime as i32),
+        }
+    }
+
+    unsafe fn read_gain(&self, state: *mut IBStream) -> tresult {
+        let Some(stream) = (unsafe { ComRef::from_raw(state) }) else {
+            return kInvalidArgument;
+        };
+        let mut buffer = [0; 8];
+        let mut count = 0;
+        if unsafe { stream.read(buffer.as_mut_ptr().cast(), 8, &mut count) } != kResultOk
+            || count != 8
+        {
+            return kResultFalse;
+        }
+        let gain = f64::from_le_bytes(buffer);
+        if !(0.0..=1.0).contains(&gain) {
+            return kInvalidArgument;
+        }
+        self.processor_gain.store(gain.to_bits(), Ordering::Relaxed);
+        self.controller_gain
+            .store(gain.to_bits(), Ordering::Relaxed);
+        kResultOk
+    }
+}
+
+impl Class for Gain {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController);
+}
+
+impl IPluginBaseTrait for Gain {
+    unsafe fn initialize(&self, _: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IComponentTrait for Gain {
+    unsafe fn getControllerClassId(&self, _: *mut TUID) -> tresult {
+        kResultFalse
+    }
+    unsafe fn setIoMode(&self, _: IoMode) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getBusCount(&self, kind: MediaType, _: BusDirection) -> i32 {
+        i32::from(kind == AUDIO)
+    }
+
+    unsafe fn getBusInfo(
+        &self,
+        kind: MediaType,
+        direction: BusDirection,
+        index: i32,
+        info: *mut BusInfo,
+    ) -> tresult {
+        if kind != AUDIO || index != 0 || info.is_null() {
+            return kInvalidArgument;
+        }
+        let info = unsafe { &mut *info };
+        info.mediaType = kind;
+        info.direction = direction;
+        info.channelCount = 2;
+        info.busType = BusTypes_::kMain as i32;
+        info.flags = BusInfo_::BusFlags_::kDefaultActive;
+        utf16(&mut info.name, "Stereo");
+        kResultOk
+    }
+
+    unsafe fn getRoutingInfo(&self, _: *mut RoutingInfo, _: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn activateBus(&self, _: MediaType, _: BusDirection, _: i32, _: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setActive(&self, _: TBool) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        unsafe { self.read_gain(state) }
+    }
+
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        let Some(stream) = (unsafe { ComRef::from_raw(state) }) else {
+            return kInvalidArgument;
+        };
+        let mut bytes = self.processor_gain.load(Ordering::Relaxed).to_le_bytes();
+        let mut written = 0;
+        let result = unsafe { stream.write(bytes.as_mut_ptr().cast(), 8, &mut written) };
+        if result == kResultOk && written == 8 {
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+}
+
+impl IAudioProcessorTrait for Gain {
+    unsafe fn setBusArrangements(
+        &self,
+        input: *mut SpeakerArrangement,
+        inputs: i32,
+        output: *mut SpeakerArrangement,
+        outputs: i32,
+    ) -> tresult {
+        if inputs != 1 || outputs != 1 || input.is_null() || output.is_null() {
+            return kResultFalse;
+        }
+        if unsafe { *input == SpeakerArr::kStereo && *output == SpeakerArr::kStereo } {
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+    unsafe fn getBusArrangement(
+        &self,
+        _: BusDirection,
+        index: i32,
+        layout: *mut SpeakerArrangement,
+    ) -> tresult {
+        if index != 0 || layout.is_null() {
+            return kInvalidArgument;
+        }
+        unsafe { *layout = SpeakerArr::kStereo };
+        kResultOk
+    }
+    unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
+        if size == SymbolicSampleSizes_::kSample32 as i32 {
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+    unsafe fn getTailSamples(&self) -> u32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, setup: *mut ProcessSetup) -> tresult {
+        let Some(setup) = (unsafe { setup.as_ref() }) else {
+            return kInvalidArgument;
+        };
+        self.mode.store(setup.processMode, Ordering::Relaxed);
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, _: TBool) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        let Some(data) = (unsafe { data.as_mut() }) else {
+            return kInvalidArgument;
+        };
+        if data.processMode != self.mode.load(Ordering::Relaxed)
+            || !(0..=64).contains(&data.numSamples)
+        {
+            return kInvalidArgument;
+        }
+        let mut edits = [None; 64];
+        if let Some(changes) = unsafe { ComRef::from_raw(data.inputParameterChanges) } {
+            for index in 0..unsafe { changes.getParameterCount() } {
+                let Some(queue) = (unsafe { ComRef::from_raw(changes.getParameterData(index)) })
+                else {
+                    continue;
+                };
+                if unsafe { queue.getParameterId() } != 0 {
+                    continue;
+                }
+                for point in 0..unsafe { queue.getPointCount() } {
+                    let (mut offset, mut value) = (0, 0.0);
+                    if unsafe { queue.getPoint(point, &mut offset, &mut value) } == kResultOk
+                        && (0..64).contains(&offset)
+                        && (0.0..=1.0).contains(&value)
+                    {
+                        edits[offset as usize] = Some(value);
+                    }
+                }
+            }
+        }
+        let mut gain = f64::from_bits(self.processor_gain.load(Ordering::Relaxed));
+        if data.numSamples == 0 {
+            if let Some(gain) = edits[0] {
+                self.processor_gain.store(gain.to_bits(), Ordering::Relaxed);
+            }
+            return kResultOk;
+        }
+        if data.numInputs != 1
+            || data.numOutputs != 1
+            || data.inputs.is_null()
+            || data.outputs.is_null()
+        {
+            return kInvalidArgument;
+        }
+        let input = unsafe { &*data.inputs };
+        let output = unsafe { &mut *data.outputs };
+        if input.numChannels != 2 || output.numChannels != 2 {
+            return kInvalidArgument;
+        }
+        let input = unsafe { input.__field0.channelBuffers32 };
+        let output_channels = unsafe { output.__field0.channelBuffers32 };
+        for (frame, edit) in edits.iter().enumerate().take(data.numSamples as usize) {
+            if let Some(value) = edit {
+                gain = *value;
+            }
+            for channel in 0..2 {
+                let sample = unsafe { *(*input.add(channel)).add(frame) };
+                unsafe { *(*output_channels.add(channel)).add(frame) = sample * gain as f32 };
+            }
+        }
+        output.silenceFlags = 0;
+        self.processor_gain.store(gain.to_bits(), Ordering::Relaxed);
+        kResultOk
+    }
+}
+
+impl IEditControllerTrait for Gain {
+    unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        unsafe { self.read_gain(state) }
+    }
+    unsafe fn setState(&self, _: *mut IBStream) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn getState(&self, _: *mut IBStream) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn getParameterCount(&self) -> i32 {
+        1
+    }
+    unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        if index != 0 || info.is_null() {
+            return kInvalidArgument;
+        }
+        let info = unsafe { &mut *info };
+        info.id = 0;
+        utf16(&mut info.title, "Linear gain");
+        utf16(&mut info.shortTitle, "Gain");
+        info.stepCount = 0;
+        info.defaultNormalizedValue = DEFAULT_GAIN;
+        info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
+        kResultOk
+    }
+    unsafe fn getParamStringByValue(&self, _: ParamID, _: f64, _: *mut String128) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn getParamValueByString(&self, _: ParamID, _: *mut TChar, _: *mut f64) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn normalizedParamToPlain(&self, _: ParamID, value: f64) -> f64 {
+        value
+    }
+    unsafe fn plainParamToNormalized(&self, _: ParamID, value: f64) -> f64 {
+        value
+    }
+    unsafe fn getParamNormalized(&self, _: ParamID) -> f64 {
+        f64::from_bits(self.controller_gain.load(Ordering::Relaxed))
+    }
+    unsafe fn setParamNormalized(&self, id: ParamID, value: f64) -> tresult {
+        if id != 0 || !(0.0..=1.0).contains(&value) {
+            return kInvalidArgument;
+        }
+        self.controller_gain
+            .store(value.to_bits(), Ordering::Relaxed);
+        kResultOk
+    }
+    unsafe fn setComponentHandler(&self, _: *mut IComponentHandler) -> tresult {
+        kResultOk
+    }
+    unsafe fn createView(&self, _: FIDString) -> *mut IPlugView {
+        ptr::null_mut()
+    }
+}
+
+struct Factory;
+impl Class for Factory {
+    type Interfaces = (IPluginFactory,);
+}
+impl IPluginFactoryTrait for Factory {
+    unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
+        let Some(info) = (unsafe { info.as_mut() }) else {
+            return kInvalidArgument;
+        };
+        ascii(&mut info.vendor, "NDMS");
+        kResultOk
+    }
+    unsafe fn countClasses(&self) -> i32 {
+        1
+    }
+
+    unsafe fn getClassInfo(&self, index: i32, info: *mut PClassInfo) -> tresult {
+        let Some(info) = (unsafe { info.as_mut() }) else {
+            return kInvalidArgument;
+        };
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        info.cid = CLASS_ID;
+        info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as i32;
+        ascii(&mut info.category, "Audio Module Class");
+        ascii(&mut info.name, "NDMS VST3 Gain");
+        kResultOk
+    }
+
+    unsafe fn createInstance(
+        &self,
+        class: FIDString,
+        interface: FIDString,
+        output: *mut *mut c_void,
+    ) -> tresult {
+        if class.is_null()
+            || interface.is_null()
+            || output.is_null()
+            || unsafe { *class.cast::<TUID>() } != CLASS_ID
+        {
+            return kInvalidArgument;
+        }
+        let component = ComWrapper::new(Gain::new())
+            .to_com_ptr::<FUnknown>()
+            .unwrap();
+        let raw = component.as_ptr();
+        unsafe { ((*(*raw).vtbl).queryInterface)(raw, interface.cast::<TUID>().cast_mut(), output) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn bundleEntry(_: *mut c_void) -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn bundleExit() -> bool {
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
+    ComWrapper::new(Factory)
+        .to_com_ptr::<IPluginFactory>()
+        .unwrap()
+        .into_raw()
+}

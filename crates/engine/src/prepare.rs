@@ -6,10 +6,8 @@ use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc};
 
 use crate::effects::Effects;
 use ndms_clip::{Clip, ClipError, ClipTempo};
-use ndms_instruments::Instrument;
 use ndms_media::Audio;
 use ndms_midi::MidiTimeline;
-use ndms_midi_effects::MidiChain;
 use ndms_mixer::Mixer;
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
@@ -17,14 +15,16 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    MIX_FRAMES, RenderError, Renderer, TrackSource,
+    HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource,
     instrument::{MidiRender, PlayedInstrument, SessionClip},
+    rack::{TrackInstrument, TrackMidi},
 };
 
 pub(crate) fn renderer(
     doc: &ProjectDocument,
     sample_rate: u32,
     mut frozen: Option<(usize, Arc<Audio>)>,
+    hosted: HostedInserts,
 ) -> Result<Renderer, RenderError> {
     if sample_rate == 0 {
         return Err(RenderError::InvalidSampleRate);
@@ -49,6 +49,7 @@ pub(crate) fn renderer(
     let mut duration = 0;
     let mut has_instruments = false;
     let mut has_midi_effects = false;
+    let mut staged_midi = false;
 
     for (index, track) in tracks.iter().enumerate() {
         let location = match track["name"].as_str() {
@@ -91,22 +92,31 @@ pub(crate) fn renderer(
                     "arrangement audio on an instrument track",
                 ));
             }
-            let instrument = Instrument::prepare(doc, track, sample_rate).map_err(|source| {
-                RenderError::Instrument {
-                    location: location.clone(),
-                    source,
-                }
-            })?;
-            let chain = MidiChain::prepare(track, sample_rate, &tempo)
-                .map_err(|source| RenderError::MidiEffects { location, source })?;
+            if list(track, "midiEffects")?.iter().any(|effect| {
+                effect["bypassed"].as_bool() != Some(true)
+                    && effect["ccDestDevice"]
+                        .as_i64()
+                        .is_some_and(|device| device >= 0)
+                    && effect["ccDestParam"]
+                        .as_i64()
+                        .is_some_and(|param| param >= 0)
+            }) {
+                return Err(unsupported(
+                    &location,
+                    "MIDI effect audio parameter routing",
+                ));
+            }
+            let instrument = TrackInstrument::prepare(doc, track, sample_rate, &tempo, &location)?;
+            let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location)?;
             has_instruments = true;
             has_midi_effects |= !chain.is_empty();
-            let dynamic_sampler_clock =
-                tempo.has_tempo_lane() && track["instrument"]["kind"].as_i64() == Some(1);
+            staged_midi |= chain.uses_intermediate();
+            let dynamic_clock = tempo.has_tempo_lane()
+                && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.is_rack());
             prepared.push(TrackSource::Instrument(Box::new(PlayedInstrument {
                 instrument,
                 chain,
-                dynamic_sampler_clock,
+                dynamic_clock,
             })));
             continue;
         }
@@ -174,7 +184,7 @@ pub(crate) fn renderer(
         ));
     }
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
-    let effects = Effects::prepare(routed_doc, &tempo, sample_rate, MIX_FRAMES)?;
+    let effects = Effects::prepare(routed_doc, &tempo, sample_rate, MIX_FRAMES, hosted)?;
     let has_audio_slots = list(routed_doc.manifest(), "tracks")?.iter().any(|track| {
         track["sessionSlots"]
             .as_array()
@@ -262,7 +272,9 @@ pub(crate) fn renderer(
                     .ok_or_else(|| unsupported("Instrument", "unbounded MIDI effect tail"))?;
                 tail = tail.max(
                     midi_tail
-                        .checked_add(source.instrument.tail_frames())
+                        .checked_add(source.instrument.tail_frames(max_note_beats).ok_or_else(
+                            || unsupported("Instrument", "unbounded rack MIDI effect tail"),
+                        )?)
                         .ok_or_else(|| {
                             RenderError::InvalidSetting(
                                 "instrument tail exceeds the timeline".into(),
@@ -279,14 +291,23 @@ pub(crate) fn renderer(
         Some(MidiRender::new(
             timeline,
             has_midi_effects,
+            staged_midi,
             allow_audio_session,
         )?)
     } else {
         None
     };
-    let mixer = Mixer::prepare_inserts(routed_doc, &tempo, sample_rate, MIX_FRAMES, |id| {
-        effects.latency(id)
-    })?;
+    let mixer = Mixer::prepare_inserts_with_source_latency(
+        routed_doc,
+        &tempo,
+        sample_rate,
+        MIX_FRAMES,
+        |index| match &prepared[index] {
+            TrackSource::Instrument(source) => source.instrument.latency_frames(),
+            _ => 0,
+        },
+        |id| effects.latency(id),
+    )?;
     if duration > 0 {
         duration = duration
             .checked_add(mixer.main_latency() as u64)

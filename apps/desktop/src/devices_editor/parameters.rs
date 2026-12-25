@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::borrow::Cow;
+
+use eframe::egui::{self, ComboBox, DragValue, ScrollArea, Ui};
+use ndms_effects::ParameterInfo;
+use ndms_session::{AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind};
+use serde_json::Value;
+
+use super::{Card, array, builtin_kind, kind, midi_kind};
+use crate::{mixer, theme};
+
+pub(super) struct Parameter {
+    index: usize,
+    name: Cow<'static, str>,
+    value: f64,
+    low: f64,
+    high: f64,
+    unit: &'static str,
+    integral: bool,
+}
+
+impl Parameter {
+    fn show(&self, ui: &mut Ui, changed: impl FnOnce(usize, f64)) {
+        let label = if self.unit.is_empty() {
+            Cow::Borrowed(self.name.as_ref())
+        } else {
+            Cow::Owned(format!("{} · {}", self.name, self.unit))
+        };
+        ui.push_id(self.index, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(value) = mixer::number(
+                    ui,
+                    self.value,
+                    self.low..=self.high,
+                    if self.integral {
+                        1.0
+                    } else {
+                        (self.high - self.low) / 250.0
+                    },
+                    if self.integral { 0 } else { 3 },
+                    &self.name,
+                ) {
+                    changed(self.index, value);
+                }
+                ui.add(egui::Label::new(theme::secondary(label.as_ref())).truncate())
+                    .on_hover_text(label.as_ref());
+            });
+        });
+    }
+}
+
+pub(super) fn parameter_groups(
+    ui: &mut Ui,
+    params: &[Parameter],
+    mut changed: impl FnMut(usize, f64),
+) {
+    for (group, items) in params.chunks(12).enumerate() {
+        if group == 0 {
+            for param in items {
+                param.show(ui, &mut changed);
+            }
+        } else {
+            let first = group * 12 + 1;
+            let last = first + items.len() - 1;
+            ui.collapsing(format!("Parameters {first}–{last}"), |ui| {
+                for param in items {
+                    param.show(ui, &mut changed);
+                }
+            });
+        }
+    }
+}
+
+pub(super) fn parameters(
+    stage: DeviceKind,
+    value: &Value,
+    native: Option<&Result<Vec<f32>, String>>,
+) -> Result<Vec<Parameter>, String> {
+    let Some(kind) = builtin_kind(stage, value) else {
+        return Ok(Vec::new());
+    };
+    let params = &value["params"];
+    Ok(match stage {
+        DeviceKind::Audio => u32::try_from(kind)
+            .ok()
+            .and_then(ndms_effects::builtin_parameters)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .filter(|(_, parameter)| {
+                parameter.flags & (ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE) == 0
+                    && parameter.minimum < parameter.maximum
+            })
+            .map(|(index, p)| Parameter {
+                index,
+                name: p.name.into(),
+                value: params[index].as_f64().unwrap_or_else(|| {
+                    // Short pre-mode EQ Three arrays use the original Classic crossover.
+                    if kind == 16 && index == 10 && array(params).len() <= 10 {
+                        0.0
+                    } else {
+                        f64::from(p.default)
+                    }
+                }),
+                low: f64::from(p.minimum),
+                high: f64::from(p.maximum),
+                unit: "",
+                integral: false,
+            })
+            .collect(),
+        DeviceKind::Midi => {
+            let Some(midi) = midi_kind(kind) else {
+                return Ok(Vec::new());
+            };
+            let values =
+                ndms_midi_effects::parameter_values(value).map_err(|error| error.to_string())?;
+            (0..midi.param_count())
+                .filter_map(|index| {
+                    let p = midi.param(index)?;
+                    if p.name == "View" {
+                        return None;
+                    }
+                    Some(Parameter {
+                        index,
+                        name: p.name,
+                        value: f64::from(values[index]),
+                        low: f64::from(p.min),
+                        high: f64::from(p.max),
+                        unit: match p.unit {
+                            "ratio" | "choice" | "integer" => "",
+                            other => other,
+                        },
+                        integral: matches!(
+                            p.unit,
+                            "choice" | "integer" | "steps" | "bars" | "octaves"
+                        ) && p.default.fract() == 0.0
+                            && p.min.fract() == 0.0
+                            && p.max.fract() == 0.0,
+                    })
+                })
+                .collect()
+        }
+        DeviceKind::Instrument => {
+            let Some(registration) = ndms_instruments::REGISTRATIONS
+                .iter()
+                .find(|registration| registration.kind == kind)
+            else {
+                return Ok(Vec::new());
+            };
+
+            let values = match (kind, native) {
+                (0 | 6 | 7, Some(Ok(values))) => Cow::Borrowed(values.as_slice()),
+                (0 | 6 | 7, Some(Err(error))) => return Err(error.clone()),
+                (0 | 6 | 7, None) => return Err("Instrument settings are loading.".into()),
+                (1, _) if value["state"].is_null() => Cow::Owned(
+                    ndms_instruments::sampler_parameter_values(&value["sampler"])
+                        .map_err(|error| error.to_string())?,
+                ),
+                _ => {
+                    return Err("Editing this instrument's saved parameters is unavailable.".into());
+                }
+            };
+
+            registration
+                .parameters
+                .iter()
+                .zip(values.iter())
+                .enumerate()
+                .map(|(index, (p, value))| Parameter {
+                    index,
+                    name: p.id.into(),
+                    value: f64::from(*value),
+                    low: 0.0,
+                    high: 1.0,
+                    unit: "normalized",
+                    integral: false,
+                })
+                .collect()
+        }
+    })
+}
+
+pub(super) fn automation_support(card: Card<'_>) -> Result<Vec<usize>, String> {
+    let Some(kind) = kind(card).and_then(|kind| u32::try_from(kind).ok()) else {
+        return Ok(Vec::new());
+    };
+    if !ndms_effects::builtin_is_supported(kind) {
+        return Ok(Vec::new());
+    }
+    if !card.value["state"].is_null() {
+        return Err("Automation editing is unavailable for this saved effect state.".into());
+    }
+    let mut device = card.value.clone();
+    device["bypassed"] = false.into();
+    let prepared =
+        ndms_effects::Effect::prepare(&device, 48_000, 128).map_err(|error| error.to_string())?;
+    let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE | ParameterInfo::CONFIG;
+    Ok(ndms_effects::builtin_parameters(kind)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter(|(index, parameter)| {
+            parameter.flags & hidden == 0 && prepared.supports_parameter(*index as u32)
+        })
+        .map(|(index, _)| index)
+        .collect())
+}
+
+#[derive(Default)]
+pub(super) struct AutomationEditor {
+    selection: Option<(DeviceId, usize)>,
+    beat: f64,
+    value: f64,
+    curve: f64,
+}
+
+impl AutomationEditor {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        lanes: &Value,
+        params: &[Parameter],
+        support: &[usize],
+        commands: &mut Vec<Command>,
+    ) {
+        let mut eligible = params
+            .iter()
+            .filter(|parameter| support.contains(&parameter.index));
+        let Some(first) = eligible.next() else {
+            return;
+        };
+        ui.collapsing("Automation", |ui| {
+            let selected = self
+                .selection
+                .filter(|(device, _)| *device == card.id)
+                .and_then(|(_, index)| {
+                    params
+                        .iter()
+                        .find(|parameter| index == parameter.index && support.contains(&index))
+                });
+            let parameter = selected.unwrap_or(first);
+            if selected.is_none() {
+                self.select(card.id, parameter);
+            }
+            ComboBox::from_id_salt("automation-parameter")
+                .selected_text(parameter.name.as_ref())
+                .width(ui.available_width().min(180.0))
+                .height(210.0)
+                .show_ui(ui, |ui| {
+                    for choice in std::iter::once(first).chain(eligible) {
+                        if ui
+                            .selectable_label(choice.index == parameter.index, choice.name.as_ref())
+                            .clicked()
+                        {
+                            self.select(card.id, choice);
+                        }
+                    }
+                });
+
+            let current = self
+                .selection
+                .map(|(_, index)| index)
+                .unwrap_or(parameter.index);
+            let Some(parameter) = params.iter().find(|parameter| parameter.index == current) else {
+                return;
+            };
+            let target = AutomationTarget::Device {
+                device: card.id,
+                param: parameter.index,
+            };
+            let points = automation_points(lanes, card.slot, parameter.index);
+            if !points.is_empty() {
+                ScrollArea::vertical()
+                    .id_salt("automation-points")
+                    .max_height(145.0)
+                    .show(ui, |ui| {
+                        for (index, point) in points.iter().enumerate() {
+                            let Some(beat) = point["beat"].as_f64() else {
+                                continue;
+                            };
+                            ui.push_id(index, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let value = point["value"].as_f64().unwrap_or(parameter.value);
+                                    if ui
+                                        .button(format!("Beat {beat:.3} · {value:.3}"))
+                                        .on_hover_text("Edit point")
+                                        .clicked()
+                                    {
+                                        self.beat = beat;
+                                        self.value = value;
+                                        self.curve = point["curve"].as_f64().unwrap_or(0.0);
+                                    }
+                                    if ui
+                                        .button("Delete")
+                                        .on_hover_text(format!("Delete point at beat {beat:.3}"))
+                                        .clicked()
+                                    {
+                                        commands.push(Command::SetAutomationPoint {
+                                            target,
+                                            beat,
+                                            point: None,
+                                        });
+                                    }
+                                });
+                            });
+                        }
+                    });
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Beat");
+                ui.add(
+                    DragValue::new(&mut self.beat)
+                        .range(0.0..=f64::MAX)
+                        .speed(0.25),
+                )
+                .labelled_by(label.id);
+            });
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Value");
+                ui.add(
+                    DragValue::new(&mut self.value)
+                        .range(parameter.low..=parameter.high)
+                        .clamp_existing_to_range(false)
+                        .speed((parameter.high - parameter.low) / 250.0),
+                )
+                .labelled_by(label.id);
+            });
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Curve");
+                ui.add(
+                    DragValue::new(&mut self.curve)
+                        .range(-1.0..=1.0)
+                        .speed(0.02),
+                )
+                .labelled_by(label.id)
+                .on_hover_text("Segment shape toward the next point. Zero is linear.");
+            });
+
+            let valid = self.beat.is_finite()
+                && self.beat >= 0.0
+                && (parameter.low..=parameter.high).contains(&self.value)
+                && (-1.0..=1.0).contains(&self.curve);
+            if ui
+                .add_enabled(valid, egui::Button::new("Set point"))
+                .clicked()
+            {
+                commands.push(Command::SetAutomationPoint {
+                    target,
+                    beat: self.beat,
+                    point: Some(AutomationPoint {
+                        value: self.value,
+                        curve: self.curve,
+                    }),
+                });
+            }
+        });
+    }
+
+    fn select(&mut self, device: DeviceId, parameter: &Parameter) {
+        self.selection = Some((device, parameter.index));
+        self.value = parameter.value;
+        self.curve = 0.0;
+    }
+}
+
+fn automation_points(lanes: &Value, slot: usize, parameter: usize) -> &[Value] {
+    array(lanes)
+        .iter()
+        .find(|lane| {
+            lane["target"].as_u64() == Some(2)
+                && lane["deviceIndex"].as_u64() == Some(slot as u64)
+                && lane["paramIndex"].as_u64() == Some(parameter as u64)
+                && lane["chain"].is_null()
+                && lane["slot"].is_null()
+        })
+        .map_or(&[], |lane| array(&lane["points"]))
+}

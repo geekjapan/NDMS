@@ -30,6 +30,8 @@ pub(super) struct ShapeBank {
     poles: [f32; 3],
     smooth: bool,
     control: usize,
+    mosaic_poles: [f32; 2],
+    mosaic_mix: f32,
 }
 
 pub(super) struct Pad {
@@ -139,6 +141,8 @@ impl ShapeBank {
             poles: times.map(|t| (-1.0 / (t * rate)).exp() as f32),
             smooth,
             control: 0,
+            mosaic_poles: [0.012, 0.015].map(|seconds| (-1.0 / (seconds * rate)).exp() as f32),
+            mosaic_mix: 0.0,
         }
     }
 
@@ -150,6 +154,87 @@ impl ShapeBank {
             });
         }
         self.control = 0;
+        self.mosaic_mix = 0.0;
+    }
+
+    pub(super) fn mosaic_formants(
+        &mut self,
+        uv: [[f32; 2]; 2],
+        enabled: bool,
+        semitones: f32,
+    ) -> [[f32; 2]; 2] {
+        let [mix_pole, env_pole] = self.mosaic_poles;
+        let semitones = if enabled { semitones } else { 0.0 };
+        let target = (semitones.abs() / 0.5).clamp(0.0, 1.0);
+        self.mosaic_mix = target + mix_pole * (self.mosaic_mix - target);
+        if target == 0.0 && self.mosaic_mix <= 1.0e-6 {
+            self.mosaic_mix = 0.0;
+        }
+        let count = self.config.len();
+        let shift = -semitones / self.semitones.max(0.5);
+        let mut output = uv;
+        for (channel, bands) in self.channels.iter_mut().enumerate() {
+            let mut real = [[0.0; MAX_BANDS]; 2];
+            for (i, (band, cfg)) in bands.iter_mut().zip(&self.config).enumerate() {
+                for dir in 0..2 {
+                    let [z1, z2] = &mut band.z[dir];
+                    *z1 = *z1 * cfg.pole + Complex32::new(cfg.drive * uv[dir][channel], 0.0);
+                    *z2 = *z2 * cfg.pole + *z1 * cfg.drive;
+                    real[dir][i] = (*z2 * cfg.phase).re;
+                    let magnitude = z2.norm_sqr().sqrt();
+                    band.fast[dir] = magnitude + env_pole * (band.fast[dir] - magnitude);
+                }
+            }
+            if self.control == 0 {
+                let mut gain = [[0.0; MAX_BANDS]; 2];
+                let mut before = [0.0; 2];
+                let mut after = [0.0; 2];
+                for (i, band) in bands.iter().enumerate() {
+                    let position = (i as f32 + shift).clamp(0.0, (count - 1) as f32);
+                    let first = position as usize;
+                    let next = (first + 1).min(count - 1);
+                    for dir in 0..2 {
+                        let envelope = band.fast[dir];
+                        let target = blend(
+                            bands[first].fast[dir],
+                            bands[next].fast[dir],
+                            position.fract(),
+                        );
+                        let ratio = ((target + 0.00015) / (envelope + 0.00015)).clamp(0.06, 16.0);
+                        gain[dir][i] = ratio.powf(1.45).clamp(0.04, 18.0);
+                        before[dir] += envelope * envelope;
+                        let output = envelope * gain[dir][i];
+                        after[dir] += output * output;
+                    }
+                }
+                let correction: [f32; 2] = std::array::from_fn(|dir| {
+                    if after[dir] > 1.0e-10 {
+                        (before[dir] / after[dir]).sqrt().clamp(0.45, 2.2)
+                    } else {
+                        1.0
+                    }
+                });
+                for (i, band) in bands.iter_mut().enumerate() {
+                    for dir in 0..2 {
+                        band.step[dir] = (gain[dir][i] * correction[dir] - band.gain[dir]) * 0.125;
+                    }
+                }
+            }
+            let mut sum = [0.0; 2];
+            for (i, (band, cfg)) in bands.iter_mut().zip(&self.config).enumerate() {
+                for dir in 0..2 {
+                    band.gain[dir] += band.step[dir];
+                    sum[dir] += cfg.gain * real[dir][i] * band.gain[dir];
+                }
+            }
+            if self.mosaic_mix > 0.0 {
+                for dir in 0..2 {
+                    output[dir][channel] = blend(uv[dir][channel], sum[dir], self.mosaic_mix);
+                }
+            }
+        }
+        self.control = (self.control + 1) & 7;
+        output
     }
 
     pub(super) fn process(&mut self, a: [f32; 2], b: [f32; 2], pad: &Pad) -> [[f32; 2]; 2] {

@@ -2,7 +2,10 @@
 
 use std::{
     io::{self, Read, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -10,7 +13,8 @@ use std::{
 };
 
 use crate::{
-    AudioBlock, ParameterEvent, PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
+    AudioBlock, BinaryFormat, EditorInfo, ParameterEvent, ParameterTiming, PluginDescriptor,
+    PluginError, PluginId, PluginInfo, PluginState,
     wire::{self, MAX_EVENTS, Reply, Request, WORKER_ARGUMENT},
 };
 
@@ -34,6 +38,54 @@ pub fn probe(worker: &Path, id: PluginId, timeout: Duration) -> Result<PluginInf
     Ok(info)
 }
 
+/// Scans one explicitly approved artifact in the scanner worker.
+pub fn scan_binary(
+    worker: &Path,
+    format: BinaryFormat,
+    path: &Path,
+    timeout: Duration,
+) -> Result<Vec<PluginDescriptor>, PluginError> {
+    let path = wire::select_binary(format, path)?;
+    let mut process = Worker::spawn(worker, timeout)?;
+    let Reply::Catalog(catalog) = process.request(&Request::ScanBinary { format, path })? else {
+        return Err(PluginError::Protocol("expected a catalog"));
+    };
+    let mut ids = std::collections::HashSet::new();
+    if catalog
+        .iter()
+        .any(|entry| entry.id.binary_format() != Some(format) || !ids.insert(entry.id))
+    {
+        return Err(PluginError::Protocol(
+            "unexpected or duplicate class in scanner reply",
+        ));
+    }
+    process.finish()?;
+    Ok(catalog)
+}
+
+/// Instantiates one class from a specifically approved native artifact in the scanner worker.
+pub fn probe_binary(
+    worker: &Path,
+    id: PluginId,
+    path: &Path,
+    timeout: Duration,
+) -> Result<PluginInfo, PluginError> {
+    let path = wire::select_binary(
+        id.binary_format()
+            .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?,
+        path,
+    )?;
+    let mut process = Worker::spawn(worker, timeout)?;
+    let Reply::Info(info) = process.request(&Request::ProbeBinary { id, path })? else {
+        return Err(PluginError::Protocol("expected plugin information"));
+    };
+    if info.descriptor.id != id {
+        return Err(PluginError::Protocol("worker probed a different plugin"));
+    }
+    process.finish()?;
+    Ok(info)
+}
+
 /// An isolated plugin instance. Methods block and allocate, so use a control or offline thread.
 pub struct PluginHost {
     process: Worker,
@@ -47,8 +99,54 @@ impl PluginHost {
         sample_rate: u32,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
+        if id.binary_format().is_some() {
+            return Err(PluginError::InvalidRequest(
+                "binary plugins require an explicitly selected path",
+            ));
+        }
+        Self::open_request(
+            worker,
+            id,
+            sample_rate,
+            timeout,
+            Request::Open { id, sample_rate },
+        )
+    }
+
+    pub fn open_binary(
+        worker: &Path,
+        id: PluginId,
+        path: &Path,
+        sample_rate: u32,
+        timeout: Duration,
+    ) -> Result<Self, PluginError> {
+        let path = wire::select_binary(
+            id.binary_format()
+                .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?,
+            path,
+        )?;
+        Self::open_request(
+            worker,
+            id,
+            sample_rate,
+            timeout,
+            Request::OpenBinary {
+                id,
+                path,
+                sample_rate,
+            },
+        )
+    }
+
+    fn open_request(
+        worker: &Path,
+        id: PluginId,
+        sample_rate: u32,
+        timeout: Duration,
+        request: Request,
+    ) -> Result<Self, PluginError> {
         let mut process = Worker::spawn(worker, timeout)?;
-        let Reply::Info(info) = process.request(&Request::Open { id, sample_rate })? else {
+        let Reply::Info(info) = process.request(&request)? else {
             return Err(PluginError::Protocol("expected plugin information"));
         };
         if info.descriptor.id != id || info.sample_rate != sample_rate {
@@ -63,18 +161,29 @@ impl PluginHost {
         &self.info
     }
 
+    pub fn sample_rate(&self) -> u32 {
+        self.info.sample_rate
+    }
+
     pub fn process(
         &mut self,
         input: &AudioBlock,
         events: &[ParameterEvent],
     ) -> Result<AudioBlock, PluginError> {
-        if events.iter().any(|event| event.frame_offset != 0) {
+        if self.info.parameter_timing == ParameterTiming::BlockStart
+            && events.iter().any(|event| event.frame_offset != 0)
+        {
             return Err(PluginError::InvalidRequest(
                 "parameter changes require a block boundary",
             ));
         }
         if events.len() > MAX_EVENTS
-            || events.iter().any(|event| !event.value.is_finite())
+            || events.iter().any(|event| {
+                !event.value.is_finite() || event.frame_offset >= crate::BLOCK_FRAMES as u32
+            })
+            || events
+                .windows(2)
+                .any(|pair| pair[0].frame_offset > pair[1].frame_offset)
             || input.iter().flatten().any(|sample| !sample.is_finite())
         {
             return Err(PluginError::InvalidRequest(
@@ -88,6 +197,9 @@ impl PluginHost {
         else {
             return Err(PluginError::Protocol("expected rendered audio"));
         };
+        if output.iter().flatten().any(|sample| !sample.is_finite()) {
+            return Err(PluginError::Protocol("worker returned non-finite audio"));
+        }
         output
             .try_into()
             .map_err(|_| PluginError::Protocol("invalid output block size"))
@@ -101,9 +213,14 @@ impl PluginHost {
     }
 
     pub fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError> {
-        if !value.is_finite() {
+        if !self
+            .info
+            .parameters
+            .iter()
+            .any(|parameter| parameter.id == id && (parameter.min..=parameter.max).contains(&value))
+        {
             return Err(PluginError::InvalidRequest(
-                "parameter value must be finite",
+                "unknown parameter or value outside its range",
             ));
         }
         self.process
@@ -122,6 +239,42 @@ impl PluginHost {
         state.validate_for(self.info.descriptor.id)?;
         self.process
             .expect_done(&Request::RestoreState(state.clone()))
+    }
+
+    pub fn reset(&mut self) -> Result<(), PluginError> {
+        self.process.expect_done(&Request::Reset)
+    }
+
+    pub fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {
+        self.process.expect_done(&Request::SetOffline { offline })
+    }
+
+    pub fn open_editor(&mut self) -> Result<EditorInfo, PluginError> {
+        self.editor(&Request::OpenEditor)?
+            .ok_or(PluginError::Protocol("editor did not open"))
+    }
+
+    pub fn editor_status(&mut self) -> Result<Option<EditorInfo>, PluginError> {
+        self.editor(&Request::EditorStatus)
+    }
+
+    pub fn close_editor(&mut self) -> Result<(), PluginError> {
+        self.process.expect_done(&Request::CloseEditor)
+    }
+
+    fn editor(&mut self, request: &Request) -> Result<Option<EditorInfo>, PluginError> {
+        let Reply::Editor(editor) = self.process.request(request)? else {
+            return Err(PluginError::Protocol("expected native editor status"));
+        };
+        if editor
+            .as_ref()
+            .is_some_and(|info| info.worker_pid != self.process.child.id())
+        {
+            return Err(PluginError::Protocol(
+                "editor belongs to a different process",
+            ));
+        }
+        Ok(editor)
     }
 
     pub fn close(mut self) -> Result<(), PluginError> {
@@ -147,6 +300,7 @@ impl Worker {
             return Err(PluginError::InvalidRequest("invalid worker timeout"));
         }
         let (socket, worker_socket) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
         let stdin = Stdio::from(OwnedFd::from(worker_socket.try_clone()?));
         let stdout = Stdio::from(OwnedFd::from(worker_socket));
         let child = command
@@ -176,6 +330,7 @@ impl Worker {
                 self.finish()?;
                 Err(PluginError::Worker(message))
             }
+            Ok(Some(Reply::Rejected(message))) => Err(PluginError::Rejected(message)),
             Ok(Some(reply)) => Ok(reply),
             Err(PluginError::Io(ref error))
                 if matches!(
@@ -252,19 +407,52 @@ impl DeadlineSocket<'_> {
         }
         Ok(remaining)
     }
+
+    fn wait_ready(&self, events: libc::c_short) -> io::Result<()> {
+        let mut fd = libc::pollfd {
+            fd: self.io.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        loop {
+            let millis = self.remaining()?.as_millis().saturating_add(1);
+            let timeout = millis.min(i32::MAX as u128) as i32;
+            // The borrowed socket keeps this single descriptor open for the poll call.
+            let result = unsafe { libc::poll(&mut fd, 1, timeout) };
+            if result > 0 {
+                return Ok(());
+            }
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
 }
 
 impl Read for DeadlineSocket<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.io.set_read_timeout(Some(self.remaining()?))?;
-        self.io.read(bytes)
+        loop {
+            self.wait_ready(libc::POLLIN)?;
+            match self.io.read(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
     }
 }
 
 impl Write for DeadlineSocket<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.io.set_write_timeout(Some(self.remaining()?))?;
-        self.io.write(bytes)
+        loop {
+            self.wait_ready(libc::POLLOUT)?;
+            match self.io.write(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -285,6 +473,21 @@ mod tests {
             Err(PluginError::Timeout)
         ));
         assert!(!worker.child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn worker_reply_is_readable_after_the_peer_closes() {
+        let (mut local, mut worker) = UnixStream::pair().unwrap();
+        local.set_nonblocking(true).unwrap();
+        wire::write(&mut worker, &Reply::Done).unwrap();
+        drop(worker);
+
+        let mut local = DeadlineSocket {
+            io: &mut local,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        assert!(matches!(wire::read(&mut local).unwrap(), Some(Reply::Done)));
+        assert!(wire::read::<Reply>(&mut local).unwrap().is_none());
     }
 
     #[test]

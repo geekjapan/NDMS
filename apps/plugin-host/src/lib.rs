@@ -2,17 +2,31 @@
 
 #[cfg(target_os = "macos")]
 mod au;
+#[cfg(target_os = "macos")]
+mod backend;
+#[cfg(target_os = "macos")]
+mod editor;
+#[cfg(target_os = "macos")]
+mod vst2;
+#[cfg(target_os = "macos")]
+mod vst3;
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{env, io, time::Duration};
+    use std::{env, io, path::Path, sync::mpsc, thread, time::Duration};
 
     use ndms_plugins::{
-        BLOCK_FRAMES, PluginError, PluginHost, probe, scan,
+        BLOCK_FRAMES, BinaryFormat, PluginError, PluginHost, PluginId, probe, probe_binary, scan,
+        scan_binary,
         wire::{self, Reply, Request, WORKER_ARGUMENT},
     };
 
-    use crate::au::{self, Unit};
+    use crate::{
+        au::{self, Unit},
+        backend::PluginBackend,
+        editor::Editor,
+        vst2, vst3,
+    };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const SAMPLE_RATE: u32 = 48_000;
@@ -32,8 +46,24 @@ mod macos {
                 println!("{}", serde_json::to_string(&info)?);
                 Ok(())
             }
+            ["list", format, path] => {
+                let descriptors = scan_binary(
+                    &env::current_exe()?,
+                    format.parse()?,
+                    Path::new(path),
+                    TIMEOUT,
+                )?;
+                println!("{}", serde_json::to_string(&descriptors)?);
+                Ok(())
+            }
+            ["probe", id, path] => {
+                let info =
+                    probe_binary(&env::current_exe()?, id.parse()?, Path::new(path), TIMEOUT)?;
+                println!("{}", serde_json::to_string(&info)?);
+                Ok(())
+            }
             _ => Err(PluginError::InvalidRequest(
-                "usage: ndms-plugin-scan list | probe <id>",
+                "usage: ndms-plugin-scan list [<format> <path>] | probe <id> [<path>]",
             )),
         }
     }
@@ -43,19 +73,57 @@ mod macos {
         let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
         match args.as_slice() {
             [WORKER_ARGUMENT] => host_worker(),
-            ["impulse", id] => {
+            ["impulse", id] => impulse(PluginHost::open(
+                &env::current_exe()?,
+                id.parse()?,
+                SAMPLE_RATE,
+                TIMEOUT,
+            )?),
+            ["impulse", id, path] => impulse(PluginHost::open_binary(
+                &env::current_exe()?,
+                id.parse()?,
+                Path::new(path),
+                SAMPLE_RATE,
+                TIMEOUT,
+            )?),
+            ["editor", id] => {
                 let mut host =
                     PluginHost::open(&env::current_exe()?, id.parse()?, SAMPLE_RATE, TIMEOUT)?;
-                let mut impulse = [[0.0; 2]; BLOCK_FRAMES];
-                impulse[0] = [1.0, 0.0];
-                let output = host.process(&impulse, &[])?;
-                host.close()?;
-                println!("{}", serde_json::to_string(output.as_slice())?);
-                Ok(())
+                println!("{}", serde_json::to_string(&host.open_editor()?)?);
+                while host.editor_status()?.is_some() {
+                    thread::sleep(Duration::from_millis(60));
+                }
+                host.close()
             }
             _ => Err(PluginError::InvalidRequest(
-                "usage: ndms-plugin-host impulse <id>",
+                "usage: ndms-plugin-host impulse <id> [<path>] | editor <id>",
             )),
+        }
+    }
+
+    fn impulse(mut host: PluginHost) -> Result<(), PluginError> {
+        let mut input = [[0.0; 2]; BLOCK_FRAMES];
+        input[0] = [1.0, 0.0];
+        let output = host.process(&input, &[])?;
+        host.close()?;
+        println!("{}", serde_json::to_string(output.as_slice())?);
+        Ok(())
+    }
+
+    fn open_binary(
+        id: PluginId,
+        path: &Path,
+        sample_rate: u32,
+    ) -> Result<Box<dyn PluginBackend>, PluginError> {
+        let format = id
+            .binary_format()
+            .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?;
+        let path = wire::select_binary(format, path)?;
+        match format {
+            BinaryFormat::Vst2 => vst2::Vst2Unit::open(&path, id, sample_rate)
+                .map(|unit| Box::new(unit) as Box<dyn PluginBackend>),
+            BinaryFormat::Vst3 => vst3::Vst3Unit::open(&path, id, sample_rate)
+                .map(|unit| Box::new(unit) as Box<dyn PluginBackend>),
         }
     }
 
@@ -68,6 +136,18 @@ mod macos {
                 unit.close()?;
                 Ok(Reply::Info(info))
             }),
+            Some(Request::ScanBinary { format, path }) => wire::select_binary(format, &path)
+                .and_then(|path| match format {
+                    BinaryFormat::Vst2 => vst2::scan(&path),
+                    BinaryFormat::Vst3 => vst3::scan(&path),
+                })
+                .map(Reply::Catalog),
+            Some(Request::ProbeBinary { id, path }) => open_binary(id, &path, SAMPLE_RATE)
+                .and_then(|unit| {
+                    let info = unit.info().clone();
+                    unit.close()?;
+                    Ok(Reply::Info(info))
+                }),
             _ => Err(PluginError::Protocol("expected a scan or probe request")),
         };
         send(&mut io::stdout().lock(), result)?;
@@ -75,24 +155,56 @@ mod macos {
     }
 
     fn host_worker() -> Result<(), PluginError> {
-        let mut input = io::stdin().lock();
+        let (sender, requests) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("ndms-plugin-requests".into())
+            .spawn(move || {
+                let mut input = io::stdin().lock();
+                loop {
+                    let request = wire::read(&mut input);
+                    let finished = !matches!(request, Ok(Some(_)));
+                    if sender.send(request).is_err() || finished {
+                        break;
+                    }
+                }
+            })?;
         let mut output = io::stdout().lock();
-        let Some(Request::Open { id, sample_rate }) = wire::read(&mut input)? else {
-            send(
-                &mut output,
-                Err(PluginError::Protocol("expected an open request")),
-            )?;
-            return Ok(());
+        let request = requests.recv().ok().transpose()?.flatten();
+        let opened = match request {
+            Some(Request::Open { id, sample_rate }) => {
+                Unit::open(id, sample_rate).map(|unit| Box::new(unit) as Box<dyn PluginBackend>)
+            }
+            Some(Request::OpenBinary {
+                id,
+                path,
+                sample_rate,
+            }) => open_binary(id, &path, sample_rate),
+            _ => Err(PluginError::Protocol("expected an open request")),
         };
-        let mut unit = match Unit::open(id, sample_rate) {
+        let mut unit = match opened {
             Ok(unit) => unit,
             Err(error) => {
                 send(&mut output, Err(error))?;
                 return Ok(());
             }
         };
-        send(&mut output, Ok(Reply::Info(unit.info.clone())))?;
-        while let Some(request) = wire::read(&mut input)? {
+        // Keep the editor on this process's main thread, including teardown before Unit.
+        let mut editor = Editor::default();
+        send(&mut output, Ok(Reply::Info(unit.info().clone())))?;
+        loop {
+            let request = if editor.has_window() {
+                editor.pump();
+                match requests.recv_timeout(Duration::from_millis(3)) {
+                    Ok(request) => request?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                }
+            } else {
+                requests.recv().ok().transpose()?.flatten()
+            };
+            let Some(request) = request else {
+                return Ok(());
+            };
             let result = match request {
                 Request::Process { input, events } => input
                     .try_into()
@@ -100,12 +212,35 @@ mod macos {
                     .and_then(|input| unit.process(&input, &events))
                     .map(|output| Reply::Audio(output.to_vec())),
                 Request::GetParameter { id } => unit.parameter(id).map(Reply::Parameter),
-                Request::SetParameter { id, value } => {
-                    unit.set_parameter(id, value).map(|()| Reply::Done)
-                }
+                Request::SetParameter { id, value } => unit
+                    .set_parameter(id, value)
+                    .and_then(|()| notify_editor(unit.as_ref(), &editor, Some(id)))
+                    .map(|()| Reply::Done),
                 Request::SaveState => unit.state().map(Reply::State),
-                Request::RestoreState(state) => unit.restore(&state).map(|()| Reply::Done),
+                Request::RestoreState(state) => unit
+                    .restore(&state)
+                    .and_then(|()| notify_editor(unit.as_ref(), &editor, None))
+                    .map(|()| Reply::Done),
+                Request::Reset => unit.reset().map(|()| Reply::Done),
+                Request::SetOffline { offline } => unit.set_offline(offline).map(|()| Reply::Done),
+                Request::OpenEditor => match unit.editor_target() {
+                    Some(handle) => match objc2::rc::autoreleasepool(|_| {
+                        editor.open(handle, &unit.info().descriptor.name)
+                    }) {
+                        Ok(info) => Ok(Reply::Editor(Some(info))),
+                        Err(error) => Ok(Reply::Rejected(error.to_string())),
+                    },
+                    None => Ok(Reply::Rejected(
+                        "this backend does not expose an editor window".into(),
+                    )),
+                },
+                Request::EditorStatus => Ok(Reply::Editor(editor.status())),
+                Request::CloseEditor => {
+                    editor.close();
+                    Ok(Reply::Done)
+                }
                 Request::Close => {
+                    editor.close();
                     send(&mut output, unit.close().map(|()| Reply::Done))?;
                     return Ok(());
                 }
@@ -115,6 +250,16 @@ mod macos {
                 // A failed native call may have changed the instance. Require a fresh worker.
                 return Ok(());
             }
+        }
+    }
+
+    fn notify_editor(
+        unit: &dyn PluginBackend,
+        editor: &Editor,
+        id: Option<u32>,
+    ) -> Result<(), PluginError> {
+        if editor.has_window() {
+            unit.notify_editor(id)?;
         }
         Ok(())
     }
@@ -126,6 +271,10 @@ mod macos {
         match result {
             Ok(reply) => {
                 wire::write(out, &reply)?;
+                Ok(true)
+            }
+            Err(PluginError::Rejected(message)) => {
+                wire::write(out, &Reply::Rejected(message))?;
                 Ok(true)
             }
             Err(error) => {
@@ -146,7 +295,7 @@ pub use macos::{run_host, run_scanner};
 #[cfg(not(target_os = "macos"))]
 pub fn run_host() -> Result<(), ndms_plugins::PluginError> {
     Err(ndms_plugins::PluginError::Worker(
-        "this Audio Unit backend requires macOS".to_owned(),
+        "this plugin worker currently requires macOS".to_owned(),
     ))
 }
 

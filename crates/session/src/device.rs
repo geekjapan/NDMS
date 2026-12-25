@@ -146,7 +146,11 @@ pub(crate) fn position(
 }
 
 pub(crate) fn get<'a>(edit: &'a Candidate<'_>, pos: DevicePosition) -> &'a Value {
-    let track = &edit.manifest["tracks"][pos.track];
+    node(&edit.manifest, pos)
+}
+
+pub(crate) fn node(manifest: &Value, pos: DevicePosition) -> &Value {
+    let track = &manifest["tracks"][pos.track];
     if pos.kind == DeviceKind::Instrument {
         &track["instrument"]
     } else {
@@ -452,7 +456,7 @@ fn set_sampler_parameter(
     Ok(())
 }
 
-fn remap(
+pub(crate) fn remap(
     edit: &mut Candidate<'_>,
     track: usize,
     kind: DeviceKind,

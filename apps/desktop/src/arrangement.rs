@@ -4,10 +4,13 @@ use eframe::egui::{
     self, Align2, Button, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
 };
-use ndms_session::{Command, TrackId};
+use ndms_session::{ClipId, ClipKind, Command, ProjectSession, Stamp, TrackId};
+use ndms_transport::MeterMap;
 
+use crate::browser::BrowserAudio;
 use crate::song::{Assets, Clip, ClipContent, Song, Track};
 use crate::theme::*;
+use serde_json::Value;
 
 const HEADER: f32 = 204.0;
 const OVERVIEW: f32 = 31.0;
@@ -28,6 +31,9 @@ pub struct Arrangement {
     pub follow: bool,
     pub selection: Option<Selection>,
     initial_view: bool,
+    selected_clip: Option<ClipId>,
+    drag: Option<ClipDrag>,
+    snap: bool,
 }
 
 impl Default for Arrangement {
@@ -38,6 +44,9 @@ impl Default for Arrangement {
             follow: false,
             selection: None,
             initial_view: true,
+            selected_clip: None,
+            drag: None,
+            snap: true,
         }
     }
 }
@@ -46,11 +55,32 @@ impl Default for Arrangement {
 pub struct ArrangementInput {
     pub seek: Option<f64>,
     pub commands: Vec<Command>,
+    pub audio_drop: Option<(std::path::PathBuf, TrackId, f64)>,
 }
 
 impl Arrangement {
     pub fn select(&mut self, track: TrackId) {
         self.selection = Some(Selection { track, clip: None });
+        self.selected_clip = None;
+    }
+
+    pub fn sync_selection(&mut self, session: &ProjectSession, song: &Song) {
+        let Some(id) = self.selected_clip else {
+            return;
+        };
+        let found = song.tracks.iter().find_map(|track| {
+            track.clips.iter().enumerate().find_map(|(index, _)| {
+                (clip_id(session, track, index) == Some(id)).then_some(Selection {
+                    track: track.id,
+                    clip: Some(index),
+                })
+            })
+        });
+        if let Some(selection) = found {
+            self.selection = Some(selection);
+        } else if let Some(selection) = self.selection {
+            self.select(selection.track);
+        }
     }
 
     pub fn zoom_at(&mut self, factor: f64, screen_x: f64) {
@@ -75,12 +105,19 @@ impl Arrangement {
     pub fn show(
         &mut self,
         ui: &mut Ui,
+        session: &ProjectSession,
         song: &Song,
         assets: &Assets,
         position: f64,
         playing: bool,
     ) -> ArrangementInput {
         let mut result = ArrangementInput::default();
+        self.sync_selection(session, song);
+        if self.drag.is_some_and(|drag| drag.stamp != session.stamp())
+            || ui.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.drag = None;
+        }
         let width = ui.available_width();
         let timeline_width = (width - HEADER).max(1.0);
         if self.initial_view && assets.validation.is_some() {
@@ -139,6 +176,8 @@ impl Arrangement {
         ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.label(secondary("Tracks"));
+                ui.toggle_value(&mut self.snap, "Snap")
+                    .on_hover_text("Snap arrangement edits to the visible time grid");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(digits(song.tracks.len().to_string(), 11.0).color(MUTED));
                 });
@@ -205,13 +244,63 @@ impl Arrangement {
                             Color32::from_white_alpha(3),
                         );
                     }
+                    let empty = ui.interact(lane, ui.id().with(("lane", track.id)), Sense::click());
+                    empty.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::Button,
+                            true,
+                            format!("{} arrangement lane", track.title),
+                        )
+                    });
+                    if empty.clicked() {
+                        self.select(track.id);
+                    }
+                    if let Some(pointer) = empty
+                        .interact_pointer_pos()
+                        .filter(|_| empty.double_clicked())
+                        && track.kind == "MIDI"
+                    {
+                        let start = self.snap_beat(song, scale.beat(pointer.x));
+                        let meter = song.meter.at_beat(start).marker;
+                        result.commands.push(Command::CreateMidiClip {
+                            track: track.id,
+                            start_beat: start,
+                            length_beats: meter.beats_per_bar(),
+                        });
+                    }
+                    if track.kind == "Audio"
+                        && ui.rect_contains_pointer(lane)
+                        && ui.input(|input| input.pointer.any_released())
+                        && let Some(payload) =
+                            egui::DragAndDrop::take_payload::<BrowserAudio>(ui.ctx())
+                        && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
+                    {
+                        result.audio_drop = Some((
+                            payload.0.clone(),
+                            track.id,
+                            self.snap_beat(song, scale.beat(pointer.x)),
+                        ));
+                    }
                     for (clip_index, clip) in track.clips.iter().enumerate() {
                         self.clip(
-                            ui, &painter, lane, scale, index, clip_index, track, clip, song, assets,
+                            ui,
+                            &painter,
+                            lane,
+                            scale,
+                            clip_index,
+                            track,
+                            clip,
+                            song,
+                            assets,
+                            session,
+                            &mut result.commands,
                         );
                     }
                 }
             });
+        if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
+            self.drag = None;
+        }
         let clip = body_canvas.intersect(scroll.inner_rect);
         let painter = ui.painter().with_clip_rect(clip);
         if clip.x_range().contains(playhead_x) {
@@ -228,6 +317,14 @@ impl Arrangement {
             Stroke::new(1.0, LINE),
         );
         result
+    }
+
+    fn snap_beat(&self, song: &Song, beat: f64) -> f64 {
+        if self.snap {
+            snap_beat(&song.meter, beat, self.pixels_per_beat)
+        } else {
+            beat.max(0.0)
+        }
     }
 
     fn overview(&mut self, ui: &mut Ui, area: Rect, song: &Song, span: f64, position: f64) {
@@ -396,13 +493,17 @@ impl Arrangement {
         painter: &Painter,
         lane: Rect,
         scale: Scale,
-        row: usize,
         index: usize,
         track: &Track,
         clip: &Clip,
         song: &Song,
         assets: &Assets,
+        session: &ProjectSession,
+        commands: &mut Vec<Command>,
     ) {
+        let Some(id) = clip_id(session, track, index) else {
+            return;
+        };
         let left = scale.x(clip.start);
         let right = scale
             .x(clip.end)
@@ -420,17 +521,153 @@ impl Arrangement {
                 track: track.id,
                 clip: Some(index),
             });
-        let response = ui.interact(shown, ui.id().with(("clip", row, index)), Sense::click());
+        let response = ui.interact(shown, ui.id().with(("clip", id)), Sense::click_and_drag());
         response.widget_info(|| {
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &clip.title)
         });
-        if response.clicked() {
+        if response.clicked() || response.drag_started() {
+            self.selected_clip = Some(id);
             self.selection = Some(Selection {
                 track: track.id,
                 clip: Some(index),
             });
         }
+        let authored = clip_document(session, track, index);
+        let audio_trim =
+            matches!(clip.content, ClipContent::Audio { .. }) && audio_trim_supported(authored);
+        let midi = matches!(clip.content, ClipContent::Midi(_));
+        let left_trim = audio_trim || midi && midi_loop(authored).is_some();
+        let edge_at = |x| {
+            if left_trim && x <= (rect.left() + 8.0).min(rect.center().x) {
+                Some(TrimEdge::Start)
+            } else if (audio_trim || midi) && x >= (rect.right() - 8.0).max(rect.center().x) {
+                Some(TrimEdge::End)
+            } else {
+                None
+            }
+        };
+        let response = if response.hover_pos().is_some_and(|p| edge_at(p.x).is_some()) {
+            response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+        } else {
+            response.on_hover_cursor(egui::CursorIcon::Grab)
+        };
         let response = response.on_hover_text(&clip.title);
+        if response.has_focus() {
+            for (key, direction) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                    let start_beat = if self.snap {
+                        nudge_beat(&song.meter, clip.start, self.pixels_per_beat, direction)
+                    } else {
+                        (clip.start + direction * 0.125).max(0.0)
+                    };
+                    commands.push(Command::MoveClip {
+                        clip: id,
+                        track: track.id,
+                        start_beat,
+                    });
+                }
+            }
+            if delete_pressed(ui) {
+                commands.push(Command::DeleteClip { clip: id });
+                self.select(track.id);
+            }
+        }
+        response.context_menu(|ui| {
+            if matches!(clip.content, ClipContent::Midi(_)) {
+                if ui.button("Duplicate linked").clicked() {
+                    commands.push(Command::DuplicateClip {
+                        clip: id,
+                        track: track.id,
+                        start_beat: clip.end,
+                        linked: true,
+                    });
+                    ui.close();
+                }
+                if ui.button("Make unique").clicked() {
+                    commands.push(Command::MakeClipUnique { clip: id });
+                    ui.close();
+                }
+            }
+            if ui.button("Delete clip").clicked() {
+                commands.push(Command::DeleteClip { clip: id });
+                self.select(track.id);
+                ui.close();
+            }
+        });
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(cursor) = ui.input(|input| input.pointer.press_origin())
+        {
+            self.drag = Some(ClipDrag {
+                id,
+                stamp: session.stamp(),
+                edge: edge_at(cursor.x),
+                anchor_beat: scale.beat(cursor.x),
+            });
+        }
+        if let Some(drag) = self.drag.filter(|drag| drag.id == id)
+            && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
+        {
+            let delta = scale.beat(pointer.x) - drag.anchor_beat;
+            let original_beat = if drag.edge == Some(TrimEdge::End) {
+                clip.end
+            } else {
+                clip.start
+            };
+            let target = self.snap_beat(song, original_beat + delta);
+            let row_offset = ((pointer.y - lane.center().y) / ROW).round() as isize;
+            let destination = (track.number - 1)
+                .checked_add_signed(row_offset)
+                .and_then(|index| song.tracks.get(index))
+                .filter(|destination| {
+                    destination.kind == track.kind
+                        && pointer.x >= lane.left()
+                        && ui.clip_rect().contains(pointer)
+                });
+            let trim = drag
+                .edge
+                .and_then(|edge| trim_clip(id, track, clip, target, edge, song, assets, authored));
+            let preview = if let Some(edit) = &trim {
+                Rect::from_min_max(
+                    pos2(scale.x(edit.start), rect.top()),
+                    pos2(
+                        scale.x(edit.end).max(scale.x(edit.start) + 1.0),
+                        rect.bottom(),
+                    ),
+                )
+            } else {
+                rect.translate(vec2(scale.x(target) - left, row_offset as f32 * ROW))
+            };
+            if response.dragged()
+                && (trim.is_some() || drag.edge.is_none() && destination.is_some())
+            {
+                let mask = ui.clip_rect();
+                let preview_painter = ui
+                    .painter()
+                    .with_clip_rect(Rect::from_min_max(pos2(lane.left(), mask.top()), mask.max));
+                preview_painter.rect_filled(preview, 4.0, AMBER_WELL);
+                preview_painter.rect_stroke(
+                    preview,
+                    4.0,
+                    Stroke::new(1.0, AMBER),
+                    StrokeKind::Inside,
+                );
+            }
+            if response.drag_stopped() {
+                self.drag = None;
+                if let Some(edit) = trim {
+                    commands.extend(edit.commands);
+                } else if drag.edge.is_none()
+                    && let Some(destination) = destination
+                    && (destination.id != track.id || (target - clip.start).abs() > 1e-9)
+                {
+                    commands.push(Command::MoveClip {
+                        clip: id,
+                        track: destination.id,
+                        start_beat: target,
+                    });
+                }
+            }
+        }
         let mut tone = track_color(track.color);
         if !clip.active || track.mute {
             tone = mix(tone, CANVAS, 0.55);
@@ -500,14 +737,37 @@ impl Arrangement {
                     .map(|note| note.pitch)
                     .fold(f32::NEG_INFINITY, f32::max);
                 let pitch_span = (high - low).max(6.0);
-                for note in notes {
-                    let left = scale.x(clip.start + note.start).max(waveform_area.left());
-                    let right = scale.x(clip.start + note.end).min(waveform_area.right());
-                    if left < right {
-                        let y = inner.bottom()
-                            - (note.pitch - low + 1.0) / (pitch_span + 2.0) * inner.height();
-                        painter
-                            .line_segment([pos2(left, y), pos2(right, y)], Stroke::new(2.0, tone));
+                let loop_region = midi_loop(authored);
+                for part in occurrences(
+                    loop_region,
+                    clip.end - clip.start,
+                    scale.beat(inner.left()) - clip.start,
+                    scale.beat(inner.right()) - clip.start,
+                ) {
+                    if part.offset > 0.0 {
+                        painter.vline(
+                            scale.x(clip.start + part.offset),
+                            inner.y_range(),
+                            Stroke::new(1.0, tone.gamma_multiply(0.55)),
+                        );
+                    }
+                    for note in notes {
+                        let start = note.start.max(part.begin);
+                        let end = note.end.min(part.end);
+                        if end <= start {
+                            continue;
+                        }
+                        let origin = clip.start + part.offset - part.begin;
+                        let left = scale.x(origin + start).max(waveform_area.left());
+                        let right = scale.x(origin + end).min(waveform_area.right());
+                        if left < right {
+                            let y = inner.bottom()
+                                - (note.pitch - low + 1.0) / (pitch_span + 2.0) * inner.height();
+                            painter.line_segment(
+                                [pos2(left, y), pos2(right, y)],
+                                Stroke::new(2.0, tone),
+                            );
+                        }
                     }
                 }
             }
@@ -544,6 +804,8 @@ impl Arrangement {
                 }
                 let offset_time = song.tempo.seconds_at(clip.start);
                 let duration = song.tempo.seconds_at(clip.end) - offset_time;
+                let pitch_ratio =
+                    (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
                 let sample_at = |x| {
                     let seconds =
                         (song.tempo.seconds_at(scale.beat(x)) - offset_time).clamp(0.0, duration);
@@ -552,8 +814,9 @@ impl Arrangement {
                     } else {
                         seconds
                     };
-                    source_start
-                        .saturating_add((seconds * f64::from(waveform.sample_rate)) as usize)
+                    source_start.saturating_add(
+                        (seconds * f64::from(waveform.sample_rate) * pitch_ratio) as usize,
+                    )
                 };
                 let level = (*gain * track.volume).clamp(0.0, 8.0) as f32;
                 let middle = inner.center().y;
@@ -578,6 +841,300 @@ impl Arrangement {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrimEdge {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy)]
+struct ClipDrag {
+    id: ClipId,
+    stamp: Stamp,
+    edge: Option<TrimEdge>,
+    anchor_beat: f64,
+}
+
+pub(crate) fn delete_pressed(ui: &Ui) -> bool {
+    ui.input_mut(|i| {
+        i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+    })
+}
+
+fn clip_location(track: &Track, index: usize) -> Option<(ClipKind, usize)> {
+    let first_midi = track
+        .clips
+        .partition_point(|clip| matches!(clip.content, ClipContent::Audio { .. }));
+    match &track.clips.get(index)?.content {
+        ClipContent::Audio { .. } => Some((ClipKind::Audio, index)),
+        ClipContent::Midi(_) => Some((ClipKind::Midi, index - first_midi)),
+    }
+}
+
+pub(crate) fn clip_id(session: &ProjectSession, track: &Track, index: usize) -> Option<ClipId> {
+    let (kind, ordinal) = clip_location(track, index)?;
+    session.clip_id(track.id, kind, ordinal)
+}
+
+pub(crate) fn clip_document<'a>(
+    session: &'a ProjectSession,
+    track: &Track,
+    index: usize,
+) -> &'a Value {
+    let manifest = session.document().manifest();
+    clip_location(track, index).map_or(&Value::Null, |(kind, ordinal)| {
+        let property = match kind {
+            ClipKind::Audio => "audioClips",
+            ClipKind::Midi => "midiClips",
+        };
+        &manifest["tracks"][track.number - 1][property][ordinal]
+    })
+}
+
+pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
+    [
+        "loop",
+        "loopTiming",
+        "retainedTiming",
+        "takeId",
+        "volumeEnvelope",
+        "panEnvelope",
+        "adsr",
+    ]
+    .iter()
+    .all(|field| clip[*field].is_null())
+        && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
+}
+
+struct TrimEdit {
+    start: f64,
+    end: f64,
+    commands: Vec<Command>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "An audio trim needs the session target, clip data, and decoded source bounds"
+)]
+fn trim_clip(
+    id: ClipId,
+    track: &Track,
+    clip: &Clip,
+    target: f64,
+    edge: TrimEdge,
+    song: &Song,
+    assets: &Assets,
+    authored: &Value,
+) -> Option<TrimEdit> {
+    let beat = if edge == TrimEdge::End {
+        clip.end
+    } else {
+        clip.start
+    };
+    if (target - beat).abs() < 1e-9 {
+        return None;
+    }
+    match &clip.content {
+        ClipContent::Midi(notes) => {
+            let loop_region = midi_loop(authored);
+            if edge == TrimEdge::Start {
+                let mut region = loop_region?;
+                let start = target.min((clip.end - 1.0 / 128.0).max(0.0));
+                let length_beats = clip.end - start;
+                region.offset =
+                    (region.offset + start - clip.start).rem_euclid(region.end - region.begin);
+                return Some(TrimEdit {
+                    start,
+                    end: clip.end,
+                    commands: vec![
+                        Command::MoveClip {
+                            clip: id,
+                            track: track.id,
+                            start_beat: start,
+                        },
+                        Command::SetClipLoop {
+                            clip: id,
+                            loop_region: Some(region),
+                        },
+                        Command::ResizeMidiClip {
+                            clip: id,
+                            length_beats,
+                        },
+                    ],
+                });
+            }
+            let minimum = if loop_region.is_some() {
+                1.0 / 128.0
+            } else {
+                notes
+                    .iter()
+                    .fold(1.0 / 128.0_f64, |minimum, note| minimum.max(note.end))
+            };
+            let length_beats = (target - clip.start).max(minimum);
+            Some(TrimEdit {
+                start: clip.start,
+                end: clip.start + length_beats,
+                commands: vec![Command::ResizeMidiClip {
+                    clip: id,
+                    length_beats,
+                }],
+            })
+        }
+        ClipContent::Audio {
+            reference, reverse, ..
+        } => {
+            let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
+            let offset = authored["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
+            let available = (wave.frames as f64 - offset).floor();
+            if available < 1.0 {
+                return None;
+            }
+            let old_length = authored["lengthFrames"]
+                .as_u64()
+                .filter(|length| *length > 0)
+                .map_or(available, |length| (length as f64).min(available));
+            let seconds = |beat| song.tempo.seconds_at(beat);
+            let rate = f64::from(wave.sample_rate)
+                * (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
+            let anchor = seconds(clip.start);
+            let old_end = anchor + old_length / rate;
+            let (desired_length, keep_source_end) = match edge {
+                TrimEdge::End => ((seconds(target) - anchor) * rate, *reverse),
+                TrimEdge::Start => ((old_end - seconds(target)) * rate, !*reverse),
+            };
+            let maximum = if keep_source_end {
+                (offset + old_length).floor()
+            } else {
+                available
+            };
+            let length = desired_length.round().clamp(1.0, maximum);
+            let new_offset = if keep_source_end {
+                offset + old_length - length
+            } else {
+                offset
+            };
+            let mut commands = vec![Command::SetAudioClipTrim {
+                clip: id,
+                source_offset_frames: new_offset,
+                length_frames: length as u64,
+            }];
+            let start;
+            let end;
+            if edge == TrimEdge::Start {
+                start = song
+                    .tempo
+                    .beat_at_seconds((old_end - length / rate).max(0.0));
+                end = song.tempo.beat_at_seconds(old_end);
+                commands.push(Command::MoveClip {
+                    clip: id,
+                    track: track.id,
+                    start_beat: start,
+                });
+            } else {
+                start = clip.start;
+                end = song.tempo.beat_at_seconds(anchor + length / rate);
+            }
+            Some(TrimEdit {
+                start,
+                end,
+                commands,
+            })
+        }
+    }
+}
+
+pub(crate) fn grid_step(meter: &MeterMap, beat: f64, pixels_per_beat: f64) -> f64 {
+    let marker = meter.at_beat(beat).marker;
+    let count = if marker.grid_count == 0 {
+        marker.numerator
+    } else {
+        u32::from(marker.grid_count)
+    };
+    let width = marker.beats_per_bar();
+    let base = width / f64::from(count);
+    let pixels = base * pixels_per_beat;
+    if pixels < 10.0 {
+        let grouping = (10.0 / pixels).ceil();
+        return width / (f64::from(count) / grouping).floor().max(1.0);
+    }
+    base / (pixels / 22.0).max(1.0).log2().floor().exp2().min(32.0)
+}
+
+pub(crate) fn snap_beat(meter: &MeterMap, beat: f64, pixels_per_beat: f64) -> f64 {
+    let beat = beat.max(0.0);
+    let bar = meter.bar_at_beat(beat);
+    let downbeat = meter.beat_at_bar(bar);
+    let end = meter.beat_at_bar(bar.saturating_add(1));
+    let step = grid_step(meter, beat, pixels_per_beat);
+    (downbeat + ((beat - downbeat) / step).round() * step).min(end.max(downbeat))
+}
+
+pub(crate) fn nudge_beat(meter: &MeterMap, beat: f64, zoom: f64, direction: f64) -> f64 {
+    let probe = (beat + direction * 1e-8).max(0.0);
+    let bar = meter.bar_at_beat(probe);
+    let start = meter.beat_at_bar(bar);
+    let end = meter.beat_at_bar(bar.saturating_add(1));
+    let step = grid_step(meter, probe, zoom);
+    let index = (probe - start) / step;
+    let index = if direction < 0.0 {
+        index.floor()
+    } else {
+        index.ceil()
+    };
+    (start + index * step).clamp(start, end.max(start))
+}
+
+pub(crate) fn midi_loop(value: &Value) -> Option<ndms_session::ClipLoop> {
+    let value = &value["loop"];
+    let begin = value["begin"].as_f64()?;
+    let end = value["end"].as_f64()?;
+    (end - begin >= 0.000_001).then_some(ndms_session::ClipLoop {
+        begin,
+        end,
+        offset: value["offset"].as_f64().unwrap_or(0.0),
+        duration: value["duration"].as_f64(),
+    })
+}
+
+struct Occurrence {
+    offset: f64,
+    begin: f64,
+    end: f64,
+}
+
+fn occurrences(
+    region: Option<ndms_session::ClipLoop>,
+    length: f64,
+    first: f64,
+    last: f64,
+) -> impl Iterator<Item = Occurrence> {
+    let period = region
+        .as_ref()
+        .map_or(length, |r| r.end - r.begin)
+        .max(0.000_001);
+    let phase = region.as_ref().map_or(0.0, |r| r.offset.rem_euclid(period));
+    let begin = region.as_ref().map_or(0.0, |r| r.begin);
+    let first_end = period - phase;
+    let occurrence = if region.is_some() && first >= first_end {
+        1 + (((first - first_end) / period).floor() as u64).min(u64::MAX - 1)
+    } else {
+        0
+    };
+    (occurrence..).take(256).map_while(move |i| {
+        let (offset, source, width) = if i == 0 {
+            (0.0, begin + phase, first_end)
+        } else {
+            ((i - 1) as f64 * period + first_end, begin, period)
+        };
+        (offset < length && offset <= last).then_some(Occurrence {
+            offset,
+            begin: source,
+            end: source + width.min(length - offset),
+        })
+    })
 }
 
 pub fn title(painter: Painter, position: Pos2, label: &str, width: f32, size: f32, color: Color32) {
@@ -646,33 +1203,13 @@ impl Grid {
         for bar in (aligned..=last).step_by(stride as usize) {
             let beat = meter.beat_at_bar(bar);
             bars.push((bar + 1, beat));
-            let meter_info = meter.at_bar(bar).marker;
-            let count = if meter_info.grid_count == 0 {
-                meter_info.numerator
-            } else {
-                u32::from(meter_info.grid_count)
-            };
-            let spacing = meter_info.beats_per_bar() / f64::from(count) * pixels_per_beat;
-            if spacing >= 10.0 && count <= 128 && stride == 1 {
-                subdivisions.extend(
-                    meter
-                        .grid_lines(bar)
-                        .filter(|tick| !tick.downbeat)
-                        .map(|tick| tick.beat),
-                );
+            if stride == 1 {
+                let step = grid_step(meter, beat, pixels_per_beat);
+                let width = meter.at_bar(bar).marker.beats_per_bar();
+                let first = ((start - beat) / step).ceil().max(1.0) as u64;
+                let last = ((width.min(start + span - beat)) / step).ceil().max(0.0) as u64;
+                subdivisions.extend((first..last).take(256).map(|n| beat + n as f64 * step));
             }
-        }
-        let division = match pixels_per_beat {
-            width if width > 1100.0 => 32.0,
-            width if width > 500.0 => 16.0,
-            width if width > 240.0 => 8.0,
-            width if width > 115.0 => 4.0,
-            _ => 0.0,
-        };
-        if division > 0.0 {
-            let first = (start * division).ceil() as u64;
-            let last = ((start + span) * division).floor() as u64;
-            subdivisions.extend((first..=last).take(256).map(|n| n as f64 / division));
         }
         Self { bars, subdivisions }
     }
@@ -723,6 +1260,35 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snaps_to_the_rendered_subdivision_across_a_meter_change() {
+        let meter = MeterMap::new(&[
+            ndms_transport::MeterMarker::new(0, 7, 8),
+            ndms_transport::MeterMarker::new(1, 3, 4),
+        ])
+        .unwrap();
+        assert_eq!(snap_beat(&meter, 3.46, 32.0), 3.5);
+        assert_eq!(snap_beat(&meter, 3.55, 32.0), 3.5);
+        assert_eq!(snap_beat(&meter, 3.99, 32.0), 3.5);
+        assert_eq!(snap_beat(&meter, 4.01, 32.0), 4.5);
+        assert_eq!(nudge_beat(&meter, 3.5, 32.0, -1.0), 3.0);
+        assert_eq!(nudge_beat(&meter, 3.5, 32.0, 1.0), 4.5);
+    }
+
+    #[test]
+    fn loop_preview_respects_source_phase_and_last_partial_repeat() {
+        let loop_region = ndms_session::ClipLoop {
+            begin: 2.0,
+            end: 4.0,
+            offset: 0.5,
+            duration: None,
+        };
+        let parts: Vec<_> = occurrences(Some(loop_region), 4.0, 0.0, 4.0)
+            .map(|part| (part.offset, part.begin, part.end))
+            .collect();
+        assert_eq!(parts, [(0.0, 2.5, 4.0), (1.5, 2.0, 4.0), (3.5, 2.0, 2.5)]);
+    }
 
     #[test]
     fn zoom_keeps_the_beat_under_the_pointer() {

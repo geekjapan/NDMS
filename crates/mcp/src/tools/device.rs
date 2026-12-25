@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Raw device wire format adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::collections::BTreeSet;
+
+use ndms_instruments::REGISTRATIONS;
+use ndms_midi_effects::MidiEffectKind;
+use ndms_project::ProjectDocument;
+use ndms_racks::{Child, RackKind, RackState};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+
+use super::{index, items, session_error, track_at};
+
+const AUDIO_NAMES: [&str; 31] = [
+    "EQ-8",
+    "Compressor",
+    "Reverb",
+    "Delay",
+    "Utility",
+    "Effect Rack",
+    "Nota Valve",
+    "Auto Filter",
+    "Nota Vintage",
+    "Nota Orbit",
+    "Auto Shift",
+    "Beat Repeat",
+    "Crush",
+    "Dynamic EQ-8",
+    "Ceiling",
+    "Strata",
+    "Nota EQ-3",
+    "Forge",
+    "Nota Level",
+    "Nota Shutter",
+    "Nota Chamber",
+    "Nota Prism",
+    "Nota Lens",
+    "Nota Flanger",
+    "Nota Phaser",
+    "Nota Chorus",
+    "Nota Vocoder",
+    "Nota Color",
+    "Custom",
+    "Nota Fusion",
+    "Nota Shifter",
+];
+const INSTRUMENT_NAMES: [&str; 19] = [
+    "Nota Synth",
+    "Nota Sampler",
+    "Nota Physical",
+    "Instrument Rack",
+    "Drum Rack",
+    "Nota Aurora",
+    "Nota Volt",
+    "Nota Bass",
+    "Nota Pendulum",
+    "Nota Operator",
+    "Nota Grain",
+    "Nota Flux",
+    "Nota Rhythm",
+    "Nota Monolith",
+    "Nota Pentad",
+    "Nota Consort",
+    "Nota Keys",
+    "Nota Mosaic",
+    "Nota Twin",
+];
+const MIDI_NAMES: [&str; 6] = [
+    "Nota Arp",
+    "Nota Chord",
+    "Nota Scale",
+    "Nota Length",
+    "Nota Velocity",
+    "Nota Random",
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceRef {
+    track: TrackId,
+    #[serde(deserialize_with = "deserialize_kind")]
+    chain: DeviceKind,
+    #[serde(default)]
+    index: i64,
+    rack: Option<RackRef>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RackRef {
+    chain: usize,
+    #[serde(deserialize_with = "deserialize_kind")]
+    kind: DeviceKind,
+    #[serde(default)]
+    slot: usize,
+}
+
+fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceKind, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    match name.trim().to_ascii_lowercase().as_str() {
+        "audio" => Ok(DeviceKind::Audio),
+        "midi" => Ok(DeviceKind::Midi),
+        "instrument" => Ok(DeviceKind::Instrument),
+        _ => Err(serde::de::Error::custom(
+            "expected audio, midi or instrument",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEdit {
+    index: Option<usize>,
+    id: Option<String>,
+    value: f64,
+}
+
+struct Resolved<'a> {
+    address: DeviceRef,
+    id: DeviceId,
+    node: &'a Value,
+    kind: i32,
+}
+
+fn chain(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Audio => "devices",
+        DeviceKind::Midi => "midiEffects",
+        DeviceKind::Instrument => "instrument",
+    }
+}
+
+pub(super) fn name_for(kind: DeviceKind, code: i32) -> Option<&'static str> {
+    match kind {
+        DeviceKind::Audio => AUDIO_NAMES.get(usize::try_from(code).ok()?).copied(),
+        DeviceKind::Midi => MIDI_NAMES.get(usize::try_from(code).ok()?).copied(),
+        DeviceKind::Instrument => REGISTRATIONS
+            .iter()
+            .find(|registration| registration.kind == code)
+            .map(|registration| registration.slug),
+    }
+}
+
+fn builtin_kind(value: &Value, kind: DeviceKind) -> Option<i32> {
+    let field = if kind == DeviceKind::Audio {
+        "builtinKind"
+    } else {
+        "kind"
+    };
+    value[field]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+}
+
+fn resolve<'a>(address: DeviceRef, session: &'a ProjectSession) -> Result<Resolved<'a>, String> {
+    let track = session
+        .track_index(address.track)
+        .ok_or("Unknown device.track")?;
+    let node = &session.document().manifest()["tracks"][track][chain(address.chain)];
+    let index = if address.chain == DeviceKind::Instrument {
+        0
+    } else {
+        usize::try_from(address.index).map_err(|_| "device.index must be nonnegative")?
+    };
+    let id = session
+        .device_id(address.track, address.chain, index)
+        .ok_or("Unknown device address")?;
+    let node = if address.chain == DeviceKind::Instrument {
+        node
+    } else {
+        &node[index]
+    };
+    if !node["pluginId"].is_null() {
+        return Err("Hosted plug-in parameters are unavailable through MCP".into());
+    }
+    let kind = builtin_kind(node, address.chain).ok_or("Invalid built-in device kind")?;
+    Ok(Resolved {
+        address,
+        id,
+        node,
+        kind,
+    })
+}
+
+fn from_args(args: &Value, session: &ProjectSession) -> Result<DeviceRef, String> {
+    let address: DeviceRef = serde_json::from_value(args["device"].clone())
+        .map_err(|_| "device requires track, chain and an optional index or rack")?;
+    if session.track_index(address.track).is_none() {
+        return Err("Unknown device.track".into());
+    }
+    Ok(address)
+}
+
+impl Resolved<'_> {
+    fn identity(&self) -> Value {
+        identity(self.address.chain, self.kind, self.node["name"].as_str())
+    }
+
+    fn parameters(&self, document: &ProjectDocument) -> Result<Vec<Value>, String> {
+        let kind = self.address.chain;
+        if kind != DeviceKind::Instrument {
+            return raw_parameters(kind, self.kind, |index, default| {
+                self.node["params"]
+                    .get(index)
+                    .and_then(Value::as_f64)
+                    .unwrap_or(f64::from(default))
+            });
+        }
+        if self.kind == 1 {
+            if !self.node["state"].is_null() {
+                return Err(
+                    "This sampler uses state that may override its inline parameters".into(),
+                );
+            }
+            return raw_parameters(kind, self.kind, |index, default| {
+                self.node["sampler"]["params"]
+                    .get(index)
+                    .and_then(Value::as_f64)
+                    .unwrap_or(f64::from(default))
+            });
+        }
+        let values = ndms_instruments::read_parameter_values(document, self.node)
+            .map_err(|_| "Instrument parameter state could not be read")?;
+        raw_parameters(kind, self.kind, |index, default| {
+            f64::from(values.get(index).copied().unwrap_or(default))
+        })
+    }
+
+    fn state(&self, raw: bool, live: bool, document: &ProjectDocument) -> Result<Value, String> {
+        let parameters = raw.then(|| self.parameters(document)).transpose()?;
+        Ok(state(self.identity(), parameters, live))
+    }
+}
+
+fn identity(kind: DeviceKind, code: i32, name: Option<&str>) -> Value {
+    let family = match kind {
+        DeviceKind::Audio => "audio",
+        DeviceKind::Midi => "midi",
+        DeviceKind::Instrument => "instrument",
+    };
+    let name = name
+        .filter(|name| !name.is_empty())
+        .or_else(|| name_for(kind, code))
+        .unwrap_or(family);
+    json!({"family":family,"kind":code,"name":name,"profile":null,"profileVersion":null,"plugin":null})
+}
+
+fn state(identity: Value, parameters: Option<Vec<Value>>, live: bool) -> Value {
+    json!({
+        "identity":identity,"readouts":null,"live":live,"summary":"","reading":"",
+        "texts":null,"parameters":parameters
+    })
+}
+
+fn raw_parameters(
+    kind: DeviceKind,
+    code: i32,
+    value: impl Fn(usize, f32) -> f64,
+) -> Result<Vec<Value>, String> {
+    let param = |index, name: &str, min, max, default| json!({"index":index,"name":name,"min":min,"max":max,"value":value(index, default)});
+    match kind {
+        DeviceKind::Audio => {
+            let kind = u32::try_from(code).map_err(|_| "Unknown audio effect kind")?;
+            let parameters =
+                ndms_effects::builtin_parameters(kind).ok_or("Audio parameters are unavailable")?;
+            Ok(parameters
+                .iter()
+                .enumerate()
+                .map(|(index, control)| {
+                    let default = if kind == 16 && index == 10 {
+                        0.
+                    } else {
+                        control.default
+                    };
+                    param(
+                        index,
+                        control.name,
+                        control.minimum,
+                        control.maximum,
+                        default,
+                    )
+                })
+                .collect())
+        }
+        DeviceKind::Midi => {
+            let kind = usize::try_from(code)
+                .ok()
+                .and_then(|kind| MidiEffectKind::ALL.get(kind))
+                .ok_or("MIDI effect parameters are unavailable")?;
+            Ok((0..kind.param_count())
+                .filter_map(|index| {
+                    kind.param(index).map(|control| {
+                        param(
+                            index,
+                            &control.name,
+                            control.min,
+                            control.max,
+                            control.default,
+                        )
+                    })
+                })
+                .collect())
+        }
+        DeviceKind::Instrument => {
+            let controls = REGISTRATIONS
+                .iter()
+                .find(|registration| registration.kind == code)
+                .ok_or("Instrument parameters are unavailable")?
+                .parameters;
+            Ok(controls
+                .iter()
+                .enumerate()
+                .map(|(index, control)| {
+                    let mut result = param(index, control.id, 0., 1., control.default);
+                    result["id"] = json!(control.id);
+                    result
+                })
+                .collect())
+        }
+    }
+}
+
+fn rack_child(rack: &RackState, address: RackRef) -> Result<&Child, String> {
+    let chain = rack
+        .chains
+        .get(address.chain)
+        .ok_or("Unknown device.rack.chain")?;
+    let child = match address.kind {
+        DeviceKind::Audio => chain.effects.get(address.slot),
+        DeviceKind::Midi => chain.midi.get(address.slot),
+        DeviceKind::Instrument if address.slot == 0 => Some(&chain.instrument),
+        DeviceKind::Instrument => None,
+    }
+    .filter(|child| child.kind >= 0)
+    .ok_or("Unknown device.rack slot")?;
+    if !child.plugin_id.is_empty() || child.payload.rack().is_some() {
+        return Err("Hosted or deeper nested rack parameters are unavailable".into());
+    }
+    Ok(child)
+}
+
+fn rack_parameters(child: &Child, address: RackRef) -> Result<Vec<Value>, String> {
+    if address.kind == DeviceKind::Instrument {
+        let bytes = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+        let values = ndms_instruments::parameter_values(child.kind, bytes)
+            .map_err(|_| "Rack instrument parameter state could not be read")?;
+        return raw_parameters(address.kind, child.kind, |index, default| {
+            f64::from(values.get(index).copied().unwrap_or(default))
+        });
+    }
+    raw_parameters(address.kind, child.kind, |index, default| {
+        f64::from(child.params.get(index).copied().unwrap_or(default))
+    })
+}
+
+fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
+    let (track, _) = track_at(session, args)?;
+    let (kind, slot) = match name {
+        "get_effect_rack" => (DeviceKind::Audio, index(args, "deviceIndex")?),
+        "get_midi_rack" => (DeviceKind::Midi, index(args, "midiIndex")?),
+        _ => (DeviceKind::Instrument, 0),
+    };
+    let rack_id = session
+        .device_id(track, kind, slot)
+        .ok_or("Unknown rack device")?;
+    let top = session.rack_state(rack_id).map_err(session_error)?;
+    let rack = match (name, args["nestedChain"].as_i64()) {
+        ("get_rack", Some(nested)) if nested >= 0 => {
+            let chain = top
+                .chains
+                .get(usize::try_from(nested).map_err(|_| "Unknown nested rack chain")?)
+                .ok_or("Unknown nested rack chain")?;
+            chain
+                .instrument
+                .payload
+                .rack()
+                .ok_or("That chain has no nested rack")?
+        }
+        _ => &top,
+    };
+    let mode = match rack.mode {
+        1 if rack.kind == RackKind::Audio => "series",
+        1 | 2 => "select",
+        _ => "parallel",
+    };
+    if name == "get_midi_rack" {
+        let chains = rack.chains.iter().enumerate().map(|(index, chain)| json!({
+            "index":index,"name":chain.name,"mute":chain.mute,"solo":chain.solo,
+            "keyLo":chain.key[0],"keyHi":chain.key[1],"velLo":chain.velocity[0],"velHi":chain.velocity[1],
+            "selLo":chain.select[0],"selHi":chain.select[1],"transpose":chain.transpose,"velScale":chain.velocity_scale,
+            "devices":chain.midi.iter().enumerate().map(|(index, child)| json!({
+                "index":index,"kind":child.kind,"name":name_for(DeviceKind::Midi, child.kind).unwrap_or_default(),
+                "bypassed":child.bypassed
+            })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>();
+        return Ok(
+            json!({"mode":mode,"selector":rack.selector,"merge":rack.merge,"thru":rack.thru,"chains":chains}),
+        );
+    }
+    let chains = rack.chains.iter().enumerate().map(|(index, chain)| {
+        let mut entry = json!({
+            "index":index,"instrumentKind":chain.instrument.kind,"instrumentName":name_for(DeviceKind::Instrument, chain.instrument.kind).unwrap_or_default(),
+            "triggerNote":chain.trigger,"gain":chain.gain,"pan":chain.pan,"mute":chain.mute,
+            "solo":chain.solo,"deviceCount":chain.effects.len()
+        });
+        if name == "get_rack" { entry["name"] = json!(chain.name); }
+        entry
+    }).collect::<Vec<_>>();
+    if name == "get_effect_rack" {
+        return Ok(
+            json!({"mode":rack.mode,"modeName":mode,"dryWet":rack.dry_wet,"volume":rack.volume,
+            "chainSelect":rack.selector,"chains":chains}),
+        );
+    }
+    Ok(json!({"volume":rack.volume,"chains":chains,"mono":rack.mono,"glide":rack.glide}))
+}
+
+pub(super) fn query(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+    transport: crate::TransportView,
+) -> Result<Value, String> {
+    let definitions = |names: &[&str]| {
+        names
+            .iter()
+            .enumerate()
+            .map(|(kind, name)| json!({"kind":kind,"name":name}))
+            .collect::<Vec<_>>()
+    };
+    match name {
+        "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session),
+        "list_device_kinds" => Ok(json!(
+            definitions(&AUDIO_NAMES)
+                .into_iter()
+                .enumerate()
+                .filter(|(kind, _)| ndms_effects::builtin_is_supported(*kind as u32))
+                .map(|(_, definition)| definition)
+                .collect::<Vec<_>>()
+        )),
+        "list_midi_fx_kinds" => Ok(json!(definitions(&MIDI_NAMES))),
+        "list_instrument_kinds" => Ok(json!(
+            REGISTRATIONS
+                .iter()
+                .filter(|registration| !matches!(registration.kind, 0 | 7))
+                .map(|registration| {
+                    let name = INSTRUMENT_NAMES
+                        .get(registration.kind as usize)
+                        .copied()
+                        .unwrap_or(registration.slug);
+                    json!({"kind":registration.kind,"name":name})
+                })
+                .collect::<Vec<_>>()
+        )),
+        "list_devices" | "list_midi_fx" => {
+            let (_, track) = track_at(session, args)?;
+            let (kind, key) = if name == "list_devices" {
+                (DeviceKind::Audio, "builtinKind")
+            } else {
+                (DeviceKind::Midi, "kind")
+            };
+            Ok(json!(items(&track[chain(kind)]).iter().enumerate().map(|(index, device)| {
+                let code = builtin_kind(device, kind).unwrap_or(-1);
+                let name = device["name"].as_str().filter(|name| !name.is_empty())
+                    .or_else(|| name_for(kind, code)).unwrap_or_default();
+                let mut value = json!({"index":index,"name":name,"bypassed":device["bypassed"].as_bool().unwrap_or(false)});
+                value[key] = json!(code);
+                value
+            }).collect::<Vec<_>>()))
+        }
+        "describe_device" => {
+            if !args["group"].is_null() {
+                return Err("Parameter groups are unavailable for built-in devices".into());
+            }
+            let resolved = resolve(from_args(args, session)?, session)?;
+            let (identity, parameters, notes) = if let Some(address) = resolved.address.rack {
+                let rack = session.rack_state(resolved.id).map_err(session_error)?;
+                let child = rack_child(&rack, address)?;
+                (
+                    identity(address.kind, child.kind, None),
+                    rack_parameters(child, address)?,
+                    ["Rack child raw parameters"],
+                )
+            } else {
+                (
+                    resolved.identity(),
+                    resolved.parameters(session.document())?,
+                    ["Raw built-in parameters"],
+                )
+            };
+            let count = parameters.len();
+            let offset = args
+                .get("offset")
+                .filter(|value| !value.is_null())
+                .map_or(Ok(0), |_| index(args, "offset"))?;
+            let limit = args
+                .get("limit")
+                .filter(|value| !value.is_null())
+                .map_or(Ok(256), |_| index(args, "limit"))?;
+            if !(1..=256).contains(&limit) {
+                return Err("limit must be between 1 and 256".into());
+            }
+            let parameters = parameters
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect::<Vec<_>>();
+            Ok(
+                json!({"identity":identity,"profile":null,"parameterCount":count,
+                "parameters":parameters,"skill":null,"notes":notes}),
+            )
+        }
+        "get_device_state" => {
+            if !items(&args["text"]).is_empty()
+                || args["options"]
+                    .as_object()
+                    .is_some_and(|options| !options.is_empty())
+            {
+                return Err("Device text and profile options are unavailable".into());
+            }
+            let raw = args["raw"] == true;
+            let resolved = resolve(from_args(args, session)?, session)?;
+            if let Some(address) = resolved.address.rack {
+                let rack = session.rack_state(resolved.id).map_err(session_error)?;
+                let child = rack_child(&rack, address)?;
+                let parameters = raw.then(|| rack_parameters(child, address)).transpose()?;
+                return Ok(state(
+                    identity(address.kind, child.kind, None),
+                    parameters,
+                    transport.playing,
+                ));
+            }
+            resolved.state(raw, transport.playing, session.document())
+        }
+        _ => Err("Unsupported device query".into()),
+    }
+}
+
+pub(super) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+    transport: crate::TransportView,
+) -> Result<Value, String> {
+    if name == "set_device_params" {
+        if !args["values"].is_null() || !args["part"].is_null() || !args["partIndex"].is_null() {
+            return Err("This device interface requires raw parameter edits".into());
+        }
+        let target = resolve(from_args(args, session)?, session)?;
+        let parameters = if let Some(address) = target.address.rack {
+            let rack = session.rack_state(target.id).map_err(session_error)?;
+            rack_parameters(rack_child(&rack, address)?, address)?
+        } else {
+            target.parameters(session.document())?
+        };
+        if items(&args["raw"]).is_empty() {
+            return Err("Supply at least one raw parameter edit".into());
+        }
+        let mut indices = BTreeSet::new();
+        let commands = items(&args["raw"])
+            .iter()
+            .map(|item| {
+                let item: RawEdit = serde_json::from_value(item.clone())
+                    .map_err(|_| "Each raw edit needs an index or id and a numeric value")?;
+                let index = match (item.index, item.id) {
+                    (Some(index), None) => index,
+                    (None, Some(id)) => parameters
+                        .iter()
+                        .position(|parameter| parameter["id"] == *id)
+                        .ok_or("Unknown stable parameter id")?,
+                    _ => return Err("Supply exactly one raw parameter index or id"),
+                };
+                if !indices.insert(index) {
+                    return Err("Raw parameter index appears more than once");
+                }
+                Ok(if let Some(address) = target.address.rack {
+                    Command::SetRackDeviceParameter {
+                        rack: target.id,
+                        chain: address.chain,
+                        kind: address.kind,
+                        slot: address.slot,
+                        index,
+                        value: item.value,
+                    }
+                } else {
+                    Command::SetDeviceParameter {
+                        device: target.id,
+                        index,
+                        value: item.value,
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let track = session
+            .track_index(target.address.track)
+            .ok_or("Unknown device.track")?;
+        let preview = session.preview(stamp, &commands).map_err(session_error)?;
+        if let Some(address) = target.address.rack {
+            let rack = preview.rack_state(target.id).map_err(session_error)?;
+            let child = rack_child(&rack, address)?;
+            let parameters = Some(rack_parameters(child, address)?);
+            let state = state(
+                identity(address.kind, child.kind, None),
+                parameters,
+                transport.playing,
+            );
+            session.commit_preview(preview).map_err(session_error)?;
+            return Ok(state);
+        }
+        let document = preview.document();
+        let chain = &document.manifest()["tracks"][track][chain(target.address.chain)];
+        let node = if target.address.chain == DeviceKind::Instrument {
+            chain
+        } else {
+            &chain[target.address.index as usize]
+        };
+        let staged = Resolved { node, ..target };
+        let state = staged.state(true, transport.playing, document)?;
+        session.commit_preview(preview).map_err(session_error)?;
+        return Ok(state);
+    }
+
+    let (track, node) = track_at(session, args)?;
+    let device = |kind, index| {
+        session
+            .device_id(track, kind, index)
+            .ok_or("Unknown device index")
+    };
+    let (commands, result) = match name {
+        "add_device" | "add_midi_fx" | "set_track_instrument" => {
+            let builtin_kind = args["kind"]
+                .as_i64()
+                .and_then(|kind| i32::try_from(kind).ok())
+                .ok_or("Invalid built-in kind")?;
+            let kind = match name {
+                "add_device"
+                    if u32::try_from(builtin_kind)
+                        .is_ok_and(ndms_effects::builtin_is_supported) =>
+                {
+                    DeviceKind::Audio
+                }
+                "add_midi_fx"
+                    if usize::try_from(builtin_kind)
+                        .is_ok_and(|index| index < MidiEffectKind::ALL.len()) =>
+                {
+                    DeviceKind::Midi
+                }
+                "set_track_instrument"
+                    if REGISTRATIONS
+                        .iter()
+                        .any(|registration| registration.kind == builtin_kind) =>
+                {
+                    DeviceKind::Instrument
+                }
+                _ => return Err("This built-in device kind is unavailable".into()),
+            };
+            let mut commands = Vec::new();
+            let (index, result) = if kind == DeviceKind::Instrument {
+                if !node["instrument"]["pluginId"].is_null() {
+                    return Err("Use the desktop to replace a hosted instrument".into());
+                }
+                if let Ok(device) = device(kind, 0) {
+                    commands.push(Command::RemoveDevice { device });
+                }
+                (0, json!(true))
+            } else {
+                let index = items(&node[chain(kind)]).len();
+                (index, json!(index))
+            };
+            commands.push(Command::InsertDevice {
+                track,
+                kind,
+                builtin_kind,
+                index,
+            });
+            (commands, result)
+        }
+        "remove_device" | "remove_midi_fx" => {
+            let (kind, key) = if name == "remove_device" {
+                (DeviceKind::Audio, "deviceIndex")
+            } else {
+                (DeviceKind::Midi, "index")
+            };
+            (
+                vec![Command::RemoveDevice {
+                    device: device(kind, index(args, key)?)?,
+                }],
+                Value::Null,
+            )
+        }
+        "move_device" => (
+            vec![Command::MoveDevice {
+                device: device(DeviceKind::Audio, index(args, "fromIndex")?)?,
+                index: index(args, "toIndex")?,
+            }],
+            Value::Null,
+        ),
+        "set_device_bypass" | "set_midi_fx_bypass" => {
+            let device = match name {
+                "set_midi_fx_bypass" => device(DeviceKind::Midi, index(args, "index")?),
+                _ if args["deviceIndex"].as_i64() == Some(-1) => device(DeviceKind::Instrument, 0),
+                _ => device(DeviceKind::Audio, index(args, "deviceIndex")?),
+            }?;
+            (
+                vec![Command::SetDeviceBypass {
+                    device,
+                    bypassed: args["bypassed"] == true,
+                }],
+                Value::Null,
+            )
+        }
+        _ => return Err("Unsupported device edit".into()),
+    };
+    session.apply(stamp, &commands).map_err(session_error)?;
+    Ok(result)
+}

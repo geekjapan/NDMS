@@ -49,6 +49,12 @@ pub struct Snapshot {
     pub session_beat: f64,
     pub session_bpm: f64,
     pub session_event_loss: u64,
+    pub hosted_insert_count: u64,
+    pub hosted_unavailable: u64,
+    pub hosted_underruns: u64,
+    pub hosted_late_blocks: u64,
+    pub hosted_pipeline_frames: u64,
+    pub hosted_callback_exceeds_pipeline: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -69,10 +75,23 @@ struct Graph {
 }
 
 impl Graph {
-    fn snapshot(&self, peak: [f32; 2], playing: bool, faulted: bool) -> Snapshot {
+    fn snapshot(
+        &self,
+        peak: [f32; 2],
+        playing: bool,
+        faulted: bool,
+        callback_frames: usize,
+    ) -> Snapshot {
         let renderer = &self.renderer;
         let render_faulted = renderer.faulted();
         let session_valid = !faulted && !render_faulted;
+        let [
+            hosted_insert_count,
+            hosted_unavailable,
+            hosted_underruns,
+            hosted_late_blocks,
+            hosted_pipeline_frames,
+        ] = self.hosted_stats();
         Snapshot {
             stamp: self.stamp,
             position: renderer.position(),
@@ -110,19 +129,45 @@ impl Graph {
                 0.0
             },
             session_event_loss: 0,
+            hosted_insert_count,
+            hosted_unavailable,
+            hosted_underruns,
+            hosted_late_blocks,
+            hosted_pipeline_frames,
+            hosted_callback_exceeds_pipeline: hosted_pipeline_frames != 0
+                && callback_frames as u64 > hosted_pipeline_frames,
+        }
+    }
+
+    fn hosted_stats(&self) -> [u64; 5] {
+        #[cfg(unix)]
+        {
+            let hosted = self.renderer.hosted_telemetry();
+            [
+                hosted.inserts,
+                hosted.unavailable,
+                hosted.underruns,
+                hosted.late_blocks,
+                hosted.minimum_pipeline_frames,
+            ]
+        }
+        #[cfg(not(unix))]
+        {
+            [0; 5]
         }
     }
 }
 
 impl Snapshot {
-    fn words(self) -> [u64; 11] {
+    fn words(self) -> [u64; 16] {
         let flags = u64::from(self.playing)
             | (u64::from(self.faulted) << 1)
             | (u64::from(self.pending_scene.is_some()) << 2)
             | (u64::from(self.active_scene.is_some()) << 3)
             | (u64::from(self.pending_scene_frame.is_some()) << 4)
             | (u64::from(self.render_faulted) << 5)
-            | (u64::from(self.session_audio_available) << 6);
+            | (u64::from(self.session_audio_available) << 6)
+            | (u64::from(self.hosted_callback_exceeds_pipeline) << 7);
         [
             self.stamp.generation,
             self.stamp.revision,
@@ -135,10 +180,15 @@ impl Snapshot {
             self.pending_scene_frame.unwrap_or_default(),
             self.session_beat.to_bits(),
             self.session_bpm.to_bits(),
+            self.hosted_insert_count,
+            self.hosted_unavailable,
+            self.hosted_underruns,
+            self.hosted_late_blocks,
+            self.hosted_pipeline_frames,
         ]
     }
 
-    fn update_from_words(&mut self, words: [u64; 11]) {
+    fn update_from_words(&mut self, words: [u64; 16]) {
         let [
             generation,
             revision,
@@ -151,6 +201,11 @@ impl Snapshot {
             deadline,
             beat,
             bpm,
+            hosted_insert_count,
+            hosted_unavailable,
+            hosted_underruns,
+            hosted_late_blocks,
+            hosted_pipeline_frames,
         ] = words;
         self.stamp = GraphStamp {
             generation,
@@ -162,11 +217,17 @@ impl Snapshot {
         self.faulted = flags & 2 != 0;
         self.render_faulted = flags & 32 != 0;
         self.session_audio_available = flags & 64 != 0;
+        self.hosted_callback_exceeds_pipeline = flags & 128 != 0;
         self.pending_scene = (flags & 4 != 0).then_some(pending as usize);
         self.active_scene = (flags & 8 != 0).then_some(active as usize);
         self.pending_scene_frame = (flags & 16 != 0).then_some(deadline);
         self.session_beat = f64::from_bits(beat);
         self.session_bpm = f64::from_bits(bpm);
+        self.hosted_insert_count = hosted_insert_count;
+        self.hosted_unavailable = hosted_unavailable;
+        self.hosted_underruns = hosted_underruns;
+        self.hosted_late_blocks = hosted_late_blocks;
+        self.hosted_pipeline_frames = hosted_pipeline_frames;
     }
 }
 
@@ -254,7 +315,7 @@ impl Intent {
 
 struct Shared {
     intent: Mailbox<6>,
-    snapshot: Mailbox<11>,
+    snapshot: Mailbox<16>,
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
     session_closed: AtomicBool,
@@ -267,7 +328,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     // One extra slot for a panic payload and one for the active graph at shutdown.
     let (retired_out, retired_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY + 2);
     let graph = Graph { stamp, renderer };
-    let snapshot = graph.snapshot([0.0; 2], false, false);
+    let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
     let intent = Intent {
         stamp,
@@ -489,6 +550,8 @@ impl Control {
             snapshot.session_audio_available = false;
             snapshot.session_beat = 0.0;
             snapshot.session_bpm = 0.0;
+            snapshot.hosted_unavailable = snapshot.hosted_insert_count;
+            snapshot.hosted_callback_exceeds_pipeline = false;
         }
         snapshot.rejected = self.rejected;
         snapshot.session_event_loss = self.session.event_loss();
@@ -535,7 +598,7 @@ impl AudioEndpoint {
         self.begin_block();
         let mut peak = [0.0; 2];
         self.render_frames(output, &mut peak);
-        self.end_block(peak);
+        self.end_block(peak, output.len());
     }
 
     pub fn process_interleaved(&mut self, output: &mut [f32], channels: usize) {
@@ -612,7 +675,7 @@ impl AudioEndpoint {
         } else {
             output.fill(silence);
         }
-        self.end_block(peak);
+        self.end_block(peak, output.len().checked_div(channels).unwrap_or(0));
     }
 
     fn begin_block(&mut self) {
@@ -752,11 +815,13 @@ impl AudioEndpoint {
         false
     }
 
-    fn end_block(&mut self, peak: [f32; 2]) {
+    fn end_block(&mut self, peak: [f32; 2], callback_frames: usize) {
         let graph = self.active.as_ref().expect("active graph");
-        self.shared
-            .snapshot
-            .write(graph.snapshot(peak, self.playing, self.faulted).words());
+        self.shared.snapshot.write(
+            graph
+                .snapshot(peak, self.playing, self.faulted, callback_frames)
+                .words(),
+        );
         if self.faulted {
             self.close_session();
         }

@@ -164,7 +164,7 @@ impl Device {
                 sample_rate,
                 channels: config.channels(),
                 pair: settings.pair,
-                buffer_frames: None,
+                buffer_frames: settings.buffer_frames,
                 latency_frames: None,
                 sample_format: sample_format.to_string(),
             },

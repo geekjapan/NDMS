@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use eframe::egui::{self, Ui};
+use ndms_project::ProjectDocument;
+use ndms_racks::{Child, RackKind, RackState};
+use ndms_session::{Command, DeviceId, DeviceKind, Stamp};
+use serde_json::json;
+
+use super::{
+    Card, device_name, kind,
+    parameters::{Parameter, parameter_groups, parameters},
+    registered_slug,
+};
+use crate::theme;
+
+type LoadResult = Result<RackDetails, String>;
+
+#[derive(Default)]
+pub(super) struct RackInspector {
+    pending: Option<(CacheKey, Receiver<LoadResult>)>,
+    loaded: Option<(CacheKey, LoadResult)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CacheKey {
+    stamp: Stamp,
+    device: DeviceId,
+}
+
+impl RackInspector {
+    pub(super) fn refresh(&mut self, doc: &ProjectDocument, stamp: Stamp, card: Option<Card<'_>>) {
+        if let Some((key, receiver)) = &self.pending {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err("Rack reader stopped.".into()),
+            };
+            self.loaded = Some((*key, result));
+            self.pending = None;
+        }
+        let Some((card, kind)) = card.and_then(|card| rack_kind(card).map(|kind| (card, kind)))
+        else {
+            return;
+        };
+        let key = CacheKey {
+            stamp,
+            device: card.id,
+        };
+        if self
+            .loaded
+            .as_ref()
+            .is_some_and(|(loaded, _)| *loaded == key)
+        {
+            return;
+        }
+        let reference = match &card.value["state"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(path) => Some(path.clone()),
+            _ => {
+                self.loaded = Some((key, Err("Invalid rack state reference.".into())));
+                return;
+            }
+        };
+        let doc = doc.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match std::thread::Builder::new()
+            .name("ndms-rack-inspector".into())
+            .spawn(move || {
+                let result = ndms_racks::read_state(&doc, kind, reference.as_deref())
+                    .map(|state| RackDetails::from_state(&state, true))
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            }) {
+            Ok(_) => self.pending = Some((key, receiver)),
+            Err(error) => self.loaded = Some((key, Err(error.to_string()))),
+        }
+    }
+
+    pub(super) fn show(
+        &self,
+        ui: &mut Ui,
+        stamp: Stamp,
+        card: Card<'_>,
+        commands: &mut Vec<Command>,
+    ) {
+        let key = CacheKey {
+            stamp,
+            device: card.id,
+        };
+        match self.loaded.as_ref().filter(|(cached, _)| *cached == key) {
+            Some((_, Ok(details))) => {
+                details.show(ui, Some((card.id, commands)));
+            }
+            Some((_, Err(error))) => {
+                ui.label(egui::RichText::new(error).color(theme::WARNING));
+            }
+            None => {
+                ui.spinner();
+                ui.label(theme::secondary("Reading saved rack…"));
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+            }
+        }
+    }
+}
+
+pub(super) fn rack_kind(card: Card<'_>) -> Option<RackKind> {
+    match (card.stage, kind(card)) {
+        (DeviceKind::Instrument, Some(3)) => Some(RackKind::Instrument),
+        (DeviceKind::Instrument, Some(4)) => Some(RackKind::Drum),
+        (DeviceKind::Audio, Some(5)) => Some(RackKind::Audio),
+        (DeviceKind::Midi, Some(6)) => Some(RackKind::Midi),
+        _ => None,
+    }
+}
+
+struct RackDetails {
+    chains: Vec<ChainDetails>,
+    macros: Vec<String>,
+}
+
+struct ChainDetails {
+    name: String,
+    settings: Vec<String>,
+    devices: Vec<ChildDetails>,
+}
+
+struct ChildDetails {
+    name: String,
+    rack: Option<RackDetails>,
+    address: Option<ChildAddress>,
+    parameters: Result<Vec<Parameter>, String>,
+}
+
+#[derive(Clone, Copy)]
+struct ChildAddress {
+    kind: DeviceKind,
+    slot: usize,
+    count: usize,
+}
+
+impl RackDetails {
+    fn from_state(rack: &RackState, editable: bool) -> Self {
+        let chains = rack
+            .chains
+            .iter()
+            .enumerate()
+            .map(|(index, chain)| {
+                let name = if !chain.name.is_empty() {
+                    chain.name.clone()
+                } else if rack.kind == RackKind::Drum && chain.trigger >= 0 {
+                    format!("Pad {}", chain.trigger)
+                } else {
+                    format!("Chain {}", index + 1)
+                };
+                let mut settings = Vec::new();
+                if rack.kind == RackKind::Instrument {
+                    settings.push(format!("Keys {}–{}", chain.key[0], chain.key[1]));
+                    settings.push(format!(
+                        "Velocity {}–{}",
+                        chain.velocity[0], chain.velocity[1]
+                    ));
+                }
+                if chain.mute {
+                    settings.push("Muted".into());
+                }
+                if chain.solo {
+                    settings.push("Solo".into());
+                }
+
+                let mut devices =
+                    child_devices(&chain.midi, DeviceKind::Midi, editable).collect::<Vec<_>>();
+                if chain.instrument.kind >= 0 || !chain.instrument.plugin_id.is_empty() {
+                    devices.push(child_device(
+                        &chain.instrument,
+                        DeviceKind::Instrument,
+                        editable.then_some(ChildAddress {
+                            kind: DeviceKind::Instrument,
+                            slot: 0,
+                            count: 1,
+                        }),
+                    ));
+                }
+                devices.extend(child_devices(&chain.effects, DeviceKind::Audio, editable));
+                ChainDetails {
+                    name,
+                    settings,
+                    devices,
+                }
+            })
+            .collect();
+        let macros = rack
+            .macro_names
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                let value = rack.macro_values[index];
+                let mapped = rack
+                    .mappings
+                    .iter()
+                    .any(|mapping| mapping.macro_index == index as i32);
+                if name.is_empty() && !mapped && value == 0.0 {
+                    return None;
+                }
+                let name = if name.is_empty() {
+                    format!("Macro {}", index + 1)
+                } else {
+                    name.clone()
+                };
+                Some(format!("{name} · {value:.3}"))
+            })
+            .collect();
+        Self { chains, macros }
+    }
+
+    fn show(&self, ui: &mut Ui, mut edit: Option<(DeviceId, &mut Vec<Command>)>) {
+        if self.chains.is_empty() {
+            ui.label(theme::secondary("No saved chains."));
+        }
+        if !self.macros.is_empty() {
+            ui.collapsing("Macros", |ui| {
+                for item in &self.macros {
+                    ui.add(egui::Label::new(theme::secondary(item)).wrap());
+                }
+            });
+        }
+        for (index, chain) in self.chains.iter().enumerate() {
+            egui::CollapsingHeader::new(&chain.name)
+                .id_salt(index)
+                .show(ui, |ui| {
+                    if let Some((rack, commands)) = edit.as_mut() {
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, target) in [
+                                ("Move chain up", index.checked_sub(1)),
+                                (
+                                    "Move chain down",
+                                    (index + 1 < self.chains.len()).then_some(index + 1),
+                                ),
+                            ] {
+                                if ui
+                                    .add_enabled(target.is_some(), egui::Button::new(label))
+                                    .clicked()
+                                    && let Some(destination) = target
+                                {
+                                    commands.push(Command::MoveRackChain {
+                                        rack: *rack,
+                                        chain: index,
+                                        index: destination,
+                                    });
+                                }
+                            }
+                            if ui.button("Duplicate chain").clicked() {
+                                commands.push(Command::DuplicateRackChain {
+                                    rack: *rack,
+                                    chain: index,
+                                    index: self.chains.len(),
+                                });
+                            }
+                        });
+                    }
+                    for item in &chain.settings {
+                        ui.label(theme::secondary(item));
+                    }
+                    for (slot, child) in chain.devices.iter().enumerate() {
+                        ui.push_id(slot, |ui| {
+                            if edit.is_some() && child.address.is_some() {
+                                ui.collapsing(&child.name, |ui| {
+                                    if let (Some((rack, commands)), Some(address)) =
+                                        (edit.as_mut(), child.address)
+                                    {
+                                        if address.kind != DeviceKind::Instrument {
+                                            child_actions(ui, *rack, index, address, commands);
+                                        }
+                                        match &child.parameters {
+                                            Ok(params) => {
+                                                parameter_groups(ui, params, |parameter, value| {
+                                                    commands.push(
+                                                        Command::SetRackDeviceParameter {
+                                                            rack: *rack,
+                                                            chain: index,
+                                                            kind: address.kind,
+                                                            slot: address.slot,
+                                                            index: parameter,
+                                                            value,
+                                                        },
+                                                    );
+                                                })
+                                            }
+                                            Err(error) => {
+                                                ui.label(
+                                                    egui::RichText::new(error)
+                                                        .color(theme::WARNING),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Some(nested) = &child.rack {
+                                        nested.show(ui, None);
+                                    }
+                                });
+                            } else if let Some(nested) = &child.rack {
+                                ui.collapsing(&child.name, |ui| nested.show(ui, None));
+                            } else {
+                                ui.add(egui::Label::new(theme::secondary(&child.name)).wrap());
+                            }
+                        });
+                    }
+                    if chain.devices.is_empty() {
+                        ui.label(theme::secondary("No devices."));
+                    }
+                });
+        }
+    }
+}
+
+fn child_actions(
+    ui: &mut Ui,
+    rack: DeviceId,
+    chain: usize,
+    child: ChildAddress,
+    commands: &mut Vec<Command>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        for (label, target) in [
+            ("Move up", child.slot.checked_sub(1)),
+            (
+                "Move down",
+                (child.slot + 1 < child.count).then_some(child.slot + 1),
+            ),
+        ] {
+            if ui
+                .add_enabled(target.is_some(), egui::Button::new(label))
+                .clicked()
+                && let Some(index) = target
+            {
+                commands.push(Command::MoveRackChild {
+                    rack,
+                    chain,
+                    kind: child.kind,
+                    slot: child.slot,
+                    index,
+                });
+            }
+        }
+        if ui.button("Duplicate device").clicked() {
+            commands.push(Command::DuplicateRackChild {
+                rack,
+                chain,
+                kind: child.kind,
+                slot: child.slot,
+                index: child.count,
+            });
+        }
+    });
+}
+
+fn child_devices(
+    children: &[Child],
+    kind: DeviceKind,
+    editable: bool,
+) -> impl Iterator<Item = ChildDetails> + '_ {
+    children.iter().enumerate().map(move |(slot, child)| {
+        child_device(
+            child,
+            kind,
+            editable.then_some(ChildAddress {
+                kind,
+                slot,
+                count: children.len(),
+            }),
+        )
+    })
+}
+
+fn child_device(child: &Child, stage: DeviceKind, address: Option<ChildAddress>) -> ChildDetails {
+    let rack = child.payload.rack();
+    let mut name = if !child.plugin_id.is_empty() {
+        child.plugin_id.clone()
+    } else if let Some(rack) = rack {
+        match rack.kind {
+            RackKind::Instrument => "Instrument Rack",
+            RackKind::Drum => "Drum Rack",
+            RackKind::Audio => "Audio Effect Rack",
+            RackKind::Midi => "MIDI Effect Rack",
+        }
+        .into()
+    } else if let Some(slug) = registered_slug(stage, child.kind) {
+        device_name(slug)
+    } else {
+        format!("Unrecognized device ({})", child.kind)
+    };
+    if child.bypassed {
+        name.push_str(" · Bypassed");
+    }
+    let parameters = if address.is_some() && child.plugin_id.is_empty() && rack.is_none() {
+        child_parameters(child, stage)
+    } else {
+        Ok(Vec::new())
+    };
+    let address = address.filter(|address| {
+        address.kind != DeviceKind::Instrument
+            || parameters
+                .as_ref()
+                .is_ok_and(|parameters| !parameters.is_empty())
+    });
+    ChildDetails {
+        name,
+        rack: rack.map(|rack| RackDetails::from_state(rack, false)),
+        address,
+        parameters,
+    }
+}
+
+fn child_parameters(child: &Child, stage: DeviceKind) -> Result<Vec<Parameter>, String> {
+    let values = match stage {
+        DeviceKind::Midi => {
+            let Some(kind) = super::midi_kind(child.kind) else {
+                return Ok(Vec::new());
+            };
+            if child.payload.bytes().is_none_or(|bytes| !bytes.is_empty()) {
+                return Err("Editing MIDI child binary state is unavailable.".into());
+            }
+            if child.params.len() > kind.param_count() {
+                return Err("Unexpected MIDI child parameter count.".into());
+            }
+            // Rack children keep constructor defaults for omitted slots.
+            (0..kind.param_count())
+                .filter_map(|index| {
+                    child
+                        .params
+                        .get(index)
+                        .copied()
+                        .or_else(|| kind.param(index).map(|info| info.default))
+                })
+                .collect()
+        }
+        DeviceKind::Audio
+            if u32::try_from(child.kind).is_ok_and(ndms_effects::builtin_is_supported) =>
+        {
+            child.params.clone()
+        }
+        DeviceKind::Instrument if matches!(child.kind, 0 | 6 | 7) => {
+            let params = ndms_instruments::parameter_values(child.kind, child.payload.bytes())
+                .map_err(|error| error.to_string());
+            return parameters(stage, &json!({"kind": child.kind}), Some(&params));
+        }
+        _ => return Ok(Vec::new()),
+    };
+    parameters(
+        stage,
+        &json!({"kind": child.kind, "builtinKind": child.kind, "params": values}),
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_racks::Chain;
+    use ndms_session::{Command, ProjectSession, TrackKind};
+    use serde_json::json;
+
+    use crate::devices_editor::{
+        DeviceEditor,
+        tests::{frame, frame_with_events, test_context, text_position},
+    };
+
+    #[test]
+    fn edits_and_duplicates_a_child_in_a_staged_native_rack() {
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains.push(Chain {
+            name: "Test chain".into(),
+            effects: vec![Child {
+                kind: 4,
+                bypassed: true,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let doc = ProjectDocument::new();
+        let (doc, reference) = doc.with_plugin_state(&rack.encode().unwrap()).unwrap();
+        let mut session = ProjectSession::new(doc);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Rack check".into(),
+                }],
+            )
+            .unwrap();
+        let mut manifest = session.document().manifest().clone();
+        manifest["tracks"][0]["devices"] = json!([{"builtinKind": 5, "state": reference}]);
+        session.replace(session.document().with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let mut inspector = RackInspector::default();
+        inspector.refresh(
+            session.document(),
+            session.stamp(),
+            Some(Card {
+                id,
+                stage: DeviceKind::Audio,
+                slot: 0,
+                value: &session.document().manifest()["tracks"][0]["devices"][0],
+            }),
+        );
+        let (key, receiver) = inspector.pending.take().unwrap();
+        let details = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(details.chains[0].name, "Test chain");
+        assert_eq!(details.chains[0].devices[0].name, "Utility · Bypassed");
+        inspector.loaded = Some((key, Ok(details)));
+
+        let ctx = test_context();
+        let mut editor = DeviceEditor {
+            selected: Some(id),
+            racks: inspector,
+            ..DeviceEditor::default()
+        };
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let chain = text_position(&shapes, "Test chain");
+        frame(&ctx, &mut editor, &session, track, Some(chain));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let child = text_position(&shapes, "Utility · Bypassed");
+        frame(&ctx, &mut editor, &session, track, Some(child));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let gain = text_position(&shapes, "0.000");
+        frame(&ctx, &mut editor, &session, track, Some(gain));
+        let (_, mut edits) = frame_with_events(
+            &ctx,
+            &mut editor,
+            &session,
+            track,
+            vec![
+                egui::Event::Text("6.0".into()),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(matches!(
+            edits.as_slice(),
+            [Command::SetRackDeviceParameter {
+                rack, chain: 0, kind: DeviceKind::Audio, slot: 0, index: 0, value: 6.0,
+            }] if *rack == id
+        ));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let duplicate = text_position(&shapes, "Duplicate device");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(duplicate));
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::DuplicateRackChild {
+                rack, chain: 0, kind: DeviceKind::Audio, slot: 0, index: 1,
+            }] if *rack == id
+        ));
+        edits.extend(commands);
+        let duplicate = text_position(&shapes, "Duplicate chain");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(duplicate));
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::DuplicateRackChain { rack, chain: 0, index: 1 }] if *rack == id
+        ));
+        edits.extend(commands);
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = session.rack_state(id).unwrap();
+        assert_eq!(changed.chains[0].effects.len(), 2);
+        assert_eq!(changed.chains[0].effects[1].params[0], 6.0);
+        assert_eq!(changed.chains.len(), 2);
+        assert_eq!(changed.chains[1].effects[0], changed.chains[0].effects[0]);
+    }
+}

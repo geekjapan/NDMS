@@ -9,9 +9,13 @@ license = "AGPL-3.0-only"
 worker = ["dep:rquickjs"]
 
 [dependencies]
+ndms-project = { path = "../project" }
 ndms-session = { path = "../session" }
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }

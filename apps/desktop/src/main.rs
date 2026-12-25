@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod arrangement;
+mod browser;
+mod connections;
+mod devices_editor;
+mod editor;
 mod files;
 #[cfg(target_os = "macos")]
 mod mac_quit;
@@ -8,16 +12,21 @@ mod mac_quit;
 mod midi_monitor;
 mod mixer;
 mod playback;
+mod record;
+#[cfg(target_os = "macos")]
+mod scripting;
 mod song;
+mod studio;
 mod theme;
 mod workspace_ui;
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Event, ImeEvent, Key, Modifiers, ViewportCommand};
+use ndms_export::{ExportError, ExportOptions};
 use ndms_history::{HistoryIndex, RecoveryInfo, RecoverySession, RecoveryStore};
+use ndms_mcp::{McpServer, Toolsets, TransportView};
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, TrackId, TrackKind};
 
@@ -57,6 +66,7 @@ struct Workspace {
     song: Song,
     assets: Assets,
     arrangement: Arrangement,
+    editor: editor::Editor,
 }
 
 impl Workspace {
@@ -73,11 +83,13 @@ impl Workspace {
             song,
             assets,
             arrangement,
+            editor: editor::Editor::default(),
         }
     }
 
     fn refresh(&mut self) {
         self.song = Song::read(&self.session, &self.assets);
+        self.arrangement.sync_selection(&self.session, &self.song);
         if self
             .arrangement
             .selection
@@ -117,8 +129,27 @@ impl Workspace {
             + usize::from(matches!(self.assets.validation, Some(Err(_))))
     }
 
+    fn selected_track(&self) -> Option<TrackId> {
+        self.arrangement.selection.map(|selection| selection.track)
+    }
+
     fn playable(&self) -> bool {
-        matches!(self.assets.validation, Some(Ok(()))) && self.song.end_beat > 0.0
+        matches!(self.assets.validation, Some(Ok(frames)) if frames > 0)
+    }
+
+    fn can_play(&self) -> bool {
+        self.playable()
+            || matches!(self.assets.validation, Some(Ok(_)))
+                && song::array(&self.session.document().manifest()["tracks"])
+                    .iter()
+                    .any(|track| !song::array(&track["sessionSlots"]).is_empty())
+    }
+
+    fn end_beat(&self) -> f64 {
+        let Some(Ok(frames)) = self.assets.validation else {
+            return self.song.end_beat;
+        };
+        self.song.tempo.frame_to_beat(frames, song::EXPORT_RATE)
     }
 }
 
@@ -132,6 +163,8 @@ enum Transition {
 
 enum Modal {
     Changes(Transition),
+    Export(ExportDraft),
+    ExportBeforeTransition(Transition),
     Recovery,
     Rename {
         track: TrackId,
@@ -144,8 +177,33 @@ enum Modal {
 enum Action {
     Transition(Transition),
     OpenPicker,
-    SaveAs { version: bool },
+    SaveAs {
+        version: bool,
+    },
     Export,
+    CancelExport,
+    OpenMcp,
+    OpenRemote,
+    OpenAssistant,
+    Remote(connections::RemoteAction),
+    Assistant(connections::AssistantAction),
+    StartMcp,
+    StopMcp,
+    ImportAudio,
+    ImportAt {
+        path: PathBuf,
+        stamp: ndms_session::Stamp,
+        track: TrackId,
+        beat: f64,
+    },
+    OpenClipEditor,
+    HostedApproval(devices_editor::HostedApproval),
+    Studio(studio::StudioPlayback),
+    Recording(record::RecordingAction),
+    #[cfg(target_os = "macos")]
+    OpenScripts,
+    #[cfg(target_os = "macos")]
+    Script(scripting::ScriptAction),
     PlayStop,
     Stop,
     Seek(f64),
@@ -166,12 +224,49 @@ enum Inspector {
     #[default]
     Selection,
     Project,
+    Devices,
     Issues,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum View {
+    #[default]
+    Arrangement,
+    Session,
+    Modular,
 }
 
 struct Notice {
     message: String,
     error: bool,
+}
+
+struct ExportDraft {
+    mode: files::ExportMode,
+    options: ExportOptions,
+    beats: Option<(f64, f64)>,
+    end_beat: f64,
+    stems_folder: String,
+}
+
+struct McpSettings {
+    visible: bool,
+    port: u16,
+    toolsets: String,
+    error: Option<String>,
+    server: Option<McpServer>,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            port: 0,
+            toolsets: "core".into(),
+            error: None,
+            server: None,
+        }
+    }
 }
 
 struct Desktop {
@@ -185,7 +280,25 @@ struct Desktop {
     modal: Option<Modal>,
     inspector: Inspector,
     notice: Option<Notice>,
-    export: Option<mpsc::Receiver<files::ExportResult>>,
+    export: Option<files::ExportJob>,
+    after_export: Option<Transition>,
+    mcp: McpSettings,
+    remote: connections::RemotePanel,
+    remote_visible: bool,
+    remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
+    assistant: connections::AssistantPanel,
+    assistant_visible: bool,
+    browser: browser::BrowserState,
+    browser_visible: bool,
+    editor_visible: bool,
+    view: View,
+    studio: studio::StudioState,
+    recording: record::RecordingState,
+    device_editor: devices_editor::DeviceEditor,
+    #[cfg(target_os = "macos")]
+    scripts: scripting::ScriptPanel,
+    #[cfg(target_os = "macos")]
+    scripts_visible: bool,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -242,6 +355,24 @@ impl Desktop {
             inspector: Inspector::default(),
             notice: None,
             export: None,
+            after_export: None,
+            mcp: McpSettings::default(),
+            remote: connections::RemotePanel::default(),
+            remote_visible: false,
+            remote_clock: None,
+            assistant: connections::AssistantPanel::default(),
+            assistant_visible: false,
+            browser: browser::BrowserState::default(),
+            browser_visible: false,
+            editor_visible: false,
+            view: View::Arrangement,
+            studio: studio::StudioState::default(),
+            recording: record::RecordingState::with_recovery_root(state_root.as_deref()),
+            device_editor: devices_editor::DeviceEditor::default(),
+            #[cfg(target_os = "macos")]
+            scripts: scripting::ScriptPanel::default(),
+            #[cfg(target_os = "macos")]
+            scripts_visible: false,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -252,6 +383,7 @@ impl Desktop {
             ime_input: false,
             title: "NDMS".into(),
         };
+        app.browser.configure(state_root.clone());
         if let Some(path) = path {
             app.perform(Transition::Open(files::bundle_from_path(path)), ctx);
         }
@@ -317,6 +449,13 @@ impl Desktop {
             self.remember(document.root().to_path_buf());
         }
         self.playback.replace_project();
+        self.browser.cancel_or_reset();
+        self.reset_connections();
+        self.editor_visible = false;
+        self.view = View::Arrangement;
+        self.studio = studio::StudioState::default();
+        #[cfg(target_os = "macos")]
+        self.scripts.reset();
         self.workspace = Some(Workspace::new(document, ctx));
         self.inspector = Inspector::Selection;
         self.autosave_at = None;
@@ -351,8 +490,17 @@ impl Desktop {
     }
 
     fn request_transition(&mut self, transition: Transition, ctx: &Context) {
-        if matches!(transition, Transition::Quit) && self.export.is_some() {
-            self.status("Wait for the WAV export to finish before closing.");
+        if self.recording.busy() {
+            self.recording.reveal();
+            self.status(
+                "Finish recording or keep the recording journal before leaving this project.",
+            );
+            return;
+        }
+        if self.export.is_some() {
+            if self.after_export.is_none() {
+                self.modal = Some(Modal::ExportBeforeTransition(transition));
+            }
             return;
         }
         if self.dirty() {
@@ -413,6 +561,11 @@ impl Desktop {
                 }
             }
             Transition::Quit => {
+                self.browser.cancel_or_reset();
+                self.reset_connections();
+                #[cfg(target_os = "macos")]
+                self.scripts.reset();
+                self.mcp.server = None;
                 self.exit_approved = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -463,7 +616,13 @@ impl Desktop {
         let workspace = self.workspace.as_mut().expect("workspace already checked");
         match workspace.session.mark_saved_as(document) {
             Ok(()) => {
+                self.browser.cancel_or_reset();
+                #[cfg(target_os = "macos")]
+                self.scripts.reset();
+                workspace.assets.refresh(workspace.session.document(), ctx);
+                workspace.refresh();
                 self.playback.update_graph(ctx, &workspace.session);
+                self.reset_connections();
                 self.remember(path);
                 self.clear_snapshot();
                 self.status(format!("Saved {}", files::title(destination)));
@@ -494,25 +653,179 @@ impl Desktop {
         };
         let previous = workspace.session.stamp();
         match edit(&mut workspace.session) {
-            Ok(stamp) if stamp != previous => {
-                workspace.refresh();
-                self.playback.update_graph(ctx, &workspace.session);
-                if workspace.session.is_dirty() {
-                    self.autosave_at
-                        .get_or_insert_with(|| Instant::now() + RECOVERY_INTERVAL);
-                    ctx.request_repaint_after(RECOVERY_INTERVAL);
-                } else {
-                    self.autosave_at = None;
-                    self.clear_snapshot();
-                }
-                self.notice = None;
-            }
+            Ok(stamp) if stamp != previous => self.revision_changed(ctx),
             Ok(_) => {}
             Err(error) => self.error("Could not edit project", error),
         }
     }
 
+    fn revision_changed(&mut self, ctx: &Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        workspace.assets.refresh(workspace.session.document(), ctx);
+        workspace.refresh();
+        self.playback.update_graph(ctx, &workspace.session);
+        self.notice = None;
+        if workspace.session.is_dirty() {
+            self.autosave_at
+                .get_or_insert_with(|| Instant::now() + RECOVERY_INTERVAL);
+            ctx.request_repaint_after(RECOVERY_INTERVAL);
+        } else {
+            self.autosave_at = None;
+            self.clear_snapshot();
+        }
+    }
+
+    fn play_ready(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|workspace| {
+            workspace.can_play()
+                || (workspace.end_beat() > 0.0
+                    || song::array(&workspace.session.document().manifest()["tracks"])
+                        .iter()
+                        .any(|track| !song::array(&track["sessionSlots"]).is_empty()))
+                    && self
+                        .playback
+                        .hosted_plan(&workspace.session)
+                        .is_ok_and(|plan| plan.is_active())
+        })
+    }
+
+    fn begin_export(&mut self, draft: &ExportDraft, ctx: &Context) -> Result<bool, String> {
+        let Some(workspace) = &self.workspace else {
+            return Ok(false);
+        };
+        if self.export.is_some() {
+            return Ok(false);
+        }
+        let mut options = draft.options.clone();
+        if let Some((start, end)) = draft.beats {
+            let clock = &workspace.song.tempo;
+            options.range = Some(
+                clock.beat_to_frame(start - 1.0, options.sample_rate)
+                    ..clock.beat_to_frame(end - 1.0, options.sample_rate),
+            );
+        }
+        let destination = match draft.mode {
+            files::ExportMode::Mix => files::choose_destination(
+                "Export mix",
+                &workspace.title(),
+                options.format.extension(),
+                self.parent(),
+            ),
+            files::ExportMode::Stems => {
+                files::choose_stems_destination(&draft.stems_folder, self.parent())
+            }
+        };
+        let Some(destination) = destination else {
+            return Ok(false);
+        };
+        let job = files::ExportJob::start(
+            ctx,
+            workspace.session.document(),
+            destination,
+            draft.mode,
+            options,
+            Some(self.playback.hosted_plan(&workspace.session)?),
+        )
+        .map_err(|error| error.to_string())?;
+        self.export = Some(job);
+        self.status("Exporting audio…");
+        Ok(true)
+    }
+
+    fn cancel_export(&mut self, transition: Option<Transition>) {
+        if let Some(export) = &self.export {
+            export.cancel();
+            self.after_export = transition;
+            self.status("Cancelling audio export…");
+        }
+    }
+
+    fn tick_export(&mut self, ctx: &Context) {
+        let Some(result) = self.export.as_ref().and_then(files::ExportJob::poll) else {
+            return;
+        };
+        let job = self.export.take().expect("export result belongs to a job");
+        match result {
+            Ok(report) => self.status(format!(
+                "Exported {} {} · {} frames · {}",
+                report.files.len(),
+                if job.mode == files::ExportMode::Stems {
+                    "stems"
+                } else {
+                    "mix"
+                },
+                report.frames,
+                job.destination.display()
+            )),
+            Err(ExportError::Cancelled) => self.status("Audio export cancelled"),
+            Err(error) => self.error("Could not export audio", error),
+        }
+        if let Some(transition) = self.after_export.take() {
+            self.request_transition(transition, ctx);
+        }
+    }
+
+    fn start_mcp(&mut self, ctx: &Context) {
+        if self.workspace.is_none() || self.mcp.server.is_some() {
+            return;
+        }
+        match Toolsets::parse(&self.mcp.toolsets)
+            .and_then(|toolsets| McpServer::start_with_toolsets(self.mcp.port, toolsets))
+        {
+            Ok(server) => {
+                self.mcp.error = None;
+                self.mcp.server = Some(server);
+                self.status("Local MCP server running");
+                self.tick_mcp(ctx);
+            }
+            Err(error) => self.mcp.error = Some(error.to_string()),
+        }
+    }
+
+    fn tick_mcp(&mut self, ctx: &Context) {
+        let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
+            return;
+        };
+        if self.modal.is_none()
+            && !self.recording.capturing()
+            && self.after_export.is_none()
+            && server.poll_with_transport(
+                &mut workspace.session,
+                TransportView {
+                    playing: self.playback.playing,
+                    position_beats: self.playback.beat,
+                },
+            )
+        {
+            self.revision_changed(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_millis(25));
+    }
+
     fn dispatch(&mut self, action: Action, ctx: &Context) {
+        if self.recording.capturing()
+            && matches!(
+                action,
+                Action::Commands(_)
+                    | Action::Connect(_)
+                    | Action::SaveAs { .. }
+                    | Action::PlayStop
+                    | Action::Stop
+                    | Action::Seek(_)
+                    | Action::Undo
+                    | Action::Redo
+                    | Action::AddTrack
+                    | Action::ImportAudio
+                    | Action::ImportAt { .. }
+                    | Action::Export
+                    | Action::StartMcp
+            )
+        {
+            self.status("Finish recording before changing the project or transport.");
+            return;
+        }
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
             Action::OpenPicker => {
@@ -524,21 +837,87 @@ impl Desktop {
                 self.save_as(ctx, version);
             }
             Action::Export => {
-                if !self.export_ready() {
-                    return;
+                if self.export_ready()
+                    && let Some(workspace) = &self.workspace
+                {
+                    self.modal = Some(Modal::Export(ExportDraft {
+                        mode: files::ExportMode::Mix,
+                        options: ExportOptions::default(),
+                        beats: None,
+                        end_beat: workspace.end_beat() + 1.0,
+                        stems_folder: format!("{} stems", workspace.title()),
+                    }));
                 }
-                let Some(workspace) = &self.workspace else {
-                    return;
-                };
-                if let Some(path) = files::choose_destination(
-                    "Export stereo WAV",
-                    &workspace.title(),
-                    "wav",
-                    self.parent(),
-                ) {
-                    self.export =
-                        Some(files::start_export(ctx, workspace.session.document(), path));
-                    self.status("Exporting 48 kHz stereo WAV…");
+            }
+            Action::CancelExport => {
+                if self.after_export.is_none() {
+                    self.cancel_export(None);
+                }
+            }
+            Action::OpenMcp => self.mcp.visible = true,
+            Action::OpenRemote => self.remote_visible = true,
+            Action::OpenAssistant => self.assistant_visible = true,
+            Action::Remote(action) => {
+                let running = self.remote.running();
+                let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+                self.remote.dispatch(action, session);
+                if running && !self.remote.running() {
+                    self.tick_remote(ctx, true);
+                }
+            }
+            Action::Assistant(action) => {
+                let session = self
+                    .workspace
+                    .as_mut()
+                    .map(|workspace| &mut workspace.session);
+                if self
+                    .assistant
+                    .dispatch(action, session, self.recording.capturing())
+                {
+                    self.revision_changed(ctx);
+                }
+            }
+            Action::StartMcp => self.start_mcp(ctx),
+            Action::StopMcp => {
+                self.mcp.server = None;
+                self.mcp.error = None;
+                self.status("Local MCP server stopped");
+            }
+            Action::ImportAudio => {
+                self.browser_visible = true;
+                self.browser.request_import();
+            }
+            Action::ImportAt {
+                path,
+                stamp,
+                track,
+                beat,
+            } => {
+                self.browser.request_insert(path, stamp, track, beat);
+            }
+            Action::OpenClipEditor => self.editor_visible = true,
+            Action::HostedApproval(approval) => {
+                if let Some(workspace) = &self.workspace {
+                    match self.playback.approve_hosted(&workspace.session, approval) {
+                        Ok(()) => self.status("Apple Lowpass approved for this project session"),
+                        Err(error) => self.error("Could not approve plug-in playback", error),
+                    }
+                }
+            }
+            Action::Studio(action) => {
+                if let Some(workspace) = &self.workspace
+                    && let Err(error) = self.playback.studio_action(&workspace.session, action)
+                {
+                    self.error("Session playback request failed", error);
+                }
+            }
+            Action::Recording(action) => self.recording_action(action, ctx),
+            #[cfg(target_os = "macos")]
+            Action::OpenScripts => self.scripts_visible = true,
+            #[cfg(target_os = "macos")]
+            Action::Script(action) => {
+                if let Some(workspace) = &self.workspace {
+                    self.scripts.dispatch(action, &workspace.session, ctx);
                 }
             }
             Action::PlayStop => {
@@ -546,12 +925,13 @@ impl Desktop {
                     if let Some(workspace) = &self.workspace {
                         self.playback.pause(&workspace.song.tempo);
                     }
-                } else if let Some(workspace) = &self.workspace
-                    && workspace.playable()
+                } else if self.play_ready()
+                    && let Some(workspace) = &self.workspace
                     && let Err(error) = self.playback.play(
+                        ctx,
                         &workspace.session,
                         &workspace.song.tempo,
-                        workspace.song.end_beat,
+                        workspace.end_beat(),
                     )
                 {
                     self.error("Could not start playback", error);
@@ -636,7 +1016,8 @@ impl Desktop {
             }
             Action::Connect(settings) => {
                 if let Some(workspace) = &self.workspace {
-                    match self.playback.connect(&workspace.session, settings) {
+                    match self.playback.connect(ctx, &workspace.session, settings) {
+                        Ok(()) if self.playback.preparing => self.notice = None,
                         Ok(()) => self.status("Audio output connected"),
                         Err(error) => self.error("Could not connect audio output", error),
                     }
@@ -645,31 +1026,157 @@ impl Desktop {
         }
     }
 
+    fn poll_panels(&mut self, ctx: &Context) {
+        if self.modal.is_some() || self.exit_approved || self.recording.capturing() {
+            return;
+        }
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let previous = workspace.session.stamp();
+        let track = workspace.selected_track();
+        let import = self
+            .browser
+            .pump(ctx, &mut workspace.session, track, self.playback.beat);
+        #[cfg(target_os = "macos")]
+        self.scripts.poll(&mut workspace.session, ctx);
+        if workspace.session.stamp() != previous {
+            self.revision_changed(ctx);
+        }
+        if let Err(error) = import {
+            self.error("Could not import audio or apply a library action", error);
+        }
+    }
+
+    fn reset_connections(&mut self) {
+        self.remote.stop();
+        if let (Some(workspace), Some((_, _, clock))) =
+            (&mut self.workspace, &mut self.remote_clock)
+        {
+            let selected = workspace.selected_track();
+            self.remote.tick(&mut workspace.session, clock, selected);
+        }
+        self.remote.reset();
+        self.remote_clock = None;
+        self.assistant.reset();
+    }
+
+    fn tick_remote(&mut self, ctx: &Context, draining: bool) {
+        if !draining && !self.remote.running() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(33));
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        if !draining
+            && (self.modal.is_some() || self.after_export.is_some() || self.recording.capturing())
+        {
+            return;
+        }
+        self.remote
+            .set_host_capabilities(ndms_remote::HostCapabilities {
+                scenes: self.playback.studio_ready(&workspace.session),
+                ..Default::default()
+            });
+        let before = workspace.session.stamp();
+        let selected = workspace.selected_track();
+        let sample_rate = self
+            .playback
+            .input_clock()
+            .map_or(song::EXPORT_RATE, |(rate, _)| rate);
+        if self
+            .remote_clock
+            .as_ref()
+            .is_none_or(|(stamp, rate, _)| *stamp != before || *rate != sample_rate)
+        {
+            self.remote_clock = ndms_transport::Transport::from_manifest(
+                workspace.session.document().manifest(),
+                sample_rate,
+            )
+            .ok()
+            .map(|clock| (before, sample_rate, clock));
+        }
+        let Some((_, _, clock)) = &mut self.remote_clock else {
+            return;
+        };
+        if self.playback.playing {
+            clock.play(false);
+        } else {
+            clock.stop();
+        }
+        let _ = clock.seek(self.playback.beat);
+        let events = self.remote.tick(&mut workspace.session, clock, selected);
+        if workspace.session.stamp() != before {
+            self.revision_changed(ctx);
+        }
+        if draining {
+            return;
+        }
+        for event in events
+            .into_iter()
+            .filter(|event| event.generation == before.generation)
+        {
+            self.remote_event(ctx, event.action);
+        }
+    }
+
+    fn remote_event(&mut self, ctx: &Context, action: ndms_remote::HostAction) {
+        use ndms_remote::HostAction;
+        use studio::StudioPlayback;
+        match action {
+            HostAction::Play if !self.playback.playing => self.dispatch(Action::PlayStop, ctx),
+            HostAction::Stop => self.dispatch(Action::Stop, ctx),
+            HostAction::Seek { beat } => self.dispatch(Action::Seek(beat), ctx),
+            HostAction::Tempo { bpm } => {
+                self.dispatch(Action::Commands(vec![Command::SetTempo { bpm }]), ctx)
+            }
+            HostAction::Scene { scene } => {
+                self.dispatch(Action::Studio(StudioPlayback::LaunchScene(scene)), ctx)
+            }
+            HostAction::Launch { track, scene } => self.dispatch(
+                Action::Studio(StudioPlayback::LaunchSlot { track, scene }),
+                ctx,
+            ),
+            HostAction::StopSlot { track } => {
+                self.dispatch(Action::Studio(StudioPlayback::StopSlot(track)), ctx)
+            }
+            HostAction::Cancel { track, .. } => {
+                self.dispatch(Action::Studio(StudioPlayback::CancelSlot(track)), ctx)
+            }
+            HostAction::CancelScene { .. } => {
+                self.dispatch(Action::Studio(StudioPlayback::CancelScene), ctx)
+            }
+            HostAction::StopAll => {
+                self.dispatch(Action::Studio(StudioPlayback::ReturnToArrangement), ctx)
+            }
+            HostAction::Play | HostAction::NoteOff { .. } => {}
+            _ => self.error(
+                "Remote request unavailable",
+                "The current desktop audio path does not support this action.",
+            ),
+        }
+    }
+
     fn tick(&mut self, ctx: &Context) {
         if let Some(workspace) = &mut self.workspace {
             if workspace.assets.poll() {
                 workspace.refresh();
             }
-            self.playback
-                .tick(ctx, &workspace.song.tempo, workspace.song.end_beat);
+            self.playback.tick(
+                ctx,
+                &workspace.session,
+                &workspace.song.tempo,
+                workspace.end_beat(),
+            );
         }
-        if let Some(export) = &self.export {
-            match export.try_recv() {
-                Ok(Ok(path)) => {
-                    self.export = None;
-                    self.status(format!("Exported {}", path.display()));
-                }
-                Ok(Err(error)) => {
-                    self.export = None;
-                    self.error("Could not export WAV", error);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.export = None;
-                    self.error("Could not export WAV", "The render worker stopped.");
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
+        self.recording_tick(ctx);
+        if !self.recording.session_capture() {
+            while self.playback.recording_session_event().is_some() {}
         }
+        self.tick_export(ctx);
+        self.tick_mcp(ctx);
+        self.tick_remote(ctx, false);
         if let Some(workspace) = &self.workspace
             && workspace.session.is_dirty()
             && self.recovery_offer.is_none()
@@ -796,6 +1303,22 @@ impl eframe::App for Desktop {
         let menu_requested = false;
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
         self.tick(ctx);
+        if !self.recording.capturing() && !self.exit_approved {
+            let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+            if let Some(command) = self.device_editor.poll_plugin(ctx, session) {
+                deferred.push(Action::Commands(vec![command]));
+            }
+            if let Some(approval) = self.device_editor.poll_runtime_approval() {
+                deferred.push(Action::HostedApproval(approval));
+            }
+        }
+        if self.inspector == Inspector::Devices
+            && self.show_inspector
+            && let Some(workspace) = &self.workspace
+        {
+            self.device_editor
+                .refresh(&workspace.session, workspace.selected_track());
+        }
         let title = self.workspace.as_ref().map_or_else(
             || "NDMS".to_owned(),
             |workspace| {
@@ -817,6 +1340,10 @@ impl eframe::App for Desktop {
         for action in actions {
             self.dispatch(action, ctx);
         }
+        if !self.browser_visible || self.recording.busy() {
+            self.browser.stop_audition();
+        }
+        self.poll_panels(ctx);
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
@@ -839,6 +1366,11 @@ impl eframe::App for Desktop {
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {
         self.playback.replace_project();
+        self.reset_connections();
+        self.mcp.server = None;
+        if let Some(export) = self.export.take() {
+            export.cancel();
+        }
         if self.recovery_offer.is_some() {
             return;
         }
@@ -870,6 +1402,95 @@ mod tests {
             r#"{"formatVersion":39,"tracks":[{"type":0,"name":"Original","volume":0.5}],"transport":{"bpm":120}}"#,
         )?;
         Ok(path)
+    }
+
+    #[test]
+    fn loopback_mcp_changes_the_displayed_session_and_stops_explicitly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let fixture = tempfile::tempdir()?;
+        let source = project_at(fixture.path())?;
+        let ctx = Context::default();
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None);
+        assert!(app.mcp.server.is_none());
+        app.mcp.toolsets = "not-a-toolset".into();
+        app.dispatch(Action::StartMcp, &ctx);
+        assert!(app.mcp.server.is_none());
+        assert!(app.mcp.error.is_some());
+        app.mcp.toolsets = "mixer".into();
+        app.dispatch(Action::StartMcp, &ctx);
+        let endpoint = app.mcp.server.as_ref().expect("opt-in server").local_addr();
+        assert!(endpoint.ip().is_loopback());
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        let client = std::thread::spawn(move || {
+            let body = serde_json::json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"set_track_volume","arguments":{"trackId":track,"volume":0.25}},
+            });
+            let body = body.to_string();
+            let mut conn = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(
+                conn,
+                "POST /mcp HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            ).unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            let (_, payload) = response.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str::<serde_json::Value>(payload).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !client.is_finished() && Instant::now() < deadline {
+            app.tick_mcp(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(client.join().unwrap()["result"]["isError"], false);
+        assert_eq!(app.workspace.as_ref().unwrap().song.tracks[0].volume, 0.25);
+        assert!(app.dirty());
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(app.workspace.as_ref().unwrap().song.tracks[0].volume, 0.5);
+        app.dispatch(Action::StopMcp, &ctx);
+        assert!(app.mcp.server.is_none());
+        assert!(TcpStream::connect_timeout(&endpoint, Duration::from_millis(150)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn export_job_defers_project_replacement_and_preserves_existing_destination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let source = project_at(fixture.path())?;
+        let target = fixture.path().join("Existing.wav");
+        let ctx = Context::default();
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None);
+        std::fs::write(&target, b"existing export")?;
+        let workspace = app.workspace.as_ref().unwrap();
+        app.export = Some(files::ExportJob::start(
+            &ctx,
+            workspace.session.document(),
+            target.clone(),
+            files::ExportMode::Mix,
+            ExportOptions::default(),
+            None,
+        )?);
+        app.dispatch(Action::Transition(Transition::New), &ctx);
+        assert_eq!(app.path(), Some(source.canonicalize()?.as_path()));
+        let Some(Modal::ExportBeforeTransition(transition)) = app.modal.take() else {
+            panic!("transition must defer during an export")
+        };
+        app.cancel_export(Some(transition));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.export.is_some() && Instant::now() < deadline {
+            app.tick_export(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.export.is_none());
+        assert!(app.path().is_none());
+        assert_eq!(std::fs::read(target)?, b"existing export");
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,62 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#12190f">
+  <meta name="referrer" content="no-referrer">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>NDMS Remote</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <script type="module" src="/client.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>NDMS Remote</h1>
+        <p id="host"></p>
+      </div>
+      <output id="status" role="status"></output>
+    </header>
+    <form id="pair-form" class="panel">
+      <h2>Connect to NDMS</h2>
+      <label for="code">Pairing code</label>
+      <div class="pair-row">
+        <input id="code" name="code" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required>
+        <button type="submit" class="primary">Connect</button>
+      </div>
+      <button id="rejoin" type="button" hidden>Reconnect</button>
+    </form>
+    <section id="workspace" hidden aria-label="Remote controls">
+      <div class="track-bar">
+        <label for="tracks">Track</label>
+        <select id="tracks"></select>
+        <label class="follow"><input id="follow" type="checkbox"> Follow host</label>
+      </div>
+      <div class="transport" aria-label="Transport">
+        <button data-transport="play" type="button" aria-label="Play">▶ <span>Play</span></button>
+        <button data-transport="stop" type="button" aria-label="Stop">■ <span>Stop</span></button>
+        <button data-transport="rec" type="button" aria-label="Record">● <span>Rec</span></button>
+        <output id="tempo" aria-label="Transport tempo"></output>
+      </div>
+      <nav id="tabs" aria-label="Control pages">
+        <button type="button" data-screen="Pads">Pads</button>
+        <button type="button" data-screen="Keys">Keys</button>
+        <button type="button" data-screen="Mixer">Mixer</button>
+        <button type="button" data-screen="Scenes">Scenes</button>
+        <button type="button" data-screen="Macros">Macros</button>
+      </nav>
+      <section id="surface" aria-label="Control page"></section>
+      <footer>
+        <button type="button" id="panic">Release notes</button>
+        <button type="button" id="leave">Disconnect</button>
+      </footer>
+    </section>
+    <p id="notice" role="status"></p>
+  </main>
+</body>
+</html>

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_clip::Clip;
-use ndms_instruments::Instrument;
 use ndms_midi::{MidiEvent, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource};
-use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
+use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_transport::TempoMap;
 
 use crate::{
     Frame, MIX_FRAMES, RenderError,
+    rack::{TrackInstrument, TrackMidi},
     session_playback::{SceneError, SessionTransition, scene_error},
 };
 
@@ -27,9 +27,9 @@ struct ClockPoint {
 }
 
 pub(crate) struct PlayedInstrument {
-    pub instrument: Instrument,
-    pub chain: MidiChain,
-    pub dynamic_sampler_clock: bool,
+    pub instrument: TrackInstrument,
+    pub chain: TrackMidi,
+    pub dynamic_clock: bool,
 }
 
 impl PlayedInstrument {
@@ -48,13 +48,12 @@ impl PlayedInstrument {
     ) {
         let clock = |frame| {
             let beat = tempo.frame_to_beat(frame, rate);
-            let samples_per_beat = f64::from(rate) * 60.0 / tempo.bpm_at(beat);
-            (beat, samples_per_beat)
+            (beat, tempo.bpm_at(beat))
         };
-        if !self.dynamic_sampler_clock {
-            let (beat, samples_per_beat) = clock(start);
-            self.instrument.set_transport(beat, samples_per_beat, true);
-            self.instrument.process(frames, events);
+        if !self.dynamic_clock {
+            let (beat, bpm) = clock(start);
+            self.instrument
+                .process(frames, events, rate, start, beat, bpm);
             return;
         }
         let mut cursor = 0;
@@ -64,10 +63,16 @@ impl PlayedInstrument {
                 events[cursor].frame_offset = 0;
                 cursor += 1;
             }
-            let (beat, samples_per_beat) = clock(start.saturating_add(offset as u64));
-            self.instrument.set_transport(beat, samples_per_beat, true);
-            self.instrument
-                .process(std::slice::from_mut(frame), &events[first..cursor]);
+            let start = start.saturating_add(offset as u64);
+            let (beat, bpm) = clock(start);
+            self.instrument.process(
+                std::slice::from_mut(frame),
+                &events[first..cursor],
+                rate,
+                start,
+                beat,
+                bpm,
+            );
         }
     }
 }
@@ -88,10 +93,16 @@ pub(crate) struct MidiRender {
     audio: Vec<SessionAudioSegment>,
     input: Vec<MidiEvent>,
     output: Vec<MidiEvent>,
+    intermediate: Vec<MidiEvent>,
 }
 
 impl MidiRender {
-    pub fn new(timeline: MidiTimeline, effects: bool, audio: bool) -> Result<Self, RenderError> {
+    pub fn new(
+        timeline: MidiTimeline,
+        effects: bool,
+        staged: bool,
+        audio: bool,
+    ) -> Result<Self, RenderError> {
         let input = timeline
             .arrangement_max_track_events(MIX_FRAMES as u32)
             .max(PLAYER_EVENTS);
@@ -102,7 +113,7 @@ impl MidiRender {
         };
         let output = if effects {
             input
-                .checked_add(MAX_BLOCK_NOTES)
+                .checked_add(MAX_BLOCK_NOTES + 1)
                 .ok_or(RenderError::MidiCapacity)?
         } else {
             0
@@ -118,6 +129,7 @@ impl MidiRender {
             audio: allocated(if audio { PLAYER_EVENTS } else { 0 })?,
             input: allocated(input)?,
             output: allocated(output)?,
+            intermediate: allocated(if staged { output } else { 0 })?,
         })
     }
 
@@ -372,20 +384,19 @@ impl MidiRender {
             &mut self.input
         } else {
             self.output.clear();
-            let bounded = instrument.chain.process_limited_checked(
+            overflow |= !instrument.chain.process(
+                &self.timeline,
                 start,
                 frames.len() as u32,
                 &self.input,
-                MAX_BLOCK_NOTES,
-                |note| self.timeline.arrangement_note_length_beats(note),
-                |event| overflow |= !push_bounded(&mut self.output, event),
+                &mut self.output,
+                &mut self.intermediate,
             );
-            overflow |= !bounded;
             &mut self.output
         };
         if !overflow {
-            if self.mode == Schedule::Session && !instrument.dynamic_sampler_clock {
-                render_session(instrument, &self.clocks, rate, frames, events);
+            if self.mode == Schedule::Session && !instrument.dynamic_clock {
+                render_session(instrument, &self.clocks, rate, start, frames, events);
             } else {
                 instrument.render(tempo, rate, start, frames, events);
             }
@@ -394,7 +405,7 @@ impl MidiRender {
     }
 }
 
-fn push_bounded<T>(events: &mut Vec<T>, event: T) -> bool {
+pub(crate) fn push_bounded<T>(events: &mut Vec<T>, event: T) -> bool {
     if events.len() < events.capacity() {
         events.push(event);
         true
@@ -415,6 +426,7 @@ fn render_session(
     instrument: &mut PlayedInstrument,
     clocks: &[ClockPoint],
     rate: u32,
+    start: u64,
     frames: &mut [Frame],
     mut events: &mut [MidiEvent],
 ) {
@@ -427,12 +439,14 @@ fn render_session(
         for event in current.iter_mut() {
             event.frame_offset -= clock.offset as u32;
         }
-        instrument
-            .instrument
-            .set_transport(clock.beat, f64::from(rate) * 60.0 / clock.bpm, true);
-        instrument
-            .instrument
-            .process(&mut frames[clock.offset..end], current);
+        instrument.instrument.process(
+            &mut frames[clock.offset..end],
+            current,
+            rate,
+            start.saturating_add(clock.offset as u64),
+            clock.beat,
+            clock.bpm,
+        );
         events = remaining;
     }
 }

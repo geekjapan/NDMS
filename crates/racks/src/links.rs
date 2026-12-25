@@ -514,6 +514,16 @@ fn remap_in_place(
             Ok(true)
         })?;
         if owner == edited {
+            if drum_host_index(host).is_none() {
+                keep_links(bus, "automation", |item| {
+                    if let Some(chain) = option_index(item, "chain")?
+                        && int(item, "deviceIndex", -1)? == host
+                    {
+                        return change_index(item, "chain", chain, map);
+                    }
+                    Ok(true)
+                })?;
+            }
             keep_links(bus, "nestedCcRoutes", |item| {
                 let route = cc_route(item)?;
                 if route.host == host && !change_index(item, "chain", route.chain, map)? {
@@ -532,10 +542,7 @@ fn remap_in_place(
                         && int(effect, "ccDestDevice", -2)? == host
                         && !change_index(effect, "ccDestChain", chain, map)?
                     {
-                        effect["ccDestDevice"] = json!(-1);
-                        effect["ccDestParam"] = json!(-1);
-                        effect["ccDestChain"] = Value::Null;
-                        effect["ccDestSlot"] = Value::Null;
+                        clear_cc_target(effect);
                     }
                 }
                 Ok(())
@@ -568,6 +575,221 @@ fn remap_in_place(
         })?;
     }
     Ok(())
+}
+
+/// Updates routes for a reorder or removal of audio or MIDI children in one chain.
+pub fn remap_children(
+    manifest: &mut Value,
+    owner: LinkOwner,
+    host: i32,
+    chain: usize,
+    is_midi: bool,
+    map: &[Option<usize>],
+) -> Result<(), RackError> {
+    validate_child_edit(manifest, owner, host, chain, is_midi, map)?;
+    let mut next = manifest.clone();
+    remap_children_in_place(&mut next, owner, host, chain, is_midi, map)?;
+    *manifest = next;
+    Ok(())
+}
+
+const MAX_CHILDREN: usize = 1024;
+
+fn validate_child_edit(
+    manifest: &Value,
+    owner: LinkOwner,
+    host: i32,
+    chain: usize,
+    is_midi: bool,
+    map: &[Option<usize>],
+) -> Result<(), RackError> {
+    get_bus(manifest, owner)?;
+    let midi_rack = midi_host_index(host).is_some();
+    let mut used = BTreeSet::new();
+    if (host < INSTRUMENT && !midi_rack && drum_host_index(host).is_none())
+        || (is_midi && !midi_rack && host != INSTRUMENT)
+        || (!is_midi && midi_rack)
+        || chain >= (if is_midi { 16 } else { chain_limit(host) })
+        || map.len() > MAX_CHILDREN
+        || map
+            .iter()
+            .flatten()
+            .any(|&index| index >= MAX_CHILDREN || !used.insert(index))
+    {
+        return Err(RackError::Invalid("rack child remap"));
+    }
+    Ok(())
+}
+
+/// Clones a child's sidechain or CC route, then keeps all other links attached to their originals.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches the editor child insertion coordinates"
+)]
+pub fn duplicate_child(
+    manifest: &mut Value,
+    owner: LinkOwner,
+    host: i32,
+    chain: usize,
+    is_midi: bool,
+    source: usize,
+    index: usize,
+    count: usize,
+) -> Result<(), RackError> {
+    if source >= count || index > count || count >= MAX_CHILDREN {
+        return Err(RackError::Invalid("rack child copy index"));
+    }
+    let positions: Vec<_> = (0..count)
+        .map(|old| Some(old + usize::from(old >= index)))
+        .collect();
+    validate_child_edit(manifest, owner, host, chain, is_midi, &positions)?;
+    let mut next = manifest.clone();
+    remap_children_in_place(&mut next, owner, host, chain, is_midi, &positions)?;
+    let original = source + usize::from(source >= index);
+    let field = if is_midi {
+        "nestedCcRoutes"
+    } else {
+        "nestedSidechains"
+    };
+    edit_list(get_bus_mut(&mut next, owner)?, field, |items| {
+        let mut copies = Vec::new();
+        for item in items.iter() {
+            let (route_host, route_chain, child) = if is_midi {
+                let route = cc_route(item)?;
+                (route.host, route.chain, Some(route.index))
+            } else {
+                let route = sidechain(item)?;
+                (route.host, route.chain, usize::try_from(route.slot).ok())
+            };
+            if route_host == host && route_chain == chain && child == Some(original) {
+                let mut copy = item.clone();
+                copy[if is_midi { "index" } else { "slot" }] = json!(index);
+                copies.push(copy);
+            }
+        }
+        items.extend(copies);
+        Ok(())
+    })?;
+    *manifest = next;
+    Ok(())
+}
+
+fn remap_children_in_place(
+    manifest: &mut Value,
+    edited: LinkOwner,
+    host: i32,
+    chain: usize,
+    is_midi: bool,
+    map: &[Option<usize>],
+) -> Result<(), RackError> {
+    let track_count = list(manifest, "tracks")?.len();
+    for owner in (0..track_count)
+        .map(LinkOwner::Track)
+        .chain([LinkOwner::Master])
+    {
+        if owner == LinkOwner::Master && manifest["master"].is_null() {
+            continue;
+        }
+        let bus = get_bus_mut(manifest, owner)?;
+        if owner == edited {
+            if drum_host_index(host).is_none() {
+                keep_links(bus, "automation", |item| {
+                    if let Some(lane_chain) = option_index(item, "chain")?
+                        && lane_chain == chain
+                        && int(item, "deviceIndex", -1)? == host
+                    {
+                        let slot = int(item, "slot", 0)?;
+                        return remap_slot(item, "slot", slot, is_midi, map);
+                    }
+                    Ok(true)
+                })?;
+            }
+            if !is_midi {
+                keep_links(bus, "nestedSidechains", |item| {
+                    let route = sidechain(item)?;
+                    if route.host == host && route.chain == chain {
+                        return remap_slot(item, "slot", route.slot, false, map);
+                    }
+                    Ok(true)
+                })?;
+            }
+            keep_links(bus, "nestedCcRoutes", |item| {
+                let route = cc_route(item)?;
+                if is_midi && route.host == host && route.chain == chain {
+                    return change_index(item, "index", route.index, map);
+                }
+                if !is_midi && route.dest_device == host && route.dest_chain == Some(chain) {
+                    return remap_slot(item, "destSlot", route.dest_slot, false, map);
+                }
+                Ok(true)
+            })?;
+            if !is_midi {
+                edit_list(bus, "midiEffects", |effects| {
+                    for effect in effects {
+                        if option_index(effect, "ccDestChain")? == Some(chain)
+                            && int(effect, "ccDestDevice", -2)? == host
+                        {
+                            let slot = int(effect, "ccDestSlot", 0)?;
+                            if !remap_slot(effect, "ccDestSlot", slot, false, map)? {
+                                clear_cc_target(effect);
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        keep_links(bus, "cvLinks", |item| {
+            let link = cv_link(item)?;
+            if owner == edited
+                && link.source.device == host
+                && link.source.chain == Some(chain)
+                && !remap_slot(item, "sourceSlot", link.source.slot, is_midi, map)?
+            {
+                return Ok(false);
+            }
+            if target_owner(owner, link.track) == edited
+                && link.target.device == host
+                && link.target.chain == Some(chain)
+            {
+                return remap_slot(item, "targetSlot", link.target.slot, is_midi, map);
+            }
+            Ok(true)
+        })?;
+    }
+    Ok(())
+}
+
+fn remap_slot(
+    item: &mut Value,
+    field: &'static str,
+    slot: i32,
+    is_midi: bool,
+    map: &[Option<usize>],
+) -> Result<bool, RackError> {
+    let index = match (is_midi, slot) {
+        (true, ..=MIDI_BASE) => (i64::from(MIDI_BASE) - i64::from(slot)) as usize,
+        (false, 0..) => slot as usize,
+        _ => return Ok(true),
+    };
+    let Some(new) = mapped(index, map)? else {
+        return Ok(false);
+    };
+    if new != index {
+        item[field] = json!(if is_midi {
+            MIDI_BASE - new as i32
+        } else {
+            new as i32
+        });
+    }
+    Ok(true)
+}
+
+fn clear_cc_target(effect: &mut Value) {
+    effect["ccDestDevice"] = json!(-1);
+    effect["ccDestParam"] = json!(-1);
+    effect["ccDestChain"] = Value::Null;
+    effect["ccDestSlot"] = Value::Null;
 }
 
 fn remap_top_sidechain(

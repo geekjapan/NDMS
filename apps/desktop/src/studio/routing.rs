@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, ComboBox, Ui};
+use ndms_session::{Command, DeviceKind, ProjectSession, TrackId, TrackOutput};
+use serde_json::Value;
+
+use crate::mixer::number;
+use crate::song::array;
+use crate::theme::{self, PANEL, WARNING};
+
+use super::{StudioInput, index, label, project_tracks, track_name};
+
+struct Strip<'a> {
+    id: TrackId,
+    name: String,
+    data: &'a Value,
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    selected_track: Option<TrackId>,
+    cue_output: Option<&str>,
+) -> StudioInput {
+    let mut input = StudioInput::default();
+    let strips = project_tracks(session)
+        .iter()
+        .enumerate()
+        .filter_map(|(index, data)| {
+            Some(Strip {
+                id: session.track_id(index)?,
+                name: track_name(data, index),
+                data,
+            })
+        })
+        .collect::<Vec<_>>();
+    let selected = match selected_track {
+        Some(id) => strips.iter().find(|strip| strip.id == id),
+        None => strips.first(),
+    };
+    theme::panel(PANEL, 10, 7).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::strong("Modular", 16.0));
+            if !strips.is_empty() {
+                let picker = ui.label(theme::secondary("Track"));
+                track_picker(ui, picker.id, &strips, selected, &mut input);
+            }
+        });
+    });
+
+    egui::ScrollArea::vertical()
+        .id_salt("modular-routing")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if let Some(strip) = selected {
+                ui.push_id(strip.id, |ui| {
+                    main_route(ui, session, strip, &strips, &mut input);
+                    send_routes(ui, strip, &strips, &mut input);
+                    sidechain_routes(ui, session, strip, &strips, &mut input);
+                });
+            } else {
+                ui.label(theme::secondary("Select a track to edit its routing."));
+            }
+            cue_routes(ui, session, selected, cue_output, &mut input);
+        });
+    input
+}
+
+fn track_picker(
+    ui: &mut Ui,
+    id: egui::Id,
+    strips: &[Strip<'_>],
+    selected: Option<&Strip<'_>>,
+    input: &mut StudioInput,
+) {
+    let name = selected.map_or("Select a track", |strip| &strip.name);
+    ComboBox::from_id_salt("source-track")
+        .width(150.0)
+        .truncate()
+        .selected_text(name)
+        .show_ui(ui, |ui| {
+            for strip in strips {
+                if ui
+                    .selectable_label(selected.is_some_and(|old| old.id == strip.id), &strip.name)
+                    .clicked()
+                {
+                    input.select_track = Some(strip.id);
+                }
+            }
+        })
+        .response
+        .labelled_by(id);
+}
+
+fn main_route(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    strip: &Strip<'_>,
+    strips: &[Strip<'_>],
+    input: &mut StudioInput,
+) {
+    theme::panel(PANEL, 10, 8).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let caption = ui.label(theme::strong("Main output", 13.0));
+            let raw = strip.data["mainOutput"].as_i64();
+            let target = raw.and_then(|raw| target_name(session, strips, raw));
+            let group = index(&strip.data["groupId"])
+                .and_then(|index| session.track_id(index))
+                .and_then(|id| strips.iter().find(|target| target.id == id));
+            let default = group.map_or("Default · Master".into(), |group| {
+                format!("Default · {}", group.name)
+            });
+            let current = match raw {
+                None if strip.data["mainOutput"].is_null() => default.as_str(),
+                Some(-1) => "Disconnected",
+                Some(-2) => "Master",
+                _ => target.unwrap_or("Missing destination"),
+            };
+            ComboBox::from_id_salt("main-route")
+                .width(150.0)
+                .truncate()
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    let choices = [
+                        (raw.is_none(), default.as_str(), TrackOutput::Default),
+                        (raw == Some(-2), "Master", TrackOutput::Master),
+                        (raw == Some(-1), "Disconnected", TrackOutput::Disconnected),
+                    ];
+                    for (selected, title, output) in choices {
+                        if ui.selectable_label(selected, title).clicked() && !selected {
+                            input.commands.push(Command::SetTrackOutput {
+                                track: strip.id,
+                                output,
+                            });
+                        }
+                    }
+                    for destination in strips.iter().filter(|target| target.id != strip.id) {
+                        let current = raw.and_then(|raw| track_for_index(session, raw));
+                        let selected = current == Some(destination.id);
+                        if ui.selectable_label(selected, &destination.name).clicked() && !selected {
+                            input.commands.push(Command::SetTrackOutput {
+                                track: strip.id,
+                                output: TrackOutput::Track {
+                                    track: destination.id,
+                                },
+                            });
+                        }
+                    }
+                })
+                .response
+                .labelled_by(caption.id);
+        });
+    });
+}
+
+fn send_routes(ui: &mut Ui, strip: &Strip<'_>, strips: &[Strip<'_>], input: &mut StudioInput) {
+    theme::panel(PANEL, 10, 8).show(ui, |ui| {
+        ui.label(theme::strong("Return sends", 13.0));
+        let returns: [Option<&Strip<'_>>; 4] = std::array::from_fn(|bus| {
+            strips.iter().find(|target| {
+                target.data["type"].as_i64() == Some(2)
+                    && index(&target.data["returnIndex"]) == Some(bus)
+            })
+        });
+        if returns.iter().all(Option::is_none) {
+            ui.label(theme::secondary("Add a Return track to route a send."));
+            return;
+        }
+        egui::Grid::new("send-buses")
+            .spacing([12.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(theme::secondary("Destination"));
+                ui.label(theme::secondary("Gain ×"));
+                ui.label(theme::secondary("Tap"));
+                ui.end_row();
+                for (bus, target) in returns.iter().enumerate() {
+                    let Some(target) = target.filter(|target| target.id != strip.id) else {
+                        continue;
+                    };
+                    ui.push_id(bus, |ui| {
+                        let gain = send_gain(strip, bus);
+                        let pre = strip.data["sendPre"][bus].as_bool().unwrap_or(false);
+                        let name = format!("{} · {}", ['A', 'B', 'C', 'D'][bus], target.name);
+                        let automated = send_automated(strip, bus);
+                        if gain != 0.0 && !automated {
+                            ComboBox::from_id_salt("send-destination")
+                                .width(132.0)
+                                .truncate()
+                                .selected_text(&name)
+                                .show_ui(ui, |ui| {
+                                    ui.label(theme::secondary("Move to return"));
+                                    for (other, candidate) in returns.iter().enumerate() {
+                                        let Some(candidate) =
+                                            candidate.filter(|target| target.id != strip.id)
+                                        else {
+                                            continue;
+                                        };
+                                        if other != bus
+                                            && send_gain(strip, other) == 0.0
+                                            && !send_automated(strip, other)
+                                            && ui.selectable_label(false, &candidate.name).clicked()
+                                        {
+                                            input.commands.extend(move_send(
+                                                strip.id,
+                                                bus as u8,
+                                                other as u8,
+                                                gain,
+                                                pre,
+                                            ));
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text(format!(
+                                    "Change send destination from {}",
+                                    target.name
+                                ));
+                        } else if automated {
+                            ui.add(egui::Label::new(format!("{name} · Automated")).truncate());
+                        } else {
+                            ui.add(egui::Label::new(name).truncate());
+                        }
+                        if let Some(value) = number(
+                            ui,
+                            gain,
+                            0.0..=2.0,
+                            0.01,
+                            2,
+                            &format!("{} send gain", target.name),
+                        ) {
+                            input.commands.push(Command::SetSend {
+                                track: strip.id,
+                                bus: bus as u8,
+                                value,
+                            });
+                        }
+                        let mut tap = pre;
+                        if ui.checkbox(&mut tap, "Pre-fader").changed() {
+                            input.commands.push(Command::SetSendPre {
+                                track: strip.id,
+                                bus: bus as u8,
+                                value: tap,
+                            });
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn move_send(track: TrackId, from: u8, to: u8, gain: f64, pre: bool) -> [Command; 4] {
+    [
+        Command::SetSend {
+            track,
+            bus: from,
+            value: 0.0,
+        },
+        Command::SetSendPre {
+            track,
+            bus: from,
+            value: false,
+        },
+        Command::SetSend {
+            track,
+            bus: to,
+            value: gain,
+        },
+        Command::SetSendPre {
+            track,
+            bus: to,
+            value: pre,
+        },
+    ]
+}
+
+fn send_gain(strip: &Strip<'_>, bus: usize) -> f64 {
+    strip.data["sends"][bus].as_f64().unwrap_or(0.0)
+}
+
+fn send_automated(strip: &Strip<'_>, bus: usize) -> bool {
+    array(&strip.data["automation"]).iter().any(|lane| {
+        lane["target"].as_u64() == Some(5)
+            && index(&lane["deviceIndex"]) == Some(bus)
+            && !array(&lane["points"]).is_empty()
+    })
+}
+
+fn sidechain_routes(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    strip: &Strip<'_>,
+    strips: &[Strip<'_>],
+    input: &mut StudioInput,
+) {
+    theme::panel(PANEL, 10, 8).show(ui, |ui| {
+        ui.label(theme::strong("Sidechain", 13.0));
+        let Some(track_index) = session.track_index(strip.id) else {
+            return;
+        };
+        let mut found = false;
+        for (slot, device) in array(&strip.data["devices"]).iter().enumerate() {
+            let kind = index(&device["builtinKind"])
+                .and_then(|kind| u32::try_from(kind).ok())
+                .and_then(ndms_effects::builtin_id);
+            let Some(
+                kind @ ("compressor" | "dynamic-eq" | "ceiling" | "auto-gain" | "auto-filter"
+                | "shutter" | "prism" | "vocoder"),
+            ) = kind
+            else {
+                continue;
+            };
+            let Some(device_id) = session.device_id(strip.id, DeviceKind::Audio, slot) else {
+                continue;
+            };
+            found = true;
+            let raw_source = device["sidechainSource"].as_i64().unwrap_or(-1);
+            let source = track_for_index(session, raw_source);
+            let title = label(&device["name"]).unwrap_or(kind);
+            ui.push_id((track_index, slot), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let caption = ui.label(format!("{} · {}", slot + 1, title));
+                    let selected =
+                        source.and_then(|source| strips.iter().find(|track| track.id == source));
+                    ComboBox::from_id_salt("sidechain-source")
+                        .width(150.0)
+                        .truncate()
+                        .selected_text(selected.map_or(
+                            if raw_source == -1 {
+                                "Off"
+                            } else {
+                                "Missing source"
+                            },
+                            |track| track.name.as_str(),
+                        ))
+                        .show_ui(ui, |ui| {
+                            let off = raw_source == -1;
+                            if ui.selectable_label(off, "Off").clicked() && !off {
+                                input.commands.push(Command::SetDeviceSidechain {
+                                    device: device_id,
+                                    source: None,
+                                });
+                            }
+                            for track in strips.iter().filter(|track| track.id != strip.id) {
+                                let selected = source == Some(track.id);
+                                if ui.selectable_label(selected, &track.name).clicked() && !selected
+                                {
+                                    input.commands.push(Command::SetDeviceSidechain {
+                                        device: device_id,
+                                        source: Some(track.id),
+                                    });
+                                }
+                            }
+                        })
+                        .response
+                        .labelled_by(caption.id);
+                    if device["bypassed"].as_bool() == Some(true) {
+                        ui.label(theme::secondary("Bypassed"));
+                    }
+                });
+            });
+        }
+        if !found {
+            ui.label(theme::secondary(
+                "No top-level sidechain-capable effects on this track.",
+            ));
+        }
+        if !array(&strip.data["cvLinks"]).is_empty() || !array(&strip.data["modulators"]).is_empty()
+        {
+            ui.label(
+                theme::secondary("CV routing is unavailable in the current playback engine.")
+                    .color(WARNING),
+            );
+        }
+    });
+}
+
+fn cue_routes(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    selected: Option<&Strip<'_>>,
+    cue_output: Option<&str>,
+    input: &mut StudioInput,
+) {
+    theme::panel(PANEL, 10, 8).show(ui, |ui| {
+        ui.label(theme::strong("Cue", 13.0));
+        ui.horizontal_wrapped(|ui| {
+            if let Some(strip) = selected {
+                let mut value = strip.data["cue"].as_bool().unwrap_or(false);
+                if ui.checkbox(&mut value, "Cue this track").changed() {
+                    input.commands.push(Command::SetCue {
+                        track: strip.id,
+                        value,
+                    });
+                }
+            }
+            ui.label(theme::secondary("Cue gain ×"));
+            let volume = session.document().manifest()["mixer"]["cueVolume"]
+                .as_f64()
+                .unwrap_or(1.0);
+            if let Some(value) = number(ui, volume, 0.0..=2.0, 0.01, 2, "Cue gain") {
+                input.commands.push(Command::SetCueVolume { value });
+            }
+        });
+        if let Some(output) = cue_output {
+            ui.label(theme::secondary(format!("Output · {output}")));
+        } else {
+            ui.label(
+                theme::secondary("Separate Cue playback is unavailable on the current output.")
+                    .color(WARNING),
+            );
+        }
+    });
+}
+
+fn track_for_index(session: &ProjectSession, index: i64) -> Option<TrackId> {
+    session.track_id(usize::try_from(index).ok()?)
+}
+
+fn target_name<'a>(
+    session: &ProjectSession,
+    strips: &'a [Strip<'_>],
+    index: i64,
+) -> Option<&'a str> {
+    let destination = track_for_index(session, index)?;
+    strips
+        .iter()
+        .find(|target| target.id == destination)
+        .map(|target| target.name.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn move_send_preserves_gain_and_tap_in_one_undo() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"] = json!([
+            {"type":0, "name":"Source", "sends":[0.75,0,0,0], "sendPre":[true,false,false,false]},
+            {"type":2, "name":"Room", "returnIndex":0},
+            {"type":2, "name":"Echo", "returnIndex":1}
+        ]);
+        let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(session.stamp(), &move_send(track, 0, 1, 0.75, true))
+            .unwrap();
+        let changed = &session.document().manifest()["tracks"][0];
+        assert_eq!(changed["sends"], json!([0.0, 0.75, 0, 0]));
+        assert_eq!(changed["sendPre"], json!([false, true, false, false]));
+        session.undo(session.stamp()).unwrap();
+        let restored = &session.document().manifest()["tracks"][0];
+        assert_eq!(restored["sends"], json!([0.75, 0, 0, 0]));
+        assert_eq!(restored["sendPre"], json!([true, false, false, false]));
+    }
+}

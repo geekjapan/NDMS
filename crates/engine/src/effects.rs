@@ -4,22 +4,90 @@
 
 use std::{fs::File, io::Read};
 
-use ndms_effects::{Effect, EffectError, ProcessContext, Sidechain};
+use ndms_effects::{Effect, EffectError, PrepareSpec, ProcessContext, Processor, Sidechain};
 use ndms_mixer::{EffectId, NodeId, Parameter, ParameterBlock, Sidechain as MixerSidechain};
 use ndms_project::ProjectDocument;
+use ndms_racks::{AudioRack, RackKind};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
-use crate::{Frame, RenderError};
+use crate::{Frame, HostedInserts, RenderError, rack};
+#[cfg(unix)]
+use crate::{HostedTelemetry, hosted::HostedProcessor};
 
 const AUTOMATION_GRID: u64 = 64;
 const BEAT_TOLERANCE: f64 = 1e-10;
 const SAMPLE_TOLERANCE: f64 = 1e-7;
 const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
+enum Insert {
+    Leaf(Effect),
+    Rack(Box<AudioRack>),
+    #[cfg(unix)]
+    Hosted(Box<HostedProcessor>),
+}
+
+impl Insert {
+    fn latency_frames(&self) -> usize {
+        match self {
+            Self::Leaf(leaf) => leaf.latency_frames(),
+            Self::Rack(rack) => rack.latency_frames(),
+            #[cfg(unix)]
+            Self::Hosted(hosted) => hosted.latency_frames(),
+        }
+    }
+
+    fn tail_frames(&self) -> u64 {
+        match self {
+            Self::Leaf(leaf) => leaf.tail_frames(),
+            #[cfg(unix)]
+            Self::Hosted(_) => 0,
+            Self::Rack(rack) => rack
+                .tail_frames()
+                .saturating_sub(rack.latency_frames() as u64),
+        }
+    }
+
+    fn supports_parameter(&self, index: u32) -> bool {
+        match self {
+            Self::Leaf(leaf) => leaf.supports_parameter(index),
+            Self::Rack(rack) => rack.supports_parameter(index),
+            #[cfg(unix)]
+            Self::Hosted(_) => false,
+        }
+    }
+
+    fn set_parameter(&mut self, index: u32, value: f32) {
+        match self {
+            Self::Leaf(leaf) => leaf.set_parameter(index, value),
+            Self::Rack(rack) => rack.set_parameter(index, value),
+            #[cfg(unix)]
+            Self::Hosted(_) => unreachable!("validated hosted automation"),
+        }
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        match self {
+            Self::Leaf(leaf) => leaf.process(frames, context),
+            Self::Rack(rack) => rack.process(frames, context),
+            #[cfg(unix)]
+            Self::Hosted(hosted) => hosted.process(frames),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Leaf(leaf) => leaf.reset(),
+            Self::Rack(rack) => rack.reset(),
+            #[cfg(unix)]
+            Self::Hosted(hosted) => hosted.reset(),
+        }
+    }
+}
+
 pub(crate) struct Effects {
-    tracks: Vec<Vec<Option<Effect>>>,
-    master: Vec<Option<Effect>>,
+    tracks: Vec<Vec<Option<Insert>>>,
+    master: Vec<Option<Insert>>,
     clock: EffectClock,
     tail: u64,
 }
@@ -30,6 +98,7 @@ impl Effects {
         tempo: &TempoMap,
         sample_rate: u32,
         max_block: usize,
+        mut hosted: HostedInserts,
     ) -> Result<Self, RenderError> {
         let manifest = doc.manifest();
         let tracks = array(manifest, "tracks")?
@@ -41,14 +110,36 @@ impl Effects {
                     || format!("Track {}", index + 1),
                     |name| format!("Track {} ({name})", index + 1),
                 );
-                prepare_strip(doc, track, &location, sample_rate, max_block)
+                prepare_strip(
+                    doc,
+                    track,
+                    NodeId::Track(index),
+                    &location,
+                    sample_rate,
+                    max_block,
+                    &mut hosted,
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let master = prepare_strip(doc, &manifest["master"], "Master", sample_rate, max_block)?;
+        let master = prepare_strip(
+            doc,
+            &manifest["master"],
+            NodeId::Master,
+            "Master",
+            sample_rate,
+            max_block,
+            &mut hosted,
+        )?;
+        #[cfg(unix)]
+        if !hosted.is_empty() {
+            return Err(RenderError::InvalidSetting(
+                "unused hosted insert endpoints".into(),
+            ));
+        }
         let processors = tracks.iter().flatten().chain(&master).flatten();
         let active = processors.clone().next().is_some();
         let tail = processors
-            .map(Effect::tail_frames)
+            .map(Insert::tail_frames)
             .try_fold(0_u64, |total, tail| {
                 total.checked_add(tail).ok_or_else(|| {
                     RenderError::InvalidSetting("effect tails exceed the timeline".into())
@@ -69,7 +160,7 @@ impl Effects {
             NodeId::Track(index) => &self.tracks[index],
             NodeId::Master => &self.master,
         };
-        strip[slot].as_ref().map_or(0, Effect::latency_frames)
+        strip[slot].as_ref().map_or(0, Insert::latency_frames)
     }
 
     pub(crate) fn tail_frames(&self) -> u64 {
@@ -82,6 +173,52 @@ impl Effects {
             .flatten()
             .chain(&self.master)
             .all(Option::is_none)
+    }
+
+    #[cfg(unix)]
+    fn hosted_inserts(&self) -> impl Iterator<Item = &HostedProcessor> {
+        self.tracks
+            .iter()
+            .flatten()
+            .chain(&self.master)
+            .flatten()
+            .filter_map(|insert| {
+                if let Insert::Hosted(hosted) = insert {
+                    Some(hosted.as_ref())
+                } else {
+                    None
+                }
+            })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn hosted_telemetry(&self) -> HostedTelemetry {
+        let mut total = HostedTelemetry::default();
+        for insert in self.hosted_inserts() {
+            total.merge(insert.telemetry());
+        }
+        total
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn has_realtime_hosted(&self) -> bool {
+        self.hosted_inserts().any(HostedProcessor::is_realtime)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn take_hosted_error(&mut self) -> Option<ndms_plugins::PluginError> {
+        self.tracks
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.master)
+            .flatten()
+            .find_map(|insert| {
+                if let Insert::Hosted(hosted) = insert {
+                    hosted.take_error()
+                } else {
+                    None
+                }
+            })
     }
 
     pub(crate) fn reset(&mut self) {
@@ -238,16 +375,29 @@ impl EffectClock {
 fn prepare_strip(
     doc: &ProjectDocument,
     owner: &Value,
+    node: NodeId,
     location: &str,
     sample_rate: u32,
     max_block: usize,
-) -> Result<Vec<Option<Effect>>, RenderError> {
+    hosted: &mut HostedInserts,
+) -> Result<Vec<Option<Insert>>, RenderError> {
     let processors = array(owner, "devices")?
         .iter()
         .enumerate()
         .map(|(slot, device)| {
             let location = format!("{location}, insert {}", slot + 1);
-            prepare_insert(doc, device, &location, sample_rate, max_block)
+            prepare_insert(
+                doc,
+                device,
+                EffectId {
+                    node,
+                    slot: Some(slot),
+                },
+                &location,
+                sample_rate,
+                max_block,
+                hosted,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     validate_automation(owner, &processors, location)?;
@@ -257,10 +407,12 @@ fn prepare_strip(
 fn prepare_insert(
     doc: &ProjectDocument,
     device: &Value,
+    _id: EffectId,
     location: &str,
     sample_rate: u32,
     max_block: usize,
-) -> Result<Option<Effect>, RenderError> {
+    _hosted: &mut HostedInserts,
+) -> Result<Option<Insert>, RenderError> {
     if !device.is_object() {
         return Err(invalid(location, "device must be an object"));
     }
@@ -271,11 +423,28 @@ fn prepare_insert(
     }
     let kind = integer(device, "builtinKind", 0, location)?;
     if kind < 0 {
+        #[cfg(unix)]
+        if let Some(hosted) = _hosted.take(_id) {
+            return Ok(Some(Insert::Hosted(Box::new(hosted))));
+        }
         let name = device["pluginId"].as_str().unwrap_or("unknown");
         return Err(unsupported(location, format!("hosted effect {name}")));
     }
     let kind =
         u32::try_from(kind).map_err(|_| unsupported(location, format!("effect kind {kind}")))?;
+    if kind == 5 {
+        if integer(device, "sidechainSource", -1, location)? >= 0 {
+            return Err(unsupported(location, "effect rack host sidechain"));
+        }
+        let state = rack::load(doc, device, RackKind::Audio, location)?;
+        let spec = PrepareSpec {
+            sample_rate,
+            max_block,
+        };
+        let rack =
+            AudioRack::prepare(&state, spec).map_err(|source| rack::error(location, source))?;
+        return Ok(Some(Insert::Rack(Box::new(rack))));
+    }
     let id = ndms_effects::builtin_id(kind);
     if !ndms_effects::builtin_is_supported(kind) {
         return Err(unsupported(
@@ -305,7 +474,7 @@ fn prepare_insert(
         }
     };
     Effect::prepare_with_state(device, bytes.as_deref(), sample_rate, max_block)
-        .map(Some)
+        .map(|effect| Some(Insert::Leaf(effect)))
         .map_err(|error| effect_error(location, error))
 }
 
@@ -328,7 +497,7 @@ fn read_state(doc: &ProjectDocument, state: &str, location: &str) -> Result<Vec<
 
 fn validate_automation(
     owner: &Value,
-    processors: &[Option<Effect>],
+    processors: &[Option<Insert>],
     location: &str,
 ) -> Result<(), RenderError> {
     for lane in array(owner, "automation")? {

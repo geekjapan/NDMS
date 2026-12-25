@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod act;
+mod manual;
+mod model;
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub use act::{ActProposal, Decision, Mode, propose_act};
+pub use manual::{ManualHit, search_manual};
+pub use model::LocalModel;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AssistantError {
+    #[error("assistant request cancelled")]
+    Cancelled,
+    #[error("assistant request exceeds its limit: {0}")]
+    Limit(&'static str),
+    #[error("assistant request is empty")]
+    Empty,
+    #[error("Ask mode allows manual search only")]
+    ReadOnly,
+    #[error("operation is outside the assistant editing scope")]
+    DisallowedEdit,
+    #[error("local model requires a numeric loopback socket and a valid model name")]
+    InvalidModel,
+    #[error("local model unavailable")]
+    ModelUnavailable,
+    #[error("invalid response from local model")]
+    InvalidModelResponse,
+    #[error("the project rejected the proposed edit")]
+    ProjectValidation,
+    #[error(transparent)]
+    Session(ndms_session::SessionError),
+}
+
+impl From<ndms_session::SessionError> for AssistantError {
+    fn from(error: ndms_session::SessionError) -> Self {
+        match error {
+            ndms_session::SessionError::Project(_) => Self::ProjectValidation,
+            error => Self::Session(error),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn check(&self) -> Result<(), AssistantError> {
+        if self.is_cancelled() {
+            Err(AssistantError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}

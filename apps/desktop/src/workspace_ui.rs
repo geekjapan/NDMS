@@ -4,11 +4,14 @@ use eframe::egui::{
     self, Align, Button, Context, Key, Layout, Rect, RichText, Sense, Stroke, Ui, ViewportBuilder,
     ViewportClass, ViewportId, pos2, vec2,
 };
+use ndms_export::ExportFormat;
 use ndms_session::Command;
 
 use crate::song::ClipContent;
 use crate::theme::*;
-use crate::{Action, Desktop, Inspector, Modal, Transition, Workspace, files, mixer};
+use crate::{
+    Action, Desktop, ExportDraft, Inspector, Modal, Transition, View, Workspace, files, mixer,
+};
 
 impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -16,13 +19,25 @@ impl Desktop {
         self.footer(ctx, actions);
         if self.workspace.is_some() {
             self.transport(ctx, actions);
-            if self.show_mixer && !self.detached {
+            if self.editor_visible {
+                self.clip_dock(ctx, actions);
+            } else if self.show_mixer && !self.detached {
                 self.mixer_dock(ctx, actions);
+            }
+            if self.browser_visible {
+                self.browser_panel(ctx);
             }
             if self.show_inspector {
                 self.inspect(ctx, actions);
             }
             self.timeline(ctx, actions);
+            if self.view != View::Session
+                && let Some(workspace) = &self.workspace
+                && let Some(action) = self.studio.release_hidden_session(&workspace.session)
+            {
+                actions.push(Action::Studio(action));
+            }
+            self.floating_clip_editor(ctx, actions);
             if self.show_mixer && self.detached {
                 self.mixer_window(ctx, actions);
             }
@@ -36,6 +51,12 @@ impl Desktop {
         {
             actions.push(Action::Connect(settings));
         }
+        if self.modal.is_none() {
+            self.mcp_window(ctx, actions);
+            #[cfg(target_os = "macos")]
+            self.scripts_window(ctx, actions);
+            self.connections_windows(ctx, actions);
+        }
         self.dialog(ctx, actions);
     }
 
@@ -45,6 +66,7 @@ impl Desktop {
             .frame(panel(PANEL, 16, 0))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    let compact_title = ui.available_width() < 1000.0;
                     mark(ui, 29.0);
                     ui.label(strong("NDMS", 17.0));
                     ui.add_space(6.0);
@@ -78,6 +100,14 @@ impl Desktop {
                         }
                         menu(
                             ui,
+                            "Import audio…",
+                            "",
+                            self.workspace.is_some(),
+                            Action::ImportAudio,
+                            actions,
+                        );
+                        menu(
+                            ui,
                             "Save as…",
                             "⌘S",
                             self.workspace.is_some(),
@@ -103,7 +133,7 @@ impl Desktop {
                         ui.separator();
                         menu(
                             ui,
-                            "Export WAV…",
+                            "Export audio…",
                             "⌘E",
                             self.export_ready(),
                             Action::Export,
@@ -125,6 +155,36 @@ impl Desktop {
                             Action::Transition(Transition::Quit),
                             actions,
                         );
+                    });
+                    ui.menu_button("Tools", |ui| {
+                        ui.add_enabled_ui(self.workspace.is_some(), |ui| {
+                            ui.checkbox(&mut self.browser_visible, "Sample browser")
+                        });
+                        #[cfg(target_os = "macos")]
+                        menu(
+                            ui,
+                            "Scripts…",
+                            "",
+                            self.workspace.is_some(),
+                            Action::OpenScripts,
+                            actions,
+                        );
+                        let label = if self.mcp.server.is_some() {
+                            "Local MCP · Running"
+                        } else {
+                            "Local MCP…"
+                        };
+                        menu(ui, label, "", true, Action::OpenMcp, actions);
+                        if self.mcp.server.is_some() {
+                            menu(ui, "Stop local MCP", "", true, Action::StopMcp, actions);
+                        }
+                        let label = if self.remote.running() {
+                            "Remote Control · Running"
+                        } else {
+                            "Remote Control…"
+                        };
+                        menu(ui, label, "", true, Action::OpenRemote, actions);
+                        menu(ui, "Assistant…", "", true, Action::OpenAssistant, actions);
                     });
                     if let Some(workspace) = &self.workspace {
                         ui.menu_button("Edit", |ui| {
@@ -158,7 +218,7 @@ impl Desktop {
                         ui.separator();
                         ui.add_space(7.0);
                         ui.add_sized(
-                            [180.0, 27.0],
+                            [if compact_title { 116.0 } else { 180.0 }, 27.0],
                             egui::Label::new(strong(workspace.title(), 17.0))
                                 .truncate()
                                 .halign(Align::Min),
@@ -172,6 +232,10 @@ impl Desktop {
                             ui.label(RichText::new("Unsaved").size(11.0).color(AMBER));
                         }
                     }
+                    if let Some(workspace) = &self.workspace {
+                        self.recording
+                            .show(ui, Some(workspace), self.playback.playing, actions);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(quiet_button("Devices"))
@@ -181,8 +245,20 @@ impl Desktop {
                             actions.push(Action::DeviceWindow);
                         }
                         if self.workspace.is_some() {
-                            if ui
-                                .add_enabled(self.export_ready(), quiet_button("Export WAV…"))
+                            if let Some(export) = &self.export {
+                                let label = if export.cancelling() {
+                                    "Cancelling…"
+                                } else {
+                                    "Cancel export"
+                                };
+                                if ui
+                                    .add_enabled(!export.cancelling(), quiet_button(label))
+                                    .clicked()
+                                {
+                                    actions.push(Action::CancelExport);
+                                }
+                            } else if ui
+                                .add_enabled(self.export_ready(), quiet_button("Export audio…"))
                                 .on_disabled_hover_text(self.render_block_reason())
                                 .clicked()
                             {
@@ -211,6 +287,7 @@ impl Desktop {
     }
 
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let play_ready = self.play_ready();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -253,10 +330,9 @@ impl Desktop {
                         quiet_button(play)
                     };
                     if ui
-                        .add_enabled_ui(
-                            (workspace.playable() && !self.playback.preparing) || playing,
-                            |ui| ui.add_sized([64.0, 34.0], button),
-                        )
+                        .add_enabled_ui((play_ready && !self.playback.preparing) || playing, |ui| {
+                            ui.add_sized([64.0, 34.0], button)
+                        })
                         .inner
                         .on_hover_text("Playback  ·  Space")
                         .on_disabled_hover_text("Play needs a supported audio arrangement")
@@ -354,11 +430,56 @@ impl Desktop {
         egui::CentralPanel::default()
             .frame(panel(CANVAS, 0, 0))
             .show(ctx, |ui| {
+                panel(BASE, 11, 3).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.view, View::Arrangement, "Arrangement");
+                        ui.selectable_value(&mut self.view, View::Session, "Session");
+                        ui.selectable_value(&mut self.view, View::Modular, "Modular");
+                    });
+                });
+                if self.view != View::Arrangement {
+                    let input = if self.view == View::Session {
+                        let runtime = self
+                            .playback
+                            .studio_runtime(&workspace.session, self.recording.session_capture());
+                        self.studio.show_session(ui, &workspace.session, &runtime)
+                    } else {
+                        self.studio.show_modular(
+                            ui,
+                            &workspace.session,
+                            workspace.selected_track(),
+                            None,
+                        )
+                    };
+                    if let Some(track) = input.select_track {
+                        actions.push(Action::SelectTrack(track));
+                    }
+                    if !input.commands.is_empty() {
+                        actions.push(Action::Commands(input.commands));
+                    }
+                    if let Some(action) = input.playback {
+                        actions.push(Action::Studio(action));
+                    }
+                    if input.open_session_recording {
+                        actions.push(Action::Recording(
+                            crate::record::RecordingAction::ShowSession,
+                        ));
+                    }
+                    return;
+                }
+                let compact = ui.available_width() < 580.0;
                 panel(PANEL, 13, 8).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(strong("Arrangement", 16.0));
+                        ui.label(strong("Tracks", 15.0));
                         ui.add_space(8.0);
-                        if ui.add(quiet_button("Add audio track")).clicked() {
+                        if ui
+                            .add(quiet_button(if compact {
+                                "Add track"
+                            } else {
+                                "Add audio track"
+                            }))
+                            .clicked()
+                        {
                             actions.push(Action::AddTrack);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -399,6 +520,7 @@ impl Desktop {
                 let timeline_bounds = ui.available_rect_before_wrap();
                 let input = workspace.arrangement.show(
                     ui,
+                    &workspace.session,
                     &workspace.song,
                     &workspace.assets,
                     self.playback.beat,
@@ -409,6 +531,14 @@ impl Desktop {
                 }
                 if !input.commands.is_empty() {
                     actions.push(Action::Commands(input.commands));
+                }
+                if let Some((path, track, beat)) = input.audio_drop {
+                    actions.push(Action::ImportAt {
+                        path,
+                        stamp: workspace.session.stamp(),
+                        track,
+                        beat,
+                    });
                 }
                 if workspace.song.tracks.is_empty() {
                     let rect = Rect::from_min_max(
@@ -424,6 +554,93 @@ impl Desktop {
                     });
                 }
             });
+    }
+
+    fn browser_panel(&mut self, ctx: &Context) {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .expect("sample browser requires a project");
+        egui::SidePanel::left("sample-browser")
+            .exact_width(232.0)
+            .resizable(false)
+            .frame(panel(PANEL, 10, 7))
+            .show(ctx, |ui| {
+                self.browser.show(
+                    ui,
+                    &workspace.session,
+                    workspace.selected_track(),
+                    self.playback.beat,
+                );
+            });
+    }
+
+    fn clip_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let workspace = self
+            .workspace
+            .as_mut()
+            .expect("clip editor requires a project");
+        let height = (ctx.content_rect().height() * 0.34).clamp(178.0, 310.0);
+        egui::TopBottomPanel::bottom("clip-editor-dock")
+            .exact_height(height)
+            .frame(panel(BASE, 13, 5))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(strong("Clip editor", 16.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Close dock").clicked() {
+                            self.editor_visible = false;
+                        }
+                    });
+                });
+                let commands = workspace.editor.show(
+                    ui,
+                    &workspace.session,
+                    &workspace.song,
+                    &workspace.assets,
+                    workspace.arrangement.selection,
+                    self.playback.beat,
+                );
+                if !commands.is_empty() {
+                    actions.push(Action::Commands(commands));
+                }
+            });
+    }
+
+    fn floating_clip_editor(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let workspace = self
+            .workspace
+            .as_mut()
+            .expect("clip editor requires a project");
+        let commands = workspace.editor.detached(
+            ctx,
+            &workspace.session,
+            &workspace.song,
+            &workspace.assets,
+            workspace.arrangement.selection,
+            self.playback.beat,
+        );
+        if !commands.is_empty() {
+            actions.push(Action::Commands(commands));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn scripts_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        if self.scripts_visible {
+            egui::Window::new("Scripts")
+                .open(&mut self.scripts_visible)
+                .default_size([660.0, 466.0])
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    if let Some(action) = self.scripts.show(ui, &workspace.session) {
+                        actions.push(Action::Script(action));
+                    }
+                });
+        }
     }
 
     fn mixer_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -457,6 +674,7 @@ impl Desktop {
                 let result = mixer::show(
                     ui,
                     &workspace.song,
+                    &workspace.session,
                     selected,
                     self.playback.peak,
                     self.playback.playing,
@@ -489,6 +707,7 @@ impl Desktop {
                 mixer::show(
                     ui,
                     &workspace.song,
+                    &workspace.session,
                     selected,
                     self.playback.peak,
                     self.playback.playing,
@@ -535,9 +754,10 @@ impl Desktop {
                 ui.painter()
                     .vline(rect.left() - 0.5, rect.y_range(), Stroke::new(1.0, LINE));
                 ui.label(strong("Inspector", 16.0));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.inspector, Inspector::Selection, "Selection");
                     ui.selectable_value(&mut self.inspector, Inspector::Project, "Project");
+                    ui.selectable_value(&mut self.inspector, Inspector::Devices, "Devices");
                     let issues = workspace.issue_count();
                     let label = if issues == 0 {
                         "Issues".into()
@@ -547,6 +767,19 @@ impl Desktop {
                     ui.selectable_value(&mut self.inspector, Inspector::Issues, label);
                 });
                 ui.separator();
+                if self.inspector == Inspector::Devices {
+                    let mut commands = Vec::new();
+                    self.device_editor.show(
+                        ui,
+                        &workspace.session,
+                        workspace.selected_track(),
+                        &mut commands,
+                    );
+                    if !commands.is_empty() {
+                        actions.push(Action::Commands(commands));
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("inspector-scroll")
                     .show(ui, |ui| {
@@ -586,7 +819,12 @@ impl Desktop {
                                     }
                                 }
                             }
-                            Inspector::Issues => inspect_issues(ui, workspace),
+                            Inspector::Devices => {}
+                            Inspector::Issues => inspect_issues(
+                                ui,
+                                workspace,
+                                self.playback.hosted_graph_ready(&workspace.session),
+                            ),
                         }
                     });
             });
@@ -606,32 +844,44 @@ impl Desktop {
                             .x
                     }) + 25.0;
                     let width = (ui.available_width() - right - 55.0).max(40.0);
-                    let unsupported = self
-                        .workspace
-                        .as_ref()
-                        .is_some_and(|ws| matches!(ws.assets.validation, Some(Err(_))));
+                    let unsupported = self.workspace.as_ref().is_some_and(|ws| {
+                        matches!(ws.assets.validation, Some(Err(_)))
+                            && !self.playback.hosted_graph_ready(&ws.session)
+                            && !self
+                                .playback
+                                .hosted_plan(&ws.session)
+                                .is_ok_and(|plan| plan.is_active())
+                    });
                     let (status, color) = if let Some(n) = &self.notice
                         && n.error
                     {
                         (n.message.clone(), DANGER)
-                    } else if unsupported {
-                        ("Playback unavailable for this project".into(), WARNING)
-                    } else if let Some(n) = &self.notice {
-                        (n.message.clone(), INK)
                     } else if let Some(error) = &self.playback.error {
                         (error.clone(), DANGER)
+                    } else if unsupported {
+                        ("Playback unavailable for this project".into(), WARNING)
+                    } else if self.playback.preparing {
+                        ("Preparing the audio graph…".into(), MUTED)
+                    } else if self.playback.playing
+                        && self.workspace.as_ref().is_some_and(|workspace| {
+                            self.playback.hosted_graph_ready(&workspace.session)
+                        })
+                    {
+                        ("Playing with approved Audio Units".into(), GREEN)
+                    } else if let Some(n) = &self.notice {
+                        (n.message.clone(), INK)
                     } else if let Some(ws) = &self.workspace {
                         match &ws.assets.validation {
                             None => ("Checking project media…".into(), MUTED),
                             Some(Err(_)) => {
                                 ("Playback unavailable for this project".into(), WARNING)
                             }
-                            Some(Ok(())) if self.playback.preparing => {
+                            Some(Ok(_)) if self.playback.preparing => {
                                 ("Updating playback…".into(), MUTED)
                             }
-                            Some(Ok(())) if self.dirty() => ("Unsaved changes".into(), AMBER),
-                            Some(Ok(())) if self.playback.playing => ("Playing".into(), GREEN),
-                            Some(Ok(())) => ("Ready".into(), MUTED),
+                            Some(Ok(_)) if self.dirty() => ("Unsaved changes".into(), AMBER),
+                            Some(Ok(_)) if self.playback.playing => ("Playing".into(), GREEN),
+                            Some(Ok(_)) => ("Ready".into(), MUTED),
                         }
                     } else {
                         ("No project open".into(), MUTED)
@@ -751,11 +1001,168 @@ impl Desktop {
             });
     }
 
+    fn connections_windows(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        if self.remote_visible {
+            egui::Window::new("Remote Control")
+                .open(&mut self.remote_visible)
+                .default_size([530.0, 360.0])
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    if let Some(action) = self.remote.show(ui, session) {
+                        actions.push(Action::Remote(action));
+                    }
+                });
+        }
+        if self.assistant_visible {
+            egui::Window::new("Assistant")
+                .open(&mut self.assistant_visible)
+                .default_size([590.0, 460.0])
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    if let Some(action) =
+                        self.assistant.show(ui, session, self.recording.capturing())
+                    {
+                        actions.push(Action::Assistant(action));
+                    }
+                });
+        }
+    }
+
+    fn mcp_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let mut visible = self.mcp.visible;
+        if !visible {
+            return;
+        }
+        egui::Window::new("Local MCP")
+            .open(&mut visible)
+            .default_width(416.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let server = self.mcp.server.as_ref();
+                ui.label(strong(
+                    if server.is_some() {
+                        "Server running"
+                    } else {
+                        "Server stopped"
+                    },
+                    19.0,
+                ));
+                ui.label(secondary(
+                    "Local clients can read and edit the open project while the server is on.",
+                ));
+                ui.add_space(8.0);
+                if let Some(server) = server {
+                    let endpoint = format!("http://{}/mcp", server.local_addr());
+                    property(ui, "Toolsets", &self.mcp.toolsets);
+                    ui.horizontal(|ui| {
+                        ui.label(digits(&endpoint, 12.0))
+                            .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
+                        if ui.add(quiet_button("Copy endpoint")).clicked() {
+                            ctx.copy_text(endpoint);
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if ui.add(quiet_button("Stop local server")).clicked() {
+                        actions.push(Action::StopMcp);
+                    }
+                } else {
+                    egui::Grid::new("mcp-settings-rows")
+                        .num_columns(2)
+                        .spacing([15.0, 8.0])
+                        .show(ui, |ui| {
+                            let label = ui.label(secondary("Port"));
+                            ui.add(egui::DragValue::new(&mut self.mcp.port))
+                                .labelled_by(label.id)
+                                .on_hover_text("Leave at 0 to choose an available port.");
+                            ui.end_row();
+                            let label = ui.label(secondary("Toolsets"));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.mcp.toolsets)
+                                        .desired_width(145.0),
+                                )
+                                .labelled_by(label.id)
+                                .on_hover_text("Enter a comma-separated list of toolsets.");
+                                if ui.small_button("core").clicked() {
+                                    self.mcp.toolsets = "core".into();
+                                }
+                                if ui.small_button("all").clicked() {
+                                    self.mcp.toolsets = "all".into();
+                                }
+                            });
+                            ui.end_row();
+                        });
+                    if let Some(error) = &self.mcp.error {
+                        ui.label(RichText::new(error).color(DANGER));
+                    }
+                    if ui
+                        .add_enabled(
+                            self.workspace.is_some(),
+                            primary_button("Start local server"),
+                        )
+                        .on_disabled_hover_text("Open or create a project first.")
+                        .clicked()
+                    {
+                        actions.push(Action::StartMcp);
+                    }
+                }
+            });
+        self.mcp.visible = visible;
+    }
+
     fn dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let Some(modal) = self.modal.take() else {
             return;
         };
         match modal {
+            Modal::Export(mut draft) => {
+                let result = egui::Modal::new("export-audio".into())
+                    .show(ctx, |ui| export_form(ui, &mut draft));
+                match result.inner {
+                    Some(true) => match self.begin_export(&draft, ctx) {
+                        Ok(true) => {}
+                        Ok(false) => self.modal = Some(Modal::Export(draft)),
+                        Err(error) => {
+                            self.error("Could not start export", error);
+                            self.modal = Some(Modal::Export(draft));
+                        }
+                    },
+                    Some(false) => {}
+                    None if result.should_close() => {}
+                    None => self.modal = Some(Modal::Export(draft)),
+                }
+            }
+            Modal::ExportBeforeTransition(transition) => {
+                if self.export.is_none() {
+                    self.request_transition(transition, ctx);
+                    return;
+                }
+                let result = egui::Modal::new("export-before-transition".into()).show(ctx, |ui| {
+                    ui.set_width(415.0);
+                    ui.label(strong("Audio export is in progress", 21.0));
+                    ui.label(secondary("Cancel the export before leaving this project."));
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet_button("Keep exporting")).clicked() {
+                            Some(false)
+                        } else if ui
+                            .add(primary_button("Cancel export and continue"))
+                            .clicked()
+                        {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(true) => self.cancel_export(Some(transition)),
+                    Some(false) => {}
+                    None if result.should_close() => {}
+                    None => self.modal = Some(Modal::ExportBeforeTransition(transition)),
+                }
+            }
             Modal::Changes(transition) => {
                 enum Decision {
                     Save,
@@ -970,7 +1377,15 @@ impl Desktop {
     }
 
     pub(super) fn export_ready(&self) -> bool {
-        self.export.is_none() && self.workspace.as_ref().is_some_and(Workspace::playable)
+        self.export.is_none()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                workspace.playable()
+                    || workspace.end_beat() > 0.0
+                        && self
+                            .playback
+                            .hosted_plan(&workspace.session)
+                            .is_ok_and(|plan| plan.is_active())
+            })
     }
 
     fn render_block_reason(&self) -> &'static str {
@@ -980,6 +1395,142 @@ impl Desktop {
             "Export needs a supported audio arrangement"
         }
     }
+}
+
+fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
+    let formats = [
+        (ExportFormat::WavF32, "WAV 32-bit float"),
+        (ExportFormat::Wav24, "WAV 24-bit PCM"),
+        (ExportFormat::Wav16, "WAV 16-bit PCM"),
+        (ExportFormat::Flac24, "FLAC 24-bit"),
+        (ExportFormat::Flac16, "FLAC 16-bit"),
+        (ExportFormat::Mp3, "MP3"),
+    ];
+    ui.set_width(438.0);
+    ui.label(strong("Export audio", 21.0));
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut draft.mode, files::ExportMode::Mix, "Stereo mix");
+        ui.selectable_value(&mut draft.mode, files::ExportMode::Stems, "Track stems");
+    });
+    ui.separator();
+    let options = &mut draft.options;
+    let format = formats
+        .iter()
+        .find(|(format, _)| *format == options.format)
+        .map_or("WAV 32-bit float", |(_, label)| *label);
+    egui::Grid::new("export-settings")
+        .num_columns(2)
+        .spacing([16.0, 9.0])
+        .show(ui, |ui| {
+            ui.label(secondary("Format"));
+            egui::ComboBox::from_id_salt("export-format")
+                .selected_text(format)
+                .width(208.0)
+                .show_ui(ui, |ui| {
+                    for (value, label) in formats {
+                        ui.selectable_value(&mut options.format, value, label);
+                    }
+                });
+            ui.end_row();
+            let mp3 = options.format == ExportFormat::Mp3;
+            let rates: &[u32] = if mp3 {
+                &[44_100, 48_000]
+            } else {
+                &[44_100, 48_000, 88_200, 96_000]
+            };
+            if !rates.contains(&options.sample_rate) {
+                options.sample_rate = 48_000;
+            }
+            ui.label(secondary("Sample rate"));
+            egui::ComboBox::from_id_salt("export-rate")
+                .selected_text(format!("{} Hz", options.sample_rate))
+                .width(124.0)
+                .show_ui(ui, |ui| {
+                    for &rate in rates {
+                        ui.selectable_value(&mut options.sample_rate, rate, format!("{rate} Hz"));
+                    }
+                });
+            ui.end_row();
+            if mp3 {
+                ui.label(secondary("Bitrate"));
+                egui::ComboBox::from_id_salt("export-bitrate")
+                    .selected_text(format!("{} kbps", options.mp3_bitrate_kbps))
+                    .width(124.0)
+                    .show_ui(ui, |ui| {
+                        for rate in [128, 192, 256, 320] {
+                            ui.selectable_value(
+                                &mut options.mp3_bitrate_kbps,
+                                rate,
+                                format!("{rate} kbps"),
+                            );
+                        }
+                    });
+                ui.end_row();
+            }
+            if draft.mode == files::ExportMode::Stems {
+                let label = ui.label(secondary("New folder name"));
+                ui.add(egui::TextEdit::singleline(&mut draft.stems_folder).desired_width(208.0))
+                    .labelled_by(label.id);
+                ui.end_row();
+            }
+            ui.label(secondary("Range"));
+            let mut limited = draft.beats.is_some();
+            if ui.checkbox(&mut limited, "Use a beat range").changed() {
+                draft.beats = limited.then_some((1.0, draft.end_beat));
+            }
+            ui.end_row();
+            if let Some((start, end)) = &mut draft.beats {
+                let label = ui.label(secondary("Start beat"));
+                ui.add(
+                    egui::DragValue::new(start)
+                        .speed(0.05)
+                        .range(1.0..=1.0e9)
+                        .max_decimals(4),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+                let label = ui.label(secondary("End beat"));
+                ui.add(
+                    egui::DragValue::new(end)
+                        .speed(0.05)
+                        .range(1.0..=1.0e9)
+                        .max_decimals(4),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+            }
+        });
+    ui.separator();
+    ui.checkbox(&mut options.normalize, "Normalize to −1 dBTP");
+    ui.checkbox(&mut options.one_bar_tail, "Add a one-bar tail");
+    if matches!(options.format, ExportFormat::Wav16 | ExportFormat::Flac16) {
+        ui.checkbox(&mut options.dither, "Apply TPDF dither");
+    } else {
+        options.dither = false;
+    }
+    let valid_range = draft
+        .beats
+        .is_none_or(|(start, end)| start.is_finite() && end.is_finite() && end > start);
+    let valid_name =
+        draft.mode == files::ExportMode::Mix || files::valid_folder_name(&draft.stems_folder);
+    ui.add_space(7.0);
+    ui.horizontal(|ui| {
+        if ui.add(quiet_button("Cancel")).clicked() {
+            Some(false)
+        } else if ui
+            .add_enabled(
+                valid_range && valid_name,
+                primary_button("Choose destination…"),
+            )
+            .on_disabled_hover_text("Enter a valid range and folder name.")
+            .clicked()
+        {
+            Some(true)
+        } else {
+            None
+        }
+    })
+    .inner
 }
 
 fn take_mixer(input: mixer::MixerInput, actions: &mut Vec<Action>) {
@@ -1001,6 +1552,9 @@ fn inspect_selection(ui: &mut Ui, workspace: &Workspace, actions: &mut Vec<Actio
     };
     let tone = track_color(track.color);
     if let Some(clip) = selection.clip.and_then(|index| track.clips.get(index)) {
+        if ui.add(quiet_button("Open clip editor")).clicked() {
+            actions.push(Action::OpenClipEditor);
+        }
         ui.label(secondary("Clip"));
         ui.label(strong(&clip.title, 18.0).color(tone));
         property(ui, "Track", &track.title);
@@ -1048,8 +1602,11 @@ fn inspect_selection(ui: &mut Ui, workspace: &Workspace, actions: &mut Vec<Actio
     property(ui, "Pan", &format!("{:.2}", track.pan));
 }
 
-fn inspect_issues(ui: &mut Ui, workspace: &Workspace) {
+fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool) {
     match &workspace.assets.validation {
+        Some(Err(_)) if hosted_ready => {
+            ui.label(secondary("Approved Audio Unit processing is active."));
+        }
         Some(Err(error)) => {
             ui.label(strong("Playback unavailable", 15.0).color(WARNING));
             ui.label(secondary(error));
@@ -1058,10 +1615,10 @@ fn inspect_issues(ui: &mut Ui, workspace: &Workspace) {
         None => {
             ui.label(secondary("Checking media and playback compatibility…"));
         }
-        Some(Ok(())) if workspace.issue_count() == 0 => {
+        Some(Ok(_)) if workspace.issue_count() == 0 => {
             ui.label(secondary("No problems found in this project."));
         }
-        Some(Ok(())) => {}
+        Some(Ok(_)) => {}
     }
     for warning in &workspace.song.warnings {
         ui.label(RichText::new(warning).size(12.0).color(WARNING));

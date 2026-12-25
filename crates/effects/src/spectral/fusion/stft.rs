@@ -1,0 +1,795 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota FusionMorphPath and FusionSpectralMorph.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use super::shape::{ShapeBank, blend};
+use crate::Frame;
+use num_complex::Complex32 as Complex;
+use rustfft::{Fft, FftPlanner};
+use std::f32::consts::PI;
+use std::f64::consts::TAU;
+use std::sync::Arc;
+
+const MAX_ERB_BANDS: usize = 64;
+const LOUDNESS_BANDS: usize = 32;
+const MAX_ATOMS: usize = 96;
+const HPR_HISTORY: usize = 5;
+const MAX_LPC_ORDER: usize = 32;
+const MIN_POWER: f32 = 1.0e-10;
+
+type Spectrum = [Vec<Complex>; 2];
+
+mod algorithms;
+mod envelope;
+mod envelope_glide;
+mod lattice;
+mod partials;
+mod resonate;
+mod time;
+mod voice;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Algorithm {
+    Spectral,
+    Weave,
+    Braid,
+    Pulse,
+    ShapeSmooth,
+    ShapeCrisp,
+    Harmonic,
+    Resonate,
+    Clear,
+    Lattice,
+    Fracture,
+    Voice,
+    Convolve,
+    Mosaic,
+    Transplant,
+}
+
+impl Algorithm {
+    pub(super) fn of(value: f32) -> Self {
+        const ALL: [Algorithm; 15] = [
+            Algorithm::Spectral,
+            Algorithm::Weave,
+            Algorithm::Braid,
+            Algorithm::Pulse,
+            Algorithm::ShapeSmooth,
+            Algorithm::ShapeCrisp,
+            Algorithm::Harmonic,
+            Algorithm::Resonate,
+            Algorithm::Clear,
+            Algorithm::Lattice,
+            Algorithm::Fracture,
+            Algorithm::Voice,
+            Algorithm::Convolve,
+            Algorithm::Mosaic,
+            Algorithm::Transplant,
+        ];
+        ALL[(value * 14.0).round() as usize]
+    }
+
+    pub(super) fn window(self, resolution: usize, rate: f64) -> usize {
+        let size = match self {
+            Self::ShapeSmooth | Self::ShapeCrisp => return 0,
+            Self::Pulse => [256, 512, 1024][resolution],
+            Self::Harmonic => 2048,
+            Self::Resonate => 1024,
+            Self::Clear | Self::Voice => [1024, 2048, 4096][resolution],
+            Self::Lattice | Self::Convolve => [512, 1024, 2048][resolution],
+            Self::Mosaic => 512,
+            _ => [512, 2048, 4096][resolution],
+        };
+        let factor = if rate >= 150_000.0 {
+            4
+        } else if rate >= 75_000.0 {
+            2
+        } else {
+            1
+        };
+        (size * factor).min(16_384)
+    }
+}
+
+pub(super) struct Controls {
+    pub(super) algorithm: Algorithm,
+    pub(super) morph: f32,
+    pub(super) direction: f32,
+    pub(super) detail: f32,
+    pub(super) gamma: f32,
+    pub(super) crest: f32,
+    pub(super) bleed: f32,
+    pub(super) bleed_release_ms: f32,
+    pub(super) ring: f32,
+    pub(super) formant_on: bool,
+    pub(super) formant_semitones: f32,
+    pub(super) transport_playing: bool,
+    pub(super) beat_pos: f64,
+    pub(super) samples_per_beat: f64,
+}
+
+fn smoothstep(value: f32) -> f32 {
+    let t = value.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn carrier_stage(m: f32) -> f32 {
+    smoothstep(2.0 * m)
+}
+
+fn envelope_guide_stage(m: f32) -> f32 {
+    1.0 - smoothstep((m - 0.5) * 2.0)
+}
+
+fn directional_weight(m: f32) -> f32 {
+    let t = m.clamp(0.0, 1.0);
+    (1.0 - smoothstep(t) + 0.14 * (PI * t).sin()).clamp(0.0, 1.0)
+}
+
+fn deterministic_phase(seed: u64, bin: usize, channel: usize) -> f32 {
+    let mut value = seed
+        ^ (bin as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (channel as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^= value >> 31;
+    let unit = (value & 0xFF_FFFF) as f32 / 16_777_216.0;
+    unit * std::f32::consts::TAU - PI
+}
+
+#[derive(Clone, Copy)]
+struct Partial {
+    bin: i32,
+    left: i32,
+    right: i32,
+    frequency: f32,
+    mass: f32,
+    shift: f32,
+    rotation: Complex,
+}
+
+impl Default for Partial {
+    fn default() -> Self {
+        Self {
+            bin: 1,
+            left: 1,
+            right: 2,
+            frequency: 1.0,
+            mass: 0.0,
+            shift: 0.0,
+            rotation: Complex::new(1.0, 0.0),
+        }
+    }
+}
+
+struct Analysis {
+    bins: Spectrum,
+    previous: Spectrum,
+    mag: Vec<f32>,
+    prev_mag: Vec<f32>,
+    envelope: Vec<f32>,
+    log_env: Vec<f32>,
+    gamma_env: Vec<f32>,
+    inst_freq: Vec<f32>,
+    prev_offset: Vec<f32>,
+    tonality: Vec<f32>,
+    percussive: Vec<f32>,
+    mag_hist: [Vec<f32>; HPR_HISTORY],
+    hist_pos: usize,
+    peaks: Vec<Partial>,
+    history: Vec<Partial>,
+    peak_count: usize,
+    erb_env: [f32; MAX_ERB_BANDS],
+    prev_erb_env: [f32; MAX_ERB_BANDS],
+    erb_flux: [f32; MAX_ERB_BANDS],
+    atom_energy: [f32; MAX_ATOMS],
+    prev_atom_energy: [f32; MAX_ATOMS],
+    atom_flux: [f32; MAX_ATOMS],
+    lsf: [f32; MAX_LPC_ORDER],
+    lpc_resp: Vec<Complex>,
+    lpc_order: i32,
+    energy: f32,
+    l1_slope: f32,
+    l2_slope: f32,
+    fundamental: f32,
+    transient_strength: f32,
+    unvoiced_score: f32,
+    centroid: f32,
+    brightness: f32,
+}
+
+fn spectrum(bins: usize) -> Spectrum {
+    std::array::from_fn(|_| vec![Complex::default(); bins])
+}
+
+impl Analysis {
+    fn new(bins: usize) -> Self {
+        let scalar = || vec![0.0; bins + 1];
+        let mut analysis = Self {
+            bins: spectrum(bins),
+            previous: spectrum(bins),
+            mag: scalar(),
+            prev_mag: scalar(),
+            envelope: scalar(),
+            log_env: scalar(),
+            gamma_env: scalar(),
+            inst_freq: scalar(),
+            prev_offset: scalar(),
+            tonality: scalar(),
+            percussive: scalar(),
+            mag_hist: std::array::from_fn(|_| scalar()),
+            hist_pos: 0,
+            peaks: vec![Partial::default(); bins],
+            history: vec![Partial::default(); bins],
+            peak_count: 0,
+            erb_env: [0.0; MAX_ERB_BANDS],
+            prev_erb_env: [0.0; MAX_ERB_BANDS],
+            erb_flux: [0.0; MAX_ERB_BANDS],
+            atom_energy: [0.0; MAX_ATOMS],
+            prev_atom_energy: [0.0; MAX_ATOMS],
+            atom_flux: [0.0; MAX_ATOMS],
+            lsf: [0.0; MAX_LPC_ORDER],
+            lpc_resp: vec![Complex::default(); bins],
+            lpc_order: 0,
+            energy: 0.0,
+            l1_slope: 0.0,
+            l2_slope: 0.0,
+            fundamental: 0.0,
+            transient_strength: 0.0,
+            unvoiced_score: 0.0,
+            centroid: 0.0,
+            brightness: 0.0,
+        };
+        analysis.reset();
+        analysis
+    }
+
+    fn reset(&mut self) {
+        for buffer in self.bins.iter_mut().chain(&mut self.previous) {
+            buffer.fill(Complex::default());
+        }
+        for buffer in [
+            &mut self.mag,
+            &mut self.prev_mag,
+            &mut self.envelope,
+            &mut self.log_env,
+            &mut self.gamma_env,
+            &mut self.inst_freq,
+            &mut self.prev_offset,
+            &mut self.tonality,
+            &mut self.percussive,
+        ]
+        .into_iter()
+        .chain(&mut self.mag_hist)
+        {
+            buffer.fill(0.0);
+        }
+        self.hist_pos = 0;
+        self.peak_count = 0;
+        self.erb_env.fill(0.0);
+        self.prev_erb_env.fill(0.0);
+        self.erb_flux.fill(0.0);
+        self.atom_energy.fill(0.0);
+        self.prev_atom_energy.fill(0.0);
+        self.atom_flux.fill(0.0);
+        self.lsf.fill(0.0);
+        self.lpc_resp.fill(Complex::new(1.0, 0.0));
+        self.lpc_order = 0;
+        self.energy = 0.0;
+        self.l1_slope = 0.0;
+        self.l2_slope = 0.0;
+        self.fundamental = 0.0;
+        self.transient_strength = 0.0;
+        self.unvoiced_score = 0.0;
+        self.centroid = 0.0;
+        self.brightness = 0.0;
+    }
+}
+
+struct PackedFft {
+    forward: [Arc<dyn Fft<f32>>; 2],
+    inverse: [Arc<dyn Fft<f32>>; 2],
+    rotations: [Vec<Complex>; 2],
+    buffer: Vec<Complex>,
+    scratch: Vec<Complex>,
+    size: usize,
+}
+
+impl PackedFft {
+    fn new(size: usize) -> Self {
+        let mut planner = FftPlanner::new();
+        let forward = [size / 2, size].map(|n| planner.plan_fft_forward(n));
+        let inverse = [size / 2, size].map(|n| planner.plan_fft_inverse(n));
+        let rotations = [size, size * 2].map(|n| {
+            (0..n / 2)
+                .map(|k| {
+                    let (sin, cos) = (-TAU * k as f64 / n as f64).sin_cos();
+                    Complex::new(sin as f32, -cos as f32)
+                })
+                .collect()
+        });
+        let scratch = forward
+            .iter()
+            .chain(&inverse)
+            .map(|plan| plan.get_inplace_scratch_len())
+            .max()
+            .unwrap();
+        Self {
+            forward,
+            inverse,
+            rotations,
+            buffer: vec![Complex::default(); size],
+            scratch: vec![Complex::default(); scratch],
+            size,
+        }
+    }
+
+    fn forward(&mut self, input: &[f32], output: &mut [Complex]) {
+        let n = input.len();
+        debug_assert!(n == self.size || n == self.size * 2);
+        let plan = usize::from(n != self.size);
+        let bins = n / 2;
+        let buffer = &mut self.buffer[..bins];
+        for (sample, pair) in buffer.iter_mut().zip(input.chunks_exact(2)) {
+            *sample = Complex::new(pair[0], pair[1]);
+        }
+        self.forward[plan].process_with_scratch(buffer, &mut self.scratch);
+        output[0] = Complex::new(buffer[0].re + buffer[0].im, buffer[0].re - buffer[0].im);
+        for (k, sample) in output[..bins].iter_mut().enumerate().skip(1) {
+            let other = buffer[bins - k].conj();
+            let pair = buffer[k];
+            *sample = 0.5 * ((pair + other) + self.rotations[plan][k] * (pair - other));
+        }
+    }
+
+    fn inverse(&mut self, input: &[Complex], output: &mut [f32]) {
+        let n = output.len();
+        debug_assert!(n == self.size || n == self.size * 2);
+        let plan = usize::from(n != self.size);
+        let bins = n / 2;
+        let buffer = &mut self.buffer[..bins];
+        buffer[0] = Complex::new(input[0].re + input[0].im, input[0].re - input[0].im);
+        for (k, sample) in buffer.iter_mut().enumerate().skip(1) {
+            let other = input[bins - k].conj();
+            let pair = input[k];
+            *sample = (pair + other) + self.rotations[plan][k].conj() * (pair - other);
+        }
+        self.inverse[plan].process_with_scratch(buffer, &mut self.scratch);
+        for (pair, value) in output.chunks_exact_mut(2).zip(buffer) {
+            pair[0] = value.re;
+            pair[1] = value.im;
+        }
+    }
+}
+
+struct Path {
+    rate: f64,
+    window: Vec<f32>,
+    hop: usize,
+    bins: usize,
+    erb_position: Vec<f32>,
+    sample: u64,
+    beat_pulse_this_hop: bool,
+    last_beat_sixteenth: Option<i64>,
+    fft: PackedFft,
+    time_scratch: Vec<f32>,
+    time_scratch2: Vec<f32>,
+    cep_time: Vec<f32>,
+    cep_log: Vec<f32>,
+    cep_work: Vec<f32>,
+    cep_env: Vec<f32>,
+    warped_mag: Vec<f32>,
+    warped_env: Vec<f32>,
+    warped_log: Vec<f32>,
+    glide_env: Vec<f32>,
+    cep_spec: Vec<Complex>,
+    conv_spec_a: Vec<Complex>,
+    conv_spec_b: Vec<Complex>,
+    lpc_resp_mix: Vec<Complex>,
+    hybrid: Spectrum,
+    product: Spectrum,
+    bleed_state: [Vec<f32>; 2],
+    harmonic_mask: [Vec<f32>; 2],
+    synth_phase: [Vec<f32>; 2],
+    freeze_freq: [Vec<f32>; 2],
+    freeze_spec: [Spectrum; 2],
+    freeze_hold: [[f32; MAX_ATOMS]; 2],
+    fracture_seed: [u32; 2],
+    peak_phase_rot: [Vec<Complex>; 2],
+    erb_smooth_gain: [[f32; LOUDNESS_BANDS]; 2],
+    smooth_makeup: [f32; 2],
+    unvoiced_smooth: [f32; 2],
+    convolve_env: [f32; 2],
+    convolve_dyn_gain: [f32; 2],
+    lpc_r: [f64; MAX_LPC_ORDER + 2],
+    lpc_a: [f64; MAX_LPC_ORDER + 2],
+    lpc_tmp: [f64; MAX_LPC_ORDER + 2],
+    lsf_fallback_count: u32,
+}
+
+impl Path {
+    fn new(rate: f64, size: usize) -> Self {
+        let bins = size / 2;
+        let hop = size / 4;
+        let rate_to_erb = 0.00437 * rate / size as f64;
+        let max_erb = (rate_to_erb * bins as f64).ln_1p();
+        let erb_position = (0..=bins)
+            .map(|bin| ((rate_to_erb * bin as f64).ln_1p() / max_erb) as f32)
+            .collect();
+        let window = (0..size)
+            .map(|i| (0.5 - 0.5 * (TAU * i as f64 / size as f64).cos()).sqrt() as f32)
+            .collect();
+        let scalar = || vec![0.0; bins + 1];
+        let scalar_pair = || [scalar(), scalar()];
+        let complex = || vec![Complex::default(); size];
+        Self {
+            rate,
+            window,
+            hop,
+            bins,
+            erb_position,
+            sample: 0,
+            beat_pulse_this_hop: false,
+            last_beat_sixteenth: None,
+            fft: PackedFft::new(size),
+            time_scratch: vec![0.0; size * 2],
+            time_scratch2: vec![0.0; size * 2],
+            cep_time: vec![0.0; size * 2],
+            cep_log: scalar(),
+            cep_work: scalar(),
+            cep_env: scalar(),
+            warped_mag: scalar(),
+            warped_env: scalar(),
+            warped_log: scalar(),
+            glide_env: scalar(),
+            cep_spec: complex(),
+            conv_spec_a: complex(),
+            conv_spec_b: complex(),
+            lpc_resp_mix: complex(),
+            hybrid: spectrum(bins),
+            product: spectrum(bins),
+            bleed_state: scalar_pair(),
+            harmonic_mask: scalar_pair(),
+            synth_phase: scalar_pair(),
+            freeze_freq: scalar_pair(),
+            freeze_spec: [spectrum(bins), spectrum(bins)],
+            freeze_hold: [[0.0; MAX_ATOMS]; 2],
+            fracture_seed: [0x9E37_79B9, 0x85EB_CA6B],
+            peak_phase_rot: std::array::from_fn(|_| vec![Complex::new(1.0, 0.0); bins]),
+            erb_smooth_gain: [[1.0; LOUDNESS_BANDS]; 2],
+            smooth_makeup: [1.0; 2],
+            unvoiced_smooth: [0.0; 2],
+            convolve_env: [0.0; 2],
+            convolve_dyn_gain: [1.0; 2],
+            lpc_r: [0.0; MAX_LPC_ORDER + 2],
+            lpc_a: [0.0; MAX_LPC_ORDER + 2],
+            lpc_tmp: [0.0; MAX_LPC_ORDER + 2],
+            lsf_fallback_count: 0,
+        }
+    }
+
+    fn reset(&mut self, sample: u64) {
+        self.sample = sample;
+        self.beat_pulse_this_hop = false;
+        self.last_beat_sixteenth = None;
+        for band in 0..2 {
+            self.bleed_state[band].fill(0.0);
+            self.harmonic_mask[band].fill(0.5);
+            self.synth_phase[band].fill(0.0);
+            self.freeze_freq[band].fill(0.0);
+            self.freeze_hold[band].fill(0.0);
+            for spectrum in &mut self.freeze_spec[band] {
+                spectrum.fill(Complex::default());
+            }
+            self.peak_phase_rot[band].fill(Complex::new(1.0, 0.0));
+            self.erb_smooth_gain[band].fill(1.0);
+        }
+        self.fracture_seed = [0x9E37_79B9, 0x85EB_CA6B];
+        self.smooth_makeup = [1.0; 2];
+        self.unvoiced_smooth = [0.0; 2];
+        self.convolve_env = [0.0; 2];
+        self.convolve_dyn_gain = [1.0; 2];
+        self.lsf_fallback_count = 0;
+    }
+
+    fn synthesize(
+        &mut self,
+        direction: usize,
+        carrier: &mut Analysis,
+        guide: &Analysis,
+        ctl: &Controls,
+    ) {
+        let m = ctl.morph.clamp(0.0, 1.0);
+        let gamma = if ctl.algorithm == Algorithm::Harmonic {
+            0.65
+        } else {
+            ctl.gamma
+        };
+        let balance = 0.45 * (1.0 - gamma) * (PI * m).sin();
+        let guide_level = guide.energy.sqrt();
+        let carrier_level = carrier.energy.sqrt();
+        let guide_level_eq = guide_level
+            * ((carrier_level + MIN_POWER) / (guide_level + MIN_POWER))
+                .powf(balance)
+                .clamp(0.18, 5.5);
+        let carrier_level_eq = carrier_level
+            * ((guide_level + MIN_POWER) / (carrier_level + MIN_POWER))
+                .powf(balance)
+                .clamp(0.18, 5.5);
+        let target = blend(guide_level_eq, carrier_level_eq, smoothstep(m));
+        match ctl.algorithm {
+            Algorithm::Spectral => self.move_partials(direction, carrier, guide, ctl),
+            Algorithm::Weave => self.synthesize_weave(direction, carrier, guide, ctl),
+            Algorithm::Braid => self.synthesize_braid(carrier, guide, ctl),
+            Algorithm::Pulse => self.synthesize_pulse(carrier, guide, ctl),
+            Algorithm::Harmonic => self.synthesize_harmonic(direction, carrier, guide, ctl),
+            Algorithm::Clear => self.synthesize_clear(direction, carrier, guide, ctl),
+            Algorithm::Lattice => self.synthesize_lattice(carrier, guide, ctl),
+            Algorithm::Fracture => self.synthesize_fracture(direction, carrier, guide, ctl),
+            Algorithm::Voice => self.synthesize_voice(direction, carrier, guide, ctl),
+            Algorithm::Convolve => self.synthesize_convolve(direction, carrier, guide, ctl),
+            Algorithm::Transplant => self.synthesize_transplant(direction, carrier, guide, ctl),
+            Algorithm::ShapeSmooth
+            | Algorithm::ShapeCrisp
+            | Algorithm::Resonate
+            | Algorithm::Mosaic => unreachable!(),
+        }
+        let mut energy = 0.0;
+        let mut l1 = 0.0;
+        let mut l2 = 0.0;
+        for k in 1..self.bins {
+            let power = self.hybrid[0][k].norm_sqr() + self.hybrid[1][k].norm_sqr();
+            let weight = self.window[k];
+            energy += power;
+            l1 += weight * power.sqrt();
+            l2 += weight * weight * power;
+        }
+        let l2 = l2.sqrt();
+        let target = if ctl.algorithm == Algorithm::Convolve {
+            target * self.convolve_dyn_gain[direction]
+        } else {
+            target
+        };
+        let raw = (target / (energy.sqrt() + MIN_POWER)).min(12.0);
+        let hop = (self.hop as f64 / self.rate) as f32;
+        let makeup = &mut self.smooth_makeup[direction];
+        let pole = (-hop / if raw < *makeup { 0.012 } else { 0.055 }).exp();
+        *makeup = raw + pole * (*makeup - raw);
+        let correction = (raw * 1.35).min(*makeup);
+        let max_l1 = guide.l1_slope.max(carrier.l1_slope);
+        let max_l2 = guide.l2_slope.max(carrier.l2_slope);
+        let spread = (l1 / (l2 + MIN_POWER)).min(
+            (guide.l1_slope / (guide.l2_slope + MIN_POWER))
+                .max(carrier.l1_slope / (carrier.l2_slope + MIN_POWER)),
+        );
+        let sparse = ((4.0 - spread) / 1.2).clamp(0.0, 1.0);
+        let ceiling = blend(
+            1.15 * max_l2 / (l2 + MIN_POWER),
+            0.64 * max_l1 / (l1 + MIN_POWER),
+            sparse,
+        );
+        let depth = smoothstep(m.min(1.0 - m) / 0.02);
+        let wet = depth * correction.min(ceiling);
+        let dry = 1.0 - depth;
+        let edge = if m < 0.5 { &guide.bins } else { &carrier.bins };
+        let blend_edges = depth > 0.001 && depth < 0.999;
+        let mut edge_energy = 0.0;
+        let mut mix_energy = 0.0;
+        for (hybrid, edge) in self.hybrid.iter_mut().zip(edge) {
+            hybrid[0] = edge[0] * dry;
+            for (value, &edge) in hybrid[1..].iter_mut().zip(&edge[1..]) {
+                *value = *value * wet + edge * dry;
+                if blend_edges {
+                    edge_energy += edge.norm_sqr();
+                    mix_energy += value.norm_sqr();
+                }
+            }
+        }
+        if blend_edges && edge_energy > 1e-12 && mix_energy > 1e-12 {
+            let target = blend(edge_energy, target * target, depth);
+            let comp = (target / mix_energy)
+                .sqrt()
+                .clamp(0.70, blend(1.45, 1.0, sparse));
+            for channel in &mut self.hybrid {
+                for value in &mut channel[1..] {
+                    *value *= comp;
+                }
+            }
+        }
+        if ctl.formant_on && ctl.formant_semitones.abs() > 1.0e-3 {
+            self.warp_formants(
+                ctl.formant_semitones,
+                guide.fundamental.max(carrier.fundamental),
+            );
+        }
+    }
+
+    fn record_hop(&mut self, frame: &mut Analysis, input: &[Frame], ctl: &Controls) {
+        std::mem::swap(&mut frame.bins, &mut frame.previous);
+        self.transform(input, &mut frame.bins);
+        self.analyse(frame, ctl);
+    }
+
+    fn transform(&mut self, input: &[Frame], bins: &mut Spectrum) {
+        let size = self.window.len();
+        let start = self.sample.wrapping_sub(size as u64) as usize;
+        for (channel, bins) in bins.iter_mut().enumerate() {
+            for (i, (time, &window)) in self.time_scratch[..size]
+                .iter_mut()
+                .zip(&self.window)
+                .enumerate()
+            {
+                *time = input[start.wrapping_add(i) & (size - 1)][channel] * window;
+            }
+            self.fft.forward(&self.time_scratch[..size], bins);
+        }
+    }
+
+    fn overlap(&mut self, output: &mut [Frame]) {
+        let size = self.window.len();
+        let norm = 0.5 / size as f32;
+        let mask = output.len() - 1;
+        for (channel, bins) in self.hybrid.iter().enumerate() {
+            self.fft.inverse(bins, &mut self.time_scratch[..size]);
+            for (i, (&sample, &weight)) in self.time_scratch[..size]
+                .iter()
+                .zip(&self.window)
+                .enumerate()
+            {
+                let position = (self.sample as usize + i) & mask;
+                output[position][channel] += sample * weight * norm;
+            }
+        }
+    }
+
+    fn transport_hop(&mut self, ctl: &Controls) {
+        self.beat_pulse_this_hop = false;
+        if ctl.algorithm != Algorithm::Fracture {
+            return;
+        }
+        if ctl.transport_playing && ctl.samples_per_beat > 1.0 {
+            let grid = (ctl.beat_pos * 4.0 + 1.0e-9).floor() as i64;
+            self.beat_pulse_this_hop = self.last_beat_sixteenth.is_some_and(|last| grid > last);
+            self.last_beat_sixteenth = Some(grid);
+        } else {
+            self.last_beat_sixteenth = None;
+        }
+    }
+}
+
+pub(super) struct Stft {
+    path: Path,
+    analysed: [Analysis; 2],
+    inputs: [Vec<Frame>; 2],
+    output: [Vec<Frame>; 2],
+    braid: Option<(time::Braid, Vec<Frame>)>,
+    mosaic: Option<(time::Mosaic, ShapeBank)>,
+    resonate: Option<resonate::Resonate>,
+}
+
+impl Stft {
+    pub(super) fn new(algorithm: Algorithm, rate: f64, size: usize) -> Self {
+        let mut result = Self {
+            path: Path::new(rate, size),
+            analysed: std::array::from_fn(|_| Analysis::new(size / 2)),
+            inputs: std::array::from_fn(|_| vec![[0.0; 2]; size]),
+            output: std::array::from_fn(|_| vec![[0.0; 2]; 2 * size]),
+            braid: (algorithm == Algorithm::Braid)
+                .then(|| (time::Braid::new(rate), vec![[0.0; 2]; size])),
+            mosaic: (algorithm == Algorithm::Mosaic).then(|| {
+                (
+                    time::Mosaic::new(rate, size, size / 4),
+                    ShapeBank::new(32, rate, true),
+                )
+            }),
+            resonate: (algorithm == Algorithm::Resonate)
+                .then(|| resonate::Resonate::new(rate, size)),
+        };
+        result.reset(0);
+        result
+    }
+
+    pub(super) fn reset(&mut self, sample: u64) {
+        self.path.reset(sample);
+        for frame in &mut self.analysed {
+            frame.reset();
+        }
+        for ring in self.inputs.iter_mut().chain(&mut self.output) {
+            ring.fill([0.0; 2]);
+        }
+        if let Some((braid, ring)) = &mut self.braid {
+            braid.reset();
+            ring.fill([0.0; 2]);
+        }
+        if let Some((mosaic, shape)) = &mut self.mosaic {
+            mosaic.reset(sample);
+            shape.reset();
+        }
+        if let Some(resonate) = &mut self.resonate {
+            resonate.reset();
+        }
+    }
+
+    pub(super) fn process(&mut self, a: Frame, b: Frame, ctl: &Controls) -> [Frame; 2] {
+        let sample = self.path.sample as usize;
+        let input_slot = sample & (self.inputs[0].len() - 1);
+        let output_slot = sample & (self.output[0].len() - 1);
+        let [delayed_a, delayed_b] = self.inputs.each_ref().map(|ring| ring[input_slot]);
+        self.inputs[0][input_slot] = a;
+        self.inputs[1][input_slot] = b;
+        if let Some((braid, ring)) = &mut self.braid {
+            ring[input_slot] = braid.process(a, b, ctl.detail);
+        }
+        if let Some((mosaic, _)) = &mut self.mosaic {
+            mosaic.push(a, b);
+        }
+        let ready = self
+            .output
+            .each_mut()
+            .map(|ring| std::mem::take(&mut ring[output_slot]));
+        self.path.sample += 1;
+        if (self.path.sample as usize).is_multiple_of(self.path.hop) {
+            for (frame, input) in self.analysed.iter_mut().zip(&self.inputs) {
+                self.path.record_hop(frame, input, ctl);
+            }
+            if let Some((_, ring)) = &self.braid {
+                let mut product = std::mem::take(&mut self.path.product);
+                self.path.transform(ring, &mut product);
+                self.path.product = product;
+            }
+            let [a, b] = &mut self.analysed;
+            if let Some(resonate) = &mut self.resonate {
+                resonate.update_targets(ctl, a, b);
+            } else if let Some((mosaic, _)) = &mut self.mosaic {
+                mosaic.record_hop(a, b);
+            } else {
+                self.path.transport_hop(ctl);
+                self.path.synthesize(0, b, a, ctl);
+                self.path.overlap(&mut self.output[0]);
+                self.path.synthesize(1, a, b, ctl);
+                self.path.overlap(&mut self.output[1]);
+            }
+        }
+        if let Some(resonate) = &mut self.resonate {
+            resonate.process(delayed_a, delayed_b, ctl)
+        } else if let Some((mosaic, shape)) = &mut self.mosaic {
+            let [a, b] = &self.analysed;
+            let shaped = mosaic.process(ctl, a, b, delayed_a, delayed_b);
+            shape.mosaic_formants(shaped, ctl.formant_on, ctl.formant_semitones)
+        } else {
+            ready
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_fft_preserves_dc_and_nyquist_at_both_sizes() {
+        let mut fft = PackedFft::new(256);
+        for size in [256, 512] {
+            let input: Vec<_> = (0..size)
+                .map(|i| if i % 2 == 0 { 0.75 } else { 0.25 })
+                .collect();
+            let mut spectrum = vec![Complex::default(); size / 2];
+            let mut output = vec![0.0; size];
+            fft.forward(&input, &mut spectrum);
+            assert_eq!(
+                spectrum[0],
+                Complex::new(size as f32 / 2.0, size as f32 / 4.0)
+            );
+            assert!(spectrum[1..].iter().all(|bin| bin.norm_sqr() == 0.0));
+            fft.inverse(&spectrum, &mut output);
+            assert!(
+                output
+                    .into_iter()
+                    .zip(input)
+                    .all(|(a, b)| a == size as f32 * b)
+            );
+        }
+    }
+}

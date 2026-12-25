@@ -202,7 +202,7 @@ fn insert_automation_follows_fixed_grid_and_exact_breakpoints() {
 #[test]
 fn prepare_rejects_missing_state_unknown_devices_and_structural_automation() {
     for (device, extra, expected) in [
-        (json!({"builtinKind":5}), json!([]), "effect-rack"),
+        (json!({"builtinKind":99}), json!([]), "effect kind 99"),
         (
             json!({"builtinKind":-1,"pluginId":"synthetic.unsupported.fx"}),
             json!([]),

@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Patch document and port conventions adapted from Nota DAW Team and contributors (2026).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::ScriptError;
+use crate::wire::{MAX_EDITS, MAX_SOURCE, operation_fields};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Patch {
+    format: String,
+    format_version: u32,
+    kind: String,
+    #[serde(default)]
+    meta: Meta,
+    blocks: Vec<Block>,
+    wires: Vec<Wire>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Meta {
+    name: String,
+    description: String,
+}
+
+#[derive(Deserialize)]
+struct Block {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    params: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct Wire {
+    from: String,
+    to: String,
+}
+
+type Endpoint<'a> = (&'a str, &'a str);
+
+struct Graph<'a> {
+    blocks: BTreeMap<&'a str, &'a Block>,
+    flow: BTreeMap<Endpoint<'a>, Vec<&'a str>>,
+    values: BTreeMap<Endpoint<'a>, Endpoint<'a>>,
+    visit_budget: usize,
+}
+
+pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
+    let patch: Patch = serde_json::from_str(source)?;
+    if patch.format != "nota.patch" || patch.format_version != 1 || patch.kind != "tool" {
+        return Err(ScriptError::Input("expected a Nota v1 tool patch"));
+    }
+    if patch.blocks.len() > 512 || patch.wires.len() > 2048 {
+        return Err(ScriptError::Input("patch exceeds its block or wire limit"));
+    }
+    let mut graph = Graph {
+        blocks: BTreeMap::new(),
+        flow: BTreeMap::new(),
+        values: BTreeMap::new(),
+        visit_budget: MAX_EDITS * 4,
+    };
+    let mut events = Vec::new();
+    let mut parameters = Map::new();
+    let mut run = None;
+    for block in &patch.blocks {
+        if block.id.is_empty()
+            || block.id.len() > 128
+            || graph.blocks.insert(&block.id, block).is_some()
+        {
+            return Err(invalid(&block.id, "invalid or duplicate block id"));
+        }
+        match block.kind.as_str() {
+            "event.run" if run.replace(block.id.as_str()).is_none() => (),
+            "event.run" => return Err(invalid(&block.id, "multiple On run blocks")),
+            event
+                if event
+                    .strip_prefix("event.")
+                    .is_some_and(crate::listeners::supported_event) =>
+            {
+                events.push(block)
+            }
+            "value.param" => {
+                let (name, parameter) = parameter(block)?;
+                if parameters.insert(name.to_owned(), parameter).is_some() || parameters.len() > 16
+                {
+                    return Err(invalid(&block.id, "duplicate or excessive parameters"));
+                }
+            }
+            "logic.print" | "logic.if" | "logic.math" | "logic.compare" | "logic.and"
+            | "logic.or" | "logic.not" | "value.get" | "value.number" | "value.text"
+            | "value.yesNo" | "value.track" => (),
+            other
+                if other
+                    .strip_prefix("op.")
+                    .and_then(operation_fields)
+                    .is_some() => {}
+            _ => return Err(invalid(&block.id, "unsupported block type")),
+        }
+    }
+    if run.is_none() && events.is_empty() {
+        return Err(ScriptError::Input("patch needs an On run or event block"));
+    }
+    let mut seen = BTreeSet::new();
+    for wire in &patch.wires {
+        let source = endpoint(&wire.from)?;
+        let target = endpoint(&wire.to)?;
+        let from = graph.block(source.0)?;
+        let to = graph.block(target.0)?;
+        if source.0 == target.0 || !seen.insert((source, target)) {
+            return Err(invalid(target.0, "duplicate or self-referencing wire"));
+        }
+        if event_output(from, source.1) && target.1 == "run" && action(to) {
+            graph.flow.entry(source).or_default().push(target.0);
+        } else if value_output(from, source.1) && value_input(to, target.1) {
+            if graph.values.insert(target, source).is_some() {
+                return Err(invalid(target.0, "a value input has more than one wire"));
+            }
+        } else {
+            return Err(invalid(target.0, "unsupported or incompatible wire ports"));
+        }
+    }
+    let mut output = String::new();
+    if let Some(run) = run {
+        let name = if patch.meta.name.is_empty() {
+            "Patch tool"
+        } else {
+            &patch.meta.name
+        };
+        writeln!(
+            output,
+            "tool({{name:{},description:{},can:'change',params:{},run(args){{",
+            json!(name),
+            json!(patch.meta.description),
+            Value::Object(parameters)
+        )
+        .unwrap();
+        graph.follow((run, "fired"), run, &mut Vec::new(), &mut output)?;
+        output.push_str("}});\n");
+    }
+    for event in events {
+        let kind = event.kind.strip_prefix("event.").unwrap();
+        writeln!(output, "on({}, function(ev) {{", json!(kind)).unwrap();
+        graph.follow(
+            (&event.id, "fired"),
+            &event.id,
+            &mut Vec::new(),
+            &mut output,
+        )?;
+        writeln!(output, "}}, {});", Value::Object(event.params.clone())).unwrap();
+    }
+    if output.len() > MAX_SOURCE {
+        return Err(ScriptError::Input("compiled source exceeds its size limit"));
+    }
+    Ok(output)
+}
+
+impl<'a> Graph<'a> {
+    fn block(&self, id: &str) -> Result<&'a Block, ScriptError> {
+        self.blocks
+            .get(id)
+            .copied()
+            .ok_or_else(|| invalid(id, "wire refers to a missing block"))
+    }
+
+    fn charge(&mut self, id: &str, depth: usize) -> Result<(), ScriptError> {
+        if self.visit_budget == 0 || depth >= 64 {
+            return Err(invalid(
+                id,
+                "patch expansion exceeds its work or depth limit",
+            ));
+        }
+        self.visit_budget -= 1;
+        Ok(())
+    }
+
+    fn follow(
+        &mut self,
+        from: Endpoint<'a>,
+        event: &'a str,
+        path: &mut Vec<&'a str>,
+        out: &mut String,
+    ) -> Result<(), ScriptError> {
+        for id in self.flow.get(&from).cloned().unwrap_or_default() {
+            self.charge(id, path.len())?;
+            if path.contains(&id) {
+                return Err(invalid(id, "event wires form a cycle"));
+            }
+            path.push(id);
+            let block = self.block(id)?;
+            match block.kind.as_str() {
+                "logic.print" => {
+                    let value = self.expr(id, "value", event, &mut Vec::new(), json!(""))?;
+                    writeln!(out, "log({value});").unwrap();
+                    self.follow((id, "done"), event, path, out)?;
+                }
+                "logic.if" => {
+                    let value = self.expr(id, "value", event, &mut Vec::new(), json!(false))?;
+                    let condition = if block
+                        .params
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .unwrap_or("is yes")
+                        == "is yes"
+                    {
+                        value
+                    } else {
+                        let than = self.expr(id, "than", event, &mut Vec::new(), json!(0))?;
+                        compare(block, &value, &than)?
+                    };
+                    writeln!(out, "if({condition}){{").unwrap();
+                    self.follow((id, "yes"), event, path, out)?;
+                    out.push_str("}else{\n");
+                    self.follow((id, "no"), event, path, out)?;
+                    out.push_str("}\n");
+                }
+                operation => {
+                    let operation = operation
+                        .strip_prefix("op.")
+                        .ok_or_else(|| invalid(id, "unsupported action"))?;
+                    let fields = operation_fields(operation)
+                        .ok_or_else(|| invalid(id, "unknown operation"))?;
+                    let mut arguments = Vec::new();
+                    for field in fields {
+                        if !self.values.contains_key(&(id, field))
+                            && !block.params.contains_key(*field)
+                        {
+                            return Err(invalid(id, "missing operation input"));
+                        }
+                        let result = self.expr(id, field, event, &mut Vec::new(), Value::Null)?;
+                        arguments.push(format!("{}:{result}", json!(field)));
+                    }
+                    writeln!(
+                        out,
+                        "const {} = nota.{operation}({{{}}});",
+                        result_id(id),
+                        arguments.join(",")
+                    )
+                    .unwrap();
+                    self.follow((id, "done"), event, path, out)?;
+                }
+            }
+            path.pop();
+            if out.len() > MAX_SOURCE {
+                return Err(invalid(id, "compiled source exceeds its size limit"));
+            }
+        }
+        Ok(())
+    }
+
+    fn expr(
+        &mut self,
+        id: &'a str,
+        port: &str,
+        event: &'a str,
+        path: &mut Vec<&'a str>,
+        default: Value,
+    ) -> Result<String, ScriptError> {
+        if let Some((source, output)) = self.values.get(&(id, port)).copied() {
+            self.value(source, output, event, path)
+        } else {
+            Ok(self
+                .block(id)?
+                .params
+                .get(port)
+                .unwrap_or(&default)
+                .to_string())
+        }
+    }
+
+    fn value(
+        &mut self,
+        id: &'a str,
+        output: &'a str,
+        event: &'a str,
+        path: &mut Vec<&'a str>,
+    ) -> Result<String, ScriptError> {
+        self.charge(id, path.len())?;
+        if path.contains(&id) {
+            return Err(invalid(id, "value wires form a cycle"));
+        }
+        path.push(id);
+        let block = self.block(id)?;
+        let result = match block.kind.as_str() {
+            "value.number" => self.expr(id, "value", event, path, json!(0))?,
+            "value.text" => self.expr(id, "value", event, path, json!(""))?,
+            "value.yesNo" => self.expr(id, "value", event, path, json!(true))?,
+            "value.track" => self.expr(id, "value", event, path, json!(1))?,
+            "value.param" if self.block(event)?.kind == "event.run" => {
+                format!("args[{}]", json!(parameter(block)?.0))
+            }
+            "value.get" => {
+                let value = self.expr(id, "from", event, path, Value::Null)?;
+                let key = self.expr(id, "path", event, path, json!(""))?;
+                format!("String({key}).split('.').reduce((value,key)=>value?.[key],{value})")
+            }
+            "logic.math" | "logic.compare" | "logic.and" | "logic.or" | "logic.not" => {
+                let a = self.expr(id, "a", event, path, json!(0))?;
+                let b = self.expr(id, "b", event, path, json!(0))?;
+                match block.kind.as_str() {
+                    "logic.compare" => compare(block, &a, &b)?,
+                    "logic.and" => format!("(!!({a})&&!!({b}))"),
+                    "logic.or" => format!("(!!({a})||!!({b}))"),
+                    "logic.not" => format!("!({a})"),
+                    _ => match block
+                        .params
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .unwrap_or("+")
+                    {
+                        op @ ("+" | "-" | "*" | "/") => format!("(({a}){op}({b}))"),
+                        "min" => format!("Math.min({a},{b})"),
+                        "max" => format!("Math.max({a},{b})"),
+                        "power" => format!("Math.pow({a},{b})"),
+                        "mod" => format!("((({a})%({b})+({b}))%({b}))"),
+                        _ => return Err(invalid(id, "unsupported math operation")),
+                    },
+                }
+            }
+            event_kind
+                if id == event && event_kind != "event.run" && event_kind.starts_with("event.") =>
+            {
+                format!("ev[{}]", json!(output))
+            }
+            action if action.starts_with("op.") => result_id(id),
+            _ => return Err(invalid(id, "value is not available in this handler")),
+        };
+        path.pop();
+        if result.len() > MAX_SOURCE {
+            return Err(invalid(id, "expanded patch value exceeds size limit"));
+        }
+        Ok(result)
+    }
+}
+
+fn result_id(id: &str) -> String {
+    let mut result = String::from("patch_");
+    for byte in id.as_bytes() {
+        write!(result, "{byte:02x}").unwrap();
+    }
+    result
+}
+
+fn parameter(block: &Block) -> Result<(&str, Value), ScriptError> {
+    let read = |key, default| block.params.get(key).cloned().unwrap_or(default);
+    let name = block
+        .params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("amount");
+    let kind = block
+        .params
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("number");
+    let value = match kind {
+        "number" | "int" => {
+            json!({"type":kind,"min":read("min",json!(0)), "max":read("max",json!(1)), "default":read("default",json!(0))})
+        }
+        "yesNo" => json!({"type":"bool","default":read("default",json!(false))}),
+        "text" => json!({"type":"text","default":read("default",json!(""))}),
+        "track" => json!({"type":"track"}),
+        _ => return Err(invalid(&block.id, "unsupported parameter kind")),
+    };
+    Ok((name, value))
+}
+
+fn compare(block: &Block, a: &str, b: &str) -> Result<String, ScriptError> {
+    let operator = match block
+        .params
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("=")
+    {
+        "=" => "===",
+        "≠" => "!==",
+        "≤" => "<=",
+        "≥" => ">=",
+        op @ ("<" | ">") => op,
+        _ => return Err(invalid(&block.id, "unsupported comparison")),
+    };
+    Ok(format!("(({a}){operator}({b}))"))
+}
+
+fn endpoint(endpoint: &str) -> Result<Endpoint<'_>, ScriptError> {
+    endpoint
+        .rsplit_once('.')
+        .filter(|(id, port)| !id.is_empty() && !port.is_empty())
+        .ok_or(ScriptError::Input("invalid patch wire endpoint"))
+}
+
+fn action(block: &Block) -> bool {
+    block.kind.starts_with("op.") || matches!(block.kind.as_str(), "logic.print" | "logic.if")
+}
+
+fn event_output(block: &Block, port: &str) -> bool {
+    match block.kind.as_str() {
+        "logic.if" => matches!(port, "yes" | "no"),
+        kind if kind.starts_with("event.") => port == "fired",
+        _ => action(block) && port == "done",
+    }
+}
+
+fn value_input(block: &Block, port: &str) -> bool {
+    match block.kind.as_str() {
+        "logic.print" => port == "value",
+        "logic.if" => matches!(port, "value" | "than"),
+        "logic.math" | "logic.compare" | "logic.and" | "logic.or" => matches!(port, "a" | "b"),
+        "logic.not" => port == "a",
+        "value.get" => matches!(port, "from" | "path"),
+        kind => kind
+            .strip_prefix("op.")
+            .and_then(operation_fields)
+            .is_some_and(|fields| fields.contains(&port)),
+    }
+}
+
+fn value_output(block: &Block, port: &str) -> bool {
+    match block.kind.as_str() {
+        event if event != "event.run" && event.starts_with("event.") => {
+            crate::listeners::event_fields(&event[6..]).is_some_and(|fields| fields.contains(&port))
+        }
+        operation if operation.starts_with("op.") => port == "result",
+        kind if kind.starts_with("value.") || !action(block) => {
+            port == "out" && !kind.starts_with("event.")
+        }
+        _ => false,
+    }
+}
+
+fn invalid(id: &str, issue: &str) -> ScriptError {
+    ScriptError::Rejected(format!("patch block {id:?}: {issue}"))
+}

@@ -7,5 +7,6 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 num-complex = "0.4"
+rustfft = "6.4"
 serde_json = "1"
 thiserror = "2"

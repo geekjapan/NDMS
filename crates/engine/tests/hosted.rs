@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(target_os = "macos")]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ndms_engine::{
+    HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert, Renderer,
+};
+use ndms_plugins::{
+    BLOCK_FRAMES, PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost, PluginId,
+    PluginState, start_playback_for_callback,
+};
+use ndms_project::ProjectDocument;
+use serde_json::json;
+
+const RATE: u32 = 48_000;
+const TIMEOUT: Duration = Duration::from_secs(5);
+const ID: PluginId = PluginId::AppleLowPass;
+const FRAMES: usize = 4096;
+
+fn worker() -> PathBuf {
+    std::env::var_os("NDMS_TEST_HOSTED_WORKER")
+        .expect("set NDMS_TEST_HOSTED_WORKER to the approved local stock AU host binary")
+        .into()
+}
+
+fn document() -> (ProjectDocument, ProjectDocument) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota");
+    let plain = ProjectDocument::open(&root).unwrap();
+    let mut manifest = plain.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([{ "builtinKind": -1, "pluginId": ID.to_string() }]);
+    let hosted = plain.with_manifest(manifest).unwrap();
+    (plain, hosted)
+}
+
+fn native(worker: &Path) -> PluginHost {
+    PluginHost::open(worker, ID, RATE, TIMEOUT).unwrap()
+}
+
+fn state(worker: &Path) -> PluginState {
+    let mut host = native(worker);
+    host.set_parameter(0, 350.0).unwrap();
+    let state = host.save_state().unwrap();
+    host.close().unwrap();
+    state
+}
+
+fn event(control: &mut PluginControl) -> PluginEvent {
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(event) = control.poll_event() {
+            return event;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    panic!("timed out waiting for the approved plugin host");
+}
+
+fn offline(worker: &Path, project: &ProjectDocument, state: &PluginState) -> HostedOfflineRenderer {
+    let mut host = native(worker);
+    host.restore_state(state).unwrap();
+    let insert = PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, host).unwrap();
+    HostedOfflineRenderer::prepare(project, RATE, vec![insert]).unwrap()
+}
+
+fn realtime(
+    worker: &Path,
+    project: &ProjectDocument,
+    state: PluginState,
+    callback_frames: usize,
+) -> (Renderer, Arc<Mutex<PluginControl>>, usize) {
+    let (mut control, effect) = start_playback_for_callback(
+        PlaybackConfig {
+            worker: worker.to_owned(),
+            id: ID,
+            sample_rate: RATE,
+            initial_state: Some(state),
+            timeout: TIMEOUT,
+        },
+        callback_frames,
+    )
+    .unwrap();
+    assert!(matches!(event(&mut control), PluginEvent::Ready(_)));
+    let delay = effect.latency_frames() as usize;
+    let control = Arc::new(Mutex::new(control));
+    let insert =
+        PreparedHostedInsert::new(HostedNode::Track(0), 0, effect, Arc::clone(&control)).unwrap();
+    let renderer = Renderer::prepare_with_hosted_inserts(project, RATE, vec![insert]).unwrap();
+    (renderer, control, delay)
+}
+
+fn close_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
+    assert_eq!(actual.len(), expected.len());
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| (actual - expected).abs() <= 1e-6),
+            "frame {index}: {actual:?} != {expected:?}"
+        );
+    }
+}
+
+fn same_tile(actual: &[[f32; 2]], expected: &[[f32; 2]]) -> bool {
+    actual.iter().zip(expected).all(|(actual, expected)| {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| (actual - expected).abs() <= 1e-6)
+    })
+}
+
+fn paced_callbacks(
+    renderer: &mut Renderer,
+    callback_frames: usize,
+    period: Duration,
+) -> [[f32; 2]; FRAMES] {
+    let mut actual = [[0.0; 2]; FRAMES];
+    let mut next = Instant::now();
+    for block in actual.chunks_exact_mut(callback_frames) {
+        assert_eq!(watch_memory(|| renderer.process(block)), 0);
+        next += period;
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
+    actual
+}
+
+#[test]
+#[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
+fn synchronous_isolated_host_matches_native_wet_pcm() {
+    let worker = worker();
+    let (plain, hosted) = document();
+    assert!(Renderer::prepare(&hosted, RATE).is_err());
+    let state = state(&worker);
+    let mut reference = native(&worker);
+    reference.restore_state(&state).unwrap();
+    let dry = Renderer::prepare(&plain, RATE)
+        .unwrap()
+        .render(FRAMES, 128)
+        .unwrap();
+    let mut expected = vec![[0.0; 2]; BLOCK_FRAMES];
+    for block in dry.frames.chunks_exact(BLOCK_FRAMES) {
+        expected.extend(reference.process(block.try_into().unwrap(), &[]).unwrap());
+    }
+    assert_ne!(expected[BLOCK_FRAMES..], dry.frames);
+    for block in [17, 128, 512] {
+        let mut renderer = offline(&worker, &hosted, &state);
+        let actual = renderer.render(expected.len(), block).unwrap();
+        close_pcm(&actual.frames, &expected);
+        renderer.seek(0).unwrap();
+        close_pcm(
+            &renderer.render(expected.len(), block).unwrap().frames,
+            &expected,
+        );
+    }
+
+    let mut two_paths = hosted.manifest().clone();
+    two_paths["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .push(plain.manifest()["tracks"][0].clone());
+    let two_paths = hosted.with_manifest(two_paths).unwrap();
+    let mut mixed = offline(&worker, &two_paths, &state);
+    let latency = BLOCK_FRAMES + reference.info().latency_frames as usize;
+    let mut pdc_expected = expected.clone();
+    for (sum, dry) in pdc_expected[latency..].iter_mut().zip(&dry.frames) {
+        for (sample, dry) in sum.iter_mut().zip(dry) {
+            *sample = (*sample + dry).clamp(-1.0, 1.0);
+        }
+    }
+    close_pcm(
+        &mixed.render(pdc_expected.len(), 512).unwrap().frames,
+        &pdc_expected,
+    );
+    reference.close().unwrap();
+}
+
+#[test]
+#[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
+fn negotiated_pipeline_delivers_wet_audio_across_128_and_512_frame_callbacks() {
+    let worker = worker();
+    let (plain, hosted) = document();
+    let state = state(&worker);
+    let mut offline = offline(&worker, &hosted, &state);
+    let expected = offline.render(FRAMES, 127).unwrap();
+    let dry = Renderer::prepare(&plain, RATE)
+        .unwrap()
+        .render(FRAMES, 128)
+        .unwrap();
+
+    for callback_frames in [128, 512] {
+        let (mut renderer, control, delay) =
+            realtime(&worker, &hosted, state.clone(), callback_frames);
+        assert_eq!(renderer.main_latency(), delay);
+        assert!(renderer.render(64, 64).is_err());
+        assert_eq!(
+            renderer.hosted_telemetry().minimum_pipeline_frames,
+            callback_frames as u64
+        );
+        let held = Arc::downgrade(&control);
+        drop(control);
+        let actual = paced_callbacks(&mut renderer, callback_frames, Duration::from_millis(25));
+        let shift = callback_frames - BLOCK_FRAMES;
+        assert!(actual[..shift].iter().all(|frame| *frame == [0.0; 2]));
+        close_pcm(&actual[shift..], &expected.frames[..FRAMES - shift]);
+        let status = renderer.hosted_telemetry();
+        assert_eq!(
+            (status.unavailable, status.underruns, status.late_blocks),
+            (0, 0, 0)
+        );
+        assert!(held.upgrade().is_some());
+        drop(renderer);
+        assert!(held.upgrade().is_none());
+
+        let (mut renderer, _control, delay) =
+            realtime(&worker, &hosted, state.clone(), callback_frames);
+        let period = Duration::from_secs_f64(callback_frames as f64 / f64::from(RATE));
+        let actual = paced_callbacks(&mut renderer, callback_frames, period);
+        assert!(
+            actual[..callback_frames]
+                .iter()
+                .all(|frame| *frame == [0.0; 2])
+        );
+        let mut wet_tiles = 0;
+        let mut dry_tiles = 0;
+        let intrinsic = delay - callback_frames;
+        let mut aligned_dry = vec![[0.0; 2]; intrinsic];
+        aligned_dry.extend(dry.frames.iter().copied());
+        for (actual, (wet, dry)) in actual[callback_frames..].chunks_exact(BLOCK_FRAMES).zip(
+            expected.frames[BLOCK_FRAMES..]
+                .chunks_exact(BLOCK_FRAMES)
+                .zip(aligned_dry.chunks_exact(BLOCK_FRAMES)),
+        ) {
+            match (same_tile(actual, wet), same_tile(actual, dry)) {
+                (true, false) => wet_tiles += 1,
+                (false, true) => dry_tiles += 1,
+                (true, true) => {}
+                (false, false) => panic!("host output matched neither wet PCM nor aligned dry PCM"),
+            }
+        }
+        let telemetry = renderer.hosted_telemetry();
+        println!(
+            "{callback_frames} frames at 48 kHz: {wet_tiles} distinguishable wet, {dry_tiles} distinguishable dry, {} underruns, {} late",
+            telemetry.underruns, telemetry.late_blocks,
+        );
+        assert!(wet_tiles > 0);
+        assert!(telemetry.underruns >= dry_tiles);
+    }
+}
+
+#[test]
+#[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
+fn worker_failure_preserves_the_aligned_dry_path() {
+    let worker = worker();
+    let (plain, hosted) = document();
+    let state = state(&worker);
+    let (mut renderer, control, delay) = realtime(&worker, &hosted, state, 512);
+    let invalid = PluginState::from_bytes(ID, b"bplist00invalid".to_vec()).unwrap();
+    {
+        let mut control = control.lock().unwrap();
+        control
+            .try_command(PluginCommand::RestoreState(invalid))
+            .unwrap();
+        assert!(matches!(event(&mut control), PluginEvent::Failed(_)));
+    }
+    let mut output = [[0.0; 2]; FRAMES];
+    for block in output.chunks_exact_mut(512) {
+        assert_eq!(watch_memory(|| renderer.process(block)), 0);
+    }
+    assert_eq!(renderer.hosted_telemetry().unavailable, 1);
+    assert!(output[..delay].iter().all(|frame| *frame == [0.0; 2]));
+    let mut dry = Renderer::prepare(&plain, RATE).unwrap();
+    close_pcm(
+        &output[delay..],
+        &dry.render(FRAMES - delay, 64).unwrap().frames,
+    );
+}
+
+#[test]
+#[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
+fn prepared_binding_rejects_wrong_document_slot_id_and_rate() {
+    let worker = worker();
+    let (_, hosted) = document();
+    for (slot, rate, changed_id, reason) in [
+        (3, RATE, false, "invalid hosted insert binding"),
+        (0, 44_100, false, "expected 44100 Hz"),
+        (0, RATE, true, "does not match the project plugin"),
+    ] {
+        let (mut control, effect) = start_playback_for_callback(
+            PlaybackConfig {
+                worker: worker.clone(),
+                id: ID,
+                sample_rate: RATE,
+                initial_state: None,
+                timeout: TIMEOUT,
+            },
+            128,
+        )
+        .unwrap();
+        assert!(matches!(event(&mut control), PluginEvent::Ready(_)));
+        let insert = PreparedHostedInsert::new(
+            HostedNode::Track(0),
+            slot,
+            effect,
+            Arc::new(Mutex::new(control)),
+        )
+        .unwrap();
+        let document = if changed_id {
+            let mut manifest = hosted.manifest().clone();
+            manifest["tracks"][0]["devices"][0]["pluginId"] = json!("au:aufx:xxxx:appl");
+            hosted.with_manifest(manifest).unwrap()
+        } else {
+            hosted.clone()
+        };
+        let error =
+            Renderer::prepare_with_hosted_inserts(&document, rate, vec![insert]).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+thread_local! {
+    static MEMORY: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn watch_memory(run: impl FnOnce()) -> usize {
+    MEMORY.set(Some(0));
+    run();
+    MEMORY.replace(None).unwrap()
+}
+
+struct MeteredAllocator;
+
+#[global_allocator]
+static ALLOCATOR: MeteredAllocator = MeteredAllocator;
+
+fn count() {
+    let _ = MEMORY.try_with(|counter| {
+        if let Some(previous) = counter.get() {
+            counter.set(Some(previous + 1));
+        }
+    });
+}
+
+// SAFETY: Every operation forwards the original arguments to System.
+unsafe impl GlobalAlloc for MeteredAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count();
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}

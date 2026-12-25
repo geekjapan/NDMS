@@ -1,0 +1,83 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+
+:root {
+  color-scheme: dark;
+  --background: #12190f;
+  --panel: #20291b;
+  --border: #45503c;
+  --ink: #f1f4e9;
+  --muted: #bac6ac;
+  --accent: #d2f27d;
+  --accent-ink: #202811;
+  --warning: #ffb98d;
+  font: 1rem/1.45 system-ui, -apple-system, sans-serif;
+  background: var(--background);
+  color: var(--ink);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #f1f4e9;
+  --panel: #ffffff;
+  --border: #a7b198;
+  --ink: #202811;
+  --muted: #4d583e;
+  --accent: #416600;
+  --accent-ink: #ffffff;
+  --warning: #952e1c;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main { max-width: 52rem; margin: 0 auto; padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); }
+header, .track-bar, footer, .transport, .pair-row, .section-bar { display: flex; align-items: center; gap: .6rem; }
+header { justify-content: space-between; margin-bottom: 1.2rem; }
+h1 { font-size: clamp(1.3rem, 5vw, 2rem); letter-spacing: -.03em; margin: 0; }
+h2 { margin: 0 0 .8rem; font-size: 1.15rem; }
+p { margin: 0; }
+#host, #notice, .empty { color: var(--muted); }
+#status { text-align: right; font-size: .85rem; max-width: 50%; color: var(--muted); }
+#status[data-state="ready"] { color: var(--accent); }
+#status[data-state="blocked"], #notice { color: var(--warning); }
+#notice { margin-top: .9rem; min-height: 1.5em; }
+.panel, #surface { border: 1px solid var(--border); border-radius: .9rem; background: var(--panel); padding: 1rem; }
+#pair-form { max-width: 26rem; }
+.pair-row { margin: .35rem 0; }
+.pair-row input { width: 8rem; min-width: 0; }
+button, select, input:not([type="range"]):not([type="checkbox"]) { min-height: 44px; border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); color: var(--ink); padding: .45rem .7rem; font: inherit; }
+button { cursor: pointer; }
+button:disabled, input:disabled { opacity: .55; cursor: default; }
+button:not(:disabled):active, button[aria-pressed="true"], button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#tracks { flex: 1; width: 0; }
+.follow { display: inline-flex; align-items: center; gap: .2rem; font-size: .82rem; }
+input[type="checkbox"], input[type="range"] { accent-color: var(--accent); }
+.transport { margin: .75rem 0; }
+#tempo { margin-left: auto; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+#tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: .2rem; margin: .75rem 0; }
+#tabs button { padding-inline: .15rem; }
+#surface { margin-bottom: .75rem; min-height: 6rem; }
+.section-bar { justify-content: space-between; margin-bottom: .6rem; }
+.section-bar h2 { margin: 0 auto 0 0; }
+.grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .55rem; }
+.grid.keys { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .35rem; }
+button.note { min-height: clamp(3rem, 15vw, 5.2rem); touch-action: none; user-select: none; -webkit-user-select: none; overflow-wrap: anywhere; padding-inline: .2rem; font-weight: 600; }
+button.note.black { background: var(--background); }
+button.note.lit, button.note.held { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button.note.lit:not(.held) { opacity: .74; }
+.mix-row, .macro-row, .scene-row { display: grid; align-items: center; grid-template-columns: minmax(6rem, 1fr) minmax(6rem, 1fr); column-gap: .5rem; row-gap: .2rem; border-top: 1px solid var(--border); padding: .5rem 0; }
+.mix-row strong { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.mix-row label, .macro-row label { display: flex; gap: .5rem; align-items: center; }
+.mix-row input, .macro-row input { min-width: 0; flex: 1; min-height: 44px; }
+.mix-actions { display: flex; gap: .5rem; grid-column: 1 / -1; }
+.scene-row { grid-template-columns: repeat(auto-fit, minmax(6rem, 1fr)); }
+.scene-row button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+footer { justify-content: space-between; }
+
+@media (max-width: 380px) {
+  main, .panel, #surface { padding-inline: .6rem; }
+  .grid, .transport, .track-bar { gap: .35rem; }
+  .transport button { padding-inline: .5rem; }
+  #tabs button { font-size: .86rem; }
+}

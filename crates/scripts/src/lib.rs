@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod bundle;
+mod declaration;
+mod exchange;
+mod listeners;
+mod patch;
 mod process;
+pub use bundle::{BundleScript, BundleScriptKind, review_bundle_script};
+pub use declaration::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
+pub use exchange::{ImportedTool, read_nota_tool};
+pub use listeners::{ListenerSession, ListenerSpec, ScriptInspection, StopMode};
 mod wire;
 #[cfg(feature = "worker")]
 pub mod worker;
@@ -10,6 +19,7 @@ mod worker_heap;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ndms_session::{Command, ProjectSession, SessionError, Stamp, TrackId};
@@ -17,7 +27,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, Track, Transport};
+use listeners::EventPermit;
+use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, RunMode, Track, Transport};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Fingerprint([u8; 32]);
@@ -76,11 +87,20 @@ pub enum ScriptError {
     Session(#[from] SessionError),
 }
 
+#[derive(Debug, Default)]
+struct Approval(AtomicBool);
+
+impl Approval {
+    fn revoked(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Local, in-memory approvals. Construct with the trusted installed worker path.
 #[derive(Clone)]
 pub struct ScriptHost {
     executable: PathBuf,
-    approvals: Arc<Mutex<HashMap<Fingerprint, Arc<()>>>>,
+    approvals: Arc<Mutex<HashMap<Fingerprint, Arc<Approval>>>>,
 }
 
 impl ScriptHost {
@@ -110,7 +130,9 @@ impl ScriptHost {
     }
 
     pub fn revoke(&self, fingerprint: Fingerprint) {
-        self.approvals.lock().unwrap().remove(&fingerprint);
+        if let Some(approval) = self.approvals.lock().unwrap().remove(&fingerprint) {
+            approval.0.store(true, Ordering::Release);
+        }
     }
 
     pub fn prepare(
@@ -120,13 +142,192 @@ impl ScriptHost {
         arguments: Value,
     ) -> Result<ScriptRun, ScriptError> {
         let fingerprint = Fingerprint::of(source)?;
-        let approval = self
-            .approvals
+        let approval = self.require_approval(fingerprint)?;
+        self.prepare_run(
+            session,
+            RunSource {
+                code: source.into(),
+                fingerprint,
+                approval,
+                review: None,
+            },
+            arguments,
+            RunMode::Run,
+        )
+    }
+
+    pub fn prepare_imported(
+        &self,
+        session: &ProjectSession,
+        imported: &ImportedTool,
+        arguments: Value,
+    ) -> Result<ScriptRun, ScriptError> {
+        let fingerprint = imported.fingerprint();
+        let approval = self.require_approval(fingerprint)?;
+        let code = imported.javascript()?.into_owned();
+        self.prepare_run(
+            session,
+            RunSource {
+                code,
+                fingerprint,
+                approval,
+                review: None,
+            },
+            arguments,
+            RunMode::Run,
+        )
+    }
+
+    pub fn prepare_bundle(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        arguments: Value,
+    ) -> Result<ScriptRun, ScriptError> {
+        self.prepare_reviewed(session, review, arguments, RunMode::Run)
+    }
+
+    pub fn prepare_bundle_inspection(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+    ) -> Result<ScriptRun, ScriptError> {
+        self.prepare_reviewed(session, review, serde_json::json!({}), RunMode::Inspect)
+    }
+
+    pub fn prepare_published_tool(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        declaration: &ToolDeclaration,
+        arguments: Value,
+    ) -> Result<ScriptRun, ScriptError> {
+        declaration.validate(true).map_err(ScriptError::Input)?;
+        if declaration.can == ToolAccess::Destroy {
+            return Err(ScriptError::Input("destroy tools cannot be published"));
+        }
+        let fields = arguments
+            .as_object()
+            .ok_or(ScriptError::Input("expected tool arguments object"))?;
+        declaration
+            .validate_arguments(fields)
+            .map_err(ScriptError::Input)?;
+        self.prepare_reviewed(
+            session,
+            review,
+            arguments,
+            RunMode::Published {
+                expected: declaration.clone(),
+            },
+        )
+    }
+
+    pub fn finish_inspection(
+        &self,
+        staged: StagedRun,
+        cancel: &Cancellation,
+    ) -> Result<ScriptInspection, ScriptError> {
+        if !matches!(staged.mode, RunMode::Inspect) || !staged.commands.is_empty() {
+            return Err(ScriptError::Input(
+                "expected a side-effect-free script inspection",
+            ));
+        }
+        self.verify_staged(&staged, cancel)?;
+        if let Some(tool) = &staged.declaration {
+            tool.validate(true).map_err(ScriptError::Input)?;
+        }
+        if staged.listeners.len() > listeners::MAX_LISTENERS {
+            return Err(ScriptError::Input("too many listeners"));
+        }
+        for listener in &staged.listeners {
+            listener.validate().map_err(ScriptError::Input)?;
+        }
+        Ok(ScriptInspection {
+            stamp: staged.stamp,
+            fingerprint: staged.fingerprint,
+            tool: staged.declaration,
+            listeners: staged.listeners,
+            approval: staged.approval,
+        })
+    }
+
+    pub fn start_listeners(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        inspection: &ScriptInspection,
+    ) -> Result<ListenerSession, ScriptError> {
+        review.verify(session.document())?;
+        if inspection.stamp != session.stamp()
+            || inspection.fingerprint != review.fingerprint()
+            || inspection.listeners.is_empty()
+        {
+            return Err(ScriptError::Input(
+                "expected a current inspection with listeners",
+            ));
+        }
+        check_approval(
+            &self.approvals.lock().unwrap(),
+            review.fingerprint(),
+            &inspection.approval,
+        )?;
+        Ok(ListenerSession {
+            review: review.clone(),
+            generation: session.stamp().generation,
+            cancel: Cancellation::default(),
+            preview: None,
+            listeners: inspection.listeners.clone(),
+            approval: inspection.approval.clone(),
+            in_flight: Arc::default(),
+        })
+    }
+
+    fn prepare_reviewed(
+        &self,
+        session: &ProjectSession,
+        review: &BundleScript,
+        arguments: Value,
+        mode: RunMode,
+    ) -> Result<ScriptRun, ScriptError> {
+        let fingerprint = review.fingerprint();
+        let approval = self.require_approval(fingerprint)?;
+        review.verify(session.document())?;
+        let code = review.javascript()?.into_owned();
+        self.prepare_run(
+            session,
+            RunSource {
+                code,
+                fingerprint,
+                approval,
+                review: Some(review.clone()),
+            },
+            arguments,
+            mode,
+        )
+    }
+
+    fn require_approval(&self, fingerprint: Fingerprint) -> Result<Arc<Approval>, ScriptError> {
+        self.approvals
             .lock()
             .unwrap()
             .get(&fingerprint)
             .cloned()
-            .ok_or(ScriptError::Unapproved(fingerprint))?;
+            .ok_or(ScriptError::Unapproved(fingerprint))
+    }
+
+    fn prepare_run(
+        &self,
+        session: &ProjectSession,
+        source: RunSource,
+        arguments: Value,
+        mode: RunMode,
+    ) -> Result<ScriptRun, ScriptError> {
+        let RunSource {
+            code,
+            fingerprint,
+            approval,
+            review,
+        } = source;
         if !arguments.is_object() || serde_json::to_vec(&arguments)?.len() > MAX_ARGUMENTS {
             return Err(ScriptError::Input("expected a bounded arguments object"));
         }
@@ -152,7 +353,8 @@ impl ScriptHost {
         }
         Ok(ScriptRun {
             request: Request {
-                source: source.into(),
+                mode,
+                source: code,
                 arguments,
                 tracks: views,
                 transport: Transport::new(&session.document().manifest()["transport"]),
@@ -161,6 +363,8 @@ impl ScriptHost {
             fingerprint,
             approval,
             ids,
+            review,
+            event_permit: None,
         })
     }
 
@@ -192,6 +396,13 @@ impl ScriptHost {
             stamp: run.stamp,
             fingerprint: run.fingerprint,
             approval: run.approval,
+            review: run.review,
+            event_permit: run.event_permit,
+            mode: run.request.mode,
+            cancel: cancel.clone(),
+            declaration: output.declaration,
+            listeners: output.listeners,
+            stop_mode: output.stop_mode,
             result: output.result,
             log: output.log,
         })
@@ -204,6 +415,24 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
     ) -> Result<RunResult, ScriptError> {
+        if !matches!(staged.mode, RunMode::Run | RunMode::Published { .. }) {
+            return Err(ScriptError::Input(
+                "result requires its inspection or listener owner",
+            ));
+        }
+        self.commit_run(session, staged, cancel)
+    }
+
+    fn commit_run(
+        &self,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+        cancel: &Cancellation,
+    ) -> Result<RunResult, ScriptError> {
+        self.verify_staged(&staged, cancel)?;
+        if let Some(review) = &staged.review {
+            review.verify(session.document())?;
+        }
         let preview = session.preview(staged.stamp, &staged.commands)?;
         let cancelled = cancel.0.lock().unwrap();
         if *cancelled {
@@ -212,19 +441,30 @@ impl ScriptHost {
         let approvals = self.approvals.lock().unwrap();
         check_approval(&approvals, staged.fingerprint, &staged.approval)?;
         let stamp = session.commit_preview(preview)?;
-        Ok(RunResult {
-            stamp,
-            fingerprint: staged.fingerprint,
-            result: staged.result,
-            log: staged.log,
-        })
+        Ok(staged.into_result(stamp))
+    }
+
+    fn verify_staged(&self, staged: &StagedRun, cancel: &Cancellation) -> Result<(), ScriptError> {
+        if !Arc::ptr_eq(&staged.cancel.0, &cancel.0) {
+            return Err(ScriptError::Input(
+                "incorrect cancellation token for this result",
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(ScriptError::Cancelled);
+        }
+        check_approval(
+            &self.approvals.lock().unwrap(),
+            staged.fingerprint,
+            &staged.approval,
+        )
     }
 }
 
 fn check_approval(
-    approvals: &HashMap<Fingerprint, Arc<()>>,
+    approvals: &HashMap<Fingerprint, Arc<Approval>>,
     fingerprint: Fingerprint,
-    approval: &Arc<()>,
+    approval: &Arc<Approval>,
 ) -> Result<(), ScriptError> {
     if approvals
         .get(&fingerprint)
@@ -236,21 +476,48 @@ fn check_approval(
     }
 }
 
+struct RunSource {
+    code: String,
+    fingerprint: Fingerprint,
+    approval: Arc<Approval>,
+    review: Option<BundleScript>,
+}
+
 pub struct ScriptRun {
     request: Request,
     stamp: Stamp,
     fingerprint: Fingerprint,
-    approval: Arc<()>,
+    approval: Arc<Approval>,
     ids: Vec<(u32, TrackId)>,
+    review: Option<BundleScript>,
+    event_permit: Option<EventPermit>,
 }
 
 pub struct StagedRun {
     commands: Vec<Command>,
+    event_permit: Option<EventPermit>,
+    review: Option<BundleScript>,
+    mode: RunMode,
+    cancel: Cancellation,
+    declaration: Option<ToolDeclaration>,
+    listeners: Vec<ListenerSpec>,
+    stop_mode: Option<StopMode>,
     stamp: Stamp,
     fingerprint: Fingerprint,
-    approval: Arc<()>,
+    approval: Arc<Approval>,
     result: Value,
     log: Vec<String>,
+}
+
+impl StagedRun {
+    fn into_result(self, stamp: Stamp) -> RunResult {
+        RunResult {
+            stamp,
+            fingerprint: self.fingerprint,
+            result: self.result,
+            log: self.log,
+        }
+    }
 }
 
 #[derive(Debug)]

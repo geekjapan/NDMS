@@ -6,7 +6,7 @@ use ndms_session::{Command, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ScriptError;
+use crate::{ListenerSpec, ScriptError, StopMode, ToolDeclaration};
 
 pub(crate) const MAX_SOURCE: usize = 256 * 1024;
 pub(crate) const MAX_ARGUMENTS: usize = 16 * 1024;
@@ -14,11 +14,29 @@ pub(crate) const MAX_TRACKS: usize = 1024;
 pub(crate) const MAX_EDITS: usize = 256;
 pub(crate) const MAX_REQUEST: usize = 3 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE: usize = 512 * 1024;
-pub(crate) const RUN_TIME: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunMode {
+    Run,
+    Inspect,
+    Published { expected: ToolDeclaration },
+    Event { event: String },
+}
+
+impl RunMode {
+    pub(crate) fn timeout(&self) -> Duration {
+        match self {
+            Self::Event { .. } => Duration::from_millis(50),
+            _ => Duration::from_secs(2),
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    pub mode: RunMode,
     pub source: String,
     pub arguments: Value,
     pub tracks: Vec<Track>,
@@ -92,6 +110,9 @@ pub(crate) struct Output {
     pub edits: Vec<Edit>,
     pub result: Value,
     pub log: Vec<String>,
+    pub declaration: Option<ToolDeclaration>,
+    pub listeners: Vec<ListenerSpec>,
+    pub stop_mode: Option<StopMode>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -108,6 +129,24 @@ pub(crate) enum Edit {
     SetTrackMute { track_id: u32, mute: bool },
     SetTrackSolo { track_id: u32, solo: bool },
     SetTempo { bpm: f64 },
+}
+
+pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
+    ("rename_track", &["trackId", "name"]),
+    ("set_track_volume", &["trackId", "volume"]),
+    ("set_track_pan", &["trackId", "pan"]),
+    ("set_track_mute", &["trackId", "mute"]),
+    ("set_track_solo", &["trackId", "solo"]),
+    ("set_tempo", &["bpm"]),
+    ("get_overview", &[]),
+    ("get_transport", &[]),
+];
+
+pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
+    OPERATIONS
+        .iter()
+        .find(|(name, _)| *name == operation)
+        .map(|(_, fields)| *fields)
 }
 
 impl Edit {

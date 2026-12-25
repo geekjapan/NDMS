@@ -5,8 +5,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ndms_engine::Renderer;
-use ndms_export::{ExportError, ExportFormat, ExportOptions, export_mix, export_stems};
+use ndms_engine::{RenderError, Renderer};
+use ndms_export::{
+    ExportError, ExportFormat, ExportOptions, ExportRenderer, export_mix, export_mix_with_renderer,
+    export_stems, export_stems_with_renderer,
+};
 use ndms_import::{decode, decode_with_metadata};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
@@ -364,4 +367,216 @@ fn stems_preserve_group_and_return_paths() {
     for (sum, mix) in sum.as_flattened().iter().zip(mix.frames.as_flattened()) {
         assert!((sum - mix).abs() < 1e-6, "stem sum {sum} vs mix {mix}");
     }
+}
+
+#[test]
+fn injected_renderer_fault_discards_mix_and_every_stem() {
+    struct FailsAfter {
+        inner: Renderer,
+        fail_at: u64,
+    }
+
+    impl ExportRenderer for FailsAfter {
+        fn sample_rate(&self) -> u32 {
+            self.inner.sample_rate()
+        }
+
+        fn position(&self) -> u64 {
+            self.inner.position()
+        }
+
+        fn duration_frames(&self) -> u64 {
+            self.inner.duration_frames()
+        }
+
+        fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
+            if self.position() >= self.fail_at {
+                return Err(RenderError::InvalidSetting("test worker exited".into()));
+            }
+            self.inner.render_block(output)
+        }
+    }
+
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 2, FRAMES);
+    let cancel = AtomicBool::new(false);
+    let count = fs::read_dir(root.path()).unwrap().count();
+    let options = ExportOptions::default();
+    let path = root.path().join("mix.wav");
+    for normalize in [false, true] {
+        let result = export_mix_with_renderer(
+            &doc,
+            &path,
+            &ExportOptions {
+                normalize,
+                ..options.clone()
+            },
+            &cancel,
+            |doc, rate| {
+                Ok(FailsAfter {
+                    inner: Renderer::prepare(doc, rate)?,
+                    fail_at: 4096,
+                })
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(ExportError::Render(RenderError::InvalidSetting(_)))
+        ));
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), count);
+    }
+
+    let stem_dir = root.path().join("stems");
+    let mut prepares = 0;
+    let result = export_stems_with_renderer(&doc, &stem_dir, &options, &cancel, |doc, rate| {
+        prepares += 1;
+        Ok(FailsAfter {
+            inner: Renderer::prepare(doc, rate)?,
+            fail_at: if prepares == 3 { 4096 } else { u64::MAX },
+        })
+    });
+    assert!(matches!(
+        result,
+        Err(ExportError::Render(RenderError::InvalidSetting(_)))
+    ));
+    assert_eq!(prepares, 3);
+    assert!(!stem_dir.exists());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), count);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires NDMS_TEST_PLUGIN_HOST pointing to the built approved stock-AU worker"]
+fn hosted_offline_mix_and_stems_are_wet_and_deterministic() {
+    use ndms_engine::{
+        HostedInsertError, HostedNode, HostedOfflineRenderer, PreparedHostedInsert,
+        PreparedOfflineHostedInsert,
+    };
+    use ndms_plugins::{PlaybackConfig, PluginEvent, PluginHost, PluginId, start_playback};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let worker: std::path::PathBuf = std::env::var_os("NDMS_TEST_PLUGIN_HOST")
+        .expect("NDMS_TEST_PLUGIN_HOST must be set")
+        .into();
+    let root = TempDir::new().unwrap();
+    let dry = impulses(root.path(), 2, FRAMES);
+    let mut manifest = dry.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([
+        {"builtinKind": -1, "pluginId": "au:aufx:lpas:appl", "bypassed": false}
+    ]);
+    let wet_doc = dry.with_manifest(manifest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let options = ExportOptions {
+        range: Some(2040..FRAMES as u64),
+        block_size: 113,
+        normalize: true,
+        ..ExportOptions::default()
+    };
+    let prepare = |doc: &ProjectDocument, rate| -> Result<HostedOfflineRenderer, ExportError> {
+        let mut host = PluginHost::open(
+            &worker,
+            PluginId::AppleLowPass,
+            rate,
+            Duration::from_secs(5),
+        )
+        .map_err(HostedInsertError::from)
+        .map_err(RenderError::from)?;
+        host.set_parameter(0, 350.0)
+            .map_err(HostedInsertError::from)
+            .map_err(RenderError::from)?;
+        let insert = PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, host)
+            .map_err(RenderError::from)?;
+        Ok(HostedOfflineRenderer::prepare(doc, rate, vec![insert])?)
+    };
+
+    let mix_path = root.path().join("wet.wav");
+    let mix = export_mix_with_renderer(&wet_doc, &mix_path, &options, &cancel, prepare).unwrap();
+    let actual = Audio::read(&mix_path).unwrap();
+    assert!(
+        actual
+            .frames
+            .as_flattened()
+            .iter()
+            .any(|value| value.abs() > 0.01)
+    );
+
+    // The impulse response continues after either source could produce delayed dry PCM.
+    assert!(
+        actual.frames[100..150]
+            .as_flattened()
+            .iter()
+            .any(|sample| sample.abs() > 1e-4)
+    );
+
+    let dry_path = root.path().join("dry.wav");
+    export_mix(&dry, &dry_path, &options, &cancel).unwrap();
+    assert_ne!(Audio::read(&dry_path).unwrap().frames, actual.frames);
+
+    let again = root.path().join("wet_again.wav");
+    let different_blocks = ExportOptions {
+        block_size: 191,
+        ..options.clone()
+    };
+    export_mix_with_renderer(&wet_doc, &again, &different_blocks, &cancel, prepare).unwrap();
+    assert_eq!(Audio::read(&again).unwrap().frames, actual.frames);
+
+    let stem_root = root.path().join("hosted_stems");
+    let stems =
+        export_stems_with_renderer(&wet_doc, &stem_root, &options, &cancel, prepare).unwrap();
+    assert_eq!(stems.gain, mix.gain);
+    assert_eq!(stems.frames, mix.frames);
+    assert_eq!(stems.files.len(), 2);
+    let first = Audio::read(&stems.files[0]).unwrap();
+    let second = Audio::read(&stems.files[1]).unwrap();
+    for ((first, second), actual) in first
+        .frames
+        .as_flattened()
+        .iter()
+        .zip(second.frames.as_flattened())
+        .zip(actual.frames.as_flattened())
+    {
+        assert!((first + second - actual).abs() < 1e-6);
+    }
+
+    let would_be_dry = root.path().join("realtime.wav");
+    let result =
+        export_mix_with_renderer(&wet_doc, &would_be_dry, &options, &cancel, |doc, rate| {
+            let (mut control, endpoint) = start_playback(PlaybackConfig {
+                worker: worker.clone(),
+                id: PluginId::AppleLowPass,
+                sample_rate: rate,
+                initial_state: None,
+                timeout: Duration::from_secs(5),
+            })
+            .map_err(HostedInsertError::from)
+            .map_err(RenderError::from)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(event) = control.poll_event() {
+                    assert!(matches!(event, PluginEvent::Ready(_)));
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let insert = PreparedHostedInsert::new(
+                HostedNode::Track(0),
+                0,
+                endpoint,
+                Arc::new(Mutex::new(control)),
+            )
+            .map_err(RenderError::from)?;
+            Ok(Renderer::prepare_with_hosted_inserts(
+                doc,
+                rate,
+                vec![insert],
+            )?)
+        });
+    assert!(matches!(
+        result,
+        Err(ExportError::Render(RenderError::Unsupported { .. }))
+    ));
+    assert!(!would_be_dry.exists());
 }

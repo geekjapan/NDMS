@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, Thread},
+    time::Duration,
+};
+
+use crate::wire;
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::{
+    AudioBlock, BLOCK_FRAMES, EditorInfo, PluginError, PluginHost, PluginId, PluginInfo,
+    PluginState,
+};
+
+const MAX_CALLBACK_FRAMES: usize = 65_536;
+const SILENCE: AudioBlock = [[0.0; 2]; BLOCK_FRAMES];
+const CONTROL_QUEUE_CAPACITY: usize = 16;
+
+/// The binary path belongs to the app installation. The project supplies neither paths nor IDs.
+pub struct PlaybackConfig {
+    pub worker: PathBuf,
+    pub id: PluginId,
+    pub sample_rate: u32,
+    pub initial_state: Option<PluginState>,
+    pub timeout: Duration,
+}
+
+#[derive(Debug)]
+pub enum PluginCommand {
+    OpenEditor,
+    EditorStatus,
+    CloseEditor,
+    SaveState,
+    RestoreState(PluginState),
+    SetParameter { id: u32, value: f32 },
+    Reset,
+}
+
+#[derive(Debug)]
+pub enum PluginEvent {
+    Ready(PluginInfo),
+    EditorChanged(Option<EditorInfo>),
+    StateSaved(PluginState),
+    StateRestored,
+    ParameterSet,
+    Reset,
+    Failed(PluginError),
+    CommandRejected(PluginError),
+}
+
+pub struct PluginControl {
+    commands: SyncSender<PluginCommand>,
+    events: Consumer<PluginEvent>,
+    stop: Arc<AtomicBool>,
+    status: Arc<PlaybackStatus>,
+    worker: Thread,
+}
+
+impl PluginControl {
+    pub fn try_command(&self, command: PluginCommand) -> Result<(), TrySendError<PluginCommand>> {
+        self.commands.try_send(command)?;
+        self.worker.unpark();
+        Ok(())
+    }
+
+    pub fn poll_event(&mut self) -> Option<PluginEvent> {
+        self.events.pop().ok()
+    }
+}
+
+impl Drop for PluginControl {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.unpark();
+    }
+}
+
+struct PlaybackStatus {
+    // Zero means the effect has no active worker.
+    revision: AtomicU64,
+    latency_frames: AtomicU32,
+    continuity: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct Block {
+    sequence: u64,
+    revision: u64,
+    continuity: u64,
+    audio: AudioBlock,
+}
+
+/// Audio callback endpoint. Call once per 64 stereo frames, and reclaim on the control thread.
+pub struct PluginEffect {
+    input: Producer<Block>,
+    output: Consumer<Block>,
+    status: Arc<PlaybackStatus>,
+    sequence: u64,
+    id: PluginId,
+    sample_rate: u32,
+    dry: Box<[(u64, AudioBlock)]>,
+    dry_cursor: usize,
+    warm_tiles: usize,
+    underruns: u64,
+    late_blocks: u64,
+}
+
+impl PluginEffect {
+    /// Returns the delayed block. During startup or a deadline miss, returns that block dry.
+    pub fn process(&mut self, input: &AudioBlock) -> AudioBlock {
+        let output = self.take_previous_block();
+        self.submit_block(input);
+        output
+    }
+
+    /// Call once at the beginning of each 64-frame tile, before submitting the tile.
+    pub fn take_previous_block(&mut self) -> AudioBlock {
+        self.take_previous_wet().unwrap_or_else(|| {
+            if self.warm_tiles == self.dry.len() {
+                self.dry[self.dry_cursor].1
+            } else {
+                SILENCE
+            }
+        })
+    }
+
+    /// Takes the delayed wet tile, if ready, for callers with a separately aligned dry path.
+    pub fn take_previous_wet(&mut self) -> Option<AudioBlock> {
+        let revision = self.status.revision.load(Ordering::Acquire);
+        let continuity = self.status.continuity.load(Ordering::Relaxed);
+        let expected = self.sequence.wrapping_sub(self.dry.len() as u64);
+        let mut wet = None;
+        // Observe at most the queue length at entry even if the worker is adding replies.
+        for _ in 0..self.output.slots() {
+            let Ok(&block) = self.output.peek() else {
+                break;
+            };
+            if revision == 0 || block.revision != revision || block.continuity != continuity {
+                let _ = self.output.pop();
+                continue;
+            }
+            let age = expected.wrapping_sub(block.sequence);
+            if age > u64::MAX / 2 {
+                break;
+            }
+            let _ = self.output.pop();
+            if age == 0 {
+                wet = Some(block.audio);
+                break;
+            }
+            self.late_blocks = self.late_blocks.saturating_add(1);
+        }
+        if revision != 0
+            && self.warm_tiles == self.dry.len()
+            && revision == self.dry[self.dry_cursor].0
+            && wet.is_none()
+        {
+            self.underruns = self.underruns.saturating_add(1);
+        }
+        wet
+    }
+
+    /// Call after collecting the tile's 64 input frames.
+    pub fn submit_block(&mut self, input: &AudioBlock) {
+        let revision = self.status.revision.load(Ordering::Acquire);
+        if revision != 0 {
+            let _ = self.input.push(Block {
+                sequence: self.sequence,
+                revision,
+                continuity: self.status.continuity.load(Ordering::Relaxed),
+                audio: *input,
+            });
+        }
+        self.dry[self.dry_cursor] = (revision, *input);
+        self.dry_cursor = (self.dry_cursor + 1) % self.dry.len();
+        self.warm_tiles = (self.warm_tiles + 1).min(self.dry.len());
+        self.sequence = self.sequence.wrapping_add(1);
+    }
+
+    /// Discards the old timeline's delayed audio and schedules a native reset before the next tile.
+    pub fn reset_audio(&mut self) {
+        self.status.continuity.fetch_add(1, Ordering::Release);
+        self.warm_tiles = 0;
+    }
+
+    pub fn plugin_id(&self) -> PluginId {
+        self.id
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.status.revision.load(Ordering::Acquire) != 0
+    }
+
+    pub fn belongs_to(&self, control: &PluginControl) -> bool {
+        Arc::ptr_eq(&self.status, &control.status)
+    }
+
+    pub fn intrinsic_latency_frames(&self) -> u32 {
+        self.status.latency_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn pipeline_latency_frames(&self) -> u32 {
+        (self.dry.len() * BLOCK_FRAMES) as u32
+    }
+
+    pub fn latency_frames(&self) -> u32 {
+        self.intrinsic_latency_frames()
+            .saturating_add(self.pipeline_latency_frames())
+    }
+
+    /// Counts prior active submissions that did not have a wet result at their deadline.
+    pub fn underruns(&self) -> u64 {
+        self.underruns
+    }
+
+    /// Counts arriving wet blocks discarded because their deadline already passed.
+    pub fn late_blocks(&self) -> u64 {
+        self.late_blocks
+    }
+}
+
+/// Starts loading on a background thread. Keep the returned control alive while the effect plays.
+pub fn start_playback(
+    config: PlaybackConfig,
+) -> Result<(PluginControl, PluginEffect), PluginError> {
+    start_playback_for_callback(config, BLOCK_FRAMES)
+}
+
+/// The pipeline holds one maximum device callback, rounded up to whole 64-frame tiles.
+pub fn start_playback_for_callback(
+    config: PlaybackConfig,
+    max_callback_frames: usize,
+) -> Result<(PluginControl, PluginEffect), PluginError> {
+    start_worker(config, None, max_callback_frames)
+}
+
+/// Starts playback for the exact binary or bundle approved by the caller.
+pub fn start_binary_playback_for_callback(
+    config: PlaybackConfig,
+    path: &Path,
+    max_callback_frames: usize,
+) -> Result<(PluginControl, PluginEffect), PluginError> {
+    let format = config
+        .id
+        .binary_format()
+        .ok_or(PluginError::InvalidRequest("expected a binary plugin ID"))?;
+    let path = wire::select_binary(format, path)?;
+    start_worker(config, Some(path), max_callback_frames)
+}
+
+fn start_worker(
+    config: PlaybackConfig,
+    path: Option<PathBuf>,
+    max_callback_frames: usize,
+) -> Result<(PluginControl, PluginEffect), PluginError> {
+    if !(1..=MAX_CALLBACK_FRAMES).contains(&max_callback_frames) {
+        return Err(PluginError::InvalidRequest(
+            "invalid maximum device callback size",
+        ));
+    }
+    let delay_tiles = max_callback_frames.div_ceil(BLOCK_FRAMES);
+    let audio_capacity = 2 * delay_tiles + 4;
+    if let Some(state) = &config.initial_state {
+        state.validate_for(config.id)?;
+    }
+    let status = Arc::new(PlaybackStatus {
+        revision: AtomicU64::new(0),
+        latency_frames: AtomicU32::new(0),
+        continuity: AtomicU64::new(0),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (input, render_input) = RingBuffer::new(audio_capacity);
+    let (render_output, output) = RingBuffer::new(audio_capacity);
+    let (commands, control_input) = mpsc::sync_channel(CONTROL_QUEUE_CAPACITY);
+    let (events_out, events) = RingBuffer::new(CONTROL_QUEUE_CAPACITY);
+    let id = config.id;
+    let sample_rate = config.sample_rate;
+    let async_status = status.clone();
+    let async_stop = stop.clone();
+    let worker = thread::Builder::new()
+        .name("ndms-plugin-playback".into())
+        .spawn(move || {
+            let mut worker = PlaybackWorker {
+                status: async_status,
+                stop: async_stop,
+                render_input,
+                render_output,
+                commands: control_input,
+                events: events_out,
+            };
+            let result = worker.run(config, path.as_deref());
+            worker.status.revision.store(0, Ordering::Release);
+            if let Err(error) = result {
+                let _ = worker.events.push(PluginEvent::Failed(error));
+            }
+        })?
+        .thread()
+        .clone();
+    let effect = PluginEffect {
+        input,
+        output,
+        status: status.clone(),
+        sequence: 0,
+        id,
+        sample_rate,
+        dry: vec![(0, SILENCE); delay_tiles].into_boxed_slice(),
+        dry_cursor: 0,
+        warm_tiles: 0,
+        underruns: 0,
+        late_blocks: 0,
+    };
+    Ok((
+        PluginControl {
+            commands,
+            events,
+            stop,
+            status,
+            worker,
+        },
+        effect,
+    ))
+}
+
+struct PlaybackWorker {
+    status: Arc<PlaybackStatus>,
+    stop: Arc<AtomicBool>,
+    render_input: Consumer<Block>,
+    render_output: Producer<Block>,
+    commands: Receiver<PluginCommand>,
+    events: Producer<PluginEvent>,
+}
+
+impl PlaybackWorker {
+    fn run(&mut self, config: PlaybackConfig, path: Option<&Path>) -> Result<(), PluginError> {
+        let mut host = match path {
+            Some(path) => PluginHost::open_binary(
+                &config.worker,
+                config.id,
+                path,
+                config.sample_rate,
+                config.timeout,
+            ),
+            None => PluginHost::open(
+                &config.worker,
+                config.id,
+                config.sample_rate,
+                config.timeout,
+            ),
+        }?;
+        if let Some(state) = config.initial_state {
+            host.restore_state(&state)?;
+        }
+        let mut revision = 1;
+        self.status
+            .latency_frames
+            .store(host.info().latency_frames, Ordering::Relaxed);
+        self.status.revision.store(revision, Ordering::Release);
+        let _ = self.events.push(PluginEvent::Ready(host.info().clone()));
+        let mut previous: Option<(u64, u64)> = None;
+        while !self.stop.load(Ordering::Acquire) {
+            // Reserve one slot for a terminal error if the control consumer is stalled.
+            if self.events.slots() > 1
+                && let Ok(command) = self.commands.try_recv()
+            {
+                let (event, invalidates_audio) = match handle_command(&mut host, command) {
+                    Ok(result) => result,
+                    Err(
+                        error @ (PluginError::InvalidRequest(_)
+                        | PluginError::InvalidState
+                        | PluginError::Rejected(_)),
+                    ) => (PluginEvent::CommandRejected(error), false),
+                    Err(error) => return Err(error),
+                };
+                if invalidates_audio {
+                    revision = revision.wrapping_add(1).max(1);
+                    self.status.revision.store(revision, Ordering::Release);
+                }
+                let _ = self.events.push(event);
+            }
+            if let Ok(mut block) = self.render_input.pop() {
+                if block.revision != revision
+                    || block.continuity != self.status.continuity.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                if previous.is_some_and(|(sequence, continuity)| {
+                    sequence.wrapping_add(1) != block.sequence || continuity != block.continuity
+                }) {
+                    host.reset()?;
+                }
+                previous = Some((block.sequence, block.continuity));
+                block.audio = host.process(&block.audio, &[])?;
+                let _ = self.render_output.push(block);
+            } else {
+                thread::park_timeout(Duration::from_micros(200));
+            }
+        }
+        self.status.revision.store(0, Ordering::Release);
+        host.close()
+    }
+}
+
+fn handle_command(
+    host: &mut PluginHost,
+    command: PluginCommand,
+) -> Result<(PluginEvent, bool), PluginError> {
+    Ok(match command {
+        PluginCommand::OpenEditor => (PluginEvent::EditorChanged(Some(host.open_editor()?)), false),
+        PluginCommand::EditorStatus => (PluginEvent::EditorChanged(host.editor_status()?), false),
+        PluginCommand::CloseEditor => {
+            host.close_editor()?;
+            (PluginEvent::EditorChanged(None), false)
+        }
+        PluginCommand::SaveState => (PluginEvent::StateSaved(host.save_state()?), false),
+        PluginCommand::RestoreState(state) => {
+            host.restore_state(&state)?;
+            host.reset()?;
+            (PluginEvent::StateRestored, true)
+        }
+        PluginCommand::SetParameter { id, value } => {
+            host.set_parameter(id, value)?;
+            (PluginEvent::ParameterSet, true)
+        }
+        PluginCommand::Reset => {
+            host.reset()?;
+            (PluginEvent::Reset, true)
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_wet_block_is_discarded_instead_of_played_out_of_order() {
+        let (input, _render_input) = RingBuffer::new(4);
+        let (mut render_output, output) = RingBuffer::new(4);
+        let status = Arc::new(PlaybackStatus {
+            revision: AtomicU64::new(1),
+            latency_frames: AtomicU32::new(0),
+            continuity: AtomicU64::new(0),
+        });
+        let silence = [[0.0; 2]; BLOCK_FRAMES];
+        let dry = [[0.125, 0.25]; BLOCK_FRAMES];
+        let wet = [[0.375, 0.5]; BLOCK_FRAMES];
+        let mut effect = PluginEffect {
+            input,
+            output,
+            status,
+            sequence: 0,
+            id: PluginId::AppleLowPass,
+            sample_rate: 48_000,
+            dry: Box::new([(0, silence)]),
+            dry_cursor: 0,
+            warm_tiles: 0,
+            underruns: 0,
+            late_blocks: 0,
+        };
+        assert_eq!(effect.process(&dry), silence);
+        assert_eq!(effect.process(&dry), dry);
+        assert!(
+            render_output
+                .push(Block {
+                    sequence: 0,
+                    revision: 1,
+                    continuity: 0,
+                    audio: wet
+                })
+                .is_ok()
+        );
+        assert_eq!(effect.process(&silence), dry);
+        assert!(
+            render_output
+                .push(Block {
+                    sequence: 2,
+                    revision: 1,
+                    continuity: 0,
+                    audio: wet
+                })
+                .is_ok()
+        );
+        assert_eq!(effect.process(&silence), wet);
+        assert_eq!(effect.underruns(), 2);
+        assert_eq!(effect.late_blocks(), 1);
+        effect.reset_audio();
+        assert!(
+            render_output
+                .push(Block {
+                    sequence: 3,
+                    revision: 1,
+                    continuity: 0,
+                    audio: wet
+                })
+                .is_ok()
+        );
+        assert_eq!(effect.take_previous_block(), silence);
+        effect.submit_block(&dry);
+        assert_eq!(effect.take_previous_block(), dry);
+    }
+
+    #[test]
+    fn callback_sized_warmup_keeps_future_tiles_available() {
+        let (input, _render_input) = RingBuffer::new(12);
+        let (mut render_output, output) = RingBuffer::new(12);
+        let status = Arc::new(PlaybackStatus {
+            revision: AtomicU64::new(1),
+            latency_frames: AtomicU32::new(17),
+            continuity: AtomicU64::new(0),
+        });
+        let mut effect = PluginEffect {
+            input,
+            output,
+            status,
+            sequence: 0,
+            id: PluginId::AppleLowPass,
+            sample_rate: 48_000,
+            dry: Box::new([(0, SILENCE); 8]),
+            dry_cursor: 0,
+            warm_tiles: 0,
+            underruns: 0,
+            late_blocks: 0,
+        };
+        for sequence in 0..8 {
+            assert_eq!(effect.take_previous_wet(), None);
+            effect.submit_block(&SILENCE);
+            assert!(
+                render_output
+                    .push(Block {
+                        sequence,
+                        revision: 1,
+                        continuity: 0,
+                        audio: [[sequence as f32, 0.0]; BLOCK_FRAMES],
+                    })
+                    .is_ok()
+            );
+        }
+        for sequence in 0..8 {
+            assert_eq!(
+                effect.take_previous_wet(),
+                Some([[sequence as f32, 0.0]; BLOCK_FRAMES])
+            );
+            effect.submit_block(&SILENCE);
+        }
+        assert_eq!(effect.pipeline_latency_frames(), 512);
+        assert_eq!(effect.latency_frames(), 529);
+        assert_eq!(effect.underruns(), 0);
+        assert_eq!(effect.late_blocks(), 0);
+    }
+}

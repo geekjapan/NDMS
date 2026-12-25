@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// MIDI trim semantics follow Nota ClipArrangementOps.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_media::Audio;
 use ndms_transport::TempoMap;
@@ -56,6 +58,10 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             set_number(clip, "lengthBeats", *length_beats, 0.)?;
         }
+        TrimMidiClipStart { clip, start_beat } => {
+            let pos = position(edit, *clip, ClipKind::Midi)?;
+            trim_midi_start(edit.clip_mut(pos)?, *start_beat)?;
+        }
         SetAudioClipTrim {
             clip,
             source_offset_frames,
@@ -97,6 +103,92 @@ fn position(
         return Err(SessionError::InvalidEdit("clip has the wrong media kind"));
     }
     Ok(pos)
+}
+
+fn trim_midi_start(clip: &mut Value, start: f64) -> Result<(), SessionError> {
+    let previous_start = beat(clip, "startBeat", 0.)?;
+    let previous_length = beat(clip, "lengthBeats", 0.)?;
+    let delta = start - previous_start;
+    let length = previous_length - delta;
+    validate_span(start, length)?;
+    if length < 0.0001 {
+        return Err(SessionError::InvalidEdit(
+            "trim must leave at least 0.0001 beat",
+        ));
+    }
+    if delta == 0. {
+        return Ok(());
+    }
+    if let Some(region) = clip.get_mut("loop").filter(|region| !region.is_null()) {
+        let offset = beat(region, "offset", 0.)? + delta;
+        if !offset.is_finite() {
+            return Err(SessionError::InvalidEdit("midi loop offset is not finite"));
+        }
+        set_number(region, "offset", offset, 0.)?;
+        if !region["duration"].is_null() {
+            set_number(region, "duration", length, 0.)?;
+        }
+    } else {
+        for (key, time) in [
+            ("notes", "start"),
+            ("velocityEnvelope", "beat"),
+            ("volumeEnvelope", "beat"),
+            ("events", "beat"),
+        ] {
+            if let Some(points) = clip.get_mut(key).filter(|points| !points.is_null()) {
+                let points = points
+                    .as_array_mut()
+                    .ok_or(SessionError::MalformedField(key))?;
+                for point in points {
+                    let next = beat(point, time, 0.)? - delta;
+                    if !next.is_finite() {
+                        return Err(SessionError::InvalidEdit(
+                            "trim would overflow a source time",
+                        ));
+                    }
+                    set_number(point, time, next, 0.)?;
+                }
+            }
+        }
+        if let Some(controllers) = clip.get_mut("controllers").filter(|value| !value.is_null()) {
+            let controllers = controllers
+                .as_array_mut()
+                .ok_or(SessionError::MalformedField("controllers"))?;
+            for curve in controllers {
+                let points = curve
+                    .get_mut("beats")
+                    .and_then(Value::as_array_mut)
+                    .ok_or(SessionError::MalformedField("controller beats"))?;
+                for point in points {
+                    let current = point
+                        .as_f64()
+                        .ok_or(SessionError::MalformedField("controller beat"))?;
+                    let next = current - delta;
+                    if !next.is_finite() {
+                        return Err(SessionError::InvalidEdit(
+                            "trim would overflow a controller beat",
+                        ));
+                    }
+                    *point = json!(next);
+                }
+            }
+        }
+        object(clip, "midi clip")?.remove("clipSourceId");
+    }
+    set_number(clip, "startBeat", start, 0.)?;
+    set_number(clip, "lengthBeats", length, 0.)?;
+    Ok(())
+}
+
+fn beat(value: &Value, field: &'static str, default: f64) -> Result<f64, SessionError> {
+    match value.get(field).filter(|value| !value.is_null()) {
+        None if value.is_object() => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|beat| beat.is_finite())
+            .ok_or(SessionError::MalformedField(field)),
+        None => Err(SessionError::MalformedField(field)),
+    }
 }
 
 fn set_loop(

@@ -259,6 +259,27 @@ impl Device {
         ))
     }
 
+    pub(crate) fn validate_prepared(&self, config: &OutputConfig) -> Result<(), IoError> {
+        if !is_alive(self.id) || id(self.id).as_ref() != Some(&config.device_id) {
+            return Err(IoError::AudioDeviceUnavailable(config.device_id.clone()));
+        }
+        verify_setting(
+            "sample rate",
+            Some(config.sample_rate),
+            sample_rate(self.id),
+        )?;
+        verify_setting(
+            "output channel count",
+            Some(u32::from(config.channels)),
+            channels(self.id, kAudioObjectPropertyScopeOutput).map(u32::from),
+        )?;
+        verify_setting(
+            "buffer frames",
+            self.requested_buffer,
+            buffer_frames(self.id),
+        )
+    }
+
     pub(crate) fn start(
         self,
         mut config: OutputConfig,

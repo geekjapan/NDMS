@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use eframe::egui::{self, Button, Key, Label, Response, RichText, Stroke, Ui};
+use ndms_session::{ProjectSession, Stamp, TrackId};
+use serde_json::Value;
+
+use crate::song::array;
+use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
+
+use super::{
+    StudioInput, StudioLaunch, StudioPlayback, StudioRuntime, index, label, project_tracks,
+    track_name,
+};
+
+const SCENE_WIDTH: f32 = 196.0;
+const TRACK_WIDTH: f32 = 150.0;
+const ROW_HEIGHT: f32 = 34.0;
+
+pub(super) struct SessionGrid {
+    scene_count: usize,
+    launch_quant: f64,
+    follow: bool,
+    scenes: BTreeMap<usize, Scene>,
+    audio_scenes: BTreeSet<usize>,
+    tracks: Vec<TrackColumn>,
+}
+
+struct Scene {
+    name: String,
+    tempo: Option<f64>,
+}
+
+struct TrackColumn {
+    id: TrackId,
+    name: String,
+    midi: bool,
+    audio: bool,
+    slots: BTreeMap<usize, ClipSlot>,
+}
+
+struct ClipSlot {
+    title: String,
+    audio: bool,
+    held: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HeldSlot {
+    stamp: Stamp,
+    track: TrackId,
+    scene: usize,
+    source: PressSource,
+}
+
+#[derive(Clone, Copy)]
+enum PressSource {
+    Pointer,
+    Key(Key),
+    Tap,
+}
+
+impl HeldSlot {
+    pub(super) fn ended(self, context: &egui::Context) -> bool {
+        context.input(|input| {
+            !input.focused
+                || match self.source {
+                    PressSource::Pointer => !input.pointer.primary_down(),
+                    PressSource::Key(key) => !input.key_down(key),
+                    PressSource::Tap => true,
+                }
+        })
+    }
+
+    pub(super) fn matches(self, stamp: Stamp) -> bool {
+        self.stamp == stamp
+    }
+
+    pub(super) fn release(self, stamp: Stamp) -> Option<StudioPlayback> {
+        self.matches(stamp).then_some(StudioPlayback::ReleaseSlot {
+            track: self.track,
+            scene: self.scene,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LaunchState {
+    Ready,
+    Queued,
+    Active,
+}
+
+impl SessionGrid {
+    pub(super) fn read(session: &ProjectSession) -> Self {
+        let manifest = session.document().manifest();
+        let config = &manifest["session"];
+        let scene_count = index(&manifest["sceneCount"]).unwrap_or(8).min(65_536);
+        let mut audio_scenes = BTreeSet::new();
+        let tracks = project_tracks(session)
+            .iter()
+            .enumerate()
+            .filter_map(|(track_index, track)| {
+                let id = session.track_id(track_index)?;
+                let slots = array(&track["sessionSlots"])
+                    .iter()
+                    .filter_map(|slot| {
+                        let scene = index(&slot["scene"]).unwrap_or(0);
+                        if scene >= scene_count {
+                            return None;
+                        }
+                        let audio = !slot["audio"].is_null();
+                        if audio {
+                            audio_scenes.insert(scene);
+                        }
+                        let title = label(&slot["name"])
+                            .or_else(|| label(&slot["audio"]["name"]))
+                            .unwrap_or(if audio { "Audio clip" } else { "MIDI clip" })
+                            .to_owned();
+                        let held = matches!(slot["launchMode"].as_u64(), Some(1 | 3));
+                        Some((scene, ClipSlot { title, audio, held }))
+                    })
+                    .collect();
+                if matches!(track["type"].as_i64(), Some(2 | 3))
+                    && array(&track["sessionSlots"]).is_empty()
+                {
+                    return None;
+                }
+                let kind = track["type"].as_i64().unwrap_or(0);
+                Some(TrackColumn {
+                    id,
+                    name: track_name(track, track_index),
+                    midi: kind == 1,
+                    audio: kind == 0,
+                    slots,
+                })
+            })
+            .collect();
+        Self {
+            scene_count,
+            launch_quant: config["launchQuant"].as_f64().unwrap_or(4.0),
+            follow: config["follow"].as_bool().unwrap_or(true),
+            scenes: array(&config["scenes"])
+                .iter()
+                .map(|scene| (index(&scene["index"]).unwrap_or(0), scene))
+                .map(|(index, scene)| (index, Scene::read(scene, index)))
+                .collect(),
+            audio_scenes,
+            tracks,
+        }
+    }
+
+    pub(super) fn show(
+        &self,
+        ui: &mut Ui,
+        runtime: &StudioRuntime,
+        stamp: Stamp,
+        held: &mut Option<HeldSlot>,
+    ) -> StudioInput {
+        let mut input = StudioInput::default();
+        let launch = runtime.launch.as_ref().ok();
+        theme::panel(PANEL, 10, 7).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::strong("Session", 16.0));
+                ui.add_space(5.0);
+                ui.label(theme::secondary(if self.launch_quant == 0.0 {
+                    "Launch · immediate".to_owned()
+                } else {
+                    format!("Launch · {} beats", self.launch_quant)
+                }));
+                ui.label(theme::secondary(if self.follow {
+                    "Follow on"
+                } else {
+                    "Follow off"
+                }));
+                if let Some(launch) = launch {
+                    ui.label(theme::digits(
+                        format!("{:.2} beat  ·  {:.1} BPM", launch.beat + 1.0, launch.bpm),
+                        12.0,
+                    ));
+                }
+                if ui
+                    .add_enabled(
+                        launch.is_some(),
+                        theme::quiet_button("Return to Arrangement"),
+                    )
+                    .clicked()
+                {
+                    input.playback = Some(StudioPlayback::ReturnToArrangement);
+                }
+                let record_label = if runtime.session_recording {
+                    "Recording Session…"
+                } else {
+                    "Record Session…"
+                };
+                if ui
+                    .add_enabled(
+                        runtime.session_recording || launch.is_some_and(|launch| launch.playing),
+                        theme::quiet_button(record_label),
+                    )
+                    .on_disabled_hover_text(
+                        "Start playback before recording a Session performance.",
+                    )
+                    .clicked()
+                {
+                    input.open_session_recording = true;
+                }
+            });
+            if let Err(error) = &runtime.launch {
+                ui.label(theme::secondary(error).color(WARNING));
+            }
+        });
+
+        if self.scene_count == 0 {
+            ui.label(theme::secondary("This project has no scenes."));
+            return input;
+        }
+
+        egui::ScrollArea::horizontal()
+            .id_salt("session-tracks")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [SCENE_WIDTH, 28.0],
+                        Label::new(theme::strong("Scene", 13.0)),
+                    );
+                    for track in &self.tracks {
+                        ui.push_id(track.id, |ui| show_track(ui, track, launch, &mut input));
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("session-scenes")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, ROW_HEIGHT, self.scene_count, |ui, rows| {
+                        for scene in rows {
+                            ui.push_id(scene, |ui| {
+                                ui.horizontal(|ui| {
+                                    self.show_scene(ui, scene, launch, &mut input);
+                                    for track in &self.tracks {
+                                        ui.push_id(track.id, |ui| {
+                                            show_slot(
+                                                ui, track, scene, launch, &mut input, stamp, held,
+                                            );
+                                        });
+                                    }
+                                });
+                            });
+                        }
+                    });
+            });
+        input
+    }
+
+    fn show_scene(
+        &self,
+        ui: &mut Ui,
+        scene: usize,
+        launch: Option<&StudioLaunch>,
+        input: &mut StudioInput,
+    ) {
+        let detail = self.scenes.get(&scene);
+        let title = detail.map_or_else(
+            || format!("Scene {}", scene + 1),
+            |scene| scene.name.clone(),
+        );
+        let state = state(
+            scene,
+            launch.and_then(|runtime| runtime.pending_scene),
+            launch.and_then(|runtime| runtime.active_scene),
+        );
+        let has_unsupported_audio =
+            self.audio_scenes.contains(&scene) && !launch.is_some_and(|launch| launch.audio_slots);
+        let can_launch = launch.is_some() && !has_unsupported_audio;
+        let timing = detail
+            .and_then(|scene| scene.tempo)
+            .map(|tempo| format!(" · {tempo:.1} BPM"))
+            .unwrap_or_default();
+        let status = match state {
+            LaunchState::Queued => launch
+                .and_then(queue_time)
+                .map_or_else(|| " · Queued".into(), |seconds| format!(" · {seconds:.1}s")),
+            LaunchState::Active => " · Active".into(),
+            LaunchState::Ready => timing,
+        };
+        let is_cancel = state == LaunchState::Queued;
+        let action = if is_cancel { "Cancel launch" } else { "Launch" };
+        let tooltip = if has_unsupported_audio && !is_cancel {
+            "This scene contains audio Session clips. The current playback engine supports MIDI Session clips.".to_owned()
+        } else if launch.is_none() {
+            "Session playback is unavailable.".to_owned()
+        } else {
+            format!("{action} {title}")
+        };
+        if launch_button(
+            ui,
+            SCENE_WIDTH,
+            format!("{title}{status}"),
+            state,
+            can_launch || is_cancel,
+            &tooltip,
+        )
+        .clicked()
+        {
+            input.playback = Some(if is_cancel {
+                StudioPlayback::CancelScene
+            } else {
+                StudioPlayback::LaunchScene(scene)
+            });
+        }
+    }
+}
+
+impl Scene {
+    fn read(value: &Value, scene: usize) -> Self {
+        Self {
+            name: label(&value["name"])
+                .map_or_else(|| format!("Scene {}", scene + 1), str::to_owned),
+            tempo: value["tempo"].as_f64().filter(|tempo| *tempo > 0.0),
+        }
+    }
+}
+
+fn show_slot(
+    ui: &mut Ui,
+    track: &TrackColumn,
+    scene: usize,
+    launch: Option<&StudioLaunch>,
+    input: &mut StudioInput,
+    stamp: Stamp,
+    held: &mut Option<HeldSlot>,
+) {
+    let slot = track.slots.get(&scene);
+    let live = launch
+        .filter(|runtime| track.midi || track.audio && runtime.audio_slots)
+        .and_then(|runtime| runtime.slots.as_ref());
+    let slot_state = state(
+        scene,
+        live.and_then(|slots| slot_at(&slots.pending, track.id)),
+        live.and_then(|slots| slot_at(&slots.active, track.id)),
+    );
+    let is_cancel = slot_state == LaunchState::Queued;
+    let (title, reason) = match slot {
+        Some(slot) => {
+            let reason = (slot.audio && !launch.is_some_and(|runtime| runtime.audio_slots))
+                .then_some("Audio Session playback is unavailable.");
+            (slot.title.as_str(), reason)
+        }
+        None if track.midi || track.audio && live.is_some() => ("Stop track", None),
+        None => {
+            ui.add_sized(
+                [TRACK_WIDTH, ROW_HEIGHT],
+                Label::new(theme::secondary("Empty").color(MUTED)),
+            );
+            return;
+        }
+    };
+    let held_mode = slot.is_some_and(|slot| slot.held);
+    let tooltip = if is_cancel {
+        format!("Cancel {title} on {} in scene {}", track.name, scene + 1)
+    } else if held_mode && live.is_some() {
+        format!("Hold {title} on {} in scene {}", track.name, scene + 1)
+    } else if let Some(reason) = reason {
+        reason.to_owned()
+    } else if live.is_none() {
+        "Individual clip launching is unavailable on the current playback graph.".to_owned()
+    } else if slot.is_some() {
+        format!("Launch {title} on {} in scene {}", track.name, scene + 1)
+    } else {
+        format!("Queue a stop on {} in scene {}", track.name, scene + 1)
+    };
+    let suffix = match slot_state {
+        LaunchState::Queued => " · Queued",
+        LaunchState::Active => " · Active",
+        LaunchState::Ready if reason.is_some() => " · Unavailable",
+        LaunchState::Ready => "",
+    };
+    let response = launch_button(
+        ui,
+        TRACK_WIDTH,
+        format!("{title}{suffix}"),
+        slot_state,
+        live.is_some() && (reason.is_none() || is_cancel),
+        &tooltip,
+    );
+    if held_mode && live.is_some() && !is_cancel {
+        if !is_cancel
+            && held.is_none()
+            && let Some(source) = press_source(ui, &response)
+        {
+            *held = Some(HeldSlot {
+                stamp,
+                track: track.id,
+                scene,
+                source,
+            });
+            input.select_track = Some(track.id);
+            input.playback = Some(StudioPlayback::LaunchSlot {
+                track: track.id,
+                scene,
+            });
+            ui.ctx().request_repaint();
+        }
+    } else if response.clicked() {
+        input.select_track = Some(track.id);
+        input.playback = Some(if is_cancel {
+            StudioPlayback::CancelSlot(track.id)
+        } else {
+            StudioPlayback::LaunchSlot {
+                track: track.id,
+                scene,
+            }
+        });
+    }
+}
+
+fn press_source(ui: &Ui, response: &Response) -> Option<PressSource> {
+    let under_pointer = response.contains_pointer();
+    let focused = response.has_focus();
+    let clicked = response.clicked();
+    ui.input(|input| {
+        if under_pointer && input.pointer.primary_pressed() {
+            Some(PressSource::Pointer)
+        } else if focused && input.key_pressed(Key::Enter) {
+            Some(PressSource::Key(Key::Enter))
+        } else {
+            clicked.then_some(PressSource::Tap)
+        }
+    })
+}
+
+fn show_track(
+    ui: &mut Ui,
+    track: &TrackColumn,
+    launch: Option<&StudioLaunch>,
+    input: &mut StudioInput,
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui
+            .add_sized(
+                [TRACK_WIDTH - 49.0, 28.0],
+                Button::new(theme::strong(&track.name, 13.0)).truncate(),
+            )
+            .on_hover_text(format!("Select {}", track.name))
+            .clicked()
+        {
+            input.select_track = Some(track.id);
+        }
+        let stop = ui
+            .add_enabled_ui(
+                launch.is_some_and(|runtime| {
+                    runtime.slots.is_some() && (track.midi || track.audio && runtime.audio_slots)
+                }),
+                |ui| ui.add_sized([45.0, 28.0], Button::new("Stop")),
+            )
+            .inner
+            .on_hover_text(format!("Queue a stop on {}", track.name));
+        stop.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                stop.enabled(),
+                format!("Stop {}", track.name),
+            )
+        });
+        if stop.clicked() {
+            input.playback = Some(StudioPlayback::StopSlot(track.id));
+        }
+    });
+}
+
+fn slot_at(slots: &[(TrackId, usize)], track: TrackId) -> Option<usize> {
+    slots
+        .iter()
+        .find_map(|(id, scene)| (*id == track).then_some(*scene))
+}
+
+fn state(scene: usize, pending: Option<usize>, active: Option<usize>) -> LaunchState {
+    if pending == Some(scene) {
+        LaunchState::Queued
+    } else if active == Some(scene) {
+        LaunchState::Active
+    } else {
+        LaunchState::Ready
+    }
+}
+
+fn queue_time(launch: &StudioLaunch) -> Option<f64> {
+    let remaining = launch.pending_scene_frame?.saturating_sub(launch.frame);
+    (launch.sample_rate != 0 && launch.playing)
+        .then(|| remaining as f64 / f64::from(launch.sample_rate))
+}
+
+fn launch_button(
+    ui: &mut Ui,
+    width: f32,
+    text: String,
+    state: LaunchState,
+    enabled: bool,
+    tooltip: &str,
+) -> Response {
+    let (fill, stroke) = match state {
+        LaunchState::Ready => (CONTROL, theme::LINE),
+        LaunchState::Queued => (AMBER_WELL, AMBER),
+        LaunchState::Active => (theme::mix(WELL, GREEN, 0.12), GREEN),
+    };
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized(
+                [width, ROW_HEIGHT],
+                Button::new(RichText::new(text))
+                    .truncate()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, stroke)),
+            )
+        })
+        .inner
+        .on_hover_text(tooltip)
+        .on_disabled_hover_text(tooltip);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
+    response
+}

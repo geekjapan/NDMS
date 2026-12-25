@@ -10,7 +10,14 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 mod client;
 #[cfg(unix)]
-pub use client::{PluginHost, probe, scan};
+mod playback;
+#[cfg(unix)]
+pub use client::{PluginHost, probe, probe_binary, scan, scan_binary};
+#[cfg(unix)]
+pub use playback::{
+    PlaybackConfig, PluginCommand, PluginControl, PluginEffect, PluginEvent,
+    start_binary_playback_for_callback, start_playback, start_playback_for_callback,
+};
 
 #[doc(hidden)]
 pub mod wire;
@@ -18,17 +25,57 @@ pub mod wire;
 pub const BLOCK_FRAMES: usize = 64;
 pub type AudioBlock = [[f32; 2]; BLOCK_FRAMES];
 
-/// Stable component ID for a plugin that this host is approved to open.
+/// The format of one explicitly selected native binary or bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BinaryFormat {
+    Vst2,
+    Vst3,
+}
+
+impl FromStr for BinaryFormat {
+    type Err = PluginError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "vst2" => Ok(Self::Vst2),
+            "vst3" => Ok(Self::Vst3),
+            _ => Err(PluginError::InvalidRequest("expected vst2 or vst3")),
+        }
+    }
+}
+
+/// Stable component identity. A binary identity alone never authorizes loading a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum PluginId {
-    #[serde(rename = "au:aufx:lpas:appl")]
     AppleLowPass,
+    Vst2(u32),
+    Vst3([u8; 16]),
+}
+
+impl PluginId {
+    pub fn binary_format(self) -> Option<BinaryFormat> {
+        match self {
+            Self::AppleLowPass => None,
+            Self::Vst2(_) => Some(BinaryFormat::Vst2),
+            Self::Vst3(_) => Some(BinaryFormat::Vst3),
+        }
+    }
 }
 
 impl fmt::Display for PluginId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AppleLowPass => formatter.write_str("au:aufx:lpas:appl"),
+            Self::Vst2(id) => write!(formatter, "vst2:{id:08x}"),
+            Self::Vst3(id) => {
+                formatter.write_str("vst3:")?;
+                for byte in id {
+                    write!(formatter, "{byte:02x}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -37,10 +84,42 @@ impl FromStr for PluginId {
     type Err = PluginError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "au:aufx:lpas:appl" => Ok(Self::AppleLowPass),
-            _ => Err(PluginError::UnsupportedId(value.to_owned())),
+        if value == "au:aufx:lpas:appl" {
+            return Ok(Self::AppleLowPass);
         }
+        let unsupported = || PluginError::UnsupportedId(value.to_owned());
+        let (format, hex) = value.split_once(':').ok_or_else(unsupported)?;
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(unsupported());
+        }
+        match (format, hex.len()) {
+            ("vst2", 8) => u32::from_str_radix(hex, 16)
+                .map(Self::Vst2)
+                .map_err(|_| unsupported()),
+            ("vst3", 32) => {
+                let mut bytes = [0; 16];
+                for (index, byte) in bytes.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+                        .map_err(|_| unsupported())?;
+                }
+                Ok(Self::Vst3(bytes))
+            }
+            _ => Err(unsupported()),
+        }
+    }
+}
+
+impl TryFrom<String> for PluginId {
+    type Error = PluginError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<PluginId> for String {
+    fn from(value: PluginId) -> Self {
+        value.to_string()
     }
 }
 
@@ -61,11 +140,19 @@ pub struct PluginInfo {
     pub parameters: Vec<ParameterInfo>,
 }
 
+/// The native editor window in the hosting process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorInfo {
+    pub worker_pid: u32,
+    pub window_number: i64,
+}
+
 /// Finest parameter change timing that the native effect has verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParameterTiming {
     BlockStart,
+    SampleOffset,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +218,8 @@ pub enum PluginError {
     WorkerExit(std::process::ExitStatus),
     #[error("plugin worker failed: {0}")]
     Worker(String),
+    #[error("plugin worker rejected the request: {0}")]
+    Rejected(String),
     #[error("plugin worker protocol: {0}")]
     Protocol(&'static str),
     #[error("plugin worker I/O: {0}")]

@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::time::Duration;
+
+use eframe::egui::{self, Context, Ui};
+use ndms_plugins::{PluginDescriptor, PluginHost, PluginId};
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
+
+use super::{Card, HostedApproval, array, read_hosted_state};
+use crate::theme;
+
+const APPROVED: PluginId = PluginId::AppleLowPass;
+const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+pub(super) struct PluginInspector {
+    scan: Option<Receiver<Result<Vec<PluginDescriptor>, String>>>,
+    scan_requested: bool,
+    catalog: Option<Result<Vec<PluginDescriptor>, String>>,
+    editor: Option<ActiveEditor>,
+    pending_open: Option<Target>,
+    approval: Option<HostedApproval>,
+    allowed: HashSet<(u64, DeviceId)>,
+    notice: Option<(DeviceId, String)>,
+}
+
+struct ActiveEditor {
+    target: Target,
+    request: SyncSender<HostCommand>,
+    events: Receiver<HostEvent>,
+    phase: Phase,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    track: TrackId,
+    device: DeviceId,
+    generation: u64,
+    reference: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Opening,
+    EditorOpen,
+    EditorClosed,
+    Saving,
+    Closing,
+}
+
+enum HostCommand {
+    Reopen,
+    Save,
+    Close,
+}
+
+enum HostEvent {
+    Window {
+        open: bool,
+    },
+    Saved {
+        bytes: Vec<u8>,
+        close_warning: Option<String>,
+    },
+    Closed,
+    Failed(String),
+}
+
+impl PluginInspector {
+    pub(super) fn take_approval(&mut self) -> Option<HostedApproval> {
+        let approval = self.approval.take()?;
+        self.allowed
+            .insert((approval.stamp.generation, approval.device));
+        Some(approval)
+    }
+
+    pub(super) fn processing_allowed(&self, session: &ProjectSession, card: Card<'_>) -> bool {
+        supported(card)
+            && self
+                .allowed
+                .contains(&(session.stamp().generation, card.id))
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        ctx: &Context,
+        session: Option<&ProjectSession>,
+    ) -> Option<Command> {
+        let generation = session.map(|session| session.stamp().generation);
+        self.allowed
+            .retain(|(approved, _)| Some(*approved) == generation);
+        if self
+            .approval
+            .is_some_and(|approval| Some(approval.stamp.generation) != generation)
+        {
+            self.approval = None;
+        }
+
+        if std::mem::take(&mut self.scan_requested) {
+            self.catalog = None;
+            match scan_plugins() {
+                Ok(receiver) => self.scan = Some(receiver),
+                Err(error) => self.catalog = Some(Err(error)),
+            }
+        }
+
+        if let Some(target) = self.pending_open.take()
+            && self.editor.is_none()
+            && let Some(session) = session.filter(|session| target.matches(session))
+        {
+            let device = target.device;
+            match start_editor(session.document(), target) {
+                Ok(editor) => {
+                    self.editor = Some(editor);
+                    self.notice = None;
+                }
+                Err(error) => self.notice = Some((device, error)),
+            }
+        }
+
+        if let Some(receiver) = &self.scan {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.catalog = Some(result);
+                    self.scan = None;
+                }
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(POLL),
+                Err(TryRecvError::Disconnected) => {
+                    self.catalog = Some(Err("The plug-in scanner stopped.".into()));
+                    self.scan = None;
+                }
+            }
+        }
+
+        let editor = self.editor.as_mut()?;
+        if !session.is_some_and(|session| editor.target.matches(session)) {
+            self.notice = Some((
+                editor.target.device,
+                "The project or saved device state changed. Plug-in editing ended.".into(),
+            ));
+            self.editor = None;
+            return None;
+        }
+
+        let device = editor.target.device;
+        match editor.events.try_recv() {
+            Ok(HostEvent::Window { open }) => {
+                if !open {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                if !matches!(editor.phase, Phase::Saving | Phase::Closing) {
+                    editor.phase = if open {
+                        Phase::EditorOpen
+                    } else {
+                        Phase::EditorClosed
+                    };
+                }
+                ctx.request_repaint_after(POLL);
+                None
+            }
+            Ok(HostEvent::Saved {
+                bytes,
+                close_warning,
+            }) => {
+                let expected_state = editor.target.reference.clone();
+                if let Some(error) = close_warning {
+                    self.notice = Some((device, error));
+                }
+                self.editor = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                Some(Command::SetHostedPluginState {
+                    device,
+                    expected_state,
+                    bytes,
+                })
+            }
+            Ok(HostEvent::Closed) => {
+                self.editor = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                None
+            }
+            Ok(HostEvent::Failed(error)) => {
+                self.notice = Some((device, error));
+                self.editor = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                None
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(POLL);
+                None
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.notice = Some((device, "The plug-in editor stopped.".into()));
+                self.editor = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                None
+            }
+        }
+    }
+
+    pub(super) fn catalog(
+        &mut self,
+        ui: &mut Ui,
+        track: TrackId,
+        index: usize,
+        commands: &mut Vec<Command>,
+    ) {
+        ui.collapsing("Audio Units", |ui| {
+            if ui
+                .add_enabled(
+                    self.scan.is_none(),
+                    egui::Button::new("Scan approved Audio Unit"),
+                )
+                .clicked()
+            {
+                self.scan_requested = true;
+                ui.ctx().request_repaint();
+            }
+            if self.scan.is_some() {
+                ui.spinner();
+            }
+            match &self.catalog {
+                Some(Ok(items)) => {
+                    if let Some(plugin) = items.iter().find(|plugin| plugin.id == APPROVED) {
+                        if ui.button(format!("Add {}", plugin.name)).clicked() {
+                            commands.push(Command::InsertHostedPlugin {
+                                track,
+                                index,
+                                plugin_id: APPROVED,
+                            });
+                        }
+                    } else {
+                        ui.label(theme::secondary("Apple Lowpass was not found."));
+                    }
+                }
+                Some(Err(error)) => {
+                    ui.label(egui::RichText::new(error).color(theme::WARNING));
+                }
+                None => {}
+            }
+        });
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: TrackId,
+        card: Card<'_>,
+    ) {
+        if self.processing_allowed(session, card) {
+            ui.label(theme::secondary(
+                "Processing allowed for this project session.",
+            ));
+        } else if ui.button("Allow Apple Lowpass processing").clicked() {
+            self.approval = Some(HostedApproval {
+                stamp: session.stamp(),
+                track,
+                device: card.id,
+                plugin_id: APPROVED,
+            });
+            ui.ctx().request_repaint();
+        }
+        if let Some((_, message)) = self
+            .notice
+            .as_ref()
+            .filter(|(device, _)| *device == card.id)
+        {
+            ui.label(egui::RichText::new(message).color(theme::WARNING));
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            if editor.target.device != card.id {
+                ui.label(theme::secondary("Another plug-in editor is open."));
+                return;
+            }
+            ui.label(theme::secondary(
+                "Save plug-in settings to apply changes to the project.",
+            ));
+            match editor.phase {
+                Phase::Opening => {
+                    ui.spinner();
+                    ui.label(theme::secondary("Opening isolated editor…"));
+                    if ui.button("Cancel").clicked()
+                        && editor.request.try_send(HostCommand::Close).is_ok()
+                    {
+                        editor.phase = Phase::Closing;
+                    }
+                }
+                Phase::Saving | Phase::Closing => {
+                    ui.spinner();
+                    ui.label(theme::secondary(if editor.phase == Phase::Saving {
+                        "Reading native preset…"
+                    } else {
+                        "Closing editor…"
+                    }));
+                }
+                Phase::EditorOpen | Phase::EditorClosed => {
+                    if editor.phase == Phase::EditorClosed
+                        && ui.button("Reopen native window").clicked()
+                        && editor.request.try_send(HostCommand::Reopen).is_ok()
+                    {
+                        editor.phase = Phase::Opening;
+                    }
+                    if ui.button("Save plug-in settings").clicked()
+                        && editor.request.try_send(HostCommand::Save).is_ok()
+                    {
+                        editor.phase = Phase::Saving;
+                    }
+                    if ui.button("Close without saving").clicked()
+                        && editor.request.try_send(HostCommand::Close).is_ok()
+                    {
+                        editor.phase = Phase::Closing;
+                    }
+                }
+            }
+        } else if ui.button("Open Apple Lowpass editor").clicked() {
+            match Target::from_card(session, track, card) {
+                Ok(target) => {
+                    self.pending_open = Some(target);
+                    ui.ctx().request_repaint();
+                }
+                Err(error) => self.notice = Some((card.id, error)),
+            }
+        }
+    }
+}
+
+pub(super) fn supported(card: Card<'_>) -> bool {
+    card.stage == DeviceKind::Audio
+        && card.value["builtinKind"].as_i64() == Some(-1)
+        && card.value["pluginId"]
+            .as_str()
+            .and_then(|id| id.parse::<PluginId>().ok())
+            == Some(APPROVED)
+}
+
+impl Target {
+    fn from_card(session: &ProjectSession, track: TrackId, card: Card<'_>) -> Result<Self, String> {
+        Ok(Self {
+            track,
+            device: card.id,
+            generation: session.stamp().generation,
+            reference: state_reference(card.value)?,
+        })
+    }
+
+    fn matches(&self, session: &ProjectSession) -> bool {
+        if session.stamp().generation != self.generation {
+            return false;
+        }
+        let Some(index) = session.track_index(self.track) else {
+            return false;
+        };
+        array(&session.document().manifest()["tracks"][index]["devices"])
+            .iter()
+            .enumerate()
+            .find(|(slot, _)| {
+                session.device_id(self.track, DeviceKind::Audio, *slot) == Some(self.device)
+            })
+            .is_some_and(|(slot, value)| {
+                supported(Card {
+                    id: self.device,
+                    stage: DeviceKind::Audio,
+                    slot,
+                    value,
+                }) && state_reference(value).is_ok_and(|reference| reference == self.reference)
+            })
+    }
+}
+
+fn state_reference(value: &serde_json::Value) -> Result<Option<String>, String> {
+    match &value["state"] {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(reference) if reference.starts_with("plugin-states/") => {
+            Ok(Some(reference.clone()))
+        }
+        _ => Err("Invalid saved plug-in state reference.".into()),
+    }
+}
+
+fn worker(name: &str) -> Result<PathBuf, String> {
+    let executable = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(|error| error.to_string())?;
+    let path = executable
+        .parent()
+        .ok_or("NDMS installation directory is unavailable.")?
+        .join(name);
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|error| format!("Missing installed worker {name}: {error}"))?;
+    if !metadata.is_file() || metadata.is_symlink() {
+        return Err(format!("Invalid installed worker: {name}."));
+    }
+    Ok(path)
+}
+
+fn scan_plugins() -> Result<Receiver<Result<Vec<PluginDescriptor>, String>>, String> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("ndms-plugin-scan-ui".into())
+        .spawn(move || {
+            let found = worker("ndms-plugin-scan").and_then(|path| {
+                ndms_plugins::scan(&path, WORKER_TIMEOUT).map_err(|error| error.to_string())
+            });
+            let _ = sender.send(found);
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(receiver)
+}
+
+fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, String> {
+    let doc = doc.clone();
+    let initial = target.reference.clone();
+    let (request, requests) = mpsc::sync_channel(1);
+    let (event, events) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("ndms-plugin-editor-ui".into())
+        .spawn(move || {
+            if let Err(error) = run_editor(&doc, initial.as_deref(), requests, &event) {
+                let _ = event.send(HostEvent::Failed(error));
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(ActiveEditor {
+        target,
+        request,
+        events,
+        phase: Phase::Opening,
+    })
+}
+
+fn run_editor(
+    doc: &ProjectDocument,
+    reference: Option<&str>,
+    commands: Receiver<HostCommand>,
+    event: &mpsc::Sender<HostEvent>,
+) -> Result<(), String> {
+    let initial = reference
+        .map(|reference| read_hosted_state(doc, APPROVED, reference))
+        .transpose()?;
+    if open_cancelled(&commands) {
+        let _ = event.send(HostEvent::Closed);
+        return Ok(());
+    }
+    let mut host = PluginHost::open(
+        &worker("ndms-plugin-host")?,
+        APPROVED,
+        48_000,
+        WORKER_TIMEOUT,
+    )
+    .map_err(|error| error.to_string())?;
+    if let Some(state) = initial {
+        host.restore_state(&state)
+            .map_err(|error| error.to_string())?;
+    }
+    if open_cancelled(&commands) {
+        host.close().map_err(|error| error.to_string())?;
+        let _ = event.send(HostEvent::Closed);
+        return Ok(());
+    }
+    host.open_editor().map_err(|error| error.to_string())?;
+    let mut open = true;
+    if event.send(HostEvent::Window { open }).is_err() {
+        return host.close().map_err(|error| error.to_string());
+    }
+    loop {
+        match commands.recv_timeout(POLL) {
+            Ok(HostCommand::Reopen) => {
+                host.open_editor().map_err(|error| error.to_string())?;
+                open = true;
+                if event.send(HostEvent::Window { open }).is_err() {
+                    break;
+                }
+            }
+            Ok(HostCommand::Save) => {
+                let state = host.save_state().map_err(|error| error.to_string())?;
+                let close_warning = host.close().err().map(|error| error.to_string());
+                let _ = event.send(HostEvent::Saved {
+                    bytes: state.as_bytes().to_vec(),
+                    close_warning,
+                });
+                return Ok(());
+            }
+            Ok(HostCommand::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) if open => {
+                open = host
+                    .editor_status()
+                    .map_err(|error| error.to_string())?
+                    .is_some();
+                if !open && event.send(HostEvent::Window { open }).is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    host.close().map_err(|error| error.to_string())?;
+    let _ = event.send(HostEvent::Closed);
+    Ok(())
+}
+
+fn open_cancelled(commands: &Receiver<HostCommand>) -> bool {
+    matches!(
+        commands.try_recv(),
+        Ok(HostCommand::Close) | Err(TryRecvError::Disconnected)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_open_does_not_need_a_worker() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        assert!(!open_cancelled(&receiver));
+        sender.send(HostCommand::Close).unwrap();
+        assert!(open_cancelled(&receiver));
+        drop(sender);
+        assert!(open_cancelled(&receiver));
+    }
+}

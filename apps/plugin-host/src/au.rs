@@ -31,20 +31,18 @@ fn status(operation: &str, value: i32) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn component_description(id: PluginId) -> AudioComponentDescription {
-    match id {
-        PluginId::AppleLowPass => AudioComponentDescription {
-            componentType: kAudioUnitType_Effect,
-            componentSubType: kAudioUnitSubType_LowPassFilter,
-            componentManufacturer: kAudioUnitManufacturer_Apple,
-            componentFlags: 0,
-            componentFlagsMask: 0,
-        },
+fn component_description() -> AudioComponentDescription {
+    AudioComponentDescription {
+        componentType: kAudioUnitType_Effect,
+        componentSubType: kAudioUnitSubType_LowPassFilter,
+        componentManufacturer: kAudioUnitManufacturer_Apple,
+        componentFlags: 0,
+        componentFlagsMask: 0,
     }
 }
 
 fn find(id: PluginId) -> Result<Option<AudioComponent>, PluginError> {
-    let mut wanted = component_description(id);
+    let mut wanted = component_description();
     // Only query the exact approved type, subtype and manufacturer.
     let component = unsafe { AudioComponentFindNext(ptr::null_mut(), NonNull::from(&mut wanted)) };
     if component.is_null() {
@@ -166,6 +164,11 @@ pub struct Unit {
 
 impl Unit {
     pub fn open(id: PluginId, sample_rate: u32) -> Result<Self, PluginError> {
+        if id != PluginId::AppleLowPass {
+            return Err(PluginError::InvalidRequest(
+                "expected the approved stock Audio Unit",
+            ));
+        }
         if !(8_000..=192_000).contains(&sample_rate) {
             return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
         }
@@ -282,6 +285,57 @@ impl Unit {
         self.instance.close()
     }
 
+    pub fn native_handle(&self) -> AudioUnit {
+        self.instance.0
+    }
+
+    pub fn reset(&self) -> Result<(), PluginError> {
+        status("AudioUnitReset", unsafe {
+            AudioUnitReset(self.instance.0, GLOBAL, 0)
+        })
+    }
+
+    pub fn set_offline(&self, offline: bool) -> Result<(), PluginError> {
+        let mut writable = 0;
+        let result = unsafe {
+            AudioUnitGetPropertyInfo(
+                self.instance.0,
+                kAudioUnitProperty_OfflineRender,
+                GLOBAL,
+                0,
+                ptr::null_mut(),
+                &mut writable,
+            )
+        };
+        if result == kAudioUnitErr_InvalidProperty || (result == 0 && writable == 0) {
+            return Err(PluginError::Rejected(
+                "Audio Unit does not expose an offline-mode switch".into(),
+            ));
+        }
+        status("AudioUnitGetPropertyInfo for offline mode", result)?;
+        self.instance.set(
+            kAudioUnitProperty_OfflineRender,
+            GLOBAL,
+            &u32::from(offline),
+        )
+    }
+
+    pub fn notify_editor(&self, id: Option<u32>) -> Result<(), PluginError> {
+        let mut parameter = AudioUnitParameter {
+            mAudioUnit: self.instance.0,
+            mParameterID: id.unwrap_or(kAUParameterListener_AnyParameter),
+            mScope: GLOBAL,
+            mElement: 0,
+        };
+        status("AUParameterListenerNotify", unsafe {
+            AUParameterListenerNotify(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                NonNull::from(&mut parameter),
+            )
+        })
+    }
+
     pub fn parameter(&self, id: u32) -> Result<f32, PluginError> {
         let mut value = 0.0;
         status("AudioUnitGetParameter", unsafe {
@@ -343,7 +397,7 @@ impl Unit {
         }
         .and_then(|object| object.downcast::<CFDictionary>().ok())
         .ok_or(PluginError::InvalidState)?;
-        let description = component_description(self.info.descriptor.id);
+        let description = component_description();
         // A parsed property list has CF object values and CFString dictionary keys.
         let fields = unsafe { state.cast_unchecked::<CFString, CFType>() };
         for (key, expected) in [
@@ -508,4 +562,44 @@ unsafe extern "C-unwind" fn pull_input(
         buffer.mDataByteSize = frames * SAMPLE_BYTES;
     }
     0
+}
+
+impl crate::backend::PluginBackend for Unit {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+    fn process(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+    ) -> Result<AudioBlock, PluginError> {
+        Unit::process(self, input, events)
+    }
+    fn parameter(&mut self, id: u32) -> Result<f32, PluginError> {
+        Unit::parameter(self, id)
+    }
+    fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError> {
+        Unit::set_parameter(self, id, value)
+    }
+    fn state(&mut self) -> Result<PluginState, PluginError> {
+        Unit::state(self)
+    }
+    fn restore(&mut self, state: &PluginState) -> Result<(), PluginError> {
+        Unit::restore(self, state)
+    }
+    fn reset(&mut self) -> Result<(), PluginError> {
+        Unit::reset(self)
+    }
+    fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {
+        Unit::set_offline(self, offline)
+    }
+    fn close(self: Box<Self>) -> Result<(), PluginError> {
+        Unit::close(*self)
+    }
+    fn editor_target(&self) -> Option<AudioUnit> {
+        Some(self.native_handle())
+    }
+    fn notify_editor(&self, id: Option<u32>) -> Result<(), PluginError> {
+        Unit::notify_editor(self, id)
+    }
 }

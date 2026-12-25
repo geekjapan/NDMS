@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_custom::{
+    Approval, Error, Frame, Kind, ProcessContext, Program, ProgramDigest, SavedState,
+};
+use ndms_midi::{MidiEvent, MidiEventKind};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::path::Path;
+
+const RATE: u32 = 48_000;
+const BLOCK: usize = 128;
+const FRAMES: usize = 4096;
+
+struct CountingAllocator;
+
+thread_local! {
+    static HEAP: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn count() {
+    let _ = HEAP.try_with(|cell| {
+        if let Some(value) = cell.get() {
+            cell.set(Some(value + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count();
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+fn realtime<T>(f: impl FnOnce() -> T) -> T {
+    HEAP.with(|cell| cell.set(Some(0)));
+    let result = f();
+    assert_eq!(HEAP.with(|cell| cell.replace(None)), Some(0));
+    result
+}
+
+fn context(frame: usize) -> ProcessContext {
+    ProcessContext {
+        start_frame: frame as u64,
+        beat: frame as f64 / 24_000.0,
+        bpm: 120.0,
+        playing: true,
+    }
+}
+
+fn load(bytes: &[u8]) -> Program {
+    Program::load(
+        bytes,
+        Some(Approval::for_reviewed_digest(ProgramDigest::of(bytes))),
+    )
+    .unwrap()
+}
+
+fn opcode(op: u8, a: u8, b: u8, c: u8, imm: u32) -> [u8; 8] {
+    let [i, j, k, l] = imm.to_le_bytes();
+    [op, a, b, c, i, j, k, l]
+}
+
+fn program(
+    kind: Kind,
+    voices: u8,
+    role: u8,
+    registers: u16,
+    constants: &[f64],
+    ops: &[[u8; 8]],
+) -> Vec<u8> {
+    let mut bytes = Vec::from(*b"NCDP");
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&[kind as u8, 0, voices]);
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&9_u16.to_le_bytes());
+    let mut constants_body = (constants.len() as u32).to_le_bytes().to_vec();
+    for value in constants {
+        constants_body.extend_from_slice(&value.to_le_bytes());
+    }
+    let length = (ops.len() as u32).to_le_bytes();
+    let mut entry = vec![1, role];
+    entry.extend_from_slice(&registers.to_le_bytes());
+    entry.extend_from_slice(&0_u32.to_le_bytes());
+    entry.extend_from_slice(&length);
+    entry.extend_from_slice(&0_u32.to_le_bytes());
+    let mut code = length.to_vec();
+    code.extend(ops.iter().copied().flatten());
+    let mut meta = vec![0; 32];
+    meta.extend_from_slice(&1_u32.to_le_bytes());
+    for (tag, body) in [
+        (b"PARM", vec![0; 2]),
+        (b"CNST", constants_body),
+        (b"STAT", vec![0; 8]),
+        (b"BUFF", vec![0; 2]),
+        (b"INTR", vec![0; 2]),
+        (b"ENTR", entry),
+        (b"CODE", code),
+        (b"LINE", vec![0; 4]),
+        (b"META", meta),
+    ] {
+        bytes.extend_from_slice(tag);
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+    }
+    bytes
+}
+
+fn body<'a>(program: &'a mut [u8], tag: &[u8; 4]) -> &'a mut [u8] {
+    let mut current = 15;
+    while current < program.len() {
+        let length =
+            u32::from_le_bytes(program[current + 4..current + 8].try_into().unwrap()) as usize;
+        if &program[current..current + 4] == tag {
+            return &mut program[current + 8..current + 8 + length];
+        }
+        current += 8 + length;
+    }
+    panic!("section missing");
+}
+
+fn voice_program() -> Vec<u8> {
+    program(
+        Kind::Instrument,
+        4,
+        9,
+        2,
+        &[],
+        &[
+            opcode(52, 0, 0, 0, 2),
+            opcode(52, 1, 0, 0, 3),
+            opcode(12, 0, 0, 1, 0),
+            opcode(8, 0, 0, 0, 0),
+            opcode(8, 0, 0, 0, 1),
+            opcode(45, 0, 0, 0, 0),
+        ],
+    )
+}
+
+fn event_program() -> Vec<u8> {
+    let mut code: Vec<_> = (0..6).map(|i| opcode(52, i, 0, 0, u32::from(i))).collect();
+    code.extend([
+        opcode(55, 1, 1, 0, 0),
+        opcode(55, 4, 4, 0, 1),
+        opcode(51, 0, 0, 0, 0),
+        opcode(45, 0, 0, 0, 0),
+    ]);
+    program(Kind::Midi, 0, 3, 6, &[7.0, 140.0], &code)
+}
+
+fn midi(on: bool, offset: u32, pitch: u8, velocity: u8, note_id: u64) -> MidiEvent {
+    let kind = if on {
+        MidiEventKind::NoteOn {
+            note_id,
+            pitch,
+            velocity,
+        }
+    } else {
+        MidiEventKind::NoteOff {
+            note_id,
+            pitch,
+            velocity,
+        }
+    };
+    MidiEvent {
+        frame_offset: offset,
+        track: 3,
+        role: 2,
+        channel: 8,
+        kind,
+    }
+}
+
+fn compare_native(name: &str, result: &[Frame], limit: f32) {
+    let Some(directory) = std::env::var_os("NDMS_CUSTOM_NATIVE_DIR") else {
+        return;
+    };
+    let bytes = std::fs::read(Path::new(&directory).join(format!("{name}.f32le"))).unwrap();
+    assert_eq!(bytes.len(), result.len() * 8);
+    let peak = result
+        .iter()
+        .flatten()
+        .zip(bytes.chunks_exact(4))
+        .map(|(sample, bytes)| (sample - f32::from_le_bytes(bytes.try_into().unwrap())).abs())
+        .fold(0.0, f32::max);
+    eprintln!("{name}: native peak absolute error {peak:e}");
+    assert!(peak <= limit, "{name}: peak difference {peak:e}");
+}
+
+#[test]
+fn pinned_audio_bytecode_runs_reference_waveforms_without_callback_heap() {
+    // These published Nota DSP fixtures come from ea4778c2 tests/Nota.SmokeTest/Fixtures/custom.
+    let cases = [
+        (
+            "gain",
+            &include_bytes!("fixtures/gain.ncdp")[..],
+            [
+                [1.0, -0.25],
+                [-0.08874574, -0.07008648],
+                [0.09268527, 0.343997],
+                [-0.3515815, -0.01131697],
+            ],
+        ),
+        (
+            "comb",
+            &include_bytes!("fixtures/comb.ncdp")[..],
+            [
+                [0.002548754, 0.9279754],
+                [0.0300012, -0.1462043],
+                [-0.06114745, 0.1148656],
+                [-0.02737909, -0.2815589],
+            ],
+        ),
+        (
+            "soft-drive",
+            &include_bytes!("fixtures/soft-drive.ncdp")[..],
+            [
+                [0.2510137, -0.1908028],
+                [-0.08522873, -0.0683226],
+                [0.08869599, 0.2206875],
+                [-0.2223724, -0.01130932],
+            ],
+        ),
+        (
+            "tremolo",
+            &include_bytes!("fixtures/tremolo.ncdp")[..],
+            [
+                [0.75, -0.1875],
+                [-0.06508505, -0.05140058],
+                [0.059725, 0.2216665],
+                [-0.1758299, -0.005659744],
+            ],
+        ),
+        (
+            "echo",
+            &include_bytes!("fixtures/echo.ncdp")[..],
+            [
+                [1.0, -0.25],
+                [-0.08874574, -0.07008648],
+                [0.09268527, 0.343997],
+                [-0.3515815, -0.01131697],
+            ],
+        ),
+    ];
+    for (name, bytes, native) in cases {
+        let program = load(bytes);
+        let mut dsp = program.prepare(RATE, BLOCK).unwrap();
+        let mut seed = 658_373_u32;
+        let mut frames: Vec<Frame> = (0..FRAMES)
+            .map(|_| {
+                [0.0; 2].map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 0.8
+                })
+            })
+            .collect();
+        frames[0] = [1.0, -0.25];
+        for (i, block) in frames.chunks_mut(BLOCK).enumerate() {
+            realtime(|| dsp.process_audio(block, None, context(i * BLOCK))).unwrap();
+        }
+        assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
+        for (i, expected) in [0, 127, 833, 2943].into_iter().zip(native) {
+            for (got, reference) in frames[i].into_iter().zip(expected) {
+                assert!(
+                    (got - reference).abs() < 2e-5,
+                    "{name} frame {i} {got} vs {reference}"
+                );
+            }
+        }
+        compare_native(name, &frames, 2e-5);
+    }
+}
+
+#[test]
+fn polyphonic_voice_process_matches_native_and_releases() {
+    let mut instrument = load(&voice_program()).prepare(RATE, BLOCK).unwrap();
+    let mut frames = [[0.0; 2]; FRAMES];
+    for (i, block) in frames.chunks_mut(BLOCK).enumerate() {
+        let event = match i * BLOCK {
+            0 => Some(midi(true, 0, 60, 96, 1)),
+            256 => Some(midi(true, 0, 67, 64, 2)),
+            1024 => Some(midi(false, 0, 60, 0, 1)),
+            2048 => Some(midi(false, 0, 67, 0, 2)),
+            _ => None,
+        };
+        realtime(|| instrument.process_instrument(block, event.as_slice(), context(i * BLOCK)))
+            .unwrap();
+    }
+    assert_eq!(frames[0], [96.0 / 127.0; 2]);
+    assert_eq!(frames[833], [160.0 / 127.0; 2]);
+    assert_eq!(frames[2943], [0.0; 2]);
+    compare_native("voice", &frames, 2e-6);
+
+    let mut frames = [[3.0; 2]; BLOCK];
+    instrument.reset();
+    instrument
+        .process_instrument(&mut frames, &[midi(true, 35, 60, 96, 1)], context(0))
+        .unwrap();
+    assert_eq!(frames[..35], [[0.0; 2]; 35]);
+    assert_eq!(frames[35], [96.0 / 127.0; 2]);
+    assert_eq!(instrument.active_voices(), 1);
+}
+
+#[test]
+fn midi_preserves_routes_schedules_release_and_cancels_on_revoke() {
+    let bytes = event_program();
+    let approval = Approval::for_reviewed_digest(ProgramDigest::of(&bytes));
+    let mut dsp = Program::load(&bytes, Some(approval.clone()))
+        .unwrap()
+        .prepare(RATE, BLOCK)
+        .unwrap();
+    let mut emitted = Vec::with_capacity(8);
+    for frame in [0, 128, 256, 384] {
+        let input = match frame {
+            0 => Some(midi(true, 11, 60, 96, 33)),
+            256 => Some(midi(false, 11, 60, 0, 33)),
+            _ => None,
+        };
+        realtime(|| {
+            dsp.process_midi(BLOCK, input.as_slice(), context(frame), |event| {
+                emitted.push((frame + event.frame_offset as usize, event));
+            })
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        emitted,
+        [
+            (151, midi(true, 23, 67, 96, 33)),
+            (407, midi(false, 23, 67, 0, 33))
+        ]
+    );
+    if let Some(directory) = std::env::var_os("NDMS_CUSTOM_NATIVE_DIR") {
+        let native = std::fs::read_to_string(Path::new(&directory).join("midi.events")).unwrap();
+        assert_eq!(native, "151 1 67 96\n407 0 67 0\n");
+    }
+    emitted.clear();
+    dsp.process_midi(BLOCK, &[midi(true, 11, 60, 99, 34)], context(512), |_| {})
+        .unwrap();
+    dsp.process_midi(BLOCK, &[], context(640), |_| {}).unwrap();
+    approval.revoke();
+    assert_eq!(
+        realtime(|| dsp.process_midi(BLOCK, &[], context(768), |event| emitted.push((768, event)))),
+        Err(Error::Unapproved)
+    );
+    assert_eq!(emitted, [(768, midi(false, 0, 67, 0, 34))]);
+}
+
+#[test]
+fn exact_approval_state_and_asset_bounds() {
+    let original = include_bytes!("fixtures/gain.ncdp");
+    let digest = ProgramDigest::of(original);
+    let approval = Approval::for_reviewed_digest(digest);
+    assert!(matches!(
+        Program::load(original, None),
+        Err(Error::Unapproved)
+    ));
+    let mut changed = original.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        Program::load(&changed, Some(approval.clone())),
+        Err(Error::Unapproved)
+    ));
+    let program = Program::load(original, Some(approval.clone())).unwrap();
+    let mut dsp = program.prepare(RATE, BLOCK).unwrap();
+    let slot = program.parameters()[0].slot;
+    dsp.set_parameter(slot, 0.72).unwrap();
+    let state = dsp.saved_state();
+    let encoded = state.to_bytes();
+    assert_eq!(state, SavedState::from_bytes(&encoded).unwrap());
+    dsp.set_parameter(slot, 0.0).unwrap();
+    dsp.restore_state(&state).unwrap();
+    assert_eq!(dsp.saved_state(), state);
+    let mut automated = [[0.25, -0.5]; BLOCK];
+    realtime(|| dsp.process_audio(&mut automated, None, context(0))).unwrap();
+    assert!(automated[0][0] > 0.25 && automated[0][0] < automated[BLOCK - 1][0]);
+    assert!(automated[BLOCK - 1][1] < -0.5);
+    let mut other = encoded.clone();
+    other[6] ^= 1;
+    assert_eq!(
+        dsp.restore_state(&SavedState::from_bytes(&other).unwrap()),
+        Err(Error::DifferentSource)
+    );
+    let mut frame = [[0.2, -0.6]];
+    approval.revoke();
+    assert_eq!(
+        realtime(|| dsp.process_audio(&mut frame, None, context(0))),
+        Err(Error::Unapproved)
+    );
+    assert_eq!(frame, [[0.2, -0.6]]);
+
+    let mut instrument = load(&voice_program()).prepare(RATE, BLOCK).unwrap();
+    let mut state = instrument.saved_state().to_bytes();
+    state[44] = 1;
+    let state = SavedState::from_bytes(&state).unwrap();
+    instrument.restore_state(&state).unwrap();
+    assert_eq!(instrument.saved_state(), state);
+    assert!(matches!(
+        instrument.process_instrument(&mut frame, &[], context(0)),
+        Err(Error::Format(_))
+    ));
+    assert!(instrument.set_sample(0, RATE, 2, &[0.0, 0.2]).is_err());
+    instrument
+        .set_verified_sample(
+            0,
+            RATE,
+            2,
+            &[0.0, 0.2],
+            state.sample_fingerprints().unwrap()[0],
+        )
+        .unwrap();
+    assert!(instrument.set_sample(8, RATE, 3, &[0.0]).is_err());
+    assert!(instrument.set_sample(1, RATE, 1, &[f32::NAN]).is_err());
+    assert!(matches!(
+        instrument.set_sample(1, RATE, 1, &vec![0.0; RATE as usize * 31]),
+        Err(Error::Limit(_))
+    ));
+}
+
+#[test]
+fn rejects_corrupt_bytecode_and_aggregate_cost_without_panicking() {
+    use ndms_custom::validate_bytes;
+    let original = include_bytes!("fixtures/gain.ncdp");
+    for end in 0..original.len() {
+        assert!(
+            validate_bytes(&original[..end]).is_err(),
+            "accepted truncation at {end}"
+        );
+    }
+    for (tag, offset, value) in [
+        (b"CODE", 0, u32::MAX),
+        (b"CNST", 0, u32::MAX),
+        (b"STAT", 0, u32::MAX),
+    ] {
+        let mut corrupt = original.to_vec();
+        body(&mut corrupt, tag)[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        assert!(validate_bytes(&corrupt).is_err());
+    }
+    assert_eq!(
+        validate_bytes(&vec![0; (2 << 20) + 1]),
+        Err(Error::Limit("program bytes"))
+    );
+    let invalid = [
+        vec![opcode(59, 0, 0, 0, 0)],
+        vec![opcode(2, 1, 0, 0, 0)],
+        vec![opcode(42, 0, 0, 0, 0)],
+        vec![
+            opcode(42, 0, 0, 0, 2),
+            opcode(44, 0, 0, 0, 0x1_0001),
+            opcode(0, 0, 0, 0, 0),
+        ],
+        vec![opcode(44, 0, 0, 0, 0x1_0101), opcode(0, 0, 0, 0, 0)],
+        vec![
+            opcode(44, 0, 0, 0, 0x2_0100),
+            opcode(44, 0, 0, 0, 0x1_0100),
+            opcode(0, 0, 0, 0, 0),
+        ],
+        vec![opcode(46, 0, 0, 0, 0)],
+    ];
+    for code in invalid {
+        assert!(validate_bytes(&program(Kind::Audio, 0, 2, 1, &[1.0], &code)).is_err());
+    }
+
+    let looped = [opcode(44, 0, 0, 0, 0x1_0100), opcode(0, 0, 0, 0, 0)];
+    let expensive = load(&program(Kind::Instrument, 64, 9, 1, &[], &looped));
+    assert!(matches!(
+        expensive.prepare(RATE, BLOCK),
+        Err(Error::Limit(_))
+    ));
+
+    let exploding = load(&program(
+        Kind::Audio,
+        0,
+        2,
+        1,
+        &[1e300],
+        &[opcode(2, 0, 0, 0, 0), opcode(8, 0, 0, 0, 0)],
+    ));
+    let mut dsp = exploding.prepare(RATE, BLOCK).unwrap();
+    let mut buffer = [[1.0, -1.0]; BLOCK];
+    assert_eq!(
+        realtime(|| dsp.process_audio(&mut buffer, None, context(0))),
+        Err(Error::Fault("non-finite DSP output"))
+    );
+    assert_eq!(buffer, [[1.0, -1.0]; BLOCK]);
+    assert!(dsp.is_faulted());
+
+    let mut excessive_midi = load(&event_program()).prepare(RATE, BLOCK).unwrap();
+    let excessive = vec![midi(true, 0, 60, 96, 1); 513];
+    assert_eq!(
+        realtime(|| excessive_midi
+            .process_midi(BLOCK, &excessive, context(0), |_| panic!("unexpected MIDI"))),
+        Err(Error::Limit("events per block"))
+    );
+}

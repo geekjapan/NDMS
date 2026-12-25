@@ -76,6 +76,13 @@ pub enum IoError {
     UnknownSetting(&'static str),
     #[error("audio device has no supported PCM output configuration")]
     UnsupportedOutputConfig,
+    #[error(
+        "renderer was prepared at {renderer_rate} Hz; the selected output uses {output_rate} Hz"
+    )]
+    RendererRateMismatch {
+        renderer_rate: u32,
+        output_rate: u32,
+    },
     #[error("audio {operation} failed: {detail}")]
     AudioBackend {
         operation: &'static str,
@@ -200,6 +207,7 @@ pub struct OutputConfig {
     pub sample_rate: u32,
     pub channels: u16,
     pub pair: ChannelPair,
+    /// Configured native buffer size. A negotiation may report the requested size pending open.
     pub buffer_frames: Option<u32>,
     /// Backend estimate in frames. Loopback latency can differ.
     pub latency_frames: Option<u32>,
@@ -275,7 +283,57 @@ pub struct Output {
     counters: Arc<Counters>,
 }
 
+/// A selected native output configuration. No stream is opened until it is consumed.
+pub struct OutputNegotiation {
+    device: audio::Device,
+    config: OutputConfig,
+}
+
+impl OutputNegotiation {
+    pub fn config(&self) -> &OutputConfig {
+        &self.config
+    }
+
+    pub fn open_prepared(self, renderer: Renderer, stamp: GraphStamp) -> Result<Output, IoError> {
+        self.validate_prepared(&renderer)?;
+        self.start(renderer, stamp)
+    }
+
+    fn validate_prepared(&self, renderer: &Renderer) -> Result<(), IoError> {
+        verify_renderer_rate(self.config.sample_rate, renderer.sample_rate())?;
+        #[cfg(target_os = "macos")]
+        self.device.validate_prepared(&self.config)?;
+        Ok(())
+    }
+
+    fn start(self, renderer: Renderer, stamp: GraphStamp) -> Result<Output, IoError> {
+        let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
+        let counters = Arc::new(Counters::default());
+        let (monitor, monitor_endpoint) = monitor::connect();
+        let (stream, config) = self.device.start(
+            self.config,
+            endpoint,
+            Arc::clone(&counters),
+            monitor_endpoint,
+        )?;
+        Ok(Output {
+            stream: Some(stream),
+            control,
+            monitor,
+            config,
+            counters,
+        })
+    }
+}
+
 impl Output {
+    /// Inspect the chosen output's settings without opening a stream or changing the device.
+    pub fn negotiate(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
+        settings.validate()?;
+        let (device, config) = audio::Device::prepare(settings)?;
+        Ok(OutputNegotiation { device, config })
+    }
+
     pub fn open_default(doc: &ProjectDocument, stamp: GraphStamp) -> Result<Self, IoError> {
         Self::open(doc, stamp, &OutputSettings::default())
     }
@@ -285,8 +343,9 @@ impl Output {
         stamp: GraphStamp,
         settings: &OutputSettings,
     ) -> Result<Self, IoError> {
-        let (device, config, renderer) = prepare(doc, settings)?;
-        Self::start(device, config, renderer, stamp)
+        let negotiation = Self::negotiate(settings)?;
+        let renderer = Renderer::prepare(doc, negotiation.config.sample_rate)?;
+        negotiation.open_prepared(renderer, stamp)
     }
 
     /// Rebuilds a stopped graph with the chosen settings. Returns the new stream configuration.
@@ -297,10 +356,23 @@ impl Output {
         stamp: GraphStamp,
         settings: &OutputSettings,
     ) -> Result<OutputConfig, IoError> {
-        let (device, config, renderer) = prepare(doc, settings)?;
+        let negotiation = Self::negotiate(settings)?;
+        let renderer = Renderer::prepare(doc, negotiation.config.sample_rate)?;
+        self.reconnect_prepared(negotiation, renderer, stamp)
+    }
+
+    /// Validate the prepared renderer before replacing the current stream.
+    /// Native start failures leave output disconnected.
+    pub fn reconnect_prepared(
+        &mut self,
+        negotiation: OutputNegotiation,
+        renderer: Renderer,
+        stamp: GraphStamp,
+    ) -> Result<OutputConfig, IoError> {
+        negotiation.validate_prepared(&renderer)?;
         self.control.stop();
         drop(self.stream.take());
-        match Self::start(device, config, renderer, stamp) {
+        match negotiation.start(renderer, stamp) {
             Ok(replacement) => {
                 *self = replacement;
                 Ok(self.config.clone())
@@ -310,26 +382,6 @@ impl Output {
                 Err(error)
             }
         }
-    }
-
-    fn start(
-        device: audio::Device,
-        config: OutputConfig,
-        renderer: Renderer,
-        stamp: GraphStamp,
-    ) -> Result<Self, IoError> {
-        let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
-        let counters = Arc::new(Counters::default());
-        let (monitor, monitor_endpoint) = monitor::connect();
-        let (stream, config) =
-            device.start(config, endpoint, Arc::clone(&counters), monitor_endpoint)?;
-        Ok(Self {
-            stream: Some(stream),
-            control,
-            monitor,
-            config,
-            counters,
-        })
     }
 
     /// Attach a monitor only after explicit user opt-in. Detaching takes effect at the next callback.
@@ -380,14 +432,14 @@ impl Output {
     }
 }
 
-fn prepare(
-    doc: &ProjectDocument,
-    settings: &OutputSettings,
-) -> Result<(audio::Device, OutputConfig, Renderer), IoError> {
-    settings.validate()?;
-    let (device, config) = audio::Device::prepare(settings)?;
-    let renderer = Renderer::prepare(doc, config.sample_rate)?;
-    Ok((device, config, renderer))
+fn verify_renderer_rate(output_rate: u32, renderer_rate: u32) -> Result<(), IoError> {
+    if renderer_rate != output_rate {
+        return Err(IoError::RendererRateMismatch {
+            renderer_rate,
+            output_rate,
+        });
+    }
+    Ok(())
 }
 
 fn verify_setting(
@@ -484,14 +536,67 @@ mod tests {
     }
 
     #[test]
+    fn output_preflight_rejects_mismatched_prepared_renderer_rates() {
+        let document = ProjectDocument::new();
+        let renderer = Renderer::prepare(&document, 44_100).unwrap();
+        assert!(verify_renderer_rate(44_100, renderer.sample_rate()).is_ok());
+        assert!(matches!(
+            verify_renderer_rate(48_000, renderer.sample_rate()),
+            Err(IoError::RendererRateMismatch {
+                renderer_rate: 44_100,
+                output_rate: 48_000
+            })
+        ));
+    }
+
+    #[test]
+    fn callbacks_report_each_observed_hardware_quantum() {
+        let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+        let stamp = GraphStamp {
+            generation: 1,
+            revision: 0,
+        };
+        let (control, mut endpoint) = ndms_realtime::connect(renderer, stamp);
+        let (_, mut monitor) = monitor::connect();
+        let counters = Counters::default();
+        let config = OutputConfig {
+            device_id: "synthetic".into(),
+            device_name: "Synthetic stereo".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            pair: ChannelPair::default(),
+            buffer_frames: Some(64),
+            latency_frames: None,
+            sample_format: "f32".into(),
+        };
+        for (index, frames) in [64, 128, 512].into_iter().enumerate() {
+            let mut samples = vec![f32::NAN; frames * 2];
+            write_output(
+                &mut endpoint,
+                &mut samples,
+                &config,
+                &counters,
+                &mut monitor,
+                |sample| sample,
+            );
+            assert!(samples.iter().all(|sample| *sample == 0.0));
+            assert_eq!(counters.callback_frames.load(Relaxed), frames as u32);
+            assert_eq!(counters.callback_count.load(Relaxed), index as u64 + 1);
+        }
+        assert_eq!(control.snapshot().sample_rate, 48_000);
+    }
+
+    #[test]
     fn invalid_settings_are_explicit() {
         let settings = OutputSettings {
             sample_rate: Some(0),
             ..Default::default()
         };
         assert!(matches!(
-            settings.validate(),
-            Err(IoError::ZeroSetting { .. })
+            Output::negotiate(&settings),
+            Err(IoError::ZeroSetting {
+                setting: "sample rate"
+            })
         ));
         assert!(matches!(
             ChannelPair { left: 0, right: 0 }.validate(2),

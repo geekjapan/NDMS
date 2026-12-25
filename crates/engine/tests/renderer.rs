@@ -665,3 +665,41 @@ fn audio_session_repeats_local_pcm_and_stops_when_launched_from_stopped() {
         })
     );
 }
+
+#[test]
+fn meters_observe_post_fader_main_and_tracks_with_independent_cue() {
+    use ndms_engine::NodeId;
+
+    let doc = variant(|m| {
+        let tracks = m["tracks"].as_array_mut().unwrap();
+        let mut second = tracks[0].clone();
+        second["cue"] = json!(true);
+        second["mute"] = json!(true);
+        tracks.push(second);
+        m["master"]["automation"] = json!([
+            {"target":1,"points":[{"beat":0,"value":0},{"beat":0.03125,"value":-1}]}
+        ]);
+        m["masterVolumeAutomation"] = json!([{"beat":0,"value":0.5}]);
+        m["mixer"]["cueVolume"] = json!(0.5);
+    });
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let mut main = [[0.0; 2]; 750];
+    let mut cue = [[0.0; 2]; 750];
+    let mut observed = [[[0.0; 2]; 750]; 3];
+    renderer
+        .process_with_meters(&mut main, &mut cue, |node, start, samples| {
+            let index = match node {
+                NodeId::Track(index) => index,
+                NodeId::Master => 2,
+            };
+            observed[index][start as usize..][..samples.len()].copy_from_slice(samples);
+        })
+        .unwrap();
+    assert_eq!(observed[2], main);
+    assert_eq!(observed[1], [[0.0; 2]; 750]);
+    assert_pcm(&observed[0], &golden()[..750]);
+    assert_eq!(cue[257], [0.25, 0.0]);
+    let [pan, volume] = renderer.master_controls();
+    assert!((pan + 749.0 / 750.0).abs() < 1e-6);
+    assert_eq!(volume, 0.5);
+}

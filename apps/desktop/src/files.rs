@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use eframe::egui::Context;
-use ndms_engine::Renderer;
-use ndms_media::Audio;
+use ndms_export::{ExportError, ExportOptions, ExportReport};
 use ndms_project::ProjectDocument;
-
-use crate::song::EXPORT_RATE;
 
 pub fn initial_path() -> Result<Option<PathBuf>, String> {
     let mut args = std::env::args_os().skip(1);
@@ -68,10 +66,12 @@ pub fn choose_destination(
     extension: &str,
     parent: Option<&Path>,
 ) -> Option<PathBuf> {
-    let description = if extension == "nota" {
-        "Nota project bundle"
-    } else {
-        "Stereo WAV"
+    let description = match extension {
+        "nota" => "Nota project bundle",
+        "wav" => "Stereo WAV",
+        "flac" => "Stereo FLAC",
+        "mp3" => "Stereo MP3",
+        _ => "Export file",
     };
     let mut dialog = rfd::FileDialog::new()
         .set_title(title)
@@ -95,57 +95,145 @@ pub fn choose_destination(
     })
 }
 
-pub type ExportResult = Result<PathBuf, String>;
-
-pub fn start_export(
-    ctx: &Context,
-    document: &ProjectDocument,
-    destination: PathBuf,
-) -> mpsc::Receiver<ExportResult> {
-    let (sender, incoming) = mpsc::channel();
-    let document = document.clone();
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let result = export(&document, &destination).map(|()| destination);
-        if sender.send(result).is_ok() {
-            ctx.request_repaint();
-        }
-    });
-    incoming
+pub fn choose_stems_destination(name: &str, parent: Option<&Path>) -> Option<PathBuf> {
+    if !valid_folder_name(name) {
+        return None;
+    }
+    let mut dialog = rfd::FileDialog::new().set_title("Choose a parent folder for the stems");
+    if let Some(parent) = parent {
+        dialog = dialog.set_directory(parent);
+    }
+    dialog.pick_folder().map(|parent| parent.join(name))
 }
 
-fn export(document: &ProjectDocument, destination: &Path) -> Result<(), String> {
-    let mut engine = Renderer::prepare(document, EXPORT_RATE).map_err(|error| error.to_string())?;
-    let frame_count =
-        usize::try_from(engine.duration_frames()).map_err(|error| error.to_string())?;
-    if frame_count == 0 {
-        return Err("The arrangement has no rendered audio.".into());
-    }
-    let mut rendered = 0;
-    let mut next = 0;
-    let mut filled = 0;
-    let mut block = [[0.0; 2]; 512];
-    let frames = std::iter::from_fn(move || {
-        if next == filled {
-            filled = (frame_count - rendered).min(block.len());
-            if filled == 0 {
-                return None;
-            }
-            engine.process(&mut block[..filled]);
-            rendered += filled;
-            next = 0;
+pub fn valid_folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !name.contains(['/', '\\'])
+        && matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportMode {
+    #[default]
+    Mix,
+    Stems,
+}
+
+impl ExportMode {
+    pub fn write(
+        self,
+        document: &ProjectDocument,
+        target: &Path,
+        options: &ExportOptions,
+        cancel: &AtomicBool,
+    ) -> Result<ExportReport, ExportError> {
+        match self {
+            Self::Mix => ndms_export::export_mix(document, target, options, cancel),
+            Self::Stems => ndms_export::export_stems(document, target, options, cancel),
         }
-        let frame = block[next];
-        next += 1;
-        Some(frame)
-    });
-    Audio::write_wav_frames(destination, EXPORT_RATE, frame_count, frames)
-        .map_err(|error| error.to_string())
+    }
+}
+
+pub struct ExportJob {
+    pub destination: PathBuf,
+    pub mode: ExportMode,
+    cancel: Arc<AtomicBool>,
+    incoming: mpsc::Receiver<Result<ExportReport, ExportError>>,
+}
+
+impl ExportJob {
+    pub fn start(
+        ctx: &Context,
+        document: &ProjectDocument,
+        destination: PathBuf,
+        mode: ExportMode,
+        options: ExportOptions,
+        hosted: Option<crate::playback::HostedPlan>,
+    ) -> std::io::Result<Self> {
+        let (sender, incoming) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Self {
+            destination,
+            mode,
+            cancel,
+            incoming,
+        };
+        let worker_cancel = job.cancel.clone();
+        let document = document.clone();
+        let destination = job.destination.clone();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("ndms-export".into())
+            .spawn(move || {
+                let result = match hosted.filter(crate::playback::HostedPlan::is_active) {
+                    None => mode.write(&document, &destination, &options, &worker_cancel),
+                    #[cfg(unix)]
+                    Some(plan) => {
+                        let prepare = |document: &ProjectDocument, rate| {
+                            plan.prepare_offline(document, rate, &worker_cancel)
+                        };
+                        match mode {
+                            ExportMode::Mix => ndms_export::export_mix_with_renderer(
+                                &document,
+                                &destination,
+                                &options,
+                                &worker_cancel,
+                                prepare,
+                            ),
+                            ExportMode::Stems => ndms_export::export_stems_with_renderer(
+                                &document,
+                                &destination,
+                                &options,
+                                &worker_cancel,
+                                prepare,
+                            ),
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    Some(_) => Err(ExportError::Invalid(
+                        "Audio Unit export is available on macOS.",
+                    )),
+                };
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            })?;
+        Ok(job)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub fn cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn poll(&self) -> Option<Result<ExportReport, ExportError>> {
+        match self.incoming.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(ExportError::Io(
+                std::io::Error::other("The render worker stopped."),
+            ))),
+        }
+    }
+}
+
+impl Drop for ExportJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::song::EXPORT_RATE;
+    use ndms_media::Audio;
 
     #[test]
     fn desktop_export_uses_the_session_gain_and_stereo_frames()
@@ -165,7 +253,17 @@ mod tests {
         )?;
         let document = ProjectDocument::open(&bundle)?;
         let output = fixture.path().join("output.wav");
-        export(&document, &output)?;
+        let complete = AtomicBool::new(false);
+        let report =
+            ExportMode::Mix.write(&document, &output, &ExportOptions::default(), &complete)?;
+        assert_eq!(report.frames, 2048);
+        let cancel = AtomicBool::new(true);
+        let existing = std::fs::read(&output)?;
+        assert!(matches!(
+            ExportMode::Mix.write(&document, &output, &ExportOptions::default(), &cancel),
+            Err(ExportError::Cancelled)
+        ));
+        assert_eq!(std::fs::read(&output)?, existing);
         let rendered = Audio::read(&output)?;
         assert_eq!(rendered.sample_rate, EXPORT_RATE);
         assert_eq!(rendered.frames.len(), 2048);
@@ -179,6 +277,24 @@ mod tests {
                 .iter()
                 .all(|frame| *frame == [0.0; 2])
         );
+        for format in [
+            ndms_export::ExportFormat::Flac24,
+            ndms_export::ExportFormat::Mp3,
+        ] {
+            let options = ExportOptions {
+                format,
+                ..ExportOptions::default()
+            };
+            let stem_path = fixture.path().join(format!("stems-{}", format.extension()));
+            let report = ExportMode::Stems.write(&document, &stem_path, &options, &complete)?;
+            assert_eq!(report.files.len(), 1);
+            let (decoded, _) = ndms_import::decode(&report.files[0])?;
+            assert_eq!(decoded.sample_rate, EXPORT_RATE);
+            assert!(decoded.frames.iter().any(|frame| frame[0] != 0.0));
+            if format == ndms_export::ExportFormat::Flac24 {
+                assert_eq!(decoded.frames.len(), 2048);
+            }
+        }
         Ok(())
     }
 

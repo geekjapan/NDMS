@@ -1,0 +1,14 @@
+{
+  "id": "/",
+  "name": "NDMS Remote",
+  "short_name": "NDMS",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#12190f",
+  "theme_color": "#12190f",
+  "icons": [
+    {"src":"/icon-192.png","sizes":"192x192","type":"image/png"},
+    {"src":"/icon-512.png","sizes":"512x512","type":"image/png"}
+  ]
+}

@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+
+use eframe::egui::{self, Context, ScrollArea, Ui};
+use ndms_project::ProjectDocument;
+use ndms_scripts::{
+    BundleScript, BundleScriptKind, Cancellation, RunResult, ScriptError, ScriptHost,
+    ScriptInspection, StagedRun, review_bundle_script,
+};
+use ndms_session::{ProjectSession, Stamp};
+use serde_json::Value;
+
+use crate::theme;
+
+const PAGE_BYTES: usize = 4096;
+const OUTPUT_LIMIT: usize = 8192;
+
+#[derive(Default)]
+pub(crate) struct ScriptPanel {
+    scope: Option<(u64, PathBuf)>,
+    review: Option<Review>,
+    pending: Option<Pending>,
+    feedback: Option<Result<Completion, String>>,
+}
+
+pub(crate) struct ScriptAction {
+    stamp: Stamp,
+    intent: Intent,
+}
+
+enum Intent {
+    Review(usize),
+    Approve,
+    Revoke,
+    Inspect,
+    Run,
+    Cancel,
+}
+
+struct Review {
+    bundle: BundleScript,
+    validation_error: Option<String>,
+    page: usize,
+    arguments: String,
+    approval: Option<ScriptHost>,
+    inspection: Option<ScriptInspection>,
+}
+
+struct Completion {
+    outcome: RunResult,
+    edited: bool,
+}
+
+struct Pending {
+    stamp: Stamp,
+    cancel: Cancellation,
+    inspect: bool,
+    result: mpsc::Receiver<Result<StagedRun, ScriptError>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry<'a>(&'a Value);
+
+impl<'a> Entry<'a> {
+    fn kind(self) -> Result<&'static str, &'static str> {
+        let (kind, suffix) = match self.0["kind"].as_str() {
+            None | Some("script" | "tool") => ("JavaScript", ".js"),
+            Some("toolPatch") => ("Tool patch", ".patch.json"),
+            _ => return Err("This script kind is unsupported."),
+        };
+        let reference = self.0["file"]
+            .as_str()
+            .ok_or("No bundle source is declared.")?;
+        let Some(name) = reference.strip_prefix("scripting/") else {
+            return Err("Expected a file under scripting/.");
+        };
+        if !name.ends_with(suffix) || name.contains(['/', '\\']) {
+            return Err("File type or location is incorrect.");
+        }
+        Ok(kind)
+    }
+
+    fn enabled(self) -> bool {
+        self.0.get("enabled").is_none_or(|value| value == true)
+    }
+
+    fn label(self) -> &'a str {
+        self.0["name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| self.0["file"].as_str())
+            .unwrap_or("Unnamed script")
+    }
+}
+
+fn entries(document: &ProjectDocument) -> &[Value] {
+    document.manifest()["scripting"]["items"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
+}
+
+impl Review {
+    fn load(document: &ProjectDocument, index: usize) -> Result<Self, String> {
+        let bundle = review_bundle_script(document, index).map_err(|error| error.to_string())?;
+        let validation_error = (bundle.kind() == BundleScriptKind::ToolPatch)
+            .then(|| bundle.javascript().err().map(|error| error.to_string()))
+            .flatten();
+        Ok(Self {
+            bundle,
+            validation_error,
+            page: 0,
+            arguments: "{}".into(),
+            approval: None,
+            inspection: None,
+        })
+    }
+
+    fn verify(&self, document: &ProjectDocument) -> Result<(), String> {
+        self.bundle
+            .verify(document)
+            .map_err(|error| error.to_string())
+    }
+
+    fn revoke(&mut self) {
+        self.inspection = None;
+        if let Some(host) = self.approval.take() {
+            host.revoke(self.bundle.fingerprint());
+        }
+    }
+
+    fn approve(&mut self, executable: &Path) -> Result<(), String> {
+        if let Some(error) = &self.validation_error {
+            return Err(error.clone());
+        }
+        let host = ScriptHost::new(executable).map_err(|error| error.to_string())?;
+        self.revoke();
+        host.approve(self.bundle.fingerprint());
+        self.approval = Some(host);
+        Ok(())
+    }
+}
+
+fn installed_worker() -> Result<PathBuf, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| error.to_string())?
+        .with_file_name("ndms-script-host");
+    if !executable
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err("Install ndms-script-host alongside the desktop executable.".into());
+    }
+    Ok(executable)
+}
+
+fn display_source(source: &str) -> String {
+    let mut display = String::new();
+    for character in source.chars() {
+        match character {
+            '\n' => display.push_str("\\n\n"),
+            ' '..='~' if character != '\\' => display.push(character),
+            _ => display.extend(character.escape_default()),
+        }
+    }
+    display
+}
+
+impl ScriptPanel {
+    pub(crate) fn reset(&mut self) {
+        if let Some(review) = &mut self.review {
+            review.revoke();
+        }
+        *self = Self::default();
+    }
+
+    fn sync_project(&mut self, session: &ProjectSession) {
+        let generation = session.stamp().generation;
+        let root = session.document().root();
+        if !self
+            .scope
+            .as_ref()
+            .is_some_and(|(previous, path)| *previous == generation && path == root)
+        {
+            self.reset();
+            self.scope = Some((generation, root.to_path_buf()));
+        }
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut Ui, session: &ProjectSession) -> Option<ScriptAction> {
+        self.sync_project(session);
+        let mut intent = None;
+        let scripts = entries(session.document());
+        ui.label(theme::secondary(
+            "Review and approve an embedded script before running it. Approval lasts for this review.",
+        ));
+        if scripts.is_empty() {
+            ui.label("This project has no embedded scripts.");
+        } else {
+            theme::panel(theme::WELL, 8, 4).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt("embedded-scripts")
+                    .max_height(110.0)
+                    .show_rows(ui, 30.0, scripts.len(), |ui, rows| {
+                        for index in rows {
+                            let entry = Entry(&scripts[index]);
+                            let supported = entry.kind();
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    let selected = self
+                                        .review
+                                        .as_ref()
+                                        .is_some_and(|review| review.bundle.index() == index);
+                                    if ui
+                                        .add_enabled(
+                                            self.pending.is_none() && supported.is_ok(),
+                                            theme::quiet_button(if selected {
+                                                "Reload"
+                                            } else {
+                                                "Review"
+                                            }),
+                                        )
+                                        .on_hover_text(format!("Review {}", entry.label()))
+                                        .clicked()
+                                    {
+                                        intent = Some(Intent::Review(index));
+                                    }
+                                    let label = match supported {
+                                        Err(reason) => format!("{} · {reason}", entry.label()),
+                                        Ok(_) if !entry.enabled() => {
+                                            format!("{} · Disabled", entry.label())
+                                        }
+                                        Ok(kind) => format!("{} · {kind}", entry.label()),
+                                    };
+                                    ui.add(egui::Label::new(theme::strong(label, 13.0)).truncate());
+                                });
+                            });
+                        }
+                    });
+            });
+        }
+        if session.document().manifest()["scripting"]["devices"]
+            .as_array()
+            .is_some_and(|devices| !devices.is_empty())
+        {
+            ui.label(theme::secondary(
+                "Custom device DSP is unavailable in this panel.",
+            ));
+        }
+
+        if let Some(review) = &mut self.review {
+            ui.label(theme::digits(
+                display_source(review.bundle.reference()),
+                12.0,
+            ));
+            ui.label(theme::digits(
+                format!("SHA-256  {}", review.bundle.fingerprint()),
+                11.0,
+            ));
+            let source = review.bundle.source();
+            let pages = source.len().max(1).div_ceil(PAGE_BYTES);
+            ui.horizontal(|ui| {
+                ui.label(theme::secondary(format!(
+                    "{} bytes · Escaped UTF-8 · Page {} of {pages}",
+                    source.len(),
+                    review.page + 1,
+                )));
+                if ui
+                    .add_enabled(review.page > 0, theme::quiet_button("Previous"))
+                    .clicked()
+                {
+                    review.page -= 1;
+                }
+                if ui
+                    .add_enabled(review.page + 1 < pages, theme::quiet_button("Next"))
+                    .clicked()
+                {
+                    review.page += 1;
+                }
+            });
+            let start = source.ceil_char_boundary(review.page * PAGE_BYTES);
+            let end = source.ceil_char_boundary(((review.page + 1) * PAGE_BYTES).min(source.len()));
+            theme::panel(theme::WELL, 8, 6).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt((review.bundle.fingerprint().to_string(), review.page))
+                    .max_height(152.0)
+                    .show(ui, |ui| {
+                        ui.set_min_height(92.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(display_source(&source[start..end]))
+                                    .monospace(),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+            let enabled = review.bundle.enabled()
+                && review.validation_error.is_none()
+                && scripts
+                    .get(review.bundle.index())
+                    .is_some_and(|entry| Entry(entry).enabled());
+            if let Some(error) = &review.validation_error {
+                ui.colored_label(theme::DANGER, error);
+            }
+            ui.horizontal(|ui| {
+                if review.approval.is_some() {
+                    if ui.add(theme::quiet_button("Revoke approval")).clicked() {
+                        intent = Some(Intent::Revoke);
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled && self.pending.is_none(),
+                            theme::quiet_button("Inspect tool"),
+                        )
+                        .clicked()
+                    {
+                        intent = Some(Intent::Inspect);
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled && self.pending.is_none(),
+                            theme::primary_button("Run script"),
+                        )
+                        .clicked()
+                    {
+                        intent = Some(Intent::Run);
+                    }
+                } else if ui
+                    .add_enabled(
+                        enabled && self.pending.is_none(),
+                        theme::primary_button("Approve these bytes"),
+                    )
+                    .clicked()
+                {
+                    intent = Some(Intent::Approve);
+                }
+                if let Some(pending) = &self.pending {
+                    let cancelled = pending.cancel.is_cancelled();
+                    if ui
+                        .add_enabled(!cancelled, theme::quiet_button("Cancel run"))
+                        .clicked()
+                    {
+                        intent = Some(Intent::Cancel);
+                    }
+                    ui.spinner();
+                    ui.label(if cancelled {
+                        "Stopping…"
+                    } else if pending.inspect {
+                        "Inspecting in sandbox…"
+                    } else {
+                        "Running in sandbox…"
+                    });
+                }
+            });
+            if let Some(inspection) = review
+                .inspection
+                .as_ref()
+                .filter(|inspection| inspection.stamp == session.stamp())
+            {
+                ui.collapsing("Tool declaration", |ui| {
+                    if let Some(tool) = &inspection.tool {
+                        ui.label(theme::strong(display_source(&tool.name), 14.0));
+                        if !tool.description.is_empty() {
+                            ui.label(display_source(&tool.description));
+                        }
+                        for (name, parameter) in &tool.params {
+                            ui.label(theme::digits(
+                                format!("{name} · {:?}", parameter.kind),
+                                12.0,
+                            ));
+                        }
+                    } else {
+                        ui.label("This script declares no tool.");
+                    }
+                    if !inspection.listeners.is_empty() {
+                        ui.label(theme::secondary(format!(
+                            "{} listener declarations · inactive",
+                            inspection.listeners.len(),
+                        )));
+                    }
+                });
+            }
+            ui.collapsing("Script arguments", |ui| {
+                ui.label(theme::secondary(
+                    "JSON object. Omitted values use the script’s defaults.",
+                ));
+                ui.add_enabled(
+                    self.pending.is_none(),
+                    egui::TextEdit::multiline(&mut review.arguments)
+                        .code_editor()
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .char_limit(16 * 1024),
+                );
+            });
+        }
+        match &self.feedback {
+            Some(Err(error)) => {
+                let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));
+                ui.colored_label(theme::DANGER, display_source(&error[..end]));
+                if end < error.len() {
+                    ui.label(theme::secondary("Error shortened to 8 KiB."));
+                }
+            }
+            Some(Ok(completion)) => {
+                ui.colored_label(
+                    theme::GREEN,
+                    if completion.edited {
+                        "Edits applied. Undo reverts the entire run."
+                    } else {
+                        "Script completed without edits."
+                    },
+                );
+                ui.collapsing("Result and log", |ui| {
+                    let outcome = &completion.outcome;
+                    let text = format!("{}\n{}", outcome.result, outcome.log.join("\n"));
+                    let end = text.floor_char_boundary(text.len().min(OUTPUT_LIMIT));
+                    ui.monospace(display_source(&text[..end]));
+                    if end < text.len() {
+                        ui.label(theme::secondary("Output shortened to 8 KiB."));
+                    }
+                });
+            }
+            None => {}
+        }
+        intent.map(|intent| ScriptAction {
+            stamp: session.stamp(),
+            intent,
+        })
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        action: ScriptAction,
+        session: &ProjectSession,
+        ctx: &Context,
+    ) {
+        self.sync_project(session);
+        ctx.request_repaint();
+        if action.stamp.generation != session.stamp().generation
+            || (action.stamp != session.stamp()
+                && !matches!(action.intent, Intent::Cancel | Intent::Revoke))
+        {
+            self.feedback = Some(Err("The project changed. Try the action again.".into()));
+            return;
+        }
+        self.feedback = None;
+        if let Err(error) = self.handle(action.intent, session, ctx) {
+            self.feedback = Some(Err(error));
+        }
+    }
+
+    fn handle(
+        &mut self,
+        intent: Intent,
+        session: &ProjectSession,
+        ctx: &Context,
+    ) -> Result<(), String> {
+        match intent {
+            Intent::Review(index) => {
+                if self.pending.is_some() {
+                    return Err("Stop the current run before reviewing a script.".into());
+                }
+                if let Some(mut review) = self.review.take() {
+                    review.revoke();
+                }
+                self.review = Some(Review::load(session.document(), index)?);
+            }
+            Intent::Revoke => {
+                if let Some(review) = &mut self.review {
+                    review.revoke();
+                }
+                if let Some(pending) = &self.pending {
+                    pending.cancel.cancel();
+                }
+            }
+            Intent::Cancel => {
+                if let Some(pending) = &self.pending {
+                    pending.cancel.cancel();
+                }
+            }
+            Intent::Approve | Intent::Inspect | Intent::Run => {
+                if self.pending.is_some() {
+                    return Err("A script is already running.".into());
+                }
+                let review = self.verified_review(session.document())?;
+                if matches!(intent, Intent::Approve) {
+                    review.approve(&installed_worker()?)?;
+                } else {
+                    let host = review
+                        .approval
+                        .clone()
+                        .ok_or("Approve these bytes first.")?;
+                    let inspect = matches!(intent, Intent::Inspect);
+                    let run = if inspect {
+                        review.inspection = None;
+                        host.prepare_bundle_inspection(session, &review.bundle)
+                    } else {
+                        let arguments = serde_json::from_str(&review.arguments)
+                            .map_err(|error| format!("Invalid script arguments. {error}"))?;
+                        host.prepare_bundle(session, &review.bundle, arguments)
+                    }
+                    .map_err(|error| error.to_string())?;
+                    let cancel = Cancellation::default();
+                    let worker_cancel = cancel.clone();
+                    let (sender, result) = mpsc::channel();
+                    let wake = ctx.clone();
+                    std::thread::Builder::new()
+                        .name("ndms-script-control".into())
+                        .spawn(move || {
+                            let _ = sender.send(host.execute(run, &worker_cancel));
+                            wake.request_repaint();
+                        })
+                        .map_err(|error| error.to_string())?;
+                    self.pending = Some(Pending {
+                        stamp: session.stamp(),
+                        cancel,
+                        inspect,
+                        result,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verified_review(&mut self, document: &ProjectDocument) -> Result<&mut Review, String> {
+        let review = self.review.as_mut().ok_or("Review a script first.")?;
+        if let Err(error) = review.verify(document) {
+            review.revoke();
+            return Err(format!("{error} Review the source again."));
+        }
+        Ok(review)
+    }
+
+    pub(crate) fn poll(&mut self, session: &mut ProjectSession, ctx: &Context) -> bool {
+        self.sync_project(session);
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        let stamp = session.stamp();
+        if pending.stamp != stamp {
+            self.pending = None;
+            self.feedback = Some(Err("Run discarded because the project changed.".into()));
+            ctx.request_repaint();
+            return false;
+        }
+        let result = match pending.result.try_recv() {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("The script worker stopped unexpectedly.".into())
+            }
+        };
+        let pending = self.pending.take().expect("run is pending");
+        let outcome = result.and_then(|staged| {
+            if pending.cancel.is_cancelled() {
+                return Err("Script run cancelled.".into());
+            }
+            let review = self.verified_review(session.document())?;
+            let host = review
+                .approval
+                .as_ref()
+                .ok_or("Script approval was revoked.")?;
+            if pending.inspect {
+                review.inspection = Some(
+                    host.finish_inspection(staged, &pending.cancel)
+                        .map_err(|error| error.to_string())?,
+                );
+                Ok(None)
+            } else {
+                host.commit(session, staged, &pending.cancel)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let edited = session.stamp() != stamp;
+        self.feedback = outcome
+            .map(|outcome| outcome.map(|outcome| Completion { outcome, edited }))
+            .transpose();
+        ctx.request_repaint();
+        edited
+    }
+}
+
+#[cfg(test)]
+mod tests;

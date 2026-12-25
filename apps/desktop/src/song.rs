@@ -106,8 +106,10 @@ impl Song {
                         } else {
                             available.min(requested_frames as usize)
                         };
+                        let pitch_ratio = (number(&clip["pitchSemitones"], 0.0) / 12.0).exp2();
                         tempo.beat_at_seconds(
-                            tempo.seconds_at(start) + frames as f64 / f64::from(wave.sample_rate),
+                            tempo.seconds_at(start)
+                                + frames as f64 / (f64::from(wave.sample_rate) * pitch_ratio),
                         )
                     } else {
                         start
@@ -253,36 +255,55 @@ impl Waveform {
 
 pub struct Assets {
     pub waveforms: HashMap<String, Result<Arc<Waveform>, String>>,
-    pub validation: Option<Result<(), String>>,
+    pub validation: Option<Result<u64, String>>,
     incoming: mpsc::Receiver<AssetResult>,
 }
 
 enum AssetResult {
     Waveform(String, Result<Arc<Waveform>, String>),
-    Validation(Result<(), String>),
+    Validation(Result<u64, String>),
 }
 
 impl Assets {
     pub fn load(document: &ProjectDocument, ctx: &Context) -> Self {
+        let (_, incoming) = mpsc::channel();
+        let mut assets = Self {
+            waveforms: HashMap::new(),
+            validation: None,
+            incoming,
+        };
+        assets.refresh(document, ctx);
+        assets
+    }
+
+    pub fn refresh(&mut self, document: &ProjectDocument, ctx: &Context) {
+        let references: BTreeSet<_> = array(&document.manifest()["tracks"])
+            .iter()
+            .flat_map(|track| array(&track["audioClips"]))
+            .map(|clip| clip["sample"].as_str().unwrap_or_default())
+            .collect();
+        self.waveforms
+            .retain(|name, waveform| references.contains(name.as_str()) && waveform.is_ok());
+        let references: Vec<_> = references
+            .into_iter()
+            .filter(|reference| !self.waveforms.contains_key(*reference))
+            .map(str::to_owned)
+            .collect();
         let (sender, incoming) = mpsc::channel();
+        self.validation = None;
+        self.incoming = incoming;
         let document = document.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let manifest = document.manifest();
-            let references: BTreeSet<_> = array(&manifest["tracks"])
-                .iter()
-                .flat_map(|track| array(&track["audioClips"]))
-                .map(|clip| clip["sample"].as_str().unwrap_or_default())
-                .collect();
             for reference in references {
                 let waveform = document
-                    .resolve_sample(reference)
+                    .resolve_sample(&reference)
                     .map_err(|error| error.to_string())
                     .and_then(|path| Audio::read(&path).map_err(|error| error.to_string()))
                     .map(Waveform::from_audio)
                     .map(Arc::new);
                 if sender
-                    .send(AssetResult::Waveform(reference.into(), waveform))
+                    .send(AssetResult::Waveform(reference, waveform))
                     .is_err()
                 {
                     return;
@@ -290,17 +311,12 @@ impl Assets {
                 ctx.request_repaint();
             }
             let result = Renderer::prepare(&document, EXPORT_RATE)
-                .map(|_| ())
+                .map(|renderer| renderer.duration_frames())
                 .map_err(|error| error.to_string());
             if sender.send(AssetResult::Validation(result)).is_ok() {
                 ctx.request_repaint();
             }
         });
-        Self {
-            waveforms: HashMap::new(),
-            validation: None,
-            incoming,
-        }
     }
 
     pub fn poll(&mut self) -> bool {

@@ -10,10 +10,23 @@ pub(crate) struct Pan {
     right: Frame,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum PanLaw {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanLaw {
     Balance,
     Stereo,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PanFade {
+    pub from: PanLaw,
+    pub elapsed: f64,
+    pub duration: f64,
+}
+
+impl PanFade {
+    pub fn ratio(self, index: usize) -> f32 {
+        ((self.elapsed + index as f64) / self.duration).min(1.0) as f32
+    }
 }
 
 impl Pan {
@@ -48,6 +61,15 @@ impl Pan {
         gains.left[0] = gains.left[0].min(1.0);
         gains.right[1] = gains.right[1].min(1.0);
         gains
+    }
+
+    pub(crate) fn blend(self, target: Self, amount: f32) -> Self {
+        let interpolate =
+            |a: Frame, b: Frame| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * amount);
+        Self {
+            left: interpolate(self.left, target.left),
+            right: interpolate(self.right, target.right),
+        }
     }
 
     pub(crate) fn apply_block(self, frames: &mut [Frame], finish: impl Fn(Frame) -> Frame) {

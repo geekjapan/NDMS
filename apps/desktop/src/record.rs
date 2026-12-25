@@ -1,0 +1,1038 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod capture;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use eframe::egui::{self, Context, RichText, Ui};
+use ndms_io::DeviceInventory;
+use ndms_project::ProjectDocument;
+use ndms_recording::{Recording, RecordingError};
+use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+
+use self::capture::{Capture, CaptureReport, Settings};
+use crate::song::Assets;
+use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
+use crate::{Action, Desktop, Workspace, files};
+
+#[derive(Default)]
+pub(crate) struct RecordingState {
+    open: bool,
+    devices: Option<DeviceInventory>,
+    settings: Settings,
+    phase: Phase,
+    message: Option<String>,
+    recovery_root: Option<PathBuf>,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Authorizing(mpsc::Receiver<Result<(), ndms_io::IoError>>, Stamp),
+    Capturing(Box<Capture>),
+    Finishing(mpsc::Receiver<Finished>, PathBuf),
+    Review(Box<Review>),
+    Saving(mpsc::Receiver<Saved>, PathBuf),
+}
+
+struct Origin {
+    stamp: Stamp,
+    document: ProjectDocument,
+}
+
+struct Review {
+    origin: Origin,
+    recording: Recording,
+    report: CaptureReport,
+}
+
+struct Finished {
+    origin: Origin,
+    recording: Result<Recording, RecordingError>,
+    report: CaptureReport,
+}
+
+struct Saved {
+    review: Box<Review>,
+    document: Result<ProjectDocument, RecordingError>,
+}
+
+pub(crate) enum RecordingAction {
+    ShowSession,
+    Refresh,
+    Start,
+    Stop,
+    SelectTake(usize),
+    DiscardLatest,
+    Save,
+    KeepJournal,
+}
+
+impl RecordingState {
+    pub(crate) fn with_recovery_root(root: Option<&Path>) -> Self {
+        Self {
+            recovery_root: root.map(|root| root.join("recordings")),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn reveal(&mut self) {
+        self.open = true;
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        !matches!(self.phase, Phase::Idle)
+    }
+
+    pub(crate) fn capturing(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Authorizing(..) | Phase::Capturing(_) | Phase::Finishing(..) | Phase::Saving(..)
+        )
+    }
+    pub(crate) fn session_capture(&self) -> bool {
+        matches!(&self.phase, Phase::Capturing(capture) if capture.is_session())
+    }
+}
+
+impl RecordingState {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        workspace: Option<&Workspace>,
+        playing: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let live = matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping());
+        let caption = if live {
+            "Stop recording"
+        } else {
+            "Recording…"
+        };
+        if ui
+            .add_enabled(
+                workspace.is_some() || self.busy(),
+                if live {
+                    primary_button(caption)
+                } else {
+                    quiet_button(caption)
+                },
+            )
+            .clicked()
+        {
+            self.reveal();
+            if live {
+                actions.push(Action::Recording(RecordingAction::Stop));
+            }
+        }
+
+        if !self.open {
+            return;
+        }
+        let mut open = self.open;
+        egui::Window::new("Recording")
+            .id(egui::Id::new("ndms recording"))
+            .open(&mut open)
+            .default_width(520.0)
+            .max_width(560.0)
+            .resizable(true)
+            .show(ui.ctx(), |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(460.0)
+                    .show(ui, |ui| {
+                        self.draw_content(ui, workspace, playing, actions);
+                    });
+            });
+        self.open = open;
+    }
+}
+
+impl Desktop {
+    pub(crate) fn recording_action(&mut self, action: RecordingAction, ctx: &Context) {
+        match action {
+            RecordingAction::ShowSession => {
+                self.recording.reveal();
+                if !self.recording.busy() {
+                    self.recording.settings.session_slots = true;
+                }
+            }
+            RecordingAction::Refresh if !self.recording.busy() => match ndms_io::enumerate() {
+                Ok(devices) => {
+                    let settings = &mut self.recording.settings;
+                    if settings.audio_device.as_ref().is_some_and(|id| {
+                        !devices.audio.iter().any(|device| {
+                            &device.id == id && device.input_channels.unwrap_or(0) > 0
+                        })
+                    }) {
+                        settings.audio_device = None;
+                    }
+                    if settings
+                        .midi_device
+                        .is_some_and(|id| !devices.midi.inputs.iter().any(|port| port.id == id))
+                    {
+                        settings.midi_device = None;
+                    }
+                    self.recording.devices = Some(devices);
+                    self.recording.message = None;
+                }
+                Err(error) => self.recording.message = Some(error.to_string()),
+            },
+            RecordingAction::Start if !self.recording.busy() => {
+                self.recording.message = self.authorize_recording(ctx).err();
+                ctx.request_repaint();
+            }
+            RecordingAction::Stop => {
+                if matches!(self.recording.phase, Phase::Authorizing(..)) {
+                    self.recording.phase = Phase::Idle;
+                    self.recording.message = Some("Recording canceled.".into());
+                }
+                self.poll_session_capture();
+                if let Phase::Capturing(capture) = &mut self.recording.phase {
+                    capture.request_stop();
+                }
+            }
+            RecordingAction::SelectTake(index) => {
+                if let Phase::Review(review) = &mut self.recording.phase {
+                    self.recording.message = review
+                        .recording
+                        .select_take(index)
+                        .err()
+                        .map(|e| e.to_string());
+                }
+            }
+            RecordingAction::DiscardLatest => {
+                if let Phase::Review(review) = &mut self.recording.phase
+                    && review.recording.discard_latest_take()
+                {
+                    self.recording.message =
+                        Some("Latest take excluded. Its recovery files are retained.".into());
+                }
+            }
+            RecordingAction::Save => self.save_recording(ctx),
+            RecordingAction::KeepJournal => {
+                if let Phase::Review(review) = &self.recording.phase {
+                    self.recording.message = Some(format!(
+                        "Recovery journal kept at {}",
+                        review.recording.directory().display()
+                    ));
+                    self.recording.phase = Phase::Idle;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn authorize_recording(&mut self, ctx: &Context) -> Result<(), String> {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or("Open or create a project first.")?;
+        let stamp = workspace.session.stamp();
+        if self.recording.settings.session_slots || !capture::has_armed_hardware(&workspace.session)
+        {
+            return self.start_recording(stamp);
+        }
+        if self.playback.playing || self.recording.settings.audio_device.is_none() {
+            return Err("Stop playback and select an audio input before recording.".into());
+        }
+        if let Some(id) = &self.recording.settings.audio_device {
+            ndms_io::InputDevice::select(id).map_err(|error| error.to_string())?;
+        }
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        ndms_io::InputDevice::request_permission(move |result| {
+            let _ = send.send(result);
+            ctx.request_repaint();
+        });
+        self.recording.phase = Phase::Authorizing(receive, stamp);
+        Ok(())
+    }
+
+    fn start_recording(&mut self, expected: Stamp) -> Result<(), String> {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or("Open or create a project first.")?;
+        if workspace.session.stamp() != expected {
+            return Err("The project changed before recording started. Press Record again.".into());
+        }
+        let root = self
+            .recording
+            .recovery_root
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
+        let origin = Origin {
+            stamp: workspace.session.stamp(),
+            document: workspace.session.document().clone(),
+        };
+        let capture = if self.recording.settings.session_slots {
+            if !self.playback.playing {
+                return Err("Start playback before recording Session launches.".into());
+            }
+            // The recorder starts at the current frame. Earlier movements belong to a previous pass.
+            for _ in 0..1024 {
+                if self.playback.recording_session_event().is_none() {
+                    break;
+                }
+            }
+            let (rate, frame) = self
+                .playback
+                .input_clock()
+                .ok_or("The playback recording clock is unavailable.")?;
+            let loss = self
+                .playback
+                .recording_session_loss()
+                .ok_or("The playback recording clock is unavailable.")?;
+            Capture::start_session(&root, origin, rate, frame, loss)?
+        } else {
+            if self.playback.playing {
+                return Err("Stop playback before starting recording from the playhead.".into());
+            }
+            let monitor_rate = self.playback.record_monitor_rate();
+            let (mut capture, monitor) = Capture::start(
+                &root,
+                origin,
+                &workspace.session,
+                self.playback.beat,
+                &self.recording.settings,
+                monitor_rate,
+            )?;
+            if let Some(monitor) = monitor {
+                capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
+            }
+            capture
+        };
+        self.recording.phase = Phase::Capturing(Box::new(capture));
+        Ok(())
+    }
+
+    fn poll_session_capture(&mut self) {
+        let Phase::Capturing(capture) = &mut self.recording.phase else {
+            return;
+        };
+        if !capture.is_session() {
+            return;
+        }
+        capture.session_position(
+            self.playback.input_clock(),
+            self.playback.recording_session_loss(),
+        );
+        for _ in 0..1024 {
+            let Some(event) = self.playback.recording_session_event() else {
+                break;
+            };
+            capture.session_event(event);
+        }
+        if !self.playback.playing {
+            capture.request_stop();
+        }
+    }
+
+    pub(crate) fn recording_tick(&mut self, ctx: &Context) {
+        if let Phase::Authorizing(receiver, expected) = &self.recording.phase {
+            let expected = *expected;
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.recording.phase = Phase::Idle;
+                    self.recording.message = result
+                        .map_err(|error| error.to_string())
+                        .and_then(|()| self.start_recording(expected))
+                        .err();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.recording.phase = Phase::Idle;
+                    self.recording.message = Some("Microphone permission did not complete.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        self.poll_session_capture();
+        if let Phase::Capturing(capture) = &mut self.recording.phase {
+            if capture.tick() {
+                let Phase::Capturing(capture) = std::mem::take(&mut self.recording.phase) else {
+                    unreachable!();
+                };
+                let journal = capture.directory().to_owned();
+                let mut capture = capture;
+                if capture.monitoring()
+                    && let Err(error) = self.playback.set_record_monitor(None)
+                {
+                    capture.monitor_result(Err(error));
+                }
+                let finalize = capture.stop_streams();
+                let (send, receive) = mpsc::channel();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = send.send(finalize.finish());
+                    ctx.request_repaint();
+                });
+                self.recording.phase = Phase::Finishing(receive, journal);
+            }
+            ctx.request_repaint_after(Duration::from_millis(12));
+        }
+
+        match &self.recording.phase {
+            Phase::Finishing(receiver, journal) => match receiver.try_recv() {
+                Ok(finished) => {
+                    self.recording.open = true;
+                    self.recording.phase = match finished.recording {
+                        Ok(recording) => {
+                            self.recording.message = finished.report.problem.clone();
+                            Phase::Review(Box::new(Review {
+                                origin: finished.origin,
+                                recording,
+                                report: finished.report,
+                            }))
+                        }
+                        Err(error) => {
+                            self.recording.message = Some(format!(
+                                "Could not finalize recording. {error}. Recovery journal: {}",
+                                journal.display()
+                            ));
+                            Phase::Idle
+                        }
+                    };
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.recording.message = Some(format!(
+                        "The recording worker stopped. Recovery journal: {}",
+                        journal.display()
+                    ));
+                    self.recording.phase = Phase::Idle;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            Phase::Saving(receiver, journal) => match receiver.try_recv() {
+                Ok(saved) => self.finish_recording_save(ctx, saved),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.recording.message = Some(format!(
+                        "The save worker stopped. Recovery journal: {}",
+                        journal.display()
+                    ));
+                    self.recording.phase = Phase::Idle;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn save_recording(&mut self, ctx: &Context) {
+        let Phase::Review(review) = &self.recording.phase else {
+            return;
+        };
+        if review.recording.takes().is_empty() {
+            return;
+        }
+        let suggestion = format!("{} recording", self.title());
+        let Some(destination) = files::choose_destination(
+            "Save recording to a new project",
+            &suggestion,
+            "nota",
+            self.parent(),
+        ) else {
+            return;
+        };
+        let Phase::Review(review) = std::mem::take(&mut self.recording.phase) else {
+            unreachable!();
+        };
+        let journal = review.recording.directory().to_owned();
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let snapshot = ProjectSession::new(review.origin.document.clone());
+            let document = review
+                .recording
+                .commit(&snapshot, snapshot.stamp(), &destination);
+            let _ = send.send(Saved { review, document });
+            ctx.request_repaint();
+        });
+        self.recording.phase = Phase::Saving(receive, journal);
+        self.recording.message = None;
+    }
+
+    fn finish_recording_save(&mut self, ctx: &Context, saved: Saved) {
+        let document = match saved.document {
+            Ok(document) => document,
+            Err(error) => {
+                self.recording.message = Some(format!("Could not save recording. {error}"));
+                self.recording.phase = Phase::Review(saved.review);
+                return;
+            }
+        };
+        let path = document.root().to_owned();
+        let adopted = if let Some(workspace) = &mut self.workspace {
+            workspace
+                .session
+                .commit_recorded_bundle(saved.review.origin.stamp, document)
+                .map(|_| {
+                    workspace.assets = Assets::load(workspace.session.document(), ctx);
+                    workspace.refresh();
+                    self.playback.update_graph(ctx, &workspace.session);
+                })
+                .map_err(|error| error.to_string())
+        } else {
+            Err("The recording’s original session is no longer open.".into())
+        };
+        self.remember(path.clone());
+        self.recording.message = Some(match adopted {
+            Ok(()) => {
+                self.autosave_at = None;
+                self.clear_snapshot();
+                format!("Saved recording to {}", path.display())
+            }
+            Err(error) => format!("Saved a separate project at {}. {error}", path.display()),
+        });
+        self.recording.phase = Phase::Idle;
+    }
+}
+
+impl RecordingState {
+    fn draw_content(
+        &mut self,
+        ui: &mut Ui,
+        workspace: Option<&Workspace>,
+        playing: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        if let Some(message) = &self.message {
+            ui.label(message);
+            ui.separator();
+        }
+        match &self.phase {
+            Phase::Idle => {
+                if let Some(workspace) = workspace {
+                    self.draw_setup(ui, workspace, playing, actions);
+                }
+            }
+            Phase::Authorizing(..) => {
+                ui.label("Waiting for microphone permission…");
+                if ui.add(quiet_button("Cancel recording")).clicked() {
+                    actions.push(Action::Recording(RecordingAction::Stop));
+                }
+            }
+            Phase::Capturing(capture) => {
+                ui.label(strong(
+                    if capture.stopping() {
+                        "Stopping"
+                    } else if capture.awaiting_punch() {
+                        "Waiting for punch in"
+                    } else {
+                        "Recording"
+                    },
+                    18.0,
+                ));
+                ui.label(crate::theme::digits(
+                    format!("{:.2} s", capture.elapsed()),
+                    24.0,
+                ));
+                let stats = capture.stats();
+                ui.label(secondary(format!(
+                    "Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events",
+                    capture.report().device_lost,
+                    stats.dropped_audio_frames,
+                    stats.dropped_midi_events,
+                )));
+                draw_monitor_status(ui, capture.report(), capture.monitoring());
+                if ui
+                    .add_enabled(!capture.stopping(), primary_button("Stop recording"))
+                    .clicked()
+                {
+                    actions.push(Action::Recording(RecordingAction::Stop));
+                }
+            }
+            Phase::Finishing(..) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Finalizing recorded takes…");
+                });
+            }
+            Phase::Review(review) => Self::draw_review(ui, review, actions),
+            Phase::Saving(..) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Saving to a new project…");
+                });
+            }
+        }
+    }
+
+    fn draw_setup(
+        &mut self,
+        ui: &mut Ui,
+        workspace: &Workspace,
+        playing: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        ui.checkbox(&mut self.settings.session_slots, "Record Session launches");
+        if self.settings.session_slots {
+            ui.label(secondary(
+                "Captures Session launches activated by playback and places them in the Arrangement.",
+            ));
+            if ui
+                .add_enabled(playing, primary_button("Record Session"))
+                .on_disabled_hover_text("Start playback, then record before launching slots.")
+                .clicked()
+            {
+                actions.push(Action::Recording(RecordingAction::Start));
+            }
+            return;
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(strong("Input devices", 16.0));
+            if ui.add(quiet_button("Refresh devices")).clicked() {
+                actions.push(Action::Recording(RecordingAction::Refresh));
+            }
+        });
+        let available = self.draw_devices(ui);
+        ui.separator();
+        ui.label(strong("Track arming", 16.0));
+
+        let manifest = workspace.session.document().manifest();
+        let mut audio_armed = false;
+        let mut midi_armed = false;
+        let mut error = None;
+        for track in &workspace.song.tracks {
+            if !matches!(track.kind, "Audio" | "MIDI") {
+                continue;
+            }
+            let Some(index) = workspace.session.track_index(track.id) else {
+                continue;
+            };
+            let data = &manifest["tracks"][index];
+            let armed = data["armed"].as_bool().unwrap_or(false);
+            let mut changed = armed;
+            ui.push_id(track.id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut changed, format!("Arm {}", track.title))
+                        .changed()
+                    {
+                        actions.push(Action::Commands(vec![Command::SetArmed {
+                            track: track.id,
+                            value: changed,
+                        }]));
+                    }
+                    ui.label(secondary(track.kind));
+                    if track.kind == "Audio" {
+                        let problem = draw_channels(ui, track.id, data, available, actions);
+                        let mut monitor = data["monitor"].as_bool().unwrap_or(false);
+                        if ui
+                            .checkbox(&mut monitor, "Monitor on record")
+                            .on_hover_text(
+                                "Monitor this input through the connected output while recording",
+                            )
+                            .changed()
+                        {
+                            actions.push(Action::Commands(vec![Command::SetInputMonitor {
+                                track: track.id,
+                                value: monitor,
+                            }]));
+                        }
+                        if armed {
+                            audio_armed = true;
+                            error = error.or(problem);
+                        }
+                    } else if armed {
+                        midi_armed = true;
+                    }
+                });
+                draw_saved_takes(ui, track.id, data, actions);
+            });
+        }
+
+        ui.separator();
+        if audio_armed {
+            ui.collapsing("Physical latency correction", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Calibrated input frames");
+                    ui.add(egui::DragValue::new(&mut self.settings.delay_in).range(0..=96_000));
+                    ui.label("Output frames");
+                    ui.add(egui::DragValue::new(&mut self.settings.delay_out).range(0..=96_000));
+                });
+                ui.label(secondary("Use measurements at the selected device’s sample rate. Zero disables correction."));
+            });
+        }
+        ui.collapsing("Punch and loop", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.settings.punch_enabled, "Punch");
+                ui.add_enabled(
+                    self.settings.punch_enabled,
+                    egui::DragValue::new(&mut self.settings.punch_in)
+                        .range(0.0..=512.0)
+                        .speed(0.1)
+                        .prefix("In +")
+                        .suffix(" beats"),
+                );
+                ui.add_enabled(
+                    self.settings.punch_enabled,
+                    egui::DragValue::new(&mut self.settings.punch_out)
+                        .range(0.0..=512.0)
+                        .speed(0.1)
+                        .prefix("Out +")
+                        .suffix(" beats"),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.settings.loop_enabled, "Loop takes");
+                ui.add_enabled(
+                    self.settings.loop_enabled,
+                    egui::DragValue::new(&mut self.settings.loop_beats)
+                        .range(0.125..=512.0)
+                        .speed(0.1)
+                        .suffix(" beats per take"),
+                );
+            });
+            ui.label(secondary("Punch offsets are measured from the playhead."));
+        });
+
+        let blocked = if playing {
+            Some("Stop playback before recording from the playhead.")
+        } else if !audio_armed && !midi_armed {
+            Some("Arm an audio or MIDI track.")
+        } else if audio_armed && available.is_none() {
+            Some("Select an audio input device.")
+        } else if midi_armed
+            && !cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))
+        {
+            Some("Native MIDI recording is unavailable on this platform.")
+        } else if midi_armed && self.settings.midi_device.is_none() {
+            Some("Select a MIDI source.")
+        } else {
+            error
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(blocked.is_none(), primary_button("Record"))
+                .on_hover_text("Start the selected inputs from the arrangement playhead")
+                .clicked()
+            {
+                actions.push(Action::Recording(RecordingAction::Start));
+            }
+            ui.label(secondary(
+                blocked.unwrap_or("Record opens the selected inputs."),
+            ));
+        });
+    }
+
+    fn draw_devices(&mut self, ui: &mut Ui) -> Option<u16> {
+        let Some(inventory) = self.devices.as_ref() else {
+            ui.label(secondary(
+                "Refresh devices to list audio inputs and MIDI sources.",
+            ));
+            return None;
+        };
+        if let Some(error) = &inventory.midi.error {
+            ui.label(RichText::new(error).color(WARNING));
+        }
+        let available = |id: &Option<String>| {
+            inventory
+                .audio
+                .iter()
+                .find(|device| Some(&device.id) == id.as_ref())
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Audio input");
+            egui::ComboBox::from_id_salt("record_audio_device")
+                .selected_text(
+                    available(&self.settings.audio_device)
+                        .map_or("Select a device", |device| device.name.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    for device in inventory
+                        .audio
+                        .iter()
+                        .filter(|device| device.input_channels.unwrap_or(0) > 0)
+                    {
+                        ui.selectable_value(
+                            &mut self.settings.audio_device,
+                            Some(device.id.clone()),
+                            &device.name,
+                        );
+                    }
+                });
+            if let Some(device) = available(&self.settings.audio_device) {
+                if let Some(channels) = device.input_channels {
+                    ui.label(secondary(format!("{channels} inputs")));
+                }
+                if let Some(rate) = device.sample_rate {
+                    ui.label(secondary(format!("{rate} Hz")));
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("MIDI source");
+            let available = inventory
+                .midi
+                .inputs
+                .iter()
+                .find(|port| Some(port.id) == self.settings.midi_device);
+            egui::ComboBox::from_id_salt("record_midi_device")
+                .selected_text(available.map_or("Select a source", |port| port.name.as_str()))
+                .show_ui(ui, |ui| {
+                    for port in &inventory.midi.inputs {
+                        ui.selectable_value(
+                            &mut self.settings.midi_device,
+                            Some(port.id),
+                            &port.name,
+                        );
+                    }
+                });
+            egui::ComboBox::from_id_salt("record_midi_channel")
+                .selected_text(if self.settings.midi_channel == 0 {
+                    "All MIDI channels".into()
+                } else {
+                    format!("MIDI channel {}", self.settings.midi_channel)
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.settings.midi_channel, 0, "All MIDI channels");
+                    for channel in 1..=16 {
+                        ui.selectable_value(
+                            &mut self.settings.midi_channel,
+                            channel,
+                            format!("Channel {channel}"),
+                        );
+                    }
+                });
+            egui::ComboBox::from_id_salt("record_midi_mode")
+                .selected_text(if self.settings.midi_replace {
+                    "Replace"
+                } else {
+                    "Overdub"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.settings.midi_replace, false, "Overdub");
+                    ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
+                });
+        });
+        available(&self.settings.audio_device).and_then(|device| device.input_channels)
+    }
+
+    fn draw_review(ui: &mut Ui, review: &Review, actions: &mut Vec<Action>) {
+        let recording = &review.recording;
+        let takes = recording.takes();
+        if takes.is_empty() {
+            ui.label(strong("No take to save", 16.0));
+        } else {
+            ui.label(strong("Recorded takes", 16.0).color(GREEN));
+        }
+        if review.report.device_lost > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Device dropouts: {} frames",
+                    review.report.device_lost
+                ))
+                .color(WARNING),
+            );
+        }
+        draw_monitor_status(ui, &review.report, false);
+        let stats = recording.stats();
+        if stats.dropped_audio_frames > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Audio queue dropped {} frames",
+                    stats.dropped_audio_frames
+                ))
+                .color(WARNING),
+            );
+        }
+        for (index, take) in takes.iter().enumerate() {
+            let missing = take
+                .audio
+                .iter()
+                .map(|audio| audio.missing_frames)
+                .sum::<u64>();
+            let label = if missing == 0 {
+                format!("Take {} · {} frames", index + 1, take.frame_count)
+            } else {
+                format!(
+                    "Take {} · {} frames · {} channel-route frames filled with silence",
+                    index + 1,
+                    take.frame_count,
+                    missing
+                )
+            };
+            if ui
+                .selectable_label(recording.selected_take() == Some(index), label)
+                .clicked()
+            {
+                actions.push(Action::Recording(RecordingAction::SelectTake(index)));
+            }
+        }
+        ui.label(secondary(format!(
+            "Recovery journal: {}",
+            recording.directory().display()
+        )));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !takes.is_empty(),
+                    primary_button(if review.report.problem.is_some() {
+                        "Save partial recording as new project…"
+                    } else {
+                        "Save recording as new project…"
+                    }),
+                )
+                .clicked()
+            {
+                actions.push(Action::Recording(RecordingAction::Save));
+            }
+            if ui
+                .add_enabled(!takes.is_empty(), quiet_button("Exclude latest take"))
+                .clicked()
+            {
+                actions.push(Action::Recording(RecordingAction::DiscardLatest));
+            }
+            if ui
+                .add(quiet_button("Keep journal and close review"))
+                .clicked()
+            {
+                actions.push(Action::Recording(RecordingAction::KeepJournal));
+            }
+        });
+    }
+}
+
+fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
+    if let Some(note) = &report.monitor_note {
+        ui.label(RichText::new(note).color(WARNING));
+    } else if live {
+        ui.label(secondary("Input monitoring is active."));
+    }
+    if report.monitor_dropped > 0 {
+        ui.label(secondary(format!(
+            "Monitor missed {} frames.",
+            report.monitor_dropped
+        )));
+    }
+}
+
+fn draw_channels(
+    ui: &mut Ui,
+    track: TrackId,
+    data: &serde_json::Value,
+    channels: Option<u16>,
+    actions: &mut Vec<Action>,
+) -> Option<&'static str> {
+    use ndms_session::RecordInput;
+
+    let pick = capture::hardware_channels(data);
+    let mut selected = pick.ok();
+    let caption = match selected {
+        Some((first, 2)) => format!("Inputs {} + {}", u32::from(first) + 1, u32::from(first) + 2),
+        Some((first, _)) => format!("Input {}", u32::from(first) + 1),
+        None => "Internal or invalid input".into(),
+    };
+    egui::ComboBox::from_id_salt("record_track_channels")
+        .selected_text(caption)
+        .show_ui(ui, |ui| {
+            if let Some(channels) = channels {
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for first in 0..channels {
+                            ui.selectable_value(
+                                &mut selected,
+                                Some((first, 1)),
+                                format!("Input {}", first + 1),
+                            );
+                            if first + 1 < channels {
+                                ui.selectable_value(
+                                    &mut selected,
+                                    Some((first, 2)),
+                                    format!("Stereo {} + {}", first + 1, first + 2),
+                                );
+                            }
+                        }
+                    });
+            } else {
+                ui.label(secondary("Select an audio input device."));
+            }
+        });
+    if let Some((first, width)) = selected
+        && Some((first, width)) != pick.ok()
+    {
+        actions.push(Action::Commands(vec![Command::SetTrackRecordInput {
+            track,
+            input: RecordInput::Hardware {
+                first: first + 1,
+                width,
+            },
+        }]));
+    }
+    let issue = match (pick, channels) {
+        (Err(error), _) => Some(error),
+        (Ok((first, width)), Some(channels))
+            if u32::from(first) + u32::from(width) > u32::from(channels) =>
+        {
+            Some("An armed audio track needs a channel within the selected device.")
+        }
+        _ => None,
+    };
+    if let Some(issue) = issue {
+        ui.label(RichText::new(issue).color(DANGER));
+    }
+    issue
+}
+
+fn draw_saved_takes(
+    ui: &mut Ui,
+    track: TrackId,
+    data: &serde_json::Value,
+    actions: &mut Vec<Action>,
+) {
+    let (Some(takes), Some(clips)) = (data["takes"].as_array(), data["audioClips"].as_array())
+    else {
+        return;
+    };
+    for clip in clips {
+        let Some(active) = clip["takeId"].as_i64() else {
+            continue;
+        };
+        let Some(group) = takes
+            .iter()
+            .find(|take| take["id"].as_i64() == Some(active))
+            .and_then(|take| take["group"].as_i64())
+        else {
+            continue;
+        };
+        egui::ComboBox::from_id_salt(("saved_take", group, active))
+            .selected_text(format!(
+                "Group {group} · Take {}",
+                takes
+                    .iter()
+                    .find(|take| take["id"].as_i64() == Some(active))
+                    .and_then(|take| take["number"].as_i64())
+                    .unwrap_or(active)
+            ))
+            .show_ui(ui, |ui| {
+                for take in takes
+                    .iter()
+                    .filter(|take| take["group"].as_i64() == Some(group))
+                {
+                    let Some(id) = take["id"].as_i64().and_then(|id| i32::try_from(id).ok()) else {
+                        continue;
+                    };
+                    let number = take["number"].as_i64().unwrap_or(i64::from(id));
+                    if ui
+                        .selectable_label(i64::from(id) == active, format!("Take {number}"))
+                        .clicked()
+                        && i64::from(id) != active
+                    {
+                        actions.push(Action::Commands(vec![Command::SelectAudioTake {
+                            track,
+                            take_id: id,
+                        }]));
+                    }
+                }
+            });
+    }
+}

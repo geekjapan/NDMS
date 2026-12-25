@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![cfg(target_os = "macos")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ndms_project::ProjectDocument;
+use ndms_scripts::{
+    BundleScript, BundleScriptKind, Cancellation, ScriptError, ScriptHost, ScriptInspection,
+    ToolAccess, review_bundle_script,
+};
+use ndms_session::{Command, ProjectSession};
+use serde_json::{Value, json};
+
+fn host() -> ScriptHost {
+    ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap()
+}
+
+fn bundle(kind: &str, source: &str) -> (tempfile::TempDir, PathBuf, ProjectSession) {
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("synthetic.nota");
+    fs::create_dir_all(bundle.join("scripting")).unwrap();
+    let file = if kind == "toolPatch" {
+        "scripting/item.patch.json"
+    } else {
+        "scripting/item.js"
+    };
+    fs::write(bundle.join(file), source).unwrap();
+    let manifest = json!({
+        "formatVersion":38, "transport":{"bpm":120},
+        "scripting":{"items":[{"kind":kind,"id":"synthetic","file":file,"name":"Synthetic",
+            "enabled":true,"fingerprint":"untrusted manifest value","draft":{"source":"throw true"}}]}
+    });
+    fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    (scratch, bundle, session)
+}
+
+fn inspect(host: &ScriptHost, session: &ProjectSession, review: &BundleScript) -> ScriptInspection {
+    let cancel = Cancellation::default();
+    let run = host.prepare_bundle_inspection(session, review).unwrap();
+    host.finish_inspection(host.execute(run, &cancel).unwrap(), &cancel)
+        .unwrap()
+}
+
+fn tempo(session: &ProjectSession) -> f64 {
+    session.document().manifest()["transport"]["bpm"]
+        .as_f64()
+        .unwrap()
+}
+
+#[test]
+fn inspection_runs_no_handler_and_published_tool_keeps_its_declared_contract() {
+    let (_scratch, _bundle, mut session) = bundle(
+        "script",
+        r#"
+// Synthetic script with a Nota-style exported declaration.
+export  default  tool({
+  name: " Set BPM! ",
+  description: "Bounded tempo change",
+  can: nota.get_transport().bpm > 130 ? "read" : "change",
+  params: { target: number(80, 160, 111).describe("Tempo") },
+  run({target}) { nota.set_tempo({bpm:target}); return target; }
+});
+"#,
+    );
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    assert!(matches!(
+        host.prepare_bundle_inspection(&session, &review),
+        Err(ScriptError::Unapproved(_))
+    ));
+    host.approve(review.fingerprint());
+    let inspection = inspect(&host, &session, &review);
+    assert_eq!(tempo(&session), 120.);
+    assert!(!session.can_undo());
+    let declaration = inspection.tool.unwrap();
+    assert_eq!(declaration.mcp_name(), "user_set_bpm");
+    assert_eq!(declaration.can, ToolAccess::Change);
+    assert_eq!(
+        declaration.input_schema()["properties"]["target"]["default"],
+        111
+    );
+    assert!(
+        host.prepare_published_tool(&session, &review, &declaration, json!({"target":850}))
+            .is_err()
+    );
+    assert!(
+        host.prepare_published_tool(&session, &review, &declaration, json!({"newArg":111}))
+            .is_err()
+    );
+
+    let cancel = Cancellation::default();
+    let run = host
+        .prepare_published_tool(&session, &review, &declaration, json!({}))
+        .unwrap();
+    let result = host
+        .commit(&mut session, host.execute(run, &cancel).unwrap(), &cancel)
+        .unwrap();
+    assert_eq!(result.result, 111);
+    assert_eq!(tempo(&session), 111.);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(tempo(&session), 120.);
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 140. }])
+        .unwrap();
+    let run = host
+        .prepare_published_tool(&session, &review, &declaration, json!({}))
+        .unwrap();
+    assert!(matches!(
+        host.execute(run, &cancel),
+        Err(ScriptError::Rejected(_))
+    ));
+    assert_eq!(tempo(&session), 140.);
+}
+
+#[test]
+fn source_identity_is_rechecked_on_disk_before_apply_and_links_are_rejected() {
+    let (scratch, bundle, mut session) = bundle("script", "nota.set_tempo({bpm: 105});");
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let cancel = Cancellation::default();
+    let run = host.prepare_bundle(&session, &review, json!({})).unwrap();
+    let result = host.execute(run, &cancel).unwrap();
+    let path = bundle.join(review.reference());
+    fs::write(&path, "nota.set_tempo({bpm: 102});").unwrap();
+    assert!(matches!(
+        host.commit(&mut session, result, &cancel),
+        Err(ScriptError::Input(_))
+    ));
+    assert_eq!(tempo(&session), 120.);
+    assert!(!session.can_undo());
+    let changed = review_bundle_script(session.document(), 0).unwrap();
+    assert!(!host.is_approved(changed.fingerprint()));
+    fs::remove_file(&path).unwrap();
+    let outside = scratch.path().join("sibling.js");
+    fs::write(&outside, review.source()).unwrap();
+    std::os::unix::fs::symlink(outside, path).unwrap();
+    assert!(review_bundle_script(session.document(), 0).is_err());
+}
+
+fn tempo_patch() -> Value {
+    json!({
+        "format":"nota.patch", "formatVersion":1, "kind":"tool",
+        "meta":{"name":"Tempo Patch"}, "layout":{"start":[20,40]},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"target","type":"value.param","params":{"name":"target","kind":"number","min":80,"max":160,"default":105}},
+            {"id":"tempo","type":"op.set_tempo"}
+        ],
+        "wires":[{"from":"start.fired","to":"tempo.run"},{"from":"target.out","to":"tempo.bpm"}]
+    })
+}
+
+#[test]
+fn nota_tool_patch_lowers_into_same_transaction_and_refuses_invalid_graph() {
+    let patch = tempo_patch();
+    let (_scratch, project_path, mut session) = bundle("toolPatch", &patch.to_string());
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    assert_eq!(review.kind(), BundleScriptKind::ToolPatch);
+    assert!(matches!(
+        host.prepare_bundle(&session, &review, json!({})),
+        Err(ScriptError::Unapproved(_))
+    ));
+    host.approve(review.fingerprint());
+    let declaration = inspect(&host, &session, &review).tool.unwrap();
+    assert_eq!(declaration.mcp_name(), "user_tempo_patch");
+    let cancel = Cancellation::default();
+    let run = host
+        .prepare_bundle(&session, &review, json!({"target":145}))
+        .unwrap();
+    let result = host
+        .commit(&mut session, host.execute(run, &cancel).unwrap(), &cancel)
+        .unwrap();
+    assert_eq!(tempo(&session), 145.);
+    session.undo(result.stamp).unwrap();
+
+    let mut cyclic = patch;
+    let blocks = cyclic["blocks"].as_array_mut().unwrap();
+    blocks.push(json!({"id":"again","type":"logic.print","params":{"value":"cycle"}}));
+    cyclic["wires"].as_array_mut().unwrap().extend([
+        json!({"from":"tempo.done","to":"again.run"}),
+        json!({"from":"again.done","to":"tempo.run"}),
+    ]);
+    fs::write(project_path.join(review.reference()), cyclic.to_string()).unwrap();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    assert!(matches!(
+        host.prepare_bundle(&session, &review, json!({})),
+        Err(ScriptError::Rejected(_))
+    ));
+    assert_eq!(tempo(&session), 120.);
+}
+
+#[test]
+fn listener_matches_filters_and_restores_on_stop_revoke_or_edit() {
+    let (_scratch, _bundle, mut session) = bundle(
+        "script",
+        r#"
+        on("beat", ({beat}) => nota.set_tempo({bpm:120 + beat}), {beat: 2});
+        on("bar", ({bar}) => nota.set_tempo({bpm:130 + bar}), {onStop:"keep"});
+    "#,
+    );
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let inspection = inspect(&host, &session, &review);
+    assert_eq!(inspection.listeners.len(), 2);
+    assert!(inspection.tool.is_none());
+    let mut listener = host
+        .start_listeners(&session, &review, &inspection)
+        .unwrap();
+    assert!(
+        listener
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .is_none()
+    );
+    let run = listener
+        .prepare_event(&host, &session, "beat", json!({"beat":2}))
+        .unwrap()
+        .unwrap();
+    assert!(
+        listener
+            .prepare_event(&host, &session, "beat", json!({"beat":2}))
+            .unwrap()
+            .is_none()
+    );
+    let staged = host.execute(run, listener.cancellation()).unwrap();
+    listener.apply_event(&host, &mut session, staged).unwrap();
+    assert_eq!(tempo(&session), 120.);
+    assert_eq!(
+        listener.preview(&session).unwrap().manifest()["transport"]["bpm"],
+        122.
+    );
+    assert!(!session.can_undo());
+    let run = listener
+        .prepare_event(&host, &session, "bar", json!({"bar":3}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(run, listener.cancellation()).unwrap();
+    listener.apply_event(&host, &mut session, staged).unwrap();
+    assert_eq!(tempo(&session), 133.);
+    assert!(listener.preview(&session).is_none());
+
+    let run = listener
+        .prepare_event(&host, &session, "beat", json!({"beat":2}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(run, listener.cancellation()).unwrap();
+    listener.apply_event(&host, &mut session, staged).unwrap();
+    host.revoke(review.fingerprint());
+    assert!(listener.preview(&session).is_none());
+    host.approve(review.fingerprint());
+    assert!(matches!(
+        listener.prepare_event(&host, &session, "beat", json!({"beat":2})),
+        Err(ScriptError::Revoked(_))
+    ));
+    listener.stop();
+    assert_eq!(tempo(&session), 133.);
+}
+
+#[test]
+fn stopped_or_over_budget_listener_cannot_apply_edits() {
+    let (_scratch, _bundle, mut session) = bundle(
+        "script",
+        r#"
+        on("beat", () => nota.set_tempo({bpm:125}));
+        on("bar", () => { nota.set_tempo({bpm:125}); for (;;) {} });
+    "#,
+    );
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let mut listener = host
+        .start_listeners(&session, &review, &inspect(&host, &session, &review))
+        .unwrap();
+    let over_budget = listener
+        .prepare_event(&host, &session, "bar", json!({}))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        host.execute(over_budget, listener.cancellation()),
+        Err(ScriptError::Rejected(_) | ScriptError::Timeout)
+    ));
+    let run = listener
+        .prepare_event(&host, &session, "beat", json!({}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(run, listener.cancellation()).unwrap();
+    listener.stop();
+    assert!(matches!(
+        listener.apply_event(&host, &mut session, staged),
+        Err(ScriptError::Cancelled)
+    ));
+    assert!(listener.preview(&session).is_none());
+    assert_eq!(tempo(&session), 120.);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn imported_legacy_exchange_needs_fresh_local_approval() {
+    let (_scratch, _bundle, mut session) = bundle("script", "log('unused fixture');");
+    let host = host();
+    let text = json!({
+        "format":"nota.tool", "formatVersion":1,
+        "id":"e7b3519b-750d-46a4-9ea5-b2b40c7cbe34", "kind":"toolPatch",
+        "name":"Portable tool", "author":"Synthetic fixture", "source":tempo_patch().to_string()
+    });
+    let imported = ndms_scripts::read_nota_tool(&text.to_string()).unwrap();
+    assert_eq!(imported.name(), "Portable tool");
+    assert_eq!(imported.kind(), BundleScriptKind::ToolPatch);
+    assert!(matches!(
+        host.prepare_imported(&session, &imported, json!({})),
+        Err(ScriptError::Unapproved(_))
+    ));
+    host.approve(imported.fingerprint());
+    let cancel = Cancellation::default();
+    let run = host
+        .prepare_imported(&session, &imported, json!({}))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert!(matches!(
+        host.commit(&mut session, staged, &Cancellation::default()),
+        Err(ScriptError::Input(_))
+    ));
+    let run = host
+        .prepare_imported(&session, &imported, json!({}))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(tempo(&session), 105.);
+}

@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+#![forbid(unsafe_code)]
+
+pub mod compiler;
+mod format;
+mod instance;
+pub mod intrinsics;
+mod midi;
+mod state;
+mod verify;
+mod vm;
+
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use thiserror::Error;
+
+pub use format::{Curve, Kind, Parameter, SourceLocation};
+pub use instance::{Instance, ProcessContext};
+pub use state::SavedState;
+
+pub type Frame = [f32; 2];
+
+/// The digest of all program bytes, independent of the source fingerprint carried in META.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProgramDigest([u8; 32]);
+
+impl ProgramDigest {
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for ProgramDigest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// An in-process capability issued by the host after the user reviews this exact program.
+/// Published instances observe revocation on their next call.
+#[derive(Clone)]
+pub struct Approval {
+    digest: ProgramDigest,
+    active: Arc<AtomicBool>,
+}
+
+impl Approval {
+    pub fn for_reviewed_digest(digest: ProgramDigest) -> Self {
+        Self {
+            digest,
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn revoke(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("custom DSP program requires approval for its exact byte digest")]
+    Unapproved,
+    #[error("invalid custom DSP data: {0}")]
+    Format(&'static str),
+    #[error("custom DSP resource limit exceeded: {0}")]
+    Limit(&'static str),
+    #[error("custom DSP instruction {instruction}: {reason}")]
+    Instruction {
+        instruction: usize,
+        reason: &'static str,
+    },
+    #[error("custom DSP intrinsic {0} is unsupported")]
+    Intrinsic(u16),
+    #[error("custom DSP saved state belongs to a different source")]
+    DifferentSource,
+    #[error("custom DSP instance kind does not match this operation")]
+    WrongKind,
+    #[error("custom DSP runtime fault: {0}")]
+    Fault(&'static str),
+}
+
+/// A validated immutable program. Control-side preparation supplies all mutable VM storage.
+#[derive(Clone)]
+pub struct Program {
+    image: Arc<format::Image>,
+    approval: Approval,
+}
+
+impl Program {
+    pub fn load(bytes: &[u8], approval: Option<Approval>) -> Result<Self, Error> {
+        if bytes.len() > format::MAX_PROGRAM_BYTES {
+            return Err(Error::Limit("program bytes"));
+        }
+        let approval = approval
+            .filter(|approval| approval.active())
+            .ok_or(Error::Unapproved)?;
+        if ProgramDigest::of(bytes) != approval.digest {
+            return Err(Error::Unapproved);
+        }
+        let image = checked_image(bytes)?;
+        Ok(Self {
+            image: Arc::new(image),
+            approval,
+        })
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.image.kind
+    }
+
+    pub fn digest(&self) -> ProgramDigest {
+        self.approval.digest
+    }
+
+    pub fn source_fingerprint(&self) -> &[u8; 32] {
+        &self.image.fingerprint
+    }
+
+    pub fn compiler_version(&self) -> u32 {
+        self.image.compiler_version
+    }
+
+    pub fn latency_frames(&self) -> u32 {
+        self.image.latency
+    }
+
+    pub fn parameters(&self) -> &[Parameter] {
+        &self.image.params
+    }
+
+    pub fn source_location(&self, instruction: usize) -> Option<SourceLocation> {
+        self.image
+            .lines
+            .iter()
+            .rev()
+            .find(|line| line.instruction as usize <= instruction)
+            .copied()
+    }
+
+    pub fn prepare(&self, sample_rate: u32, max_block: usize) -> Result<Instance, Error> {
+        if !self.approval.active() {
+            return Err(Error::Unapproved);
+        }
+        Instance::new(self.clone(), sample_rate, max_block)
+    }
+}
+
+/// Checks the wire format and bytecode without authorizing an instance.
+pub fn validate_bytes(bytes: &[u8]) -> Result<(), Error> {
+    checked_image(bytes).map(drop)
+}
+
+fn checked_image(bytes: &[u8]) -> Result<format::Image, Error> {
+    if bytes.len() > format::MAX_PROGRAM_BYTES {
+        return Err(Error::Limit("program bytes"));
+    }
+    let mut image = format::parse(bytes)?;
+    verify::verify(&mut image)?;
+    Ok(image)
+}

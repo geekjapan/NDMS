@@ -237,12 +237,6 @@ fn matches_pinned_native_waveforms() {
         (30, "shifter-1", 1.0e-5),
         (30, "shifter-2", 1.0e-5),
         (30, "shifter-3", 1.0e-5),
-        (29, "fusion-0", 1.0e-6),
-        (29, "fusion-1", 1.0e-6),
-        (29, "fusion-2", 1.0e-6),
-        (29, "fusion-3", 1.0e-6),
-        (29, "fusion-4", 1.0e-6),
-        (29, "fusion-5", 1.0e-6),
     ] {
         let bytes = std::fs::read(reference.join(format!("{label}.pcm"))).unwrap();
         let expected: Vec<[f32; 2]> = bytes
@@ -254,11 +248,7 @@ fn matches_pinned_native_waveforms() {
                 ]
             })
             .collect();
-        let mut effect = if let Some(mode) = label.strip_prefix("fusion-") {
-            fusion(mode.parse::<usize>().unwrap())
-        } else {
-            processor(kind, 48_000)
-        };
+        let mut effect = processor(kind, 48_000);
         if kind == 21 {
             effect.set_parameter(6, 0.6);
         }
@@ -274,14 +264,12 @@ fn matches_pinned_native_waveforms() {
             render(&mut effect, &mut actual[..1_024], 128, 48_000);
             assert!(effect.device_action(2, 0, 0.0));
             render(&mut effect, &mut actual[1_024..], 128, 48_000);
-        } else if kind == 29 {
-            render_fusion(&mut effect, &mut actual, 128);
         } else {
             render(&mut effect, &mut actual, 128, 48_000);
         }
-        eprintln!("native case {label}");
         compare(&actual, &expected, tolerance);
     }
+    compare_fusion(&reference);
 }
 
 fn shifter_params(case: &str) -> &'static [(u32, f32)] {
@@ -330,8 +318,8 @@ fn fusion(mode: usize) -> Effect {
         0.5,
         0.64,
         0.35,
-        (mode % 2 + 4) as f32 / 14.0,
-        (mode / 2) as f32 / 2.0,
+        (mode % 15) as f32 / 14.0,
+        (mode / 15) as f32 / 2.0,
         0.65,
         0.5,
         0.5,
@@ -385,7 +373,7 @@ fn render_fusion(effect: &mut Effect, frames: &mut [[f32; 2]], block: usize) {
         .collect();
     HEAP_OPS.set(0);
     PROCESSING.set(true);
-    for (chunk, key) in frames.chunks_mut(block).zip(key.chunks(block)) {
+    for (block_index, (chunk, key)) in frames.chunks_mut(block).zip(key.chunks(block)).enumerate() {
         effect.process(
             chunk,
             ProcessContext {
@@ -394,6 +382,8 @@ fn render_fusion(effect: &mut Effect, frames: &mut [[f32; 2]], block: usize) {
                     gain_db: -3.0,
                     mix: 1.0,
                 }),
+                start_frame: (block_index * block) as u64,
+                beat: (block_index * block) as f64 / 24_000.0,
                 ..context()
             },
         );
@@ -404,8 +394,8 @@ fn render_fusion(effect: &mut Effect, frames: &mut [[f32; 2]], block: usize) {
 
 #[test]
 fn fusion_shape_modes_are_zero_latency_and_reset_without_dropping_aux() {
-    assert!(Effect::prepare(&json!({"builtinKind":29}), 48_000, 128).is_err());
-    for mode in 0..6 {
+    assert_eq!(processor(29, 48_000).latency_frames(), 2048);
+    for mode in [4, 5, 19, 20, 34, 35] {
         let mut effect = fusion(mode);
         assert_eq!(effect.latency_frames(), 0);
         assert!(!effect.supports_parameter(4));
@@ -422,5 +412,92 @@ fn fusion_shape_modes_are_zero_latency_and_reset_without_dropping_aux() {
         let mut b = input.clone();
         render(&mut effect, &mut b, 64, 48_000);
         assert_eq!(b, input);
+    }
+}
+
+fn compare_fusion(reference: &std::path::Path) {
+    for mode in 0..46 {
+        let path = reference.join(format!("fusion-{mode}.pcm"));
+        let bytes = std::fs::read(&path).unwrap();
+        let expected: Vec<[f32; 2]> = bytes
+            .chunks_exact(8)
+            .map(|bytes| {
+                [
+                    f32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    f32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                ]
+            })
+            .collect();
+        let mut audio = signal(expected.len());
+        let mut effect = if mode == 45 {
+            processor(29, 48_000)
+        } else {
+            fusion(mode)
+        };
+        render_fusion(&mut effect, &mut audio, 128);
+        assert!(audio.iter().flatten().all(|x| x.is_finite()));
+        let mut peak = 0.0_f32;
+        let energy = audio
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+            .map(|(a, b)| {
+                let difference = (a - b).abs();
+                peak = peak.max(difference);
+                f64::from(difference) * f64::from(difference)
+            })
+            .sum::<f64>();
+        let rms = (energy / (2 * audio.len()) as f64).sqrt();
+        let algorithm = mode % 15;
+        let (peak_limit, rms_limit) = match algorithm {
+            0 => (2.0e-4, 6.0e-5),
+            // A near-antipodal FFT phase can cross the branch cut and offset Clear’s phase accumulator.
+            8 => (2.0e-3, 4.0e-4),
+            10 => (2.5e-5, 5.0e-6),
+            _ => (7.0e-6, 2.0e-6),
+        };
+        eprintln!("Fusion {mode}: peak {peak:e}, rms {rms:e}");
+        assert!(
+            peak <= peak_limit && rms <= rms_limit,
+            "Fusion {mode}: peak {peak:e} (limit {peak_limit:e}), rms {rms:e} (limit {rms_limit:e})"
+        );
+    }
+}
+
+#[test]
+fn fusion_spectral_modes_preserve_latency_and_hop_state() {
+    let input = signal(8_195);
+    for (mode, latency) in [
+        2048, 2048, 2048, 512, 0, 0, 2048, 1024, 2048, 1024, 2048, 2048, 1024, 512, 2048,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(mode, latency)| (mode + 15, latency))
+    {
+        let mut effect = fusion(mode);
+        assert_eq!(effect.latency_frames(), latency);
+        let mut a = input.clone();
+        let mut b = input.clone();
+        render_fusion(&mut effect, &mut a, 128);
+        effect.reset();
+        render_fusion(&mut effect, &mut b, 227);
+        compare(&a, &b, 2.0e-6);
+        assert_ne!(a, input);
+    }
+    for rate in [8_000, 48_000, 96_000, 192_000] {
+        let mut effect = processor(29, rate);
+        let latency = if rate >= 150_000 {
+            8192
+        } else if rate >= 75_000 {
+            4096
+        } else {
+            2048
+        };
+        assert_eq!(effect.latency_frames(), latency);
+        let mut impulse = vec![[0.0; 2]; latency + 1];
+        impulse[0] = [0.25, -0.5];
+        render(&mut effect, &mut impulse, 127, rate);
+        assert!(impulse[..latency].iter().all(|sample| *sample == [0.0; 2]));
+        assert_eq!(impulse[latency], [0.25, -0.5]);
     }
 }

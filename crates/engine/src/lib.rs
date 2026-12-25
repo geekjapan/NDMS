@@ -3,17 +3,29 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod effects;
+#[cfg(unix)]
+mod hosted;
 mod instrument;
 mod prepare;
+mod rack;
 mod session_playback;
 
 use std::{collections::TryReserveError, fmt, ops::Range, sync::Arc};
 
 use crate::effects::Effects;
 use ndms_clip::Clip;
-pub use ndms_mixer::{AutomationError, MixTarget, NodeId};
+pub use ndms_mixer::{AutomationError, MixTarget, NodeId, PanLaw};
 use ndms_mixer::{Mixer, MixerError};
 
+#[cfg(unix)]
+use hosted::HostedInserts;
+#[cfg(not(unix))]
+type HostedInserts = ();
+#[cfg(unix)]
+pub use hosted::{
+    HostedInsertError, HostedNode, HostedOfflineRenderer, HostedTelemetry, PreparedHostedInsert,
+    PreparedOfflineHostedInsert,
+};
 use instrument::{MidiRender, PlayedInstrument, SessionClip};
 use ndms_instruments::InstrumentError;
 use ndms_media::{Audio, MediaError};
@@ -73,6 +85,15 @@ pub enum RenderError {
     MidiAllocation(#[source] TryReserveError),
     #[error("MIDI processing exceeded its prepared event capacity")]
     MidiCapacity,
+    #[cfg(unix)]
+    #[error(transparent)]
+    Hosted(#[from] HostedInsertError),
+    #[error("{location} cannot prepare rack: {source}")]
+    Rack {
+        location: String,
+        #[source]
+        source: ndms_racks::RackError,
+    },
 }
 
 type Frame = [f32; 2];
@@ -112,7 +133,37 @@ impl fmt::Debug for Renderer {
 impl Renderer {
     /// Resolve assets, decode PCM and validate the arrangement before processing starts.
     pub fn prepare(doc: &ProjectDocument, sample_rate: u32) -> Result<Self, RenderError> {
-        prepare::renderer(doc, sample_rate, None)
+        prepare::renderer(doc, sample_rate, None, HostedInserts::default())
+    }
+
+    /// Build a live graph using only the explicitly supplied, already-opened endpoints.
+    #[cfg(unix)]
+    pub fn prepare_with_hosted_inserts(
+        doc: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedHostedInsert>,
+    ) -> Result<Self, RenderError> {
+        let hosted = HostedInserts::bind(doc, rate, inserts)?;
+        Self::prepare_hosted(doc, rate, hosted)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn prepare_hosted(
+        doc: &ProjectDocument,
+        rate: u32,
+        hosted: HostedInserts,
+    ) -> Result<Self, RenderError> {
+        prepare::renderer(doc, rate, None, hosted)
+    }
+
+    #[cfg(unix)]
+    pub fn hosted_telemetry(&self) -> HostedTelemetry {
+        self.effects.hosted_telemetry()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn take_hosted_error(&mut self) -> Option<ndms_plugins::PluginError> {
+        self.effects.take_hosted_error()
     }
 
     /// Replace a track's pre-fader signal with frozen PCM beginning at frame zero.
@@ -122,12 +173,17 @@ impl Renderer {
         track: usize,
         audio: Arc<Audio>,
     ) -> Result<Self, RenderError> {
-        prepare::renderer(doc, sample_rate, Some((track, audio)))
+        prepare::renderer(
+            doc,
+            sample_rate,
+            Some((track, audio)),
+            HostedInserts::default(),
+        )
     }
 
     /// Overwrite the output and advance the playhead without allocating or performing I/O.
     pub fn process(&mut self, output: &mut [[f32; 2]]) {
-        self.process_outputs(output, None, |_, _, _| {}, |_| {});
+        self.process_outputs(output, None, (|_, _, _| {}, |_, _, _| {}), |_| {});
     }
 
     pub fn process_with_cue(
@@ -140,7 +196,7 @@ impl Renderer {
                 "Main and Cue lengths must match".into(),
             ));
         }
-        self.process_outputs(main, Some(cue), |_, _, _| {}, |_| {});
+        self.process_outputs(main, Some(cue), (|_, _, _| {}, |_, _, _| {}), |_| {});
         self.check_fault()
     }
 
@@ -160,12 +216,15 @@ impl Renderer {
         self.process_outputs(
             output,
             None,
-            |node, _, block| {
-                if node == NodeId::Track(track) {
-                    tap[written..][..block.len()].copy_from_slice(block);
-                    written += block.len();
-                }
-            },
+            (
+                |node, _, block: &[Frame]| {
+                    if node == NodeId::Track(track) {
+                        tap[written..][..block.len()].copy_from_slice(block);
+                        written += block.len();
+                    }
+                },
+                |_, _, _| {},
+            ),
             |_| {},
         );
         if self.faulted {
@@ -193,18 +252,21 @@ impl Renderer {
         output: &mut [[f32; 2]],
         emit: impl FnMut(SessionTransition),
     ) {
-        self.process_outputs(output, None, |_, _, _| {}, emit);
+        self.process_outputs(output, None, (|_, _, _| {}, |_, _, _| {}), emit);
     }
 
     fn process_outputs(
         &mut self,
         output: &mut [Frame],
         mut cue: Option<&mut [Frame]>,
-        mut tap: impl FnMut(NodeId, u64, &[Frame]),
+        (mut tap, mut meter): (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
         mut emit: impl FnMut(SessionTransition),
     ) {
         if !self.loop_armed && !self.midi.as_ref().is_some_and(MidiRender::uses_player) {
-            self.process_block(output, cue, tap);
+            self.process_block(output, cue, (tap, meter));
             return;
         }
         let mut cursor = 0;
@@ -226,7 +288,7 @@ impl Renderer {
             self.process_block(
                 &mut output[cursor..end],
                 cue.as_deref_mut().map(|cue| &mut cue[cursor..end]),
-                &mut tap,
+                (&mut tap, &mut meter),
             );
             if let Some(midi) = &mut self.midi {
                 midi.finish_block();
@@ -247,7 +309,10 @@ impl Renderer {
         &mut self,
         output: &mut [Frame],
         mut cue: Option<&mut [Frame]>,
-        tap: impl FnMut(NodeId, u64, &[Frame]),
+        observers: (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
     ) {
         let start = self.position;
         self.position = start.saturating_add(output.len() as u64);
@@ -264,7 +329,7 @@ impl Renderer {
                 session_audio,
                 ..
             } = self;
-            mixer.process_inserts_tapped(
+            mixer.process_inserts_observed(
                 start,
                 output,
                 cue.as_deref_mut(),
@@ -295,7 +360,7 @@ impl Renderer {
                     _ => {}
                 },
                 |id, start, frames, key, params| effects.process(id, start, frames, key, params),
-                tap,
+                observers,
             );
         }
         if self.faulted {
@@ -304,6 +369,35 @@ impl Renderer {
                 cue.fill([0.0; 2]);
             }
         }
+    }
+
+    /// Render stereo Main/Cue and report post-fader Main and track PCM.
+    pub fn process_with_meters(
+        &mut self,
+        output: &mut [[f32; 2]],
+        cue: &mut [[f32; 2]],
+        emit: impl FnMut(NodeId, u64, &[[f32; 2]]),
+    ) -> Result<(), RenderError> {
+        if output.len() != cue.len() {
+            return Err(RenderError::InvalidSetting(
+                "Main and Cue lengths must match".into(),
+            ));
+        }
+        self.process_outputs(output, Some(cue), (|_, _, _| {}, emit), |_| {});
+        self.check_fault()
+    }
+
+    pub fn set_pan_law(&mut self, law: PanLaw, checkpoint: bool) {
+        self.mixer.set_pan_law(law, checkpoint);
+    }
+
+    pub fn pan_law(&self) -> PanLaw {
+        self.mixer.pan_law()
+    }
+
+    /// Pan and volume most recently applied to Main.
+    pub fn master_controls(&self) -> [f32; 2] {
+        self.mixer.master_controls()
     }
 
     pub fn main_latency(&self) -> usize {
@@ -372,6 +466,13 @@ impl Renderer {
 
     /// Render a fixed number of frames from the current playhead position.
     pub fn render(&mut self, frames: usize, block_size: usize) -> Result<Audio, RenderError> {
+        #[cfg(unix)]
+        if self.effects.has_realtime_hosted() {
+            return Err(RenderError::Unsupported {
+                location: "Offline output".into(),
+                feature: "a live hosted insert; prepare an isolated offline instance".into(),
+            });
+        }
         if block_size == 0 {
             return Err(RenderError::InvalidBlockSize);
         }

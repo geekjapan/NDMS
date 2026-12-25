@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io::{self, Read, Write};
+use std::{
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{ParameterEvent, PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState};
+use crate::{
+    BinaryFormat, EditorInfo, ParameterEvent, PluginDescriptor, PluginError, PluginId, PluginInfo,
+    PluginState,
+};
 
-const MAGIC: [u8; 4] = *b"NDP1";
+const MAGIC: [u8; 4] = *b"NDP3";
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 pub const MAX_EVENTS: usize = 64;
-pub const WORKER_ARGUMENT: &str = "--worker-v1";
+pub const WORKER_ARGUMENT: &str = "--worker-v3";
 
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -27,6 +33,19 @@ pub enum Request {
         id: PluginId,
         sample_rate: u32,
     },
+    ScanBinary {
+        format: BinaryFormat,
+        path: PathBuf,
+    },
+    ProbeBinary {
+        id: PluginId,
+        path: PathBuf,
+    },
+    OpenBinary {
+        id: PluginId,
+        path: PathBuf,
+        sample_rate: u32,
+    },
     Process {
         input: Vec<[f32; 2]>,
         events: Vec<ParameterEvent>,
@@ -40,6 +59,13 @@ pub enum Request {
     },
     SaveState,
     RestoreState(PluginState),
+    Reset,
+    SetOffline {
+        offline: bool,
+    },
+    OpenEditor,
+    EditorStatus,
+    CloseEditor,
     Close,
 }
 
@@ -56,8 +82,29 @@ pub enum Reply {
     Audio(Vec<[f32; 2]>),
     Parameter(f32),
     State(PluginState),
+    Editor(Option<EditorInfo>),
     Done,
     Error(String),
+    Rejected(String),
+}
+
+/// Resolves only the explicitly selected artifact. The caller grants permission to run its code.
+pub fn select_binary(format: BinaryFormat, path: &Path) -> Result<PathBuf, PluginError> {
+    let artifact = path.canonicalize()?;
+    let metadata = artifact.metadata()?;
+    let extension = artifact.extension().and_then(|value| value.to_str());
+    let valid = match format {
+        BinaryFormat::Vst3 => metadata.is_dir() && extension == Some("vst3"),
+        BinaryFormat::Vst2 => {
+            metadata.is_file() && matches!(extension, Some("dylib" | "so" | "dll"))
+        }
+    };
+    if !valid {
+        return Err(PluginError::InvalidRequest(
+            "selected path does not match the plugin format",
+        ));
+    }
+    Ok(artifact)
 }
 
 pub fn read<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<T>, PluginError> {

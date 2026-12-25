@@ -1,0 +1,1577 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod lanes;
+
+use eframe::egui::{
+    self, Align2, Context, DragValue, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    WidgetInfo, WidgetType, pos2, vec2,
+};
+use ndms_session::{ClipId, ClipLoop, Command, NoteId, ProjectSession, Stamp};
+use serde_json::Value;
+
+use crate::arrangement::{
+    Selection, audio_trim_supported, clip_document, clip_id, delete_pressed, grid_step, midi_loop,
+    nudge_beat, snap_beat,
+};
+use crate::song::{Assets, Clip, ClipContent, Song, Track, array};
+use crate::theme::*;
+
+const PIANO_GUTTER: f32 = 44.0;
+const PITCH_ROW: f32 = 13.0;
+const TIME_HEADER: f32 = 18.0;
+const MIN_LENGTH: f64 = 1.0 / 128.0;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Clip,
+    Pattern,
+    Expression,
+    Automation,
+}
+
+#[derive(Default)]
+pub(crate) struct Editor {
+    target: Option<ClipId>,
+    note: Option<NoteId>,
+    note_index: usize,
+    drag: Option<NoteDrag>,
+    first: f64,
+    anchor: f64,
+    high: u8,
+    zoom: f64,
+    snap_off: bool,
+    scale_highlight: bool,
+    pattern_pitch: Option<u8>,
+    floating: bool,
+    page: Page,
+    lanes: lanes::Lanes,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedClip<'a> {
+    id: ClipId,
+    clip: &'a Clip,
+    track: &'a Track,
+    track_data: &'a Value,
+    data: &'a Value,
+    song: &'a Song,
+    session: &'a ProjectSession,
+}
+
+#[derive(Clone, Copy)]
+struct NoteDrag {
+    note: NoteId,
+    stamp: Stamp,
+    anchor: Pos2,
+    start: f64,
+    length: f64,
+    pitch: u8,
+    resize: bool,
+}
+
+impl Editor {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        song: &Song,
+        assets: &Assets,
+        selection: Option<Selection>,
+        position: f64,
+    ) -> Vec<Command> {
+        if self.floating {
+            if ui.button("Dock clip editor").clicked() {
+                self.floating = false;
+            }
+            return Vec::new();
+        }
+        self.content(ui, session, song, assets, selection, position)
+    }
+
+    pub(crate) fn detached(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        song: &Song,
+        assets: &Assets,
+        selection: Option<Selection>,
+        position: f64,
+    ) -> Vec<Command> {
+        let mut open = self.floating;
+        if !open {
+            return Vec::new();
+        }
+        let mut commands = Vec::new();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("detached-clip-editor"),
+            egui::ViewportBuilder::default()
+                .with_title("NDMS Clip Editor")
+                .with_inner_size([685.0, 280.0])
+                .with_min_inner_size([390.0, 180.0]),
+            |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("Clip editor")
+                        .id(egui::Id::new("detached-clip-editor"))
+                        .open(&mut open)
+                        .default_size(vec2(685.0, 280.0))
+                        .min_width(390.0)
+                        .show(ctx, |ui| {
+                            commands = self.content(ui, session, song, assets, selection, position);
+                        });
+                } else if ctx.input(|input| input.viewport().close_requested()) {
+                    open = false;
+                } else {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        commands = self.content(ui, session, song, assets, selection, position);
+                    });
+                }
+            },
+        );
+        self.floating = open;
+        commands
+    }
+
+    fn content(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        song: &Song,
+        assets: &Assets,
+        selection: Option<Selection>,
+        position: f64,
+    ) -> Vec<Command> {
+        let Some((track, index)) = selection.and_then(|s| Some((song.track(s.track)?, s.clip?)))
+        else {
+            ui.label(secondary("Select a clip in the arrangement."));
+            return Vec::new();
+        };
+        let Some((clip, id)) = track.clips.get(index).zip(clip_id(session, track, index)) else {
+            return Vec::new();
+        };
+        let target = SelectedClip {
+            id,
+            clip,
+            song,
+            session,
+            track,
+            track_data: &session.document().manifest()["tracks"][track.number - 1],
+            data: clip_document(session, track, index),
+        };
+        let midi = matches!(clip.content, ClipContent::Midi(_));
+        if self.target != Some(id) {
+            self.target = Some(id);
+            self.note = None;
+            self.drag = None;
+            self.first = 0.0;
+            self.anchor = 0.0;
+            self.pattern_pitch = None;
+            self.zoom = 0.0;
+            self.lanes = lanes::Lanes::default();
+            self.high = match &clip.content {
+                ClipContent::Midi(notes) => notes
+                    .first()
+                    .map_or(65, |note| (note.pitch as u8).saturating_add(4).min(127)),
+                _ => 65,
+            };
+            if !midi && matches!(self.page, Page::Pattern | Page::Expression) {
+                self.page = Page::Clip;
+            }
+        }
+        if self.drag.is_some_and(|drag| drag.stamp != session.stamp())
+            || ui.input(|input| input.key_pressed(Key::Escape))
+        {
+            self.drag = None;
+        }
+        self.update_note_index(target);
+        let mut commands = Vec::new();
+        ui.push_id(id, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(secondary(format!("{} / {}", track.title, clip.title)));
+                ui.separator();
+                ui.selectable_value(
+                    &mut self.page,
+                    Page::Clip,
+                    if midi { "Piano roll" } else { "Audio" },
+                );
+                if midi {
+                    ui.selectable_value(&mut self.page, Page::Pattern, "Pattern");
+                    ui.selectable_value(&mut self.page, Page::Expression, "MPE & CC");
+                }
+                ui.selectable_value(&mut self.page, Page::Automation, "Automation");
+                if !self.floating
+                    && ui
+                        .button("Float")
+                        .on_hover_text("Open clip editor in a separate window")
+                        .clicked()
+                {
+                    self.floating = true;
+                }
+            });
+            match self.page {
+                Page::Clip if midi => self.piano_roll(ui, target, position, &mut commands),
+                Page::Clip => self.audio(ui, target, assets, position, &mut commands),
+                Page::Pattern => self.pattern(ui, target, &mut commands),
+                Page::Expression => {
+                    let note = self
+                        .note
+                        .map(|id| (id, &target.data["notes"][self.note_index]));
+                    self.lanes.expression(ui, target, note, &mut commands);
+                }
+                Page::Automation => self.lanes.automation(ui, target, &mut commands),
+            }
+        });
+        commands
+    }
+
+    fn update_note_index(&mut self, target: SelectedClip<'_>) {
+        let Some(id) = self.note else { return };
+        if target.session.note_id(target.id, self.note_index) != Some(id) {
+            if let Some(index) = (0..array(&target.data["notes"]).len())
+                .find(|index| target.session.note_id(target.id, *index) == Some(id))
+            {
+                self.note_index = index;
+            } else {
+                self.note = None;
+            }
+        }
+    }
+
+    fn select_note(&mut self, target: SelectedClip<'_>, index: usize) {
+        self.note = target.session.note_id(target.id, index);
+        self.note_index = index;
+        self.pattern_pitch = None;
+    }
+
+    fn piano_roll(
+        &mut self,
+        ui: &mut Ui,
+        target: SelectedClip<'_>,
+        position: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let ClipContent::Midi(notes) = &target.clip.content else {
+            return;
+        };
+        let length = source_length(target);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Octave −").clicked() {
+                self.high = self.high.saturating_sub(12);
+            }
+            if ui.button("Octave +").clicked() {
+                self.high = self.high.saturating_add(12).min(127);
+            }
+            let mut snap = !self.snap_off;
+            ui.toggle_value(&mut snap, "Snap")
+                .on_hover_text("Snap note edits to the time grid");
+            self.snap_off = !snap;
+            ui.toggle_value(&mut self.scale_highlight, "C major")
+                .on_hover_text("Highlight the notes of C major");
+            if ui.button("Fit").clicked() {
+                self.zoom = 0.0;
+                self.first = 0.0;
+            }
+            if ui
+                .button("−")
+                .on_hover_text("Zoom out piano roll")
+                .clicked()
+            {
+                self.zoom *= 0.7;
+            }
+            if ui.button("+").on_hover_text("Zoom in piano roll").clicked() {
+                self.zoom *= 1.45;
+            }
+            if ui.button("Add note").clicked() {
+                out.push(self.create_note(target, self.anchor, self.high.saturating_sub(4)));
+            }
+            ui.menu_button("Clip", |ui| self.midi_properties(ui, target, out));
+        });
+        if self.note.is_some() {
+            self.note_properties(ui, target, out);
+        } else {
+            ui.label(secondary(
+                "Double-click to add a note. Drag its right edge to resize.",
+            ));
+        }
+        let height = ui.available_height().clamp(82.0, 520.0);
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let response = ui.interact(
+            area,
+            ui.id().with("piano-roll-grid"),
+            Sense::click_and_drag(),
+        );
+        response.widget_info(|| {
+            let label = self.note.map_or_else(
+                || "Piano roll".into(),
+                |_| {
+                    format!(
+                        "Piano roll, selected {}",
+                        note_name(notes[self.note_index].pitch as u8)
+                    )
+                },
+            );
+            WidgetInfo::labeled(WidgetType::Other, true, label)
+        });
+        let canvas = Rect::from_min_max(area.min + vec2(PIANO_GUTTER, TIME_HEADER), area.max);
+        let rows = (canvas.height() / PITCH_ROW).floor().max(1.0) as u8;
+        self.high = self.high.max(rows - 1);
+        let fit = (f64::from(canvas.width()) / length).clamp(4.0, 2400.0);
+        self.zoom = if self.zoom <= 0.0 {
+            fit
+        } else {
+            self.zoom.clamp(4.0, 2400.0)
+        };
+        if response.hovered() {
+            let (zoom, scroll, shift, pointer) = ui.input(|i| {
+                (
+                    i.zoom_delta(),
+                    i.smooth_scroll_delta,
+                    i.modifiers.shift,
+                    i.pointer.hover_pos(),
+                )
+            });
+            if let Some(pointer) = pointer.filter(|p| canvas.contains(*p)) {
+                if (zoom - 1.0).abs() > f32::EPSILON {
+                    let x = f64::from(pointer.x - canvas.left());
+                    let beat = self.first + x / self.zoom;
+                    self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 2400.0);
+                    self.first = beat - x / self.zoom;
+                } else if shift {
+                    self.first -= f64::from(scroll.x + scroll.y) / self.zoom;
+                } else {
+                    self.first -= f64::from(scroll.x) / self.zoom;
+                    self.high = (f32::from(self.high) + scroll.y / PITCH_ROW)
+                        .round()
+                        .clamp(f32::from(rows - 1), 127.0) as u8;
+                }
+            }
+        }
+        self.first = self.first.clamp(
+            0.0,
+            (length - f64::from(canvas.width()) / self.zoom).max(0.0),
+        );
+        let grid = RollGeometry {
+            canvas,
+            first: self.first,
+            zoom: self.zoom,
+            high: self.high,
+            rows,
+        };
+        let painter = ui.painter().with_clip_rect(area);
+        painter.rect_filled(area, 3.0, WELL);
+        let body = painter.with_clip_rect(canvas);
+        for row in 0..rows {
+            let pitch = self.high - row;
+            let top = grid.y(pitch);
+            let black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
+            let key = Rect::from_min_size(
+                pos2(area.left(), top),
+                vec2(PIANO_GUTTER - 1.0, PITCH_ROW - 1.0),
+            );
+            painter.rect_filled(key, 0.0, if black { CONTROL } else { SELECTED });
+            if !black {
+                painter.text(
+                    key.left_center() + vec2(6.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    note_name(pitch),
+                    numeric(9.0),
+                    MUTED,
+                );
+            }
+            let tone = if black {
+                WELL
+            } else if self.scale_highlight {
+                PANEL
+            } else {
+                CANVAS
+            };
+            body.rect_filled(
+                Rect::from_min_size(
+                    pos2(canvas.left(), top),
+                    vec2(canvas.width(), PITCH_ROW - 1.0),
+                ),
+                0.0,
+                tone,
+            );
+            if pitch.is_multiple_of(12) {
+                body.hline(canvas.x_range(), top, Stroke::new(1.0, SUBTLE));
+            }
+        }
+        draw_time_grid(ui, area, grid, target, length);
+        let cursor = if let Some(region) = midi_loop(target.data) {
+            region.begin
+                + (position - target.clip.start + region.offset)
+                    .rem_euclid(region.end - region.begin)
+        } else {
+            position - target.clip.start
+        };
+        if position >= target.clip.start && position <= target.clip.end {
+            body.vline(grid.x(cursor), canvas.y_range(), Stroke::new(1.0, AMBER));
+        }
+
+        let click_pos = response
+            .interact_pointer_pos()
+            .filter(|p| canvas.contains(*p));
+        let press = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|p| canvas.contains(*p));
+        let hit_pos = if response.drag_started_by(egui::PointerButton::Primary) {
+            press
+        } else {
+            click_pos
+        };
+        let mut hit = None;
+        let color = track_color(target.track.color);
+        for (index, note) in notes.iter().enumerate() {
+            let pitch = note.pitch as u8;
+            if !grid.visible_pitch(pitch)
+                || note.end < self.first
+                || note.start > grid.beat(canvas.right())
+            {
+                continue;
+            }
+            let rect = grid.note_rect(note.start, note.end, pitch);
+            if hit_pos.is_some_and(|p| rect.contains(p)) {
+                hit = Some((index, rect));
+            }
+            let selected = self.note.is_some() && self.note_index == index;
+            body.rect_filled(
+                rect,
+                2.0,
+                if selected {
+                    AMBER
+                } else {
+                    color.gamma_multiply(0.8)
+                },
+            );
+        }
+        if let (Some((index, rect)), Some(anchor)) = (hit, press)
+            && response.drag_started_by(egui::PointerButton::Primary)
+        {
+            self.select_note(target, index);
+            if let Some(note) = self.note {
+                let original = &notes[index];
+                self.drag = Some(NoteDrag {
+                    note,
+                    stamp: target.session.stamp(),
+                    anchor,
+                    start: original.start,
+                    length: original.end - original.start,
+                    pitch: original.pitch as u8,
+                    resize: anchor.x >= (rect.right() - 5.0).max(rect.center().x),
+                });
+            }
+        }
+        if let Some(drag) = self.drag
+            && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
+        {
+            let pixel = pointer - drag.anchor;
+            let delta = f64::from(pixel.x) / grid.zoom;
+            let mut start = drag.start;
+            let mut length_beats = drag.length;
+            let mut pitch = drag.pitch;
+            if drag.resize {
+                length_beats = (self.snap(target, drag.start + drag.length + delta) - drag.start)
+                    .clamp(MIN_LENGTH, (length - drag.start).max(MIN_LENGTH));
+            } else {
+                start = self
+                    .snap(target, drag.start + delta)
+                    .clamp(0.0, (length - drag.length).max(0.0));
+                pitch =
+                    (f32::from(drag.pitch) - (pixel.y / PITCH_ROW).round()).clamp(0.0, 127.0) as u8;
+            }
+            if grid.visible_pitch(pitch) {
+                let rect = grid.note_rect(start, start + length_beats, pitch);
+                body.rect_filled(rect, 2.0, AMBER_WELL);
+                body.rect_stroke(rect, 2.0, Stroke::new(1.0, AMBER), StrokeKind::Inside);
+            }
+            if response.drag_stopped() {
+                self.drag = None;
+                if (start - drag.start).abs() > 1e-9 {
+                    out.push(Command::MoveNote {
+                        note: drag.note,
+                        start,
+                    });
+                }
+                if (length_beats - drag.length).abs() > 1e-9 {
+                    out.push(Command::SetNoteLength {
+                        note: drag.note,
+                        length: length_beats,
+                    });
+                }
+                if pitch != drag.pitch {
+                    out.push(Command::SetNotePitch {
+                        note: drag.note,
+                        pitch,
+                    });
+                }
+            }
+        }
+        if let Some(pointer) = click_pos {
+            if response.double_clicked() && hit.is_none() {
+                out.push(self.create_note(target, grid.beat(pointer.x), grid.pitch(pointer.y)));
+            }
+            if response.clicked() {
+                self.anchor = grid.beat(pointer.x);
+                if let Some((index, _)) = hit {
+                    self.select_note(target, index);
+                } else {
+                    self.note = None;
+                }
+                response.request_focus();
+            }
+        }
+        if response.has_focus() {
+            painter.rect_stroke(area, 3.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
+            for (key, direction) in [(Key::PageUp, -1), (Key::PageDown, 1)] {
+                if consume(ui, key) && !notes.is_empty() {
+                    let index = self
+                        .note
+                        .map_or(0, |_| self.note_index.saturating_add_signed(direction))
+                        .min(notes.len() - 1);
+                    self.select_note(target, index);
+                    let event = &notes[index];
+                    let pitch = event.pitch as u8;
+                    self.high = self.high.max(pitch).min(pitch.saturating_add(rows - 1));
+                    if event.start < self.first || event.start > grid.beat(canvas.right()) {
+                        self.first = event.start.max(0.0);
+                    }
+                }
+            }
+            if let Some(note) = self.note {
+                let original = &notes[self.note_index];
+                if delete_pressed(ui) {
+                    out.push(Command::DeleteNote { note });
+                    self.note = None;
+                }
+                for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
+                    if consume(ui, key) {
+                        let start = if self.snap_off {
+                            original.start + direction * 0.125
+                        } else {
+                            nudge_beat(
+                                &target.song.meter,
+                                target.clip.start + original.start,
+                                self.zoom,
+                                direction,
+                            ) - target.clip.start
+                        }
+                        .clamp(0.0, (length - original.end + original.start).max(0.0));
+                        out.push(Command::MoveNote { note, start });
+                    }
+                }
+                for (key, offset) in [(Key::ArrowDown, -1), (Key::ArrowUp, 1)] {
+                    if consume(ui, key) {
+                        let pitch = (original.pitch as i16 + offset).clamp(0, 127) as u8;
+                        out.push(Command::SetNotePitch { note, pitch });
+                        self.high = self.high.max(pitch).min(pitch.saturating_add(rows - 1));
+                    }
+                }
+            } else if consume(ui, Key::Insert) {
+                out.push(self.create_note(target, self.anchor, self.high.saturating_sub(4)));
+            }
+        }
+    }
+
+    fn snap(&self, target: SelectedClip<'_>, local: f64) -> f64 {
+        if self.snap_off {
+            local
+        } else {
+            snap_beat(
+                &target.song.meter,
+                target.clip.start + local,
+                self.zoom.max(4.0),
+            ) - target.clip.start
+        }
+    }
+
+    fn create_note(&self, target: SelectedClip<'_>, start: f64, pitch: u8) -> Command {
+        let end = source_length(target);
+        let start = self.snap(target, start).clamp(0.0, end - MIN_LENGTH);
+        let length = grid_step(
+            &target.song.meter,
+            target.clip.start + start,
+            self.zoom.max(4.0),
+        )
+        .min(end - start);
+        Command::CreateNote {
+            clip: target.id,
+            pitch,
+            start,
+            length: length.max(MIN_LENGTH),
+            velocity: 0.8,
+        }
+    }
+
+    fn note_properties(&self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+        let Some(note) = self.note else { return };
+        let data = &target.data["notes"][self.note_index];
+        ui.push_id(note, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let pitch = number(&data["pitch"], 60.0);
+                if let Some(value) = numeric_edit(ui, "Pitch", pitch, 0.0..=127.0, 1.0) {
+                    out.push(Command::SetNotePitch {
+                        note,
+                        pitch: value.round() as u8,
+                    });
+                }
+                let start = number(&data["start"], 0.0);
+                if let Some(value) = numeric_edit(ui, "Start", start, 0.0..=1e6, 0.125) {
+                    out.push(Command::MoveNote { note, start: value });
+                }
+                if let Some(value) = numeric_edit(
+                    ui,
+                    "Length",
+                    number(&data["length"], 1.0),
+                    MIN_LENGTH..=1e6,
+                    0.125,
+                ) {
+                    out.push(Command::SetNoteLength {
+                        note,
+                        length: value,
+                    });
+                }
+                if let Some(value) = numeric_edit(
+                    ui,
+                    "Velocity",
+                    number(&data["velocity"], 1.0),
+                    0.0..=1.0,
+                    0.01,
+                ) {
+                    out.push(Command::SetNoteVelocity {
+                        note,
+                        velocity: value,
+                    });
+                }
+                let art = data["articulation"].as_u64().unwrap_or(0);
+                let entries = array(&target.track_data["articulationMap"]["articulations"]);
+                if !entries.is_empty() {
+                    let title = entries
+                        .iter()
+                        .find(|entry| entry["id"].as_u64() == Some(art))
+                        .and_then(|entry| entry["name"].as_str())
+                        .unwrap_or("Articulation");
+                    egui::ComboBox::from_id_salt("articulation")
+                        .selected_text(title)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(art == 0, "No articulation").clicked() {
+                                out.push(Command::SetNoteArticulation {
+                                    note,
+                                    articulation: None,
+                                });
+                            }
+                            for entry in entries {
+                                if let Some(id) =
+                                    entry["id"].as_u64().and_then(|id| u32::try_from(id).ok())
+                                    && ui
+                                        .selectable_label(
+                                            u64::from(id) == art,
+                                            entry["name"].as_str().unwrap_or("Articulation"),
+                                        )
+                                        .clicked()
+                                {
+                                    out.push(Command::SetNoteArticulation {
+                                        note,
+                                        articulation: Some(id),
+                                    });
+                                }
+                            }
+                        });
+                }
+            })
+        });
+    }
+
+    fn midi_properties(&self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+        let clip = target.id;
+        let length = (target.clip.end - target.clip.start).max(MIN_LENGTH);
+        let region = midi_loop(target.data);
+        let mut enabled = region.is_some();
+        if ui.checkbox(&mut enabled, "Loop source").changed() {
+            let region = enabled.then_some(ClipLoop {
+                begin: 0.0,
+                end: length,
+                offset: 0.0,
+                duration: None,
+            });
+            out.push(Command::SetClipLoop {
+                clip,
+                loop_region: region,
+            });
+        }
+        if let Some(mut region) = region {
+            let begin = numeric_edit(
+                ui,
+                "Loop in",
+                region.begin,
+                0.0..=(region.end - MIN_LENGTH).max(0.0),
+                0.125,
+            );
+            let end = numeric_edit(
+                ui,
+                "Loop out",
+                region.end,
+                (region.begin + MIN_LENGTH)..=1e6,
+                0.125,
+            );
+            let offset = numeric_edit(ui, "Loop offset", region.offset, 0.0..=1e6, 0.125);
+            if begin.is_some() || end.is_some() || offset.is_some() {
+                region.begin = begin.unwrap_or(region.begin);
+                region.end = end.unwrap_or(region.end);
+                region.offset = offset
+                    .unwrap_or(region.offset)
+                    .rem_euclid(region.end - region.begin);
+                out.push(Command::SetClipLoop {
+                    clip,
+                    loop_region: Some(region),
+                });
+            }
+        }
+        if let Some(beat) = numeric_edit(
+            ui,
+            "Trim start (beat)",
+            target.clip.start + 1.0,
+            1.0..=(target.clip.end + 1.0 - MIN_LENGTH).max(1.0),
+            0.125,
+        ) {
+            out.push(Command::TrimMidiClipStart {
+                clip,
+                start_beat: beat - 1.0,
+            });
+        }
+        if let Some(length_beats) = numeric_edit(ui, "Clip length", length, MIN_LENGTH..=1e6, 0.125)
+        {
+            out.push(Command::ResizeMidiClip { clip, length_beats });
+        }
+        if ui.button("Duplicate linked").clicked() {
+            out.push(Command::DuplicateClip {
+                clip,
+                track: target.track.id,
+                start_beat: target.clip.end,
+                linked: true,
+            });
+            ui.close();
+        }
+        if target.data["clipSourceId"].is_number() && ui.button("Make unique").clicked() {
+            out.push(Command::MakeClipUnique { clip });
+            ui.close();
+        }
+    }
+
+    fn pattern(&mut self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+        let notes = array(&target.data["notes"]);
+        let mut pitch = self.pattern_pitch.unwrap_or_else(|| {
+            notes
+                .get(self.note_index)
+                .filter(|_| self.note.is_some())
+                .map_or(self.high.saturating_sub(4), |n| {
+                    number(&n["pitch"], 60.0) as u8
+                })
+        });
+        ui.horizontal_wrapped(|ui| {
+            if let Some(value) = numeric_edit(ui, "Pitch", f64::from(pitch), 0.0..=127.0, 1.0) {
+                pitch = value.round() as u8;
+                self.pattern_pitch = Some(pitch);
+            }
+            ui.label(secondary(note_name(pitch)));
+            if ui.button("Previous 16").clicked() {
+                self.anchor = (self.anchor - 4.0).max(0.0);
+            }
+            if ui.button("Next 16").clicked() && self.anchor + 4.0 < source_length(target) {
+                self.anchor += 4.0;
+            }
+        });
+        let first = (self.anchor / 4.0).floor() * 4.0;
+        ui.horizontal_wrapped(|ui| {
+            for step in 0..16 {
+                let beat = first + f64::from(step) * 0.25;
+                let matching = notes.iter().position(|note| {
+                    note["pitch"].as_u64() == Some(u64::from(pitch))
+                        && (number(&note["start"], -1.0) - beat).abs() < 1e-9
+                });
+                if ui
+                    .add_enabled(
+                        beat < source_length(target),
+                        egui::Button::new(digits(format!("{:02}", step + 1), 10.0))
+                            .selected(matching.is_some())
+                            .min_size(vec2(26.0, 26.0)),
+                    )
+                    .on_hover_text(format!(
+                        "{} · Source beat {:.2}",
+                        note_name(pitch),
+                        beat + 1.0
+                    ))
+                    .clicked()
+                {
+                    if let Some(note) =
+                        matching.and_then(|index| target.session.note_id(target.id, index))
+                    {
+                        out.push(Command::DeleteNote { note });
+                    } else {
+                        out.push(Command::CreateNote {
+                            clip: target.id,
+                            pitch,
+                            start: beat,
+                            length: (source_length(target) - beat).min(0.25),
+                            velocity: 0.8,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    fn audio(
+        &mut self,
+        ui: &mut Ui,
+        target: SelectedClip<'_>,
+        assets: &Assets,
+        position: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let ClipContent::Audio {
+            reference,
+            gain,
+            reverse,
+            ..
+        } = &target.clip.content
+        else {
+            return;
+        };
+        let clip = target.id;
+        ui.horizontal_wrapped(|ui| {
+            if let Some(gain) = numeric_edit(ui, "Gain", *gain, 0.0..=8.0, 0.01) {
+                out.push(Command::SetClipGain { clip, gain });
+            }
+            let mut reverse = *reverse;
+            if ui.checkbox(&mut reverse, "Reverse").changed() {
+                out.push(Command::SetClipReversed {
+                    clip,
+                    reversed: reverse,
+                });
+            }
+            let mut active = target.clip.active;
+            if ui.checkbox(&mut active, "Active").changed() {
+                out.push(Command::SetClipActive { clip, active });
+            }
+            take_control(ui, target, out);
+        });
+        let wave = match assets.waveforms.get(reference) {
+            Some(Ok(wave)) => wave,
+            Some(Err(_)) => {
+                ui.colored_label(DANGER, "Source audio is missing or unreadable.");
+                return;
+            }
+            None => {
+                ui.label(secondary("Reading source audio…"));
+                return;
+            }
+        };
+        let offset = number(&target.data["sourceOffsetFrames"], 0.0);
+        let available = (wave.frames as f64 - offset).floor().max(0.0) as u64;
+        let length = target.data["lengthFrames"]
+            .as_u64()
+            .filter(|length| *length > 0)
+            .map_or(available, |length| length.min(available));
+        if length == 0 {
+            ui.colored_label(DANGER, "No audio frames in the selected source range.");
+            return;
+        }
+        let unsupported = !audio_trim_supported(target.data);
+        let tempo = &target.song.tempo;
+        let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
+        let begin = tempo.seconds_at(target.clip.start);
+        let local_frame = |beat: f64| {
+            ((tempo.seconds_at(beat) - begin) * f64::from(wave.sample_rate) * ratio).round() as u64
+        };
+        let play_frame = local_frame(position);
+        let split_frame = if self.anchor > 0.0 {
+            self.anchor as u64
+        } else {
+            play_frame
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!unsupported, |ui| {
+                let new_offset = numeric_edit(
+                    ui,
+                    "Source in",
+                    offset,
+                    0.0..=(wave.frames as f64 - 1.0).max(0.0),
+                    1.0,
+                );
+                let new_length = numeric_edit(
+                    ui,
+                    "Source frames",
+                    length as f64,
+                    1.0..=(available.max(1) as f64),
+                    1.0,
+                );
+                if new_offset.is_some() || new_length.is_some() {
+                    let source_offset_frames = new_offset.unwrap_or(offset).round();
+                    let remaining =
+                        (wave.frames as f64 - source_offset_frames).floor().max(1.0) as u64;
+                    out.push(Command::SetAudioClipTrim {
+                        clip,
+                        source_offset_frames,
+                        length_frames: (new_length.unwrap_or(length as f64).round() as u64)
+                            .clamp(1, remaining),
+                    });
+                }
+            });
+            if ui
+                .add_enabled(
+                    !unsupported && !*reverse && split_frame > 0 && split_frame < length,
+                    egui::Button::new("Split"),
+                )
+                .on_hover_text("Split at the marked waveform position or playhead")
+                .clicked()
+            {
+                out.push(Command::SplitAudioClip { clip, split_frame });
+                self.anchor = 0.0;
+            }
+        });
+        if unsupported {
+            ui.label(secondary(
+                "Source trim and split require a plain, unwarped clip.",
+            ));
+        } else if *reverse {
+            ui.label(secondary("Switch off Reverse to split this clip."));
+        }
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(
+                ui.available_width(),
+                ui.available_height().clamp(55.0, 250.0),
+            ),
+            Sense::click(),
+        );
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, true, "Audio waveform split position")
+        });
+        if let Some(pointer) = response
+            .interact_pointer_pos()
+            .filter(|_| response.clicked())
+        {
+            self.anchor = (f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)
+                * length as f64)
+                .round();
+            response.request_focus();
+        }
+        if response.has_focus()
+            && !unsupported
+            && !*reverse
+            && split_frame > 0
+            && split_frame < length
+            && consume(ui, Key::S)
+        {
+            out.push(Command::SplitAudioClip { clip, split_frame });
+            self.anchor = 0.0;
+        }
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 4.0, WELL);
+        painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+        let tone = track_color(target.track.color);
+        let steps = (rect.width() / 2.0).ceil().max(1.0) as u64;
+        let level = *gain as f32;
+        for i in 0..steps {
+            let source_frame = |slot: u64| -> usize {
+                let progress = slot as f64 / steps as f64;
+                let progress = if *reverse { 1.0 - progress } else { progress };
+                (offset + progress * length as f64) as usize
+            };
+            let a = source_frame(i);
+            let b = source_frame(i + 1);
+            let [low, high] = wave.peaks(a.min(b), a.max(b).saturating_add(1));
+            let x = rect.left() + rect.width() * (i as f32 / steps as f32);
+            let y = |amplitude: f32| {
+                rect.center().y - (level * amplitude).clamp(-1.0, 1.0) * rect.height() * 0.45
+            };
+            painter.line_segment([pos2(x, y(low)), pos2(x, y(high))], Stroke::new(1.0, tone));
+        }
+        if (1..length).contains(&split_frame) {
+            let x = rect.left() + rect.width() * (split_frame as f32 / length as f32);
+            painter.vline(x, rect.y_range(), Stroke::new(1.0, AMBER));
+            painter.text(
+                pos2(x + 5.0, rect.top() + 3.0),
+                Align2::LEFT_TOP,
+                format!("{split_frame} fr"),
+                numeric(10.0),
+                AMBER,
+            );
+        }
+        if response.has_focus() {
+            painter.rect_stroke(rect, 4.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
+        }
+    }
+}
+
+fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+    let takes = array(&target.track_data["takes"]);
+    let Some(selected) = target.data["takeId"].as_i64() else {
+        return;
+    };
+    let Some(take) = takes
+        .iter()
+        .find(|take| take["id"].as_i64() == Some(selected))
+    else {
+        return;
+    };
+    egui::ComboBox::from_id_salt("audio-take")
+        .selected_text(format!("Take {selected}"))
+        .show_ui(ui, |ui| {
+            for take_data in takes.iter().filter(|data| data["group"] == take["group"]) {
+                if let Some(id) = take_data["id"].as_i64().and_then(|n| i32::try_from(n).ok()) {
+                    let name = take_data["name"]
+                        .as_str()
+                        .filter(|label| !label.is_empty())
+                        .map_or_else(
+                            || format!("Take {id}"),
+                            |name| format!("Take {id} · {name}"),
+                        );
+                    if ui
+                        .selectable_label(i64::from(id) == selected, name)
+                        .clicked()
+                    {
+                        out.push(Command::SelectAudioTake {
+                            track: target.track.id,
+                            take_id: id,
+                        });
+                    }
+                }
+            }
+        });
+}
+
+fn source_length(target: SelectedClip<'_>) -> f64 {
+    midi_loop(target.data)
+        .map_or(target.clip.end - target.clip.start, |region| region.end)
+        .max(MIN_LENGTH)
+}
+
+#[derive(Clone, Copy)]
+struct RollGeometry {
+    canvas: Rect,
+    first: f64,
+    zoom: f64,
+    high: u8,
+    rows: u8,
+}
+
+impl RollGeometry {
+    fn x(self, beat: f64) -> f32 {
+        self.canvas.left() + ((beat - self.first) * self.zoom).clamp(-1e7, 1e7) as f32
+    }
+    fn beat(self, x: f32) -> f64 {
+        self.first + f64::from(x - self.canvas.left()) / self.zoom
+    }
+    fn y(self, pitch: u8) -> f32 {
+        self.canvas.top() + f32::from(self.high.saturating_sub(pitch)) * PITCH_ROW
+    }
+    fn pitch(self, y: f32) -> u8 {
+        self.high
+            .saturating_sub(((y - self.canvas.top()) / PITCH_ROW) as u8)
+    }
+    fn visible_pitch(self, pitch: u8) -> bool {
+        pitch <= self.high && self.high - pitch < self.rows
+    }
+    fn note_rect(self, start: f64, end: f64, pitch: u8) -> Rect {
+        let y = self.y(pitch);
+        let left = self.x(start);
+        Rect::from_min_max(
+            pos2(left, y + 1.0),
+            pos2(self.x(end).max(left + 3.0), y + PITCH_ROW - 1.0),
+        )
+    }
+}
+
+fn draw_time_grid(ui: &Ui, area: Rect, grid: RollGeometry, target: SelectedClip<'_>, length: f64) {
+    let painter = ui.painter().with_clip_rect(Rect::from_min_max(
+        pos2(grid.canvas.left(), area.top()),
+        area.max,
+    ));
+    let meter = &target.song.meter;
+    let origin = target.clip.start;
+    let start = origin + grid.first;
+    let end = origin + length.min(grid.beat(grid.canvas.right()));
+    let first_bar = meter.bar_at_beat(start);
+    let last_bar = meter.bar_at_beat(end);
+    let stride = (last_bar - first_bar).div_ceil(128).max(1) as usize;
+    for bar in (first_bar..=last_bar).step_by(stride) {
+        let beat = meter.beat_at_bar(bar);
+        let stroke = Stroke::new(1.0, LINE);
+        let x = grid.x(beat - origin);
+        painter.vline(x, area.y_range(), stroke);
+        if x >= grid.canvas.left() {
+            painter.text(
+                pos2(x + 4.0, area.top() + 2.0),
+                Align2::LEFT_TOP,
+                (bar + 1).to_string(),
+                numeric(10.0),
+                MUTED,
+            );
+        }
+        if stride > 1 {
+            continue;
+        }
+        let step = grid_step(meter, beat, grid.zoom);
+        let bar_end = meter.beat_at_bar(bar.saturating_add(1));
+        let first = ((start - beat) / step).ceil().max(1.0) as u64;
+        let last = ((bar_end.min(end + step / 100.0) - beat) / step).ceil() as u64;
+        for n in (first..last).take(256) {
+            let x = grid.x(beat + n as f64 * step - origin);
+            painter.vline(x, grid.canvas.y_range(), Stroke::new(1.0, GRID));
+        }
+    }
+    painter.vline(grid.x(length), area.y_range(), Stroke::new(1.0, SUBTLE));
+}
+
+fn note_name(pitch: u8) -> String {
+    const NOTES: [&str; 12] = [
+        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+    ];
+    format!(
+        "{}{}",
+        NOTES[usize::from(pitch % 12)],
+        i16::from(pitch / 12) - 1
+    )
+}
+
+fn consume(ui: &Ui, key: Key) -> bool {
+    ui.input_mut(|input| input.consume_key(Modifiers::NONE, key))
+}
+
+fn number(value: &Value, default: f64) -> f64 {
+    value
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .unwrap_or(default)
+}
+
+fn numeric_edit(
+    ui: &mut Ui,
+    name: &str,
+    current: f64,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+) -> Option<f64> {
+    let draft_id = ui.make_persistent_id(("numeric-edit", name));
+    let draft: Option<(f64, f64)> = ui.data(|data| data.get_temp(draft_id));
+    let mut value = draft
+        .filter(|(original, _)| *original == current)
+        .map_or(current, |(_, value)| value);
+    let keyboard_commit =
+        ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Tab));
+    let label = ui.label(secondary(name));
+    let response = ui
+        .add(
+            DragValue::new(&mut value)
+                .speed(speed)
+                .range(range)
+                .clamp_existing_to_range(false)
+                .max_decimals(4)
+                .update_while_editing(false),
+        )
+        .labelled_by(label.id)
+        .on_hover_text("Drag to adjust, or press Enter to confirm an entered value");
+    if response.dragged() {
+        ui.data_mut(|data| data.insert_temp(draft_id, (current, value)));
+        return None;
+    }
+    ui.data_mut(|data| data.remove::<(f64, f64)>(draft_id));
+    let committed = response.drag_stopped()
+        || response.changed() && (!response.lost_focus() || keyboard_commit);
+    (committed && value.is_finite() && value != current).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, PointerButton, RawInput, Shape};
+    use ndms_project::ProjectDocument;
+    use ndms_session::ClipKind;
+    use serde_json::json;
+
+    fn fixture() -> (ProjectSession, Context) {
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([
+            {"name":"First", "type":1, "midiClips":[
+                {"startBeat":0, "lengthBeats":4, "notes":[{"pitch":60,"start":1,"length":0.5,"velocity":0.8}]}
+            ]},
+            {"name":"Second", "type":1, "midiClips":[]}
+        ]);
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        (
+            ProjectSession::new(document.with_manifest(manifest).unwrap()),
+            ctx,
+        )
+    }
+
+    #[test]
+    fn clip_menu_uses_the_inspectors_one_based_beat_for_left_trim() {
+        use egui::accesskit::{Action, ActionData, ActionRequest};
+        let (mut session, ctx) = fixture();
+        ctx.enable_accesskit();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let track = &song.tracks[0];
+        let id = clip_id(&session, track, 0).unwrap();
+        let target = SelectedClip {
+            id,
+            clip: &track.clips[0],
+            song: &song,
+            session: &session,
+            track,
+            track_data: &session.document().manifest()["tracks"][0],
+            data: clip_document(&session, track, 0),
+        };
+        let frame = |events| {
+            let mut edits = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        Editor::default().midi_properties(ui, target, &mut edits);
+                    });
+                },
+            );
+            (output.platform_output.accesskit_update.unwrap(), edits)
+        };
+        let (tree, edits) = frame(vec![]);
+        assert!(edits.is_empty());
+        let start = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.numeric_value() == Some(1.0))
+            .expect("first beat on the trim control")
+            .0;
+        let (_, edits) = frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target: start,
+            action: Action::SetValue,
+            data: Some(ActionData::NumericValue(1.5)),
+        })]);
+        assert_eq!(
+            edits,
+            [Command::TrimMidiClipStart {
+                clip: id,
+                start_beat: 0.5
+            }]
+        );
+        session.apply(session.stamp(), &edits).unwrap();
+        let clip = &session.document().manifest()["tracks"][0]["midiClips"][0];
+        assert_eq!(clip["lengthBeats"], 3.5);
+        assert_eq!(clip["notes"][0]["start"], 0.5);
+    }
+
+    #[test]
+    fn numeric_draft_can_be_saved_without_accepting_the_typed_value() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut tick = 0;
+        let mut frame = |events| {
+            tick += 1;
+            let mut result = None;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 180.0))),
+                    time: Some(f64::from(tick) / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| result = numeric_edit(ui, "Gain", 1.0, 0.0..=8.0, 0.01));
+                    });
+                },
+            );
+            (output, result)
+        };
+        let (first, _) = frame(Vec::new());
+        let pointer = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text().starts_with('1') => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("gain control");
+        let click = |pressed| Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pointer), click(true)]);
+        frame(vec![click(false)]);
+        frame(Vec::new());
+        let (_, draft) = frame(vec![Event::Text("2.5".into())]);
+        assert_eq!(draft, None);
+        let focused = ctx
+            .memory(|memory| memory.focused())
+            .expect("numeric editor focus");
+        ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        assert_eq!(frame(Vec::new()).1, None);
+
+        frame(vec![Event::PointerMoved(pointer), click(true)]);
+        frame(vec![click(false)]);
+        frame(Vec::new());
+        assert_eq!(frame(vec![Event::Text("2.5".into())]).1, None);
+        assert_eq!(
+            frame(vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }])
+            .1,
+            Some(2.5)
+        );
+    }
+
+    #[test]
+    fn split_then_extend_keeps_source_bounds_and_the_join_audible() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("edit.nota");
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        let mut frames = vec![[0.0; 2]; 48_000];
+        frames[12_000] = [0.5, 0.0];
+        frames[27_500] = [0.25, 0.0];
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames,
+        }
+        .write_wav(&bundle.join("samples/source.wav"))
+        .unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0, "pan":-1, "audioClips":[
+           {"sample":"samples/source.wav", "startBeat":0, "lengthFrames":24_000, "active":true}
+        ]}]);
+        std::fs::write(
+            bundle.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SplitAudioClip {
+                    clip,
+                    split_frame: 12_000,
+                }],
+            )
+            .unwrap();
+        let right = session.clip_id(track, ClipKind::Audio, 1).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetAudioClipTrim {
+                    clip: right,
+                    source_offset_frames: 12_000.0,
+                    length_frames: 24_000,
+                }],
+            )
+            .unwrap();
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let rendered = renderer.render(36_000, 256).unwrap();
+        assert_eq!(rendered.frames[12_000], [0.5, 0.0]);
+        assert_eq!(rendered.frames[27_500], [0.25, 0.0]);
+        assert!(
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::SetAudioClipTrim {
+                        clip: right,
+                        source_offset_frames: 12_000.0,
+                        length_frames: 36_001,
+                    }]
+                )
+                .is_err()
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["audioClips"][1]["lengthFrames"],
+            12_000
+        );
+    }
+
+    #[test]
+    fn arrangement_move_retargets_selection_using_clip_identity() {
+        let (mut session, ctx) = fixture();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let from = song.tracks[0].id;
+        let to = song.tracks[1].id;
+        let clip = session.clip_id(from, ClipKind::Midi, 0).unwrap();
+        let mut arrangement = crate::arrangement::Arrangement::default();
+        let mut tick = 0;
+        let mut frame = |events| {
+            tick += 1;
+            let mut commands = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    time: Some(f64::from(tick) / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        commands = arrangement
+                            .show(ui, &session, &song, &assets, 0.0, false)
+                            .commands;
+                    });
+                },
+            );
+            (output, commands)
+        };
+        let (first, _) = frame(Vec::new());
+        let color = track_color(song.tracks[0].color);
+        let bar = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == color && rect.rect.width() > 40.0 => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("arrangement MIDI clip");
+        let anchor = bar.center();
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(
+            frame(vec![Event::PointerMoved(anchor), click(anchor, true)])
+                .1
+                .is_empty()
+        );
+        let moved = anchor + vec2(56.0, 72.0);
+        assert!(frame(vec![Event::PointerMoved(moved)]).1.is_empty());
+        let (_, edits) = frame(vec![click(moved, false)]);
+        assert_eq!(
+            edits,
+            vec![Command::MoveClip {
+                clip,
+                track: to,
+                start_beat: 2.0
+            }]
+        );
+        session.apply(session.stamp(), &edits).unwrap();
+        let changed = Song::read(&session, &assets);
+        arrangement.sync_selection(&session, &changed);
+        assert_eq!(
+            arrangement.selection,
+            Some(Selection {
+                track: to,
+                clip: Some(0)
+            })
+        );
+        session.undo(session.stamp()).unwrap();
+        arrangement.sync_selection(&session, &Song::read(&session, &assets));
+        assert_eq!(
+            arrangement.selection,
+            Some(Selection {
+                track: from,
+                clip: Some(0)
+            })
+        );
+    }
+
+    #[test]
+    fn note_drag_previews_without_committing_and_releases_one_undo_step() {
+        let (mut session, ctx) = fixture();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let track = song.tracks[0].id;
+        let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        let note = session.note_id(clip, 0).unwrap();
+        let mut editor = Editor::default();
+        let mut frame_number = 0;
+        let mut frame = |events| {
+            frame_number += 1;
+            let mut commands = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    time: Some(f64::from(frame_number) / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        commands = editor.show(
+                            ui,
+                            &session,
+                            &song,
+                            &assets,
+                            Some(Selection {
+                                track,
+                                clip: Some(0),
+                            }),
+                            0.0,
+                        );
+                    });
+                },
+            );
+            (output, commands)
+        };
+        let (first, _) = frame(Vec::new());
+        let tone = track_color(song.tracks[0].color).gamma_multiply(0.8);
+        let note_rect = first
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == tone => Some(rect.rect),
+                _ => None,
+            })
+            .expect("visible MIDI note");
+        let anchor = note_rect.center();
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(
+            frame(vec![Event::PointerMoved(anchor), click(anchor, true)])
+                .1
+                .is_empty()
+        );
+        let moved = anchor + vec2(note_rect.width(), -PITCH_ROW);
+        assert!(frame(vec![Event::PointerMoved(moved)]).1.is_empty());
+        let (_, edits) = frame(vec![click(moved, false)]);
+        assert_eq!(
+            edits,
+            vec![
+                Command::MoveNote { note, start: 1.5 },
+                Command::SetNotePitch { note, pitch: 61 }
+            ]
+        );
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][0]["pitch"],
+            60
+        );
+        session.apply(session.stamp(), &edits).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][0]["pitch"],
+            61
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][0]["start"],
+            1
+        );
+    }
+}

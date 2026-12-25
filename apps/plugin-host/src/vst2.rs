@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use crate::backend::PluginBackend;
+use libloading::Library;
+use ndms_plugins::{
+    AudioBlock, BLOCK_FRAMES, ParameterEvent, ParameterInfo, ParameterTiming, PluginDescriptor,
+    PluginError, PluginId, PluginInfo, PluginState,
+};
+use std::{
+    cell::{Cell, UnsafeCell},
+    ffi::c_void,
+    path::Path,
+    ptr::{self, NonNull, addr_of},
+    slice,
+};
+use vst::{
+    api::{
+        AEffect, DispatcherProc, GetParameterProc, HostCallbackProc, PluginFlags, ProcessLevel,
+        ProcessProc, SetParameterProc, TimeInfo, TimeInfoFlags, consts::VST_MAGIC,
+    },
+    host::OpCode as HostOp,
+    plugin::OpCode,
+};
+
+const MAX_PARAMETERS: i32 = 1024;
+const MAX_EVENTS: usize = 1024;
+const MAX_CHUNK: usize = 32 * 1024;
+const STATE_TAG: &[u8; 4] = b"NDP2";
+
+type Entry = unsafe extern "C" fn(HostCallbackProc) -> *mut AEffect;
+
+thread_local! {
+    static HOST: Cell<*const HostContext> = const { Cell::new(ptr::null()) };
+}
+
+struct HostContext {
+    id: i32,
+    sample_rate: u32,
+    level: Cell<i32>,
+    time: UnsafeCell<TimeInfo>,
+}
+
+impl HostContext {
+    fn new(id: Option<u32>, sample_rate: u32) -> Self {
+        Self {
+            id: id.unwrap_or(0) as i32,
+            sample_rate,
+            level: Cell::new(ProcessLevel::User as i32),
+            time: UnsafeCell::new(TimeInfo {
+                sample_rate: f64::from(sample_rate),
+                ..TimeInfo::default()
+            }),
+        }
+    }
+
+    fn invoke<T>(&self, call: impl FnOnce() -> T) -> T {
+        struct Restore(*const HostContext);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HOST.set(self.0);
+            }
+        }
+        let _restore = Restore(HOST.replace(ptr::from_ref(self)));
+        call()
+    }
+}
+
+extern "C" fn host_callback(
+    _effect: *mut AEffect,
+    opcode: i32,
+    _index: i32,
+    _value: isize,
+    _data: *mut c_void,
+    _option: f32,
+) -> isize {
+    if opcode == HostOp::Version as i32 {
+        return 2400;
+    }
+    HOST.with(|host| {
+        // Foreign callbacks on other threads cannot use the worker's control state.
+        let Some(host) = (unsafe { host.get().as_ref() }) else {
+            return 0;
+        };
+        match HostOp::try_from(opcode) {
+            Ok(HostOp::CurrentId) => host.id as isize,
+            Ok(HostOp::GetSampleRate) => host.sample_rate as isize,
+            Ok(HostOp::GetBlockSize) => BLOCK_FRAMES as isize,
+            Ok(HostOp::GetCurrentProcessLevel) => host.level.get() as isize,
+            Ok(HostOp::GetTime) => host.time.get() as isize,
+            _ => 0,
+        }
+    })
+}
+
+struct Effect {
+    effect: NonNull<AEffect>,
+    dispatch_fn: DispatcherProc,
+    host: Box<HostContext>,
+    _library: Library,
+    processing: bool,
+}
+
+impl Effect {
+    fn load(path: &Path, id: Option<u32>, sample_rate: u32) -> Result<Self, PluginError> {
+        if !path.is_absolute() || !path.is_file() {
+            return Err(PluginError::InvalidRequest(
+                "expected an explicit absolute path to a VST2 binary",
+            ));
+        }
+        let library = unsafe { Library::new(path) }
+            .map_err(|error| PluginError::Worker(format!("VST2 load failed: {error}")))?;
+        let entry = unsafe { library.get::<Entry>(b"VSTPluginMain\0") }
+            .map_err(|_| PluginError::Rejected("library has no VSTPluginMain".into()))?;
+        let host = Box::new(HostContext::new(id, sample_rate));
+        let effect = host
+            .invoke(|| NonNull::new(unsafe { entry(host_callback) }))
+            .ok_or_else(|| PluginError::Rejected("VST2 entry point returned null".into()))?;
+        let raw = effect.as_ptr();
+        // Inspect the header without constructing a Rust reference to foreign function fields.
+        let dispatch_fn = unsafe {
+            if addr_of!((*raw).magic).read() != VST_MAGIC
+                || addr_of!((*raw).dispatcher)
+                    .cast::<*const c_void>()
+                    .read()
+                    .is_null()
+            {
+                return Err(PluginError::Rejected("invalid VST2 effect header".into()));
+            }
+            addr_of!((*raw).dispatcher).read()
+        };
+        let plugin = Self {
+            effect,
+            dispatch_fn,
+            host,
+            _library: library,
+            processing: false,
+        };
+        if plugin.dispatch(OpCode::GetApiVersion, 0, 0, ptr::null_mut(), 0.0) < 2400 {
+            return Err(PluginError::Rejected(
+                "VST2.4-compatible plugin required".into(),
+            ));
+        }
+        plugin.dispatch(OpCode::Initialize, 0, 0, ptr::null_mut(), 0.0);
+        Ok(plugin)
+    }
+
+    fn dispatch(
+        &self,
+        op: OpCode,
+        index: i32,
+        value: isize,
+        data: *mut c_void,
+        number: f32,
+    ) -> isize {
+        self.host.invoke(|| {
+            (self.dispatch_fn)(self.effect.as_ptr(), op as i32, index, value, data, number)
+        })
+    }
+
+    fn string(&self, op: OpCode, index: i32) -> String {
+        let mut bytes = [0u8; 256];
+        self.dispatch(op, index, 0, bytes.as_mut_ptr().cast(), 0.0);
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+    }
+
+    fn descriptor(&self) -> Result<PluginDescriptor, PluginError> {
+        let raw = self.effect.as_ptr();
+        let id = unsafe { addr_of!((*raw).uniqueId).read() } as u32;
+        if id == 0 {
+            return Err(PluginError::Rejected(
+                "VST2 plugin supplied no native ID".into(),
+            ));
+        }
+        let name = self.string(OpCode::GetProductName, 0);
+        Ok(PluginDescriptor {
+            id: PluginId::Vst2(id),
+            name: if name.is_empty() {
+                format!("VST2 {id:08x}")
+            } else {
+                name
+            },
+            version: unsafe { addr_of!((*raw).version).read() } as u32,
+        })
+    }
+
+    fn start(&mut self) {
+        self.dispatch(OpCode::StateChanged, 0, 1, ptr::null_mut(), 0.0);
+        self.dispatch(OpCode::StartProcess, 0, 0, ptr::null_mut(), 0.0);
+        self.processing = true;
+    }
+
+    fn stop(&mut self) {
+        if self.processing {
+            self.dispatch(OpCode::StopProcess, 0, 0, ptr::null_mut(), 0.0);
+            self.dispatch(OpCode::StateChanged, 0, 0, ptr::null_mut(), 0.0);
+            self.processing = false;
+        }
+    }
+}
+
+impl Drop for Effect {
+    fn drop(&mut self) {
+        self.stop();
+        self.dispatch(OpCode::Shutdown, 0, 0, ptr::null_mut(), 0.0);
+    }
+}
+
+pub fn scan(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
+    Ok(vec![Effect::load(path, None, 48_000)?.descriptor()?])
+}
+
+pub struct Vst2Unit {
+    plugin: Effect,
+    process_fn: ProcessProc,
+    set_parameter_fn: Option<SetParameterProc>,
+    parameter_fn: Option<GetParameterProc>,
+    inputs: usize,
+    outputs: usize,
+    chunks: bool,
+    offline: bool,
+    position: u64,
+    info: PluginInfo,
+}
+
+impl Vst2Unit {
+    pub fn open(path: &Path, id: PluginId, sample_rate: u32) -> Result<Self, PluginError> {
+        let PluginId::Vst2(expected) = id else {
+            return Err(PluginError::UnsupportedId(id.to_string()));
+        };
+        if !(8_000..=192_000).contains(&sample_rate) {
+            return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
+        }
+        let mut plugin = Effect::load(path, Some(expected), sample_rate)?;
+        let descriptor = plugin.descriptor()?;
+        if descriptor.id != id {
+            return Err(PluginError::Rejected(
+                "VST2 path does not match selected native ID".into(),
+            ));
+        }
+        let raw = plugin.effect.as_ptr();
+        let (inputs, outputs, count, flags, latency) = unsafe {
+            (
+                addr_of!((*raw).numInputs).read(),
+                addr_of!((*raw).numOutputs).read(),
+                addr_of!((*raw).numParams).read(),
+                PluginFlags::from_bits_truncate(addr_of!((*raw).flags).read()),
+                addr_of!((*raw).initialDelay).read(),
+            )
+        };
+        if !(0..=2).contains(&inputs)
+            || !(1..=2).contains(&outputs)
+            || !(0..=MAX_PARAMETERS).contains(&count)
+            || latency < 0
+            || !flags.contains(PluginFlags::CAN_REPLACING)
+        {
+            return Err(PluginError::Rejected(
+                "unsupported VST2 audio or parameter layout".into(),
+            ));
+        }
+        let (process_fn, set_parameter_fn, parameter_fn) = unsafe {
+            let process = addr_of!((*raw).processReplacing);
+            let set = addr_of!((*raw).setParameter);
+            let get = addr_of!((*raw).getParameter);
+            if process.cast::<*const c_void>().read().is_null()
+                || (count != 0
+                    && (set.cast::<*const c_void>().read().is_null()
+                        || get.cast::<*const c_void>().read().is_null()))
+            {
+                return Err(PluginError::Rejected(
+                    "required VST2 entry point missing".into(),
+                ));
+            }
+            (
+                process.read(),
+                (count != 0).then(|| set.read()),
+                (count != 0).then(|| get.read()),
+            )
+        };
+
+        plugin.dispatch(
+            OpCode::SetSampleRate,
+            0,
+            0,
+            ptr::null_mut(),
+            sample_rate as f32,
+        );
+        plugin.dispatch(
+            OpCode::SetBlockSize,
+            0,
+            BLOCK_FRAMES as isize,
+            ptr::null_mut(),
+            0.0,
+        );
+        plugin.start();
+        let mut parameters = Vec::with_capacity(count as usize);
+        if let Some(get) = parameter_fn {
+            for index in 0..count {
+                let default = plugin.host.invoke(|| get(raw, index));
+                if !(0.0..=1.0).contains(&default) {
+                    return Err(PluginError::Protocol("invalid VST2 parameter value"));
+                }
+                let name = plugin.string(OpCode::GetParameterName, index);
+                parameters.push(ParameterInfo {
+                    id: index as u32,
+                    name: if name.is_empty() {
+                        format!("Parameter {}", index + 1)
+                    } else {
+                        name
+                    },
+                    min: 0.0,
+                    max: 1.0,
+                    default,
+                });
+            }
+        }
+        let latency = unsafe { addr_of!((*raw).initialDelay).read() };
+        let latency_frames =
+            u32::try_from(latency).map_err(|_| PluginError::Protocol("invalid VST2 latency"))?;
+
+        Ok(Self {
+            plugin,
+            process_fn,
+            set_parameter_fn,
+            parameter_fn,
+            inputs: inputs as usize,
+            outputs: outputs as usize,
+            chunks: flags.contains(PluginFlags::PROGRAM_CHUNKS),
+            offline: false,
+            position: 0,
+            info: PluginInfo {
+                descriptor,
+                sample_rate,
+                latency_frames,
+                parameter_timing: ParameterTiming::BlockStart,
+                parameters,
+            },
+        })
+    }
+
+    fn validate_parameter(&self, id: u32, value: f32) -> Result<(), PluginError> {
+        if (id as usize) >= self.info.parameters.len() || !(0.0..=1.0).contains(&value) {
+            return Err(PluginError::InvalidRequest(
+                "invalid VST2 parameter or value",
+            ));
+        }
+        Ok(())
+    }
+
+    fn native_chunk(&self) -> Result<Vec<u8>, PluginError> {
+        let mut data = ptr::null::<u8>();
+        let length =
+            self.plugin
+                .dispatch(OpCode::GetData, 0, 0, ptr::addr_of_mut!(data).cast(), 0.0);
+        if !(1..=(MAX_CHUNK - STATE_TAG.len() - 1) as isize).contains(&length) || data.is_null() {
+            return Err(PluginError::InvalidState);
+        }
+        Ok(unsafe { slice::from_raw_parts(data, length as usize) }.to_vec())
+    }
+}
+
+impl PluginBackend for Vst2Unit {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    fn process(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+    ) -> Result<AudioBlock, PluginError> {
+        if events.len() > MAX_EVENTS
+            || events.iter().any(|event| event.frame_offset != 0)
+            || input.iter().flatten().any(|value| !value.is_finite())
+        {
+            return Err(PluginError::InvalidRequest(
+                "VST2 automation is limited to block boundaries",
+            ));
+        }
+        if self.position >= (1 << 53) - BLOCK_FRAMES as u64 {
+            return Err(PluginError::InvalidRequest(
+                "render exceeds VST2 timeline precision",
+            ));
+        }
+        for event in events {
+            self.validate_parameter(event.id, event.value)?;
+        }
+        for event in events {
+            self.set_parameter(event.id, event.value)?;
+        }
+        let raw = self.plugin.effect.as_ptr();
+        if unsafe {
+            addr_of!((*raw).numInputs).read() != self.inputs as i32
+                || addr_of!((*raw).numOutputs).read() != self.outputs as i32
+        } {
+            return Err(PluginError::Rejected(
+                "VST2 changed its channel layout".into(),
+            ));
+        }
+        let mut planar = [[0.0; BLOCK_FRAMES]; 2];
+        for (index, &[left, right]) in input.iter().enumerate() {
+            planar[0][index] = if self.inputs == 1 {
+                0.5 * left + 0.5 * right
+            } else {
+                left
+            };
+            planar[1][index] = right;
+        }
+        let mut output = [[0.0; BLOCK_FRAMES]; 2];
+        let inputs = planar.each_ref().map(|channel| channel.as_ptr());
+        let mut outputs = output.each_mut().map(|channel| channel.as_mut_ptr());
+        let host = &self.plugin.host;
+        unsafe {
+            (*host.time.get()).sample_pos = self.position as f64;
+            (*host.time.get()).flags = TimeInfoFlags::TRANSPORT_PLAYING.bits();
+        }
+        host.level.set(if self.offline {
+            ProcessLevel::Offline as i32
+        } else {
+            ProcessLevel::Realtime as i32
+        });
+        host.invoke(|| {
+            (self.process_fn)(
+                raw,
+                inputs.as_ptr(),
+                outputs.as_mut_ptr(),
+                BLOCK_FRAMES as i32,
+            )
+        });
+        host.level.set(ProcessLevel::User as i32);
+        if output.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(PluginError::Protocol("non-finite VST2 output"));
+        }
+        self.position += BLOCK_FRAMES as u64;
+        Ok(std::array::from_fn(|index| {
+            [
+                output[0][index],
+                output[usize::from(self.outputs == 2)][index],
+            ]
+        }))
+    }
+
+    fn parameter(&mut self, id: u32) -> Result<f32, PluginError> {
+        self.validate_parameter(id, 0.0)?;
+        let get = self
+            .parameter_fn
+            .ok_or(PluginError::Protocol("VST2 parameter getter missing"))?;
+        let value = self
+            .plugin
+            .host
+            .invoke(|| get(self.plugin.effect.as_ptr(), id as i32));
+        if !(0.0..=1.0).contains(&value) {
+            return Err(PluginError::Protocol("invalid VST2 parameter value"));
+        }
+        Ok(value)
+    }
+
+    fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError> {
+        self.validate_parameter(id, value)?;
+        let set = self
+            .set_parameter_fn
+            .ok_or(PluginError::Protocol("VST2 parameter setter missing"))?;
+        self.plugin
+            .host
+            .invoke(|| set(self.plugin.effect.as_ptr(), id as i32, value));
+        Ok(())
+    }
+
+    fn state(&mut self) -> Result<PluginState, PluginError> {
+        let mut bytes = STATE_TAG.to_vec();
+        bytes.push(u8::from(self.chunks));
+        if self.chunks {
+            bytes.extend(self.native_chunk()?);
+        } else {
+            for id in 0..self.info.parameters.len() as u32 {
+                bytes.extend(self.parameter(id)?.to_le_bytes());
+            }
+        }
+        PluginState::from_bytes(self.info.descriptor.id, bytes)
+    }
+
+    fn restore(&mut self, state: &PluginState) -> Result<(), PluginError> {
+        state.validate_for(self.info.descriptor.id)?;
+        let bytes = state
+            .as_bytes()
+            .strip_prefix(STATE_TAG)
+            .and_then(|bytes| bytes.strip_prefix(&[u8::from(self.chunks)]))
+            .ok_or(PluginError::InvalidState)?;
+        if self.chunks {
+            if bytes.is_empty() {
+                return Err(PluginError::InvalidState);
+            }
+            let mut chunk = bytes.to_vec();
+            let accepted = self.plugin.dispatch(
+                OpCode::SetData,
+                0,
+                chunk.len() as isize,
+                chunk.as_mut_ptr().cast(),
+                0.0,
+            );
+            if accepted < 0 || (accepted == 0 && self.native_chunk()? != bytes) {
+                return Err(PluginError::InvalidState);
+            }
+        } else {
+            if bytes.len() != self.info.parameters.len() * size_of::<f32>() {
+                return Err(PluginError::InvalidState);
+            }
+            let values = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes);
+            if values.clone().any(|value| !(0.0..=1.0).contains(&value)) {
+                return Err(PluginError::InvalidState);
+            }
+            for (id, value) in values.enumerate() {
+                self.set_parameter(id as u32, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), PluginError> {
+        self.plugin.stop();
+        self.position = 0;
+        self.plugin.start();
+        Ok(())
+    }
+
+    fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {
+        self.offline = offline;
+        Ok(())
+    }
+
+    fn close(self: Box<Self>) -> Result<(), PluginError> {
+        drop(self);
+        Ok(())
+    }
+}

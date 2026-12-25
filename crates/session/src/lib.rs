@@ -6,7 +6,9 @@ mod command;
 mod curves;
 mod device;
 mod edit;
+mod hosted;
 mod identity;
+mod rack_edit;
 mod recording;
 mod routing;
 
@@ -61,6 +63,10 @@ pub enum SessionError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
+    Rack(#[from] ndms_racks::RackError),
+    #[error(transparent)]
+    Plugin(#[from] ndms_plugins::PluginError),
+    #[error(transparent)]
     MidiEffect(#[from] ndms_midi_effects::MidiEffectError),
     #[error(transparent)]
     Instrument(#[from] ndms_instruments::InstrumentError),
@@ -95,6 +101,10 @@ pub struct EditPreview {
 }
 
 impl EditPreview {
+    pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
+        rack_edit::read(self.document(), &self.snapshot.ids, rack)
+    }
+
     pub fn document(&self) -> &ProjectDocument {
         &self.snapshot.document
     }
@@ -146,6 +156,22 @@ impl ProjectSession {
     pub fn device_id(&self, track: TrackId, kind: DeviceKind, index: usize) -> Option<DeviceId> {
         let track = self.track_index(track)?;
         self.current.ids.0[track].devices(kind).get(index).copied()
+    }
+
+    pub fn rack_state(&self, rack: DeviceId) -> Result<ndms_racks::RackState, SessionError> {
+        rack_edit::read(self.document(), &self.current.ids, rack)
+    }
+
+    pub fn plugin_id(
+        &self,
+        device: DeviceId,
+    ) -> Result<Option<ndms_plugins::PluginId>, SessionError> {
+        let pos = self
+            .current
+            .ids
+            .device_position(device)
+            .ok_or(SessionError::UnknownDevice(device))?;
+        hosted::id(device::node(self.document().manifest(), pos))
     }
 
     pub fn note_id(&self, clip: ClipId, index: usize) -> Option<NoteId> {
@@ -355,6 +381,22 @@ impl ProjectSession {
                 let position = device::position(candidate, device)?;
                 device::set_native_state(candidate, position, bytes)
             },
+            false,
+        )?;
+        self.commit_preview(preview)
+    }
+
+    /// Stage opaque state from an explicitly approved stock plug-in host.
+    pub fn set_plugin_state(
+        &mut self,
+        expected: Stamp,
+        device: DeviceId,
+        bytes: &[u8],
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        let preview = self.build_preview(
+            expected,
+            |candidate| hosted::set_state(candidate, device, None, bytes),
             false,
         )?;
         self.commit_preview(preview)

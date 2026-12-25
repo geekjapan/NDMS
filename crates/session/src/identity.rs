@@ -14,7 +14,9 @@ pub(crate) fn next_id() -> u64 {
 
 macro_rules! identity {
     ($type:ident) => {
-        #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+        #[derive(
+            Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+        )]
         #[serde(transparent)]
         pub struct $type(u64);
 
@@ -107,7 +109,8 @@ impl Identities {
     pub fn note_position(&self, id: NoteId) -> Option<(ClipPosition, usize)> {
         for (track, identity) in self.0.iter().enumerate() {
             for (index, clip) in identity.midi.iter().enumerate() {
-                if let Some(note) = clip.notes.iter().position(|note| *note == id) {
+                // Notes are inserted only at the end and their IDs increase on creation.
+                if let Ok(note) = clip.notes.binary_search(&id) {
                     return Some((
                         ClipPosition {
                             track,

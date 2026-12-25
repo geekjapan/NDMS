@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Listener names, filters and stop modes adapted from Nota DAW Team and contributors (2026).
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use ndms_project::ProjectDocument;
+use ndms_session::{EditPreview, ProjectSession, Stamp};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::wire::RunMode;
+use crate::{
+    BundleScript, Cancellation, Fingerprint, RunResult, ScriptError, ScriptHost, ScriptRun,
+    StagedRun, ToolDeclaration,
+};
+
+pub(crate) const MAX_LISTENERS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopMode {
+    #[default]
+    Restore,
+    Keep,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerSpec {
+    pub event: String,
+    pub filter: Map<String, Value>,
+    pub on_stop: StopMode,
+}
+
+impl ListenerSpec {
+    pub fn matches(&self, name: &str, payload: &Map<String, Value>) -> bool {
+        self.event == name
+            && self.filter.iter().all(|(key, expected)| {
+                let key = if key == "section" { "name" } else { key };
+                payload
+                    .get(key)
+                    .is_some_and(|actual| match (expected.as_f64(), actual.as_f64()) {
+                        (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+                        _ => expected == actual,
+                    })
+            })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        let fields = event_fields(&self.event).ok_or("unknown listener event")?;
+        if self.filter.len() > fields.len()
+            || self.filter.iter().any(|(key, value)| {
+                let key = if key == "section" { "name" } else { key };
+                !fields.contains(&key)
+                    || match value {
+                        Value::String(value) => value.len() > 256,
+                        Value::Number(value) => value.as_f64().is_none_or(|x| !x.is_finite()),
+                        Value::Bool(_) | Value::Null => false,
+                        _ => true,
+                    }
+            })
+        {
+            return Err("invalid listener filter");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn supported_event(name: &str) -> bool {
+    event_fields(name).is_some()
+}
+
+pub(crate) fn event_fields(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "transportStart" | "transportStop" => &["beat"],
+        "bar" | "beat" => &["bar", "beat"],
+        "section" => &["name", "index", "entering"],
+        "tempo" => &["bpm"],
+        "macro" => &["track", "param", "value"],
+        "param" => &["track", "device", "param", "value"],
+        "midiNote" => &["pitch", "velocity", "channel", "on", "track"],
+        "midiCc" => &["cc", "value", "channel", "track"],
+        "selection" => &["tracks", "clips"],
+        "clipLaunch" => &["track", "scene"],
+        "sceneLaunch" => &["scene"],
+        _ => return None,
+    })
+}
+
+#[derive(Debug)]
+pub struct ScriptInspection {
+    pub stamp: Stamp,
+    pub fingerprint: Fingerprint,
+    pub tool: Option<ToolDeclaration>,
+    pub listeners: Vec<ListenerSpec>,
+    pub(crate) approval: Arc<crate::Approval>,
+}
+
+/// One explicitly started listener. Its Restore edits are a disposable session preview.
+pub struct ListenerSession {
+    pub(crate) review: BundleScript,
+    pub(crate) generation: u64,
+    pub(crate) cancel: Cancellation,
+    pub(crate) preview: Option<EditPreview>,
+    pub(crate) listeners: Vec<ListenerSpec>,
+    pub(crate) approval: Arc<crate::Approval>,
+    pub(crate) in_flight: Arc<AtomicBool>,
+}
+
+pub(crate) struct EventPermit(Arc<AtomicBool>);
+
+impl Drop for EventPermit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl ListenerSession {
+    pub fn cancellation(&self) -> &Cancellation {
+        &self.cancel
+    }
+
+    /// The caller renders this overlay until the next event, edit or stop.
+    pub fn preview<'a>(&'a self, session: &ProjectSession) -> Option<&'a ProjectDocument> {
+        self.preview
+            .as_ref()
+            .filter(|preview| {
+                preview.stamp() == session.stamp()
+                    && !self.cancel.is_cancelled()
+                    && !self.approval.revoked()
+            })
+            .map(EditPreview::document)
+    }
+
+    pub fn prepare_event(
+        &self,
+        host: &ScriptHost,
+        session: &ProjectSession,
+        event: &str,
+        payload: Value,
+    ) -> Result<Option<ScriptRun>, ScriptError> {
+        if self.approval.revoked() {
+            return Err(ScriptError::Revoked(self.review.fingerprint()));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ScriptError::Cancelled);
+        }
+        if self.generation != session.stamp().generation {
+            return Err(ScriptError::Input(
+                "listener belongs to another project session",
+            ));
+        }
+        let fields = event_fields(event).ok_or(ScriptError::Input("unknown listener event"))?;
+        let payload = payload
+            .as_object()
+            .ok_or(ScriptError::Input("expected a listener payload object"))?;
+        if payload.keys().any(|key| !fields.contains(&key.as_str())) {
+            return Err(ScriptError::Input("unknown listener event field"));
+        }
+        if !self
+            .listeners
+            .iter()
+            .any(|listener| listener.matches(event, payload))
+        {
+            return Ok(None);
+        }
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        let permit = EventPermit(self.in_flight.clone());
+        let mut run = host.prepare_reviewed(
+            session,
+            &self.review,
+            Value::Object(payload.clone()),
+            RunMode::Event {
+                event: event.into(),
+            },
+        )?;
+        if !Arc::ptr_eq(&self.approval, &run.approval) {
+            return Err(ScriptError::Revoked(self.review.fingerprint()));
+        }
+        run.event_permit = Some(permit);
+        Ok(Some(run))
+    }
+
+    pub fn apply_event(
+        &mut self,
+        host: &ScriptHost,
+        session: &mut ProjectSession,
+        staged: StagedRun,
+    ) -> Result<RunResult, ScriptError> {
+        if !staged
+            .event_permit
+            .as_ref()
+            .is_some_and(|permit| Arc::ptr_eq(&permit.0, &self.in_flight))
+            || !matches!(staged.mode, RunMode::Event { .. })
+            || staged.fingerprint != self.review.fingerprint()
+            || staged.stamp.generation != self.generation
+        {
+            return Err(ScriptError::Input("result belongs to another listener"));
+        }
+        self.review.verify(session.document())?;
+        host.verify_staged(&staged, &self.cancel)?;
+        match staged.stop_mode {
+            Some(StopMode::Restore) => {
+                let preview = session.preview(staged.stamp, &staged.commands)?;
+                host.verify_staged(&staged, &self.cancel)?;
+                self.preview = Some(preview);
+                Ok(staged.into_result(session.stamp()))
+            }
+            Some(StopMode::Keep) => {
+                let result = host.commit_run(session, staged, &self.cancel)?;
+                self.preview = None;
+                Ok(result)
+            }
+            None if staged.commands.is_empty() => Ok(staged.into_result(session.stamp())),
+            None => Err(ScriptError::Input("event edits have no stop mode")),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.cancel.cancel();
+        self.preview = None;
+    }
+}
+
+impl Drop for ListenerSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

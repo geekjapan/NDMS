@@ -6,6 +6,8 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
+ndms-racks = { path = "../racks" }
+ndms-plugins = { path = "../plugins" }
 ndms-effects = { path = "../effects" }
 ndms-instruments = { path = "../instruments" }
 ndms-midi-effects = { path = "../midi-effects" }

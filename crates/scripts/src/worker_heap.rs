@@ -6,18 +6,24 @@ use std::rc::Rc;
 
 use rquickjs::allocator::{Allocator, RustAllocator};
 
-const HEAP_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Default)]
 pub(super) struct LimitedHeap {
     allocated: usize,
+    limit: usize,
     pub exceeded: Rc<Cell<bool>>,
 }
 
 impl LimitedHeap {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            allocated: 0,
+            limit,
+            exceeded: Rc::default(),
+        }
+    }
+
     fn admit(&self, old_size: usize, size: usize) -> bool {
         let rounded_size = size.saturating_add(7) & !7;
-        let fits = rounded_size <= HEAP_BYTES - (self.allocated - old_size);
+        let fits = rounded_size <= self.limit - (self.allocated - old_size);
         if !fits {
             self.exceeded.set(true);
         }

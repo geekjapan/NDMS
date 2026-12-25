@@ -4,7 +4,8 @@ use std::fs;
 
 use ndms_project::ProjectDocument;
 use ndms_racks::links::{
-    LinkOwner, duplicate_chain, nested_cc_routes, nested_sidechains, remap_chains, validate,
+    LinkOwner, duplicate_chain, duplicate_child, nested_cc_routes, nested_sidechains, remap_chains,
+    remap_children, validate,
 };
 use ndms_racks::{Chain, Child, Payload, RackError, RackKind, RackState};
 use serde_json::{Value, json};
@@ -111,6 +112,7 @@ fn editable_manifest() -> Value {
                     {"host":-1,"chain":1,"index":0,"destDevice":-1,"destChain":0,"destSlot":0,"param":2}
                 ],
                 "midiEffects":[{"kind":0,"ccDestDevice":-1,"ccDestChain":1,"ccDestSlot":0,"ccDestParam":2}],
+                "automation":[{"target":2,"deviceIndex":-1,"chain":1,"slot":0,"paramIndex":3}],
                 "cvLinks":[{"sourceKind":1,"sourceDevice":-1,"sourceChain":0,"sourceSlot":0,"sourceParam":1,
                     "targetKind":1,"device":-1,"targetChain":1,"targetSlot":-1,"param":5}]},
             {"type":1,"instrument":{"kind":0},
@@ -150,6 +152,7 @@ fn duplicate_copies_keys_and_arp_routes_and_preserves_existing_cv_identity() {
     assert_eq!(owner["cvLinks"].as_array().unwrap().len(), 1);
     assert_eq!(owner["cvLinks"][0]["targetChain"], 2);
     assert_eq!(owner["midiEffects"][0]["ccDestChain"], 2);
+    assert_eq!(owner["automation"][0]["chain"], 2);
     assert_eq!(manifest["tracks"][1]["devices"][0]["sidechainPart"], 2);
     assert_eq!(manifest["tracks"][1]["nestedSidechains"][0]["part"], 2);
     assert_eq!(manifest["master"]["nestedSidechains"][0]["part"], 2);
@@ -174,6 +177,7 @@ fn remap_is_reversible_and_deleting_a_chain_disconnects_incoming_links() {
     assert_eq!(rack_bus["nestedCcRoutes"].as_array().unwrap().len(), 1);
     assert_eq!(rack_bus["midiEffects"][0]["ccDestDevice"], -1);
     assert!(rack_bus["midiEffects"][0]["ccDestChain"].is_null());
+    assert_eq!(rack_bus["automation"], json!([]));
     let external = &manifest["tracks"][1];
     assert_eq!(external["devices"][0]["sidechainSource"], -1);
     assert_eq!(external["devices"][0]["sidechainPart"], -1);
@@ -222,5 +226,91 @@ fn validates_midi_host_parameter_bounds_and_atomic_failure() {
     let before = manifest.clone();
     assert!(remap_chains(&mut manifest, LinkOwner::Track(0), -1, &[Some(1), Some(0)]).is_err());
     assert!(duplicate_chain(&mut manifest, LinkOwner::Track(0), -1, 0, 2).is_err());
+    assert_eq!(manifest, before);
+}
+
+#[test]
+fn audio_child_copy_moves_incoming_links_and_clones_only_its_sidechain() {
+    let mut manifest = json!({
+        "tracks": [
+            {"type":1,"instrument":{"kind":3},
+                "nestedSidechains":[{"host":-1,"chain":0,"slot":1,"source":1,"tag":["opaque"]}],
+                "nestedCcRoutes":[{"host":-1,"chain":0,"index":0,"destDevice":-1,"destChain":0,"destSlot":1,"param":2}],
+                "midiEffects":[{"kind":0,"ccDestDevice":-1,"ccDestChain":0,"ccDestParam":2}],
+                "automation":[
+                    {"target":2,"deviceIndex":-1,"chain":0,"slot":1,"paramIndex":3,"tag":"lane"},
+                    {"target":2,"deviceIndex":0,"paramIndex":2}
+                ],
+                "cvLinks":[{"sourceKind":1,"sourceDevice":-1,"sourceChain":0,"sourceSlot":1,"sourceParam":1,
+                    "device":-1,"targetChain":0,"targetSlot":0,"param":5}]},
+            {"type":1,"modulators":[{"id":8}],
+                "cvLinks":[{"source":8,"targetTrack":0,"device":-1,"targetChain":0,"targetSlot":0,"param":3}]}
+        ]
+    });
+    let owner = LinkOwner::Track(0);
+    duplicate_child(&mut manifest, owner, -1, 0, false, 1, 0, 2).unwrap();
+    let track = &manifest["tracks"][0];
+    assert_eq!(track["nestedSidechains"][0]["slot"], 2);
+    assert_eq!(track["nestedSidechains"][1]["slot"], 0);
+    assert_eq!(track["nestedSidechains"][1]["tag"], json!(["opaque"]));
+    assert_eq!(track["nestedCcRoutes"].as_array().unwrap().len(), 1);
+    assert_eq!(track["nestedCcRoutes"][0]["destSlot"], 2);
+    assert_eq!(track["midiEffects"][0]["ccDestSlot"], 1);
+    assert_eq!(track["cvLinks"][0]["sourceSlot"], 2);
+    assert_eq!(track["automation"][0]["slot"], 2);
+    assert_eq!(track["automation"][0]["tag"], "lane");
+    assert_eq!(track["automation"].as_array().unwrap().len(), 2);
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["targetSlot"], 1);
+
+    remap_children(&mut manifest, owner, -1, 0, false, &[None, Some(0), None]).unwrap();
+    let track = &manifest["tracks"][0];
+    assert_eq!(track["nestedCcRoutes"], json!([]));
+    assert_eq!(track["nestedSidechains"], json!([]));
+    assert_eq!(track["cvLinks"], json!([]));
+    assert_eq!(track["midiEffects"][0]["ccDestSlot"], 0);
+    assert_eq!(
+        track["automation"],
+        json!([{"target":2,"deviceIndex":0,"paramIndex":2}])
+    );
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["targetSlot"], 0);
+}
+
+#[test]
+fn midi_child_edits_keep_encoded_slots_and_copy_the_arp_target() {
+    let mut manifest = json!({
+        "tracks": [
+            {"type":1,"midiEffects":[{"kind":6}],
+                "devices":[{"builtinKind":1}],
+                "nestedCcRoutes":[{"host":-1000,"chain":0,"index":0,"destDevice":0,"param":2,"depth":0.5}],
+                "automation":[{"target":4,"deviceIndex":-1000,"chain":0,"slot":-1001,"paramIndex":3}]},
+            {"type":1,"modulators":[{"id":8}],
+                "cvLinks":[{"source":8,"targetTrack":0,"targetKind":2,"device":-1000,"targetChain":0,"targetSlot":-1000,"param":3}]}
+        ]
+    });
+    let owner = LinkOwner::Track(0);
+    remap_children(&mut manifest, owner, -1000, 0, true, &[Some(1), Some(0)]).unwrap();
+    assert_eq!(manifest["tracks"][0]["nestedCcRoutes"][0]["index"], 1);
+    assert_eq!(manifest["tracks"][0]["automation"][0]["slot"], -1000);
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["targetSlot"], -1001);
+    duplicate_child(&mut manifest, owner, -1000, 0, true, 1, 1, 2).unwrap();
+    let track = &manifest["tracks"][0];
+    assert_eq!(track["nestedCcRoutes"][0]["index"], 2);
+    assert_eq!(track["nestedCcRoutes"][1]["index"], 1);
+    assert_eq!(track["nestedCcRoutes"][1]["destDevice"], 0);
+    assert_eq!(track["nestedCcRoutes"][1]["depth"], 0.5);
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["targetSlot"], -1002);
+    let before = manifest.clone();
+    assert!(
+        remap_children(
+            &mut manifest,
+            owner,
+            -1000,
+            0,
+            true,
+            &[Some(1), Some(1), Some(2)]
+        )
+        .is_err()
+    );
+    assert!(duplicate_child(&mut manifest, owner, -1000, 0, false, 1, 1, 2).is_err());
     assert_eq!(manifest, before);
 }

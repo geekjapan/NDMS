@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-analysis"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[features]
+onnx = ["dep:ort", "dep:tempfile"]
+
+[dependencies]
+ndms-media = { path = "../media" }
+sha2 = "0.10"
+thiserror = "2"
+tempfile = { version = "3", optional = true }
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
