@@ -8,4 +8,6 @@ license = "AGPL-3.0-only"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"

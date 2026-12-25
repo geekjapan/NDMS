@@ -537,3 +537,182 @@ fn track_reorder_with_positional_sidecar_and_opaque_absolute_reference_fail_safe
     );
     assert!(!target.exists());
 }
+
+#[test]
+fn staged_plugin_states_round_trip_through_known_and_opaque_references() {
+    let root = tempdir().unwrap();
+    let source_path = root.path().join("source.nota");
+    let source = project(
+        &source_path,
+        json!({
+            "tracks": [{"type": 1, "instrument": {"kind": -1, "pluginId": "fixture.missing"}}]
+        }),
+    );
+    let original = fs::read(source_path.join("project.json")).unwrap();
+    let state = b"opaque plug-in state\0\xff";
+    let (document, reference) = source.with_plugin_state(state).unwrap();
+    let (document, orphan) = document.with_plugin_state(b"unused undo state").unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][0]["instrument"]["state"] = json!(reference);
+    manifest["extensionData"] = json!({"payloads": [reference]});
+    let document = document.with_manifest(manifest).unwrap();
+
+    let saved = save_as(&document, &root.path().join("copy.nota")).unwrap();
+    assert_eq!(
+        saved.manifest()["tracks"][0]["instrument"]["state"],
+        reference
+    );
+    assert_eq!(saved.manifest()["extensionData"]["payloads"][0], reference);
+    assert_eq!(
+        fs::read(saved.resolve_bundle_file(&reference).unwrap()).unwrap(),
+        state
+    );
+    assert!(!saved.root().join(orphan).exists());
+    assert!(!source_path.join("plugin-states").exists());
+    assert_eq!(
+        fs::read(source_path.join("project.json")).unwrap(),
+        original
+    );
+
+    let reopened = ProjectDocument::open(saved.root()).unwrap();
+    assert!(reopened.staged_plugin_state(&reference).is_none());
+    let again = save_as(&reopened, &root.path().join("again.nota")).unwrap();
+    assert_eq!(again.manifest(), reopened.manifest());
+    assert_eq!(
+        fs::read(again.resolve_bundle_file(&reference).unwrap()).unwrap(),
+        state
+    );
+}
+
+#[test]
+fn a_blob_referenced_only_by_future_metadata_is_saved() {
+    let root = tempdir().unwrap();
+    let state = b"opaque future device state";
+    let (document, reference) = ProjectDocument::new().with_plugin_state(state).unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["extensionData"] = json!({"futureDevice": {"payload": reference}});
+    let document = document.with_manifest(manifest).unwrap();
+    let saved = save_as(&document, &root.path().join("copy.nota")).unwrap();
+    assert_eq!(
+        saved.manifest()["extensionData"]["futureDevice"]["payload"],
+        reference
+    );
+    assert_eq!(
+        fs::read(saved.resolve_bundle_file(&reference).unwrap()).unwrap(),
+        state
+    );
+}
+
+#[test]
+fn a_staged_blob_cannot_overwrite_a_collision_in_the_source_payload() {
+    let root = tempdir().unwrap();
+    let source_path = root.path().join("source.nota");
+    let source = project(&source_path, json!({}));
+    let (document, reference) = source.with_plugin_state(b"intended bytes").unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["devices"] =
+        json!([{"builtinKind": -1,"pluginId":"fixture.missing","state":reference}]);
+    let document = document.with_manifest(manifest).unwrap();
+
+    add_asset(&source_path, &reference, b"unrelated preexisting bytes");
+    let target = root.path().join("copy.nota");
+    assert!(matches!(
+        save_as(&document, &target),
+        Err(SaveError::AssetCollision(_))
+    ));
+    assert!(!target.exists());
+    assert_eq!(
+        fs::read(source_path.join(reference)).unwrap(),
+        b"unrelated preexisting bytes"
+    );
+}
+
+#[test]
+fn a_missing_or_modified_staged_blob_cannot_fall_back_to_sample_roots() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("approved-sample-root");
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(b"valid bytes")
+        .unwrap();
+    let staged = document.staged_plugin_state(&reference).unwrap().to_owned();
+    add_asset(&input, &reference, b"valid bytes");
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["devices"] =
+        json!([{"builtinKind":-1,"pluginId":"fixture.missing","state":reference}]);
+    let document = document
+        .with_asset_roots(&[input])
+        .unwrap()
+        .with_manifest(manifest)
+        .unwrap();
+    let target = root.path().join("copy.nota");
+
+    fs::remove_file(&staged).unwrap();
+    assert!(
+        matches!(save_as(&document, &target), Err(SaveError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound)
+    );
+    assert!(!target.exists());
+    fs::write(&staged, b"other bytes").unwrap();
+    assert!(
+        matches!(save_as(&document, &target), Err(SaveError::InputChanged(path)) if path == staged)
+    );
+    assert!(!target.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_plugin_state_symlinks_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempdir().unwrap();
+    let state = b"state bytes";
+    let (document, reference) = ProjectDocument::new().with_plugin_state(state).unwrap();
+    let staged = document.staged_plugin_state(&reference).unwrap().to_owned();
+    let external = root.path().join("outside");
+    fs::write(&external, state).unwrap();
+    fs::remove_file(&staged).unwrap();
+    symlink(&external, &staged).unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["futureState"] = json!(reference);
+    let target = root.path().join("copy.nota");
+    let document = document.with_manifest(manifest).unwrap();
+    assert!(matches!(
+        save_as(&document, &target),
+        Err(SaveError::UnsafePath(_))
+    ));
+    assert!(!target.exists());
+    assert_eq!(fs::read(external).unwrap(), state);
+}
+
+#[test]
+fn exact_audio_grant_materializes_only_the_selected_file() {
+    let root = tempdir().unwrap();
+    let bundle = root.path().join("source.nota");
+    let selected = "samples/inside.wav";
+    add_asset(&bundle, selected, &wave());
+    let outside = root.path().join("external");
+    add_asset(&outside, "chosen.wav", &wave());
+    add_asset(&outside, "sibling.wav", &wave());
+
+    let document = project(&bundle, json!({}))
+        .with_sample_file(&bundle, Path::new(selected))
+        .unwrap()
+        .with_sample_file(&outside, Path::new("chosen.wav"))
+        .unwrap();
+    let chosen = outside.join("chosen.wav").canonicalize().unwrap();
+    let inside = bundle.join(selected).canonicalize().unwrap();
+    let sibling = outside.join("sibling.wav").canonicalize().unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"audioClips": [{"sample":inside},{"sample":chosen}]}]);
+    let edited = document.with_manifest(manifest.clone()).unwrap();
+    let saved = save_as(&edited, &root.path().join("copy.nota")).unwrap();
+    let clips = &saved.manifest()["tracks"][0]["audioClips"];
+    assert_eq!(clips[0]["sample"], SAMPLE_NAME);
+    assert_eq!(clips[1]["sample"], SAMPLE_NAME);
+    assert!(!saved.root().join("sibling.wav").exists());
+
+    manifest["tracks"][0]["audioClips"][1]["sample"] = json!(sibling);
+    let edited = document.with_manifest(manifest).unwrap();
+    let refused = root.path().join("refused.nota");
+    assert!(save_as(&edited, &refused).is_err());
+    assert!(!refused.exists());
+}

@@ -3,13 +3,16 @@
 mod json;
 mod paths;
 mod projection;
+mod staged_state;
 mod tempo;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use paths::{SearchRoot, is_missing, reference_path};
 use serde_json::{Map, Value, json};
+use staged_state::{StagedState, verify_contents};
 use thiserror::Error;
 
 const CURRENT_VERSION: u32 = 39;
@@ -35,6 +38,10 @@ pub enum ProjectError {
     NotFile(PathBuf),
     #[error("sample could not be found in the permitted directories: {0}")]
     MissingSample(PathBuf),
+    #[error("plugin state must contain 1 to {maximum} bytes, found {size}")]
+    PluginStateSize { size: usize, maximum: usize },
+    #[error("different plugin state already exists at the content name {0}")]
+    PluginStateCollision(String),
 }
 
 impl ProjectError {
@@ -50,6 +57,8 @@ impl ProjectError {
 pub struct ProjectDocument {
     bundle: Option<SearchRoot>,
     sample_roots: Vec<SearchRoot>,
+    sample_files: Vec<(SearchRoot, PathBuf)>,
+    staged_states: BTreeMap<String, StagedState>,
     manifest: Value,
     original_version: u32,
     import_warnings: Vec<String>,
@@ -93,6 +102,8 @@ impl ProjectDocument {
         let mut document = Self {
             bundle: Some(bundle),
             sample_roots,
+            sample_files: Vec::new(),
+            staged_states: BTreeMap::new(),
             manifest,
             original_version,
             import_warnings,
@@ -120,6 +131,72 @@ impl ProjectDocument {
         Ok(document)
     }
 
+    /// Approves only the canonical absolute name of a regular file beneath the given root.
+    pub fn with_sample_file(&self, root: &Path, file: &Path) -> Result<Self, ProjectError> {
+        let root = SearchRoot::new(root)?;
+        let file = if file.is_absolute() {
+            root.resolve_absolute(file)
+                .ok_or_else(|| ProjectError::UnsafeReference(file.to_path_buf()))??
+        } else {
+            root.resolve(file)?
+        };
+        let mut document = self.clone();
+        document.sample_files.retain(|(_, path)| path != &file);
+        document.sample_files.push((root, file));
+        document.validate()?;
+        Ok(document)
+    }
+
+    /// Lists each approved root and the exact canonical sample path it grants.
+    pub fn sample_files(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.sample_files
+            .iter()
+            .map(|(root, file)| (root.path(), file.as_path()))
+    }
+
+    /// Copies plugin state into private storage and returns its bundle-relative content name.
+    pub fn with_plugin_state(&self, bytes: &[u8]) -> Result<(Self, String), ProjectError> {
+        let reference = StagedState::reference(bytes)?;
+        if let Some(path) = self.state_on_disk(&reference)? {
+            verify_contents(&path, bytes, bytes.len() as u64, &reference)?;
+        }
+        let mut document = self.clone();
+        if let Some(state) = document.staged_states.get(&reference) {
+            verify_contents(&state.resolve()?, bytes, bytes.len() as u64, &reference)?;
+        } else {
+            document
+                .staged_states
+                .insert(reference.clone(), StagedState::new(bytes)?);
+        }
+        document.validate()?;
+        Ok((document, reference))
+    }
+
+    /// Returns the private path only for an exact staged state reference.
+    pub fn staged_plugin_state(&self, reference: &str) -> Option<&Path> {
+        self.staged_states.get(reference).map(StagedState::path)
+    }
+
+    pub fn staged_plugin_states(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.staged_states
+            .iter()
+            .map(|(reference, state)| (reference.as_str(), state.path()))
+    }
+
+    /// Replaces exact sample grants and shares plugin state from another snapshot.
+    pub fn with_ephemeral_assets_from(&self, source: &Self) -> Result<Self, ProjectError> {
+        for (reference, state) in &source.staged_states {
+            if let Some(path) = self.state_on_disk(reference)? {
+                state.verify_against(&path, reference)?;
+            }
+        }
+        let mut document = self.clone();
+        document.sample_files.clone_from(&source.sample_files);
+        document.staged_states.clone_from(&source.staged_states);
+        document.validate()?;
+        Ok(document)
+    }
+
     pub fn manifest(&self) -> &Value {
         &self.manifest
     }
@@ -133,8 +210,21 @@ impl ProjectDocument {
     }
 
     /// Resolves a relative reference against the bundle and then the approved sample roots.
-    /// Absolute references must be beneath an approved sample root.
+    /// Absolute references must match an exact grant or be beneath an approved sample root.
     pub fn resolve_sample(&self, reference: &str) -> Result<PathBuf, ProjectError> {
+        if let Some((root, file)) = self
+            .sample_files
+            .iter()
+            .find(|(_, file)| file.as_os_str() == Path::new(reference).as_os_str())
+        {
+            let resolved = root
+                .resolve_absolute(file)
+                .ok_or_else(|| ProjectError::UnsafeReference(file.clone()))??;
+            if resolved.as_os_str() != file.as_os_str() {
+                return Err(ProjectError::UnsafeReference(file.clone()));
+            }
+            return Ok(resolved);
+        }
         let path = reference_path(reference)?;
         if path.is_absolute() {
             let mut permitted = false;
@@ -173,6 +263,8 @@ impl ProjectDocument {
         let mut document = Self {
             bundle: self.bundle.clone(),
             sample_roots: self.sample_roots.clone(),
+            sample_files: self.sample_files.clone(),
+            staged_states: self.staged_states.clone(),
             manifest,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
@@ -186,6 +278,8 @@ impl ProjectDocument {
         Self {
             bundle: None,
             sample_roots: Vec::new(),
+            sample_files: Vec::new(),
+            staged_states: BTreeMap::new(),
             manifest: json!({
                 "formatVersion": CURRENT_VERSION,
                 "app": "Nota",
@@ -209,8 +303,11 @@ impl ProjectDocument {
         Ok(())
     }
 
-    /// Resolves a bundle-relative file without consulting external sample directories.
+    /// Resolves an exact staged state or a bundle file without consulting sample grants.
     pub fn resolve_bundle_file(&self, reference: &str) -> Result<PathBuf, ProjectError> {
+        if let Some(state) = self.staged_states.get(reference) {
+            return state.resolve();
+        }
         let path = reference_path(reference)?;
         if path.is_absolute() {
             return Err(ProjectError::UnsafeReference(path));
@@ -219,6 +316,17 @@ impl ProjectDocument {
             .as_ref()
             .ok_or(ProjectError::MissingSample(path.clone()))?
             .resolve(&path)
+    }
+
+    fn state_on_disk(&self, reference: &str) -> Result<Option<PathBuf>, ProjectError> {
+        let Some(bundle) = self.bundle.as_ref() else {
+            return Ok(None);
+        };
+        match bundle.resolve(Path::new(reference)) {
+            Ok(path) => Ok(Some(path)),
+            Err(error) if is_missing(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 

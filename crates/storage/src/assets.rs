@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
@@ -83,6 +83,20 @@ impl Asset {
 struct Content {
     digest: [u8; 32],
     wav: Option<(Audio, u16)>,
+}
+
+enum InputFile {
+    Bundle(PathBuf),
+    Temporary(tempfile::NamedTempFile),
+}
+
+impl InputFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Bundle(path) => path,
+            Self::Temporary(file) => file.path(),
+        }
+    }
 }
 
 pub(crate) fn prepare(
@@ -168,7 +182,13 @@ impl Assets<'_, '_> {
                 }
                 path.truncate(length);
             }
-            Value::String(value) => self.validate_opaque_path(path, value)?,
+            Value::String(value) => {
+                if self.document.staged_plugin_state(value).is_some() {
+                    self.normalize(Asset::State, value)?;
+                }
+                self.validate_opaque_path(path, value)?;
+            }
+
             _ => {}
         }
         Ok(())
@@ -181,34 +201,42 @@ impl Assets<'_, '_> {
         }
         let normalized = reference.replace('\\', "/");
         let is_sample = kind != Asset::State;
-        let (relative, temporary) = if is_sample && Path::new(&normalized).is_absolute() {
-            (None, Some(self.import(reference)?))
+        let staged = if kind == Asset::State {
+            self.document.staged_plugin_state(reference)
         } else {
-            let relative = relative_asset_path(reference)?;
-            let local = self.stage.path().join(&relative);
+            None
+        };
+        let input = if let Some(path) = staged {
+            InputFile::Temporary(self.stage.copy_external(path)?)
+        } else if is_sample && Path::new(&normalized).is_absolute() {
+            self.import_sample(reference)?
+        } else {
+            let local = self.stage.path().join(relative_asset_path(reference)?);
             match fs::symlink_metadata(&local) {
-                Ok(info) if info.is_file() => (Some(relative), None),
+                Ok(info) if info.is_file() => InputFile::Bundle(local),
                 Ok(_) => return Err(SaveError::UnsafePath(local)),
                 Err(error) if is_sample && error.kind() == io::ErrorKind::NotFound => {
-                    (None, Some(self.import(reference)?))
+                    self.import_sample(reference)?
                 }
                 Err(error) => return Err(SaveError::io(&local, error)),
             }
         };
-        let local = relative.as_ref().map(|path| self.stage.path().join(path));
-        let from = temporary
-            .as_ref()
-            .map(|file| file.path())
-            .or(local.as_deref())
-            .expect("a reference has a local or imported file");
+        let from = input.path();
         let content = kind.read(from)?;
-        let name =
-            if kind == Asset::Sample && relative.is_some() && original_sample_name(&normalized) {
-                // Nota seeds sample names from v39 bundles so an existing content name stays stable.
-                normalized
-            } else {
-                kind.content_name(&content.digest)
-            };
+        let name = if kind == Asset::Sample
+            && matches!(input, InputFile::Bundle(_))
+            && original_sample_name(&normalized)
+        {
+            // Nota seeds sample names from v39 bundles so an existing content name stays stable.
+            normalized
+        } else {
+            kind.content_name(&content.digest)
+        };
+        if let Some(path) = staged
+            && name != reference
+        {
+            return Err(SaveError::InputChanged(path.to_owned()));
+        }
         let target = self.stage.path().join(&name);
         if target != from {
             match fs::symlink_metadata(&target) {
@@ -228,13 +256,19 @@ impl Assets<'_, '_> {
         Ok(name)
     }
 
-    fn import(&self, reference: &str) -> Result<tempfile::NamedTempFile, SaveError> {
+    fn import_sample(&self, reference: &str) -> Result<InputFile, SaveError> {
         let source = self.document.resolve_sample(reference)?;
-        if !self.document.root().as_os_str().is_empty() && source.starts_with(self.document.root())
+        let root = self.document.root();
+        if !root.as_os_str().is_empty()
+            && let Ok(relative) = source.strip_prefix(root)
         {
-            return Err(SaveError::Reference(reference.to_owned()));
+            let local = self.stage.path().join(relative);
+            if !local.is_file() {
+                return Err(SaveError::InputChanged(source));
+            }
+            return Ok(InputFile::Bundle(local));
         }
-        self.stage.copy_external(&source)
+        Ok(InputFile::Temporary(self.stage.copy_external(&source)?))
     }
 
     fn validate_script(
