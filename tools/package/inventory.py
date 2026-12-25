@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tomllib
+from urllib.parse import urlsplit
+
+from native import text
+
+PACKAGES = ("ndms-cli", "ndms-desktop", "ndms-plugin-host", "ndms-script-host")
+SIGNALSMITH_NOTICES = ("README.md", "signalsmith-linear/LICENSE.txt", "signalsmith-stretch/LICENSE.txt")
+NOTICE_NAME = re.compile(
+    r"(?:^|[-_.])(?:licen[cs]es?|copying|notices?|authors|copyright|ofl|ufl|unlicense)(?:$|[-_.])", re.I
+)
+
+
+def sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def release_version(repo):
+    versions = {
+        tomllib.loads((repo / "apps" / name / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+        for name in ("cli", "desktop", "plugin-host", "script-host")
+    }
+    if len(versions) != 1:
+        raise ValueError(f"Release executables disagree on version: {sorted(versions)}")
+    version = versions.pop()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError(f"Expected a three-part numeric release version, got {version}")
+    return version
+
+
+def source(repo):
+    paths = ("apps", "crates", "packaging", "tools/package", "AUTHORS", "LICENSE", "Cargo.toml", "Cargo.lock")
+    return {
+        "repository": "https://github.com/geekjapan/NDMS",
+        "checkout_commit": text("git", "rev-parse", "HEAD", cwd=repo).strip(),
+        "checkout_dirty": bool(text(
+            "git", "status", "--porcelain", "--", *paths, cwd=repo,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )),
+        "cargo_lock_sha256": sha256(repo / "Cargo.lock"),
+        "binary_build_source": "UNVERIFIED",
+    }
+
+
+def collect_vendored_notices(repo, resources):
+    vendor = repo / "crates/clip/vendor"
+    recorded = []
+    for name in SIGNALSMITH_NOTICES:
+        relative = Path("notices/signalsmith") / name
+        output = resources / relative
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(vendor / name, output)
+        recorded.append(relative.as_posix())
+    return recorded
+
+
+def collect(repo, triple, resources):
+    metadata = json.loads(text(
+        "cargo", "metadata", "--format-version=1", "--locked", "--offline", "--filter-platform", triple, cwd=repo
+    ))
+    args = [part for name in PACKAGES for part in ("-p", name)]
+    tree = text(
+        "cargo", "tree", "--locked", "--offline", "--target", triple,
+        "--edges", "normal,build", "--prefix", "none", "--format", "{p}", *args, cwd=repo
+    )
+    resolved = set()
+    for line in tree.splitlines():
+        if not line:
+            continue
+        package = re.match(r"(\S+) v(\S+)(?:\s|$)", line)
+        if not package:
+            raise ValueError(f"Unrecognized cargo tree package: {line}")
+        resolved.add(package.groups())
+    packages = {}
+    for package in metadata["packages"]:
+        key = (package["name"], package["version"])
+        if key not in resolved:
+            continue
+        if key in packages:
+            raise ValueError(f"Ambiguous package origin: {key}")
+        packages[key] = package
+    if resolved != packages.keys():
+        raise ValueError(f"Missing Cargo package metadata: {sorted(resolved - packages.keys())}")
+    notice_store = repo / "packaging/cargo-notices"
+    supplement = json.loads((notice_store / "index.json").read_bytes())
+    exact_sources = {
+        (entry["name"], entry["version"]): (group, entry)
+        for group in supplement for entry in group["packages"]
+    }
+    dependencies = []
+    for key in sorted(packages):
+        package = packages[key]
+        if package["source"] is None:
+            continue
+        record = dependency_files(package, resources)
+        if not record["notices"] and key in exact_sources:
+            group, entry = exact_sources[key]
+            record.update(supplement_notices(package, group, entry, notice_store, resources))
+        dependencies.append(record)
+    return dependencies
+
+
+def supplement_notices(package, group, entry, store, resources):
+    if package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+        return {}
+    origin = urlsplit(package["repository"] or "")
+    repository = "/".join(origin.path.strip("/").split("/")[:2]).removesuffix(".git")
+    if origin.hostname != "github.com" or repository.lower() != group["repository"].lower():
+        return {}
+    crate = Path(package["manifest_path"]).parent
+    vcs_path = crate / ".cargo_vcs_info.json"
+    if not vcs_path.is_file():
+        return {}
+    vcs = json.loads(vcs_path.read_bytes())["git"]
+    if vcs.get("dirty") or vcs["sha1"] != group["commit"]:
+        return {}
+    revision = Path(group["repository"]) / group["commit"]
+    notices = []
+    for name, expected_sha in group["files"].items():
+        original = (store / revision / name).resolve()
+        relative = Path("notices/cargo-upstream") / revision / name
+        output = (resources / relative).resolve()
+        if not original.is_relative_to(store.resolve()) or not output.is_relative_to(resources.resolve()):
+            raise ValueError(f"Invalid upstream notice path: {name}")
+        if sha256(original) != expected_sha:
+            raise ValueError(f"Upstream notice checksum changed: {revision / name}")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, output)
+        notices.append(relative.as_posix())
+    return {
+        "notices": notices,
+        "notice_review": "REVIEW REQUIRED",
+        "upstream_notice_source": {
+            "repository": f"https://github.com/{group['repository']}",
+            "commit": group["commit"],
+            "cargo_manifest": entry["manifest"],
+        },
+    }
+
+
+def dependency_files(package, resources):
+    directory = Path(package["manifest_path"]).parent.resolve()
+    destination = resources / "notices" / f"{package['name']}-{package['version']}"
+    files = {
+        path for path in directory.rglob("*")
+        if path.is_file() and not path.is_symlink() and NOTICE_NAME.search(path.name)
+    }
+    license_file = package.get("license_file")
+    if license_file:
+        path = (directory / license_file).resolve(strict=True)
+        if not path.is_relative_to(directory) or not path.is_file():
+            raise ValueError(f"Invalid license file for {package['name']}")
+        files.add(path)
+    font_directory = directory / "fonts"
+    assets = []
+    if font_directory.is_dir():
+        files.update(path for path in font_directory.glob("*.txt") if path.is_file() and not path.is_symlink())
+        assets = [
+            {"path": str(path.relative_to(directory)), "sha256": sha256(path)}
+            for path in sorted(font_directory.iterdir())
+            if path.is_file() and not path.is_symlink() and path.suffix.lower() in {".otf", ".ttf", ".woff", ".woff2"}
+        ]
+    notices = []
+    for path in sorted(files):
+        relative = path.relative_to(directory)
+        copied = destination / relative
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, copied)
+        notices.append(copied.relative_to(resources).as_posix())
+    return {
+        "name": package["name"],
+        "version": package["version"],
+        "license": package["license"],
+        "repository": package["repository"],
+        "source": package["source"],
+        "notices": notices,
+        "embedded_font_candidates": assets,
+        "notice_review": "REVIEW REQUIRED" if files else "NO NOTICE FILE IN CARGO SOURCE",
+    }

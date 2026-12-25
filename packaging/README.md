@@ -1,0 +1,67 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
+# NDMS のローカル配布物
+
+最初に、対象の Rust ターゲットで次の 4 パッケージを Release ビルドする。5 本の実行ファイルを同じディレクトリにそろえる。
+ターゲット用の C/C++ ツールチェーンを用意する。Signalsmith の静的 DSP ライブラリは C++20 でコンパイルされる。
+
+```sh
+cargo build --release --locked --target TARGET -p ndms-cli -p ndms-desktop -p ndms-plugin-host -p ndms-script-host
+```
+
+ローカル組み立てには Python 3.11 以上、Git、Cargo と下表のツールを使う。Cargo の依存ソースをローカルに用意しておく。組み立ては `--locked --offline` で依存関係を読み、出力先には新しいディレクトリを指定する。
+
+| 配布物 | ターゲット | 組み立てツール |
+| --- | --- | --- |
+| macOS アプリと DMG | `aarch64-apple-darwin`、`x86_64-apple-darwin` | macOS の `hdiutil`、`lipo`、`otool` |
+| Windows セットアップ | `x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | NSIS の `makensis`、LLVM の `llvm-objdump`、7-Zip の `7z` |
+| Linux AppImage | `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` | GNU Binutils の `readelf`、`appimagetool`（`file` が必要）、SquashFS の `unsquashfs`、対象 CPU 用のローカル type-2 ランタイム |
+
+## 組み立てと確認
+
+```sh
+scratch=$(mktemp -d)
+python3 tools/package/package.py build aarch64-apple-darwin target/aarch64-apple-darwin/release "$scratch/macos-arm64"
+python3 tools/package/package.py verify aarch64-apple-darwin "$scratch/macos-arm64/NDMS.app" --smoke
+```
+
+`stage` は検査済みのファイル配置を作る。`build` は配布物と `artifact.json` も作る。macOS の DMG はチェックサムを検証し、一時マウントからアプリの全ファイルと実行ファイルを再検査する。`--smoke` は同じ OS と CPU 上で CLI とデスクトップの `--version` を実行する。macOS のアプリにはバンドル ID とマイク使用目的を設定し、3 本の子プロセスをデスクトップと同じ `Contents/MacOS` に置く。
+
+Windows の例は PowerShell で実行する。新規ユーザー向けのセットアップを組み立て、7-Zip で一時フォルダーに展開して内容を確認する。セットアップは現在のユーザーのローカルアプリ領域にインストールし、既存ファイルがあると中止する。インストール動作は実機で確認する。[7-Zip の対応形式](https://www.7-zip.org/)
+
+```powershell
+$packageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ndms-" + [guid]::NewGuid())
+python tools/package/package.py build x86_64-pc-windows-msvc target/x86_64-pc-windows-msvc/release $packageDir
+python tools/package/package.py verify x86_64-pc-windows-msvc (Join-Path $packageDir NDMS) --smoke
+```
+
+Linux は利用するディストリビューションのランタイムを前提とする。`package.json` で ELF のリンク先と要求される最大の GLIBC、GLIBCXX、CXXABI シンボル版を確認する。GUI の EGL/OpenGL、X11/Wayland、xdg-desktop-portal、音声の ALSA など、実機で必要になる構成は各環境で確認する。AppImage には対象 CPU の type-2 ランタイムを指定する。埋め込んだ SquashFS を展開して内容を確認し、ランタイムの SHA-256 を記録する。[AppDir 仕様](https://docs.appimage.org/reference/appdir.html)・[appimagetool の引数](https://github.com/AppImage/appimagetool#usage)
+
+X11 で起動する環境には `libxkbcommon-x11.so.0` も必要となる。Debian と Ubuntu では `libxkbcommon-x11-0` パッケージが提供する。起動時の動的ロードを X11 上で確認する。
+
+```sh
+scratch=$(mktemp -d)
+python3 tools/package/package.py build x86_64-unknown-linux-gnu target/x86_64-unknown-linux-gnu/release "$scratch/linux-x64" --appimage-runtime /path/to/runtime-x86_64
+python3 tools/package/package.py verify x86_64-unknown-linux-gnu "$scratch/linux-x64/NDMS.AppDir" --smoke
+```
+
+## Nix
+
+対象に対応する固定版の Nixpkgs を用意し、必要な Rust の版を確認する。ビルド結果には 5 本の実行ファイルとデスクトップエントリーを配置する。開発シェルは同じネイティブライブラリを使う。依存告知の全件確認と各 Linux CPU でのビルド、起動は別途記録する。[Nixpkgs の Rust パッケージ手順](https://nixos.org/manual/nixpkgs/stable/#rust)
+
+```sh
+nix-build packaging/nix/default.nix -I nixpkgs=/path/to/pinned/nixpkgs -o /path/to/local/ndms-result
+nix-shell packaging/nix/shell.nix -I nixpkgs=/path/to/pinned/nixpkgs
+```
+
+## 配布判定に必要な証拠
+
+`package.json` に対象、版、実行ファイルの依存、ソースのコミットと作業差分の有無、Cargo.lock と各ファイルの SHA-256 を記録する。対象の Cargo 通常依存とビルド依存、取得済み告知、組み込みフォント候補を記録し、Signalsmith Stretch と Linear の MIT 告知を同梱する。入力されたバイナリとソースの対応確認、Cargo 配布物に告知ファイルがない依存の確認、AppImage ランタイムの告知確認、対応ソースの提供は出荷前の残作業となる。
+
+Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json` の収録元を照合する。同じクレート名と版で、Cargo 配布物の VCS コミットと取得済み告知の SHA-256 が一致した場合だけ、固定した上流ソースの告知を同梱する。この照合はオフラインで行う。
+
+ピッチ・音源分離を利用するときは、対象 OS と CPU 向けに固定された ONNX Runtime 1.23.2 と承認済みモデルを分析用フォルダーに用意する。これらは配布物に同梱していない。ONNX Runtime は分析時に動的ロードされるため、ELF、PE、Mach-O の依存一覧とは別に読み込みを確認する。
+
+署名対象はアプリ、実行ファイル、生成した配布物。署名、公証、更新配布、更新失敗時の復旧、設定の分離、6 対象の実機確認はローカル組み立てとは別に記録する。実機での初回起動、録音、編集、書き出し、再読込の合否には、それぞれの操作証拠が必要となる。
+
+`2f157c7` の依存を対象に告知ファイルの有無を検査した。Linux arm64 / x64 では 350 / 351 件、Windows arm64 / x64 では 282 / 283 件で未発見 0 件。macOS arm64 / x64 では 308 / 309 件のうち各 1 件が未発見だった。`dispatch 0.2.0` はマニフェストの MIT 表記を確認できたが、対応するソースの版に独立した告知ファイルが見つからなかった。この件数はファイルの検出結果で、配布可否を判定するものではない。

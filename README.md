@@ -2,7 +2,9 @@
 
 [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7) を Rust に移植しています。対象はアプリ 0.64.1、エンジン 0.42.1、保存形式 v39 です。開発中のため、動作確認には合成データか、バックアップのある曲の複製を使ってください。
 
-[ロードマップと受け入れ条件](docs/roadmap.md) ・ [進捗と検証結果](https://github.com/geekjapan/NDMS/issues/1)
+[ロードマップと受け入れ条件](docs/roadmap.md) ・ [検証結果と操作動画](docs/verification/README.md) ・ [進捗 Issue](https://github.com/geekjapan/NDMS/issues/1) ・ [ローカル配布物](packaging/README.md)
+
+ビルドには Rust 1.95.0 と対象環境の C/C++20 ツールチェーンを使います。音程を保つワープには [Signalsmith Stretch](crates/clip/vendor/README.md) を静的リンクします。元版のエンジンは不要です。
 
 ## デスクトップ版を試す
 
@@ -10,9 +12,11 @@
 cargo run --locked --release -p ndms-desktop -- tests/reference/source.nota
 ```
 
-引数を省くと新規作成や最近使った曲を選べます。トラック名やミキサーの Gain、Pan、Mute、Solo、テンポを変更し、Undo と Redo で編集を確認できます。「Save as…」は新しい `.nota` に保存します。「Export WAV…」は現在の編集結果をステレオ WAV に書き出します。再生は「Play」で開始します。
+引数を省くと新規作成や最近使った曲を選べます。トラック名やミキサーの Gain、Pan、Mute、Solo、テンポを変更し、Undo と Redo で編集を確認できます。「Save as…」は新しい `.nota` に保存します。「Export audio…」でミックスやステムを書き出せます。再生は「Play」で開始します。
 
 macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。実験用の最近使った曲や復旧情報は `NDMS_DESKTOP_STATE_DIR` で隔離できます。
+
+Arrangement、Session、Modular は同じ曲を共有します。「Tools」から [音声解析](docs/analysis.md) を開くと、ローカルモデルで MIDI やステムを作れます。MCP や Remote の待受、添付スクリプトの実行には個別の操作が必要です。
 
 ## CLI で曲を開く
 

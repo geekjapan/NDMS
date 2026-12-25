@@ -1,0 +1,38 @@
+# 音声からノートやステムを作る
+
+NDMS はローカルの音声を解析し、結果を新しい `.nota` に保存する。元ファイルや開いている曲は書き換えない。採譜には Basic Pitch、4 トラックへの分離には HTDemucs を使う。音色による候補の並べ替えにはモデルが要らない。
+
+## モデルを用意する
+
+[固定版 Nota の配布情報](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.Infrastructure/ModelStore/ModelCatalog.cs) と各配布元の利用条件を確認する。使うモデルと該当 OS・CPU の ONNX Runtime 1.23.2 を同じフォルダーに置く。アプリは自動で取得しない。
+
+| 用途 | ファイル名 | バイト数 |
+|---|---|---:|
+| 採譜 | `nmp.onnx` | 230,444 |
+| ステム分離 | `htdemucs.onnx` | 174,264,717 |
+| macOS | `libonnxruntime.1.23.2.dylib` | CPU ごとに異なる |
+| Windows | `onnxruntime.dll` | CPU ごとに異なる |
+| Linux | `libonnxruntime.so.1.23.2` | CPU ごとに異なる |
+
+サイズと SHA-256 は [検査に使う一覧](../crates/analysis/src/assets.rs) に固定した。実行するにはランタイムと選んだモデルの両方が検査に通る必要がある。別の版に同じファイル名を付けても使用できない。
+
+## デスクトップで操作する
+
+「Tools」から「Audio analysis…」を開く。採譜またはステム分離では「Choose model folder…」で上記のフォルダーを選ぶ。「Choose source audio…」で入力を選び、解析後に新規の保存先を指定する。音色検索では「Choose candidate samples…」で比較する音を最大 32 件選ぶ。距離が小さいほど元の音に近い。
+
+画面から選べるのは WAV、FLAC、MP3 で、1 ファイル 30 秒以内、64 MiB 以内、8〜192 kHz。ファイル選択を取り消した場合、解析結果は自動保存されない。
+
+## コマンドで操作する
+
+`MODELS_DIR` にフォルダーを設定し、`input.wav` に解析したい音を用意する。最初のコマンドでビルドした後、`status` の `verified` を確認する。`status` はファイルを読み取って検査するだけで、ランタイムをロードしない。
+
+```sh
+cargo build --release --locked -p ndms-cli
+target/release/ndms analyze --models "$MODELS_DIR" status
+target/release/ndms analyze --models "$MODELS_DIR" transcribe input.wav Notes.nota
+target/release/ndms analyze --models "$MODELS_DIR" separate input.wav Stems.nota
+```
+
+採譜結果には編集できる MIDI ノートが入る。ノートが見つからなければ保存しない。分離結果は入力のサンプルレートに戻し、ドラム、ベース、その他、ボーカルの順に並べる。固定版の PCM24 への書き出しと同じ範囲に収めて保存するため、モデルの出力がフルスケールを超えた部分はクリップする。
+
+[固定版との比較手順](../tools/reference/analysis/README.md) は、短い校正用の音だけでタイミングと PCM の差を調べる。実曲での採譜や分離の品質評価は含まない。

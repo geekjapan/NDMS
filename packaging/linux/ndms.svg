@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="26" fill="#171d26"/>
+  <path d="M24 65h15l9-25 14 50 13-39 7 14h22" fill="none" stroke="#9be6d3" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

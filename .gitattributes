@@ -1,0 +1,2 @@
+# Upstream notices are checked byte for byte against their recorded SHA-256.
+packaging/cargo-notices/**/LICENSE* -text whitespace=-blank-at-eol
