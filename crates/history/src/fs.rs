@@ -251,6 +251,7 @@ pub(crate) fn sync_staged_dir(path: &Path) -> Result<(), HistoryError> {
 
 fn copy_file(
     mut source: File,
+    mut target: File,
     metadata: &Metadata,
     from: &Path,
     to: &Path,
@@ -258,7 +259,6 @@ fn copy_file(
     if !metadata.is_file() {
         return Err(HistoryError::UnsafePath(from.to_owned()));
     }
-    let mut target = File::create_new(to).map_err(|e| io_at(to, e))?;
     let written = io::copy(&mut source, &mut target).map_err(|e| io_at(to, e))?;
     let current = source.metadata().map_err(|e| io_at(from, e))?;
     if written != metadata.len()
@@ -282,18 +282,28 @@ pub(crate) fn copy_tree(root: &Path, name: &Path, to: &Path) -> Result<(), Histo
     )
     .map(File::from)
     .map_err(|e| io_at(root, e.into()))?;
-    copy_entry(&directory, root, name, to, 0)
+    let target_parent = to.parent().expect("copy destination has a parent");
+    let target = openat(
+        CWD,
+        target_parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|e| io_at(target_parent, e.into()))?;
+    copy_entry(&directory, &target, root, name, to, 0)
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn copy_entry(
     parent: &File,
+    target_parent: &File,
     directory: &Path,
     name: &Path,
     to: &Path,
     depth: usize,
 ) -> Result<(), HistoryError> {
-    use rustix::fs::{Dir, Mode, OFlags, openat};
+    use rustix::fs::{Dir, Mode, OFlags, mkdirat, openat};
     use std::os::unix::ffi::OsStrExt;
 
     let from = directory.join(name);
@@ -314,26 +324,83 @@ fn copy_entry(
             }
         })?;
     let metadata = source.metadata().map_err(|e| io_at(&from, e))?;
-    if !metadata.is_dir() {
-        return copy_file(source, &metadata, &from, to);
+    let destination_name = to.file_name().expect("copy destination has a name");
+    if metadata.is_file() {
+        let target = openat(
+            target_parent,
+            destination_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map(File::from)
+        .map_err(|e| io_at(to, e.into()))?;
+        return copy_file(source, target, &metadata, &from, to);
     }
-    fs::create_dir(to).map_err(|e| io_at(to, e))?;
+    if !metadata.is_dir() {
+        return Err(HistoryError::UnsafePath(from));
+    }
+    mkdirat(target_parent, destination_name, Mode::from_raw_mode(0o777))
+        .map_err(|e| io_at(to, e.into()))?;
+    let target = openat(
+        target_parent,
+        destination_name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|e| io_at(to, e.into()))?;
     let mut entries = Dir::read_from(&source).map_err(|e| io_at(&from, e.into()))?;
-    for entry in &mut entries {
-        let entry = entry.map_err(|e| io_at(&from, e.into()))?;
-        let name = entry.file_name().to_bytes();
-        if matches!(name, b"." | b"..") {
-            continue;
+    if depth == 1 && directory.ends_with(".history") && name == Path::new("objects") {
+        let names: Vec<_> = entries
+            .filter_map(|entry| match entry {
+                Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
+                Ok(entry) => Some(Ok(std::ffi::OsStr::from_bytes(
+                    entry.file_name().to_bytes(),
+                )
+                .to_owned())),
+                Err(error) => Some(Err(io_at(&from, error.into()))),
+            })
+            .collect::<Result<_, _>>()?;
+        let copy = |names: &[std::ffi::OsString]| {
+            for name in names {
+                let name = Path::new(name);
+                copy_entry(&source, &target, &from, name, &to.join(name), depth + 1)?;
+            }
+            Ok::<_, HistoryError>(())
+        };
+        if names.len() >= 16 {
+            let (first, second) = names.split_at(names.len() / 2);
+            std::thread::scope(|scope| {
+                let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || copy(first))
+                else {
+                    return copy(&names);
+                };
+                let current = copy(second);
+                let other = worker
+                    .join()
+                    .map_err(|_| io_at(&from, io::Error::other("history object copy panicked")))?;
+                current.and(other)
+            })?;
+        } else {
+            copy(&names)?;
         }
-        let name = Path::new(std::ffi::OsStr::from_bytes(name));
-        copy_entry(&source, &from, name, &to.join(name), depth + 1)?;
+    } else {
+        for entry in &mut entries {
+            let entry = entry.map_err(|e| io_at(&from, e.into()))?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            let name = Path::new(std::ffi::OsStr::from_bytes(name));
+            copy_entry(&source, &target, &from, name, &to.join(name), depth + 1)?;
+        }
     }
     let after = source.metadata().map_err(|e| io_at(&from, e))?;
     if after.modified().ok() != metadata.modified().ok() {
         return Err(HistoryError::Changed(from));
     }
     if !(depth == 0 && name == Path::new(".history")) {
-        sync_staged_dir(to)?;
+        ndms_storage::sync_staged_entry(&target).map_err(|e| io_at(to, e))?;
     }
     Ok(())
 }
@@ -357,7 +424,8 @@ fn copy_tree_at(root: &Path, relative: &Path, to: &Path, depth: usize) -> Result
     if metadata.is_file() {
         let input = required_file(root, relative)?;
         let metadata = input.metadata().map_err(|e| io_at(&source, e))?;
-        return copy_file(input, &metadata, &source, to);
+        let target = File::create_new(to).map_err(|e| io_at(to, e))?;
+        return copy_file(input, target, &metadata, &source, to);
     }
     fs::create_dir(to).map_err(|e| io_at(to, e))?;
     for entry in fs::read_dir(&source).map_err(|e| io_at(&source, e))? {

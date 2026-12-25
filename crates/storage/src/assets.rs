@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use ndms_media::Audio;
@@ -39,10 +39,24 @@ impl Asset {
         self.read_file(path, &input)
     }
 
-    fn read_file(self, path: &Path, mut input: &File) -> Result<Content, SaveError> {
+    fn read_file(self, path: &Path, input: &File) -> Result<Content, SaveError> {
         let mut hash = Sha256::new();
         if self == Self::State {
-            if io::copy(&mut input, &mut hash).map_err(|error| SaveError::io(path, error))? == 0 {
+            let mut input = BufReader::new(input);
+            let mut read_any = false;
+            loop {
+                let bytes = match input.fill_buf() {
+                    Ok([]) => break,
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(SaveError::io(path, error)),
+                };
+                read_any = true;
+                hash.update(bytes);
+                let len = bytes.len();
+                input.consume(len);
+            }
+            if !read_any {
                 return Err(SaveError::Reference(path.display().to_string()));
             }
             return Ok(Content {

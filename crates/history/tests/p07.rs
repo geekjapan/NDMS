@@ -419,3 +419,31 @@ fn checkout_rejects_a_symlink_in_unversioned_directories() {
     assert!(!output.exists());
     assert_eq!(fs::read_to_string(outside).unwrap(), "external sentinel");
 }
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn failed_parallel_object_copy_never_publishes_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    fixture(&source, 39);
+    let version = commit_version(&source, None).unwrap().unwrap();
+    let objects = source.join(".history/objects");
+    for prefix in 16..32 {
+        fs::create_dir_all(objects.join(format!("{prefix:02x}"))).unwrap();
+    }
+    let sentinel = temp.path().join("outside");
+    fs::write(&sentinel, "unchanged").unwrap();
+    std::os::unix::fs::symlink(&sentinel, objects.join("10/probe.br")).unwrap();
+
+    let destination = temp.path().join("checkout.nota");
+    assert!(matches!(
+        checkout_version(&source, &version.id, &destination),
+        Err(HistoryError::UnsafePath(_))
+    ));
+    assert!(!destination.exists());
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "unchanged");
+    assert_eq!(
+        read_history(&source).unwrap().head.as_deref(),
+        Some(version.id.as_str())
+    );
+}
