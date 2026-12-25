@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+
+use eframe::egui::Context;
+use ndms_engine::Renderer;
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use ndms_session::{ProjectSession, TrackId};
+use ndms_transport::{MeterMap, TempoMap};
+use serde_json::Value;
+
+pub const EXPORT_RATE: u32 = 48_000;
+
+pub struct Song {
+    pub tracks: Vec<Track>,
+    pub tempo: TempoMap,
+    pub meter: MeterMap,
+    pub base_bpm: f64,
+    pub automated_tempo: bool,
+    pub end_beat: f64,
+    pub warnings: Vec<String>,
+}
+
+pub struct Track {
+    pub id: TrackId,
+    pub number: usize,
+    pub color: usize,
+    pub kind: &'static str,
+    pub title: String,
+    pub volume: f64,
+    pub pan: f64,
+    pub mute: bool,
+    pub solo: bool,
+    pub clips: Vec<Clip>,
+}
+
+pub struct Clip {
+    pub title: String,
+    pub start: f64,
+    pub end: f64,
+    pub active: bool,
+    pub content: ClipContent,
+}
+
+pub enum ClipContent {
+    Audio {
+        reference: String,
+        source_start: usize,
+        gain: f64,
+        reverse: bool,
+    },
+    Midi(Vec<Note>),
+}
+
+pub struct Note {
+    pub start: f64,
+    pub end: f64,
+    pub pitch: f32,
+}
+
+impl Song {
+    pub fn read(session: &ProjectSession, assets: &Assets) -> Self {
+        let document = session.document();
+        let data = document.manifest();
+        let mut warnings = document.warnings().to_vec();
+        let tempo = TempoMap::from_manifest(data).unwrap_or_else(|error| {
+            warnings.push(format!("Tempo map: {error}"));
+            TempoMap::constant(120.0).expect("120 BPM is valid")
+        });
+        let meter = MeterMap::from_manifest(data).unwrap_or_else(|error| {
+            warnings.push(format!("Meter map: {error}"));
+            MeterMap::default()
+        });
+        let mut end_beat: f64 = 0.0;
+        let tracks = array(&data["tracks"])
+            .iter()
+            .enumerate()
+            .filter_map(|(index, track)| {
+                let id = session.track_id(index)?;
+                let title = name(&track["name"])
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Track {}", index + 1));
+                let kind = match track["type"].as_i64().unwrap_or(0) {
+                    0 => "Audio",
+                    1 => "MIDI",
+                    2 => "Return",
+                    3 => "Group",
+                    _ => "Unknown",
+                };
+                let audio = array(&track["audioClips"]).iter().map(|clip| {
+                    let start = number(&clip["startBeat"], 0.0);
+                    let reference = clip["sample"].as_str().unwrap_or_default();
+                    let source_start = number(&clip["sourceOffsetFrames"], 0.0).max(0.0) as usize;
+                    let requested_frames = clip["lengthFrames"].as_u64().unwrap_or(0);
+                    let warp_beats = number(&clip["warpBeats"], 0.0);
+                    let end = if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 && warp_beats > 0.0
+                    {
+                        start + warp_beats
+                    } else if let Some(Ok(wave)) = assets.waveforms.get(reference) {
+                        let available = wave.frames.saturating_sub(source_start);
+                        let frames = if requested_frames == 0 {
+                            available
+                        } else {
+                            available.min(requested_frames as usize)
+                        };
+                        tempo.beat_at_seconds(
+                            tempo.seconds_at(start) + frames as f64 / f64::from(wave.sample_rate),
+                        )
+                    } else {
+                        start
+                    };
+                    let title = name(&clip["name"]).map(str::to_owned).unwrap_or_else(|| {
+                        let source = name(&clip["source"]).unwrap_or(reference);
+                        Path::new(source)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("Audio clip")
+                            .to_owned()
+                    });
+                    Clip {
+                        title,
+                        start,
+                        end,
+                        active: clip["active"].as_bool().unwrap_or(true),
+                        content: ClipContent::Audio {
+                            reference: reference.into(),
+                            source_start,
+                            gain: number(&clip["gain"], 1.0),
+                            reverse: clip["reversed"].as_bool().unwrap_or(false),
+                        },
+                    }
+                });
+                let midi = array(&track["midiClips"]).iter().map(|clip| {
+                    let start = number(&clip["startBeat"], 0.0);
+                    let end = start + number(&clip["lengthBeats"], 0.0).max(0.0);
+                    let notes = array(&clip["notes"])
+                        .iter()
+                        .map(|note| {
+                            let start = number(&note["start"], 0.0);
+                            Note {
+                                start,
+                                end: start + number(&note["length"], 0.0).max(0.0),
+                                pitch: number(&note["pitch"], 60.0).clamp(0.0, 127.0) as f32,
+                            }
+                        })
+                        .collect();
+                    Clip {
+                        title: name(&clip["name"]).unwrap_or("MIDI clip").into(),
+                        start,
+                        end,
+                        active: clip["active"].as_bool().unwrap_or(true),
+                        content: ClipContent::Midi(notes),
+                    }
+                });
+                let clips: Vec<_> = audio.chain(midi).collect();
+                for clip in &clips {
+                    end_beat = end_beat.max(clip.end);
+                }
+                Some(Track {
+                    id,
+                    number: index + 1,
+                    color: track["colorIndex"]
+                        .as_u64()
+                        .map_or(index, |index| index as usize),
+                    kind,
+                    title,
+                    clips,
+                    volume: number(&track["volume"], 1.0),
+                    pan: number(&track["pan"], 0.0),
+                    mute: track["mute"].as_bool().unwrap_or(false),
+                    solo: track["solo"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect();
+        let automated_tempo = array(&data["master"]["automation"])
+            .iter()
+            .any(|lane| lane["target"].as_i64() == Some(6) && !array(&lane["points"]).is_empty());
+        Self {
+            tracks,
+            tempo,
+            meter,
+            base_bpm: number(&data["transport"]["bpm"], 120.0),
+            automated_tempo,
+            end_beat,
+            warnings,
+        }
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<&Track> {
+        self.tracks.iter().find(|track| track.id == id)
+    }
+}
+
+pub fn array(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn name(value: &Value) -> Option<&str> {
+    value.as_str().filter(|name| !name.trim().is_empty())
+}
+
+fn number(value: &Value, fallback: f64) -> f64 {
+    value
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback)
+}
+
+pub struct Waveform {
+    pub sample_rate: u32,
+    pub frames: usize,
+    bin_frames: usize,
+    peaks: Vec<[f32; 2]>,
+}
+
+impl Waveform {
+    fn from_audio(audio: Audio) -> Self {
+        let bin_frames = audio.frames.len().div_ceil(8192).max(1);
+        let peaks = audio
+            .frames
+            .chunks(bin_frames)
+            .map(|frames| {
+                frames
+                    .iter()
+                    .flatten()
+                    .fold([0.0_f32; 2], |[low, high], &sample| {
+                        [low.min(sample), high.max(sample)]
+                    })
+            })
+            .collect();
+        Self {
+            sample_rate: audio.sample_rate,
+            frames: audio.frames.len(),
+            bin_frames,
+            peaks,
+        }
+    }
+
+    pub fn peaks(&self, start: usize, end: usize) -> [f32; 2] {
+        let low = (start / self.bin_frames).min(self.peaks.len());
+        let high = end.div_ceil(self.bin_frames).min(self.peaks.len());
+        self.peaks[low..high.max(low)]
+            .iter()
+            .fold([0.0_f32; 2], |[low, high], [a, b]| {
+                [low.min(*a), high.max(*b)]
+            })
+    }
+}
+
+pub struct Assets {
+    pub waveforms: HashMap<String, Result<Arc<Waveform>, String>>,
+    pub validation: Option<Result<(), String>>,
+    incoming: mpsc::Receiver<AssetResult>,
+}
+
+enum AssetResult {
+    Waveform(String, Result<Arc<Waveform>, String>),
+    Validation(Result<(), String>),
+}
+
+impl Assets {
+    pub fn load(document: &ProjectDocument, ctx: &Context) -> Self {
+        let (sender, incoming) = mpsc::channel();
+        let document = document.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let manifest = document.manifest();
+            let references: BTreeSet<_> = array(&manifest["tracks"])
+                .iter()
+                .flat_map(|track| array(&track["audioClips"]))
+                .map(|clip| clip["sample"].as_str().unwrap_or_default())
+                .collect();
+            for reference in references {
+                let waveform = document
+                    .resolve_sample(reference)
+                    .map_err(|error| error.to_string())
+                    .and_then(|path| Audio::read(&path).map_err(|error| error.to_string()))
+                    .map(Waveform::from_audio)
+                    .map(Arc::new);
+                if sender
+                    .send(AssetResult::Waveform(reference.into(), waveform))
+                    .is_err()
+                {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            let result = Renderer::prepare(&document, EXPORT_RATE)
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            if sender.send(AssetResult::Validation(result)).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        Self {
+            waveforms: HashMap::new(),
+            validation: None,
+            incoming,
+        }
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        for result in self.incoming.try_iter() {
+            changed = true;
+            match result {
+                AssetResult::Waveform(reference, peaks) => {
+                    self.waveforms.insert(reference, peaks);
+                }
+                AssetResult::Validation(result) => self.validation = Some(result),
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_uses_real_sample_extrema_and_preserves_offsets() {
+        let wave = Waveform::from_audio(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.0, 0.0], [0.25, -0.5], [0.75, 0.25], [0.0, 0.0]],
+        });
+        assert_eq!(wave.peaks(1, 2), [-0.5, 0.25]);
+        assert_eq!(wave.peaks(1, 3), [-0.5, 0.75]);
+        assert_eq!(wave.peaks(4, 8), [0.0, 0.0]);
+    }
+}

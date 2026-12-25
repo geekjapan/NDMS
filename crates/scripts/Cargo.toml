@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "ndms-scripts"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[features]
+worker = ["dep:rquickjs"]
+
+[dependencies]
+ndms-session = { path = "../session" }
+rquickjs = { version = "=0.14.0", default-features = false, features = ["std"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"

@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    mem::{MaybeUninit, size_of},
+    ptr::{self, NonNull},
+};
+
+use ndms_plugins::{
+    AudioBlock, BLOCK_FRAMES, ParameterEvent, ParameterInfo, ParameterTiming, PluginDescriptor,
+    PluginError, PluginId, PluginInfo, PluginState, wire::MAX_EVENTS,
+};
+use objc2_audio_toolbox::*;
+use objc2_core_audio_types::*;
+use objc2_core_foundation::{
+    CFData, CFDictionary, CFNumber, CFPropertyListCreateData, CFPropertyListCreateWithData,
+    CFPropertyListFormat, CFRetained, CFString, CFType,
+};
+
+const GLOBAL: u32 = kAudioUnitScope_Global;
+const FRAMES: u32 = BLOCK_FRAMES as u32;
+const SAMPLE_BYTES: u32 = size_of::<f32>() as u32;
+
+fn status(operation: &str, value: i32) -> Result<(), PluginError> {
+    if value != 0 {
+        return Err(PluginError::Worker(format!(
+            "{operation} returned OSStatus {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn component_description(id: PluginId) -> AudioComponentDescription {
+    match id {
+        PluginId::AppleLowPass => AudioComponentDescription {
+            componentType: kAudioUnitType_Effect,
+            componentSubType: kAudioUnitSubType_LowPassFilter,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0,
+        },
+    }
+}
+
+fn find(id: PluginId) -> Result<Option<AudioComponent>, PluginError> {
+    let mut wanted = component_description(id);
+    // Only query the exact approved type, subtype and manufacturer.
+    let component = unsafe { AudioComponentFindNext(ptr::null_mut(), NonNull::from(&mut wanted)) };
+    if component.is_null() {
+        return Ok(None);
+    }
+    if !unsafe { AudioComponentFindNext(component, NonNull::from(&mut wanted)) }.is_null() {
+        return Err(PluginError::Worker(format!("ambiguous Audio Unit ID {id}")));
+    }
+    let mut actual = wanted;
+    status("AudioComponentGetDescription", unsafe {
+        AudioComponentGetDescription(component, NonNull::from(&mut actual))
+    })?;
+    let flags = AudioComponentFlags::from_bits_retain(actual.componentFlags);
+    if (
+        actual.componentType,
+        actual.componentSubType,
+        actual.componentManufacturer,
+    ) != (
+        wanted.componentType,
+        wanted.componentSubType,
+        wanted.componentManufacturer,
+    ) || flags.intersects(
+        AudioComponentFlags::IsV3AudioUnit | AudioComponentFlags::RequiresAsyncInstantiation,
+    ) {
+        return Err(PluginError::Worker(format!(
+            "unexpected Audio Unit registration for {id}"
+        )));
+    }
+    Ok(Some(component))
+}
+
+fn descriptor(id: PluginId, component: AudioComponent) -> Result<PluginDescriptor, PluginError> {
+    let mut name = ptr::null();
+    let mut version = 0;
+    status("AudioComponentCopyName", unsafe {
+        AudioComponentCopyName(component, NonNull::from(&mut name))
+    })?;
+    let name =
+        NonNull::new(name.cast_mut()).ok_or(PluginError::Protocol("Audio Unit name missing"))?;
+    let name = unsafe { CFRetained::<CFString>::from_raw(name) }.to_string();
+    status("AudioComponentGetVersion", unsafe {
+        AudioComponentGetVersion(component, NonNull::from(&mut version))
+    })?;
+    Ok(PluginDescriptor { id, name, version })
+}
+
+pub fn scan() -> Result<Vec<PluginDescriptor>, PluginError> {
+    let id = PluginId::AppleLowPass;
+    Ok(find(id)?
+        .map(|component| descriptor(id, component))
+        .transpose()?
+        .into_iter()
+        .collect())
+}
+
+struct Instance(AudioUnit);
+
+impl Instance {
+    fn set<T>(&self, property: u32, scope: u32, value: &T) -> Result<(), PluginError> {
+        status(&format!("AudioUnitSetProperty {property}"), unsafe {
+            AudioUnitSetProperty(
+                self.0,
+                property,
+                scope,
+                0,
+                ptr::from_ref(value).cast(),
+                size_of::<T>() as u32,
+            )
+        })
+    }
+
+    // The caller chooses the native ABI type for the specific property.
+    unsafe fn get<T>(&self, property: u32, element: u32) -> Result<T, PluginError> {
+        let mut value = MaybeUninit::<T>::zeroed();
+        let mut size = size_of::<T>() as u32;
+        status(&format!("AudioUnitGetProperty {property}"), unsafe {
+            AudioUnitGetProperty(
+                self.0,
+                property,
+                GLOBAL,
+                element,
+                NonNull::new(value.as_mut_ptr()).unwrap().cast(),
+                NonNull::from(&mut size),
+            )
+        })?;
+        if size as usize != size_of::<T>() {
+            return Err(PluginError::Protocol("unexpected Audio Unit property size"));
+        }
+        Ok(unsafe { value.assume_init() })
+    }
+}
+
+impl Instance {
+    fn close(&mut self) -> Result<(), PluginError> {
+        let unit = std::mem::replace(&mut self.0, ptr::null_mut());
+        if unit.is_null() {
+            return Ok(());
+        }
+        // The render callback context remains alive until the instance has been disposed.
+        let uninitialize = unsafe { AudioUnitUninitialize(unit) };
+        let dispose = unsafe { AudioComponentInstanceDispose(unit) };
+        status("AudioUnitUninitialize", uninitialize)?;
+        status("AudioComponentInstanceDispose", dispose)
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+pub struct Unit {
+    instance: Instance,
+    context: Box<RenderContext>,
+    pub info: PluginInfo,
+    position: u64,
+}
+
+impl Unit {
+    pub fn open(id: PluginId, sample_rate: u32) -> Result<Self, PluginError> {
+        if !(8_000..=192_000).contains(&sample_rate) {
+            return Err(PluginError::InvalidRequest("sample rate outside 8–192 kHz"));
+        }
+        let component =
+            find(id)?.ok_or_else(|| PluginError::Worker(format!("Audio Unit {id} is missing")))?;
+        let descriptor = descriptor(id, component)?;
+        let mut handle = ptr::null_mut();
+        status("AudioComponentInstanceNew", unsafe {
+            AudioComponentInstanceNew(component, NonNull::from(&mut handle))
+        })?;
+        if handle.is_null() {
+            return Err(PluginError::Protocol("Audio Unit instance missing"));
+        }
+        let context = Box::new(RenderContext {
+            call: Cell::new(None),
+        });
+        // On an early return, dispose the unit before releasing its callback context.
+        let instance = Instance(handle);
+        let format = AudioStreamBasicDescription {
+            mSampleRate: f64::from(sample_rate),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: SAMPLE_BYTES,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: SAMPLE_BYTES,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: SAMPLE_BYTES * 8,
+            mReserved: 0,
+        };
+        instance.set(kAudioUnitProperty_MaximumFramesPerSlice, GLOBAL, &FRAMES)?;
+        instance.set(
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input,
+            &format,
+        )?;
+        instance.set(
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Output,
+            &format,
+        )?;
+        let user_data = ptr::from_ref(context.as_ref()).cast_mut().cast();
+        let callback = AURenderCallbackStruct {
+            inputProc: Some(pull_input),
+            inputProcRefCon: user_data,
+        };
+        instance.set(
+            kAudioUnitProperty_SetRenderCallback,
+            kAudioUnitScope_Input,
+            &callback,
+        )?;
+        status("AudioUnitInitialize", unsafe {
+            AudioUnitInitialize(handle)
+        })?;
+
+        let latency: f64 = unsafe { instance.get(kAudioUnitProperty_Latency, 0)? };
+        let latency_frames = (latency * f64::from(sample_rate)).round();
+        if !(0.0..=f64::from(u32::MAX)).contains(&latency_frames) {
+            return Err(PluginError::Protocol("invalid Audio Unit latency"));
+        }
+        let parameters = [
+            (kLowPassParam_CutoffFrequency, "Cutoff Frequency"),
+            (kLowPassParam_Resonance, "Resonance"),
+        ]
+        .into_iter()
+        .map(|(id, name)| {
+            let native: AudioUnitParameterInfo =
+                unsafe { instance.get(kAudioUnitProperty_ParameterInfo, id)? };
+            if native
+                .flags
+                .contains(AudioUnitParameterOptions::Flag_CFNameRelease)
+            {
+                if let Some(value) = NonNull::new(native.cfNameString.cast_mut()) {
+                    drop(unsafe { CFRetained::from_raw(value) });
+                }
+                if let Some(value) = NonNull::new(native.unitName.cast_mut()) {
+                    drop(unsafe { CFRetained::from_raw(value) });
+                }
+            }
+            if !native.flags.contains(
+                AudioUnitParameterOptions::Flag_IsReadable
+                    | AudioUnitParameterOptions::Flag_IsWritable,
+            ) || !native.minValue.is_finite()
+                || !native.maxValue.is_finite()
+                || !(native.minValue..=native.maxValue).contains(&native.defaultValue)
+            {
+                return Err(PluginError::Protocol(
+                    "invalid Audio Unit parameter metadata",
+                ));
+            }
+            Ok(ParameterInfo {
+                id,
+                name: name.to_owned(),
+                min: native.minValue,
+                max: native.maxValue,
+                default: native.defaultValue,
+            })
+        })
+        .collect::<Result<Vec<_>, PluginError>>()?;
+        Ok(Self {
+            instance,
+            context,
+            position: 0,
+            info: PluginInfo {
+                descriptor,
+                sample_rate,
+                latency_frames: latency_frames as u32,
+                parameter_timing: ParameterTiming::BlockStart,
+                parameters,
+            },
+        })
+    }
+
+    pub fn close(mut self) -> Result<(), PluginError> {
+        self.instance.close()
+    }
+
+    pub fn parameter(&self, id: u32) -> Result<f32, PluginError> {
+        let mut value = 0.0;
+        status("AudioUnitGetParameter", unsafe {
+            AudioUnitGetParameter(self.instance.0, id, GLOBAL, 0, NonNull::from(&mut value))
+        })?;
+        if !value.is_finite() {
+            return Err(PluginError::Protocol("non-finite Audio Unit parameter"));
+        }
+        Ok(value)
+    }
+
+    fn validate_parameter(&self, id: u32, value: f32) -> Result<(), PluginError> {
+        if !self
+            .info
+            .parameters
+            .iter()
+            .any(|param| param.id == id && (param.min..=param.max).contains(&value))
+        {
+            return Err(PluginError::InvalidRequest(
+                "unknown parameter or value outside its range",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn set_parameter(&self, id: u32, value: f32) -> Result<(), PluginError> {
+        self.validate_parameter(id, value)?;
+        status("AudioUnitSetParameter", unsafe {
+            AudioUnitSetParameter(self.instance.0, id, GLOBAL, 0, value, 0)
+        })
+    }
+
+    pub fn state(&self) -> Result<PluginState, PluginError> {
+        let state: *mut CFDictionary =
+            unsafe { self.instance.get(kAudioUnitProperty_ClassInfo, 0)? };
+        let state = NonNull::new(state).ok_or(PluginError::InvalidState)?;
+        let state = unsafe { CFRetained::from_raw(state) };
+        let data = unsafe {
+            CFPropertyListCreateData(
+                None,
+                Some(&state),
+                CFPropertyListFormat::BinaryFormat_v1_0,
+                0,
+                ptr::null_mut(),
+            )
+        }
+        .ok_or(PluginError::InvalidState)?;
+        PluginState::from_bytes(self.info.descriptor.id, data.to_vec())
+    }
+
+    pub fn restore(&self, state: &PluginState) -> Result<(), PluginError> {
+        state.validate_for(self.info.descriptor.id)?;
+        if !state.as_bytes().starts_with(b"bplist00") {
+            return Err(PluginError::InvalidState);
+        }
+        let bytes = CFData::from_bytes(state.as_bytes());
+        let state = unsafe {
+            CFPropertyListCreateWithData(None, Some(&bytes), 0, ptr::null_mut(), ptr::null_mut())
+        }
+        .and_then(|object| object.downcast::<CFDictionary>().ok())
+        .ok_or(PluginError::InvalidState)?;
+        let description = component_description(self.info.descriptor.id);
+        // A parsed property list has CF object values and CFString dictionary keys.
+        let fields = unsafe { state.cast_unchecked::<CFString, CFType>() };
+        for (key, expected) in [
+            ("type", description.componentType),
+            ("subtype", description.componentSubType),
+            ("manufacturer", description.componentManufacturer),
+        ] {
+            let value = fields
+                .get(&CFString::from_str(key))
+                .and_then(|value| value.downcast::<CFNumber>().ok())
+                .and_then(|value| value.as_i64());
+            if value != Some(i64::from(expected)) {
+                return Err(PluginError::InvalidState);
+            }
+        }
+        self.instance.set(
+            kAudioUnitProperty_ClassInfo,
+            GLOBAL,
+            &CFRetained::as_ptr(&state).as_ptr(),
+        )
+    }
+
+    pub fn process(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+    ) -> Result<AudioBlock, PluginError> {
+        if events.len() > MAX_EVENTS
+            || events.iter().any(|event| event.frame_offset != 0)
+            || input.iter().flatten().any(|value| !value.is_finite())
+        {
+            return Err(PluginError::InvalidRequest(
+                "AULowpass automation is limited to block boundaries",
+            ));
+        }
+        for event in events {
+            self.validate_parameter(event.id, event.value)?;
+        }
+        for event in events {
+            self.set_parameter(event.id, event.value)?;
+        }
+        let mut planar_input = Planar([[0.0; BLOCK_FRAMES]; 2]);
+        for (frame, &[left, right]) in input.iter().enumerate() {
+            planar_input.0[0][frame] = left;
+            planar_input.0[1][frame] = right;
+        }
+        let mut output = Planar([[0.0; BLOCK_FRAMES]; 2]);
+        let mut buffers = StereoBuffers {
+            count: 2,
+            buffers: output.0.each_mut().map(|samples| AudioBuffer {
+                mNumberChannels: 1,
+                mDataByteSize: FRAMES * SAMPLE_BYTES,
+                mData: samples.as_mut_ptr().cast(),
+            }),
+        };
+        // Sample-time precision must remain sufficient for exact block offsets.
+        if self.position >= (1 << 53) - BLOCK_FRAMES as u64 {
+            return Err(PluginError::InvalidRequest(
+                "render exceeds Audio Unit timeline precision",
+            ));
+        }
+        let sample_time = self.position as f64;
+        let mut time: AudioTimeStamp = unsafe { std::mem::zeroed() };
+        time.mSampleTime = sample_time;
+        time.mFlags = AudioTimeStampFlags::SampleTimeValid;
+        self.context.call.set(Some(RenderCall {
+            sample_time,
+            input: planar_input
+                .0
+                .each_mut()
+                .map(|samples| samples.as_mut_ptr()),
+        }));
+        let mut flags = AudioUnitRenderActionFlags::empty();
+        // AUv2 pulls input synchronously within AudioUnitRender.
+        let result = unsafe {
+            AudioUnitRender(
+                self.instance.0,
+                &mut flags,
+                NonNull::from(&mut time),
+                0,
+                FRAMES,
+                NonNull::from(&mut buffers).cast(),
+            )
+        };
+        self.context.call.set(None);
+        status("AudioUnitRender", result)?;
+        if buffers.count != 2
+            || buffers
+                .buffers
+                .iter()
+                .zip(output.0.each_mut())
+                .any(|(buffer, samples)| {
+                    buffer.mData != samples.as_mut_ptr().cast()
+                        || buffer.mDataByteSize != FRAMES * SAMPLE_BYTES
+                        || buffer.mNumberChannels != 1
+                })
+        {
+            return Err(PluginError::Protocol(
+                "unexpected Audio Unit output buffers",
+            ));
+        }
+        if output.0.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(PluginError::Protocol("non-finite Audio Unit output"));
+        }
+        self.position += u64::from(FRAMES);
+        Ok(std::array::from_fn(|index| {
+            [output.0[0][index], output.0[1][index]]
+        }))
+    }
+}
+
+#[repr(align(16))]
+struct Planar([[f32; BLOCK_FRAMES]; 2]);
+
+#[repr(C)]
+struct StereoBuffers {
+    count: u32,
+    buffers: [AudioBuffer; 2],
+}
+
+#[derive(Clone, Copy)]
+struct RenderCall {
+    sample_time: f64,
+    input: [*mut f32; 2],
+}
+
+struct RenderContext {
+    call: Cell<Option<RenderCall>>,
+}
+
+unsafe extern "C-unwind" fn pull_input(
+    context: NonNull<c_void>,
+    _flags: NonNull<AudioUnitRenderActionFlags>,
+    time: NonNull<AudioTimeStamp>,
+    bus: u32,
+    frames: u32,
+    buffers: *mut AudioBufferList,
+) -> i32 {
+    let context = unsafe { context.cast::<RenderContext>().as_ref() };
+    let Some(call) = context.call.get() else {
+        return kAudioUnitErr_NoConnection;
+    };
+    if bus != 0 || buffers.is_null() || unsafe { (*buffers).mNumberBuffers } != 2 || frames > FRAMES
+    {
+        return kAudioUnitErr_InvalidPropertyValue;
+    }
+    let offset = unsafe { time.as_ref().mSampleTime } - call.sample_time;
+    if !(0.0..=f64::from(FRAMES - frames)).contains(&offset) || offset.fract() != 0.0 {
+        return kAudioUnitErr_InvalidPropertyValue;
+    }
+    let buffers = unsafe { &mut (*buffers.cast::<StereoBuffers>()).buffers };
+    for (buffer, samples) in buffers.iter_mut().zip(call.input) {
+        let source = unsafe { samples.add(offset as usize) };
+        if buffer.mData.is_null() {
+            buffer.mData = source.cast();
+        } else if buffer.mDataByteSize >= frames * SAMPLE_BYTES {
+            unsafe { ptr::copy(source, buffer.mData.cast::<f32>(), frames as usize) };
+        } else {
+            return kAudioUnitErr_InvalidPropertyValue;
+        }
+        buffer.mNumberChannels = 1;
+        buffer.mDataByteSize = frames * SAMPLE_BYTES;
+    }
+    0
+}

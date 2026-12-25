@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use crate::{
+    AudioDeviceInfo, Counters, IoError, OutputConfig, OutputProblem, OutputSettings, backend_error,
+    verify_setting, write_output,
+};
+use coreaudio::audio_unit::{
+    AudioUnit, Element, IOType, Scope,
+    macos_helpers::{get_audio_device_ids, get_default_device_id},
+};
+use ndms_realtime::AudioEndpoint;
+use objc2_audio_toolbox::{
+    AURenderCallbackStruct, AudioUnitRenderActionFlags, kAudioOutputUnitProperty_CurrentDevice,
+    kAudioOutputUnitProperty_EnableIO, kAudioUnitErr_FormatNotSupported,
+    kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat,
+};
+use objc2_core_audio::{
+    AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectPropertyAddress,
+    kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceIsAlive,
+    kAudioDevicePropertyDeviceUID, kAudioDevicePropertyLatency,
+    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertySafetyOffset,
+    kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+    kAudioObjectPropertyScopeOutput,
+};
+use objc2_core_audio_types::{
+    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
+    kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM,
+};
+use objc2_core_foundation::{CFRetained, CFString};
+use std::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    mem::{MaybeUninit, offset_of, size_of},
+    ptr::{NonNull, null},
+    slice,
+    sync::Arc,
+};
+
+fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress {
+        mSelector: selector,
+        mScope: scope,
+        mElement: kAudioObjectPropertyElementMain,
+    }
+}
+
+unsafe fn property<T: Copy>(device: u32, selector: u32, scope: u32) -> Option<T> {
+    let mut address = address(selector, scope);
+    let mut bytes = size_of::<T>() as u32;
+    let mut value = MaybeUninit::<T>::uninit();
+    // The caller selects the documented C type for each fixed-size property.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            NonNull::from(&mut address),
+            0,
+            null(),
+            NonNull::from(&mut bytes),
+            NonNull::from(&mut value).cast(),
+        )
+    };
+    if status == 0 && bytes as usize == size_of::<T>() {
+        Some(unsafe { value.assume_init() })
+    } else {
+        None
+    }
+}
+
+fn string_property(device: u32, selector: u32) -> Option<String> {
+    let raw =
+        unsafe { property::<*mut CFString>(device, selector, kAudioObjectPropertyScopeGlobal) }?;
+    // CoreAudio transfers a retained CFString for the device name and UID.
+    let owned = unsafe { CFRetained::from_raw(NonNull::new(raw)?) };
+    Some(owned.to_string())
+}
+
+fn sample_rate(device: u32) -> Option<u32> {
+    let rate = unsafe {
+        property::<f64>(
+            device,
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+        )
+    }?;
+    (rate >= 1.0 && rate <= f64::from(u32::MAX) && rate.fract() == 0.0).then_some(rate as u32)
+}
+
+fn buffer_frames(device: u32) -> Option<u32> {
+    unsafe {
+        property::<u32>(
+            device,
+            kAudioDevicePropertyBufferFrameSize,
+            kAudioObjectPropertyScopeGlobal,
+        )
+    }
+    .filter(|frames| *frames != 0)
+}
+
+fn output_latency_frames(device: u32, buffer: Option<u32>) -> Option<u32> {
+    let scope = kAudioObjectPropertyScopeOutput;
+    let device_latency = unsafe { property::<u32>(device, kAudioDevicePropertyLatency, scope) }?;
+    let safety = unsafe { property::<u32>(device, kAudioDevicePropertySafetyOffset, scope) }?;
+    buffer?.checked_add(device_latency)?.checked_add(safety)
+}
+
+fn channels(device: u32, scope: u32) -> Option<u16> {
+    let mut address = address(kAudioDevicePropertyStreamConfiguration, scope);
+    let mut bytes = 0;
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(
+            device,
+            NonNull::from(&mut address),
+            0,
+            null(),
+            NonNull::from(&mut bytes),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    if bytes == 0 {
+        return Some(0);
+    }
+
+    let capacity = bytes;
+    let mut storage = vec![0u64; (bytes as usize).div_ceil(size_of::<u64>())];
+    // CoreAudio writes a variable-length AudioBufferList with native alignment.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            NonNull::from(&mut address),
+            0,
+            null(),
+            NonNull::from(&mut bytes),
+            NonNull::new(storage.as_mut_ptr().cast())?,
+        )
+    };
+    if status != 0 || bytes > capacity || (bytes as usize) < size_of::<u32>() {
+        return None;
+    }
+    let list = storage.as_ptr().cast::<AudioBufferList>();
+    let count = unsafe { (*list).mNumberBuffers as usize };
+    let offset = offset_of!(AudioBufferList, mBuffers);
+    let list_size = offset.checked_add(count.checked_mul(size_of::<AudioBuffer>())?)?;
+    if list_size > bytes as usize {
+        return None;
+    }
+    let data = unsafe {
+        storage
+            .as_ptr()
+            .cast::<u8>()
+            .add(offset)
+            .cast::<AudioBuffer>()
+    };
+    unsafe { slice::from_raw_parts(data, count) }
+        .iter()
+        .try_fold(0u16, |sum, buffer| {
+            sum.checked_add(u16::try_from(buffer.mNumberChannels).ok()?)
+        })
+}
+
+fn id(device: u32) -> Option<String> {
+    string_property(device, kAudioDevicePropertyDeviceUID).map(|uid| format!("coreaudio:{uid}"))
+}
+
+fn device_ids() -> Result<Vec<u32>, IoError> {
+    get_audio_device_ids().map_err(|error| backend_error("enumeration", error))
+}
+
+pub(crate) fn enumerate() -> Result<Vec<AudioDeviceInfo>, IoError> {
+    let default_output = get_default_device_id(false);
+    let default_input = get_default_device_id(true);
+    let mut result = Vec::new();
+    for device in device_ids()? {
+        let (Some(id), Some(name)) = (
+            id(device),
+            string_property(device, kAudioObjectPropertyName),
+        ) else {
+            continue;
+        };
+        result.push(AudioDeviceInfo {
+            id,
+            name,
+            is_default_output: Some(device) == default_output,
+            is_default_input: Some(device) == default_input,
+            input_channels: channels(device, kAudioObjectPropertyScopeInput),
+            output_channels: channels(device, kAudioObjectPropertyScopeOutput),
+            sample_rate: sample_rate(device),
+            buffer_frames: buffer_frames(device),
+        });
+    }
+    result.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(result)
+}
+
+pub(crate) struct Device {
+    id: u32,
+    requested_buffer: Option<u32>,
+}
+
+impl Device {
+    pub(crate) fn prepare(settings: &OutputSettings) -> Result<(Self, OutputConfig), IoError> {
+        let device = match &settings.device_id {
+            Some(selected) => {
+                if selected
+                    .strip_prefix("coreaudio:")
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(IoError::InvalidAudioDeviceId(selected.clone()));
+                }
+                device_ids()?
+                    .into_iter()
+                    .find(|candidate| id(*candidate).as_ref() == Some(selected))
+                    .ok_or_else(|| IoError::AudioDeviceUnavailable(selected.clone()))?
+            }
+            None => get_default_device_id(false).ok_or(IoError::NoDefaultOutput)?,
+        };
+        let device_id = id(device).ok_or(IoError::UnknownSetting("device ID"))?;
+        let device_name = string_property(device, kAudioObjectPropertyName)
+            .ok_or(IoError::UnknownSetting("device name"))?;
+        let channels = channels(device, kAudioObjectPropertyScopeOutput)
+            .ok_or(IoError::UnknownSetting("output channel count"))?;
+        settings.pair.validate(channels)?;
+        let sample_rate = sample_rate(device).ok_or(IoError::UnknownSetting("sample rate"))?;
+        let buffer_frames = buffer_frames(device);
+        verify_setting("sample rate", settings.sample_rate, Some(sample_rate))?;
+        verify_setting("buffer frames", settings.buffer_frames, buffer_frames)?;
+
+        Ok((
+            Self {
+                id: device,
+                requested_buffer: settings.buffer_frames,
+            },
+            OutputConfig {
+                device_id,
+                device_name,
+                sample_rate,
+                channels,
+                pair: settings.pair,
+                buffer_frames,
+                latency_frames: output_latency_frames(device, buffer_frames),
+                sample_format: "f32".into(),
+            },
+        ))
+    }
+
+    pub(crate) fn start(
+        self,
+        mut config: OutputConfig,
+        endpoint: AudioEndpoint,
+        counters: Arc<Counters>,
+    ) -> Result<(Stream, OutputConfig), IoError> {
+        let mut stream = Stream {
+            unit: AudioUnit::new_uninitialized(IOType::HalOutput)
+                .map_err(|error| backend_error("HAL output unit creation", error))?,
+            callback: Box::new(UnsafeCell::new(Callback {
+                endpoint,
+                config: config.clone(),
+                counters,
+            })),
+            device: self.id,
+            expected_rate: config.sample_rate,
+            expected_channels: config.channels,
+        };
+        let unit = &mut stream.unit;
+        unit.set_property(
+            kAudioOutputUnitProperty_EnableIO,
+            Scope::Input,
+            Element::Input,
+            Some(&0u32),
+        )
+        .map_err(|error| backend_error("disable input", error))?;
+        unit.set_property(
+            kAudioOutputUnitProperty_CurrentDevice,
+            Scope::Global,
+            Element::Output,
+            Some(&self.id),
+        )
+        .map_err(|error| backend_error("select output", error))?;
+
+        let frame_bytes = u32::from(config.channels) * size_of::<f32>() as u32;
+        let format = AudioStreamBasicDescription {
+            mSampleRate: f64::from(config.sample_rate),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagsNativeFloatPacked,
+            mBytesPerPacket: frame_bytes,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: frame_bytes,
+            mChannelsPerFrame: u32::from(config.channels),
+            mBitsPerChannel: 32,
+            mReserved: 0,
+        };
+        unit.set_property(
+            kAudioUnitProperty_StreamFormat,
+            Scope::Input,
+            Element::Output,
+            Some(&format),
+        )
+        .map_err(|error| backend_error("configure output", error))?;
+        let render = AURenderCallbackStruct {
+            inputProc: Some(render_callback),
+            inputProcRefCon: stream.callback.get().cast(),
+        };
+        unit.set_property(
+            kAudioUnitProperty_SetRenderCallback,
+            Scope::Input,
+            Element::Output,
+            Some(&render),
+        )
+        .map_err(|error| backend_error("install output callback", error))?;
+        unit.initialize()
+            .map_err(|error| backend_error("initialize output", error))?;
+        let actual = unit
+            .output_stream_format()
+            .map_err(|error| backend_error("read output format", error))?;
+        if actual.sample_rate != format.mSampleRate || actual.channels != format.mChannelsPerFrame {
+            return Err(IoError::UnsupportedOutputConfig);
+        }
+        config.buffer_frames = buffer_frames(self.id);
+        config.latency_frames = output_latency_frames(self.id, config.buffer_frames);
+        verify_setting("buffer frames", self.requested_buffer, config.buffer_frames)?;
+        if stream.problem().is_some() {
+            return Err(IoError::AudioDeviceUnavailable(config.device_id));
+        }
+        stream
+            .unit
+            .start()
+            .map_err(|error| backend_error("start output", error))?;
+        Ok((stream, config))
+    }
+}
+
+pub(crate) struct Stream {
+    // Dropping the unit stops and disposes CoreAudio before the callback storage is freed.
+    unit: AudioUnit,
+    callback: Box<UnsafeCell<Callback>>,
+    device: u32,
+    expected_rate: u32,
+    expected_channels: u16,
+}
+
+impl Stream {
+    pub(crate) fn problem(&self) -> Option<OutputProblem> {
+        let alive = unsafe {
+            property::<u32>(
+                self.device,
+                kAudioDevicePropertyDeviceIsAlive,
+                kAudioObjectPropertyScopeGlobal,
+            )
+        };
+        if alive.is_none_or(|alive| alive == 0) {
+            return Some(OutputProblem::DeviceUnavailable);
+        }
+        if sample_rate(self.device) != Some(self.expected_rate)
+            || channels(self.device, kAudioObjectPropertyScopeOutput)
+                != Some(self.expected_channels)
+        {
+            return Some(OutputProblem::StreamInvalidated);
+        }
+        None
+    }
+}
+
+struct Callback {
+    endpoint: AudioEndpoint,
+    config: OutputConfig,
+    counters: Arc<Counters>,
+}
+
+unsafe extern "C-unwind" fn render_callback(
+    context: NonNull<c_void>,
+    _flags: NonNull<AudioUnitRenderActionFlags>,
+    _time: NonNull<AudioTimeStamp>,
+    _bus: u32,
+    frames: u32,
+    buffers: *mut AudioBufferList,
+) -> i32 {
+    // This output-only AudioUnit serializes calls to its interleaved render callback.
+    let context = unsafe { &mut *context.cast::<Callback>().as_ptr() };
+    if frames == 0 {
+        return 0;
+    }
+    let channels = usize::from(context.config.channels);
+    let Some(samples) = (frames as usize).checked_mul(channels) else {
+        return kAudioUnitErr_FormatNotSupported;
+    };
+    if buffers.is_null() || unsafe { (*buffers).mNumberBuffers } != 1 {
+        context
+            .counters
+            .invalidate(OutputProblem::StreamInvalidated);
+        return kAudioUnitErr_FormatNotSupported;
+    }
+    let buffer = unsafe { &(*buffers).mBuffers[0] };
+    if buffer.mNumberChannels as usize != channels
+        || buffer.mDataByteSize as usize != samples.saturating_mul(size_of::<f32>())
+        || buffer.mData.is_null()
+        || !buffer.mData.cast::<f32>().is_aligned()
+    {
+        context
+            .counters
+            .invalidate(OutputProblem::StreamInvalidated);
+        return kAudioUnitErr_FormatNotSupported;
+    }
+    let output = unsafe { slice::from_raw_parts_mut(buffer.mData.cast::<f32>(), samples) };
+    write_output(
+        &mut context.endpoint,
+        output,
+        &context.config,
+        &context.counters,
+        |sample| sample,
+    );
+    0
+}

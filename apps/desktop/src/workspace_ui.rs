@@ -1,0 +1,1136 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{
+    self, Align, Button, Context, Key, Layout, Rect, RichText, Sense, Stroke, Ui, ViewportBuilder,
+    ViewportClass, ViewportId, pos2, vec2,
+};
+use ndms_session::Command;
+
+use crate::song::ClipContent;
+use crate::theme::*;
+use crate::{Action, Desktop, Inspector, Modal, Transition, Workspace, files, mixer};
+
+impl Desktop {
+    pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.top(ctx, actions);
+        self.footer(ctx, actions);
+        if self.workspace.is_some() {
+            self.transport(ctx, actions);
+            if self.show_mixer && !self.detached {
+                self.mixer_dock(ctx, actions);
+            }
+            if self.show_inspector {
+                self.inspect(ctx, actions);
+            }
+            self.timeline(ctx, actions);
+            if self.show_mixer && self.detached {
+                self.mixer_window(ctx, actions);
+            }
+        } else {
+            self.welcome(ctx, actions);
+        }
+        if self.modal.is_none()
+            && let Some(settings) = self
+                .devices
+                .show(ctx, &self.playback, self.workspace.is_some())
+        {
+            actions.push(Action::Connect(settings));
+        }
+        self.dialog(ctx, actions);
+    }
+
+    fn top(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        egui::TopBottomPanel::top("project-bar")
+            .exact_height(60.0)
+            .frame(panel(PANEL, 16, 0))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    mark(ui, 29.0);
+                    ui.label(strong("NDMS", 17.0));
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(3.0);
+                    ui.menu_button("File", |ui| {
+                        menu(
+                            ui,
+                            "New project",
+                            "⌘N",
+                            true,
+                            Action::Transition(Transition::New),
+                            actions,
+                        );
+                        menu(ui, "Open project…", "⌘O", true, Action::OpenPicker, actions);
+                        if !self.recent.is_empty() {
+                            ui.menu_button("Open recent", |ui| {
+                                for path in &self.recent {
+                                    if ui
+                                        .button(files::title(path))
+                                        .on_hover_text(path.to_string_lossy())
+                                        .clicked()
+                                    {
+                                        actions.push(Action::Transition(Transition::Open(
+                                            path.clone(),
+                                        )));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        menu(
+                            ui,
+                            "Save as…",
+                            "⌘S",
+                            self.workspace.is_some(),
+                            Action::SaveAs { version: false },
+                            actions,
+                        );
+                        menu(
+                            ui,
+                            "Save version as…",
+                            "",
+                            self.workspace.is_some(),
+                            Action::SaveAs { version: true },
+                            actions,
+                        );
+                        menu(
+                            ui,
+                            "Version history…",
+                            "",
+                            self.path().is_some(),
+                            Action::History,
+                            actions,
+                        );
+                        ui.separator();
+                        menu(
+                            ui,
+                            "Export WAV…",
+                            "⌘E",
+                            self.export_ready(),
+                            Action::Export,
+                            actions,
+                        );
+                        menu(
+                            ui,
+                            "Crash recovery…",
+                            "",
+                            self.recovery_offer.is_some(),
+                            Action::Recovery,
+                            actions,
+                        );
+                        menu(
+                            ui,
+                            "Quit NDMS",
+                            "⌘Q",
+                            true,
+                            Action::Transition(Transition::Quit),
+                            actions,
+                        );
+                    });
+                    if let Some(workspace) = &self.workspace {
+                        ui.menu_button("Edit", |ui| {
+                            menu(
+                                ui,
+                                "Undo",
+                                "⌘Z",
+                                workspace.session.can_undo(),
+                                Action::Undo,
+                                actions,
+                            );
+                            menu(
+                                ui,
+                                "Redo",
+                                "⇧⌘Z",
+                                workspace.session.can_redo(),
+                                Action::Redo,
+                                actions,
+                            );
+                            ui.separator();
+                            menu(
+                                ui,
+                                "Rename track…",
+                                "F2",
+                                workspace.arrangement.selection.is_some(),
+                                Action::Rename,
+                                actions,
+                            );
+                        });
+                        ui.add_space(9.0);
+                        ui.separator();
+                        ui.add_space(7.0);
+                        ui.add_sized(
+                            [180.0, 27.0],
+                            egui::Label::new(strong(workspace.title(), 17.0))
+                                .truncate()
+                                .halign(Align::Min),
+                        )
+                        .on_hover_text(
+                            workspace
+                                .path()
+                                .map_or("Untitled".into(), |path| path.to_string_lossy()),
+                        );
+                        if workspace.session.is_dirty() {
+                            ui.label(RichText::new("Unsaved").size(11.0).color(AMBER));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(quiet_button("Devices"))
+                            .on_hover_text("Audio output and MIDI ports")
+                            .clicked()
+                        {
+                            actions.push(Action::DeviceWindow);
+                        }
+                        if self.workspace.is_some() {
+                            if ui
+                                .add_enabled(self.export_ready(), quiet_button("Export WAV…"))
+                                .on_disabled_hover_text(self.render_block_reason())
+                                .clicked()
+                            {
+                                actions.push(Action::Export);
+                            }
+                            if ui
+                                .add(primary_button("Save as…"))
+                                .on_hover_text("Save a new .nota bundle  ·  ⌘S")
+                                .clicked()
+                            {
+                                actions.push(Action::SaveAs { version: false });
+                            }
+                        } else if ui
+                            .add(quiet_button("Open…"))
+                            .on_hover_text("Open a .nota bundle  ·  ⌘O")
+                            .clicked()
+                        {
+                            actions.push(Action::OpenPicker);
+                        }
+                    });
+                });
+                let rect = ui.max_rect();
+                ui.painter()
+                    .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE));
+            });
+    }
+
+    fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let playing = self.playback.playing;
+        let beat = self.playback.beat;
+        let current_meter = workspace.song.meter.at_beat(beat);
+        let bar = workspace.song.meter.bar_at_beat(beat);
+        let pulse = (beat - workspace.song.meter.beat_at_bar(bar))
+            / (4.0 / f64::from(current_meter.marker.denominator));
+        let format_position = format!(
+            "{:02}.{:02}",
+            bar.saturating_add(1),
+            (pulse.floor() as u32).saturating_add(1)
+        );
+        let seconds = workspace.song.tempo.seconds_at(beat).max(0.0);
+        let elapsed = format!(
+            "{:02}:{:02}.{:03}",
+            (seconds as u64) / 60,
+            (seconds as u64) % 60,
+            (seconds.fract() * 1000.0) as u32
+        );
+        egui::TopBottomPanel::top("transport")
+            .exact_height(68.0)
+            .frame(panel(BASE, 15, 0))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let rewind = ui
+                        .add_sized([38.0, 34.0], quiet_button("|<"))
+                        .on_hover_text("Return to the start  ·  Home");
+                    rewind.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Return to start")
+                    });
+                    if rewind.clicked() {
+                        actions.push(Action::Seek(0.0));
+                    }
+                    let play = if playing { "Pause" } else { "Play" };
+                    let button = if playing {
+                        primary_button(play)
+                    } else {
+                        quiet_button(play)
+                    };
+                    if ui
+                        .add_enabled_ui(
+                            (workspace.playable() && !self.playback.preparing) || playing,
+                            |ui| ui.add_sized([64.0, 34.0], button),
+                        )
+                        .inner
+                        .on_hover_text("Playback  ·  Space")
+                        .on_disabled_hover_text("Play needs a supported audio arrangement")
+                        .clicked()
+                    {
+                        actions.push(Action::PlayStop);
+                    }
+                    if ui
+                        .add_sized([52.0, 34.0], quiet_button("Stop"))
+                        .on_hover_text("Stop and rewind")
+                        .clicked()
+                    {
+                        actions.push(Action::Stop);
+                    }
+                    ui.add_space(6.0);
+                    well(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(digits(&format_position, 22.0).color(AMBER));
+                            ui.add_space(4.0);
+                            ui.label(digits(&elapsed, 11.0).color(MUTED));
+                        });
+                    });
+                    well(ui, |ui| {
+                        ui.label(secondary("Tempo"));
+                        if workspace.song.automated_tempo {
+                            ui.label(digits(
+                                format!("{:.1}", workspace.song.tempo.bpm_at(beat)),
+                                12.0,
+                            ))
+                            .on_hover_text("Tempo follows the project's automation lane");
+                        } else if let Some(bpm) = mixer::number(
+                            ui,
+                            workspace.song.base_bpm,
+                            20.0..=300.0,
+                            0.1,
+                            1,
+                            "Tempo in BPM",
+                        ) {
+                            actions.push(Action::Commands(vec![Command::SetTempo { bpm }]));
+                        }
+                        ui.label(secondary("BPM"));
+                    });
+                    well(ui, |ui| {
+                        ui.label(secondary("Beat"));
+                        if let Some(beat) =
+                            mixer::number(ui, beat + 1.0, 1.0..=1.0e9, 0.1, 2, "Playhead beat")
+                        {
+                            actions.push(Action::Seek(beat - 1.0));
+                        }
+                        ui.label(
+                            digits(
+                                format!(
+                                    "{}/{}",
+                                    current_meter.marker.numerator,
+                                    current_meter.marker.denominator
+                                ),
+                                12.0,
+                            )
+                            .color(MUTED),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .toggle_value(&mut self.show_inspector, "Inspector")
+                            .changed()
+                        {
+                            ctx.request_repaint();
+                        }
+                        if ui.toggle_value(&mut self.show_mixer, "Mixer").changed() {
+                            ctx.request_repaint();
+                        }
+                        if ui
+                            .add_enabled(workspace.session.can_redo(), quiet_button("Redo"))
+                            .on_hover_text("Redo  ·  ⇧⌘Z")
+                            .clicked()
+                        {
+                            actions.push(Action::Redo);
+                        }
+                        if ui
+                            .add_enabled(workspace.session.can_undo(), quiet_button("Undo"))
+                            .on_hover_text("Undo  ·  ⌘Z")
+                            .clicked()
+                        {
+                            actions.push(Action::Undo);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn timeline(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        egui::CentralPanel::default()
+            .frame(panel(CANVAS, 0, 0))
+            .show(ctx, |ui| {
+                panel(PANEL, 13, 8).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(strong("Arrangement", 16.0));
+                        ui.add_space(8.0);
+                        if ui.add(quiet_button("Add audio track")).clicked() {
+                            actions.push(Action::AddTrack);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.toggle_value(&mut workspace.arrangement.follow, "Follow");
+                            if ui
+                                .add(quiet_button("Fit"))
+                                .on_hover_text("Fit project to timeline")
+                                .clicked()
+                            {
+                                workspace
+                                    .arrangement
+                                    .fit(workspace.song.end_beat, ui.max_rect().width() - 204.0);
+                            }
+                            if ui
+                                .add_sized([28.0, 27.0], quiet_button("+"))
+                                .on_hover_text("Zoom in  ·  =")
+                                .clicked()
+                            {
+                                workspace.arrangement.zoom_at(1.25, 0.0);
+                            }
+                            ui.label(
+                                digits(
+                                    format!("{:.0} px/beat", workspace.arrangement.pixels_per_beat),
+                                    10.0,
+                                )
+                                .color(MUTED),
+                            );
+                            if ui
+                                .add_sized([28.0, 27.0], quiet_button("−"))
+                                .on_hover_text("Zoom out  ·  −")
+                                .clicked()
+                            {
+                                workspace.arrangement.zoom_at(0.8, 0.0);
+                            }
+                        });
+                    });
+                });
+                let timeline_bounds = ui.available_rect_before_wrap();
+                let input = workspace.arrangement.show(
+                    ui,
+                    &workspace.song,
+                    &workspace.assets,
+                    self.playback.beat,
+                    self.playback.playing,
+                );
+                if let Some(beat) = input.seek {
+                    actions.push(Action::Seek(beat));
+                }
+                if !input.commands.is_empty() {
+                    actions.push(Action::Commands(input.commands));
+                }
+                if workspace.song.tracks.is_empty() {
+                    let rect = Rect::from_min_max(
+                        timeline_bounds.min + vec2(235.0, 92.0),
+                        timeline_bounds.max - vec2(28.0, 28.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        ui.label(strong("No tracks in this project", 21.0));
+                        ui.add_space(6.0);
+                        if ui.add(primary_button("Add audio track")).clicked() {
+                            actions.push(Action::AddTrack);
+                        }
+                    });
+                }
+            });
+    }
+
+    fn mixer_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .expect("a dock requires a workspace");
+        egui::TopBottomPanel::bottom("mixer-dock")
+            .exact_height(196.0)
+            .frame(panel(BASE, 13, 5))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter()
+                    .hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
+                ui.horizontal(|ui| {
+                    ui.label(strong("Mixer", 16.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("Pop out")
+                            .on_hover_text("Open mixer in a separate window")
+                            .clicked()
+                        {
+                            self.detached = true;
+                        }
+                    });
+                });
+                let selected = workspace
+                    .arrangement
+                    .selection
+                    .map(|selection| selection.track);
+                let result = mixer::show(
+                    ui,
+                    &workspace.song,
+                    selected,
+                    self.playback.peak,
+                    self.playback.playing,
+                );
+                take_mixer(result, actions);
+            });
+    }
+
+    fn mixer_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .expect("a mixer requires a workspace");
+        let selected = workspace
+            .arrangement
+            .selection
+            .map(|selection| selection.track);
+        let mut dock = false;
+        let mut content = |ui: &mut Ui| {
+            ui.horizontal(|ui| {
+                ui.label(strong(workspace.title(), 16.0));
+                ui.label(
+                    digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0).color(MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dock |= ui.add(quiet_button("Dock mixer")).clicked();
+                });
+            });
+            take_mixer(
+                mixer::show(
+                    ui,
+                    &workspace.song,
+                    selected,
+                    self.playback.peak,
+                    self.playback.playing,
+                ),
+                actions,
+            );
+        };
+        let id = ViewportId::from_hash_of("detached-mixer");
+        ctx.show_viewport_immediate(
+            id,
+            ViewportBuilder::default()
+                .with_title("Mixer · NDMS")
+                .with_inner_size([720.0, 228.0])
+                .with_min_inner_size([440.0, 220.0]),
+            |ctx, class| {
+                if class == ViewportClass::Embedded {
+                    egui::Window::new("Mixer").show(ctx, &mut content);
+                } else {
+                    egui::CentralPanel::default()
+                        .frame(panel(BASE, 13, 10))
+                        .show(ctx, &mut content);
+                }
+            },
+        );
+        if dock || ctx.input_for(id, |input| input.viewport().close_requested()) {
+            self.detached = false;
+        }
+        if self.playback.playing {
+            ctx.request_repaint_after_for(std::time::Duration::from_millis(32), id);
+        }
+    }
+
+    fn inspect(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .expect("the inspector requires a workspace");
+        egui::SidePanel::right("inspector")
+            .exact_width(254.0)
+            .resizable(false)
+            .frame(panel(PANEL, 14, 11))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter()
+                    .vline(rect.left() - 0.5, rect.y_range(), Stroke::new(1.0, LINE));
+                ui.label(strong("Inspector", 16.0));
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.inspector, Inspector::Selection, "Selection");
+                    ui.selectable_value(&mut self.inspector, Inspector::Project, "Project");
+                    let issues = workspace.issue_count();
+                    let label = if issues == 0 {
+                        "Issues".into()
+                    } else {
+                        format!("Issues ({issues})")
+                    };
+                    ui.selectable_value(&mut self.inspector, Inspector::Issues, label);
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("inspector-scroll")
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        match self.inspector {
+                            Inspector::Selection => inspect_selection(ui, workspace, actions),
+                            Inspector::Project => {
+                                ui.label(strong(workspace.title(), 20.0));
+                                let document = workspace.session.document();
+                                property(
+                                    ui,
+                                    "Project format",
+                                    &format!("v{}", document.original_version()),
+                                );
+                                property(ui, "Tracks", &workspace.song.tracks.len().to_string());
+                                property(
+                                    ui,
+                                    "Arrangement clips",
+                                    &workspace
+                                        .song
+                                        .tracks
+                                        .iter()
+                                        .map(|track| track.clips.len())
+                                        .sum::<usize>()
+                                        .to_string(),
+                                );
+                                if let Some(path) = workspace.path() {
+                                    ui.separator();
+                                    ui.label(secondary("Bundle"));
+                                    ui.label(
+                                        RichText::new(path.to_string_lossy())
+                                            .size(11.0)
+                                            .color(MUTED),
+                                    );
+                                    if ui.add(quiet_button("Version history…")).clicked() {
+                                        actions.push(Action::History);
+                                    }
+                                }
+                            }
+                            Inspector::Issues => inspect_issues(ui, workspace),
+                        }
+                    });
+            });
+    }
+
+    fn footer(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        egui::TopBottomPanel::bottom("status")
+            .exact_height(31.0)
+            .frame(panel(PANEL, 13, 0))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let end = self.playback.summary();
+                    let right = ui.fonts_mut(|fonts| {
+                        fonts
+                            .layout_no_wrap(end.clone(), readable(11.0), MUTED)
+                            .size()
+                            .x
+                    }) + 25.0;
+                    let width = (ui.available_width() - right - 55.0).max(40.0);
+                    let unsupported = self
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| matches!(ws.assets.validation, Some(Err(_))));
+                    let (status, color) = if let Some(n) = &self.notice
+                        && n.error
+                    {
+                        (n.message.clone(), DANGER)
+                    } else if unsupported {
+                        ("Playback unavailable for this project".into(), WARNING)
+                    } else if let Some(n) = &self.notice {
+                        (n.message.clone(), INK)
+                    } else if let Some(error) = &self.playback.error {
+                        (error.clone(), DANGER)
+                    } else if let Some(ws) = &self.workspace {
+                        match &ws.assets.validation {
+                            None => ("Checking project media…".into(), MUTED),
+                            Some(Err(_)) => {
+                                ("Playback unavailable for this project".into(), WARNING)
+                            }
+                            Some(Ok(())) if self.playback.preparing => {
+                                ("Updating playback…".into(), MUTED)
+                            }
+                            Some(Ok(())) if self.dirty() => ("Unsaved changes".into(), AMBER),
+                            Some(Ok(())) if self.playback.playing => ("Playing".into(), GREEN),
+                            Some(Ok(())) => ("Ready".into(), MUTED),
+                        }
+                    } else {
+                        ("No project open".into(), MUTED)
+                    };
+                    let text =
+                        egui::Label::new(RichText::new(&status).size(11.0).color(color)).truncate();
+                    ui.add_sized([width, 20.0], text).on_hover_text(&status);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(RichText::new(&end).size(11.0).color(MUTED))
+                                    .frame(false),
+                            )
+                            .on_hover_text("View audio output and MIDI ports")
+                            .clicked()
+                        {
+                            actions.push(Action::DeviceWindow);
+                        }
+                        let issue_count = self.workspace.as_ref().map_or(0, Workspace::issue_count);
+                        if issue_count > 0
+                            && ui.small_button(format!("{issue_count} issues")).clicked()
+                        {
+                            self.inspector = Inspector::Issues;
+                            self.show_inspector = true;
+                        }
+                    });
+                });
+                let rect = ui.max_rect();
+                ui.painter()
+                    .hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, LINE));
+            });
+    }
+
+    fn welcome(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        egui::CentralPanel::default()
+            .frame(panel(CANVAS, 0, 0))
+            .show(ctx, |ui| {
+                let frame = ui.available_rect_before_wrap();
+                let width = frame.width().min(1000.0);
+                let offset = (frame.width() - width) * 0.5;
+                let body = frame.shrink2(vec2(offset + 28.0, 0.0));
+                let split = !self.recent.is_empty();
+                let top = frame.top() + (frame.height() * 0.24).clamp(55.0, 190.0);
+                let left_width = if split {
+                    body.width() * 0.57
+                } else {
+                    body.width()
+                };
+                let left = Rect::from_min_max(
+                    pos2(body.left(), top),
+                    pos2(body.left() + left_width - 25.0, body.bottom()),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+                    mark(ui, 49.0);
+                    ui.add_space(17.0);
+                    ui.label(strong("Open a project", 48.0));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Choose a Nota project bundle to view its arrangement and mix.",
+                        )
+                        .size(16.0)
+                        .color(MUTED),
+                    );
+                    ui.add_space(24.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(primary_button("Open project…"))
+                            .on_hover_text("⌘O")
+                            .clicked()
+                        {
+                            actions.push(Action::OpenPicker);
+                        }
+                        if ui
+                            .add(quiet_button("New project"))
+                            .on_hover_text("⌘N")
+                            .clicked()
+                        {
+                            actions.push(Action::Transition(Transition::New));
+                        }
+                    });
+                });
+                if split {
+                    let right = Rect::from_min_max(
+                        pos2(body.left() + left_width + 13.0, top + 3.0),
+                        body.max,
+                    );
+                    ui.painter().vline(
+                        right.left() - 19.0,
+                        right.y_range(),
+                        Stroke::new(1.0, LINE),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+                        ui.label(strong("Recent projects", 19.0));
+                        ui.add_space(12.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("recent-projects")
+                            .max_height((right.height() - 54.0).max(64.0))
+                            .show(ui, |ui| {
+                                for path in &self.recent {
+                                    let full = path.to_string_lossy();
+                                    let response = ui.add_sized(
+                                        [ui.available_width(), 30.0],
+                                        Button::new(strong(files::title(path), 14.0)).truncate(),
+                                    );
+                                    if response.on_hover_text(full.as_ref()).clicked() {
+                                        actions.push(Action::Transition(Transition::Open(
+                                            path.clone(),
+                                        )));
+                                    }
+                                    ui.add(egui::Label::new(secondary(full)).truncate());
+                                    ui.add_space(8.0);
+                                }
+                            });
+                    });
+                }
+            });
+    }
+
+    fn dialog(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        match modal {
+            Modal::Changes(transition) => {
+                enum Decision {
+                    Save,
+                    Discard,
+                    Cancel,
+                }
+                let result = egui::Modal::new("unsaved-changes".into()).show(ctx, |ui| {
+                    ui.set_width(386.0);
+                    ui.label(strong("Save your changes?", 21.0));
+                    ui.label(secondary(format!("{} has unsaved changes.", self.title())));
+                    ui.add_space(9.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet_button("Cancel")).clicked() {
+                            Some(Decision::Cancel)
+                        } else if ui.add(quiet_button("Discard changes")).clicked() {
+                            Some(Decision::Discard)
+                        } else if ui.add(primary_button("Save as…")).clicked() {
+                            Some(Decision::Save)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(Decision::Save) => {
+                        let saved = self.save_as(ctx, false);
+                        self.finish_save_transition(transition, saved, ctx);
+                    }
+                    Some(Decision::Discard) => self.perform(transition, ctx),
+                    Some(Decision::Cancel) => {}
+                    None if result.should_close() => {}
+                    None => self.modal = Some(Modal::Changes(transition)),
+                }
+            }
+            Modal::Rename {
+                track,
+                mut value,
+                initial_focus,
+            } => {
+                let result = egui::Modal::new("rename-track-modal".into()).show(ctx, |ui| {
+                    ui.set_width(355.0);
+                    ui.label(strong("Rename track", 21.0));
+                    let label = ui.label(secondary("Track name"));
+                    let edit = ui
+                        .add(egui::TextEdit::singleline(&mut value).desired_width(f32::INFINITY))
+                        .labelled_by(label.id);
+                    if initial_focus {
+                        edit.request_focus();
+                    }
+                    let valid = !value.trim().is_empty();
+                    let enter = !self.ime_active
+                        && !self.ime_input
+                        && edit.lost_focus()
+                        && ui.input(|input| input.key_pressed(Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet_button("Cancel")).clicked() {
+                            Some(false)
+                        } else if ui.add_enabled(valid, primary_button("Rename")).clicked()
+                            || (valid && enter)
+                        {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(true) => actions.push(Action::Commands(vec![Command::RenameTrack {
+                        track,
+                        name: value,
+                    }])),
+                    Some(false) => {}
+                    None if result.should_close() => {}
+                    None => {
+                        self.modal = Some(Modal::Rename {
+                            track,
+                            value,
+                            initial_focus: false,
+                        })
+                    }
+                }
+            }
+            Modal::Recovery => {
+                let Some(offer) = &self.recovery_offer else {
+                    return;
+                };
+                enum Decision {
+                    Restore,
+                    Discard,
+                    Later,
+                }
+                let result = egui::Modal::new("project-recovery".into()).show(ctx, |ui| {
+                    ui.set_width(395.0);
+                    ui.label(strong("Recover an unsaved project", 21.0));
+                    ui.label(secondary(
+                        "NDMS saved a recovery copy before the last session ended.",
+                    ));
+                    if let Some(path) = &offer.original_path {
+                        ui.label(
+                            RichText::new(path.to_string_lossy())
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    }
+                    ui.label(digits(&offer.saved_at, 10.0).color(MUTED));
+                    ui.add_space(9.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet_button("Later")).clicked() {
+                            Some(Decision::Later)
+                        } else if ui.add(quiet_button("Dismiss snapshot")).clicked() {
+                            Some(Decision::Discard)
+                        } else if ui.add(primary_button("Recover as…")).clicked() {
+                            Some(Decision::Restore)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(Decision::Restore) => {
+                        let name = offer
+                            .original_path
+                            .as_deref()
+                            .map_or_else(|| "Untitled".into(), files::title);
+                        if let Some(path) = files::choose_destination(
+                            "Save recovered project",
+                            &format!("{name} recovered"),
+                            "nota",
+                            offer
+                                .original_path
+                                .as_deref()
+                                .and_then(std::path::Path::parent),
+                        ) {
+                            actions.push(Action::Transition(Transition::Restore(path)));
+                        } else {
+                            self.modal = Some(Modal::Recovery);
+                        }
+                    }
+                    Some(Decision::Discard) => {
+                        if !self.dismiss_offer() {
+                            self.modal = Some(Modal::Recovery);
+                        }
+                    }
+                    Some(Decision::Later) => {}
+                    None if result.should_close() => {}
+                    None => self.modal = Some(Modal::Recovery),
+                }
+            }
+            Modal::Versions(index) => {
+                let result = egui::Modal::new("version-history".into()).show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.label(strong("Version history", 21.0));
+                    if index.versions.is_empty() {
+                        ui.label(secondary(
+                            "No saved versions. Use File → Save version as… to record one.",
+                        ));
+                    }
+                    let mut chosen = None;
+                    egui::ScrollArea::vertical()
+                        .max_height(340.0)
+                        .show(ui, |ui| {
+                            for version in index.versions.iter().rev() {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        let is_head = index.head.as_ref() == Some(&version.id);
+                                        let name = version
+                                            .label
+                                            .as_deref()
+                                            .or(version.note.as_deref())
+                                            .unwrap_or("Saved version");
+                                        let label = if is_head {
+                                            format!("{name}  ·  Current")
+                                        } else {
+                                            name.to_owned()
+                                        };
+                                        ui.label(strong(label, 13.0));
+                                        ui.label(secondary(&version.created_at));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.add(quiet_button("Open copy…")).clicked() {
+                                            chosen = Some(version.id.clone());
+                                        }
+                                    });
+                                });
+                                ui.separator();
+                            }
+                        });
+                    (ui.add(quiet_button("Close")).clicked(), chosen)
+                });
+                if let Some(id) = result.inner.1 {
+                    if let Some(path) = files::choose_destination(
+                        "Save version as a new project",
+                        &format!("{} version", self.title()),
+                        "nota",
+                        self.parent(),
+                    ) {
+                        actions.push(Action::Transition(Transition::Checkout {
+                            id,
+                            destination: path,
+                        }));
+                    } else {
+                        self.modal = Some(Modal::Versions(index));
+                    }
+                } else if !result.inner.0 && !result.should_close() {
+                    self.modal = Some(Modal::Versions(index));
+                }
+            }
+        }
+    }
+
+    pub(super) fn export_ready(&self) -> bool {
+        self.export.is_none() && self.workspace.as_ref().is_some_and(Workspace::playable)
+    }
+
+    fn render_block_reason(&self) -> &'static str {
+        if self.export.is_some() {
+            "A WAV export is in progress"
+        } else {
+            "Export needs a supported audio arrangement"
+        }
+    }
+}
+
+fn take_mixer(input: mixer::MixerInput, actions: &mut Vec<Action>) {
+    if let Some(track) = input.selection {
+        actions.push(Action::SelectTrack(track));
+    }
+    if !input.commands.is_empty() {
+        actions.push(Action::Commands(input.commands));
+    }
+}
+
+fn inspect_selection(ui: &mut Ui, workspace: &Workspace, actions: &mut Vec<Action>) {
+    let Some(selection) = workspace.arrangement.selection else {
+        ui.label(secondary("Select a track or clip in the arrangement."));
+        return;
+    };
+    let Some(track) = workspace.song.track(selection.track) else {
+        return;
+    };
+    let tone = track_color(track.color);
+    if let Some(clip) = selection.clip.and_then(|index| track.clips.get(index)) {
+        ui.label(secondary("Clip"));
+        ui.label(strong(&clip.title, 18.0).color(tone));
+        property(ui, "Track", &track.title);
+        property(ui, "Start beat", &format!("{:.2}", clip.start + 1.0));
+        if clip.end > clip.start {
+            property(ui, "Length", &format!("{:.2} beats", clip.end - clip.start));
+        }
+        match &clip.content {
+            ClipContent::Audio { reference, .. } => {
+                ui.label(secondary("Audio source"));
+                ui.label(RichText::new(reference).size(11.0).color(MUTED));
+                if let Some(waveform) = workspace.assets.waveforms.get(reference) {
+                    match waveform {
+                        Ok(waveform) => {
+                            property(ui, "Sample rate", &format!("{} Hz", waveform.sample_rate))
+                        }
+                        Err(error) => {
+                            ui.label(RichText::new(error).color(DANGER));
+                        }
+                    }
+                }
+            }
+            ClipContent::Midi(notes) => property(ui, "MIDI notes", &notes.len().to_string()),
+        }
+        if !clip.active {
+            ui.label(secondary("Clip deactivated"));
+        }
+        ui.separator();
+    }
+    ui.label(secondary(format!(
+        "{} track  ·  {:02}",
+        track.kind, track.number
+    )));
+    ui.label(strong(&track.title, 20.0).color(tone));
+    if ui
+        .add(quiet_button("Rename track…"))
+        .on_hover_text("F2")
+        .clicked()
+    {
+        actions.push(Action::Rename);
+    }
+    ui.separator();
+    property(ui, "Arrangement clips", &track.clips.len().to_string());
+    property(ui, "Gain", &format!("{:.2} ×", track.volume));
+    property(ui, "Pan", &format!("{:.2}", track.pan));
+}
+
+fn inspect_issues(ui: &mut Ui, workspace: &Workspace) {
+    match &workspace.assets.validation {
+        Some(Err(error)) => {
+            ui.label(strong("Playback unavailable", 15.0).color(WARNING));
+            ui.label(secondary(error));
+            ui.separator();
+        }
+        None => {
+            ui.label(secondary("Checking media and playback compatibility…"));
+        }
+        Some(Ok(())) if workspace.issue_count() == 0 => {
+            ui.label(secondary("No problems found in this project."));
+        }
+        Some(Ok(())) => {}
+    }
+    for warning in &workspace.song.warnings {
+        ui.label(RichText::new(warning).size(12.0).color(WARNING));
+    }
+    for (reference, error) in &workspace.assets.waveforms {
+        if let Err(error) = error {
+            ui.label(strong(reference, 12.0).color(DANGER));
+            ui.label(secondary(error));
+        }
+    }
+}
+
+fn property(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(secondary(label));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(digits(value, 11.0)).truncate())
+                .on_hover_text(value);
+        });
+    });
+}
+
+fn menu(
+    ui: &mut Ui,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    action: Action,
+    actions: &mut Vec<Action>,
+) {
+    if ui
+        .add_enabled(enabled, Button::new(label).shortcut_text(shortcut))
+        .clicked()
+    {
+        actions.push(action);
+        ui.close();
+    }
+}
+
+fn well(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 28.0;
+                add(ui);
+            });
+        });
+}
+
+fn mark(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 5.0, AMBER_WELL);
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(1.0, AMBER.gamma_multiply(0.40)),
+        egui::StrokeKind::Inside,
+    );
+    for (offset, height) in [0.27_f32, 0.49, 0.33].into_iter().enumerate() {
+        let center = rect.left() + (0.29 + offset as f32 * 0.21) * size;
+        let bottom = rect.top() + 0.74 * size;
+        painter.line_segment(
+            [pos2(center, bottom), pos2(center, bottom - height * size)],
+            Stroke::new((size * 0.09).max(1.0), AMBER),
+        );
+    }
+}

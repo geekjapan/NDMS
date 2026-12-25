@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::cell::Cell;
+use std::ptr;
+use std::rc::Rc;
+
+use rquickjs::allocator::{Allocator, RustAllocator};
+
+const HEAP_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct LimitedHeap {
+    allocated: usize,
+    pub exceeded: Rc<Cell<bool>>,
+}
+
+impl LimitedHeap {
+    fn admit(&self, old_size: usize, size: usize) -> bool {
+        let rounded_size = size.saturating_add(7) & !7;
+        let fits = rounded_size <= HEAP_BYTES - (self.allocated - old_size);
+        if !fits {
+            self.exceeded.set(true);
+        }
+        fits
+    }
+
+    fn record(&mut self, ptr: *mut u8, old_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            self.exceeded.set(true);
+        } else {
+            // Only a successful RustAllocator allocation reaches this branch.
+            self.allocated = self.allocated - old_size + unsafe { RustAllocator::usable_size(ptr) };
+        }
+        ptr
+    }
+}
+
+// Allocation and pointer metadata both belong to RustAllocator.
+unsafe impl Allocator for LimitedHeap {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        if !self.admit(0, size) {
+            return ptr::null_mut();
+        }
+        self.record(RustAllocator.alloc(size), 0)
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        if !self.admit(0, count.saturating_mul(size)) {
+            return ptr::null_mut();
+        }
+        self.record(RustAllocator.calloc(count, size), 0)
+    }
+
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        unsafe {
+            self.allocated -= RustAllocator::usable_size(ptr);
+            RustAllocator.dealloc(ptr);
+        }
+    }
+
+    unsafe fn realloc(&mut self, ptr: *mut u8, size: usize) -> *mut u8 {
+        let old_size = unsafe { RustAllocator::usable_size(ptr) };
+        if !self.admit(old_size, size) {
+            return ptr::null_mut();
+        }
+        self.record(unsafe { RustAllocator.realloc(ptr, size) }, old_size)
+    }
+
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        unsafe { RustAllocator::usable_size(ptr) }
+    }
+}

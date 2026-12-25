@@ -2,11 +2,17 @@
 resolver = "3"
 members = [
     "apps/cli",
+    "apps/desktop",
+    "apps/plugin-host",
+    "apps/script-host",
     "crates/engine",
     "crates/history",
+    "crates/io",
     "crates/media",
+    "crates/plugins",
     "crates/project",
     "crates/realtime",
+    "crates/scripts",
     "crates/session",
     "crates/storage",
     "crates/transport",

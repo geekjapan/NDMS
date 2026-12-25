@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{
+    self, Button, Color32, CornerRadius, FontDefinitions, FontFamily, FontId, Frame, Margin,
+    RichText, Stroke, TextStyle, Vec2, Visuals,
+};
+
+pub const BASE: Color32 = Color32::from_rgb(20, 22, 25);
+pub const CANVAS: Color32 = Color32::from_rgb(24, 26, 29);
+pub const WELL: Color32 = Color32::from_rgb(17, 19, 22);
+pub const PANEL: Color32 = Color32::from_rgb(31, 34, 38);
+pub const CONTROL: Color32 = Color32::from_rgb(40, 44, 49);
+pub const SELECTED: Color32 = Color32::from_rgb(44, 48, 53);
+pub const LINE: Color32 = Color32::from_rgb(52, 56, 61);
+pub const GRID: Color32 = Color32::from_rgb(44, 48, 52);
+pub const INK: Color32 = Color32::from_rgb(237, 239, 241);
+pub const MUTED: Color32 = Color32::from_rgb(167, 175, 184);
+pub const SUBTLE: Color32 = Color32::from_rgb(127, 136, 146);
+pub const AMBER: Color32 = Color32::from_rgb(255, 183, 117);
+pub const AMBER_WELL: Color32 = Color32::from_rgb(71, 49, 34);
+pub const WARNING: Color32 = Color32::from_rgb(253, 182, 108);
+pub const DANGER: Color32 = Color32::from_rgb(252, 144, 135);
+pub const GREEN: Color32 = Color32::from_rgb(135, 213, 166);
+pub const SOLO: Color32 = Color32::from_rgb(153, 202, 243);
+
+const TRACKS: [Color32; 9] = [
+    Color32::from_rgb(123, 196, 186),
+    Color32::from_rgb(136, 171, 225),
+    Color32::from_rgb(190, 159, 223),
+    Color32::from_rgb(202, 159, 182),
+    Color32::from_rgb(220, 173, 136),
+    Color32::from_rgb(181, 189, 128),
+    Color32::from_rgb(128, 179, 216),
+    Color32::from_rgb(163, 192, 155),
+    Color32::from_rgb(212, 156, 146),
+];
+
+fn display_family() -> FontFamily {
+    FontFamily::Name("display".into())
+}
+
+pub fn readable(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+pub fn display(size: f32) -> FontId {
+    FontId::new(size, display_family())
+}
+
+pub fn numeric(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
+pub fn strong(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).font(display(size)).color(INK)
+}
+
+pub fn secondary(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(12.0).color(MUTED)
+}
+
+pub fn digits(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).font(numeric(size)).color(INK)
+}
+
+pub fn track_color(index: usize) -> Color32 {
+    TRACKS[index % TRACKS.len()]
+}
+
+pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
+    let interpolate = |x: u8, y: u8| (f32::from(x) * (1.0 - amount) + f32::from(y) * amount) as u8;
+    Color32::from_rgb(
+        interpolate(a.r(), b.r()),
+        interpolate(a.g(), b.g()),
+        interpolate(a.b(), b.b()),
+    )
+}
+
+pub fn panel(fill: Color32, horizontal: i8, vertical: i8) -> Frame {
+    Frame::new()
+        .fill(fill)
+        .inner_margin(Margin::symmetric(horizontal, vertical))
+}
+
+pub fn quiet_button(label: impl Into<String>) -> Button<'static> {
+    Button::new(secondary(label)).min_size(Vec2::new(0.0, 28.0))
+}
+
+pub fn primary_button(label: impl Into<String>) -> Button<'static> {
+    Button::new(strong(label, 13.0).color(Color32::from_rgb(34, 24, 16)))
+        .fill(AMBER)
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::new(0.0, 30.0))
+}
+
+pub fn install(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let proportional = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(display_family(), proportional);
+
+    #[cfg(target_os = "macos")]
+    {
+        use eframe::egui::FontData;
+        use std::sync::Arc;
+
+        // Use the installed faces so Japanese editing needs no bundled system fonts.
+        let add = |fonts: &mut FontDefinitions,
+                   family: FontFamily,
+                   name: &str,
+                   data: FontData,
+                   first: bool| {
+            fonts.font_data.insert(name.into(), Arc::new(data));
+            let list = fonts.families.entry(family).or_default();
+            if first {
+                list.insert(0, name.into());
+            } else {
+                list.push(name.into());
+            }
+        };
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") {
+            let mut weight = FontData::from_owned(bytes.clone());
+            weight.index = 10;
+            add(
+                &mut fonts,
+                FontFamily::Proportional,
+                "system-ui",
+                FontData::from_owned(bytes),
+                true,
+            );
+            add(&mut fonts, display_family(), "system-display", weight, true);
+        }
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Menlo.ttc") {
+            add(
+                &mut fonts,
+                FontFamily::Monospace,
+                "system-numeric",
+                FontData::from_owned(bytes),
+                true,
+            );
+        }
+        let japanese = [
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ];
+        if let Some(bytes) = japanese.iter().find_map(|path| std::fs::read(path).ok()) {
+            fonts.font_data.insert(
+                "system-japanese".into(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            for family in [
+                FontFamily::Proportional,
+                display_family(),
+                FontFamily::Monospace,
+            ] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .push("system-japanese".into());
+            }
+        }
+    }
+
+    ctx.set_fonts(fonts);
+    let mut style = (*ctx.style()).clone();
+    style.visuals = Visuals::dark();
+    style.text_styles.insert(TextStyle::Body, readable(13.0));
+    style.text_styles.insert(TextStyle::Button, readable(13.0));
+    style.text_styles.insert(TextStyle::Heading, display(20.0));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, numeric(12.0));
+    style.text_styles.insert(TextStyle::Small, readable(11.0));
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(9.0, 4.0);
+    style.spacing.interact_size = Vec2::new(36.0, 28.0);
+    let visuals = &mut style.visuals;
+    visuals.override_text_color = Some(INK);
+    visuals.panel_fill = BASE;
+    visuals.window_fill = PANEL;
+    visuals.window_stroke = Stroke::new(1.0, LINE);
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.extreme_bg_color = WELL;
+    visuals.faint_bg_color = CANVAS;
+    visuals.selection.bg_fill = AMBER_WELL;
+    visuals.selection.stroke = Stroke::new(1.0, AMBER);
+    let widgets = &mut visuals.widgets;
+    for (widget, fill, outline, ink) in [
+        (&mut widgets.noninteractive, PANEL, LINE, MUTED),
+        (&mut widgets.inactive, CONTROL, LINE, INK),
+        (&mut widgets.hovered, SELECTED, SUBTLE, INK),
+        (&mut widgets.active, AMBER_WELL, AMBER, INK),
+        (&mut widgets.open, CONTROL, AMBER, INK),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0, outline);
+        widget.fg_stroke = Stroke::new(1.0, ink);
+        widget.corner_radius = CornerRadius::same(4);
+        widget.expansion = 0.0;
+    }
+    ctx.set_style(style);
+}

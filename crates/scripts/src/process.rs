@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::ScriptError;
+use crate::wire::{MAX_REQUEST, MAX_RESPONSE, Outcome, RUN_TIME, Request};
+
+pub(crate) fn evaluate(
+    executable: &Path,
+    request: &Request,
+    check: impl Fn() -> Result<(), ScriptError>,
+) -> Result<Outcome, ScriptError> {
+    let request = serde_json::to_vec(request)?;
+    if request.len() > MAX_REQUEST {
+        return Err(ScriptError::Input("script request exceeds its size limit"));
+    }
+    let start = Instant::now();
+    let mut child = Worker(
+        Command::new(executable)
+            .current_dir(executable.parent().unwrap())
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let mut stdin = child.0.stdin.take().unwrap();
+    let stdout = child.0.stdout.take().unwrap();
+    thread::scope(|scope| {
+        let write =
+            thread::Builder::new().spawn_scoped(scope, move || stdin.write_all(&request))?;
+        let read = match thread::Builder::new()
+            .spawn_scoped(scope, move || read_bounded(stdout, MAX_RESPONSE))
+        {
+            Ok(read) => read,
+            Err(error) => {
+                child.0.kill().ok();
+                return Err(error.into());
+            }
+        };
+        let status = loop {
+            if let Err(error) = check() {
+                child.0.kill().ok();
+                return Err(error);
+            }
+            if start.elapsed() >= RUN_TIME {
+                child.0.kill().ok();
+                return Err(ScriptError::Timeout);
+            }
+            match child.0.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(error) => {
+                    child.0.kill().ok();
+                    return Err(error.into());
+                }
+            }
+        };
+        if !status.success() {
+            return Err(io::Error::other(format!("worker exited with {status}")).into());
+        }
+        write
+            .join()
+            .map_err(|_| io::Error::other("request writer panicked"))??;
+        let response = read
+            .join()
+            .map_err(|_| io::Error::other("response reader panicked"))??;
+        check()?;
+        let response: serde_json::Value = serde_json::from_slice(&response)?;
+        Ok(serde_json::from_value(response)?)
+    })
+}
+
+pub(crate) fn read_bounded(reader: impl Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(io::Error::other("message exceeded its size limit"));
+    }
+    Ok(bytes)
+}
+
+struct Worker(Child);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+}

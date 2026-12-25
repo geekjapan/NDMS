@@ -4,6 +4,16 @@
 
 [ロードマップと受け入れ条件](docs/roadmap.md) ・ [進捗と検証結果](https://github.com/geekjapan/NDMS/issues/1)
 
+## デスクトップ版を試す
+
+```sh
+cargo run --locked --release -p ndms-desktop -- tests/reference/source.nota
+```
+
+引数を省くと新規作成や最近使った曲を選べます。トラック名やミキサーの Gain、Pan、Mute、Solo、テンポを変更し、Undo と Redo で編集を確認できます。「Save as…」は新しい `.nota` に保存します。「Export WAV…」は現在の編集結果をステレオ WAV に書き出します。再生は「Play」で開始します。
+
+macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。実験用の最近使った曲や復旧情報は `NDMS_DESKTOP_STATE_DIR` で隔離できます。
+
 ## CLI で曲を開く
 
 ```sh
@@ -45,6 +55,12 @@ done
 `tests/reference/` の入力は左右の異なる位置に一つずつインパルスを置いた合成 WAV です。`verify` はファイルの SHA-256、フレーム数、ピークを検証します。`compare` は別の 48 kHz ステレオ f32le 出力を全サンプル比較します。音声の最大絶対差は 0.000001 までです。製品の依存関係と実行結果を調べるには `run` を使います。実行しなかった検査は `NOT RUN` です。
 
 元版を使って出力を作り直す手順は [tools/reference](tools/reference/README.md) にあります。処理時間を比較する場合は [交互測定の手順](tools/perf/README.md) を参照してください。元版のビルドは比較専用で、バイナリは同梱していません。
+
+### 追加の検証
+
+- [一定周期での音声処理と待機の調査](tools/rt-check/README.md) は実機の入出力と分けて計測します。
+- `ndms-plugin-scan` と `ndms-plugin-host` は macOS 標準の Apple AULowpass を別プロセスで調べます。現時点の検証範囲は明示的に選んだ機種の 64 フレーム処理、ブロック先頭の変更、状態の往復です。
+- `ndms-script-host` は macOS で検証中の JavaScript 隔離プロセスです。元版のすべてのスクリプト API や制限値には対応していません。
 
 ## ライセンス
 
