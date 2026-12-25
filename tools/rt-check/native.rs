@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod assignment;
 mod paced;
+mod utility;
 mod velocity;
 
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ndms_engine::Renderer;
+use ndms_custom::{Approval, Program, ProgramDigest};
+use ndms_engine::{
+    Renderer,
+    custom::{CustomPrograms, CustomTelemetry, DIGEST_FIELD, INSTANCE_FIELD},
+};
+use ndms_instruments::Instrument;
 use ndms_mixer::Mixer;
 use ndms_project::ProjectDocument;
 use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
@@ -16,11 +24,24 @@ use paced::{Case, Probe, ProbeCounts, SAMPLES, SoftwareCallback};
 struct Engine {
     audio: AudioEndpoint,
     control: Control,
+    session: bool,
 }
+
+const STAMP: GraphStamp = GraphStamp {
+    generation: 1,
+    revision: 0,
+};
 
 impl SoftwareCallback for Engine {
     fn rewind(&mut self) -> i32 {
+        if self.session {
+            while self.control.poll_session_receipt().is_some() {}
+            while self.control.poll_session_event().is_some() {}
+        }
         self.control.seek(0);
+        if self.session && self.control.queue_scene(STAMP, 0).is_err() {
+            return -1;
+        }
         0
     }
 
@@ -73,10 +94,15 @@ fn probe(reference: &std::path::Path) -> Option<Probe> {
 
 fn main() {
     let mut command = std::env::args_os().skip(1);
-    if command.next().is_some_and(|arg| arg == "--velocity") {
-        let path = command.next().expect("P13 bundle");
+    if let Some(measure) = match command.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("--velocity") => Some(velocity::measure as fn(&std::path::Path)),
+        Some("--assignment") => Some(assignment::measure as fn(&std::path::Path)),
+        Some("--utility") => Some(utility::measure as fn(&std::path::Path)),
+        _ => None,
+    } {
+        let path = command.next().expect("synthetic bundle path");
         assert!(command.next().is_none());
-        velocity::measure(path.as_ref());
+        measure(path.as_ref());
         return;
     }
     let args = paced::Args::read();
@@ -85,9 +111,18 @@ fn main() {
         let mut manifest = document.manifest().clone();
         let track = &mut manifest["tracks"][0];
         if args.variant == "bypass" {
-            track["midiEffects"][0]["bypassed"] = true.into();
+            if args.case == Case::P13 {
+                track["midiEffects"][0]["bypassed"] = true.into();
+            } else {
+                track["devices"].as_array_mut().unwrap().clear();
+            }
         } else {
-            track["midiClips"][0]["notes"]
+            let source = if args.case == Case::P12 {
+                "sessionSlots"
+            } else {
+                "midiClips"
+            };
+            track[source][0]["notes"]
                 .as_array_mut()
                 .unwrap()
                 .pop()
@@ -96,6 +131,15 @@ fn main() {
         document = document
             .with_manifest(manifest)
             .expect("apply P13 positive control");
+    }
+    if args.case == Case::P17 {
+        let before = Instant::now();
+        let instrument =
+            Instrument::prepare(&document, &document.manifest()["tracks"][0], paced::RATE)
+                .expect("restore P17 instrument");
+        let elapsed = before.elapsed();
+        std::hint::black_box(instrument);
+        println!("{{\"preset_restore_ns\":{}}}", elapsed.as_nanos());
     }
     if args.case == Case::P11 {
         let tempo = TempoMap::from_manifest(document.manifest()).expect("parse P11 tempo");
@@ -106,19 +150,51 @@ fn main() {
         std::hint::black_box(mixer);
         println!("{{\"routing_prepare_ns\":{}}}", prepare.as_nanos());
     }
-    let renderer = Renderer::prepare(&document, paced::RATE).expect("prepare synthetic renderer");
-    let (mut control, audio) = connect(
-        renderer,
-        GraphStamp {
-            generation: 1,
-            revision: 0,
-        },
-    );
+    let renderer = if args.case == Case::P25 && args.variant.is_empty() {
+        const PROGRAM: &[u8] = include_bytes!("scope_gain.ncdp");
+        assert_eq!(
+            std::fs::read(args.input.join("scope_gain.ncdp")).unwrap(),
+            PROGRAM
+        );
+        let digest = ProgramDigest::of(PROGRAM);
+        let approval = Approval::for_reviewed_digest(digest.clone());
+        let program =
+            Program::load(PROGRAM, Some(approval)).expect("validate the fixed Scope Gain patch");
+        let mut programs = CustomPrograms::default();
+        programs
+            .register(
+                1,
+                program,
+                Default::default(),
+                Arc::new(CustomTelemetry::default()),
+            )
+            .unwrap();
+        let mut manifest = document.manifest().clone();
+        let device = &mut manifest["tracks"][0]["devices"][0];
+        device[INSTANCE_FIELD] = 1.into();
+        device[DIGEST_FIELD] = digest.to_string().into();
+        let document = document
+            .with_manifest(manifest)
+            .expect("bind the fixed Scope Gain patch");
+        Renderer::prepare_with_custom(&document, paced::RATE, &programs)
+    } else {
+        Renderer::prepare(&document, paced::RATE)
+    }
+    .expect("prepare synthetic renderer");
+    let (mut control, audio) = connect(renderer, STAMP);
     control.play();
     let probe = if args.case == Case::P09 {
         probe(&args.reference)
     } else {
         Probe::extended(&args.reference)
     };
-    paced::run(&args, Engine { audio, control }, probe.as_ref());
+    paced::run(
+        &args,
+        Engine {
+            audio,
+            control,
+            session: args.case == Case::P12,
+        },
+        probe.as_ref(),
+    );
 }

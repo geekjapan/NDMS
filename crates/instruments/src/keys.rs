@@ -310,7 +310,7 @@ impl Voice {
         let frequency =
             (1500.0 * ((p - 60.0) / 24.0).exp2() * (0.5 + f64::from(hard))).min(sample_rate * 0.4);
         let g = (std::f64::consts::PI * frequency / sample_rate).tan() as f32;
-        self.hammer_filter[0] = 1.0 / (1.0 + g * (g + 1.2));
+        self.hammer_filter[0] = 1.0 / g.mul_add(g + 1.2, 1.0);
         self.hammer_filter[1] = g;
         self.stage = Stage::Held;
         self.expression = Expression::new(offsets);
@@ -369,7 +369,8 @@ impl Voice {
             if self.hammer_envelope > 1e-4 && ctl.noise > 0.0 {
                 let noise = self.noise();
                 let [a, g, i1, i2] = self.hammer_filter;
-                let v1 = (g * a).mul_add(noise - i2, a * i1);
+                // The cabinet magnifies rounding differences in the hammer filter.
+                let v1 = a.mul_add(i1, (g * a) * (noise - i2));
                 let v2 = g.mul_add(v1, i2);
                 self.hammer_filter[2] = 2.0 * v1 - i1;
                 self.hammer_filter[3] = 2.0 * v2 - i2;
@@ -381,7 +382,8 @@ impl Voice {
                 self.release_lowpass = ctl
                     .release_lowpass
                     .mul_add(noise - self.release_lowpass, self.release_lowpass);
-                signal += self.release_lowpass * self.release_envelope * ctl.release_noise * 6.0;
+                signal = (self.release_lowpass * self.release_envelope * ctl.release_noise)
+                    .mul_add(6.0, signal);
                 self.release_envelope *= ctl.release_decay;
             }
             if self.fade != 0 {
@@ -629,7 +631,7 @@ impl VoiceEngine for Keys {
             symmetry,
             noise: db_map(self.params.noise) * 0.5,
             release_noise: db_map(self.params.relnoise) * 0.5,
-            release_lowpass: (1.0 - (-TAU * 700.0 / sr).exp()) as f32,
+            release_lowpass: 1.0 - (-std::f32::consts::TAU * 700.0 / sr as f32).exp(),
             release_decay: (-1.0 / (0.03 * sr)).exp() as f32,
             expression: expression_coeff(sr),
             global: self.global,

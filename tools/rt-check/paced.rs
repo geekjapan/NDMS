@@ -33,7 +33,11 @@ unsafe extern "C" {
 pub enum Case {
     P09,
     P11,
+    P12,
     P13,
+    P17,
+    P18,
+    P25,
 }
 
 pub struct Args {
@@ -75,7 +79,11 @@ impl Args {
                     case = match value.to_str().unwrap() {
                         "p09" => Case::P09,
                         "p11" => Case::P11,
+                        "p12" => Case::P12,
                         "p13" => Case::P13,
+                        name if name.starts_with("p17-") => Case::P17,
+                        "p18-utility" => Case::P18,
+                        "p25" => Case::P25,
                         _ => panic!("unknown benchmark case"),
                     }
                 }
@@ -85,9 +93,13 @@ impl Args {
         assert!(seconds > 0 && seconds <= 600);
         assert!(
             variant.is_empty()
-                || (case == Case::P13
-                    && capture.is_some()
-                    && matches!(variant.as_str(), "bypass" | "fewer"))
+                || (capture.is_some()
+                    && match case {
+                        Case::P13 => matches!(variant.as_str(), "bypass" | "fewer"),
+                        Case::P12 | Case::P17 => variant == "fewer",
+                        Case::P18 | Case::P25 => variant == "bypass",
+                        _ => false,
+                    })
         );
         Self {
             case,
@@ -252,23 +264,30 @@ fn verify(
     (mismatches, max_delta)
 }
 
+fn capture_cycle(callback: &mut impl SoftwareCallback, path: &Path) {
+    let mut file = BufWriter::new(File::create_new(path).expect("create capture PCM"));
+    let mut output = [f32::NAN; SAMPLES];
+    assert_eq!(callback.rewind(), 0);
+    for _ in 0..CYCLE_BLOCKS {
+        output.fill(f32::NAN);
+        assert_eq!(callback.process(&mut output), 0);
+        for sample in output {
+            assert!(
+                sample.is_finite() && sample.abs() < 1.0,
+                "invalid capture sample {sample}"
+            );
+            file.write_all(&sample.to_le_bytes()).unwrap();
+        }
+    }
+    file.flush().unwrap();
+}
+
 pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Probe>) {
     if let Some(path) = &args.capture {
-        let mut file = BufWriter::new(File::create_new(path).expect("create capture PCM"));
-        let mut output = [f32::NAN; SAMPLES];
-        assert_eq!(callback.rewind(), 0);
-        for _ in 0..CYCLE_BLOCKS {
-            output.fill(f32::NAN);
-            assert_eq!(callback.process(&mut output), 0);
-            for sample in output {
-                assert!(
-                    sample.is_finite() && sample.abs() < 1.0,
-                    "invalid capture sample {sample}"
-                );
-                file.write_all(&sample.to_le_bytes()).unwrap();
-            }
+        capture_cycle(&mut callback, path);
+        if args.case == Case::P17 && args.variant.is_empty() {
+            capture_cycle(&mut callback, &path.with_extension("repeat.f32le"));
         }
-        file.flush().unwrap();
         return;
     }
     let extended = args.case != Case::P09;

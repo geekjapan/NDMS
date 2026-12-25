@@ -155,6 +155,7 @@ struct Voice {
     ladder: Ladder,
     feedback: f32,
     control_count: usize,
+    asleep: bool,
 }
 
 impl Default for Voice {
@@ -181,6 +182,7 @@ impl Default for Voice {
             ladder: Ladder::default(),
             feedback: 0.0,
             control_count: 0,
+            asleep: false,
         }
     }
 }
@@ -274,6 +276,7 @@ impl Monolith {
 
     fn note_on(&mut self, pitch: u8, velocity: f32) {
         let v = &mut self.voice;
+        v.asleep = false;
         v.deferred[usize::from(pitch)] = false;
         let fresh = v.held_count == 0;
         let repeat = v.held[..v.held_count].contains(&pitch);
@@ -308,6 +311,7 @@ impl Monolith {
 
     fn note_off(&mut self, pitch: u8) {
         let v = &mut self.voice;
+        v.asleep = false;
         if let Some(index) = v.held[..v.held_count]
             .iter()
             .position(|&held| held == pitch)
@@ -363,7 +367,10 @@ impl VoiceEngine for Monolith {
             MidiEventKind::ControlChange {
                 controller: 1,
                 value,
-            } => self.mod_wheel = velocity(value),
+            } => {
+                self.voice.asleep = false;
+                self.mod_wheel = velocity(value);
+            }
             MidiEventKind::ControlChange {
                 controller: 64,
                 value,
@@ -385,6 +392,7 @@ impl VoiceEngine for Monolith {
             }
             MidiEventKind::PitchBend { value } => self.bend = 0.5 + wheel(value) * 0.5,
             MidiEventKind::AllNotesOff => {
+                self.voice.asleep = false;
                 self.voice.held_count = 0;
                 self.voice.sounding = None;
                 self.voice.amp = Envelope::default();
@@ -399,6 +407,9 @@ impl VoiceEngine for Monolith {
     fn render(&mut self, output: &mut [[f32; 2]]) {
         let p = &self.params;
         let v = &mut self.voice;
+        if v.asleep {
+            return;
+        }
         let sr = self.sample_rate;
         let pitch = pitch_ratio(f64::from(p.tune - 0.5) * 5.0)
             * pitch_ratio(f64::from(self.bend - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0));
@@ -522,6 +533,8 @@ impl VoiceEngine for Monolith {
             frame[0] += sample;
             frame[1] += sample;
         }
+        // The native zero-hangover gate freezes the ladder control clock on silence.
+        v.asleep = v.amp.stage == Stage::Off && v.held_count == 0;
     }
 
     fn reset(&mut self) {

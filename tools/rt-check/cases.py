@@ -1,16 +1,35 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import copy
+import json
 import math
 import struct
 import wave
 
 
-CASES = ("p09", "p11", "p13")
+P17 = {
+    "p17-physical": (2, "physical/default.bin"),
+    "p17-aurora": (5, "aurora/factory.bin"),
+    "p17-volt": (6, "reference/volt.bin"),
+    "p17-bass": (7, "reference/bass.bin"),
+    "p17-pendulum": (8, "pendulum/default.bin"),
+    "p17-operator": (9, "../src/operator/reference/operator0.bin"),
+    "p17-grain": (10, "grain/legacy-params.bin"),
+    "p17-flux": (11, "flux/factory.bin"),
+    "p17-rhythm": (12, "rhythm/rhythm.bin"),
+    "p17-monolith": (13, "synth_devices/monolith.bin"),
+    "p17-pentad": (14, "../src/pentad/reference/pentad0.bin"),
+    "p17-consort": (15, "synth_devices/consort.bin"),
+    "p17-keys": (16, "synth_devices/keys.bin"),
+    "p17-mosaic": (17, "synthetic MOSC v1"),
+    "p17-twin": (18, "twin/twin.bin"),
+}
+CASES = ("p09", "p11", "p12", "p13", "p18-utility", "p25", *P17)
 FRAMES = 8192
 TRACKS = 32
 RETURNS = 4
 VOICES = 16
+RHYTHM_PADS = (36, 38, 39, 37, 42, 46, 45, 41)
 VELOCITY_PARAMS = [1, 90 / 126, 0, 0, 2, 1, 0, 0, 0]
 TOLERANCE = 1e-6
 
@@ -19,18 +38,75 @@ def prepare(case, work, fixed_synth, manifest):
     bundle = work / "source.nota"
     if case == "p11":
         return prepare_mix(bundle, manifest)
+    if case in {"p18-utility", "p25"}:
+        track = prepare_mix_track(bundle, manifest, 0)
+        track["sends"] = [0, 0, 0, 0]
+        if case == "p18-utility":
+            track["devices"] = [{
+                "builtinKind": 4, "params": [0, 0, 100, 0, 120, 0, 0, 1, 0, 0, 0, 0, 0, -14, 0, 0, -1, 0],
+            }]
+        else:
+            reference = fixed_synth.parents[4] / "tools/abi/groups/custom/scope_gain.ncdp"
+            (bundle / "scope_gain.ncdp").write_bytes(reference.read_bytes())
+            track["devices"] = [{"builtinKind": 28}]
+        return [track]
     state = bundle / "plugin-states"
     state.mkdir()
-    (state / "synth.bin").write_bytes(fixed_synth.read_bytes())
+    kind, source = P17.get(case, (0, "reference/synth.bin"))
+    if case == "p17-mosaic":
+        text = b"mosaic 1\nfile samples:oracle.wav\nzone f=0 root=48 klo=48 khi=55 lm=1 ls=512 le=1536\n"
+        preset = struct.pack("<4sIII", b"MOSC", 1, 0, len(text)) + text
+        with wave.open(str(bundle / "oracle.wav"), "wb") as output:
+            output.setparams((2, 2, 48_000, 2048, "NONE", "not compressed"))
+            output.writeframes(b"".join(
+                struct.pack("<hh", (i % 13 - 6) * 512, (i % 17 - 8) * 512) for i in range(2048)
+            ))
+    else:
+        preset = (fixed_synth.parent.parent / source).read_bytes()
+    (state / "synth.bin").write_bytes(preset)
+    if case in P17:
+        (bundle / "instrument-kind").write_text(str(kind))
+    if case == "p12":
+        manifest["session"]["launchQuant"] = 0
+        manifest["session"]["follow"] = False
+        notes = [
+            {"pitch": 57 + index * 12, "start": (255.000001 + index) / 24_000,
+             "length": 6656 / 24_000, "velocity": 91 / 127}
+            for index in range(2)
+        ]
+        assignment = bundle / "assignment.nota"
+        assignment.mkdir()
+        dense = [
+            {"pitch": 48 + index % 64, "start": (1 + index // 8) / 24_000,
+             "length": 63 / 24_000, "velocity": 91 / 127}
+            for index in range(512)
+        ]
+        (assignment / "project.json").write_text(json.dumps({
+            "formatVersion": 39, "sceneCount": 1, "transport": {"bpm": 120},
+            "session": {"launchQuant": 0, "follow": False},
+            "tracks": [{"type": 1, "sessionSlots": [
+                {"scene": 0, "loop": False, "lengthBeats": 1024 / 24_000, "notes": dense}
+            ]}],
+        }) + "\n")
+        return [{
+            "type": 1, "volume": 0.25, "instrument": {"kind": 0, "state": "plugin-states/synth.bin"},
+            "sessionSlots": [{"scene": 0, "loop": True, "lengthBeats": FRAMES / 24_000,
+                              "notes": notes}],
+        }]
+    count = VOICES if case == "p13" else 8
     # The fractional-frame offset keeps the shared note-off on the same sample after beat conversion.
     notes = [
-        {"pitch": 48 + index, "start": (257 + index) / 24_000,
+        {"pitch": RHYTHM_PADS[index] if kind == 12 else 48 + index, "start": (257 + index) / 24_000,
          "length": (6912.000001 - index) / 24_000, "velocity": 1}
-        for index in range(VOICES)
+        for index in range(count)
     ]
+    if case in P17:
+        for note in notes:
+            note["velocity"] = 91 / 127
     return [
-        {"type": 1, "volume": 0.25, "instrument": {"kind": 0, "state": "plugin-states/synth.bin"},
-         "midiEffects": [{"kind": 4, "params": VELOCITY_PARAMS}],
+        {"type": 1, "volume": 0.0625 if kind == 12 else 0.25,
+         "instrument": {"kind": kind, "state": "plugin-states/synth.bin"},
+         "midiEffects": [{"kind": 4, "params": VELOCITY_PARAMS}] if case == "p13" else [],
          "midiClips": [{"startBeat": 0, "lengthBeats": FRAMES / 24_000, "notes": notes}]}
     ]
 
@@ -43,20 +119,22 @@ def source_frame(track, frame):
     return sign * (64 + track), sign * (48 - track)
 
 
+def prepare_mix_track(bundle, manifest, index):
+    track = copy.deepcopy(manifest["tracks"][0])
+    track["volume"] = 0.25
+    track["sends"] = [0.375 if bus == index % RETURNS else 0 for bus in range(RETURNS)]
+    sample = f"samples/p11-{index:02}.wav"
+    track["audioClips"][0]["sample"] = sample
+    with wave.open(str(bundle / sample), "wb") as output:
+        output.setparams((2, 2, 48_000, FRAMES, "NONE", "not compressed"))
+        output.writeframes(b"".join(
+            struct.pack("<hh", *source_frame(index, frame)) for frame in range(FRAMES)
+        ))
+    return track
+
+
 def prepare_mix(bundle, manifest):
-    tracks = []
-    for index in range(TRACKS):
-        track = copy.deepcopy(manifest["tracks"][0])
-        track["volume"] = 0.25
-        track["sends"] = [0.375 if bus == index % RETURNS else 0 for bus in range(RETURNS)]
-        sample = f"samples/p11-{index:02}.wav"
-        track["audioClips"][0]["sample"] = sample
-        with wave.open(str(bundle / sample), "wb") as output:
-            output.setparams((2, 2, 48_000, FRAMES, "NONE", "not compressed"))
-            output.writeframes(b"".join(
-                struct.pack("<hh", *source_frame(index, frame)) for frame in range(FRAMES)
-            ))
-        tracks.append(track)
+    tracks = [prepare_mix_track(bundle, manifest, index) for index in range(TRACKS)]
     tracks.extend(
         {"type": 2, "returnIndex": bus, "volume": (bus + 1) / 4} for bus in range(RETURNS)
     )
@@ -119,7 +197,7 @@ def compare_capture(case, reference, rust, original_bypass=None, rust_bypass=Non
     rust_pcm = read_pcm(rust)
     if case == "p11":
         evidence = {"original": verify_mix(original_pcm), "rust": verify_mix(rust_pcm)}
-    else:
+    elif case == "p13":
         evidence = {
             "original": verify_synth(original_pcm, read_pcm(original_bypass)),
             "rust": verify_synth(rust_pcm, read_pcm(rust_bypass)),
@@ -132,6 +210,52 @@ def compare_capture(case, reference, rust, original_bypass=None, rust_bypass=Non
             if delta < 1e-3:
                 raise ValueError(f"P13 {side} sixteenth voice did not change sustained output")
             evidence[side]["sixteenth_voice_pcm_max_abs_delta"] = delta
+    elif case == "p12":
+        evidence = {}
+        for side, full, fewer_path in (
+            ("original", original_pcm, original_fewer), ("rust", rust_pcm, rust_fewer)
+        ):
+            fewer = read_pcm(fewer_path)
+            onset = next(i // 2 for i, sample in enumerate(full) if abs(sample) > 1e-7)
+            second = next((i // 2 for i, (a, b) in enumerate(zip(full, fewer)) if abs(a - b) > 1e-7), -1)
+            if (onset, second) != (255, 256):
+                raise ValueError(f"P12 {side} Session boundary onsets differ: {onset}, {second}")
+            if any(abs(sample) > 1e-7 for sample in full[-256:]):
+                raise ValueError(f"P12 {side} Session note did not release")
+            evidence[side] = {"first_note_frame": onset, "second_note_frame": second}
+    elif case in {"p18-utility", "p25"}:
+        evidence = {}
+        scale = (-1, 1) if case == "p18-utility" else (2, 2)
+        for side, full, control in (
+            ("original", original_pcm, original_bypass), ("rust", rust_pcm, rust_bypass)
+        ):
+            dry = read_pcm(control)
+            delta = max(abs(a - b * scale[i % 2]) for i, (a, b) in enumerate(zip(full, dry)))
+            change = max(abs(a - b) for a, b in zip(full, dry))
+            if delta > TOLERANCE or change < 1e-4:
+                raise ValueError(f"{case} {side} wet/dry relation differs by {delta}, activity {change}")
+            evidence[side] = {"analytical_pcm_max_abs_delta": delta, "bypass_pcm_max_abs_delta": change}
+    else:
+        evidence = {"instrument_kind": P17[case][0], "preset": P17[case][1], "notes": 8}
+        for side, full, fewer_path in (
+            ("original", original_pcm, original_fewer), ("rust", rust_pcm, rust_fewer)
+        ):
+            fewer = read_pcm(fewer_path)
+            delta = max(abs(a - b) for a, b in zip(full[2 * 264:2 * 7169], fewer[2 * 264:2 * 7169]))
+            if delta <= 1e-4:
+                raise ValueError(f"{case} {side} eighth note did not change sustained output")
+            evidence[side] = {"eighth_note_pcm_max_abs_delta": delta}
+        repeats = {side: read_pcm(path.with_suffix(".repeat.f32le"))
+                   for side, path in (("original", reference), ("rust", rust))}
+        repeat_deltas = {side: max(abs(a - b) for a, b in zip(original_pcm, repeated))
+                         for side, repeated in repeats.items()}
+        evidence["repeated_cycle"] = {
+            "status": "PASS" if max(repeat_deltas.values()) <= TOLERANCE else "FAIL",
+            "max_abs_delta_vs_first_original_cycle": repeat_deltas,
+            "max_abs_delta_between_second_cycles": max(
+                abs(a - b) for a, b in zip(repeats["original"], repeats["rust"])
+            ),
+        }
     maximum = max(abs(a - b) for a, b in zip(original_pcm, rust_pcm))
     if maximum > TOLERANCE:
         raise ValueError(f"{case} original vs Rust callback PCM differs by {maximum}")

@@ -25,6 +25,12 @@ CYCLE_BLOCKS = 8192 // BLOCK
 BUDGET_NS = 2_130_000
 ORDER = ("original", "rust", "rust", "original")
 MACH_POLICY = "mach-time-constraint"
+NATIVE_COMPONENT = {"p13": "velocity", "p18-utility": "utility"}
+COMPONENTS = {
+    "velocity": (250_000, {"blocks": 2048, "events": 32_768, "velocity": 91}),
+    "assignment": (500_000, {"blocks": 2048, "events_per_block": 1024}),
+    "utility": (1_500_000, {"blocks": 2048, "samples_per_block": 256, "latency_frames": 0}),
+}
 
 
 def digest(path):
@@ -80,12 +86,13 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
     if subprocess.check_output(["lipo", "-archs", library], text=True).strip() != "arm64":
         raise ValueError("expected a native arm64 original library")
     header_hashes = {}
-    if case == "p13":
+    native_component = NATIVE_COMPONENT.get(case)
+    if native_component:
         if nota_source is None:
-            raise ValueError("P13 requires --nota-source at the pinned original commit")
+            raise ValueError(f"{case} requires --nota-source at the pinned original commit")
         nota_source = nota_source.resolve()
         if subprocess.check_output(["git", "-C", nota_source, "rev-parse", "HEAD"], text=True).strip() != receipt["original_commit"]:
-            raise ValueError("P13 --nota-source differs from the pinned original commit")
+            raise ValueError("--nota-source differs from the pinned original commit")
         includes = [
             nota_source / f"src/native/nota.engine/modules/{module}/include"
             for module in ("devices", "dsp", "math")
@@ -95,20 +102,20 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
              "--", *includes], text=True
         )
         if changes:
-            raise ValueError("P13 --nota-source headers differ from the pinned original commit")
+            raise ValueError("--nota-source headers differ from the pinned original commit")
         header_hashes = {
             str(path.relative_to(nota_source)): digest(path)
             for include in includes for path in sorted(include.rglob("*.h"))
         }
         run_tool(
             ["xcrun", "clang++", "-std=c++20", "-O3", "-Wall", "-Wextra", "-Werror",
-             *(f"-I{include}" for include in includes), HERE / "velocity.cpp",
+             *(f"-I{include}" for include in includes), HERE / f"{native_component}.cpp",
              f"-L{library.parent}", f"-Wl,-rpath,{library.parent}", "-lnota_devices", "-lnota_dsp",
-             "-o", work / "original-velocity"], work / "original-velocity-build.log",
+             "-o", work / f"original-{native_component}"], work / f"original-{native_component}-build.log",
         )
-        linked = binary_deps(work / "original-velocity")
+        linked = binary_deps(work / f"original-{native_component}")
         if not all(any(f"libnota_{name}.dylib" in item for item in linked) for name in ("devices", "dsp")):
-            raise ValueError("P13 Velocity probe does not link to captured native modules")
+            raise ValueError(f"{native_component} probe does not link to captured native modules")
 
     paths = {
         "reference": capture.parent / "reference.pcm",
@@ -147,11 +154,13 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
     )
     rust_project = work / "rust-build"
     rust_project.mkdir()
-    for source in ("native.rs", "paced.rs", "policy.rs", "velocity.rs"):
+    for source in ("assignment.rs", "native.rs", "paced.rs", "policy.rs", "utility.rs", "velocity.rs"):
         shutil.copyfile(HERE / source, rust_project / source)
+    shutil.copyfile(REPO / "tools/abi/groups/custom/scope_gain.ncdp", rust_project / "scope_gain.ncdp")
     dependencies = "\n".join(
         f"ndms-{name} = {{ path = {json.dumps(str(REPO / 'crates' / name))} }}"
-        for name in ("engine", "midi", "midi-effects", "mixer", "project", "realtime", "transport")
+        for name in ("custom", "effects", "engine", "instruments", "midi", "midi-effects", "mixer",
+                     "project", "realtime", "transport")
     )
     (rust_project / "Cargo.toml").write_text(
         '[package]\nname = "ndms-rt-check"\nversion = "0.1.0"\nedition = "2024"\n'
@@ -182,7 +191,11 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
     if case != "p09":
         captures = work / "captures"
         captures.mkdir()
-        variants = ("", "bypass", "fewer") if case == "p13" else ("",)
+        variants = ("", "bypass", "fewer") if case == "p13" else (
+            ("", "fewer") if case == "p12" or case in cases.P17 else ("",)
+        )
+        if case in {"p18-utility", "p25"}:
+            variants = ("", "bypass")
         pcm = {}
         for variant in variants:
             for side in ("original", "rust"):
@@ -227,8 +240,9 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
             str(path.relative_to(work)): digest(path)
             for path in sorted(captures.iterdir()) if path.is_file()
         })
-    if case == "p13":
-        artifacts["original-velocity"] = digest(work / "original-velocity")
+    if native_component:
+        filename = f"original-{native_component}"
+        artifacts[filename] = digest(work / filename)
     git_head = subprocess.run(
         ["git", "-C", REPO, "rev-parse", "HEAD"], capture_output=True, text=True
     )
@@ -263,11 +277,12 @@ def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
                         HERE / "bench.py",
                         HERE / "cases.py",
                         HERE / "probe.c",
-                        HERE / "velocity.cpp",
+                        *HERE.glob("*.cpp"),
                         REPO / "tools/reference/abi.rs",
+                        REPO / "tools/abi/groups/custom/scope_gain.ncdp",
                         *(
-                            path for crate in ("engine", "instruments", "media", "midi", "midi-effects",
-                                               "mixer", "project", "realtime", "transport")
+                            path for crate in ("custom", "effects", "engine", "instruments", "media",
+                                               "midi", "midi-effects", "mixer", "project", "realtime", "transport")
                             for path in (REPO / "crates" / crate).rglob("*.rs")
                             if "target" not in path.parts
                         ),
@@ -373,21 +388,22 @@ def validate_policy(receipt):
         raise ValueError("Mach time-constraint readback or restoration differs")
 
 
-def velocity_phase(work, dest, side, env):
-    command = [work / "original-velocity"] if side == "original" else [
-        work / "rust", "--velocity", work / "source.nota"
+def component_phase(work, dest, side, env, component):
+    budget, expected = COMPONENTS[component]
+    command = [work / f"original-{component}"] if side == "original" else [
+        work / "rust", f"--{component}", work / "source.nota",
     ]
-    stdout = dest / "velocity.json"
-    stderr = dest / "velocity.stderr"
+    stdout = dest / f"{component}.json"
+    stderr = dest / f"{component}.stderr"
     with stdout.open("xb") as out, stderr.open("xb") as err:
         subprocess.run(command, cwd=dest, env=env, stdout=out, stderr=err, timeout=45, check=True)
     result = read_json(stdout)
-    if (result["blocks"], result["events"], result["velocity"]) != (2048, 32768, 91):
-        raise ValueError("P13 Velocity block count, event count or output velocity differs")
+    if any(result[field] != count for field, count in expected.items()):
+        raise ValueError(f"{component} work or output receipt differs")
     p99, maximum = result["process_p99_ns"], result["process_max_ns"]
     if type(p99) is not int or type(maximum) is not int or not 0 < p99 <= maximum:
-        raise ValueError("P13 Velocity timing receipt differs")
-    result.update(status="PASS" if p99 <= 250_000 else "FAIL", budget_ns=250_000)
+        raise ValueError(f"{component} timing receipt differs")
+    result.update(status="PASS" if p99 <= budget else "FAIL", budget_ns=budget)
     return result
 
 
@@ -422,8 +438,14 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", cas
         command.extend(["--mach-time-constraint", policy_path])
         result.update(scheduler_profile=scheduler, policy_receipt=policy_path.name)
     try:
-        if case == "p13" and trace is None:
-            result["velocity"] = velocity_phase(work, dest, side, env)
+        if trace is None:
+            component = "assignment" if case == "p12" else NATIVE_COMPONENT.get(case)
+            if component == "assignment" and side == "original":
+                result[component] = {
+                    "status": "NOT RUN", "scope": "Nota does not expose the isolated Session MIDI assignment",
+                }
+            elif component:
+                result[component] = component_phase(work, dest, side, env, component)
         with stdout.open("xb") as out, stderr.open("xb") as err:
             completed = subprocess.run(
                 command,
@@ -452,7 +474,18 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", cas
                 routing_prepare_status="PASS" if 0 < routing <= 20_000_000 else "FAIL",
             )
             keys.append("routing_prepare_status")
-        if all(result[key] == "PASS" for key in keys) and result.get("velocity", {}).get("status", "PASS") == "PASS":
+        if case in cases.P17:
+            restore = json.loads(output[-3])["preset_restore_ns"]
+            result.update(
+                preset_restore_ns=restore,
+                preset_restore_scope=("native built-in selection and state application" if side == "original"
+                                      else "Instrument::prepare with saved state"),
+                preset_restore_status="PASS" if 0 < restore <= 2_000_000_000 else "FAIL",
+            )
+            keys.append("preset_restore_status")
+        if (all(result[key] == "PASS" for key in keys)
+                and all(result.get(component, {}).get("status", "PASS") in {"PASS", "NOT RUN"}
+                        for component in COMPONENTS)):
             result["status"] = "PASS"
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
         result["error"] = str(error)
@@ -482,6 +515,8 @@ def run(work, seconds, trace_seconds, scheduler=None):
     setup = read_json(work / "setup.json")
     case = setup.get("case", "p09")
     case_receipt = setup.get("case_pcm_validation")
+    if case in cases.P17 and "repeated_cycle" not in (case_receipt or {}):
+        raise ValueError("prepare a new P17 work directory for the repeated-cycle preflight")
     if scheduler == MACH_POLICY and "tools/rt-check/policy.rs" not in setup["ndms_sources"]:
         raise ValueError("prepare new child binaries for the Mach time-constraint profile")
     inputs = {
@@ -507,8 +542,18 @@ def run(work, seconds, trace_seconds, scheduler=None):
     }
     if case != "p09":
         report.update(case=case, case_pcm_validation=case_receipt)
+    if case == "p12":
+        report["isolated_assignment_comparison_status"] = "NOT RUN"
+    if case == "p25":
+        report["editor_cancellation_status"] = "NOT RUN"
     if scheduler is not None:
         report["scheduler_profile"] = scheduler
+    if case in cases.P17 and case_receipt["repeated_cycle"]["status"] != "PASS":
+        report.update(status="FAIL", blocked_before_timing="rewind did not reproduce reference PCM",
+                      allocation_status="NOT RUN")
+        write_json(report_file, report)
+        print(f"report {report_file}", flush=True)
+        return False
     write_json(report_file, report)
     print(f"report {report_file}", flush=True)
     for index, side in enumerate(ORDER, 1):
@@ -579,7 +624,7 @@ def main():
     prep.add_argument("work", type=Path)
     prep.add_argument("--case", choices=cases.CASES, default="p09")
     prep.add_argument("--ndms-archive-revision", help="full commit SHA of a source-only git archive")
-    prep.add_argument("--nota-source", type=Path, help="pinned Nota header checkout for P13")
+    prep.add_argument("--nota-source", type=Path, help="pinned Nota header checkout for P13 and P18 Utility")
     compare = subcommands.add_parser("run")
     compare.add_argument("work", type=Path)
     compare.add_argument("--seconds", type=seconds, default=600, help="seconds per phase (default 600)")
