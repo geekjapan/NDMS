@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "original_commit": "ea4778c2d0b1048340542d955fdaec28642636e7",
+  "library": {
+    "version": "0.42.1",
+    "sha256": "79776ed06c662f5f750d13a7072feb39b804364548843843992c5084ca55a269"
+  },
+  "reference": {
+    "path": "offline128.f32le",
+    "sha256": "5c081eeb97f575502e57e1e36c19d66d6b9f68be2ea49112d9319a9920b4a754"
+  },
+  "impulse": {
+    "path": "impulse.wav",
+    "sha256": "00c197e22715fa0f07c9ef5819bf702bac3085df71f6d09c62d61520cf62a2c7"
+  },
+  "audio": {
+    "sample_rate_hz": 48000,
+    "frames": 8192,
+    "channels": 2,
+    "format": "f32le-interleaved",
+    "peaks": [
+      257,
+      513
+    ]
+  },
+  "tools": {
+    "architecture": "macOS arm64",
+    "rustc": "1.95.0",
+    "dotnet": "10.0.301",
+    "cmake": "4.4.4"
+  },
+  "checks": {
+    "blocks": [
+      64,
+      128,
+      512
+    ],
+    "oracle": "C# ProjectStore + Rust C ABI",
+    "identical_bytes": 65536
+  }
+}
