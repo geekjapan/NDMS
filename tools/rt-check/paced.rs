@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::ffi::c_int;
+use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
 #[path = "policy.rs"]
 mod policy;
@@ -11,7 +11,8 @@ mod policy;
 pub const RATE: u32 = 48_000;
 pub const BLOCK: usize = 128;
 pub const SAMPLES: usize = BLOCK * 2;
-const CYCLE_BLOCKS: usize = 8192 / BLOCK;
+pub const FRAMES: usize = 8192;
+const CYCLE_BLOCKS: usize = FRAMES / BLOCK;
 const TOLERANCE: f32 = 1e-6;
 const NANOS: u128 = 1_000_000_000;
 
@@ -25,14 +26,26 @@ unsafe extern "C" {
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut Timebase) -> c_int;
     fn mach_wait_until(ticks: u64) -> c_int;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Case {
+    P09,
+    P11,
+    P13,
 }
 
 pub struct Args {
+    pub case: Case,
+    #[allow(dead_code)]
+    pub variant: String,
     pub input: PathBuf,
     pub reference: PathBuf,
     pub rows: PathBuf,
     pub seconds: u64,
     policy_receipt: Option<PathBuf>,
+    capture: Option<PathBuf>,
 }
 
 impl Args {
@@ -48,17 +61,43 @@ impl Args {
             .expect("UTF-8 duration")
             .parse()
             .expect("integer duration");
-        let policy_receipt = args.next().map(|flag| {
-            assert_eq!(flag, "--mach-time-constraint");
-            args.next().expect("policy receipt path").into()
-        });
-        assert!(seconds > 0 && seconds <= 600 && args.next().is_none());
+        let mut policy_receipt = None;
+        let mut capture = None;
+        let mut case = Case::P09;
+        let mut variant = String::new();
+        while let Some(flag) = args.next() {
+            let value = args.next().expect("option value");
+            match flag.to_str().expect("UTF-8 option") {
+                "--mach-time-constraint" => policy_receipt = Some(value.into()),
+                "--capture-pcm" => capture = Some(value.into()),
+                "--variant" => variant = value.into_string().expect("UTF-8 variant"),
+                "--case" => {
+                    case = match value.to_str().unwrap() {
+                        "p09" => Case::P09,
+                        "p11" => Case::P11,
+                        "p13" => Case::P13,
+                        _ => panic!("unknown benchmark case"),
+                    }
+                }
+                _ => panic!("unknown option {flag:?}"),
+            }
+        }
+        assert!(seconds > 0 && seconds <= 600);
+        assert!(
+            variant.is_empty()
+                || (case == Case::P13
+                    && capture.is_some()
+                    && matches!(variant.as_str(), "bypass" | "fewer"))
+        );
         Self {
+            case,
+            variant,
             input,
             reference,
             rows,
             seconds,
             policy_receipt,
+            capture,
         }
     }
 }
@@ -73,6 +112,8 @@ pub trait SoftwareCallback {
 pub struct ProbeCounts {
     pub waits: u64,
     pub file_operations: u64,
+    pub allocations: u64,
+    pub frees: u64,
 }
 
 pub struct Probe {
@@ -81,6 +122,52 @@ pub struct Probe {
 }
 
 impl Probe {
+    pub fn extended(reference: &Path) -> Option<Self> {
+        std::env::var_os("NDMS_RT_PROBE")?;
+        let symbol = |name: &std::ffi::CStr| {
+            // SAFETY: Darwin RTLD_DEFAULT is -2 and name is NUL-terminated.
+            let address = unsafe { dlsym(-2_isize as *mut c_void, name.as_ptr()) };
+            assert!(!address.is_null(), "missing probe symbol {name:?}");
+            address
+        };
+        // SAFETY: The per-process dylib exports these signatures.
+        let probe = unsafe {
+            Self {
+                enter: std::mem::transmute::<_, unsafe extern "C" fn()>(symbol(
+                    c"ndms_rt_probe_enter",
+                )),
+                leave: std::mem::transmute::<_, unsafe extern "C" fn(*mut ProbeCounts)>(symbol(
+                    c"ndms_rt_probe_leave",
+                )),
+            }
+        };
+        let clock = Clock::new();
+        let layout = std::alloc::Layout::new::<[u8; 64]>();
+        let check = probe.measure(|| {
+            File::open(reference)
+                .unwrap()
+                .read_exact(&mut [0; 1])
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(1));
+            // SAFETY: The wait uses monotonic ticks. The pointer is freed once with its original layout.
+            unsafe {
+                assert_eq!(mach_wait_until(clock.read()), 0);
+                let pointer = std::hint::black_box(std::alloc::alloc(layout));
+                assert!(!pointer.is_null());
+                std::alloc::dealloc(pointer, layout);
+            }
+        });
+        assert!(
+            check.file_operations >= 3
+                && check.waits >= 2
+                && check.allocations >= 1
+                && check.frees >= 1,
+            "positive control did not reach the interposer: {check:?}"
+        );
+        eprintln!("callback probe positive control: {check:?}");
+        Some(probe)
+    }
+
     pub fn measure(&self, run: impl FnOnce()) -> ProbeCounts {
         let mut counts = ProbeCounts::default();
         // SAFETY: Both symbols have this ABI and counts is writable for the duration.
@@ -139,12 +226,18 @@ struct Row {
     file_operations: u64,
 }
 
-fn verify(output: &[f32; SAMPLES], expected: &[f32], block: usize, report: bool) -> (u64, f32) {
+fn verify(
+    output: &[f32; SAMPLES],
+    expected: &[f32],
+    block: usize,
+    report: bool,
+    strict_peak: bool,
+) -> (u64, f32) {
     let mut mismatches = 0;
     let mut max_delta: f32 = 0.0;
     for (index, (&sample, &reference)) in output.iter().zip(expected).enumerate() {
         let delta = (sample - reference).abs();
-        if !sample.is_finite() || delta > TOLERANCE {
+        if !sample.is_finite() || delta > TOLERANCE || (strict_peak && sample.abs() >= 1.0) {
             if report && mismatches == 0 {
                 eprintln!(
                     "PCM mismatch block={block} sample={index} expected={reference} actual={sample}"
@@ -160,6 +253,25 @@ fn verify(output: &[f32; SAMPLES], expected: &[f32], block: usize, report: bool)
 }
 
 pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Probe>) {
+    if let Some(path) = &args.capture {
+        let mut file = BufWriter::new(File::create_new(path).expect("create capture PCM"));
+        let mut output = [f32::NAN; SAMPLES];
+        assert_eq!(callback.rewind(), 0);
+        for _ in 0..CYCLE_BLOCKS {
+            output.fill(f32::NAN);
+            assert_eq!(callback.process(&mut output), 0);
+            for sample in output {
+                assert!(
+                    sample.is_finite() && sample.abs() < 1.0,
+                    "invalid capture sample {sample}"
+                );
+                file.write_all(&sample.to_le_bytes()).unwrap();
+            }
+        }
+        file.flush().unwrap();
+        return;
+    }
+    let extended = args.case != Case::P09;
     let pcm = fs::read(&args.reference).expect("read captured reference PCM");
     assert_eq!(pcm.len(), CYCLE_BLOCKS * SAMPLES * 4);
     let expected: Vec<f32> = pcm
@@ -167,14 +279,19 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
         .collect();
     assert!(expected.iter().all(|sample| sample.is_finite()));
-    assert_eq!(expected.iter().filter(|sample| **sample != 0.0).count(), 2);
+    if extended {
+        assert!(expected.iter().all(|sample| sample.abs() < 1.0));
+        assert!(expected.iter().any(|sample| sample.abs() > 1e-4));
+    } else {
+        assert_eq!(expected.iter().filter(|sample| **sample != 0.0).count(), 2);
+    }
 
     let mut output = [f32::NAN; SAMPLES];
     assert_eq!(callback.rewind(), 0);
     for (block, reference) in expected.chunks_exact(SAMPLES).enumerate() {
         assert_eq!(callback.process(&mut output), 0);
         assert_eq!(
-            verify(&output, reference, block, true).0,
+            verify(&output, reference, block, true, extended).0,
             0,
             "warmup PCM differs"
         );
@@ -188,6 +305,8 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
     let mut rewind_errors = 0;
     let mut wait_errors = 0;
     let mut impulses = 0;
+    let mut allocations = 0;
+    let mut frees = 0;
 
     let policy = args.policy_receipt.as_ref().map(|receipt| {
         policy::Realtime::enter(&clock).unwrap_or_else(|error| {
@@ -236,13 +355,20 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         };
 
         let target = &expected[cycle_block * SAMPLES..][..SAMPLES];
-        let (mismatches, delta) =
-            verify(&output, target, block, !use_policy && pcm_mismatches == 0);
+        let (mismatches, delta) = verify(
+            &output,
+            target,
+            block,
+            !use_policy && pcm_mismatches == 0,
+            extended,
+        );
         impulses += output
             .iter()
             .filter(|sample| sample.is_finite() && **sample != 0.0)
             .count();
         pcm_mismatches += mismatches;
+        allocations += counts.allocations;
+        frees += counts.frees;
         max_delta = max_delta.max(delta);
         rows.push(Row {
             ready_late: ready.saturating_sub(slot),
@@ -297,6 +423,9 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         "real-time callback harness was already one full slot late after {} blocks",
         rows.len()
     );
+    if extended {
+        println!("{{\"callback_allocations\":{allocations},\"callback_frees\":{frees}}}");
+    }
     println!(
         "{{\"blocks\":{blocks},\"pcm_samples\":{},\"impulses\":{impulses},\"pcm_mismatches\":{pcm_mismatches},\"pcm_max_abs_delta\":{max_delta},\"rewind_errors\":{rewind_errors},\"scheduler_wait_errors\":{wait_errors},\"probe_enabled\":{}}}",
         blocks * SAMPLES,

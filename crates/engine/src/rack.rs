@@ -21,6 +21,8 @@ pub(crate) enum TrackInstrument {
     Rack(Box<InstrumentRack>, MeterMap),
     Custom(Box<CustomDevice>),
     ExternalMidi,
+    #[cfg(unix)]
+    Hosted(Box<crate::hosted::HostedProcessor>),
 }
 
 impl TrackInstrument {
@@ -31,6 +33,7 @@ impl TrackInstrument {
         tempo: &TempoMap,
         location: &str,
         custom: &CustomPrograms,
+        track_index: usize,
     ) -> Result<Self, RenderError> {
         let instrument = &track["instrument"];
         if instrument["kind"].as_i64() == Some(19) {
@@ -64,8 +67,15 @@ impl TrackInstrument {
             return prepare_leaf(doc, track, rate, location);
         }
         let state = load(doc, instrument, kind, location)?;
-        let rack = InstrumentRack::prepare(doc, &state, rate, MIX_FRAMES, tempo)
-            .map_err(|source| error(location, source))?;
+        let rack = InstrumentRack::prepare_for_track(
+            doc,
+            &state,
+            rate,
+            MIX_FRAMES,
+            tempo,
+            Some(track_index),
+        )
+        .map_err(|source| error(location, source))?;
         Ok(Self::Rack(
             Box::new(rack),
             MeterMap::from_manifest(doc.manifest())?,
@@ -117,6 +127,55 @@ impl TrackInstrument {
         matches!(self, Self::Custom(custom) if custom.faulted())
     }
 
+    pub(crate) fn enable_part_tap(&mut self, part: usize) -> Result<(), RenderError> {
+        match self {
+            Self::Rack(rack, _) => rack
+                .enable_part_tap(part)
+                .map_err(|source| error("Instrument sidechain part", source)),
+            Self::Leaf(instrument) => {
+                instrument
+                    .enable_part_tap(part, MIX_FRAMES)
+                    .map_err(|source| RenderError::Instrument {
+                        location: "Instrument sidechain part".into(),
+                        source,
+                    })
+            }
+            _ => Err(RenderError::Unsupported {
+                location: "Instrument sidechain".into(),
+                feature: "a part on a source with no prepared part taps".into(),
+            }),
+        }
+    }
+
+    pub(crate) fn begin_part_block(&mut self) {
+        if let Self::Leaf(instrument) = self {
+            instrument.begin_part_block();
+        }
+    }
+
+    pub(crate) fn part_output(&self, part: usize) -> Option<&[Frame]> {
+        match self {
+            Self::Rack(rack, _) => rack.part_output(part, false),
+            Self::Leaf(instrument) => instrument.part_output(part),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn supports_lfo_preview(&self) -> bool {
+        matches!(self, Self::Leaf(instrument) if instrument.supports_lfo_preview())
+    }
+
+    pub(crate) fn lfo_playback(
+        &self,
+        part: usize,
+        lfo: usize,
+    ) -> Option<ndms_instruments::LfoPlayback> {
+        match self {
+            Self::Leaf(instrument) => instrument.lfo_playback(part, lfo),
+            _ => None,
+        }
+    }
+
     pub(crate) fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
         match self {
             Self::Leaf(instrument) => instrument.sample_playheads(),
@@ -159,6 +218,8 @@ impl TrackInstrument {
     pub(crate) fn latency_frames(&self) -> usize {
         match self {
             Self::Leaf(_) | Self::ExternalMidi => 0,
+            #[cfg(unix)]
+            Self::Hosted(hosted) => hosted.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack, _) => rack.latency_frames(),
         }
@@ -168,6 +229,8 @@ impl TrackInstrument {
         match self {
             Self::Leaf(leaf) => Some(leaf.tail_frames()),
             Self::ExternalMidi => Some(0),
+            #[cfg(unix)]
+            Self::Hosted(_) => Some(0),
             Self::Custom(custom) => Some(custom.tail_frames()),
             Self::Rack(rack, _) => {
                 let intrinsic = rack
@@ -182,6 +245,8 @@ impl TrackInstrument {
         match self {
             Self::Leaf(leaf) => leaf.reset(),
             Self::ExternalMidi => {}
+            #[cfg(unix)]
+            Self::Hosted(hosted) => hosted.reset(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack, _) => rack.reset(),
         }
@@ -189,7 +254,7 @@ impl TrackInstrument {
 
     pub(crate) fn process(
         &mut self,
-        frames: &mut [Frame],
+        (frames, key): (&mut [Frame], Option<&[Frame]>),
         events: &[MidiEvent],
         rate: u32,
         start: u64,
@@ -198,9 +263,11 @@ impl TrackInstrument {
     ) {
         match self {
             Self::ExternalMidi => frames.fill([0.0; 2]),
+            #[cfg(unix)]
+            Self::Hosted(hosted) => hosted.process(frames, start, events),
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, f64::from(rate) * 60.0 / bpm, true);
-                leaf.process(frames, events);
+                leaf.process_with_key(frames, events, key);
             }
             Self::Custom(custom) => {
                 let _ = custom.process_instrument(

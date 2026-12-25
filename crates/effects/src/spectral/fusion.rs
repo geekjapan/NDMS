@@ -8,6 +8,10 @@ mod stft;
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
 use shape::{Pad, ShapeBank, blend};
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use stft::{Algorithm, Controls, Stft};
 
 const ALGORITHM: usize = 4;
@@ -143,6 +147,8 @@ pub(super) fn prepare(
         limiter: 1.0,
         control: 0,
         quiet: 0,
+        contour: None,
+        meter: None,
     }))
 }
 
@@ -415,6 +421,31 @@ struct Aligned {
     transients: [Frame; 2],
 }
 
+struct Contour([AtomicU32; 64]);
+
+impl Default for Contour {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| AtomicU32::new(0)))
+    }
+}
+
+impl Contour {
+    fn write(&self, bin: usize, value: f32) {
+        self.0[bin].store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    fn read(&self, layer: i32, output: &mut [f32]) -> usize {
+        if layer != 1 {
+            return 0;
+        }
+        let count = output.len().min(self.0.len());
+        for (output, input) in output[..count].iter_mut().zip(&self.0) {
+            *output = f32::from_bits(input.load(Ordering::Relaxed));
+        }
+        count
+    }
+}
+
 struct Fusion {
     p: [f32; 39],
     rate: f64,
@@ -431,6 +462,15 @@ struct Fusion {
     limiter: f32,
     control: usize,
     quiet: usize,
+    contour: Option<Arc<Contour>>,
+    meter: Option<Meter>,
+}
+
+#[derive(Default)]
+struct Meter {
+    peaks: [f32; 6],
+    has_aux: Option<bool>,
+    transient: f32,
 }
 
 impl Fusion {
@@ -463,6 +503,11 @@ impl Fusion {
         match &mut self.bank {
             Morph::Shape(bank) => bank.reset(),
             Morph::Stft(stft) => stft.reset(self.sample),
+        }
+        if let Some(contour) = &self.contour {
+            for bin in 0..64 {
+                contour.write(bin, 0.0);
+            }
         }
         self.alignment.fill(Aligned::default());
         self.detect = std::array::from_fn(|_| Onset::new(self.rate));
@@ -554,6 +599,7 @@ impl Processor for Fusion {
             }
         });
         let settle = self.settle_frames();
+        let mut peaks = [0.0_f32; 6];
         for (index, frame) in frames.iter_mut().enumerate() {
             let raw = frame.map(finite);
             let side = key.map_or([0.0; 2], |key| {
@@ -585,9 +631,11 @@ impl Processor for Fusion {
 
             let mut split = [a, b];
             let mut transients = [[0.0; 2]; 2];
+            let mut transient_activity = 0.0_f32;
             if p[12] >= 0.5 {
                 for (source, samples) in split.iter_mut().enumerate() {
                     let coefficient = self.detect[source].gain(*samples, &transient);
+                    transient_activity = transient_activity.max(coefficient);
                     for (channel, sample) in samples.iter_mut().enumerate() {
                         let value = *sample * coefficient;
                         transients[source][channel] = value;
@@ -615,9 +663,11 @@ impl Processor for Fusion {
                         gamma: p[7],
                         formant: semitones,
                     },
+                    self.contour.as_deref(),
                 ),
                 Morph::Stft(stft) => {
-                    let [[ul, ur], [vl, vr]] = stft.process(split[0], split[1], &controls);
+                    let [[ul, ur], [vl, vr]] =
+                        stft.process(split[0], split[1], &controls, self.contour.as_deref());
                     [[ul, vl], [ur, vr]]
                 }
             };
@@ -683,6 +733,16 @@ impl Processor for Fusion {
             } else {
                 aligned.raw
             };
+            if let Some(meter) = &mut self.meter {
+                for (peak, sample) in peaks.iter_mut().zip(a.into_iter().chain(b).chain(*frame)) {
+                    *peak = peak.max(sample.abs());
+                }
+                meter.transient = if p[12] >= 0.5 {
+                    transient_activity
+                } else {
+                    meter.transient * 0.999
+                };
+            }
             let silent = raw
                 .into_iter()
                 .chain(b)
@@ -694,7 +754,50 @@ impl Processor for Fusion {
                 0
             };
         }
+        if let Some(meter) = &mut self.meter {
+            let decay = (-(frames.len() as f64) / (0.3 * rate)).exp() as f32;
+            for (held, peak) in meter.peaks.iter_mut().zip(peaks) {
+                *held = peak.max(*held * decay);
+            }
+            meter.has_aux = Some(key.is_some());
+        }
         self.values = Some(values);
+    }
+
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Truncated(11))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.contour.get_or_insert_with(Arc::default);
+        self.meter.get_or_insert_with(Meter::default);
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.meter else { return };
+        output[..6].copy_from_slice(&meter.peaks);
+        output[6] = f32::from(u8::from(meter.has_aux == Some(true)));
+        output[7] = f32::from(u8::from(meter.has_aux == Some(false)));
+        output[8] = if self.limiter < 0.999 {
+            -20.0 * self.limiter.max(0.0001).log10()
+        } else {
+            0.0
+        };
+        output[9] = meter.transient;
+        output[10] = (self.latency_frames() as f64 * 1000.0 / self.rate.max(8000.0)) as f32;
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        let contour = Arc::clone(self.contour.as_ref()?);
+        Some(crate::LayerWaves::from_static(move |layer, output| {
+            contour.read(layer, output)
+        }))
+    }
+
+    fn read_layer_wave(&self, layer: i32, output: &mut [f32]) -> usize {
+        self.contour
+            .as_ref()
+            .map_or(0, |contour| contour.read(layer, output))
     }
 
     fn reset(&mut self) {
@@ -703,6 +806,9 @@ impl Processor for Fusion {
         self.values = None;
         self.presence = [0.0; 2];
         self.mix = Default::default();
+        if let Some(meter) = &mut self.meter {
+            *meter = Meter::default();
+        }
     }
 
     fn latency_frames(&self) -> usize {

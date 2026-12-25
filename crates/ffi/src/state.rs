@@ -140,6 +140,7 @@ pub(crate) struct Snapshot {
     mix: MixValues,
     cv_identities: Arc<CvIdentities>,
     routing_identities: Arc<RoutingIdentities>,
+    rack_grains: Arc<crate::rack::grain::Bindings>,
 }
 
 pub(crate) struct Engine {
@@ -156,6 +157,7 @@ pub(crate) struct Engine {
     next_cv_id: u64,
     cv_identities: Arc<CvIdentities>,
     pub(crate) routing_identities: Arc<RoutingIdentities>,
+    pub(crate) rack_grains: Arc<crate::rack::grain::Bindings>,
     section_names: Vec<Option<CString>>,
     tempo: TempoMap,
     renderer: Option<Renderer>,
@@ -168,8 +170,11 @@ pub(crate) struct Engine {
     pub(crate) audio: crate::audio::AudioState,
     pub(crate) gamepad: crate::gamepad::Gamepad,
     pub(crate) sample_loading: crate::sample_loading::SampleLoading,
+    pub(crate) warp_build: crate::warp_auto::build::WarpBuild,
+    pub(crate) audition_cache: crate::audition::AuditionCache,
     pub(crate) mosaic_status: crate::track_instrument::mosaic::MosaicStatusCache,
     pub(crate) runtime: crate::runtime::Runtime,
+    pub(crate) hosted: crate::plugin_host::Runtime,
     pub(crate) custom: crate::custom::CustomState,
     pub(crate) preset_tags: crate::custom::PresetTags,
     pub(crate) device_clipboard: crate::device_links::Clipboard,
@@ -205,6 +210,7 @@ impl Engine {
             next_cv_id: 1,
             cv_identities: Arc::default(),
             routing_identities,
+            rack_grains: Arc::default(),
             section_names: Vec::new(),
             tempo,
             renderer: None,
@@ -217,8 +223,11 @@ impl Engine {
             audio: crate::audio::AudioState::default(),
             gamepad: crate::gamepad::Gamepad::default(),
             sample_loading: crate::sample_loading::SampleLoading::default(),
+            warp_build: Default::default(),
+            audition_cache: Default::default(),
             mosaic_status: crate::track_instrument::mosaic::MosaicStatusCache::default(),
             runtime: crate::runtime::Runtime::default(),
+            hosted: Default::default(),
             custom: crate::custom::CustomState::default(),
             preset_tags: crate::custom::PresetTags::default(),
             device_clipboard: crate::device_links::Clipboard::default(),
@@ -272,7 +281,7 @@ impl Engine {
         self.audio = audio;
         self.gamepad = gamepad;
         self.sample_loading = sample_loading;
-        runtime.reset(&self.document);
+        runtime.reset(&self.document, &self.warp_build);
         self.runtime = runtime;
         self.preset_tags = preset_tags;
         self.track_io = track_io;
@@ -334,6 +343,65 @@ impl Engine {
         .ok()
     }
 
+    pub(crate) fn add_prepared_audio_clip(
+        &mut self,
+        id: i32,
+        prepared: ndms_project::PreparedAudio,
+        beat: f64,
+    ) -> Result<i32, NotaResult> {
+        if self.runtime.has_output() {
+            return Err(NotaResult::AlreadyRunning);
+        }
+        let track = self.track_index(id).ok_or(NotaResult::InvalidArg)?;
+        if !beat.is_finite() {
+            return Err(NotaResult::InvalidArg);
+        }
+        let position = self.tempo.sample_at(beat, self.rate);
+        if !position.is_finite() || position.abs() > (1_u64 << 53) as f64 {
+            return Err(NotaResult::InvalidArg);
+        }
+        let path = prepared.path().to_path_buf();
+        let new_asset = !self.samples.contains_key(&path);
+        let asset = if new_asset {
+            self.samples
+                .try_reserve(1)
+                .map_err(|_| NotaResult::Unknown)?;
+            Some(Arc::new(SampleAsset {
+                id: self.next_sample_id,
+                path: path.clone(),
+                storage: SampleStorage::Memory(Arc::clone(prepared.audio())),
+                channels: prepared.channels(),
+            }))
+        } else {
+            None
+        };
+        let next_sample_id = self
+            .next_sample_id
+            .checked_add(i64::from(new_asset))
+            .ok_or(NotaResult::Unknown)?;
+        let revision = self.revision.checked_add(1).ok_or(NotaResult::Unknown)?;
+        let (document, clip) = self
+            .document
+            .with_prepared_audio_clip(track, prepared, beat)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        let clip = i32::try_from(clip).map_err(|_| NotaResult::InvalidArg)?;
+
+        // This typed append changes one arrangement track without touching routing or timing.
+        // The offline graph is rebuilt lazily when rendering resumes.
+        let previous = self.checkpoint();
+        self.document = document;
+        self.revision = revision;
+        self.tracks[track].structural_revision = revision;
+        self.renderer = None;
+        self.meters.clear();
+        if let Some(asset) = asset {
+            self.samples.insert(path, asset);
+            self.next_sample_id = next_sample_id;
+        }
+        self.record(previous);
+        Ok(clip)
+    }
+
     pub(crate) fn edit_with_sample<T>(
         &mut self,
         path: &Path,
@@ -382,6 +450,7 @@ impl Engine {
             &ids,
             Arc::clone(&self.cv_identities),
             Some(&pending.asset),
+            None,
         )?;
         self.commit_sample(pending);
         Ok(result)
@@ -534,7 +603,7 @@ impl Engine {
         if pending.allocated {
             self.samples
                 .insert(pending.asset.path.clone(), pending.asset);
-            self.next_sample_id = pending.next;
+            self.next_sample_id = self.next_sample_id.max(pending.next);
         }
     }
 
@@ -544,6 +613,7 @@ impl Engine {
             .chain(self.mosaic_samples.values())
             .find(|sample| sample.id == id)
             .map(Arc::as_ref)
+            .or_else(|| self.rack_grains.sample(id))
     }
 
     pub(crate) fn resolve_mosaic_zone_asset(
@@ -704,7 +774,7 @@ impl Engine {
             .document
             .with_manifest(manifest)
             .map_err(|_| NotaResult::InvalidArg)?;
-        self.commit_authoring_edit(true, document, &ids, rebound, None)?;
+        self.commit_authoring_edit(true, document, &ids, rebound, None, None)?;
         Ok(result)
     }
 
@@ -790,9 +860,13 @@ impl Engine {
     }
 
     pub(crate) fn playback_document(&self) -> Result<ProjectDocument, NotaResult> {
-        Ok(self
+        let mut document = self
             .automation_playback_projection()?
-            .unwrap_or_else(|| self.document.clone()))
+            .unwrap_or_else(|| self.document.clone());
+        let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        self.rack_grains
+            .project(&mut document, &self.routing_identities, &ids);
+        Ok(document)
     }
 
     fn automation_playback_projection(&self) -> Result<Option<ProjectDocument>, NotaResult> {
@@ -803,7 +877,8 @@ impl Engine {
     pub(crate) fn refresh_automation_view(&mut self) -> Result<(), NotaResult> {
         let document = self.playback_document()?;
         let overrides = self.streaming_overrides(&document, None)?;
-        self.runtime.publish(&document, &overrides)?;
+        self.runtime
+            .publish(&document, &overrides, &self.warp_build)?;
         self.invalidate_renderer();
         self.meters.clear();
         Ok(())
@@ -902,8 +977,71 @@ impl Engine {
             &ids,
             Arc::clone(&self.cv_identities),
             None,
+            None,
         )?;
         Ok(result)
+    }
+
+    pub(crate) fn edit_document_with_routing<T>(
+        &mut self,
+        edit: impl FnOnce(&ProjectDocument) -> Result<(ProjectDocument, T), NotaResult>,
+        adjust: impl FnOnce(&mut RoutingIdentities, &T),
+    ) -> Result<T, NotaResult> {
+        let (document, result) = edit(&self.document)?;
+        let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        let mut routing = Arc::clone(&self.routing_identities);
+        adjust(Arc::make_mut(&mut routing), &result);
+        self.commit_authoring_edit(
+            true,
+            document,
+            &ids,
+            Arc::clone(&self.cv_identities),
+            None,
+            Some(routing),
+        )?;
+        Ok(result)
+    }
+
+    pub(crate) fn set_rack_grain_sample(
+        &mut self,
+        track: i32,
+        host: i32,
+        chain: i32,
+        path: &Path,
+        root: i32,
+    ) -> Result<(), NotaResult> {
+        let track_index = self.track_index(track).ok_or(NotaResult::InvalidArg)?;
+        let mut routing = Arc::clone(&self.routing_identities);
+        let leaf = Arc::make_mut(&mut routing)
+            .renew_grain_leaf(track, host, chain)
+            .ok_or(NotaResult::InvalidArg)?;
+        let path = fs::canonicalize(path).map_err(|_| NotaResult::InvalidArg)?;
+        let (storage, channels) = self.sample_loading.read(&path, true)?;
+        let id = self.next_sample_id;
+        let mut grains = Arc::clone(&self.rack_grains);
+        Arc::make_mut(&mut grains).replace(
+            leaf,
+            SampleAsset {
+                id,
+                path,
+                storage,
+                channels,
+            },
+            root,
+        )?;
+        let previous = self.checkpoint();
+        let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        self.commit_document_layout(
+            self.document.clone(),
+            &ids,
+            Arc::clone(&self.cv_identities),
+            routing,
+            grains,
+            None,
+        )?;
+        self.tracks[track_index].structural_revision = self.revision;
+        self.record(previous);
+        Ok(())
     }
 
     fn commit_authoring_edit(
@@ -913,6 +1051,7 @@ impl Engine {
         ids: &[i32],
         previous_cv: Arc<CvIdentities>,
         pending_sample: Option<&SampleAsset>,
+        routing: Option<Arc<RoutingIdentities>>,
     ) -> Result<(), NotaResult> {
         let new = &document.manifest()["tracks"];
         if new.as_array().map(Vec::len) != Some(self.tracks.len()) {
@@ -931,7 +1070,8 @@ impl Engine {
             document,
             ids,
             previous_cv,
-            Arc::clone(&self.routing_identities),
+            routing.unwrap_or_else(|| Arc::clone(&self.routing_identities)),
+            Arc::clone(&self.rack_grains),
             pending_sample,
         )?;
         if checkpoint {
@@ -998,6 +1138,7 @@ impl Engine {
             &ids,
             Arc::clone(&self.cv_identities),
             Arc::clone(&self.routing_identities),
+            Arc::clone(&self.rack_grains),
             None,
         )?;
         self.next_track_id = next;
@@ -1018,6 +1159,7 @@ impl Engine {
             mix: MixValues::new(),
             cv_identities: self.cv_identities.clone(),
             routing_identities: Arc::clone(&self.routing_identities),
+            rack_grains: Arc::clone(&self.rack_grains),
         }
     }
 
@@ -1168,6 +1310,7 @@ impl Engine {
             &track_ids,
             snapshot.cv_identities,
             snapshot.routing_identities,
+            snapshot.rack_grains,
             None,
         )?;
         self.tracks = snapshot.tracks;
@@ -1175,27 +1318,70 @@ impl Engine {
     }
 
     pub(crate) fn undo(&mut self) -> Result<(), NotaResult> {
-        let target = self
-            .history
-            .undo_target()
-            .cloned()
-            .ok_or(NotaResult::Unknown)?;
-        let current = self.inverse_snapshot(&target);
-        self.restore(target)?;
-        self.history.finish_undo(current);
-        Ok(())
+        self.history_step(true)
     }
 
     pub(crate) fn redo(&mut self) -> Result<(), NotaResult> {
-        let target = self
-            .history
-            .redo_target()
+        self.history_step(false)
+    }
+
+    fn history_step(&mut self, undo: bool) -> Result<(), NotaResult> {
+        loop {
+            let target = if undo {
+                self.history.undo_target()
+            } else {
+                self.history.redo_target()
+            }
             .cloned()
             .ok_or(NotaResult::Unknown)?;
-        let current = self.inverse_snapshot(&target);
-        self.restore(target)?;
-        self.history.finish_redo(current);
-        Ok(())
+            let applies =
+                target.structural || target.mix.keys().any(|&key| self.mix_value(key).is_some());
+            let inverse = if applies {
+                let inverse = self.inverse_snapshot(&target);
+                self.restore(target)?;
+                inverse
+            } else {
+                target
+            };
+            if undo {
+                self.history.finish_undo(inverse);
+            } else {
+                self.history.finish_redo(inverse);
+            }
+            if applies {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(crate) fn mix_undo_selftest(&mut self) -> bool {
+        let mut probe = Self::new();
+        let master = MixKey::MasterVolume;
+        let original = probe.mix_value(master).unwrap_or(1.0);
+        let mut live = probe.snapshot();
+        live.structural = false;
+        live.mix.insert(master, original);
+        probe.history.record(live);
+        let setup = probe.edit_live_manifest(|manifest| {
+            master.write(manifest, |_| None, 0.25);
+            Ok(())
+        });
+
+        let mut dangling = probe.snapshot();
+        dangling.structural = false;
+        dangling.mix.insert(MixKey::TrackVolume(i32::MAX), 1.0);
+        probe.history.record(dangling);
+
+        let passed = setup.is_ok()
+            && probe.undo().is_ok()
+            && probe.mix_value(master) == Some(original)
+            && probe.history.undo_target().is_none()
+            && probe.redo().is_ok()
+            && probe.mix_value(master) == Some(0.25)
+            && probe.redo().is_err()
+            && probe.history.redo_target().is_none();
+        self.history.clear();
+        passed
     }
 
     pub(crate) fn cancel_group(&mut self) -> bool {
@@ -1216,6 +1402,7 @@ impl Engine {
             &ids,
             Arc::clone(&self.cv_identities),
             Arc::clone(&self.routing_identities),
+            Arc::clone(&self.rack_grains),
             None,
         )
     }
@@ -1226,6 +1413,7 @@ impl Engine {
         ids: &[i32],
         previous_cv: Arc<CvIdentities>,
         previous_routing: Arc<RoutingIdentities>,
+        previous_grains: Arc<crate::rack::grain::Bindings>,
         pending_sample: Option<&SampleAsset>,
     ) -> Result<(), NotaResult> {
         let revision = self.revision.checked_add(1).ok_or(NotaResult::Unknown)?;
@@ -1233,6 +1421,12 @@ impl Engine {
         let new = document.manifest();
         let (cv, next_cv) = previous_cv.reconcile(new, ids, self.next_cv_id)?;
         let routing = previous_routing.reconcile(&document, ids);
+        let first_sample = pending_sample.map_or(self.next_sample_id, |sample| {
+            self.next_sample_id.max(sample.id.saturating_add(1))
+        });
+        let (grains, next_sample_id) =
+            previous_grains.reconcile(&routing, ids, self.rate, first_sample)?;
+
         let sections_changed = old["sections"] != new["sections"];
         let meter_changed = old["transport"]["meterMarkers"] != new["transport"]["meterMarkers"]
             || old["transport"]["timeSigNumerator"] != new["transport"]["timeSigNumerator"]
@@ -1246,10 +1440,15 @@ impl Engine {
         } else {
             None
         };
-        let projected = self.automation_write.projected(&document, ids)?;
-        let playback = projected.as_ref().unwrap_or(&document);
+        let mut playback = self
+            .automation_write
+            .projected(&document, ids)?
+            .unwrap_or_else(|| document.clone());
+        grains.project(&mut playback, &routing, ids);
+        let playback = &playback;
         let overrides = self.streaming_overrides(playback, pending_sample)?;
-        self.runtime.publish(playback, &overrides)?;
+        self.runtime
+            .publish(playback, &overrides, &self.warp_build)?;
         if let Some((tempo, frame)) = tempo_change {
             self.tempo = tempo;
             self.frame = frame;
@@ -1258,6 +1457,8 @@ impl Engine {
         self.document = document;
         self.cv_identities = Arc::new(cv);
         self.routing_identities = Arc::new(routing);
+        self.rack_grains = Arc::new(grains);
+        self.next_sample_id = next_sample_id;
         self.next_cv_id = next_cv;
         self.revision = revision;
         self.renderer = None;
@@ -1397,36 +1598,39 @@ impl Engine {
 
     fn ensure_renderer(&mut self) -> Result<(), NotaResult> {
         if self.renderer.is_none() {
-            let projected = self.automation_playback_projection()?;
-            let document = projected.as_ref().unwrap_or(&self.document);
-            let overrides = self.streaming_overrides(document, None)?;
-            let mut renderer = if !overrides.is_empty() {
-                let frozen = self
-                    .freeze
-                    .playback_sources(document, self.rate, |id| self.track_index(id))
-                    .map_err(|_| NotaResult::InvalidArg)?;
-                Renderer::prepare_with_sources(
-                    document,
-                    self.rate,
-                    frozen,
-                    &self.custom.programs,
-                    StreamingPolicy::Memory,
-                    &overrides,
-                )
-            } else if self.freeze.has_frozen() {
-                self.freeze
-                    .prepare_renderer(document, self.rate, |id| self.track_index(id))
+            let document = &self.playback_document()?;
+            let monitor_document = if self.recording.monitor.enabled() && !self.runtime.running() {
+                crate::recording::monitor::prepare_document(document)?
             } else {
-                Renderer::prepare_with_custom(document, self.rate, &self.custom.programs)
-            }
+                None
+            };
+            let document = monitor_document.as_ref().unwrap_or(document);
+            let overrides = self.streaming_overrides(document, None)?;
+            let mut provider = self.warp_build.provider(self.rate);
+            let frozen = self
+                .freeze
+                .playback_sources(document, self.rate, |id| self.track_index(id))
+                .map_err(|_| NotaResult::InvalidArg)?;
+            let mut renderer = Renderer::prepare_with_warp(
+                document,
+                self.rate,
+                frozen,
+                &self.custom.programs,
+                StreamingPolicy::Memory,
+                &overrides,
+                &mut provider,
+            )
             .map_err(|_| NotaResult::InvalidArg)?;
             renderer.seek(self.frame);
-            renderer.enable_rhythm_observers();
-            renderer.enable_rack_observation();
+            renderer.enable_device_telemetry(self.runtime.device_telemetry_policy());
             renderer.enable_midi_effect_observation();
             renderer
                 .observe_instruments()
                 .map_err(|_| NotaResult::Unknown)?;
+            renderer
+                .observe_stereo(None)
+                .map_err(|_| NotaResult::Unknown)?;
+            provider.commit();
             self.renderer = Some(renderer);
         }
         Ok(())
@@ -1455,6 +1659,13 @@ impl Engine {
         self.cached_renderer()?.instrument_readback()
     }
 
+    pub(crate) fn stereo_readback(&self) -> Option<&ndms_engine::StereoReadback> {
+        if self.runtime.running() {
+            return self.runtime.stereo_readback();
+        }
+        self.cached_renderer()?.stereo_readback()
+    }
+
     pub(crate) fn active_instrument_voices(&mut self, track: usize) -> Option<i32> {
         if self.runtime.running() {
             return self.runtime.instrument_readback()?.active_voices(track);
@@ -1480,6 +1691,36 @@ impl Engine {
             self.session_renderer()
                 .ok()?
                 .rhythm_compressor(track, voice, slot)
+        }
+    }
+
+    pub(crate) fn effect_observer(
+        &mut self,
+        id: ndms_engine::EffectId,
+    ) -> Option<&ndms_engine::EffectObserver> {
+        if self.runtime.running() {
+            self.runtime.effect_observer(id)
+        } else {
+            self.session_renderer().ok()?.effect_observer(id)
+        }
+    }
+
+    pub(crate) fn effect_action(
+        &mut self,
+        id: ndms_engine::EffectId,
+        action: i32,
+        index: i32,
+        value: f32,
+    ) {
+        let sender = if self.runtime.running() {
+            self.runtime.effect_action_sender(id)
+        } else {
+            self.session_renderer()
+                .ok()
+                .and_then(|renderer| renderer.effect_action_sender(id))
+        };
+        if let Some(sender) = sender {
+            sender.enqueue(action, index, value);
         }
     }
 
@@ -1544,12 +1785,22 @@ impl Engine {
         crate::transport::render(self, out, cue)
     }
 
+    pub(crate) fn hosted_nodes_active(&self) -> bool {
+        if !self.hosted.has_nodes() {
+            return false;
+        }
+        let tracks = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        self.hosted
+            .has_current_nodes(&self.document, &self.routing_identities, &tracks)
+    }
+
     pub(crate) fn render_arrangement(
         &mut self,
         out: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
     ) -> Result<(), NotaResult> {
-        if !self.playing {
+        let mut monitor = crate::recording::monitor::Block::prepare(self, out.len())?;
+        if !self.playing && monitor.is_none() {
             if let Some(renderer) = self
                 .renderer
                 .as_mut()
@@ -1563,6 +1814,36 @@ impl Engine {
                 cue.fill([0.0; 2]);
             }
             return Ok(());
+        }
+        if self.hosted_nodes_active() {
+            let document = self.playback_document()?;
+            if self.runtime.running()
+                || cue.is_some()
+                || self.freeze.has_frozen()
+                || self.freeze.capture_track().is_some()
+                || self.recording.active()
+                || monitor.is_some()
+                || self.warp_build.is_deferred()
+                || !self.streaming_overrides(&document, None)?.is_empty()
+            {
+                return Err(NotaResult::InvalidArg);
+            }
+            let track_ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+            if let Some(frame) = self.hosted.render(
+                &document,
+                self.rate,
+                self.frame,
+                self.revision,
+                &self.custom.programs,
+                &self.routing_identities,
+                &track_ids,
+                out,
+            )? {
+                self.frame = frame;
+                self.renderer = None;
+                self.meters.clear();
+                return Ok(());
+            }
         }
         self.ensure_renderer()?;
         let capture_track = if cue.is_none() {
@@ -1584,13 +1865,13 @@ impl Engine {
                 renderer,
                 out,
                 cue,
-                self.tracks.len(),
                 |change| session_changes.push(change),
                 |node, block| {
                     if recorded.is_ok() {
                         recorded = crate::recording::append_bus(&mut self.recording, node, block);
                     }
                 },
+                monitor.as_mut().map(|monitor| (monitor, self.playing)),
             )?;
         }
         if renderer.faulted() {

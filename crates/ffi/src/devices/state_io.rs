@@ -16,7 +16,7 @@ use crate::{NotaEngine, NotaResult, access, change};
 
 const LIMIT: usize = 128 * 1024 * 1024;
 
-fn load_bytes(doc: &ProjectDocument, row: &Value) -> Result<Vec<u8>, NotaResult> {
+pub(super) fn load_bytes(doc: &ProjectDocument, row: &Value) -> Result<Vec<u8>, NotaResult> {
     let Some(reference) = row["state"].as_str() else {
         if audio_code(row) == Some(28) {
             return Ok(crate::custom::empty_state(ndms_custom::Kind::Audio));

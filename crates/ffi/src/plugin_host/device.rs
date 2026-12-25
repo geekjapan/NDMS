@@ -12,7 +12,7 @@ use ndms_project::ProjectDocument;
 use ndms_racks::{Child, Payload, RackKind, RackState};
 use serde_json::{Value, json};
 
-use super::{autoload_blocked, cached_string, catalog};
+use super::{autoload_blocked, cached_string, catalog, parameter, runtime};
 use crate::state::{Engine, MASTER_TRACK_ID};
 use crate::{NotaEngine, NotaResult, access, change, guarded};
 
@@ -198,9 +198,7 @@ pub unsafe extern "C" fn nota_plugin_get_state(
     out: *mut u8,
     capacity: i32,
 ) -> i32 {
-    query(engine, track, device, 0, |doc, target, device| {
-        Some(unsafe { copy_state(&state_bytes(doc, target, device, true)?, out, capacity) })
-    })
+    unsafe { get_state(engine, track, device, out, capacity, true) }
 }
 
 /// # Safety
@@ -213,8 +211,35 @@ pub unsafe extern "C" fn nota_plugin_get_state_without_previews(
     out: *mut u8,
     capacity: i32,
 ) -> i32 {
-    query(engine, track, device, 0, |doc, target, device| {
-        Some(unsafe { copy_state(&state_bytes(doc, target, device, false)?, out, capacity) })
+    unsafe { get_state(engine, track, device, out, capacity, false) }
+}
+
+unsafe fn get_state(
+    engine: *const NotaEngine,
+    track: i32,
+    device: i32,
+    out: *mut u8,
+    capacity: i32,
+    previews: bool,
+) -> i32 {
+    access(engine, 0, 0, |engine| {
+        if let Some(state) = runtime::save_state(engine, track, device) {
+            return state.map_or(0, |state| unsafe {
+                copy_state(state.as_bytes(), out, capacity)
+            });
+        }
+        let read = || {
+            let document = engine.document();
+            let target = Target::new(engine, track, device)?;
+            let bytes = state_bytes(
+                document,
+                target,
+                target.read(document.manifest())?,
+                previews,
+            )?;
+            Some(unsafe { copy_state(&bytes, out, capacity) })
+        };
+        read().unwrap_or(0)
     })
 }
 
@@ -302,6 +327,12 @@ pub unsafe extern "C" fn nota_plugin_set_state(
         let size = usize::try_from(size).map_err(|_| NotaResult::Unknown)?;
         if size > BLOB_MAX || (size != 0 && data.is_null()) {
             return Err(NotaResult::Unknown);
+        }
+        if size != 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(data, size) };
+            if let Some(result) = runtime::restore_state(engine, track, device, bytes) {
+                return result;
+            }
         }
         let rate = engine.sample_rate();
         engine.edit_document(true, |document| {
@@ -439,8 +470,12 @@ pub extern "C" fn nota_track_add_effect_plugin(
     index: i32,
 ) -> i32 {
     access(engine, -1, -1, |engine| {
-        let Some(effect) = frozen_device(index, false) else {
-            return -1;
+        let effect = if let Some(effect) = frozen_device(index, false) {
+            effect
+        } else {
+            return catalog::entry(index)
+                .and_then(|entry| runtime::approved_stock_insert(engine, track, &entry))
+                .unwrap_or(-1);
         };
         let track_index = engine.track_index(track);
         engine
@@ -470,12 +505,19 @@ pub extern "C" fn nota_device_plugin_load_state(
     track: i32,
     device: i32,
 ) -> i32 {
-    query(engine, track, device, 0, |_, _, device| {
-        Some(if device["ndmsPluginLoadReason"].as_i64().is_some() {
-            FAILED_STATE
-        } else {
-            0
-        })
+    access(engine, 0, 0, |engine| {
+        if let Some((state, _, _)) = runtime::status_runtime(engine, track, device) {
+            return state;
+        }
+        Target::new(engine, track, device)
+            .and_then(|target| target.read(engine.document().manifest()))
+            .map_or(0, |row| {
+                if row["ndmsPluginLoadReason"].as_i64().is_some() {
+                    FAILED_STATE
+                } else {
+                    0
+                }
+            })
     })
 }
 
@@ -485,8 +527,17 @@ pub extern "C" fn nota_device_plugin_load_reason_code(
     track: i32,
     device: i32,
 ) -> i32 {
-    query(engine, track, device, 0, |_, _, device| {
-        i32::try_from(device["ndmsPluginLoadReason"].as_i64()?).ok()
+    access(engine, 0, 0, |engine| {
+        runtime::status_runtime(engine, track, device).map_or_else(
+            || {
+                Target::new(engine, track, device)
+                    .and_then(|target| target.read(engine.document().manifest()))
+                    .and_then(|row| row["ndmsPluginLoadReason"].as_i64())
+                    .and_then(|reason| i32::try_from(reason).ok())
+                    .unwrap_or(0)
+            },
+            |(_, reason, _)| reason,
+        )
     })
 }
 
@@ -496,12 +547,15 @@ pub extern "C" fn nota_device_plugin_load_reason_arg(
     track: i32,
     device: i32,
 ) -> *const c_char {
-    query(engine, track, device, c"".as_ptr(), |_, _, device| {
-        Some(cached_string(
-            device["ndmsPluginLoadArgument"]
-                .as_str()
-                .unwrap_or_default(),
-        ))
+    access(engine, c"".as_ptr(), c"".as_ptr(), |engine| {
+        let detail = runtime::status_runtime(engine, track, device)
+            .map(|(_, _, text)| text)
+            .or_else(|| {
+                Target::new(engine, track, device)?
+                    .read(engine.document().manifest())?["ndmsPluginLoadArgument"].as_str()
+            })
+            .unwrap_or_default();
+        cached_string(detail)
     })
 }
 
@@ -539,9 +593,164 @@ pub extern "C" fn nota_plugin_param_count(
     track: i32,
     device: i32,
 ) -> i32 {
-    query(engine, track, device, 0, |_, target, device| {
-        Some(target.registration(device)?.parameters.len() as i32)
+    access(engine, 0, 0, |engine| {
+        if let Some(host) = runtime::attached(engine, track, device) {
+            return host.info().parameters.len() as i32;
+        }
+        let result = || {
+            let target = Target::new(engine, track, device)?;
+            let row = target.read(engine.document().manifest())?;
+            Some(
+                if target
+                    .kind(row)
+                    .and_then(|kind| target.rack(kind))
+                    .is_some()
+                {
+                    8
+                } else {
+                    target.registration(row)?.parameters.len() as i32
+                },
+            )
+        };
+        result().unwrap_or(0)
     })
+}
+
+fn with_parameter<T: Copy>(
+    engine: *const NotaEngine,
+    track: i32,
+    slot: i32,
+    param: i32,
+    fallback: T,
+    builtin: impl FnOnce(&ProjectDocument, Target, &Value, usize) -> Option<T>,
+    hosted: impl FnOnce(&mut ndms_plugins::PluginHost, ndms_plugins::ParameterInfo) -> Option<T>,
+) -> T {
+    access(engine, fallback, fallback, |engine| {
+        let result = || {
+            let index = usize::try_from(param).ok()?;
+            if let Some(host) = runtime::attached(engine, track, slot) {
+                let info = host.info().parameters.get(index)?.clone();
+                return hosted(host, info);
+            }
+            let target = Target::new(engine, track, slot)?;
+            builtin(
+                engine.document(),
+                target,
+                target.read(engine.document().manifest())?,
+                index,
+            )
+        };
+        result().unwrap_or(fallback)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_plugin_param_name(
+    engine: *const NotaEngine,
+    track: i32,
+    device: i32,
+    param: i32,
+) -> *const c_char {
+    with_parameter(
+        engine,
+        track,
+        device,
+        param,
+        c"".as_ptr(),
+        |doc, target, row, index| {
+            let kind = target.kind(row)?;
+            if let Some(rack) = target.rack(kind) {
+                let state = RackState::decode(rack, &state_bytes(doc, target, row, true)?).ok()?;
+                let label = state.macro_names.get(index)?;
+                return Some(if label.is_empty() {
+                    cached_string(&format!("Macro {}", index + 1))
+                } else {
+                    cached_string(label)
+                });
+            }
+            let id = target.registration(row)?.parameters.get(index)?.id;
+            Some(cached_string(&parameter::name(kind, id)?))
+        },
+        |_, info| Some(cached_string(&info.name)),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_plugin_param_text(
+    engine: *const NotaEngine,
+    track: i32,
+    device: i32,
+    param: i32,
+) -> *const c_char {
+    with_parameter(
+        engine,
+        track,
+        device,
+        param,
+        c"".as_ptr(),
+        |doc, target, row, index| {
+            let registration = target.registration(row)?;
+            let id = registration.parameters.get(index)?.id;
+            let value = parameter_value(doc, target, row, track, index)?;
+            Some(cached_string(&parameter::text(
+                registration.kind,
+                id,
+                value,
+            )?))
+        },
+        |host, info| Some(cached_string(&host.parameter_text(info.id).ok()?)),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_plugin_param_steps(
+    engine: *const NotaEngine,
+    track: i32,
+    device: i32,
+    param: i32,
+) -> i32 {
+    with_parameter(
+        engine,
+        track,
+        device,
+        param,
+        0,
+        |_, target, row, index| {
+            let registration = target.registration(row)?;
+            Some(parameter::steps(
+                registration.kind,
+                registration.parameters.get(index)?.id,
+            ))
+        },
+        |_, _| Some(0),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_plugin_param_step_text(
+    engine: *const NotaEngine,
+    track: i32,
+    device: i32,
+    param: i32,
+    step: i32,
+) -> *const c_char {
+    with_parameter(
+        engine,
+        track,
+        device,
+        param,
+        c"".as_ptr(),
+        |_, target, row, index| {
+            let registration = target.registration(row)?;
+            let id = registration.parameters.get(index)?.id;
+            Some(cached_string(&parameter::step_text(
+                registration.kind,
+                id,
+                step,
+            )?))
+        },
+        |_, _| None,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -551,13 +760,34 @@ pub extern "C" fn nota_plugin_param_id(
     device: i32,
     param: i32,
 ) -> *const c_char {
-    query(engine, track, device, c"".as_ptr(), |_, target, device| {
-        let param = target
-            .registration(device)?
-            .parameters
-            .get(usize::try_from(param).ok()?)?;
-        Some(cached_string(param.id))
-    })
+    with_parameter(
+        engine,
+        track,
+        device,
+        param,
+        c"".as_ptr(),
+        |_, target, row, index| {
+            if target
+                .kind(row)
+                .and_then(|kind| target.rack(kind))
+                .is_some()
+                && index < 8
+            {
+                return Some(cached_string(&format!("macro{}", index + 1)));
+            }
+            let param = target.registration(row)?.parameters.get(index)?;
+            Some(cached_string(param.id))
+        },
+        |_, info| Some(cached_string(&info.id.to_string())),
+    )
+}
+
+fn normalized(native: f32, info: &ndms_plugins::ParameterInfo) -> f32 {
+    if info.max > info.min {
+        ((native - info.min) / (info.max - info.min)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -567,15 +797,48 @@ pub extern "C" fn nota_plugin_param_default(
     device: i32,
     param: i32,
 ) -> f32 {
-    query(engine, track, device, 0.0, |_, target, device| {
-        Some(
-            target
-                .registration(device)?
-                .parameters
-                .get(usize::try_from(param).ok()?)?
-                .default,
-        )
-    })
+    with_parameter(
+        engine,
+        track,
+        device,
+        param,
+        0.0,
+        |_, target, row, index| Some(target.registration(row)?.parameters.get(index)?.default),
+        |_, info| Some(normalized(info.default, &info)),
+    )
+}
+
+fn parameter_value(
+    document: &ProjectDocument,
+    target: Target,
+    device: &Value,
+    track: i32,
+    index: usize,
+) -> Option<f32> {
+    if let Some(kind) = target.kind(device).and_then(|kind| target.rack(kind)) {
+        let rack = RackState::decode(kind, &state_bytes(document, target, device, true)?).ok()?;
+        return rack.macro_values.get(index).copied();
+    }
+    let registration = target.registration(device)?;
+    let parameter = registration.parameters.get(index)?;
+    if registration.kind == 12
+        && let Target::Instrument(index_track) = target
+    {
+        return crate::instruments::rhythm::read_param(document, index_track, track, index);
+    }
+    if registration.kind == 18 {
+        let bytes = read_blob(document, device, "state", BLOB_MAX)?;
+        return Some(parameter::twin_value(&bytes, index).unwrap_or(parameter.default));
+    }
+    if matches!(registration.kind, 1 | 10)
+        && let Some(value) = device["sampler"]["params"][index].as_f64()
+    {
+        return Some(value as f32);
+    }
+    if let Ok(values) = ndms_instruments::read_parameter_values(document, device) {
+        return values.get(index).copied();
+    }
+    Some(parameter.default)
 }
 
 #[unsafe(no_mangle)]
@@ -585,23 +848,15 @@ pub extern "C" fn nota_plugin_param_get(
     device: i32,
     param: i32,
 ) -> f32 {
-    query(engine, track, device, 0.0, |document, target, device| {
-        let index = usize::try_from(param).ok()?;
-        let kind = target.registration(device)?.kind;
-        if (kind == 1 || kind == 10)
-            && let Some(value) = device["sampler"]["params"][index].as_f64()
-        {
-            return Some(value as f32);
-        }
-        if let Ok(values) = ndms_instruments::read_parameter_values(document, device) {
-            return values.get(index).copied();
-        }
-        target
-            .registration(device)?
-            .parameters
-            .get(index)
-            .map(|parameter| parameter.default)
-    })
+    with_parameter(
+        engine,
+        track,
+        device,
+        param,
+        0.0,
+        |doc, target, row, index| parameter_value(doc, target, row, track, index),
+        |host, info| Some(normalized(host.parameter(info.id).ok()?, &info)),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -619,15 +874,54 @@ pub extern "C" fn nota_plugin_param_set(
             return Err(NotaResult::InvalidArg);
         }
         let value = value.clamp(0.0, 1.0);
+        if let Some(host) = runtime::attached(engine, track, device) {
+            let info = host
+                .info()
+                .parameters
+                .get(index)
+                .ok_or(NotaResult::InvalidArg)?;
+            let id = info.id;
+            let native = info.min + (info.max - info.min) * value;
+            host.set_parameter(id, native)
+                .map_err(|_| NotaResult::Unknown)?;
+            engine.hosted.invalidate();
+            return Ok(());
+        }
         engine.edit_document(true, |document| {
             let device = target
                 .read(document.manifest())
                 .ok_or(NotaResult::InvalidArg)?;
+            if let Some(kind) = target.kind(device).and_then(|kind| target.rack(kind)) {
+                let state =
+                    state_bytes(document, target, device, true).ok_or(NotaResult::InvalidArg)?;
+                let mut rack =
+                    RackState::decode(kind, &state).map_err(|_| NotaResult::InvalidArg)?;
+                *rack
+                    .macro_values
+                    .get_mut(index)
+                    .ok_or(NotaResult::InvalidArg)? = value;
+                let bytes = rack.encode().map_err(|_| NotaResult::InvalidArg)?;
+                return Ok((put_blob(document, target, "state", &bytes, None)?, ()));
+            }
             let registration = target.registration(device).ok_or(NotaResult::InvalidArg)?;
             registration
                 .parameters
                 .get(index)
                 .ok_or(NotaResult::InvalidArg)?;
+            if registration.kind == 12
+                && let Target::Instrument(index_track) = target
+            {
+                return Ok((
+                    crate::instruments::rhythm::write_param(
+                        document,
+                        index_track,
+                        track,
+                        index,
+                        value,
+                    )?,
+                    (),
+                ));
+            }
             let bytes =
                 read_blob(document, device, "state", BLOB_MAX).ok_or(NotaResult::Unknown)?;
             if matches!(registration.kind, 1 | 10) && bytes.is_empty() {
@@ -675,14 +969,7 @@ pub extern "C" fn nota_plugin_param_index_from_v1(
         if target.kind(device)? != 18 || !(21..965).contains(&index) {
             return Some(index);
         }
-        let local = (index - 21) % 472;
-        let part = (index - 21) / 472;
-        let offset = if local < 144 {
-            local
-        } else {
-            144 + (local - 144) / 164 * 173 + (local - 144) % 164
-        };
-        Some(21 + part * 490 + offset)
+        Some(parameter::twin_index(index as usize) as i32)
     })
 }
 

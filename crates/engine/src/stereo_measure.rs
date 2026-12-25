@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Stereo smoothing and derivation follow Nota's EngineHistory.cpp and Track.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::{
+    collections::TryReserveError,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering, fence},
+    },
+};
+
+use ndms_mixer::NodeId;
+
+/// A smoothed post-fader stereo measurement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StereoMeasure {
+    pub level_db: f32,
+    pub balance: f32,
+    pub width: f32,
+    pub correlation: f32,
+}
+
+impl Default for StereoMeasure {
+    fn default() -> Self {
+        Self::from_energy([0.0; 3])
+    }
+}
+
+impl StereoMeasure {
+    fn from_energy([left, right, cross]: [f32; 3]) -> Self {
+        let left = f64::from(left.max(0.0));
+        let right = f64::from(right.max(0.0));
+        let sum = left + right;
+        let (level_db, balance) = if sum > 1e-20 {
+            (
+                (10.0 * (sum * 0.5).log10()) as f32,
+                (right.sqrt().atan2(left.sqrt()) * (4.0 / std::f64::consts::PI) - 1.0) as f32,
+            )
+        } else {
+            (-200.0, 0.0)
+        };
+        let correlation = if left > 1e-12 && right > 1e-12 {
+            (f64::from(cross) / (left * right).sqrt()).clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        Self {
+            level_db,
+            balance,
+            width: (1.0 - correlation).clamp(0.0, 1.0),
+            correlation,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Energy {
+    sequence: AtomicU32,
+    values: [AtomicU32; 3],
+}
+
+impl Energy {
+    fn read(&self) -> Option<StereoMeasure> {
+        for _ in 0..4 {
+            let before = self.sequence.load(Ordering::Acquire);
+            if before & 1 == 0 {
+                let values = self
+                    .values
+                    .each_ref()
+                    .map(|value| f32::from_bits(value.load(Ordering::Relaxed)));
+                fence(Ordering::Acquire);
+                if self.sequence.load(Ordering::Relaxed) == before {
+                    return Some(StereoMeasure::from_energy(values));
+                }
+            }
+        }
+        None
+    }
+
+    fn fold(&self, frames: &[[f32; 2]], sample_rate: u32, clamp: bool) {
+        if frames.is_empty() || sample_rate == 0 {
+            return;
+        }
+        let clean = |value: f32| {
+            if !value.is_finite() {
+                0.0
+            } else if clamp {
+                f64::from(value.clamp(-1.0, 1.0))
+            } else {
+                f64::from(value)
+            }
+        };
+        let mut sums = [0.0_f64; 3];
+        for &[left, right] in frames {
+            let (left, right) = (clean(left), clean(right));
+            sums[0] += left * left;
+            sums[1] += right * right;
+            sums[2] += left * right;
+        }
+        let count = frames.len() as f64;
+        let step = (1.0 - (-count / (0.3 * f64::from(sample_rate))).exp()) as f32;
+        self.sequence.fetch_add(1, Ordering::AcqRel);
+        for (slot, sum) in self.values.iter().zip(sums) {
+            let old = f32::from_bits(slot.load(Ordering::Relaxed));
+            let mean = (sum / count) as f32;
+            let value = old + step * (mean - old);
+            slot.store(value.to_bits(), Ordering::Relaxed);
+        }
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The final audible Master meter. Supply one writer per audio output.
+#[derive(Clone, Default)]
+pub struct StereoMaster(Arc<Energy>);
+
+impl StereoMaster {
+    /// Fold a post-mix output block after any monitors and preview voices are mixed.
+    pub fn observe(&self, output: &[[f32; 2]], sample_rate: u32) {
+        self.0.fold(output, sample_rate, true);
+    }
+}
+
+/// Read post-fader coefficients without locking the audio callback.
+pub struct StereoReadback {
+    tracks: Box<[Energy]>,
+    master: StereoMaster,
+    external_master: bool,
+}
+
+impl StereoReadback {
+    pub(crate) fn new(
+        count: usize,
+        external_master: Option<StereoMaster>,
+    ) -> Result<Self, TryReserveError> {
+        let mut tracks = Vec::new();
+        tracks.try_reserve_exact(count)?;
+        tracks.resize_with(count, Energy::default);
+        let supplied = external_master.is_some();
+        Ok(Self {
+            tracks: tracks.into_boxed_slice(),
+            master: external_master.unwrap_or_default(),
+            external_master: supplied,
+        })
+    }
+
+    pub fn measure(&self, node: NodeId) -> Option<StereoMeasure> {
+        match node {
+            NodeId::Track(index) => self.tracks.get(index)?.read(),
+            NodeId::Master => self.master.0.read(),
+        }
+    }
+
+    pub(crate) fn observe_track(&self, track: usize, frames: &[[f32; 2]], rate: u32) {
+        if let Some(energy) = self.tracks.get(track) {
+            energy.fold(frames, rate, false);
+        }
+    }
+
+    pub(crate) fn observe_internal_master(&self, output: &[[f32; 2]], rate: u32) {
+        if !self.external_master {
+            self.master.observe(output, rate);
+        }
+    }
+}

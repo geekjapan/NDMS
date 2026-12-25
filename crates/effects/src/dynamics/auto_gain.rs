@@ -66,6 +66,40 @@ impl Default for Level {
     }
 }
 
+fn true_peak(points: &mut [[f32; 3]; 2], frame: Frame) -> f32 {
+    points
+        .iter_mut()
+        .zip(frame)
+        .map(|(history, new)| {
+            let [y0, y1, y2] = *history;
+            *history = [y1, y2, new];
+            let b = 0.5 * (y2 - y0);
+            let d = 0.5 * (new - y1);
+            [0.25, 0.5, 0.75]
+                .into_iter()
+                .fold(y1.abs().max(y2.abs()).max(new.abs()), |peak, t| {
+                    let interpolated = y1
+                        + t * (b + t
+                            * ((3.0 * (y2 - y1) - 2.0 * b - d) + t * (2.0 * (y1 - y2) + b + d)));
+                    peak.max(interpolated.abs())
+                })
+        })
+        .fold(0.0, f32::max)
+}
+
+#[derive(Default)]
+struct LevelMeter {
+    output_weight: Weighting,
+    output: [f64; 2],
+    correlation: [f64; 3],
+    input_short: f64,
+    true_peak: f32,
+    output_points: [[f32; 3]; 2],
+    limiter_peak: f32,
+    limiter_now: f32,
+    silent: bool,
+}
+
 struct Limiter {
     delay: Delay,
     window: PeakWindow,
@@ -103,27 +137,7 @@ impl Limiter {
     }
 
     fn process(&mut self, frame: Frame, ceiling: f32, release: f32) -> Frame {
-        let peak = self
-            .points
-            .iter_mut()
-            .zip(frame)
-            .map(|(history, new)| {
-                let [y0, y1, y2] = *history;
-                *history = [y1, y2, new];
-                let b = 0.5 * (y2 - y0);
-                let d = 0.5 * (new - y1);
-                [0.25, 0.5, 0.75].into_iter().fold(
-                    y1.abs().max(y2.abs()).max(new.abs()),
-                    |peak, t| {
-                        let interpolated = y1
-                            + t * (b + t
-                                * ((3.0 * (y2 - y1) - 2.0 * b - d)
-                                    + t * (2.0 * (y1 - y2) + b + d)));
-                        peak.max(interpolated.abs())
-                    },
-                )
-            })
-            .fold(0.0, f32::max);
+        let peak = true_peak(&mut self.points, frame);
         let gain = if peak > ceiling { ceiling / peak } else { 1.0 };
         let held = self.window.tick(gain, self.width);
         self.envelope = if held < self.envelope {
@@ -150,6 +164,7 @@ pub(super) struct AutoGain {
     correction: f32,
     current_target: f32,
     limiter: Limiter,
+    meter: Option<LevelMeter>,
 }
 
 impl AutoGain {
@@ -163,6 +178,7 @@ impl AutoGain {
             correction: 0.0,
             current_target: -14.0,
             limiter: Limiter::new((rate * 0.020).ceil() as usize + 5),
+            meter: None,
         })
     }
 }
@@ -209,6 +225,9 @@ impl Processor for AutoGain {
             self.reference.primed = false;
         }
         let width = self.latency_frames().saturating_sub(1);
+        let correlation = 1.0 - retain(self.rate, 0.4);
+        let peak_decay = retain(self.rate, 1.0) as f32;
+        let mut limiter_now: f32 = 0.0;
         if width != self.limiter.width {
             self.limiter.reset(width);
         }
@@ -281,10 +300,118 @@ impl Processor for AutoGain {
             } else {
                 corrected
             };
+            if let Some(meter) = &mut self.meter {
+                meter.input_short += (energy - meter.input_short) * short;
+                let energy = meter.output_weight.energy(self.coefficients, *frame);
+                meter.output[0] += (energy - meter.output[0]) * momentary;
+                meter.output[1] += (energy - meter.output[1]) * short;
+                let [left, right] = frame.map(f64::from);
+                for (stat, target) in
+                    meter
+                        .correlation
+                        .iter_mut()
+                        .zip([left * left, right * right, left * right])
+                {
+                    *stat += (target - *stat) * correlation;
+                }
+                let peak = true_peak(&mut meter.output_points, *frame);
+                meter.true_peak = peak.max(meter.true_peak * peak_decay);
+                let limiter_gain = if width > 0 {
+                    (self.limiter.average_sum / self.limiter.width as f64) as f32
+                } else {
+                    1.0
+                };
+                let reduction = -20.0 * limiter_gain.clamp(1e-6, 1.0).log10();
+                limiter_now = limiter_now.max(reduction);
+                meter.limiter_peak = reduction.max(meter.limiter_peak * peak_decay);
+                meter.silent = silent;
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.limiter_now = limiter_now;
         }
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Truncated(21))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert_with(LevelMeter::default);
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.meter else { return };
+        let p = self.params;
+        let scale = (p[1] * 2.0).round() as usize;
+        let trim = (p[3] - 0.5) * 24.0;
+        let max = p[6] * 24.0;
+        let measured = if self.input.primed {
+            lufs(self.input.gated[scale])
+        } else {
+            -120.0
+        };
+        let applied = self.correction + trim - meter.limiter_now;
+        let output_level = if self.input.primed {
+            measured + applied
+        } else {
+            -120.0
+        };
+        let desired = if p[2] < 0.5 {
+            ((p[9] - 0.5) * 48.0).clamp(-max, max)
+        } else if self.input.primed {
+            (self.current_target - measured).clamp(-max, max)
+        } else {
+            self.correction
+        };
+        let [ll, rr, lr] = meter.correlation;
+        let corr = (lr / (ll * rr).max(1e-12).sqrt()).clamp(-1.0, 1.0);
+        let clamp = if p[2] < 0.5 || !self.input.primed {
+            0.0
+        } else if self.current_target - measured > max {
+            1.0
+        } else if self.current_target - measured < -max {
+            2.0
+        } else {
+            0.0
+        };
+        output.copy_from_slice(&[
+            lufs(meter.input_short),
+            lufs(meter.output[1]),
+            lufs(self.input.momentary),
+            self.current_target,
+            applied,
+            20.0 * meter.true_peak.max(1e-6).log10(),
+            corr as f32,
+            if self.reference.primed {
+                lufs(self.reference.gated[0])
+            } else {
+                -120.0
+            },
+            desired + trim,
+            measured,
+            output_level,
+            lufs(meter.output[0]),
+            self.correction,
+            meter.limiter_now,
+            clamp,
+            f32::from(u8::from(meter.silent)),
+            self.latency_frames() as f32,
+            self.rate as f32,
+            f32::from(u8::from(self.input.primed)),
+            if self.input.primed {
+                output_level - self.current_target
+            } else {
+                0.0
+            },
+            meter.limiter_peak,
+        ]);
+    }
+
     fn reset(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            *meter = LevelMeter::default();
+        }
         self.input = Level::default();
         self.reference = Level::default();
         self.correction = 0.0;
@@ -317,6 +444,54 @@ impl Processor for AutoGain {
         }
         let seconds = if self.params[4] < 0.5 { 0.005 } else { 0.020 };
         ((seconds * self.rate).round() as usize).max(1) + 1
+    }
+}
+
+pub(crate) struct WindowLoudness {
+    weight: Weighting,
+    coeff: [Biquad; 2],
+    energies: [f64; 50],
+    block: usize,
+    count: usize,
+    cursor: usize,
+    energy: f64,
+    sum: f64,
+}
+
+impl WindowLoudness {
+    pub(crate) fn new(rate: f64) -> Self {
+        Self {
+            weight: Weighting::default(),
+            coeff: k_weighting(rate),
+            energies: [0.0; 50],
+            block: (rate * 0.008).round().max(64.0) as usize,
+            count: 0,
+            cursor: 0,
+            energy: 0.0,
+            sum: 0.0,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, frame: Frame) {
+        self.energy += self.weight.energy(self.coeff, frame);
+        self.count += 1;
+        if self.count >= self.block {
+            let avg = self.energy / (2 * self.count) as f64;
+            self.sum = (self.sum + avg - self.energies[self.cursor]).max(0.0);
+            self.energies[self.cursor] = avg;
+            self.cursor = (self.cursor + 1) % self.energies.len();
+            self.count = 0;
+            self.energy = 0.0;
+        }
+    }
+
+    pub(crate) fn value(&self) -> f32 {
+        let energy = self.sum / self.energies.len() as f64;
+        if energy > 1e-12 {
+            (-0.691 + 10.0 * energy.log10()) as f32
+        } else {
+            -120.0
+        }
     }
 }
 

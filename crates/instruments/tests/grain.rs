@@ -146,3 +146,33 @@ fn grain_defers_note_off_while_the_sustain_pedal_is_down() {
     });
     assert!(block[200..].iter().flatten().all(|&sample| sample == 0.0));
 }
+
+#[test]
+fn owned_rack_sample_renders_identically_to_the_same_approved_source() {
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("custom.wav");
+    sample(&path);
+    let audio = Arc::new(ndms_media::Audio::read(&path).unwrap());
+    let row = json!({
+        "kind":10, "state":"plugin-states/device.bin",
+        "sampler":{"sample":"custom.wav","rootNote":50}
+    });
+    let doc = open(temp.path(), &row, LEGACY);
+    let mut external = Instrument::prepare(&doc, &track(row), RATE).unwrap();
+    let mut bound = Instrument::prepare_rack_grain(audio, 50, Some(LEGACY), RATE).unwrap();
+    fs::remove_file(path).unwrap();
+    let mut from_file = [[0.0_f32; 2]; 4096];
+    let mut from_binding = [[0.0_f32; 2]; 4096];
+    let events = [note_on(55)];
+    external.process(&mut from_file, &events);
+    bound.process(&mut from_binding, &events);
+    assert_eq!(from_file, from_binding);
+    assert!(
+        from_binding
+            .iter()
+            .flatten()
+            .any(|sample| sample.abs() > 1e-4)
+    );
+}

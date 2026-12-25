@@ -3,7 +3,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
@@ -14,8 +14,9 @@ use std::{
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{
-    ApprovedBinary, AudioBlock, BLOCK_FRAMES, EditorInfo, PluginError, PluginHost, PluginId,
-    PluginInfo, PluginState,
+    ApprovedBinary, AudioBlock, BLOCK_FRAMES, EditorInfo, MidiEvent, ParameterEvent, PluginError,
+    PluginHost, PluginId, PluginInfo, PluginState,
+    wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 
 const MAX_CALLBACK_FRAMES: usize = 65_536;
@@ -82,6 +83,7 @@ impl Drop for PluginControl {
 }
 
 struct PlaybackStatus {
+    info: OnceLock<PluginInfo>,
     // Zero means the effect has no active worker.
     revision: AtomicU64,
     latency_frames: AtomicU32,
@@ -96,9 +98,17 @@ struct Block {
     audio: AudioBlock,
 }
 
+struct InputBlock {
+    block: Block,
+    parameter_count: usize,
+    midi_count: usize,
+    parameters: [ParameterEvent; MAX_EVENTS],
+    midi: [MidiEvent; MAX_MIDI_EVENTS],
+}
+
 /// Audio callback endpoint. Call once per 64 stereo frames, and reclaim on the control thread.
 pub struct PluginEffect {
-    input: Producer<Block>,
+    input: Producer<InputBlock>,
     output: Consumer<Block>,
     status: Arc<PlaybackStatus>,
     sequence: u64,
@@ -168,19 +178,45 @@ impl PluginEffect {
 
     /// Call after collecting the tile's 64 input frames.
     pub fn submit_block(&mut self, input: &AudioBlock) {
+        self.submit_block_with_events(input, &[], &[]);
+    }
+
+    /// Queues a tile without blocking; false means input was lost and playback was reset.
+    pub fn submit_block_with_events(
+        &mut self,
+        input: &AudioBlock,
+        parameters: &[ParameterEvent],
+        midi: &[MidiEvent],
+    ) -> bool {
         let revision = self.status.revision.load(Ordering::Acquire);
-        if revision != 0 {
-            let _ = self.input.push(Block {
-                sequence: self.sequence,
-                revision,
-                continuity: self.status.continuity.load(Ordering::Relaxed),
-                audio: *input,
-            });
+        let queued =
+            if revision == 0 || parameters.len() > MAX_EVENTS || midi.len() > MAX_MIDI_EVENTS {
+                false
+            } else {
+                let mut packet = InputBlock {
+                    block: Block {
+                        sequence: self.sequence,
+                        revision,
+                        continuity: self.status.continuity.load(Ordering::Relaxed),
+                        audio: *input,
+                    },
+                    parameter_count: parameters.len(),
+                    midi_count: midi.len(),
+                    parameters: [ParameterEvent::default(); MAX_EVENTS],
+                    midi: [MidiEvent::default(); MAX_MIDI_EVENTS],
+                };
+                packet.parameters[..parameters.len()].copy_from_slice(parameters);
+                packet.midi[..midi.len()].copy_from_slice(midi);
+                self.input.push(packet).is_ok()
+            };
+        if !queued && revision != 0 && (!midi.is_empty() || !parameters.is_empty()) {
+            self.status.continuity.fetch_add(1, Ordering::Release);
         }
         self.dry[self.dry_cursor] = (revision, *input);
         self.dry_cursor = (self.dry_cursor + 1) % self.dry.len();
         self.warm_tiles = (self.warm_tiles + 1).min(self.dry.len());
         self.sequence = self.sequence.wrapping_add(1);
+        queued
     }
 
     /// Discards the old timeline's delayed audio and schedules a native reset before the next tile.
@@ -195,6 +231,10 @@ impl PluginEffect {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    pub fn info(&self) -> Option<&PluginInfo> {
+        self.status.info.get()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -279,6 +319,7 @@ fn start_worker(
         state.validate_for(config.id)?;
     }
     let status = Arc::new(PlaybackStatus {
+        info: OnceLock::new(),
         revision: AtomicU64::new(0),
         latency_frames: AtomicU32::new(0),
         continuity: AtomicU64::new(0),
@@ -339,7 +380,7 @@ fn start_worker(
 struct PlaybackWorker {
     status: Arc<PlaybackStatus>,
     stop: Arc<AtomicBool>,
-    render_input: Consumer<Block>,
+    render_input: Consumer<InputBlock>,
     render_output: Producer<Block>,
     commands: Receiver<PluginCommand>,
     events: Producer<PluginEvent>,
@@ -373,6 +414,7 @@ impl PlaybackWorker {
         self.status
             .latency_frames
             .store(host.info().latency_frames, Ordering::Relaxed);
+        let _ = self.status.info.set(host.info().clone());
         self.status.revision.store(revision, Ordering::Release);
         let _ = self.events.push(PluginEvent::Ready(host.info().clone()));
         let mut previous: Option<(u64, u64)> = None;
@@ -396,7 +438,8 @@ impl PlaybackWorker {
                 }
                 let _ = self.events.push(event);
             }
-            if let Ok(mut block) = self.render_input.pop() {
+            if let Ok(packet) = self.render_input.pop() {
+                let mut block = packet.block;
                 if block.revision != revision
                     || block.continuity != self.status.continuity.load(Ordering::Acquire)
                 {
@@ -408,7 +451,11 @@ impl PlaybackWorker {
                     host.reset()?;
                 }
                 previous = Some((block.sequence, block.continuity));
-                block.audio = host.process(&block.audio, &[])?;
+                block.audio = host.process_with_midi(
+                    &block.audio,
+                    &packet.parameters[..packet.parameter_count],
+                    &packet.midi[..packet.midi_count],
+                )?;
                 let _ = self.render_output.push(block);
             } else {
                 thread::park_timeout(Duration::from_micros(200));
@@ -456,6 +503,7 @@ mod tests {
         let (input, _render_input) = RingBuffer::new(4);
         let (mut render_output, output) = RingBuffer::new(4);
         let status = Arc::new(PlaybackStatus {
+            info: OnceLock::new(),
             revision: AtomicU64::new(1),
             latency_frames: AtomicU32::new(0),
             continuity: AtomicU64::new(0),
@@ -523,6 +571,7 @@ mod tests {
         let (input, _render_input) = RingBuffer::new(12);
         let (mut render_output, output) = RingBuffer::new(12);
         let status = Arc::new(PlaybackStatus {
+            info: OnceLock::new(),
             revision: AtomicU64::new(1),
             latency_frames: AtomicU32::new(17),
             continuity: AtomicU64::new(0),

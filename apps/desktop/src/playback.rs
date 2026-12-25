@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashSet};
+mod mcp;
+
+use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,11 +12,11 @@ use std::time::Duration;
 use std::time::Instant;
 
 use eframe::egui::{self, Context, RichText, Ui};
-use ndms_engine::Renderer;
 #[cfg(unix)]
 use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
 };
+use ndms_engine::{Renderer, StreamingObserver, StreamingPolicy};
 use ndms_io::{AudioDeviceInfo, DeviceInventory, Output, OutputNegotiation, OutputSettings};
 use ndms_plugins::PluginId;
 #[cfg(unix)]
@@ -57,7 +59,9 @@ impl Drop for CancelPreparation {
 }
 
 enum GraphDestination {
-    Publish,
+    Publish {
+        beat: f64,
+    },
     Open {
         negotiation: OutputNegotiation,
         settings: OutputSettings,
@@ -87,7 +91,11 @@ struct HostedBinding {
 }
 
 #[derive(Clone)]
-pub struct HostedPlan(Vec<HostedBinding>, custom_devices::Plan);
+pub struct HostedPlan {
+    inserts: Vec<HostedBinding>,
+    custom: custom_devices::Plan,
+    policy: StreamingPolicy,
+}
 
 #[cfg(unix)]
 #[derive(Clone)]
@@ -102,6 +110,8 @@ struct HostedWorker;
 #[derive(Default)]
 pub struct Playback {
     output: Option<Output>,
+    streaming: StreamingPolicy,
+    disk_observer: Option<StreamingObserver>,
     settings: OutputSettings,
     pending: Option<GraphRequest>,
     hosted_permissions: Vec<Consent>,
@@ -115,23 +125,28 @@ pub struct Playback {
     snapshot: Option<Snapshot>,
     graph_target: Option<GraphStamp>,
     render_extent: Option<(GraphStamp, u64)>,
-    studio_requests: HashSet<SessionRequestId>,
+    studio_requests: HashMap<SessionRequestId, Option<ndms_mcp::HostRequest>>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,
 }
 
 struct SlotState {
+    position_millibeats: Option<u64>,
     active: Option<usize>,
     pending: Option<usize>,
 }
 
 impl HostedPlan {
     pub fn is_active(&self) -> bool {
-        !self.0.is_empty()
+        !self.inserts.is_empty()
     }
 
     pub fn has_custom(&self) -> bool {
-        self.1.needed()
+        self.custom.needed()
+    }
+
+    pub fn streams_wav(&self) -> bool {
+        self.policy == StreamingPolicy::Disk
     }
 
     pub fn prepare_custom_offline(
@@ -140,11 +155,18 @@ impl HostedPlan {
         rate: u32,
     ) -> Result<Renderer, ndms_export::ExportError> {
         let document = self
-            .1
+            .custom
             .prepare_document(document)
             .map_err(ndms_export::ExportError::Encoding)?;
-        Renderer::prepare_with_custom(&document, rate, &self.1.programs().for_offline())
-            .map_err(Into::into)
+        Renderer::prepare_with_sources(
+            &document,
+            rate,
+            [],
+            &self.custom.programs().for_offline(),
+            self.policy,
+            &BTreeMap::new(),
+        )
+        .map_err(Into::into)
     }
 
     #[cfg(unix)]
@@ -156,22 +178,29 @@ impl HostedPlan {
         previous: Vec<HostedWorker>,
         cancelled: &AtomicBool,
     ) -> Result<PreparedGraph, String> {
-        let document = &self.1.prepare_document(document)?;
+        let document = &self.custom.prepare_document(document)?;
         if !self.is_active() {
-            return Renderer::prepare_with_custom(document, rate, self.1.programs())
-                .map(|renderer| PreparedGraph {
-                    renderer,
-                    workers: Vec::new(),
-                })
-                .map_err(|error| error.to_string());
+            return Renderer::prepare_with_sources(
+                document,
+                rate,
+                [],
+                self.custom.programs(),
+                self.policy,
+                &BTreeMap::new(),
+            )
+            .map(|renderer| PreparedGraph {
+                renderer,
+                workers: Vec::new(),
+            })
+            .map_err(|error| error.to_string());
         }
         let frames = frames.ok_or(
             "The selected output did not report its callback size for the plug-in pipeline.",
         )?;
         let worker = installed_host()?;
-        let mut inserts = Vec::with_capacity(self.0.len());
-        let mut workers = Vec::with_capacity(self.0.len());
-        for binding in self.0 {
+        let mut inserts = Vec::with_capacity(self.inserts.len());
+        let mut workers = Vec::with_capacity(self.inserts.len());
+        for binding in self.inserts {
             if cancelled.load(Ordering::Acquire) {
                 return Err("Audio graph preparation cancelled.".into());
             }
@@ -214,9 +243,15 @@ impl HostedPlan {
             );
             workers.push(HostedWorker { binding, control });
         }
-        Renderer::prepare_with_hosted_inserts_and_custom(document, rate, inserts, self.1.programs())
-            .map(|renderer| PreparedGraph { renderer, workers })
-            .map_err(|error| error.to_string())
+        Renderer::prepare_with_hosted_sources(
+            document,
+            rate,
+            inserts,
+            self.custom.programs(),
+            self.policy,
+        )
+        .map(|renderer| PreparedGraph { renderer, workers })
+        .map_err(|error| error.to_string())
     }
 
     #[cfg(not(unix))]
@@ -231,13 +266,20 @@ impl HostedPlan {
         if self.is_active() {
             return Err("Audio Unit playback is available on macOS.".into());
         }
-        let document = self.1.prepare_document(document)?;
-        Renderer::prepare_with_custom(&document, rate, self.1.programs())
-            .map(|renderer| PreparedGraph {
-                renderer,
-                workers: Vec::new(),
-            })
-            .map_err(|error| error.to_string())
+        let document = self.custom.prepare_document(document)?;
+        Renderer::prepare_with_sources(
+            &document,
+            rate,
+            [],
+            self.custom.programs(),
+            self.policy,
+            &BTreeMap::new(),
+        )
+        .map(|renderer| PreparedGraph {
+            renderer,
+            workers: Vec::new(),
+        })
+        .map_err(|error| error.to_string())
     }
 
     #[cfg(unix)]
@@ -249,8 +291,8 @@ impl HostedPlan {
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
         let worker = installed_host().map_err(make_error)?;
-        let mut inserts = Vec::with_capacity(self.0.len());
-        for binding in &self.0 {
+        let mut inserts = Vec::with_capacity(self.inserts.len());
+        for binding in &self.inserts {
             if cancelled.load(Ordering::Acquire) {
                 return Err(ndms_export::ExportError::Cancelled);
             }
@@ -276,9 +318,15 @@ impl HostedPlan {
                 .map_err(|error| make_error(error.to_string()))?,
             );
         }
-        let document = self.1.prepare_document(document).map_err(make_error)?;
-        HostedOfflineRenderer::prepare_with_custom(&document, rate, inserts, self.1.programs())
-            .map_err(Into::into)
+        let document = self.custom.prepare_document(document).map_err(make_error)?;
+        HostedOfflineRenderer::prepare_with_sources(
+            &document,
+            rate,
+            inserts,
+            self.custom.programs(),
+            self.policy,
+        )
+        .map_err(Into::into)
     }
 }
 
@@ -461,6 +509,19 @@ impl Playback {
         Ok(Some(notice))
     }
 
+    pub fn set_streaming(&mut self, enabled: bool) {
+        let policy = if enabled {
+            StreamingPolicy::Disk
+        } else {
+            StreamingPolicy::Memory
+        };
+        if self.streaming != policy {
+            // The project stamp alone cannot distinguish two sample storage policies.
+            self.disconnect_output();
+            self.streaming = policy;
+        }
+    }
+
     pub fn hosted_plan(&self, session: &ProjectSession) -> Result<HostedPlan, String> {
         let inserts: Result<_, _> = self
             .hosted_permissions
@@ -490,7 +551,11 @@ impl Playback {
                 }))
             })
             .collect();
-        Ok(HostedPlan(inserts?, self.custom_permissions.plan(session)?))
+        Ok(HostedPlan {
+            inserts: inserts?,
+            custom: self.custom_permissions.plan(session)?,
+            policy: self.streaming,
+        })
     }
 
     pub fn settings(&self) -> &OutputSettings {
@@ -515,7 +580,7 @@ impl Playback {
     ) -> Result<(), String> {
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        if plan.is_active() || plan.has_custom() {
+        if plan.is_active() || plan.has_custom() || plan.streams_wav() {
             let negotiation = Output::negotiate(&settings).map_err(|error| error.to_string())?;
             let config = negotiation.config();
             let previous = if self
@@ -666,9 +731,16 @@ impl Playback {
 
     pub fn replace_project(&mut self) {
         self.stop();
-        self.output = None;
+        self.disconnect_output();
         self.hosted_permissions.clear();
         self.custom_permissions.clear();
+    }
+
+    fn disconnect_output(&mut self) {
+        self.output = None;
+        self.playing = false;
+        self.peak = [0.0; 2];
+        self.disk_observer = None;
         self.hosted_workers.clear();
         self.snapshot = None;
         self.graph_target = None;
@@ -688,7 +760,7 @@ impl Playback {
             GraphDestination::Open {
                 settings, start_at, ..
             } => Some((settings, start_at)),
-            GraphDestination::Publish => None,
+            GraphDestination::Publish { .. } => None,
         });
         if let Some((settings, start_at)) = previous_connect {
             match self.connect_at(ctx, session, settings, start_at) {
@@ -720,7 +792,7 @@ impl Playback {
                 rate,
                 frames,
                 self.hosted_workers.clone(),
-                GraphDestination::Publish,
+                GraphDestination::Publish { beat: self.beat },
             )
         });
         match attempt {
@@ -775,14 +847,17 @@ impl Playback {
         };
         let PreparedGraph { renderer, workers } = graph;
         let duration = renderer.duration_frames();
+        let disk_observer =
+            (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
-            GraphDestination::Publish => {
+            GraphDestination::Publish { .. } => {
                 if let Some(output) = &mut self.output {
                     output.control().reclaim();
                     match output.control().publish(target, renderer) {
                         Ok(()) => {
                             self.hosted_workers = workers;
                             self.render_extent = Some((target, duration));
+                            self.disk_observer = disk_observer;
                             self.error = None;
                         }
                         Err(error) => self.setup_failed(error.to_string()),
@@ -807,6 +882,7 @@ impl Playback {
                     Ok(()) => {
                         self.install_stream_state(target, settings, workers);
                         self.render_extent = Some((target, duration));
+                        self.disk_observer = disk_observer;
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
                         }
@@ -872,6 +948,25 @@ impl Playback {
             self.playing = false;
             self.peak = [0.0; 2];
             return;
+        }
+        if let Some(observer) = &self.disk_observer {
+            let stats = observer.stats();
+            if stats.read_errors != 0 {
+                if self.playing {
+                    output.control().stop();
+                }
+                self.playing = false;
+                self.peak = [0.0; 2];
+                self.error =
+                    Some("WAV read failed. Reconnect the output after checking the file.".into());
+                return;
+            }
+            if self.playing && stats.rt_underruns != 0 && self.error.is_none() {
+                self.error = Some(format!(
+                    "Disk streaming missed {} page requests. Try memory playback.",
+                    stats.rt_underruns
+                ));
+            }
         }
         if self.playing && snapshot.hosted_underruns > 0 && self.error.is_none() {
             self.error = Some("A hosted Audio Unit missed its audio deadline.".into());
@@ -1026,8 +1121,11 @@ impl Playback {
             StudioPlayback::LaunchSlot { track, scene } => {
                 control.queue_slot(expected, map_track(track)?, scene)
             }
-            StudioPlayback::CancelScene => control.cancel_scene(expected),
-            StudioPlayback::CancelSlot(track) => control.cancel_slot(expected, map_track(track)?),
+            StudioPlayback::CancelScene(scene) => control.cancel_scene_if_pending(expected, scene),
+            StudioPlayback::CancelSlot { track, scene } => {
+                control.cancel_slot_if_pending(expected, map_track(track)?, scene)
+            }
+            StudioPlayback::StopAll => control.stop_all_session(expected),
             StudioPlayback::ReleaseSlot { track, scene } => {
                 control.release_slot(expected, map_track(track)?, scene)
             }
@@ -1035,7 +1133,7 @@ impl Playback {
             StudioPlayback::ReturnToArrangement => control.return_to_arrangement(expected),
         }
         .map_err(|error| error.to_string())?;
-        self.studio_requests.insert(request);
+        self.studio_requests.insert(request, None);
         if !current.playing
             && matches!(
                 action,
@@ -1117,6 +1215,16 @@ impl Playback {
         let frames = |value: Option<u32>| {
             value.map_or("Unknown".to_owned(), |frames| format!("{frames} frames"))
         };
+        if let Some(observer) = &self.disk_observer {
+            let stats = observer.stats();
+            ui.label(format!(
+                "Disk WAV · {} clips · {} KiB cache · {} underruns · {} read errors",
+                stats.active_streams,
+                stats.stream_cache_bytes / 1024,
+                stats.rt_underruns,
+                stats.read_errors
+            ));
+        }
         egui::Grid::new("output-settings-live")
             .num_columns(2)
             .spacing([18.0, 7.0])
@@ -1194,6 +1302,10 @@ fn prepare_graph(
 ) -> Result<GraphRequest, String> {
     let document = session.document().clone();
     let target = stamp(session);
+    let warm_beat = match &destination {
+        GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
+        GraphDestination::Publish { beat } => *beat,
+    };
     let ctx = ctx.clone();
     let (sender, incoming) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1201,8 +1313,20 @@ fn prepare_graph(
     std::thread::Builder::new()
         .name("ndms-prepare-graph".into())
         .spawn(move || {
-            let result =
-                plan.prepare_live(&document, rate, callback_frames, previous, &worker_cancel);
+            let stream = plan.streams_wav();
+            let result = plan
+                .prepare_live(&document, rate, callback_frames, previous, &worker_cancel)
+                .and_then(|graph| {
+                    if stream {
+                        let tempo = TempoMap::from_manifest(document.manifest())
+                            .map_err(|e| e.to_string())?;
+                        graph
+                            .renderer
+                            .preload_streaming_at(tempo.beat_to_frame(warm_beat, rate))
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(graph)
+                });
             if sender.send((target, result)).is_ok() {
                 ctx.request_repaint();
             }
@@ -1219,14 +1343,18 @@ fn poll_studio(
     control: &mut ndms_realtime::Control,
     session: &ProjectSession,
     snapshot: Snapshot,
-    requests: &mut HashSet<SessionRequestId>,
+    requests: &mut HashMap<SessionRequestId, Option<ndms_mcp::HostRequest>>,
     slots: &mut BTreeMap<usize, SlotState>,
     cursor: &mut usize,
     error: &mut Option<String>,
 ) {
     let expected = stamp(session);
     while let Some(receipt) = control.poll_session_receipt() {
-        let requested = requests.remove(&receipt.id);
+        let origin = requests.remove(&receipt.id);
+        let requested = origin.is_some();
+        if let Some(Some(request)) = origin {
+            mcp::acknowledge(request, session, receipt.outcome);
+        }
         if receipt.stamp != expected {
             continue;
         }
@@ -1235,21 +1363,36 @@ fn poll_studio(
                 track,
                 active,
                 pending,
+                position_millibeats,
                 ..
             } => {
-                slots.insert(track, SlotState { active, pending });
+                slots.insert(
+                    track,
+                    SlotState {
+                        active,
+                        pending,
+                        position_millibeats,
+                    },
+                );
             }
             SessionOutcome::SlotQueued { track, scene, .. } => {
                 let slot = slots.entry(track).or_insert(SlotState {
                     active: None,
                     pending: None,
+                    position_millibeats: None,
                 });
                 slot.pending = Some(scene);
             }
-            SessionOutcome::SlotCanceled { track, .. } => {
+            SessionOutcome::SlotCanceled {
+                track,
+                was_pending: true,
+            } => {
                 if let Some(slot) = slots.get_mut(&track) {
                     slot.pending = None;
                 }
+            }
+            SessionOutcome::TrackReturned { track } => {
+                slots.remove(&track);
             }
             SessionOutcome::ReturnedToArrangement => slots.clear(),
             SessionOutcome::Rejected(reason) if requested => *error = Some(reason.to_string()),

@@ -72,6 +72,11 @@ enum Changes {
 }
 
 impl Plan {
+    /// Installed packages in the exact snapshot tied to this transaction.
+    pub fn prior_installations(&self) -> &[Installed] {
+        &self.previous.installed
+    }
+
     pub fn confirmation(&self) -> &'static str {
         match self.change {
             Changes::Acquire { .. } => "INSTALL",

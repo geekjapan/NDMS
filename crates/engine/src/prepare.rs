@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource,
+    HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource, WarpCacheProvider, WarpClipId,
     custom::{CustomDevice, CustomPrograms},
     instrument::{MidiRender, PlayedInstrument, SessionClip},
     metronome::Metronome,
@@ -35,6 +35,7 @@ pub(crate) fn renderer(
     hosted: HostedInserts,
     custom: &CustomPrograms,
     streaming: StreamConfig<'_>,
+    mut warp: Option<&mut dyn WarpCacheProvider>,
 ) -> Result<Renderer, RenderError> {
     if sample_rate == 0 {
         return Err(RenderError::InvalidSampleRate);
@@ -56,6 +57,11 @@ pub(crate) fn renderer(
     let mixer_doc = (!frozen.is_empty())
         .then(|| without_frozen_inserts(doc, &frozen))
         .transpose()?;
+
+    #[cfg(unix)]
+    let mut hosted = hosted;
+    #[cfg(unix)]
+    let hosted_mixer_doc = hosted.mixer_document(mixer_doc.as_ref().unwrap_or(doc))?;
 
     let mut audio_by_path = AudioLoader::new(streaming);
     let mut clip_tempo = None;
@@ -105,19 +111,30 @@ pub(crate) fn renderer(
                     "arrangement audio on an instrument track",
                 ));
             }
-            let instrument =
-                TrackInstrument::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
+            let prepare_instrument = || {
+                TrackInstrument::prepare(doc, track, sample_rate, &tempo, &location, custom, index)
+            };
+            #[cfg(unix)]
+            let instrument = match hosted.take(ndms_mixer::EffectId {
+                node: ndms_mixer::NodeId::Track(index),
+                slot: None,
+            }) {
+                Some(hosted) => TrackInstrument::Hosted(Box::new(hosted)),
+                None => prepare_instrument()?,
+            };
+            #[cfg(not(unix))]
+            let instrument = prepare_instrument()?;
             let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
             has_instruments = true;
             has_midi_effects |= !chain.is_empty();
             staged_midi |= chain.uses_intermediate();
             let dynamic_clock = tempo.has_tempo_lane()
                 && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.follows_tempo());
-            prepared.push(TrackSource::Instrument(Box::new(PlayedInstrument {
+            prepared.push(TrackSource::Instrument(Box::new(PlayedInstrument::new(
                 instrument,
                 chain,
                 dynamic_clock,
-            })));
+            ))));
             continue;
         }
         reject(
@@ -151,8 +168,14 @@ pub(crate) fn renderer(
                 sample_rate,
                 clip_tempo.as_ref().expect("audio clip clock was prepared"),
                 &location,
-                (active, true),
-                &mut audio_by_path,
+                (
+                    active,
+                    WarpClipId::Arrangement {
+                        track: index,
+                        clip: clip_index,
+                    },
+                ),
+                (&mut audio_by_path, &mut warp),
             )?;
             duration = duration.max(prepared.end_frame());
             if active {
@@ -177,6 +200,24 @@ pub(crate) fn renderer(
             return Err(unsupported(&location, "audio clips on a group or return"));
         }
     }
+    for track in tracks {
+        let instrument = &track["instrument"];
+        if instrument["kind"].as_i64() != Some(11) || instrument["bypassed"].as_bool() == Some(true)
+        {
+            continue;
+        }
+        let source = setting::<i64>(instrument, "sidechainSource", -1)?;
+        let part = setting::<i64>(instrument, "sidechainPart", -1)?;
+        if let (Ok(source), Ok(part)) = (usize::try_from(source), usize::try_from(part)) {
+            let Some(TrackSource::Instrument(source)) = prepared.get_mut(source) else {
+                return Err(unsupported(
+                    "Instrument sidechain",
+                    "a part without a source instrument",
+                ));
+            };
+            source.enable_part_tap(part)?;
+        }
+    }
     if loop_window.is_some() && has_midi_effects {
         return Err(unsupported(
             "Transport",
@@ -187,10 +228,14 @@ pub(crate) fn renderer(
     let effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects)?;
     let modulation = Modulation::prepare(routed_doc, &effects, &prepared)?;
+    #[cfg(unix)]
+    let mixer_doc = hosted_mixer_doc.as_ref().unwrap_or(routed_doc);
+    #[cfg(not(unix))]
+    let mixer_doc = routed_doc;
     let mixer_input = modulation
         .as_ref()
         .is_some_and(Modulation::has_links)
-        .then(|| without_cv_links(routed_doc))
+        .then(|| without_cv_links(mixer_doc))
         .transpose()?;
     let has_audio_slots = list(routed_doc.manifest(), "tracks")?.iter().any(|track| {
         track["sessionSlots"]
@@ -255,8 +300,14 @@ pub(crate) fn renderer(
                     sample_rate,
                     &clock,
                     &location,
-                    (active, false),
-                    &mut audio_by_path,
+                    (
+                        active,
+                        WarpClipId::Session {
+                            track: slot.track,
+                            scene: slot.scene,
+                        },
+                    ),
+                    (&mut audio_by_path, &mut warp),
                 )?;
                 by_track[slot.track].push(SessionClip {
                     scene: slot.scene,
@@ -306,7 +357,7 @@ pub(crate) fn renderer(
         None
     };
     let mixer = Mixer::prepare_inserts_with_source_latency(
-        mixer_input.as_ref().unwrap_or(routed_doc),
+        mixer_input.as_ref().unwrap_or(mixer_doc),
         &tempo,
         sample_rate,
         MIX_FRAMES,
@@ -348,6 +399,7 @@ pub(crate) fn renderer(
         session_clock_conflict,
         streams,
         streaming_observer,
+        stereo: None,
     };
     renderer.prime_streaming()?;
     Ok(renderer)
@@ -516,8 +568,11 @@ fn prepare_clip(
     sample_rate: u32,
     tempo: &ClipTempo,
     location: &str,
-    (active, arrangement): (bool, bool),
-    loader: &mut AudioLoader<'_>,
+    (active, id): (bool, WarpClipId),
+    (loader, warp): (
+        &mut AudioLoader<'_>,
+        &mut Option<&mut dyn WarpCacheProvider>,
+    ),
 ) -> Result<Clip, RenderError> {
     let reference = clip["sample"]
         .as_str()
@@ -525,16 +580,30 @@ fn prepare_clip(
         .ok_or_else(|| {
             RenderError::InvalidSetting(format!("{location} has no sample reference"))
         })?;
-    let path = doc
-        .resolve_sample(reference)
-        .map_err(|source| RenderError::SampleReference {
-            reference: reference.into(),
-            source,
-        })?;
-    match loader.load(path, reference, location, arrangement)? {
-        AudioStorage::Memory(audio, channels) => {
-            Clip::prepare_with_source(clip, audio, channels, sample_rate, tempo, active)
-        }
+    let prepared = doc.prepared_audio(std::path::Path::new(reference));
+    let path = match prepared {
+        Some(asset) => asset.path().to_path_buf(),
+        None => doc
+            .resolve_sample(reference)
+            .map_err(|source| RenderError::SampleReference {
+                reference: reference.into(),
+                source,
+            })?,
+    };
+    let arrangement = matches!(id, WarpClipId::Arrangement { .. });
+    match loader.load(path.clone(), reference, location, arrangement, prepared)? {
+        AudioStorage::Memory(audio, channels) => match warp.as_mut() {
+            Some(provider) => Clip::prepare_with_warp(
+                clip,
+                audio,
+                channels,
+                sample_rate,
+                tempo,
+                active,
+                &mut |request| provider.cache(id, &path, request),
+            ),
+            None => Clip::prepare_with_source(clip, audio, channels, sample_rate, tempo, active),
+        },
         AudioStorage::Disk(pages, channels) => {
             Clip::prepare_streamed(clip, pages, channels, sample_rate, tempo, active)
         }

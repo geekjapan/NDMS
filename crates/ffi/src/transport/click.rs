@@ -260,9 +260,24 @@ impl Runtime {
         let song_start = engine.frame();
         let output = &mut output[leading..];
         let mut cue = cue.map(|cue| &mut cue[leading..]);
+        let inline_click = self.metronome
+            && engine.document().manifest()["transport"]["metronomeOn"].as_bool() != Some(true);
+        let observe_session = inline_click
+            && engine.playing()
+            && engine
+                .cached_renderer()
+                .is_some_and(ndms_engine::Renderer::has_session_clock);
+        if observe_session {
+            engine
+                .session_renderer()?
+                .observe_session_clock(output.len())
+                .map_err(|_| NotaResult::Unknown)?;
+        }
         if !output.is_empty() {
             engine.render_arrangement(output, cue.as_deref_mut())?;
-            if engine.playing() {
+        }
+        if engine.playing() {
+            if !output.is_empty() {
                 crate::recording::advance_arrangement(
                     engine,
                     song_start,
@@ -270,10 +285,8 @@ impl Runtime {
                     self.loop_record_replace,
                 );
             }
-        }
-        if engine.playing() {
             self.preview = None;
-            if self.metronome {
+            if inline_click {
                 self.refresh_meter(engine)?;
                 self.mix_playing(engine, song_start, output, cue);
             }
@@ -296,6 +309,10 @@ impl Runtime {
     ) {
         let rate = engine.sample_rate();
         let loop_range = loop_frames(engine).filter(|range| song_frame < range.end);
+        let renderer = engine.cached_renderer();
+        let meter_lane = engine.document().manifest()["transport"]["meterMarkers"]
+            .as_array()
+            .is_some_and(|markers| !markers.is_empty());
         for (index, frame) in output.iter_mut().enumerate() {
             if let Some(range) = &loop_range
                 && song_frame == range.end
@@ -303,20 +320,35 @@ impl Runtime {
                 song_frame = range.start;
                 self.last_pulse = None;
             }
-            let beat = engine.beat_at_seconds(song_frame as f64 / f64::from(rate));
-            let region = self
-                .meter
-                .as_ref()
-                .expect("prepared meter")
-                .at_beat(beat + 1e-10);
-            let pulse = (beat - region.start_beat).max(0.0)
-                * f64::from(region.marker.pulses_per_bar())
-                / region.marker.beats_per_bar();
+            let clock = renderer.and_then(|renderer| renderer.observed_session_clock(song_frame));
+            let beat = clock.map_or_else(
+                || engine.beat_at_seconds(song_frame as f64 / f64::from(rate)),
+                |clock| clock.beat,
+            );
+            let scene_meter = clock.map_or_else(
+                || renderer.and_then(ndms_engine::Renderer::session_meter),
+                |clock| clock.meter,
+            );
+            let (marker, start) = if let Some(meter) = scene_meter.filter(|_| !meter_lane) {
+                (
+                    MeterMarker::new(0, meter.numerator.into(), meter.denominator.into()),
+                    0.0,
+                )
+            } else {
+                let region = self
+                    .meter
+                    .as_ref()
+                    .expect("prepared meter")
+                    .at_beat(beat + 1e-10);
+                (region.marker, region.start_beat)
+            };
+            let pulse = (beat - start).max(0.0) * f64::from(marker.pulses_per_bar())
+                / marker.beats_per_bar();
             let previous = self.last_pulse.is_some();
             let local = (pulse + 1e-10).floor() as u64;
-            let id = (region.marker.bar, local);
+            let id = (marker.bar, local);
             if self.last_pulse != Some(id) && (previous || pulse - pulse.floor() < 1e-8) {
-                self.trigger(region.marker.click_accent(local), rate);
+                self.trigger(marker.click_accent(local), rate);
             }
             self.last_pulse = Some(id);
             self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));

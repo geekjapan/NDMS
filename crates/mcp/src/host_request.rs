@@ -233,6 +233,7 @@ pub struct DownloadRequest {
 #[serde(rename_all = "snake_case")]
 pub enum DownloadStatus {
     Installed,
+    Updated,
     Removed,
     Skipped,
     Failed,
@@ -284,7 +285,8 @@ pub(crate) struct HostPublications {
     pub version: u64,
     pub session: BTreeSet<SessionActionKind>,
     pub export: bool,
-    pub downloads: bool,
+    pub download_install: bool,
+    pub download_remove: bool,
     pub catalog: Option<Arc<DownloadCatalog>>,
 }
 
@@ -295,7 +297,8 @@ impl HostPublications {
         }
         match name {
             "export_master" | "export_stems" => self.export,
-            "install_downloads" | "remove_downloads" => self.downloads && self.catalog.is_some(),
+            "install_downloads" => self.download_install && self.catalog.is_some(),
+            "remove_downloads" => self.download_remove && self.catalog.is_some(),
             "list_downloads" => self.catalog.is_some(),
             _ => false,
         }
@@ -574,7 +577,10 @@ fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, St
                     !matches!(
                         (request.operation, result.status),
                         (DownloadOperation::Install { .. }, DownloadStatus::Removed)
-                            | (DownloadOperation::Remove, DownloadStatus::Installed)
+                            | (
+                                DownloadOperation::Remove,
+                                DownloadStatus::Installed | DownloadStatus::Updated
+                            )
                     )
                 }) =>
         {

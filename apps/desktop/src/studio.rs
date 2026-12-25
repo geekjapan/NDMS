@@ -6,14 +6,18 @@ use serde_json::Value;
 
 use crate::song::array;
 
+mod authoring;
 mod cv;
 mod launcher;
 mod routing;
+
+const MAX_SCENES: usize = 65_536;
 
 #[derive(Default)]
 pub(crate) struct StudioState {
     grid: Option<(Stamp, launcher::SessionGrid)>,
     held: Option<launcher::HeldSlot>,
+    authoring: authoring::Editor,
 }
 
 #[derive(Default)]
@@ -32,8 +36,9 @@ pub(crate) enum StudioPlayback {
     LaunchSlot { track: TrackId, scene: usize },
     ReleaseSlot { track: TrackId, scene: usize },
     StopSlot(TrackId),
-    CancelScene,
-    CancelSlot(TrackId),
+    CancelScene(usize),
+    CancelSlot { track: TrackId, scene: usize },
+    StopAll,
     ReturnToArrangement,
 }
 
@@ -85,14 +90,30 @@ impl StudioState {
             .filter(|held| held.ended(ui.ctx()) || !held.matches(stamp))
             .and_then(|_| self.held.take())
             .and_then(|held| held.release(stamp));
+        self.authoring.discard_on_project_change(stamp);
+        let mut edit = None;
         let mut input = ui
             .push_id(("session", stamp.generation), |ui| {
-                grid.show(ui, runtime, stamp, &mut self.held)
+                grid.show(ui, runtime, stamp, &mut self.held, &mut edit)
             })
             .inner;
+        if let Some(target) = edit {
+            self.authoring.open(session, target);
+        }
+        self.authoring.show(
+            ui.ctx(),
+            session,
+            runtime.session_recording,
+            &mut input.commands,
+        );
         if release.is_some() {
             self.held = None;
-            input.playback = release;
+            if !matches!(
+                input.playback,
+                Some(StudioPlayback::StopAll | StudioPlayback::ReturnToArrangement)
+            ) {
+                input.playback = release;
+            }
         }
         input
     }
@@ -117,6 +138,12 @@ impl StudioState {
         })
         .inner
     }
+}
+
+fn scene_count(session: &ProjectSession) -> usize {
+    index(&session.document().manifest()["sceneCount"])
+        .unwrap_or(8)
+        .min(MAX_SCENES)
 }
 
 fn project_tracks(session: &ProjectSession) -> &[Value] {

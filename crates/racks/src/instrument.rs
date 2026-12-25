@@ -7,7 +7,7 @@ use ndms_instruments::Instrument;
 use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
-use ndms_project::ProjectDocument;
+use ndms_project::{ProjectDocument, RackGrainAddress};
 use ndms_transport::TempoMap;
 use serde_json::json;
 
@@ -144,6 +144,15 @@ impl InstrumentRack {
         self.branches.get(chain)?.midi.as_ref()?.cc_value(slot)
     }
 
+    pub fn audition_active(&self) -> bool {
+        self.readback.is_some()
+            && self.branches.iter().any(|branch| match &branch.source {
+                Some(Source::Instrument(instrument)) => instrument.audition_active(),
+                Some(Source::Drum(rack)) => rack.audition_active(),
+                None => false,
+            })
+    }
+
     pub fn readback(&self) -> Option<&RackReadback> {
         self.readback.as_ref()
     }
@@ -167,11 +176,15 @@ impl InstrumentRack {
                     .iter_mut()
                     .map(|branch| branch.effects.iter_mut().map(AudioChild::observe).collect())
                     .collect();
-                let instruments = self.branches.iter().map(|branch| match &branch.source {
-                    Some(Source::Instrument(instrument)) => Some(instrument),
-                    _ => None,
-                });
-                RackReadback::new(self.branches.len(), instruments, midi, effects)
+                let count = self.branches.len();
+                let instruments = self
+                    .branches
+                    .iter_mut()
+                    .map(|branch| match &mut branch.source {
+                        Some(Source::Instrument(instrument)) => Some(instrument),
+                        _ => None,
+                    });
+                RackReadback::new(count, instruments, midi, effects)
             })
             .clone()
     }
@@ -183,9 +196,28 @@ impl InstrumentRack {
         max_block: usize,
         tempo: &TempoMap,
     ) -> Result<Self, RackError> {
+        Self::prepare_for_track(doc, state, sample_rate, max_block, tempo, None)
+    }
+
+    pub fn prepare_for_track(
+        doc: &ProjectDocument,
+        state: &RackState,
+        sample_rate: u32,
+        max_block: usize,
+        tempo: &TempoMap,
+        track: Option<usize>,
+    ) -> Result<Self, RackError> {
         let mut state = state.clone();
         state.apply_initial_macros()?;
-        Self::prepare_applied(doc, &state, sample_rate, max_block, tempo, 0)
+        Self::prepare_applied(
+            doc,
+            &state,
+            sample_rate,
+            max_block,
+            tempo,
+            0,
+            track.map(|t| (t, None)),
+        )
     }
 
     fn prepare_applied(
@@ -195,6 +227,7 @@ impl InstrumentRack {
         max_block: usize,
         tempo: &TempoMap,
         depth: usize,
+        rack_location: Option<(usize, Option<usize>)>,
     ) -> Result<Self, RackError> {
         if !matches!(state.kind, RackKind::Instrument | RackKind::Drum)
             || sample_rate == 0
@@ -226,7 +259,12 @@ impl InstrumentRack {
             {
                 return Err(RackError::Invalid("rack chain render controls"));
             }
-            let source = prepare_source(doc, chain, spec, tempo, depth)?;
+            let address = rack_location.map(|(track, drum)| RackGrainAddress {
+                track,
+                drum,
+                chain: index,
+            });
+            let source = prepare_source(doc, chain, spec, tempo, depth, address)?;
             let one_shot =
                 matches!(&source, Some(Source::Instrument(leaf)) if leaf.plays_one_shot());
             let pad = if drum && chain.trigger >= 0 {
@@ -683,6 +721,7 @@ fn prepare_source(
     spec: PrepareSpec,
     tempo: &TempoMap,
     depth: usize,
+    address: Option<RackGrainAddress>,
 ) -> Result<Option<Source>, RackError> {
     let Child {
         kind,
@@ -712,10 +751,21 @@ fn prepare_source(
                 spec.max_block,
                 tempo,
                 depth + 1,
+                address.map(|address| (address.track, Some(address.chain))),
             )?,
         ))));
     }
     let state = payload.bytes().filter(|bytes| !bytes.is_empty());
+    if *kind == 10
+        && let Some(sample) = address.and_then(|address| doc.rack_grain_source(address))
+    {
+        return Ok(Some(Source::Instrument(Instrument::prepare_rack_grain(
+            sample.audio.clone(),
+            sample.root,
+            state,
+            spec.sample_rate,
+        )?)));
+    }
     if *kind != 1 {
         return Ok(Some(Source::Instrument(Instrument::prepare_with_state(
             doc,

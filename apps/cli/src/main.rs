@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ndms_engine::{Renderer, StreamingPolicy};
+use ndms_engine::{ParallelOfflineRenderer, Renderer, StreamingPolicy};
 use ndms_export::{
     ExportFormat, ExportOptions, export_mix_with_renderer, export_stems_with_renderer,
 };
@@ -117,6 +117,9 @@ enum Operation {
         /// Stream WAV sources from disk. Fail if a source cannot be streamed.
         #[arg(long)]
         stream_wav: bool,
+        /// Render decoded audio tracks on 2–32 workers. Requires two active arrangement audio tracks.
+        #[arg(long, conflicts_with_all = ["stream_wav", "stems"], value_parser = clap::value_parser!(u8).range(2..=32))]
+        workers: Option<u8>,
         /// Write separate stems to a new directory
         #[arg(long)]
         stems: bool,
@@ -267,6 +270,7 @@ fn main() -> Result<()> {
             block_size,
             format,
             stream_wav,
+            workers,
             stems,
             normalize,
             one_bar_tail,
@@ -318,13 +322,21 @@ fn main() -> Result<()> {
                 block_size: block_size as usize,
                 ..Default::default()
             };
-            let export = if stems {
-                export_stems_with_renderer
+            let cancel = AtomicBool::new(false);
+            let report = if let Some(count) = workers {
+                export_mix_with_renderer(&doc, &output, &options, &cancel, |doc, rate| {
+                    Ok(ParallelOfflineRenderer::prepare(
+                        doc,
+                        rate,
+                        usize::from(count),
+                    )?)
+                })
+            } else if stems {
+                export_stems_with_renderer(&doc, &output, &options, &cancel, prepare)
             } else {
-                export_mix_with_renderer
-            };
-            let report = export(&doc, &output, &options, &AtomicBool::new(false), prepare)
-                .with_context(|| format!("could not create {}", output.display()))?;
+                export_mix_with_renderer(&doc, &output, &options, &cancel, prepare)
+            }
+            .with_context(|| format!("could not create {}", output.display()))?;
             json!({
                 "frames":report.frames, "start_frame":start_frame, "sample_rate":rate,
                 "channels":2, "block_size":block_size, "warnings":doc.warnings(),

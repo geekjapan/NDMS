@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::path::Path;
+pub(crate) mod build;
 
 use serde_json::json;
 

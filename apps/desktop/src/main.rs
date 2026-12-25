@@ -11,6 +11,7 @@ mod editor;
 mod files;
 #[cfg(target_os = "macos")]
 mod mac_quit;
+mod mcp_host;
 #[cfg(target_os = "macos")]
 mod mcp_scripts;
 mod midi_monitor;
@@ -75,8 +76,8 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn new(document: ProjectDocument, ctx: &Context) -> Self {
-        let assets = Assets::load(&document, ctx);
+    fn new(document: ProjectDocument, ctx: &Context, streaming: bool) -> Self {
+        let assets = Assets::load_with_streaming(&document, ctx, streaming);
         let session = ProjectSession::new(document);
         let song = Song::read(&session, &assets);
         let mut arrangement = Arrangement::default();
@@ -260,6 +261,7 @@ struct McpSettings {
     port: u16,
     toolsets: String,
     allow_transport: bool,
+    host: mcp_host::Grants,
     error: Option<String>,
     server: Option<McpServer>,
     #[cfg(target_os = "macos")]
@@ -273,6 +275,7 @@ impl Default for McpSettings {
             port: 0,
             toolsets: "core".into(),
             allow_transport: false,
+            host: Default::default(),
             error: None,
             server: None,
             #[cfg(target_os = "macos")]
@@ -353,8 +356,8 @@ impl Desktop {
             recent,
             path,
             state_root.or_else(|| eframe::storage_dir(APP_ID)),
+            settings::Preferences::load(creation.storage),
         );
-        app.settings.current = settings::Preferences::load(creation.storage);
         app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
         theme::apply(&creation.egui_ctx, app.settings.current.classic);
         #[cfg(target_os = "macos")]
@@ -370,6 +373,7 @@ impl Desktop {
         recent: Vec<PathBuf>,
         path: Option<PathBuf>,
         state_root: Option<PathBuf>,
+        preferences: settings::Preferences,
     ) -> Self {
         theme::install(ctx);
         let mut app = Self {
@@ -420,6 +424,8 @@ impl Desktop {
             ime_input: false,
             title: "NDMS".into(),
         };
+        app.settings.current = preferences;
+        app.playback.set_streaming(app.settings.current.stream_wav);
         app.browser.configure(state_root.clone());
         if let Some(path) = path {
             app.perform(Transition::Open(files::bundle_from_path(path)), ctx);
@@ -494,15 +500,17 @@ impl Desktop {
         }
         self.playback.replace_project();
         self.browser.cancel_or_reset();
-        #[cfg(target_os = "macos")]
-        self.withdraw_mcp_scripts();
         self.reset_connections();
         self.editor_visible = false;
         self.view = View::Arrangement;
         self.studio = studio::StudioState::default();
         #[cfg(target_os = "macos")]
         self.scripts.reset();
-        self.workspace = Some(Workspace::new(document, ctx));
+        self.workspace = Some(Workspace::new(
+            document,
+            ctx,
+            self.settings.current.stream_wav,
+        ));
         self.inspector = Inspector::Selection;
         self.autosave_at = None;
         self.clear_snapshot();
@@ -617,11 +625,7 @@ impl Desktop {
                 self.browser.cancel_or_reset();
                 self.reset_connections();
                 #[cfg(target_os = "macos")]
-                {
-                    self.withdraw_mcp_scripts();
-                    self.scripts.reset();
-                }
-                self.mcp.server = None;
+                self.scripts.reset();
                 #[cfg(target_os = "macos")]
                 {
                     self.pending_binary = None;
@@ -682,8 +686,6 @@ impl Desktop {
                 workspace.assets.refresh(workspace.session.document(), ctx);
                 workspace.refresh();
                 self.playback.update_graph(ctx, &workspace.session);
-                #[cfg(target_os = "macos")]
-                self.withdraw_mcp_scripts();
                 self.reset_connections();
                 self.remember(path);
                 self.clear_snapshot();
@@ -753,7 +755,12 @@ impl Desktop {
         })
     }
 
-    fn begin_export(&mut self, draft: &ExportDraft, ctx: &Context) -> Result<bool, String> {
+    fn begin_export(
+        &mut self,
+        draft: &ExportDraft,
+        ctx: &Context,
+        request: Option<&ndms_mcp::HostRequest>,
+    ) -> Result<bool, String> {
         let Some(workspace) = &self.workspace else {
             return Ok(false);
         };
@@ -782,6 +789,11 @@ impl Desktop {
         let Some(destination) = destination else {
             return Ok(false);
         };
+        if request
+            .is_some_and(|r| r.is_cancelled() || r.expected_stamp() != workspace.session.stamp())
+        {
+            return Ok(false);
+        }
         let job = files::ExportJob::start(
             ctx,
             workspace.session.document(),
@@ -809,6 +821,9 @@ impl Desktop {
             return;
         };
         let job = self.export.take().expect("export result belongs to a job");
+        if let Some(workspace) = &self.workspace {
+            self.mcp.host.finish_export(&result, &workspace.session);
+        }
         match result {
             Ok(report) => self.status(format!(
                 "Exported {} {} · {} frames · {}",
@@ -848,6 +863,11 @@ impl Desktop {
     }
 
     fn tick_mcp(&mut self, ctx: &Context) {
+        if let Err(error) = self.sync_mcp_grants() {
+            self.stop_mcp();
+            self.mcp.error = Some(error.to_string());
+            return;
+        }
         let can_play = self.play_ready();
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
@@ -866,7 +886,8 @@ impl Desktop {
             let before = workspace.session.stamp();
             #[cfg(target_os = "macos")]
             let scripts = &mut self.mcp.scripts;
-            server.poll_with_handlers(
+            let mut host_requests = Vec::new();
+            server.poll_with_host_requests(
                 &mut workspace.session,
                 TransportView {
                     playing: playback.playing,
@@ -893,28 +914,21 @@ impl Desktop {
                     #[cfg(not(target_os = "macos"))]
                     invocation.finish(Err("No user tool published.".into()), session.stamp());
                 },
+                |_, request| host_requests.push(request),
             );
             #[cfg(target_os = "macos")]
             scripts.finish(&mut workspace.session);
             if workspace.session.stamp() != before {
                 self.revision_changed(ctx);
             }
+            for request in host_requests {
+                self.route_mcp_request(ctx, request);
+            }
         } else {
             #[cfg(target_os = "macos")]
             self.mcp.scripts.cancel_run();
         }
         ctx.request_repaint_after(Duration::from_millis(25));
-    }
-
-    #[cfg(target_os = "macos")]
-    fn withdraw_mcp_scripts(&mut self) {
-        self.scripts.clear_mcp_publication();
-        if let Some(server) = &mut self.mcp.server
-            && let Err(error) = self.mcp.scripts.withdraw(server)
-        {
-            self.mcp.server = None;
-            self.mcp.error = Some(error);
-        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1057,9 +1071,7 @@ impl Desktop {
             }
             Action::StartMcp => self.start_mcp(ctx),
             Action::StopMcp => {
-                #[cfg(target_os = "macos")]
-                self.withdraw_mcp_scripts();
-                self.mcp.server = None;
+                self.stop_mcp();
                 self.mcp.error = None;
                 self.status("Local MCP server stopped");
             }
@@ -1252,6 +1264,7 @@ impl Desktop {
     }
 
     fn reset_connections(&mut self) {
+        self.stop_mcp();
         self.remote.stop();
         if let (Some(workspace), Some((_, _, clock))) =
             (&mut self.workspace, &mut self.remote_clock)
@@ -1344,15 +1357,14 @@ impl Desktop {
             HostAction::StopSlot { track } => {
                 self.dispatch(Action::Studio(StudioPlayback::StopSlot(track)), ctx)
             }
-            HostAction::Cancel { track, .. } => {
-                self.dispatch(Action::Studio(StudioPlayback::CancelSlot(track)), ctx)
+            HostAction::Cancel { track, scene } => self.dispatch(
+                Action::Studio(StudioPlayback::CancelSlot { track, scene }),
+                ctx,
+            ),
+            HostAction::CancelScene { scene } => {
+                self.dispatch(Action::Studio(StudioPlayback::CancelScene(scene)), ctx)
             }
-            HostAction::CancelScene { .. } => {
-                self.dispatch(Action::Studio(StudioPlayback::CancelScene), ctx)
-            }
-            HostAction::StopAll => {
-                self.dispatch(Action::Studio(StudioPlayback::ReturnToArrangement), ctx)
-            }
+            HostAction::StopAll => self.dispatch(Action::Studio(StudioPlayback::StopAll), ctx),
             HostAction::Play | HostAction::NoteOff { .. } => {}
             _ => self.error(
                 "Remote request unavailable",
@@ -1593,7 +1605,6 @@ impl eframe::App for Desktop {
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {
         self.playback.replace_project();
         self.reset_connections();
-        self.mcp.server = None;
         if let Some(export) = self.export.take() {
             export.cancel();
         }
@@ -1631,6 +1642,36 @@ mod tests {
     }
 
     #[test]
+    fn sample_policy_survives_project_changes_while_mcp_grants_expire()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut preferences = settings::Preferences::default();
+        preferences.stream_wav = true;
+        let source = project_at(fixture.path())?;
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, preferences);
+        for save_as in [true, false] {
+            let workspace = app.workspace.as_ref().unwrap();
+            assert!(workspace.assets.streaming());
+            assert!(app.playback.hosted_plan(&workspace.session)?.streams_wav());
+            app.mcp.allow_transport = true;
+            app.mcp.port = 0;
+            app.dispatch(Action::StartMcp, &ctx);
+            let endpoint = app.mcp.server.as_ref().unwrap().local_addr();
+            if save_as {
+                assert!(app.save_to(&ctx, &fixture.path().join("Copy.nota"), false));
+            } else {
+                app.perform(Transition::New, &ctx);
+            }
+            assert!(app.mcp.server.is_none());
+            assert!(!app.mcp.allow_transport);
+            assert!(std::net::TcpStream::connect(endpoint).is_err());
+        }
+        assert!(app.workspace.as_ref().unwrap().assets.streaming());
+        Ok(())
+    }
+
+    #[test]
     fn loopback_mcp_changes_the_displayed_session_and_stops_explicitly()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::{Read, Write};
@@ -1639,7 +1680,7 @@ mod tests {
         let fixture = tempfile::tempdir()?;
         let source = project_at(fixture.path())?;
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None);
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
         assert!(app.mcp.server.is_none());
         app.mcp.toolsets = "not-a-toolset".into();
         app.dispatch(Action::StartMcp, &ctx);
@@ -1693,7 +1734,7 @@ mod tests {
         let fixture = tempfile::tempdir()?;
         let source = project_at(fixture.path())?;
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None);
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
         let call = |app: &mut Desktop, name: &'static str, arguments: serde_json::Value| {
             let endpoint: SocketAddr = app.mcp.server.as_ref().unwrap().local_addr();
             let client = std::thread::spawn(move || {
@@ -1749,7 +1790,8 @@ mod tests {
         let source = project_at(fixture.path())?;
         let target = fixture.path().join("Existing.wav");
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None);
+        let mut app =
+            Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
         std::fs::write(&target, b"existing export")?;
         let workspace = app.workspace.as_ref().unwrap();
         app.export = Some(files::ExportJob::start(
@@ -1790,7 +1832,7 @@ mod tests {
                 "midiClips":[{"startBeat":0,"lengthBeats":4,"notes":[]}]}]}"#,
         )?;
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None);
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
         let workspace = app.workspace.as_mut().unwrap();
         workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
         app.dispatch(Action::ClipClipboard(Copy), &ctx);
@@ -1813,7 +1855,8 @@ mod tests {
         let source = project_at(fixture.path())?;
         let destination = fixture.path().join("Copy.nota");
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), None);
+        let mut app =
+            Desktop::initialize(&ctx, vec![], Some(source.clone()), None, Default::default());
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
         app.dispatch(
             Action::Commands(vec![Command::SetVolume { track, value: 0.25 }]),
@@ -1840,7 +1883,13 @@ mod tests {
         let source = project_at(fixture.path())?;
         let state = fixture.path().join("state");
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source.clone()), Some(state.clone()));
+        let mut app = Desktop::initialize(
+            &ctx,
+            vec![],
+            Some(source.clone()),
+            Some(state.clone()),
+            Default::default(),
+        );
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
         app.dispatch(
             Action::Commands(vec![Command::SetVolume { track, value: 0.25 }]),
@@ -1851,7 +1900,7 @@ mod tests {
         assert!(app.dirty());
         drop(app);
 
-        let mut reopened = Desktop::initialize(&ctx, vec![], None, Some(state));
+        let mut reopened = Desktop::initialize(&ctx, vec![], None, Some(state), Default::default());
         assert!(matches!(reopened.modal.take(), Some(Modal::Recovery)));
         let destination = fixture.path().join("Recovered.nota");
         reopened.dispatch(
@@ -1899,7 +1948,7 @@ mod tests {
         let source = project_at(fixture.path())?;
         let destination = fixture.path().join("Saved at quit.nota");
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None);
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
         app.detached = true;
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
         app.dispatch(
@@ -1968,7 +2017,13 @@ mod tests {
         let source = project_at(fixture.path())?;
         let state = fixture.path().join("state");
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source), Some(state.clone()));
+        let mut app = Desktop::initialize(
+            &ctx,
+            vec![],
+            Some(source),
+            Some(state.clone()),
+            Default::default(),
+        );
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
         app.dispatch(
             Action::Commands(vec![Command::SetVolume { track, value: 0.25 }]),
@@ -1993,7 +2048,7 @@ mod tests {
         let source = project_at(fixture.path())?;
         let ctx = Context::default();
         ctx.enable_accesskit();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None);
+        let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
         let frame = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2047,7 +2102,13 @@ mod tests {
         std::fs::write(corrupt.join("project.json"), b"{broken")?;
 
         let ctx = Context::default();
-        let mut app = Desktop::initialize(&ctx, vec![], Some(original.clone()), None);
+        let mut app = Desktop::initialize(
+            &ctx,
+            vec![],
+            Some(original.clone()),
+            None,
+            Default::default(),
+        );
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
         app.dispatch(
             Action::Commands(vec![Command::SetVolume { track, value: 0.25 }]),

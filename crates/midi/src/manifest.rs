@@ -194,6 +194,8 @@ pub(crate) fn parse(
         sample_rate,
         tracks,
         arrangement: Vec::new(),
+        articulation_chase: Default::default(),
+        has_articulations: false,
         arrangement_tracks: Vec::new(),
         arrangement_notes: vec![None; id as usize + 1],
         duration: 0,

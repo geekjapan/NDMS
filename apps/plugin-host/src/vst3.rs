@@ -3,12 +3,14 @@
 use std::{path::Path, rc::Rc};
 
 use ndms_plugins::{
-    AudioBlock, BLOCK_FRAMES, ParameterEvent, ParameterInfo, ParameterTiming, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState, wire::MAX_EVENTS,
+    AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
+    wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 use plughost_core::{
-    AutomationEvent, BlockContext, Events, HostIdentity, Layout, ParameterChange, ProcessConfig,
-    ProcessMode, SampleFormat, StatePurpose, render::Process,
+    AudioDirection, AutomationEvent, BlockContext, Event, EventData, Events, HostIdentity, Layout,
+    Note, ParameterChange, PluginKind, ProcessConfig, ProcessMode, SampleFormat, StatePurpose,
+    render::Process,
 };
 use plughost_formats::{
     HostedPlugin,
@@ -82,11 +84,27 @@ impl Vst3Unit {
         }
         let mut plugin = Plugin::new(&module, info.id.class_id().as_str(), &host_identity())
             .map_err(native_error)?;
+        let instrument = info.kind == PluginKind::Instrument;
+        if instrument
+            && !plugin
+                .event_ports()
+                .map_err(native_error)?
+                .iter()
+                .any(|port| port.direction == AudioDirection::Input && port.index == 0)
+        {
+            return Err(PluginError::Rejected(
+                "VST3 instrument has no primary event input".into(),
+            ));
+        }
         let config = ProcessConfig::new(
             f64::from(sample_rate),
             BLOCK_FRAMES,
             SampleFormat::F32,
-            Layout::Stereo,
+            if instrument {
+                Layout::None
+            } else {
+                Layout::Stereo
+            },
             Layout::Stereo,
         )
         .with_mode(ProcessMode::Realtime);
@@ -120,6 +138,7 @@ impl Vst3Unit {
                 sample_rate,
                 latency_frames,
                 parameter_timing: ParameterTiming::SampleOffset,
+                instrument,
                 parameters,
             },
             input_events: Events::for_block(),
@@ -147,6 +166,24 @@ impl PluginBackend for Vst3Unit {
         input: &AudioBlock,
         events: &[ParameterEvent],
     ) -> Result<AudioBlock, PluginError> {
+        self.process_with_midi(input, events, &[])
+    }
+
+    fn process_with_midi(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+        midi: &[MidiEvent],
+    ) -> Result<AudioBlock, PluginError> {
+        if (!self.info.instrument && !midi.is_empty())
+            || midi.len() > MAX_MIDI_EVENTS
+            || midi.iter().any(|event| !event.is_valid())
+            || midi
+                .windows(2)
+                .any(|pair| pair[0].frame_offset > pair[1].frame_offset)
+        {
+            return Err(PluginError::InvalidRequest("invalid VST3 MIDI block"));
+        }
         if input.iter().flatten().any(|value| !value.is_finite())
             || events.len() > MAX_EVENTS
             || events
@@ -181,12 +218,38 @@ impl PluginBackend for Vst3Unit {
             planar[0][frame] = left;
             planar[1][frame] = right;
         }
+        self.input_events.clear();
+        for message in midi {
+            let offset = message.frame_offset as usize;
+            let [status, key, velocity] = message.data;
+            let event = match message.note_id {
+                Some(id) => {
+                    let note = Note::new(status & 0x0f, key, f64::from(velocity) / 127.0)
+                        .with_id(id as u32);
+                    let data = if status & 0xf0 == 0x90 && velocity > 0 {
+                        EventData::NoteOn(note)
+                    } else {
+                        EventData::NoteOff(note)
+                    };
+                    Event::new(offset, data)
+                }
+                None => Event::midi(offset, message.data),
+            };
+            self.input_events
+                .push(event)
+                .map_err(|_| PluginError::InvalidRequest("VST3 event input capacity exceeded"))?;
+        }
+        let audio_input: [&[f32]; 2] = [&planar[0], &planar[1]];
         let mut output = [[0.0_f32; BLOCK_FRAMES]; 2];
         let [left, right] = &mut output;
         Process::<f32>::process(
             &mut self.plugin,
             &BlockContext::new(BLOCK_FRAMES),
-            &[&planar[0], &planar[1]],
+            if self.info.instrument {
+                &[]
+            } else {
+                &audio_input
+            },
             &mut [left, right],
             &automation,
             &self.input_events,

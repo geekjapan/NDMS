@@ -924,7 +924,108 @@ impl Twin {
     }
 }
 
+pub(super) fn lfo_preview(
+    state: Option<&[u8]>,
+    [part, side, lfo]: [usize; 3],
+    playback: Option<crate::LfoPlayback>,
+    output: &mut [f32],
+) -> Result<usize, InstrumentError> {
+    use SideParam::*;
+    if part >= 2 || side >= 2 || lfo >= 3 || output.is_empty() {
+        return Ok(0);
+    }
+    let (values, _) = parameters::read_state(state)?;
+    let value = |parameter: SideParam| values[side_index(part, side) + parameter.index()];
+    let shape = steps(value([Lfo1Shape, Lfo2Shape, Lfo3Shape][lfo]), 5.0);
+    let (symmetry, curve) = if lfo == 2 {
+        (
+            value(Lfo3Sym).clamp(0.02, 0.98),
+            ((value(Lfo3Curve) - 0.5) * 4.0).exp2(),
+        )
+    } else {
+        (0.5, 1.0)
+    };
+    let params = LfoParams {
+        hz: 1.0,
+        shape,
+        symmetry,
+        curve,
+        amount: 0.0,
+        fade: 0.0,
+        global: false,
+        retrigger: false,
+    };
+    let mut preview = Lfo::new(hash32(0xa5a5 + (lfo + 3 * part) as u32));
+    if let Some(playback) = playback.filter(|position| position.phase >= 0.0) {
+        preview.restore_endpoints(playback);
+    } else {
+        preview.step(1.0, 1, params);
+    }
+    let count = output.len();
+    for (index, sample) in output.iter_mut().enumerate() {
+        preview.phase = index as f64 / count as f64;
+        *sample = preview.step(1.0, 0, params);
+    }
+    Ok(count)
+}
+
+pub(super) fn mod_fx_preview(
+    state: Option<&[u8]>,
+    part: usize,
+    side: usize,
+    output: &mut [[f32; 3]],
+) -> Result<usize, InstrumentError> {
+    use SideParam::*;
+    if part >= 2 || side >= 2 || output.len() < 2 {
+        return Ok(0);
+    }
+    let (values, _) = parameters::read_state(state)?;
+    let value = |parameter: SideParam| values[side_index(part, side) + parameter.index()];
+    let kind = steps(value(ModFxType), 3.0);
+    let depth = f64::from(value(ModFxDepth));
+    let cycles = 1.0 + 4.0 * f64::from(value(ModFxRate));
+    let voices = if kind == 3 { 3 } else { 1 };
+    let denominator = (output.len() - 1) as f64;
+    for (index, frame) in output.iter_mut().enumerate() {
+        let phase = cycles * index as f64 / denominator;
+        *frame = [0.0; 3];
+        for (voice, sample) in frame[..voices].iter_mut().enumerate() {
+            let modulation = if kind == 1 {
+                let p = phase.fract();
+                if p < 0.25 {
+                    4.0 * p
+                } else if p < 0.75 {
+                    2.0 - 4.0 * p
+                } else {
+                    4.0 * p - 4.0
+                }
+            } else {
+                (std::f64::consts::TAU * (phase + voice as f64 / 3.0)).sin()
+            };
+            *sample = (depth * modulation) as f32;
+        }
+    }
+    Ok(voices)
+}
+
 impl VoiceEngine for Twin {
+    fn supports_lfo_preview(&self) -> bool {
+        true
+    }
+
+    fn lfo_playback(&self, part: usize, lfo: usize) -> Option<crate::LfoPlayback> {
+        let part_state = self.parts.get(part)?;
+        let params = part_state.controls.lfos.get(lfo)?;
+        if params.global {
+            return Some(part_state.global_lfos[lfo].playback());
+        }
+        self.voices[self.slice(part)]
+            .iter()
+            .filter(|voice| voice.active)
+            .max_by_key(|voice| voice.order)
+            .map(|voice| voice.lfos[lfo].playback())
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(self.voices.iter().filter(|voice| voice.active).count())
     }

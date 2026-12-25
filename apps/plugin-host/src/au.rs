@@ -5,6 +5,7 @@ use std::{
     ffi::c_void,
     mem::{MaybeUninit, size_of},
     ptr::{self, NonNull},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use ndms_plugins::{
@@ -15,7 +16,7 @@ use objc2_audio_toolbox::*;
 use objc2_core_audio_types::*;
 use objc2_core_foundation::{
     CFData, CFDictionary, CFNumber, CFPropertyListCreateData, CFPropertyListCreateWithData,
-    CFPropertyListFormat, CFRetained, CFString, CFType,
+    CFPropertyListFormat, CFRetained, CFRunLoop, CFString, CFType, kCFRunLoopDefaultMode,
 };
 
 const GLOBAL: u32 = kAudioUnitScope_Global;
@@ -100,6 +101,109 @@ pub fn scan() -> Result<Vec<PluginDescriptor>, PluginError> {
 
 struct Instance(AudioUnit);
 
+const BEGIN_GESTURE: u32 = 1;
+
+#[repr(C)]
+struct GestureEvent {
+    kind: u32,
+    parameter: AudioUnitParameter,
+}
+
+unsafe extern "C" {
+    fn AUEventListenerCreate(
+        callback: unsafe extern "C" fn(*mut c_void, *mut c_void, *const GestureEvent, u64, f32),
+        user: *mut c_void,
+        run_loop: *const c_void,
+        mode: *const c_void,
+        interval: f32,
+        granularity: f32,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn AUEventListenerAddEventType(
+        listener: *mut c_void,
+        object: *mut c_void,
+        event: *const GestureEvent,
+    ) -> i32;
+}
+
+struct Gestures {
+    listener: *mut c_void,
+    touched: Box<AtomicU32>,
+}
+
+impl Gestures {
+    fn new(unit: AudioUnit, parameters: &[ParameterInfo]) -> Result<Self, PluginError> {
+        let mut gestures = Self {
+            listener: ptr::null_mut(),
+            touched: Box::new(AtomicU32::new(u32::MAX)),
+        };
+        let run_loop =
+            CFRunLoop::current().ok_or(PluginError::Protocol("Audio Unit run loop missing"))?;
+        let mode = unsafe { kCFRunLoopDefaultMode }
+            .ok_or(PluginError::Protocol("Audio Unit run loop mode missing"))?;
+        // SAFETY: The callback storage remains allocated until the listener is disposed.
+        status("AUEventListenerCreate", unsafe {
+            AUEventListenerCreate(
+                observe_gesture,
+                ptr::from_ref(gestures.touched.as_ref()).cast_mut().cast(),
+                ptr::from_ref(&*run_loop).cast(),
+                ptr::from_ref(mode).cast(),
+                0.05,
+                0.05,
+                &mut gestures.listener,
+            )
+        })?;
+        if gestures.listener.is_null() {
+            return Err(PluginError::Protocol("Audio Unit gesture listener missing"));
+        }
+        for parameter in parameters {
+            let event = GestureEvent {
+                kind: BEGIN_GESTURE,
+                parameter: AudioUnitParameter {
+                    mAudioUnit: unit,
+                    mParameterID: parameter.id,
+                    mScope: GLOBAL,
+                    mElement: 0,
+                },
+            };
+            // SAFETY: Core Audio copies the parameter event descriptor into the listener.
+            status("AUEventListenerAddEventType", unsafe {
+                AUEventListenerAddEventType(
+                    gestures.listener,
+                    ptr::from_ref(gestures.touched.as_ref()).cast_mut().cast(),
+                    &event,
+                )
+            })?;
+        }
+        Ok(gestures)
+    }
+}
+
+unsafe extern "C" fn observe_gesture(
+    user: *mut c_void,
+    _object: *mut c_void,
+    event: *const GestureEvent,
+    _time: u64,
+    _value: f32,
+) {
+    // SAFETY: This callback belongs to Gestures and reads only the begin-gesture union member.
+    if let (Some(touched), Some(event)) = (unsafe { user.cast::<AtomicU32>().as_ref() }, unsafe {
+        event.as_ref()
+    }) && event.kind == BEGIN_GESTURE
+    {
+        touched.store(event.parameter.mParameterID, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Gestures {
+    fn drop(&mut self) {
+        if !self.listener.is_null() {
+            // SAFETY: The listener and callback storage are owned by this instance.
+            unsafe { AUListenerDispose(self.listener.cast()) };
+        }
+    }
+}
+
 impl Instance {
     fn set<T>(&self, property: u32, scope: u32, value: &T) -> Result<(), PluginError> {
         status(&format!("AudioUnitSetProperty {property}"), unsafe {
@@ -156,10 +260,15 @@ impl Drop for Instance {
 }
 
 pub struct Unit {
+    gestures: Option<Gestures>,
     instance: Instance,
     context: Box<RenderContext>,
     pub info: PluginInfo,
     position: u64,
+    automatic_sleep: bool,
+    editor_visible: bool,
+    quiet_frames: u64,
+    sleep_frames: u64,
 }
 
 impl Unit {
@@ -267,11 +376,24 @@ impl Unit {
             })
         })
         .collect::<Result<Vec<_>, PluginError>>()?;
+        let gestures = Gestures::new(instance.0, &parameters).ok();
+        let tail = unsafe { instance.get::<f64>(kAudioUnitProperty_TailTime, 0) }.unwrap_or(0.0);
+        let sleep_frames = if !tail.is_finite() || tail >= 1e6 {
+            u64::MAX
+        } else {
+            (tail.clamp(0.25, 10.0) * f64::from(sample_rate)).round() as u64
+        };
         Ok(Self {
+            gestures,
             instance,
             context,
             position: 0,
+            automatic_sleep: true,
+            editor_visible: false,
+            quiet_frames: 0,
+            sleep_frames,
             info: PluginInfo {
+                instrument: false,
                 descriptor,
                 sample_rate,
                 latency_frames: latency_frames as u32,
@@ -282,7 +404,44 @@ impl Unit {
     }
 
     pub fn close(mut self) -> Result<(), PluginError> {
+        self.gestures = None;
         self.instance.close()
+    }
+
+    fn display_parameter(&self, id: u32) -> Result<String, PluginError> {
+        let value = self.parameter(id)?;
+        let mut argument = AudioUnitParameterStringFromValue {
+            inParamID: id,
+            inValue: NonNull::from(&value),
+            outString: ptr::null(),
+        };
+        let mut size = size_of::<AudioUnitParameterStringFromValue>() as u32;
+        // SAFETY: This property receives the matching in/out struct and copies the string on success.
+        let result = unsafe {
+            AudioUnitGetProperty(
+                self.instance.0,
+                kAudioUnitProperty_ParameterStringFromValue,
+                GLOBAL,
+                0,
+                NonNull::from(&mut argument).cast(),
+                NonNull::from(&mut size),
+            )
+        };
+        if result == 0
+            && let Some(text) = NonNull::new(argument.outString.cast_mut())
+        {
+            return Ok(unsafe { CFRetained::<CFString>::from_raw(text) }.to_string());
+        }
+        let unit = if id == kLowPassParam_CutoffFrequency {
+            " Hz"
+        } else if id == kLowPassParam_Resonance {
+            " dB"
+        } else {
+            return Err(PluginError::InvalidRequest(
+                "unknown stock Audio Unit parameter",
+            ));
+        };
+        Ok(format!("{value}{unit}"))
     }
 
     pub fn native_handle(&self) -> AudioUnit {
@@ -573,21 +732,60 @@ impl crate::backend::PluginBackend for Unit {
         input: &AudioBlock,
         events: &[ParameterEvent],
     ) -> Result<AudioBlock, PluginError> {
-        Unit::process(self, input, events)
+        let quiet = !self.editor_visible
+            && events.is_empty()
+            && input.iter().flatten().all(|sample| *sample == 0.0);
+        if self.automatic_sleep && quiet && self.quiet_frames >= self.sleep_frames {
+            self.position = self.position.saturating_add(BLOCK_FRAMES as u64);
+            return Ok([[0.; 2]; BLOCK_FRAMES]);
+        }
+        let output = Unit::process(self, input, events)?;
+        self.quiet_frames = if quiet && output.iter().flatten().all(|sample| sample.abs() < 1e-8) {
+            self.quiet_frames.saturating_add(BLOCK_FRAMES as u64)
+        } else {
+            0
+        };
+        Ok(output)
     }
     fn parameter(&mut self, id: u32) -> Result<f32, PluginError> {
         Unit::parameter(self, id)
     }
     fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError> {
-        Unit::set_parameter(self, id, value)
+        Unit::set_parameter(self, id, value)?;
+        self.quiet_frames = 0;
+        Ok(())
+    }
+    fn parameter_text(&self, id: u32) -> Result<String, PluginError> {
+        self.display_parameter(id)
+    }
+    fn take_last_touched(&self) -> Option<u32> {
+        let id = self
+            .gestures
+            .as_ref()?
+            .touched
+            .swap(u32::MAX, Ordering::Relaxed);
+        (id != u32::MAX).then_some(id)
+    }
+    fn set_automatic_sleep(&mut self, automatic: bool) -> Result<(), PluginError> {
+        self.automatic_sleep = automatic;
+        self.quiet_frames = 0;
+        Ok(())
+    }
+    fn set_editor_visible(&mut self, visible: bool) {
+        self.editor_visible = visible;
+        if visible {
+            self.quiet_frames = 0;
+        }
     }
     fn state(&mut self) -> Result<PluginState, PluginError> {
         Unit::state(self)
     }
     fn restore(&mut self, state: &PluginState) -> Result<(), PluginError> {
+        self.quiet_frames = 0;
         Unit::restore(self, state)
     }
     fn reset(&mut self) -> Result<(), PluginError> {
+        self.quiet_frames = 0;
         Unit::reset(self)
     }
     fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {
@@ -601,5 +799,66 @@ impl crate::backend::PluginBackend for Unit {
     }
     fn notify_editor(&self, id: Option<u32>) -> Result<(), PluginError> {
         Unit::notify_editor(self, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::PluginBackend;
+
+    #[test]
+    fn editor_gesture_is_consumed_once() {
+        let mut unit = Unit::open(PluginId::AppleLowPass, 48_000).unwrap();
+        assert_eq!(unit.take_last_touched(), None);
+        PluginBackend::set_parameter(&mut unit, kLowPassParam_CutoffFrequency, 800.).unwrap();
+        assert_eq!(unit.take_last_touched(), None);
+        let event = GestureEvent {
+            kind: BEGIN_GESTURE,
+            parameter: AudioUnitParameter {
+                mAudioUnit: unit.native_handle(),
+                mParameterID: kLowPassParam_Resonance,
+                mScope: GLOBAL,
+                mElement: 0,
+            },
+        };
+        let listener = unit
+            .gestures
+            .as_ref()
+            .expect("registered Core Audio listener");
+        // SAFETY: The parameter and listener callback data are live for this synthetic gesture.
+        unsafe {
+            observe_gesture(
+                ptr::from_ref(listener.touched.as_ref()).cast_mut().cast(),
+                ptr::null_mut(),
+                &event,
+                0,
+                0.,
+            )
+        };
+        assert_eq!(unit.take_last_touched(), Some(kLowPassParam_Resonance));
+        assert_eq!(unit.take_last_touched(), None);
+    }
+
+    #[test]
+    fn sleep_policy_skips_only_after_silence_and_wakes_on_input() {
+        let mut unit = Unit::open(PluginId::AppleLowPass, 48_000).unwrap();
+        assert!(unit.sleep_frames <= 480_000);
+        let silent = [[0.; 2]; BLOCK_FRAMES];
+        for _ in 0..=unit.sleep_frames.div_ceil(BLOCK_FRAMES as u64) {
+            PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+        }
+        let asleep = unit.quiet_frames;
+        PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+        assert_eq!(unit.quiet_frames, asleep);
+        let mut input = silent;
+        input[0] = [0.5, 0.5];
+        let output = PluginBackend::process(&mut unit, &input, &[]).unwrap();
+        assert!(output.iter().flatten().any(|&sample| sample != 0.0));
+        assert_eq!(unit.quiet_frames, 0);
+        unit.set_automatic_sleep(false).unwrap();
+        unit.quiet_frames = unit.sleep_frames;
+        PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+        assert_ne!(unit.quiet_frames, unit.sleep_frames);
     }
 }

@@ -3,15 +3,21 @@
 use std::collections::{HashMap, TryReserveError, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
+mod automation;
+mod midi;
+
 use ndms_media::Audio;
+use ndms_midi::MidiEvent;
 use ndms_mixer::{EffectId, Frame, NodeId};
 use ndms_plugins::{
-    AudioBlock, BLOCK_FRAMES, PluginControl, PluginEffect, PluginError, PluginHost, PluginId,
+    AudioBlock, BLOCK_FRAMES, ParameterEvent, PluginControl, PluginEffect, PluginError, PluginHost,
+    PluginId, PluginInfo, wire::MAX_EVENTS,
 };
 use ndms_project::ProjectDocument;
+use ndms_transport::TempoMap;
 use thiserror::Error;
 
-use crate::{RenderError, Renderer, custom::CustomPrograms};
+use crate::{RenderError, Renderer, StreamingPolicy, custom::CustomPrograms};
 
 const MAX_HOSTED_LATENCY: usize = 1_048_576;
 
@@ -92,8 +98,45 @@ impl PreparedHostedInsert {
         endpoint: PluginEffect,
         control: Arc<Mutex<PluginControl>>,
     ) -> Result<Self, HostedInsertError> {
+        Self::bind(
+            EffectId {
+                node,
+                slot: Some(slot),
+            },
+            endpoint,
+            control,
+        )
+    }
+
+    /// Bind a MIDI-producing track to an already approved instrument worker.
+    pub fn new_instrument(
+        track: usize,
+        endpoint: PluginEffect,
+        control: Arc<Mutex<PluginControl>>,
+    ) -> Result<Self, HostedInsertError> {
+        Self::bind(
+            EffectId {
+                node: NodeId::Track(track),
+                slot: None,
+            },
+            endpoint,
+            control,
+        )
+    }
+
+    fn bind(
+        insert: EffectId,
+        endpoint: PluginEffect,
+        control: Arc<Mutex<PluginControl>>,
+    ) -> Result<Self, HostedInsertError> {
         if !endpoint.is_ready() {
             return Err(HostedInsertError::NotReady);
+        }
+        if endpoint
+            .info()
+            .is_none_or(|info| info.instrument != insert.slot.is_none())
+        {
+            return Err(HostedInsertError::InvalidBinding(insert));
         }
         let guard = control
             .try_lock()
@@ -103,10 +146,7 @@ impl PreparedHostedInsert {
         }
         drop(guard);
         let binding = Binding {
-            insert: EffectId {
-                node,
-                slot: Some(slot),
-            },
+            insert,
             plugin: endpoint.plugin_id(),
             rate: endpoint.sample_rate(),
             latency: endpoint.latency_frames() as usize,
@@ -127,12 +167,33 @@ pub struct PreparedOfflineHostedInsert {
 
 impl PreparedOfflineHostedInsert {
     pub fn new(node: HostedNode, slot: usize, host: PluginHost) -> Result<Self, HostedInsertError> {
-        let info = host.info();
-        let binding = Binding {
-            insert: EffectId {
+        Self::bind(
+            EffectId {
                 node,
                 slot: Some(slot),
             },
+            host,
+        )
+    }
+
+    /// Bind a MIDI-producing track to a separate approved synchronous host.
+    pub fn new_instrument(track: usize, host: PluginHost) -> Result<Self, HostedInsertError> {
+        Self::bind(
+            EffectId {
+                node: NodeId::Track(track),
+                slot: None,
+            },
+            host,
+        )
+    }
+
+    fn bind(insert: EffectId, host: PluginHost) -> Result<Self, HostedInsertError> {
+        let info = host.info();
+        if info.instrument != insert.slot.is_none() {
+            return Err(HostedInsertError::InvalidBinding(insert));
+        }
+        let binding = Binding {
+            insert,
             plugin: info.descriptor.id,
             rate: info.sample_rate,
             latency: (info.latency_frames as usize)
@@ -165,9 +226,25 @@ impl HostedOfflineRenderer {
         inserts: Vec<PreparedOfflineHostedInsert>,
         custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
+        Self::prepare_with_sources(document, rate, inserts, custom, StreamingPolicy::Memory)
+    }
+
+    pub fn prepare_with_sources(
+        document: &ProjectDocument,
+        rate: u32,
+        inserts: Vec<PreparedOfflineHostedInsert>,
+        custom: &CustomPrograms,
+        policy: StreamingPolicy,
+    ) -> Result<Self, RenderError> {
         let hosted = HostedInserts::bind_offline(document, rate, inserts)?;
         Ok(Self {
-            renderer: Renderer::prepare_hosted(document, rate, hosted, &custom.for_offline())?,
+            renderer: Renderer::prepare_hosted(
+                document,
+                rate,
+                hosted,
+                &custom.for_offline(),
+                policy,
+            )?,
             failed: false,
         })
     }
@@ -192,9 +269,9 @@ impl HostedOfflineRenderer {
 
     pub fn process(&mut self, output: &mut [Frame]) -> Result<(), RenderError> {
         self.check_host()?;
-        self.renderer.process(output);
+        let result = self.renderer.process_offline(output);
         self.check_host()?;
-        self.renderer.check_fault()
+        result
     }
 
     pub fn process_track_tap(
@@ -204,7 +281,7 @@ impl HostedOfflineRenderer {
         tap: &mut [Frame],
     ) -> Result<(), RenderError> {
         self.check_host()?;
-        let result = self.renderer.process_track_tap(output, track, tap);
+        let result = self.renderer.process_offline_track_tap(output, track, tap);
         self.check_host()?;
         result
     }
@@ -251,8 +328,9 @@ impl HostedInserts {
         document: &ProjectDocument,
         rate: u32,
         inserts: Vec<PreparedHostedInsert>,
-    ) -> Result<Self, HostedInsertError> {
+    ) -> Result<Self, RenderError> {
         let mut bindings = Self::default();
+        let tempo = Arc::new(TempoMap::from_manifest(document.manifest())?);
         for PreparedHostedInsert {
             binding,
             endpoint,
@@ -260,11 +338,12 @@ impl HostedInserts {
         } in inserts
         {
             if !endpoint.is_ready() {
-                return Err(HostedInsertError::NotReady);
+                return Err(HostedInsertError::NotReady.into());
             }
             bindings.insert(
                 document,
                 rate,
+                &tempo,
                 binding,
                 Host::Realtime(Box::new(RealtimeHost {
                     endpoint,
@@ -279,12 +358,14 @@ impl HostedInserts {
         document: &ProjectDocument,
         rate: u32,
         inserts: Vec<PreparedOfflineHostedInsert>,
-    ) -> Result<Self, HostedInsertError> {
+    ) -> Result<Self, RenderError> {
         let mut bindings = Self::default();
+        let tempo = Arc::new(TempoMap::from_manifest(document.manifest())?);
         for PreparedOfflineHostedInsert { binding, host } in inserts {
             bindings.insert(
                 document,
                 rate,
+                &tempo,
                 binding,
                 Host::Offline(Box::new(OfflineHost {
                     host,
@@ -301,6 +382,7 @@ impl HostedInserts {
         &mut self,
         document: &ProjectDocument,
         rate: u32,
+        tempo: &Arc<TempoMap>,
         binding: Binding,
         mut host: Host,
     ) -> Result<(), HostedInsertError> {
@@ -317,33 +399,32 @@ impl HostedInserts {
             NodeId::Track(track) => &manifest["tracks"][track],
             NodeId::Master => &manifest["master"],
         };
-        let index = insert.slot.expect("prepared device slot");
-        let device = &owner["devices"][index];
+        let (device, kind) = if let Some(slot) = insert.slot {
+            (&owner["devices"][slot], "builtinKind")
+        } else {
+            if owner["type"].as_i64() != Some(1) {
+                return Err(HostedInsertError::InvalidBinding(insert));
+            }
+            (&owner["instrument"], "kind")
+        };
         if !device.is_object()
             || device["bypassed"].as_bool() == Some(true)
-            || device["builtinKind"].as_i64().is_none_or(|kind| kind >= 0)
+            || device[kind].as_i64() != Some(-1)
         {
             return Err(HostedInsertError::InvalidBinding(insert));
         }
         if device["pluginId"].as_str().and_then(|id| id.parse().ok()) != Some(binding.plugin) {
             return Err(HostedInsertError::PluginMismatch(insert));
         }
-        let automated = owner["automation"].as_array().is_some_and(|lanes| {
-            lanes.iter().any(|lane| {
-                matches!(lane["target"].as_i64(), Some(2 | 3))
-                    && lane["deviceIndex"].as_u64() == Some(index as u64)
-                    && lane["points"]
-                        .as_array()
-                        .is_some_and(|points| !points.is_empty())
-            })
-        });
-        if automated
-            || device["sidechainSource"]
-                .as_i64()
-                .is_some_and(|track| track >= 0)
+        if device["sidechainSource"]
+            .as_i64()
+            .is_some_and(|track| track >= 0)
         {
             return Err(HostedInsertError::UnsupportedRouting(insert));
         }
+        let info = host.info().ok_or(HostedInsertError::NotReady)?;
+        let automation = automation::AutomationLanes::bind(owner, insert.slot, info, tempo)
+            .ok_or(HostedInsertError::UnsupportedRouting(insert))?;
         let Entry::Vacant(entry) = self.0.entry(insert) else {
             return Err(HostedInsertError::Duplicate(insert));
         };
@@ -356,12 +437,43 @@ impl HostedInserts {
                 Err(error) => return Err(error.into()),
             }
         }
-        entry.insert(HostedProcessor::new(host, binding.latency)?);
+        entry.insert(HostedProcessor::new(
+            host,
+            binding.latency,
+            tempo.clone(),
+            automation,
+        )?);
         Ok(())
     }
 
     pub(crate) fn take(&mut self, insert: EffectId) -> Option<HostedProcessor> {
         self.0.remove(&insert)
+    }
+
+    /// Strip only instrument automation already owned and validated by a hosted processor.
+    pub(crate) fn mixer_document(
+        &self,
+        document: &ProjectDocument,
+    ) -> Result<Option<ProjectDocument>, RenderError> {
+        let mut projection = None;
+        for insert in self.0.keys().filter(|insert| insert.slot.is_none()) {
+            let NodeId::Track(track) = insert.node else {
+                continue;
+            };
+            if document.manifest()["tracks"][track]["automation"]
+                .as_array()
+                .is_some_and(|lanes| lanes.iter().any(automation::instrument_lane))
+            {
+                let manifest = projection.get_or_insert_with(|| document.manifest().clone());
+                if let Some(lanes) = manifest["tracks"][track]["automation"].as_array_mut() {
+                    lanes.retain(|lane| !automation::instrument_lane(lane));
+                }
+            }
+        }
+        projection
+            .map(|manifest| document.with_manifest(manifest))
+            .transpose()
+            .map_err(|error| RenderError::InvalidSetting(error.to_string()))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -394,22 +506,51 @@ enum Host {
     Offline(Box<OfflineHost>),
 }
 
+impl Host {
+    fn info(&self) -> Option<&PluginInfo> {
+        match self {
+            Self::Realtime(host) => host.endpoint.info(),
+            Self::Offline(host) => Some(host.host.info()),
+        }
+    }
+}
+
 pub(crate) struct HostedProcessor {
     host: Host,
     input: AudioBlock,
     wet: Option<AudioBlock>,
     tile_offset: usize,
     dry: DryDelay,
+    tempo: Arc<TempoMap>,
+    automation: automation::AutomationLanes,
+    parameters: [ParameterEvent; MAX_EVENTS],
+    parameter_count: usize,
+    midi: Option<Box<midi::MidiBlock>>,
+    invalid_tile: bool,
+    dropped_events: bool,
 }
 
 impl HostedProcessor {
-    fn new(host: Host, latency: usize) -> Result<Self, HostedInsertError> {
+    fn new(
+        host: Host,
+        latency: usize,
+        tempo: Arc<TempoMap>,
+        automation: automation::AutomationLanes,
+    ) -> Result<Self, HostedInsertError> {
+        let instrument = host.info().is_some_and(|info| info.instrument);
         Ok(Self {
             host,
             input: [[0.0; 2]; BLOCK_FRAMES],
             wet: None,
             tile_offset: 0,
             dry: DryDelay::new(latency)?,
+            tempo,
+            automation,
+            parameters: [ParameterEvent::default(); MAX_EVENTS],
+            parameter_count: 0,
+            midi: instrument.then(|| Box::new(midi::MidiBlock::new())),
+            invalid_tile: false,
+            dropped_events: false,
         })
     }
 
@@ -425,6 +566,12 @@ impl HostedProcessor {
         self.wet = None;
         self.tile_offset = 0;
         self.dry.reset();
+        self.parameter_count = 0;
+        self.invalid_tile = false;
+        self.dropped_events = false;
+        if let Some(midi) = &mut self.midi {
+            midi.reset();
+        }
         match &mut self.host {
             Host::Realtime(host) => host.endpoint.reset_audio(),
             Host::Offline(host) => {
@@ -438,43 +585,103 @@ impl HostedProcessor {
         }
     }
 
-    pub(crate) fn process(&mut self, frames: &mut [Frame]) {
-        for frame in frames {
+    pub(crate) fn process(&mut self, frames: &mut [Frame], start: u64, mut events: &[MidiEvent]) {
+        for (index, frame) in frames.iter_mut().enumerate() {
             if self.tile_offset == 0 {
                 self.wet = match &mut self.host {
                     Host::Realtime(host) => host.endpoint.take_previous_wet(),
                     Host::Offline(host) => host.output.take(),
                 };
             }
-
-            let input = frame.map(|value| if value.is_finite() { value } else { 0.0 });
             let offset = self.tile_offset;
+            let absolute = start.saturating_add(index as u64);
+            if !self.invalid_tile {
+                self.invalid_tile = !self.automation.append(
+                    &self.tempo,
+                    absolute,
+                    offset,
+                    &mut self.parameters,
+                    &mut self.parameter_count,
+                );
+            }
+            if let Some(midi) = &mut self.midi {
+                while let [event, rest @ ..] = events {
+                    if event.frame_offset as usize > index {
+                        break;
+                    }
+                    self.invalid_tile |= event.frame_offset as usize != index
+                        || (!self.invalid_tile && !midi.push(event, offset));
+                    events = rest;
+                }
+            }
+
+            let input = if self.midi.is_some() {
+                [0.0; 2]
+            } else {
+                frame.map(|value| if value.is_finite() { value } else { 0.0 })
+            };
             self.input[offset] = input;
             let dry = self.dry.tick(input);
             *frame = self.wet.as_ref().map_or(dry, |wet| wet[offset]);
             self.tile_offset += 1;
-
             if self.tile_offset == BLOCK_FRAMES {
-                self.tile_offset = 0;
-                match &mut self.host {
-                    Host::Realtime(host) => host.endpoint.submit_block(&self.input),
-                    Host::Offline(host) if !host.failed => {
-                        match host.host.process(&self.input, &[]) {
-                            Ok(wet) => host.output = Some(wet),
-                            Err(error) => host.fail(error),
-                        }
-                    }
-                    Host::Offline(_) => {}
-                }
+                self.render_tile();
             }
         }
+    }
+
+    fn render_tile(&mut self) {
+        self.tile_offset = 0;
+        let parameters = &self.parameters[..self.parameter_count];
+        let midi = self
+            .midi
+            .as_deref()
+            .map_or(&[][..], midi::MidiBlock::messages);
+        match &mut self.host {
+            Host::Realtime(host) => {
+                if self.invalid_tile {
+                    host.endpoint.reset_audio();
+                    self.dropped_events = true;
+                } else if !host
+                    .endpoint
+                    .submit_block_with_events(&self.input, parameters, midi)
+                    && self.midi.is_some()
+                {
+                    host.endpoint.reset_audio();
+                    self.invalid_tile = true;
+                    self.dropped_events = true;
+                }
+            }
+            Host::Offline(host) if !host.failed => {
+                if self.invalid_tile {
+                    host.fail(PluginError::InvalidRequest(
+                        "hosted events exceed a render tile's bounds",
+                    ));
+                } else {
+                    match host.host.process_with_midi(&self.input, parameters, midi) {
+                        Ok(wet) => host.output = Some(wet),
+                        Err(error) => host.fail(error),
+                    }
+                }
+            }
+            Host::Offline(_) => {}
+        }
+        if let Some(midi) = &mut self.midi {
+            if self.invalid_tile {
+                midi.reset();
+            } else {
+                midi.finish();
+            }
+        }
+        self.parameter_count = 0;
+        self.invalid_tile = false;
     }
 
     pub(crate) fn telemetry(&self) -> HostedTelemetry {
         match &self.host {
             Host::Realtime(host) => HostedTelemetry {
                 inserts: 1,
-                unavailable: u64::from(!host.endpoint.is_ready()),
+                unavailable: u64::from(self.dropped_events || !host.endpoint.is_ready()),
                 underruns: host.endpoint.underruns(),
                 late_blocks: host.endpoint.late_blocks(),
                 minimum_pipeline_frames: u64::from(host.endpoint.pipeline_latency_frames()),

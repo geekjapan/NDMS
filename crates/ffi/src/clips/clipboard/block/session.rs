@@ -181,3 +181,125 @@ pub extern "C" fn nota_clips_block_paste_to_session(
         to_session(engine, block, track, start_scene).unwrap_or(-1)
     })
 }
+
+fn slots_block(engine: &Engine, tracks: &[i32], scenes: &[i32]) -> Block {
+    let mut by_track = std::collections::BTreeMap::<i32, BTreeSet<i32>>::new();
+    for (&track, &scene) in tracks.iter().zip(scenes) {
+        if (0..MAX_SCENES).contains(&scene) {
+            by_track.entry(track).or_default().insert(scene);
+        }
+    }
+    let manifest = engine.document().manifest();
+    let bpm = engine.bpm();
+    let mut entries = Vec::new();
+    let mut length: f64 = 0.;
+    for (id, scenes) in by_track {
+        let Some(track) = engine.track_index(id) else {
+            continue;
+        };
+        let row = &manifest["tracks"][track];
+        let Ok(kind) = kind(row) else { continue };
+        let mut start = 0.;
+        for scene in scenes {
+            let Some(slot) = crate::session::slot(engine, id, scene) else {
+                continue;
+            };
+            let Some((mut clip, sample, span)) = slot_clip(engine, kind, slot) else {
+                continue;
+            };
+            clip["startBeat"] = json!(start);
+            clip["active"] = json!(true);
+            if let Some(name) = slot.get("name") {
+                clip["name"] = name.clone();
+            }
+            entries.push(ClipEntry {
+                track: id,
+                kind,
+                clip,
+                automation: Vec::new(),
+                sample,
+                bpm,
+            });
+            start += span;
+        }
+        length = length.max(start);
+    }
+    Block {
+        entries,
+        start: 0.,
+        length,
+        range_anchor: None,
+    }
+}
+
+fn slot_clip(engine: &Engine, kind: &str, slot: &Value) -> Option<(Value, Option<PathBuf>, f64)> {
+    if kind == MIDI {
+        slot["notes"].as_array()?;
+        let length = field(slot, "lengthBeats", 4.);
+        let length = if length > 0. { length } else { 4. };
+        let mut clip = json!({"lengthBeats":length});
+        for field in [
+            "notes",
+            "controllers",
+            "velocityEnvelope",
+            "volumeEnvelope",
+            "panEnvelope",
+        ] {
+            if let Some(value) = slot.get(field) {
+                clip[field] = value.clone();
+            }
+        }
+        return Some((clip, None, length));
+    }
+
+    let mut clip = slot["audio"].clone();
+    let row = clip.as_object_mut()?;
+    row.remove("loop");
+    row.remove("loopTiming");
+    let sample = source_sample(engine, &clip)?;
+    let warp_beats = field(&clip, "warpBeats", 0.);
+    let length = if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 && warp_beats > 0. {
+        let start = field(&clip, "warpPlayStart", 0.);
+        let end = field(&clip, "warpPlayEnd", 0.);
+        let end = if end > 0. {
+            end.min(warp_beats)
+        } else {
+            warp_beats
+        };
+        end - start
+    } else {
+        let (_, frames) = super::super::super::media::region(&clip, sample)?;
+        frames
+            / (f64::from(sample.sample_rate()) * (field(&clip, "pitchSemitones", 0.) / 12.).exp2())
+            * engine.bpm()
+            / 60.
+    };
+    (length.is_finite() && length > 0.).then(|| (clip, Some(sample.path.clone()), length))
+}
+
+/// # Safety
+/// When count is positive, both arrays must address count readable, aligned i32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_session_slots_to_arrangement(
+    engine: *mut NotaEngine,
+    tracks: *const i32,
+    scenes: *const i32,
+    count: i32,
+    at_beat: f64,
+    destination: i32,
+) -> i32 {
+    access(engine, 0, 0, |engine| {
+        engine.clip_clipboard.last.clear();
+        let result = (|| {
+            let tracks = unsafe { input(tracks, count) }?;
+            let scenes = unsafe { input(scenes, count) }?;
+            let block = slots_block(engine, &tracks, &scenes);
+            let landings = destinations(engine, block, destination);
+            place_block(engine, landings, at_beat, false)
+        })();
+        if let Ok(placed) = result {
+            engine.clip_clipboard.last = placed;
+        }
+        i32::try_from(engine.clip_clipboard.last.len()).unwrap_or(0)
+    })
+}

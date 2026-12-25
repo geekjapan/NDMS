@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Scheduling behavior derived from Nota ea4778c2.
 
+mod articulation;
 mod clip;
 mod manifest;
 mod player;
@@ -10,7 +11,8 @@ use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
 pub use player::{
-    MidiPlayer, SessionAudioSegment, SessionAudioSource, SessionClock, SessionMeter, SlotChange,
+    MidiPlayer, SceneClockChange, SessionAudioSegment, SessionAudioSource, SessionClock,
+    SessionMeter, SlotChange,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,26 +118,30 @@ struct Scheduled {
     frame: u64,
     event: MidiEvent,
     order: usize,
+    articulation: articulation::Event,
 }
 
 impl Scheduled {
     fn key(self) -> (u64, u8, usize) {
-        let priority = match self.event.kind {
-            MidiEventKind::AllNotesOff => 0,
-            MidiEventKind::NoteOff { .. } => 1,
-            MidiEventKind::ControlChange {
-                controller: 64..=69,
-                value: 0,
-            } => 2,
-            MidiEventKind::Articulation { .. } => 3,
-            MidiEventKind::ControlChange { .. }
-            | MidiEventKind::ProgramChange { .. }
-            | MidiEventKind::PitchBend { .. }
-            | MidiEventKind::ChannelPressure { .. }
-            | MidiEventKind::PolyPressure { .. } => 4,
-            MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => 5,
-            MidiEventKind::NoteOn { .. } => 6,
-            MidiEventKind::Expression { .. } => 7,
+        let priority = match (self.articulation, self.event.kind) {
+            (articulation::Event::Trigger { .. } | articulation::Event::Action { .. }, _) => 3,
+            (_, event) => match event {
+                MidiEventKind::AllNotesOff => 0,
+                MidiEventKind::NoteOff { .. } => 1,
+                MidiEventKind::ControlChange {
+                    controller: 64..=69,
+                    value: 0,
+                } => 2,
+                MidiEventKind::Articulation { .. } => 3,
+                MidiEventKind::ControlChange { .. }
+                | MidiEventKind::ProgramChange { .. }
+                | MidiEventKind::PitchBend { .. }
+                | MidiEventKind::ChannelPressure { .. }
+                | MidiEventKind::PolyPressure { .. } => 4,
+                MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => 5,
+                MidiEventKind::NoteOn { .. } => 6,
+                MidiEventKind::Expression { .. } => 7,
+            },
         };
         (self.frame, priority, self.order)
     }
@@ -243,6 +249,8 @@ pub struct MidiTimeline {
     sample_rate: u32,
     tracks: Vec<Track>,
     arrangement: Vec<Scheduled>,
+    articulation_chase: articulation::ChaseIndex,
+    has_articulations: bool,
     arrangement_tracks: Vec<Vec<usize>>,
     arrangement_notes: Vec<Option<NoteIndex>>,
     duration: u64,
@@ -291,6 +299,15 @@ impl MidiTimeline {
             }
         }
         arrangement.sort_unstable_by_key(|event| event.key());
+        timeline.has_articulations = timeline.contains_articulations();
+        if timeline.has_articulations {
+            timeline.articulation_chase.collect_momentary(&arrangement);
+            let mut articulations = articulation::State::new(timeline.tracks.len(), MAX_EVENTS);
+            articulations.filter(&mut arrangement, 0..u64::MAX)?;
+            timeline
+                .articulation_chase
+                .prepare(&arrangement, timeline.tracks.len());
+        }
         timeline
             .arrangement_tracks
             .resize_with(timeline.tracks.len(), Vec::new);
@@ -306,6 +323,20 @@ impl MidiTimeline {
 
     pub fn duration_frames(&self) -> u64 {
         self.duration
+    }
+
+    fn contains_articulations(&self) -> bool {
+        self.tracks.iter().any(|track| {
+            track
+                .arrangements
+                .iter()
+                .chain(track.slots.iter().filter_map(Slot::midi))
+                .any(|clip| clip.notes.iter().any(|note| note.articulation.is_some()))
+        })
+    }
+
+    pub fn has_articulation_switches(&self) -> bool {
+        self.articulation_chase.has_keys()
     }
 
     pub fn arrangement_events(
@@ -406,5 +437,7 @@ impl MidiTimeline {
     }
 }
 
+#[cfg(test)]
+mod articulation_tests;
 #[cfg(test)]
 mod tests;

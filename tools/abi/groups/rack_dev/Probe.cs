@@ -352,6 +352,17 @@ Require(liveAudio.ReadChainDeviceScope(0, pan, panScope, 32) == 32 &&
         (0.5f + 0.5f * (panScope[4] - panScope[3]))) < 1e-6f,
     "observe actual panning");
 
+float phaseBefore = panScope[6];
+liveAudio.SendChainDeviceAction(0, pan, 99, 0, 0f);
+engine.RenderOffline(compressorBlock);
+Require(liveAudio.ReadChainDeviceScope(0, pan, panScope, 32) == 32 &&
+    panScope[6] >= phaseBefore, "ignore an unsupported action");
+liveAudio.SendChainDeviceAction(0, pan, 0, 0, 0f);
+engine.RenderOffline(compressorBlock);
+Require(liveAudio.ReadChainDeviceScope(0, pan, panScope, 32) == 32 &&
+    panScope[6] < phaseBefore, "restart the Auto Pan LFO");
+Call("chain_device_action");
+
 var grainScope = new float[17];
 int floats = liveRack.ReadChainInstrumentScope(3, grainScope);
 var firstGrain = new float[5];
@@ -409,3 +420,114 @@ foreach (var name in new [] {
     "nota_midirack_chain_device_command",
 })
     Console.WriteLine("call " + name);
+
+using var audition = new Engine();
+var auditionTrack = audition.Tracks.AddInstrument(InstrumentKind.InstrumentRack);
+var auditionRack = auditionTrack.Rack;
+Require(auditionRack.AddSamplerChain(readbackPath, 60, false) == 0, "prepare editor Sampler audition");
+audition.SetOfflineRender(true, 48000);
+var auditionBlock = new float[128];
+auditionRack.SendChainInstrumentAction(0, 1, 128, 0f);
+audition.RenderOffline(auditionBlock);
+Require(auditionRack.GetChainSamplerPlayPosition(0) == -1f, "ignore an invalid audition pitch");
+auditionRack.SendChainInstrumentAction(0, 1, 60, 0f);
+audition.RenderOffline(auditionBlock);
+Require(auditionRack.GetChainSamplerPlayPosition(0) > 0f && auditionBlock.Any(sample => sample != 0f),
+    "audition the Sampler without an incoming MIDI note");
+for (int i = 0; i < 72; i++)
+    audition.RenderOffline(auditionBlock);
+Require(auditionRack.GetChainSamplerPlayPosition(0) == -1f, "let the audition finish");
+var auditionEffectRack = auditionTrack.Devices.EffectRackAt(-1);
+auditionEffectRack.SendChainInstrumentAction(0, 1, 62, 0f);
+audition.RenderOffline(auditionBlock);
+Require(auditionEffectRack.GetChainSamplerPlayPosition(0) > 0f, "audition the addressed rack instrument");
+Console.WriteLine("call nota_rack_chain_instrument_action");
+Call("chain_instrument_action");
+
+using (var grainEngine = new Engine())
+{
+    string file = Path.Combine(args[0], "grain-managed.wav");
+    const int frames = 16384;
+    using (var wave = new BinaryWriter(File.Create(file)))
+    {
+        wave.Write("RIFF"u8);
+        wave.Write(36 + frames * 2);
+        wave.Write("WAVEfmt "u8);
+        wave.Write(16);
+        wave.Write((ushort)1);
+        wave.Write((ushort)1);
+        wave.Write(48000);
+        wave.Write(96000);
+        wave.Write((ushort)2);
+        wave.Write((ushort)16);
+        wave.Write("data"u8);
+        wave.Write(frames * 2);
+        for (int i = 0; i < frames; i++)
+            wave.Write((short)8192);
+    }
+
+    var nestedTrack = grainEngine.Tracks.AddInstrument(InstrumentKind.InstrumentRack);
+    Require(nestedTrack.Rack.AddChain(4) == 0, "create nested Drum Rack");
+    var nestedRack = nestedTrack.Devices.EffectRackAt(-1).GetChainInstrumentTarget(0)?.Instrument?.DrumRack;
+    Require(nestedRack is not null && nestedRack.AddChain(10) == 0 &&
+        nestedRack.SetChainGrainSample(0, file, 33), "load Grain in the nested pad");
+    Require(nestedRack!.TryGetChainGrainInfo(0, out var nestedGrain) && nestedGrain.RootNote == 33,
+        "read the nested Grain source");
+
+    var grainTrack = grainEngine.Tracks.AddInstrument(InstrumentKind.InstrumentRack);
+    Require(grainTrack.Rack.AddChain(10) == 0 && grainTrack.Rack.AddChain(10) == 1,
+        "create two Grain leaves");
+    var grainRack = grainTrack.Devices.EffectRackAt(-1);
+    long identity = grainRack.GetChainId(1);
+    Require(grainRack.TryGetChainGrainInfo(1, out var before) && before.SampleId > 0 && before.RootNote == 60 &&
+        grainEngine.Audio.TryGetSampleInfo(before.SampleId, out var defaultAudio) && defaultAudio.Channels == 1 &&
+        defaultAudio.Frames > 0, "read Grain default PCM");
+    Require(!grainRack.SetChainGrainSample(2, file, 60) && grainRack.SetChainGrainSample(1, file, -20),
+        "author sample for the addressed leaf");
+    Require(grainRack.TryGetChainGrainInfo(1, out var first) && first.RootNote == 0 && first.SampleId != before.SampleId,
+        "assign the initial decoded sample and clamp root");
+    var originalTarget = grainRack.GetChainInstrumentTarget(1)!;
+    var grainReplacement = originalTarget.Instrument!.ReplaceGrainSample(file, 190);
+    Require(grainReplacement is not null && !originalTarget.IsAvailable && grainReplacement.Target.IsAvailable,
+        "replace editor identity when loading the same file again");
+    Require(grainRack.TryGetChainGrainInfo(1, out var loaded) && loaded.RootNote == 127 &&
+        loaded.SampleId != first.SampleId && grainRack.GetChainId(1) == identity &&
+        grainEngine.Audio.TryGetSampleInfo(loaded.SampleId, out var metadata) &&
+        metadata.Frames == frames && metadata.Channels == 1 && metadata.SampleRate == 48000,
+        "replace PCM independently of the rack chain identity");
+    File.Delete(file);
+    var pcm = grainEngine.Audio.ReadSample(loaded.SampleId);
+    Require(grainEngine.Audio.ReadSample(nestedGrain.SampleId).Length == frames, "retain the nested sample");
+    Require(pcm.Length == frames && pcm.All(sample => sample == 0.25f) &&
+        !grainRack.SetChainGrainSample(1, file, 65), "retain decoded PCM after source removal");
+
+    Require(grainEngine.History.Undo() && grainRack.TryGetChainGrainInfo(1, out var undone) &&
+        undone.SampleId == first.SampleId && undone.RootNote == 0 && originalTarget.IsAvailable, "restore the exact prior source");
+    Require(grainEngine.History.Redo() && grainRack.TryGetChainGrainInfo(1, out var redone) &&
+        redone.SampleId == loaded.SampleId && redone.RootNote == 127, "reapply the exact retained source");
+    Require(grainRack.DuplicateChain(1) == 2 && grainRack.TryGetChainGrainInfo(2, out var grainDuplicate) &&
+        grainDuplicate.SampleId != loaded.SampleId && grainDuplicate.RootNote == 60, "duplicate with native default source");
+    Require(grainRack.TryGetChainGrainInfo(2, out grainDuplicate) && grainRack.RemoveChain(2) &&
+        !grainEngine.Audio.TryGetSampleInfo(grainDuplicate.SampleId, out _), "remove the duplicate from the sample registry");
+    Require(grainRack.RemoveChain(0) && grainRack.TryGetChainGrainInfo(0, out var shifted) &&
+        shifted.SampleId == loaded.SampleId && grainRack.GetChainId(0) == identity,
+        "preserve source through a chain index change");
+
+    grainEngine.SetOfflineRender(true, 48000);
+    grainRack.SetChainInstrumentParameter(0, 22, 0f);
+    grainEngine.Midi.NoteOn(grainTrack, 60, 1f);
+    var block = new float[1024];
+    float sum = 0f;
+    for (var i = 0; i < 8; i++)
+    {
+        grainEngine.RenderOffline(block);
+        sum += block.Sum();
+    }
+    Require(sum > 1f, "render the retained source from the active rack");
+    Calls("chain_grain_set_sample", "chain_grain_info");
+}
+
+Require(EffectRack.RunRackDeviceSelfTest(engine), "run the native audio rack diagnostic");
+Require(EffectRack.RunDrumRackSelfTest(engine), "run the native drum rack diagnostic");
+Console.WriteLine("call nota_engine_rack_device_selftest");
+Console.WriteLine("call nota_engine_drum_rack_selftest");

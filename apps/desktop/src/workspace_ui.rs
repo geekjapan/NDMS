@@ -65,10 +65,29 @@ impl Desktop {
                 self.browser.set_pack_roots(ctx, roots);
             }
             self.mcp_window(ctx, actions);
+            if let Err(error) = self.sync_mcp_grants() {
+                self.stop_mcp();
+                self.mcp.error = Some(error.to_string());
+            }
+            if !self.settings.is_open() {
+                self.mcp_reviews(ctx);
+            }
             #[cfg(target_os = "macos")]
             self.scripts_window(ctx, actions);
             self.connections_windows(ctx, actions);
-            self.settings.show(ctx);
+            let can_switch = !self.playback.playing
+                && !self.playback.preparing
+                && !self.recording.busy()
+                && self.export.is_none();
+            let previous = self.settings.current.stream_wav;
+            self.settings.show(ctx, can_switch);
+            let enabled = self.settings.current.stream_wav;
+            if previous != enabled {
+                self.playback.set_streaming(enabled);
+                if let Some(ws) = &mut self.workspace {
+                    ws.assets.set_streaming(enabled, ws.session.document(), ctx);
+                }
+            }
         }
         self.dialog(ctx, actions);
     }
@@ -1188,10 +1207,11 @@ impl Desktop {
         }
         egui::Window::new("Local MCP")
             .open(&mut visible)
-            .default_width(416.0)
+            .default_width(445.0)
+            .vscroll(true)
             .resizable(false)
             .show(ctx, |ui| {
-                let server = self.mcp.server.as_ref();
+                let server = self.mcp.server.as_mut();
                 ui.label(strong(
                     if server.is_some() {
                         "Server running"
@@ -1221,6 +1241,11 @@ impl Desktop {
                     if ui.add(quiet_button("Stop local server")).clicked() {
                         actions.push(Action::StopMcp);
                     }
+                    ui.separator();
+                    ui.strong("Optional access for this connection");
+                    self.mcp.host.show(ui, server);
+                    self.analysis.mcp_sharing(ui, server);
+                    self.downloads.mcp_sharing(ui, server);
                 } else {
                     egui::Grid::new("mcp-settings-rows")
                         .num_columns(2)
@@ -1278,7 +1303,7 @@ impl Desktop {
                 let result = egui::Modal::new("export-audio".into())
                     .show(ctx, |ui| export_form(ui, &mut draft));
                 match result.inner {
-                    Some(true) => match self.begin_export(&draft, ctx) {
+                    Some(true) => match self.begin_export(&draft, ctx, None) {
                         Ok(true) => {}
                         Ok(false) => self.modal = Some(Modal::Export(draft)),
                         Err(error) => {

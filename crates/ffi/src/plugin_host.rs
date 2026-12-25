@@ -13,6 +13,9 @@ use crate::guarded;
 
 mod catalog;
 mod device;
+mod parameter;
+mod runtime;
+pub(crate) use runtime::Runtime;
 
 const LOADING_FILE: &str = "plugin-loading.txt";
 const FROZEN_FILE: &str = "plugins-froze-nota.txt";

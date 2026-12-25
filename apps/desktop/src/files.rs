@@ -199,13 +199,17 @@ impl ExportJob {
             .name("ndms-export".into())
             .spawn(move || {
                 let result = match hosted {
-                    Some(plan) if !plan.is_active() && plan.has_custom() => mode.write_with(
-                        &document,
-                        &destination,
-                        &options,
-                        &worker_cancel,
-                        |doc, rate| plan.prepare_custom_offline(doc, rate),
-                    ),
+                    Some(plan)
+                        if !plan.is_active() && (plan.has_custom() || plan.streams_wav()) =>
+                    {
+                        mode.write_with(
+                            &document,
+                            &destination,
+                            &options,
+                            &worker_cancel,
+                            |doc, rate| plan.prepare_custom_offline(doc, rate),
+                        )
+                    }
                     Some(plan) if plan.is_active() => {
                         #[cfg(unix)]
                         {
@@ -262,6 +266,60 @@ mod tests {
     use super::*;
     use crate::song::EXPORT_RATE;
     use ndms_media::Audio;
+
+    #[test]
+    fn disk_export_matches_normalized_memory_mix_and_stems_across_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let bundle = fixture.path().join("Stream.nota");
+        std::fs::create_dir(&bundle)?;
+        let mut sample = Audio {
+            sample_rate: EXPORT_RATE,
+            frames: vec![[0.; 2]; 160_427],
+        };
+        for i in [217, 8191, 8192, 65536, 131071, 160426] {
+            sample.frames[i] = [0.25, -0.125];
+        }
+        sample.write_wav(&bundle.join("stream.wav"))?;
+        std::fs::write(
+            bundle.join("project.json"),
+            r#"{"formatVersion":39,"transport":{"bpm":120},"tracks":[{"name":"Pulses","volume":0.4,"audioClips":[{"sample":"stream.wav"}]}]}"#,
+        )?;
+        let session = ndms_session::ProjectSession::new(ProjectDocument::open(&bundle)?);
+        let mut playback = crate::playback::Playback::default();
+        playback.set_streaming(true);
+        let plan = playback.hosted_plan(&session)?;
+        assert!(plan.streams_wav());
+        let options = ExportOptions {
+            normalize: true,
+            ..Default::default()
+        };
+        for mode in [ExportMode::Mix, ExportMode::Stems] {
+            let export = |label, plan| -> Result<_, Box<dyn std::error::Error>> {
+                let job = ExportJob::start(
+                    &Context::default(),
+                    session.document(),
+                    fixture.path().join(format!("{mode:?}-{label}.wav")),
+                    mode,
+                    options.clone(),
+                    plan,
+                )?;
+                Ok(job
+                    .incoming
+                    .recv_timeout(std::time::Duration::from_secs(30))??)
+            };
+            let expected = export("memory", None)?;
+            let streamed = export("disk", Some(plan.clone()))?;
+            assert_eq!(expected.frames, sample.frames.len() as u64);
+            assert_eq!(streamed.frames, expected.frames);
+            assert!(expected.gain > 1.0);
+            assert_eq!(streamed.gain, expected.gain);
+            assert_eq!(expected.files.len(), 1);
+            assert_eq!(streamed.files.len(), 1);
+            assert!(std::fs::read(&expected.files[0])? == std::fs::read(&streamed.files[0])?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn desktop_export_uses_the_session_gain_and_stereo_frames()

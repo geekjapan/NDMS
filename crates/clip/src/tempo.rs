@@ -9,25 +9,25 @@ use ndms_transport::TempoMap;
 
 use crate::{ClipError, invalid};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClipTempo {
     clock: Clock,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Clock {
     Flat(f64),
     Mapped(Arc<MappedTempo>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct MappedTempo {
     nodes: Vec<Node>,
     initial_bpm: f64,
     final_bpm: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Node {
     beat: f64,
     seconds: f64,

@@ -13,7 +13,7 @@ use crate::dsp::{
     note_frequency, phase_wrap, poly_blep, sin_phase_fast, steps, tanh_precise, velocity,
     voice_slot, xorshift32,
 };
-use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params, optional};
+use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 pub(crate) const REGISTRATION: Registration = Registration {
     category: "instrument",
@@ -167,6 +167,87 @@ struct Timbre {
     unison: f64,
     detune: f64,
     unison_normalization: f64,
+    pitch_multiplier: f64,
+    wet: f32,
+}
+
+struct React {
+    energy: f64,
+    high_energy: f64,
+    lowpass: f32,
+    fast: f32,
+    slow: f32,
+    tilt: f32,
+    transient: f32,
+    amount: f32,
+    onset_peak: f32,
+    onset_armed: bool,
+    onsets: u32,
+}
+
+impl Default for React {
+    fn default() -> Self {
+        Self {
+            energy: 0.0,
+            high_energy: 0.0,
+            lowpass: 0.0,
+            fast: 0.0,
+            slow: 0.0,
+            tilt: 0.5,
+            transient: 0.0,
+            amount: 0.0,
+            onset_peak: 0.0,
+            onset_armed: true,
+            onsets: 0,
+        }
+    }
+}
+
+impl React {
+    fn accumulate(&mut self, input: f32) {
+        self.lowpass += 0.06 * (input - self.lowpass);
+        self.energy += f64::from(input).powi(2);
+        self.high_energy += f64::from(input - self.lowpass).powi(2);
+    }
+
+    fn update(&mut self, sample_rate: f64, listen: f32, connected: bool) {
+        let coefficient = |seconds: f64| {
+            (1.0 - (-(CONTROL_FRAMES as f64) / (seconds * sample_rate)).exp()) as f32
+        };
+        let rms = (self.energy / CONTROL_FRAMES as f64).sqrt() as f32;
+        let high = (self.high_energy / CONTROL_FRAMES as f64).sqrt() as f32;
+        self.energy = 0.0;
+        self.high_energy = 0.0;
+        let previous = self.fast;
+        let tilt = if connected {
+            (high / (rms + 1e-5) * 0.8).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.fast += (rms - self.fast) * coefficient(if rms > self.fast { 0.0117 } else { 0.128 });
+        self.slow += (rms - self.slow) * coefficient(0.35);
+        self.tilt += (tilt - self.tilt) * coefficient(0.066);
+        self.transient = if self.fast > 0.003 {
+            ((self.fast / (self.slow + 1e-3) - 1.0) * 0.5).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if self.onset_armed {
+            if self.transient > 0.35 && self.fast > previous * 1.2 {
+                self.onsets = self.onsets.saturating_add(1);
+                self.onset_armed = false;
+                self.onset_peak = self.fast;
+            }
+        } else {
+            self.onset_peak = self.onset_peak.max(self.fast);
+            self.onset_armed = self.fast < self.onset_peak * 0.67;
+        }
+        self.amount = if connected {
+            listen * (self.fast * 3.5).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
 }
 
 pub(crate) struct Flux {
@@ -177,7 +258,10 @@ pub(crate) struct Flux {
     motion_beats: f64,
     cutoff: f64,
     amp: Adsr,
-    wet: f32,
+    space_amount: f32,
+    react: React,
+    listen: f32,
+    target: usize,
     glide: f64,
     tuning: f64,
     gain: f32,
@@ -197,13 +281,10 @@ pub(crate) struct Flux {
 impl Flux {
     pub(crate) fn prepare(
         _: &ProjectDocument,
-        instrument: &Value,
+        _: &Value,
         state: Option<&[u8]>,
         sample_rate: u32,
     ) -> Result<Self, InstrumentError> {
-        if optional(instrument, "sidechainSource", Value::as_i64)?.is_some_and(|v| v >= 0) {
-            return Err(InstrumentError::Unsupported("Flux React sidechain routing"));
-        }
         let mut parameters = PARAMETERS.map(|p| p.default);
         if let Some(bytes) = state {
             decode_params(bytes, &mut parameters, true)?;
@@ -211,8 +292,8 @@ impl Flux {
         let [
             x,
             y,
-            _,
-            _,
+            listen,
+            target,
             age,
             motion,
             motion_rate,
@@ -241,7 +322,10 @@ impl Flux {
                 release: rate(lerp(1.20, 0.22)),
                 bends: [0.0; 3],
             },
-            wet: space as f32 * 0.6,
+            space_amount: space as f32,
+            react: React::default(),
+            listen: listen as f32,
+            target: steps(target as f32, 3.0),
             glide: glide(glide_value as f32, sample_rate),
             tuning: ((tune - 0.5) * 100.0 / 1200.0).exp2(),
             gain: (gain * 0.5) as f32,
@@ -298,20 +382,33 @@ impl Flux {
         }
     }
 
-    fn update_timbre(&mut self) {
+    fn update_timbre(&mut self, connected: bool) {
         self.motion_phase = phase_wrap(
             self.motion_phase
                 + CONTROL_FRAMES as f64 / (self.motion_beats * self.samples_per_beat).max(1.0),
         );
+        let react = if connected { self.react.amount } else { 0.0 };
+        let vector_x = if self.target == 3 { react * 0.32 } else { 0.0 };
+        let vector_y = if self.target == 3 {
+            react * ((self.react.tilt - 0.5) * 0.6 + 0.10)
+        } else {
+            0.0
+        };
         let x = self.vector[0]
+            + f64::from(vector_x)
             + self.motion * 0.14 * f64::from(sin_phase_fast(self.motion_phase as f32));
         let y = self.vector[1]
+            + f64::from(vector_y)
             + self.motion
                 * 0.14
                 * f64::from(sin_phase_fast((self.motion_phase * 0.5 + 1.2 / TAU) as f32));
         let world = World::blend(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
-        let cutoff = (world.cutoff * 0.55 + (self.cutoff - 0.5) * 0.9 + world.brightness * 0.18)
-            .clamp(0.02, 0.99);
+        let filter_react = if self.target == 0 { react * 0.45 } else { 0.0 };
+        let cutoff = (world.cutoff * 0.55
+            + (self.cutoff - 0.5) * 0.9
+            + world.brightness * 0.18
+            + f64::from(filter_react))
+        .clamp(0.02, 0.99);
         let hz = (50.0 * (18_000.0_f64 / 50.0).powf(cutoff))
             .max(40.0)
             .min(self.sample_rate * 0.47);
@@ -328,6 +425,14 @@ impl Flux {
             unison,
             detune: (unison * (7.0 + self.age * 8.0) / 1200.0).exp2(),
             unison_normalization: 1.0 / (1.0 + unison * unison).sqrt(),
+            pitch_multiplier: if self.target == 1 {
+                f64::from(react * 3.0 / 12.0).exp2()
+            } else {
+                1.0
+            },
+            wet: (self.space_amount + if self.target == 2 { react * 0.5 } else { 0.0 })
+                .clamp(0.0, 1.0)
+                * 0.6,
         };
     }
 }
@@ -395,13 +500,32 @@ impl VoiceEngine for Flux {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        self.render_with_key(output, None);
+    }
+
+    fn render_with_key(&mut self, output: &mut [[f32; 2]], key: Option<&[[f32; 2]]>) {
         let inverse_rate = 1.0 / self.sample_rate;
         let hiss = (self.age * 0.0025) as f32;
-        for frame in output {
+        let connected = key.is_some();
+        let key = key.unwrap_or_default();
+        for (index, frame) in output.iter_mut().enumerate() {
             if self.control_offset == 0 {
-                self.update_timbre();
+                self.update_timbre(connected);
             }
             self.control_offset = (self.control_offset + 1) % CONTROL_FRAMES;
+            let input = key.get(index).copied().unwrap_or([0.0; 2]);
+            if connected {
+                self.react.accumulate(0.5 * (input[0] + input[1]));
+            }
+            if self.control_offset == 0 {
+                self.react.update(self.sample_rate, self.listen, connected);
+            }
+            let key_active = input
+                .into_iter()
+                .any(|channel| channel.abs() > RELEASE_THRESHOLD);
+            if key_active {
+                self.quiet_frames = 0;
+            }
             self.drift_phase = phase_wrap(self.drift_phase + 0.4 * inverse_rate);
             if self.quiet_frames == IDLE_SAMPLES {
                 xorshift32(&mut self.rng);
@@ -423,8 +547,11 @@ impl VoiceEngine for Flux {
                 active = true;
                 voice.frequency += (voice.target - voice.frequency) * self.glide;
                 let cents = self.age * (f64::from(voice.detune) * 6.0 + drift * 4.0);
-                let increment =
-                    voice.frequency * self.tuning * (cents / 1200.0).exp2() * inverse_rate;
+                let increment = voice.frequency
+                    * self.tuning
+                    * t.pitch_multiplier
+                    * (cents / 1200.0).exp2()
+                    * inverse_rate;
                 let [main, twin, sub] = &mut voice.phase;
                 let mut tone = morph(*main, increment, t.morph);
                 if t.unison > 1e-3 {
@@ -447,13 +574,13 @@ impl VoiceEngine for Flux {
             let wet = self.space.tick(mono);
             let mut peak = 0.0_f32;
             for (out, wet) in frame.iter_mut().zip(wet) {
-                let dry = mono * (1.0 - self.wet * 0.5);
+                let dry = mono * (1.0 - t.wet * 0.5);
                 let hiss = (xorshift32(&mut self.rng) * 2.0 - 1.0) * hiss;
-                let sample = tanh_precise((dry + wet * self.wet + hiss) * self.gain);
+                let sample = tanh_precise((dry + wet * t.wet + hiss) * self.gain);
                 *out += sample;
                 peak = peak.max(sample.abs());
             }
-            if active || peak > RELEASE_THRESHOLD {
+            if active || peak > RELEASE_THRESHOLD || key_active {
                 self.quiet_frames = 0;
             } else {
                 self.quiet_frames += 1;
@@ -474,12 +601,13 @@ impl VoiceEngine for Flux {
         self.last_frequency = 0.0;
         self.control_offset = 0;
         self.quiet_frames = 0;
+        self.react = React::default();
     }
 
     fn tail_frames(&self) -> u64 {
         // Age hiss is a continuous noise floor. This bound covers the finite voice and
         // reverb decay to the native release threshold.
-        let reverb = if self.wet > 0.0 {
+        let reverb = if self.space_amount > 0.0 || (self.target == 2 && self.listen > 0.0) {
             (self.sample_rate * 3.0).ceil() as u64
         } else {
             0

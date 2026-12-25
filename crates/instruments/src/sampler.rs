@@ -163,6 +163,7 @@ struct Voice {
     filters: [[FilterState; 2]; 2],
     sustained: bool,
     trigger: bool,
+    audition: bool,
     lfo_phase: f64,
     lfo_hold: f32,
     pitch_env: Envelope,
@@ -178,6 +179,7 @@ impl Voice {
 
 pub struct Sampler {
     sample: Option<Audio>,
+    pending_audition: Option<u8>,
     root: f64,
     sample_rate: f64,
     samples_per_beat: f64,
@@ -215,6 +217,18 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    fn loudest_voice(&self) -> Option<&Voice> {
+        let mut strongest: Option<&Voice> = None;
+        for voice in &self.voices {
+            if voice.envelope.stage != Stage::Off
+                && strongest.is_none_or(|best| voice.envelope.level > best.envelope.level)
+            {
+                strongest = Some(voice);
+            }
+        }
+        strongest
+    }
+
     pub fn prepare(
         doc: &ProjectDocument,
         instrument: &Value,
@@ -356,6 +370,7 @@ impl Sampler {
             params,
             samples_per_beat: sample_rate * 0.5,
             expression_coeff: expression_coeff(sample_rate),
+            pending_audition: None,
             voices: [Voice::default(); VOICES],
             held: Held::default(),
             last_note: None,
@@ -375,7 +390,7 @@ impl Sampler {
         self.pedal = 0;
     }
 
-    fn note_on(&mut self, key: Key, vel: u8) {
+    fn note_on(&mut self, key: Key, vel: u8, audition: bool) {
         let Some(audio) = &self.sample else { return };
         let frames = audio.frames.len() as f64;
         if frames == 0.0 {
@@ -442,6 +457,11 @@ impl Sampler {
             self.voices.fill(Voice::default());
         }
 
+        if audition {
+            for voice in self.voices.iter_mut().filter(|voice| voice.audition) {
+                *voice = Voice::default();
+            }
+        }
         let index = voice_slot(&self.voices[..self.program.voice_limit], |voice| {
             voice.envelope
         });
@@ -458,7 +478,8 @@ impl Sampler {
             end: region.end,
             note: f64::from(if glide { from } else { key.pitch }),
             velocity,
-            trigger: self.program.sliced && self.program.policy != Policy::Gate,
+            trigger: audition || (self.program.sliced && self.program.policy != Policy::Gate),
+            audition,
             lfo_phase: if self.params.lforetrig > 0.5 {
                 0.0
             } else {
@@ -504,6 +525,41 @@ impl Sampler {
 }
 
 impl crate::VoiceEngine for Sampler {
+    fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
+        self.sample
+            .as_ref()
+            .map(|_| (|id, note| id == 1 && (0..=127).contains(&note)) as fn(u32, i32) -> bool)
+    }
+
+    fn apply_action(&mut self, action: ndms_effects::DeviceAction) {
+        self.pending_audition = Some(action.index as u8);
+    }
+
+    fn audition_active(&self) -> bool {
+        self.pending_audition.is_some()
+            || self
+                .voices
+                .iter()
+                .any(|voice| voice.audition && voice.envelope.stage != Stage::Off)
+    }
+
+    fn supports_lfo_preview(&self) -> bool {
+        true
+    }
+
+    fn lfo_playback(&self, part: usize, lfo: usize) -> Option<crate::LfoPlayback> {
+        if part != 0 || lfo != 0 {
+            return None;
+        }
+        let voice = self.loudest_voice()?;
+        Some(crate::LfoPlayback {
+            phase: voice.lfo_phase as f32,
+            value: lfo_sample(self.lfo_shape, voice.lfo_phase, voice.lfo_hold),
+            previous: voice.lfo_hold,
+            next: voice.lfo_hold,
+        })
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(
             self.voices
@@ -515,18 +571,10 @@ impl crate::VoiceEngine for Sampler {
 
     fn sample_playheads(&self) -> Option<[f32; crate::SAMPLE_PLAYHEADS]> {
         let mut positions = [-1.0; crate::SAMPLE_PLAYHEADS];
-        if let Some(sample) = &self.sample {
-            let mut strongest: Option<&Voice> = None;
-            for voice in &self.voices {
-                if voice.envelope.stage != Stage::Off
-                    && strongest.is_none_or(|best| voice.envelope.level > best.envelope.level)
-                {
-                    strongest = Some(voice);
-                }
-            }
-            if let Some(voice) = strongest {
-                positions[0] = (voice.position / sample.frames.len() as f64) as f32;
-            }
+        if let Some(sample) = &self.sample
+            && let Some(voice) = self.loudest_voice()
+        {
+            positions[0] = (voice.position / sample.frames.len() as f64) as f32;
         }
         Some(positions)
     }
@@ -540,6 +588,7 @@ impl crate::VoiceEngine for Sampler {
     }
 
     fn reset(&mut self) {
+        self.pending_audition = None;
         self.all_notes_off();
         self.last_note = None;
         self.random = RANDOM_SEED;
@@ -586,7 +635,7 @@ impl crate::VoiceEngine for Sampler {
                 note_id,
                 pitch,
                 velocity,
-            } => self.note_on(key(note_id, pitch), velocity),
+            } => self.note_on(key(note_id, pitch), velocity, false),
             MidiEventKind::PitchBend { value } => self.global[0] = wheel(value) * self.bend_range,
             MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
             MidiEventKind::ControlChange {
@@ -656,6 +705,16 @@ impl crate::VoiceEngine for Sampler {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        if let Some(pitch) = self.pending_audition.take() {
+            self.note_on(
+                Key {
+                    pitch,
+                    ..Key::default()
+                },
+                127,
+                true,
+            );
+        }
         let Some(audio) = &self.sample else { return };
         let source_ratio = f64::from(audio.sample_rate) / self.sample_rate;
         let loop_len = self.loop_region.end - self.loop_region.start;
@@ -900,6 +959,32 @@ fn octaves(value: f32) -> f64 {
 fn random_signed(state: &mut u32) -> f32 {
     *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
     (*state >> 8) as f32 / 8388607.5 - 1.0
+}
+
+pub(super) fn lfo_preview(
+    sampler: &Value,
+    state: Option<&[u8]>,
+    live: Option<crate::LfoPlayback>,
+    output: &mut [f32],
+) -> Result<usize, InstrumentError> {
+    let mut values = legacy_parameter_values(sampler, false)?;
+    if let Some(state) = state.filter(|bytes| !bytes.is_empty()) {
+        let mut defaults = PARAMETERS.map(|parameter| parameter.default);
+        let (_, count) = Program::decode(state, &mut defaults)?;
+        if count > 0 {
+            values = defaults;
+        }
+    }
+    let shape = steps(Params::read(values).lfoshape, 4.0);
+    let hold = live.filter(|playhead| playhead.phase >= 0.0).map_or_else(
+        || random_signed(&mut { RANDOM_SEED }),
+        |playhead| playhead.next,
+    );
+    let count = output.len();
+    for (index, sample) in output.iter_mut().enumerate() {
+        *sample = lfo_sample(shape, index as f64 / count as f64, hold);
+    }
+    Ok(count)
 }
 
 fn lfo_sample(shape: usize, phase: f64, hold: f32) -> f32 {

@@ -7,7 +7,7 @@ use std::{cmp::Reverse, collections::BinaryHeap, mem};
 use serde_json::Value;
 
 use crate::{
-    EffectId, Frame, MixTarget, MixerError, NodeId, Sidechain,
+    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain,
     automation::{Control, ParameterLane},
     manifest::{KeySpec, Kind, Manifest, SENDS, Strip},
     pan::{Pan, PanFade, PanLaw},
@@ -23,6 +23,7 @@ pub(crate) struct Graph {
     pub main_input: usize,
     pub cue: usize,
     tracks: Vec<usize>,
+    feedback_keys: Vec<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -214,16 +215,47 @@ pub(crate) struct Key {
     spec: KeySpec,
     enabled: bool,
     buffer: Vec<Frame>,
+    previous: Option<Vec<Frame>>,
 }
 
 impl Key {
+    pub fn instrument_key<'a>(
+        &'a mut self,
+        ready: &'a [Stage],
+        frames: usize,
+    ) -> InstrumentKey<'a> {
+        if let Some(part) = self.spec.part {
+            return InstrumentKey::Part {
+                track: self.spec.source,
+                part,
+                audible: self.enabled,
+            };
+        }
+        let source = self
+            .previous
+            .as_deref()
+            .unwrap_or_else(|| &ready[self.from].buffer);
+        let output = &mut self.buffer[..frames];
+        Self::feed(output, &source[..frames], &mut self.delay, self.enabled);
+        InstrumentKey::Track(output)
+    }
+
+    fn feed(output: &mut [Frame], source: &[Frame], delay: &mut Delay, enabled: bool) {
+        for (output, &sample) in output.iter_mut().zip(source) {
+            *output = delay.push(if enabled { sample } else { [0.0; 2] });
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.delay.reset();
+        if let Some(previous) = &mut self.previous {
+            previous.fill([0.0; 2]);
+        }
+    }
+
     pub fn render(&mut self, source: &[Frame]) -> Sidechain<'_> {
         let frames = &mut self.buffer[..source.len()];
-        for (output, &sample) in frames.iter_mut().zip(source) {
-            *output = self
-                .delay
-                .push(if self.enabled { sample } else { [0.0; 2] });
-        }
+        Self::feed(frames, source, &mut self.delay, self.enabled);
         Sidechain {
             frames,
             connected: true,
@@ -267,6 +299,23 @@ impl Delay {
         }
         previous
     }
+}
+
+/// Checks an impulse through the same delay line used for graph compensation.
+pub fn compensation_delay_selftest() -> bool {
+    const DISTANCE: usize = 100;
+    let Ok(mut delay) = Delay::new(DISTANCE) else {
+        return false;
+    };
+    (0..(2 * DISTANCE)).all(|index| {
+        let input = if index == 0 { [1.0; 2] } else { [0.0; 2] };
+        let expected = if index == DISTANCE {
+            [1.0; 2]
+        } else {
+            [0.0; 2]
+        };
+        delay.push(input) == expected
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -419,6 +468,9 @@ impl Graph {
                 Operation::Source(dry_source),
                 dry_source.map_or(0, &mut source_latency),
             );
+            if let Some(key) = strip.instrument_key.filter(|_| dry_source.is_some()) {
+                keys.push((dry, key));
+            }
             let mut wet = dry;
             for insert in mem::take(&mut strip.effects) {
                 let id = EffectId {
@@ -501,7 +553,7 @@ impl Graph {
             let enabled = !connections.muted(&strips, spec.source)
                 || (spec.pre && matches!(source.kind, Kind::Audio | Kind::Instrument));
             builder.stages[stage].key = Some(Key {
-                from: if spec.pre {
+                from: if spec.pre || spec.part.is_some() {
                     taps[spec.source].dry
                 } else {
                     taps[spec.source].post
@@ -510,12 +562,29 @@ impl Graph {
                 spec,
                 enabled,
                 buffer: zeroed(block)?,
+                previous: None,
             });
         }
         let main = taps[master_index].post;
         let main_input = taps[master_index].dry;
         let tracks = taps.iter().map(|tap| tap.post).collect();
         builder.finish((main, main_input), cue, tracks, automated, law)
+    }
+
+    pub(crate) fn refresh_feedback(&mut self, frames: usize) {
+        for &(consumer, source) in &self.feedback_keys {
+            let (early, late) = self.stages.split_at_mut(source.max(consumer));
+            let (key, written) = if source < consumer {
+                (&mut late[0].key, &early[source].buffer)
+            } else {
+                (&mut early[consumer].key, &late[0].buffer)
+            };
+            let Some(previous) = key.as_mut().and_then(|key| key.previous.as_mut()) else {
+                continue;
+            };
+            previous[..frames].copy_from_slice(&written[..frames]);
+            previous[frames..].fill([0.0; 2]);
+        }
     }
 
     pub fn track_latency(&self, track: usize) -> Option<usize> {
@@ -567,7 +636,7 @@ impl Builder {
     }
 
     fn finish(
-        self,
+        mut self,
         (main, main_input): (usize, usize),
         cue: usize,
         tracks: Vec<usize>,
@@ -579,8 +648,28 @@ impl Builder {
             for input in &stage.inputs {
                 successors[input.from].push(to);
             }
-            if let Some(key) = &stage.key {
+            if !matches!(stage.operation, Operation::Source(_))
+                && let Some(key) = &stage.key
+            {
                 successors[key.from].push(to);
+            }
+        }
+        let mut feedback_keys = Vec::new();
+        let mut visited = vec![false; self.stages.len()];
+        let mut pending = Vec::with_capacity(self.stages.len());
+        for (to, stage) in self.stages.iter_mut().enumerate() {
+            if matches!(stage.operation, Operation::Source(_))
+                && let Some(key) = &mut stage.key
+            {
+                if reachable(&successors, to, key.from, &mut visited, &mut pending) {
+                    if key.spec.part.is_some() {
+                        return Err(MixerError::SidechainFeedback);
+                    }
+                    key.previous = Some(zeroed(self.block)?);
+                    feedback_keys.push((to, key.from));
+                } else {
+                    successors[key.from].push(to);
+                }
             }
         }
         let order = topological(&successors).map_err(|_| MixerError::SidechainFeedback)?;
@@ -594,6 +683,10 @@ impl Builder {
             main_input: positions[main_input],
             cue: positions[cue],
             tracks: tracks.iter().map(|&i| positions[i]).collect(),
+            feedback_keys: feedback_keys
+                .into_iter()
+                .map(|(to, from)| (positions[to], positions[from]))
+                .collect(),
             automated,
             law,
         };
@@ -610,7 +703,7 @@ impl Builder {
             }
             if let Some(key) = &mut stage.key {
                 key.from = positions[key.from];
-                if key.enabled {
+                if key.enabled && key.previous.is_none() {
                     arrival = arrival.max(graph.stages[key.from].arrival);
                     key.delay = Delay::new(arrival - graph.stages[key.from].arrival)?;
                 }
@@ -633,6 +726,31 @@ impl Builder {
         }
         Ok(graph)
     }
+}
+
+fn reachable(
+    successors: &[Vec<usize>],
+    start: usize,
+    goal: usize,
+    visited: &mut [bool],
+    pending: &mut Vec<usize>,
+) -> bool {
+    visited.fill(false);
+    pending.clear();
+    pending.push(start);
+    visited[start] = true;
+    while let Some(node) = pending.pop() {
+        if node == goal {
+            return true;
+        }
+        for &next in &successors[node] {
+            if !visited[next] {
+                visited[next] = true;
+                pending.push(next);
+            }
+        }
+    }
+    false
 }
 
 fn topological(successors: &[Vec<usize>]) -> Result<Vec<usize>, MixerError> {

@@ -255,6 +255,20 @@ impl Lfo {
         }
     }
 
+    pub fn playback(&self) -> crate::LfoPlayback {
+        crate::LfoPlayback {
+            phase: self.phase as f32,
+            value: self.value,
+            previous: self.last,
+            next: self.next,
+        }
+    }
+
+    pub fn restore_endpoints(&mut self, playback: crate::LfoPlayback) {
+        self.last = playback.previous;
+        self.next = playback.next;
+    }
+
     pub fn step(&mut self, rate: f64, samples: usize, params: LfoParams) -> f32 {
         self.phase += f64::from(params.hz) / rate * samples as f64;
         if self.phase >= 1.0 {

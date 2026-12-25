@@ -163,13 +163,14 @@ pub(super) fn place(
             });
         } else {
             let len = lane.captured.len();
-            let start = take.start;
+            let seconds = take.tempo.seconds_at(take.start);
+            let start = engine.beat_at_seconds(seconds);
             carves.push(make_carve(
                 engine,
                 take,
                 track,
                 start,
-                take.beat_after_frames(start, len),
+                engine.beat_at_seconds(seconds + len as f64 / f64::from(take.rate)),
             )?);
             files.push(FilePlacement {
                 track,
@@ -340,7 +341,7 @@ fn make_carve(
         let Some(frames) = frames else {
             return Err(NotaResult::InvalidArg);
         };
-        let start_seconds = take.tempo.seconds_at(begin);
+        let start_seconds = engine.seconds_at_beat(begin);
         let speed = 2.0_f64.powf(original["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0);
         let frames_per_second = f64::from(source_rate) * speed;
         let warped = original["warpEnabled"].as_i64().unwrap_or(0) != 0;
@@ -350,8 +351,7 @@ fn make_carve(
                     .as_f64()
                     .ok_or(NotaResult::InvalidArg)?
         } else {
-            take.tempo
-                .beat_at_seconds(start_seconds + frames / frames_per_second)
+            engine.beat_at_seconds(start_seconds + frames / frames_per_second)
         };
         if end <= from {
             clips.push(original.clone());
@@ -361,7 +361,7 @@ fn make_carve(
             return Err(NotaResult::InvalidArg);
         }
         let source_at =
-            |beat: f64| (take.tempo.seconds_at(beat) - start_seconds) * frames_per_second;
+            |beat: f64| (engine.seconds_at_beat(beat) - start_seconds) * frames_per_second;
         if begin < from {
             let mut left = original.clone();
             left["lengthFrames"] = json!(source_at(from).round().max(1.0) as i64);

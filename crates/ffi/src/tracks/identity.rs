@@ -80,6 +80,63 @@ impl RoutingIdentities {
         )
     }
 
+    pub(crate) fn renew_grain_leaf(&mut self, track: i32, host: i32, chain: i32) -> Option<u64> {
+        let leaf = chain_at_mut(self.0.get_mut(&track)?, host, chain)?
+            .instrument
+            .as_mut()?;
+        if leaf.key.kind != 10 {
+            return None;
+        }
+        leaf.id = fresh_id();
+        Some(leaf.id)
+    }
+
+    pub(crate) fn grain_leaves<'a>(
+        &'a self,
+        tracks: &'a [i32],
+    ) -> impl Iterator<Item = (ndms_project::RackGrainAddress, u64)> + 'a {
+        tracks.iter().enumerate().flat_map(move |(track, id)| {
+            let root = self.0.get(id).and_then(|tree| rack_at(tree, -1));
+            root.into_iter().flat_map(move |rack| {
+                rack.chains
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(outer, chain)| {
+                        let leaf = chain.as_ref().and_then(|chain| chain.instrument.as_ref());
+                        let direct = leaf.filter(|leaf| leaf.key.kind == 10).map(|leaf| {
+                            (
+                                ndms_project::RackGrainAddress {
+                                    track,
+                                    drum: None,
+                                    chain: outer,
+                                },
+                                leaf.id,
+                            )
+                        });
+                        let drum = leaf.and_then(|leaf| leaf.rack.as_ref());
+                        direct
+                            .into_iter()
+                            .chain(drum.into_iter().flat_map(move |rack| {
+                                rack.chains
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(move |(chain, slot)| {
+                                        let leaf = slot.as_ref()?.instrument.as_ref()?;
+                                        (leaf.key.kind == 10).then_some((
+                                            ndms_project::RackGrainAddress {
+                                                track,
+                                                drum: Some(outer),
+                                                chain,
+                                            },
+                                            leaf.id,
+                                        ))
+                                    })
+                            }))
+                    })
+            })
+        })
+    }
+
     pub(crate) fn query(
         &self,
         id: i32,

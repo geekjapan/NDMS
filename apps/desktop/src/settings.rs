@@ -105,6 +105,10 @@ impl Language {
             "Tools" => "ツール",
             "Settings…" => "設定…",
             "Settings" => "設定",
+            "Stream arrangement WAVs from disk" => "アレンジメントの WAV をディスクから読み込む",
+            "Switch while stopped. This disconnects audio output. Warp, clip loops and Session audio require memory playback." => {
+                "停止中に切り替えると出力を切断します。ワープ、クリップ内ループ、Session 音声はメモリ再生が必要です。"
+            }
             "Appearance" => "外観",
             "Current" => "標準",
             "Classic" => "クラシック",
@@ -169,6 +173,7 @@ impl Language {
 pub struct Preferences {
     pub language: Language,
     pub classic: bool,
+    pub stream_wav: bool,
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
 }
 
@@ -338,7 +343,7 @@ impl Settings {
         }
     }
 
-    pub fn show(&mut self, ctx: &Context) {
+    pub fn show(&mut self, ctx: &Context, can_change_storage: bool) {
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
@@ -360,6 +365,9 @@ impl Settings {
                 ui.selectable_value(&mut draft.language, Language::English, "English");
                 ui.selectable_value(&mut draft.language, Language::Japanese, "日本語");
             });
+            ui.separator();
+            ui.add_enabled(can_change_storage, egui::Checkbox::new(&mut draft.stream_wav, tr("Stream arrangement WAVs from disk")));
+            ui.small(tr("Switch while stopped. This disconnects audio output. Warp, clip loops and Session audio require memory playback."));
             ui.separator();
             ui.strong(tr("Keyboard shortcuts"));
             egui::ScrollArea::vertical()
@@ -408,6 +416,9 @@ impl Settings {
         });
         if before != draft.classic {
             theme::apply(ctx, draft.classic);
+        }
+        if !can_change_storage {
+            draft.stream_wav = self.current.stream_wav;
         }
         if apply {
             self.current = self.draft.take().unwrap();

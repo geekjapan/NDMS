@@ -11,6 +11,8 @@ use ndms_catalog::{
     Cancellation, Catalog, Error, Installed, Key, Kind, Package, Plan, Progress, Source, Store,
 };
 
+mod mcp;
+
 const BUNDLED_SKILL: &str = include_str!("../../../crates/mcp/resources/gain-staging.md");
 const BUNDLED_ID: &str = "gain-staging";
 
@@ -39,6 +41,7 @@ pub(crate) struct Downloads {
     active: Option<Worker>,
     notice: Option<Result<String, String>>,
     preview: Option<Preview>,
+    mcp: mcp::Sharing,
 }
 
 struct Worker {
@@ -80,6 +83,7 @@ impl Downloads {
             active: None,
             notice: None,
             preview: None,
+            mcp: mcp::Sharing::default(),
         }
     }
 
@@ -569,6 +573,14 @@ impl Downloads {
         }
     }
 
+    fn set_installed(&mut self, items: Vec<Installed>) {
+        self.installed = items;
+        self.roots_changed = true;
+        self.selected_catalog.clear();
+        self.selected_installed.clear();
+        self.preview = None;
+    }
+
     fn poll(&mut self) {
         let Some(worker) = &self.active else { return };
         let result = match worker.result.try_recv() {
@@ -579,16 +591,16 @@ impl Downloads {
         self.active = None;
         match result {
             Ok(Outcome::Catalog(catalog)) => {
+                self.clear_mcp();
                 self.catalog = Some(catalog);
                 self.selected_catalog.clear();
                 self.focus_package = None;
             }
             Ok(Outcome::Installed(items, message)) => {
-                self.installed = items;
-                self.roots_changed = true;
-                self.selected_catalog.clear();
-                self.selected_installed.clear();
-                self.preview = None;
+                if self.installed != items {
+                    self.clear_mcp();
+                }
+                self.set_installed(items);
                 if !message.is_empty() {
                     self.notice = Some(Ok(message.into()));
                 }
@@ -605,6 +617,7 @@ impl Downloads {
 
 impl Drop for Downloads {
     fn drop(&mut self) {
+        self.clear_mcp();
         if let Some(worker) = &self.active {
             worker.cancel.cancel();
         }

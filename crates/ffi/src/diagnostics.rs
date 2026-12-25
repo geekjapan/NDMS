@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// ABI signatures follow Nota's public nota_engine.h.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use ndms_engine::{NodeId, StereoMeasure};
+
+mod fx;
+
+use crate::{NotaEngine, NotaResult, access, change, state::MASTER_TRACK_ID};
+
+#[repr(C)]
+pub struct NotaStereoMeasure {
+    track_id: i32,
+    level_db: f32,
+    balance: f32,
+    width: f32,
+    correlation: f32,
+}
+
+impl NotaStereoMeasure {
+    fn new(track_id: i32, sample: StereoMeasure) -> Self {
+        Self {
+            track_id,
+            level_db: sample.level_db,
+            balance: sample.balance,
+            width: sample.width,
+            correlation: sample.correlation,
+        }
+    }
+}
+
+/// # Safety
+/// A non-null output with positive capacity must be writable for `cap` aligned rows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_stereo_measures(
+    handle: *const NotaEngine,
+    out: *mut NotaStereoMeasure,
+    cap: i32,
+) -> i32 {
+    if !out.is_null() && cap > 0 && !out.is_aligned() {
+        return 0;
+    }
+    let cap = if out.is_null() {
+        0
+    } else {
+        cap.max(0) as usize
+    };
+    access(handle, 0, 0, |engine| {
+        let readback = engine.stereo_readback();
+        let tracks = engine.document().manifest()["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten();
+        let rows = tracks
+            .enumerate()
+            .filter_map(|(index, track)| {
+                if track["type"].as_i64() == Some(3) {
+                    return None;
+                }
+                Some((engine.track_id(index)?, NodeId::Track(index)))
+            })
+            .chain(std::iter::once((MASTER_TRACK_ID, NodeId::Master)));
+        let mut count = 0;
+        for (id, node) in rows {
+            if count < cap {
+                let data = readback
+                    .and_then(|readback| readback.measure(node))
+                    .unwrap_or_default();
+                unsafe { out.add(count).write(NotaStereoMeasure::new(id, data)) };
+            }
+            count += 1;
+        }
+        i32::try_from(count).unwrap_or(i32::MAX)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_set_render_threads(
+    handle: *mut NotaEngine,
+    count: i32,
+) -> NotaResult {
+    change(handle, |engine| {
+        if engine.runtime.running() {
+            return Err(NotaResult::AlreadyRunning);
+        }
+        if count != 0 {
+            return Err(NotaResult::InvalidArg);
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_render_threads(_handle: *const NotaEngine) -> i32 {
+    // The renderer runs on its callback or the calling offline thread.
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_render_threads_cpu_seconds(_handle: *const NotaEngine) -> f64 {
+    // No render workers are started, so there is no summed worker CPU time.
+    0.0
+}
+
+/// # Safety
+/// A non-null output with positive capacity must permit one aligned double write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_audio_thread_cpu_seconds(
+    handle: *const NotaEngine,
+    seconds: *mut f64,
+    capacity: i32,
+) -> i32 {
+    if capacity < 1 || seconds.is_null() || !seconds.is_aligned() {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        let observed = engine
+            .runtime
+            .audio_thread_cpu_seconds()
+            .unwrap_or(f64::NAN);
+        unsafe { seconds.write(observed) };
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_mix_undo_selftest(handle: *mut NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| i32::from(engine.mix_undo_selftest()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_pdc_selftest() -> i32 {
+    i32::from(ndms_engine::compensation_delay_selftest())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_reverb_wrap_selftest(handle: *mut NotaEngine) -> i32 {
+    access(handle, 0, 0, |_| {
+        i32::from(ndms_effects::reverb_comb_wrap_selftest())
+    })
+}

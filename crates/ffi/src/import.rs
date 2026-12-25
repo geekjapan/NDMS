@@ -16,6 +16,7 @@ use std::sync::{
 
 use ndms_import::{AudioMetadata, Preview};
 use ndms_media::Audio;
+use ndms_project::PreparedAudio;
 use serde_json::json;
 
 use crate::{NotaEngine, NotaResult, access, guarded};
@@ -81,6 +82,8 @@ struct Job {
     source: Option<Preview>,
     metadata: AudioMetadata,
     frames: Vec<[f32; 2]>,
+    decoded: Option<Arc<Audio>>,
+    prepared: Option<PreparedAudio>,
     total: usize,
     table: Vec<[f32; 2]>,
     seeded: bool,
@@ -112,6 +115,8 @@ impl Job {
             source,
             metadata,
             frames,
+            decoded: None,
+            prepared: None,
             total,
             table: vec![EMPTY; total.div_ceil(BLOCK)],
             seeded: false,
@@ -119,12 +124,29 @@ impl Job {
         };
         if job.done() {
             job.update_table(0);
+            job.prepare_placement();
         }
         Some(job)
     }
 
     fn done(&self) -> bool {
-        !self.failed && self.frames.len() == self.total
+        !self.failed && self.frames().len() == self.total
+    }
+
+    fn frames(&self) -> &[[f32; 2]] {
+        self.decoded
+            .as_ref()
+            .map_or(&self.frames, |audio| audio.frames.as_slice())
+    }
+
+    fn prepare_placement(&mut self) {
+        let audio = Arc::new(Audio {
+            sample_rate: self.metadata.sample_rate,
+            frames: std::mem::take(&mut self.frames),
+        });
+        // Completed decoding is still usable for analysis when durable staging fails.
+        self.prepared = PreparedAudio::stage(Arc::clone(&audio), self.metadata.channels).ok();
+        self.decoded = Some(audio);
     }
 
     fn step(&mut self, max_frames: i64) -> i32 {
@@ -153,6 +175,7 @@ impl Job {
         if self.done() {
             self.source = None;
             self.update_table(if self.seeded { 0 } else { start });
+            self.prepare_placement();
             0
         } else {
             if !self.seeded {
@@ -178,6 +201,7 @@ impl Job {
     }
 
     fn preview_peaks(&self, out: *mut f32, count: usize) {
+        let frames = self.frames();
         for index in 0..count {
             let start = self.total * index / count;
             let end = self.total * (index + 1) / count;
@@ -186,8 +210,8 @@ impl Job {
                     .iter()
                     .copied()
                     .fold(EMPTY, merge)
-            } else if start < self.frames.len() {
-                peak(&self.frames[start..end.min(self.frames.len())])
+            } else if start < frames.len() {
+                peak(&frames[start..end.min(frames.len())])
             } else {
                 EMPTY
             };
@@ -211,12 +235,12 @@ fn peak(frames: &[[f32; 2]]) -> [f32; 2] {
         .fold(EMPTY, |acc, s| merge(acc, [s, s]))
 }
 
-fn with_job<T: Copy>(
+fn with_job<T: Clone>(
     handle: *const NotaAudioImport,
     fallback: T,
     invoke: impl FnOnce(&mut Job) -> T,
 ) -> T {
-    guarded(fallback, || {
+    guarded(fallback.clone(), || {
         let Some(job) = JOBS
             .lock()
             .ok()
@@ -229,6 +253,10 @@ fn with_job<T: Copy>(
         };
         invoke(&mut job)
     })
+}
+
+pub(crate) fn completed_audio(job: *const NotaAudioImport) -> Option<PreparedAudio> {
+    with_job(job, None, |job| job.prepared.clone())
 }
 
 fn valid<T>(ptr: *const T, count: usize) -> bool {
@@ -292,7 +320,7 @@ pub unsafe extern "C" fn nota_audio_import_info(
                 channels: i32::from(job.metadata.channels),
                 sample_rate: f64::from(job.metadata.sample_rate),
                 total_frames: job.total as i64,
-                decoded_frames: job.frames.len() as i64,
+                decoded_frames: job.frames().len() as i64,
                 done: i32::from(job.done()),
             })
         };
@@ -383,7 +411,7 @@ pub unsafe extern "C" fn nota_audio_import_seed_peak_table(
 pub extern "C" fn nota_audio_import_detect_tempo(job: *const NotaAudioImport) -> f64 {
     with_job(job, 0.0, |job| {
         if job.done() {
-            detect_tempo(&job.frames, job.metadata.sample_rate)
+            detect_tempo(job.frames(), job.metadata.sample_rate)
         } else {
             0.0
         }
@@ -404,7 +432,7 @@ pub unsafe extern "C" fn nota_audio_import_analyze(
         if !job.done() {
             return NotaResult::InvalidArg;
         }
-        let Some(result) = analyze(&job.frames, job.metadata, job.total) else {
+        let Some(result) = analyze(job.frames(), job.metadata, job.total) else {
             return NotaResult::Unknown;
         };
         unsafe { out.write(result) };

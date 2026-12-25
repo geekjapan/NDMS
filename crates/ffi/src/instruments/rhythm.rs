@@ -409,6 +409,38 @@ fn read_device<T: Copy>(
     })
 }
 
+pub(crate) fn read_param(
+    document: &ProjectDocument,
+    track_index: usize,
+    track_id: i32,
+    parameter: usize,
+) -> Option<f32> {
+    RhythmState::read(document, track_index, track_id)
+        .ok()?
+        .params
+        .get(parameter)
+        .copied()
+}
+
+pub(crate) fn write_param(
+    document: &ProjectDocument,
+    track_index: usize,
+    track_id: i32,
+    parameter: usize,
+    value: f32,
+) -> Result<ProjectDocument, NotaResult> {
+    if !value.is_finite() {
+        return Err(INVALID);
+    }
+    let mut state = RhythmState::read(document, track_index, track_id)?;
+    let value = value.clamp(0.0, 1.0);
+    *state.params.get_mut(parameter).ok_or(INVALID)? = value;
+    if parameter == BANK {
+        state.pattern[0] = (value * 3.0).round() as u8;
+    }
+    put_state(document, track_index, &state.encode(), |_| {})
+}
+
 pub(crate) fn effect_preview(
     engine: &crate::state::Engine,
     track: i32,
@@ -1413,4 +1445,50 @@ pub unsafe extern "C" fn nota_rhythm_voice_device_scope(
             .read(&mut samples[..(capacity as usize).min(ndms_effects::COMPRESSOR_SCOPE_CAPACITY)]);
         unsafe { copy_output(&samples[..count], output, count) as i32 }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bank_edits_preserve_patterns_and_voice_effect_state() {
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"] = json!([{"type": 0, "instrument": {"kind": 12}}]);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let mut original = RhythmState::read(&doc, 0, 7).unwrap();
+        let pcm = [0.5f32, -0.25];
+        let effect_blob: Vec<_> = [1_u32, 48000, 1, 1, 1, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .chain(pcm.into_iter().flat_map(f32::to_le_bytes))
+            .collect();
+        original.devices[2].push(Device {
+            id: 91,
+            kind: 15,
+            bypassed: false,
+            values: Vec::new(),
+            state: effect_blob.clone(),
+        });
+        original.kit = "Kit 木".to_owned();
+        let doc = put_state(&doc, 0, &original.encode(), |instrument| {
+            instrument["rhythmDeviceIds"] = json!([[], [], [91]]);
+        })
+        .unwrap();
+
+        assert_eq!(read_param(&doc, 0, 7, BANK), Some(0.0));
+        assert!(write_param(&doc, 0, 7, BANK, f32::NAN).is_err());
+        assert!(write_param(&doc, 0, 7, COUNT, 0.5).is_err());
+
+        let edited = write_param(&doc, 0, 7, BANK, 2.0 / 3.0).unwrap();
+        assert_eq!(read_param(&edited, 0, 7, BANK), Some(2.0 / 3.0));
+        let updated = RhythmState::read(&edited, 0, 7).unwrap();
+        assert_eq!(updated.pattern[0], 2);
+        assert_eq!(updated.pattern[1..], original.pattern[1..]);
+        assert_eq!(updated.kit, original.kit);
+        assert_eq!(updated.devices[2][0].state, effect_blob);
+        assert_eq!(updated.devices[2][0].id, 91);
+        assert_eq!(read_param(&doc, 0, 7, BANK), Some(0.0));
+    }
 }

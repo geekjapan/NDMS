@@ -3,9 +3,16 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use crate::{
-    DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor, eq::native_log2,
+    DeviceState, EffectError, Frame, LayerWaves, PrepareSpec, ProcessContext, Processor,
+    ScopeLayout, eq::native_log2, observation::WaveWriter,
 };
 use std::f64::consts::{PI, SQRT_2};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+
+use crate::eq::analyzer::{Analyzer, POINTS, fft_size};
 
 const DEFAULTS: [f32; 12] = [
     0.8, 0.8, 0.8, 0.0, 0.0, 0.0, 0.4363, 0.4491, 0.0, 0.5, 1.0, 0.0,
@@ -31,6 +38,7 @@ pub(crate) fn prepare(
         bands: None,
         sections: Default::default(),
         quiet_frames: 0,
+        meter: None,
     }))
 }
 
@@ -86,6 +94,74 @@ struct Eq3 {
     bands: Option<[f32; 3]>,
     sections: [[[Section; 4]; 6]; 2],
     quiet_frames: usize,
+    meter: Option<Meter>,
+}
+
+const HEADER: usize = 16;
+
+fn db(peak: f32) -> f32 {
+    20.0 * peak.max(1e-6).log10()
+}
+
+struct Meter {
+    wave: WaveWriter<1>,
+    levels: [f32; 5],
+    view: Arc<Readback>,
+}
+
+struct Readback {
+    wave: LayerWaves,
+    header: [AtomicU32; HEADER],
+    reset: AtomicU32,
+    spectrum: Mutex<Spectrum>,
+}
+
+struct Spectrum {
+    analyzer: Analyzer,
+    samples: [Vec<f32>; 1],
+    reset: u32,
+}
+
+impl Readback {
+    fn read(&self, output: &mut [f32]) -> usize {
+        let first = output.len().min(HEADER);
+        for (sample, value) in output[..first].iter_mut().zip(&self.header) {
+            *sample = f32::from_bits(value.load(Ordering::Relaxed));
+        }
+        if output.len() <= HEADER {
+            return first;
+        }
+        let Ok(mut spectrum) = self.spectrum.lock() else {
+            return first;
+        };
+        let Spectrum {
+            analyzer,
+            samples,
+            reset,
+        } = &mut *spectrum;
+        let current = self.reset.load(Ordering::Acquire);
+        if current != *reset {
+            analyzer.reset();
+            *reset = current;
+        }
+        if let Some(cursor) = self.wave.read_aligned(samples) {
+            analyzer.analyze(&samples[0], cursor, false, 1.0);
+        }
+        output[7] = f32::from(u8::from(analyzer.valid()));
+        let length = (output.len() - HEADER).min(POINTS);
+        output[HEADER..][..length].copy_from_slice(&analyzer.curve()[..length]);
+        HEADER + length
+    }
+}
+
+impl Meter {
+    fn clear(&mut self) {
+        self.levels = [0.0; 5];
+        for level in &self.view.header[..5] {
+            level.store((-120.0_f32).to_bits(), Ordering::Relaxed);
+        }
+        self.view.reset.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl Processor for Eq3 {
@@ -93,6 +169,62 @@ impl Processor for Eq3 {
         self.bands = None;
         self.sections = Default::default();
         self.quiet_frames = 0;
+        if let Some(meter) = &mut self.meter {
+            meter.wave.reset();
+            meter.clear();
+        }
+    }
+
+    fn scope_layout(&self) -> Option<ScopeLayout> {
+        Some(ScopeLayout::Deferred)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(6)
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert_with(|| {
+            let fft = fft_size(self.rate);
+            let wave = WaveWriter::new([fft]);
+            let mut header = [0.0; HEADER];
+            header[..5].fill(-120.0);
+            header[5] = self.rate as f32;
+            header[11..14].fill(1.0);
+            header[14] = POINTS as f32;
+            let view = Arc::new(Readback {
+                wave: wave.readback(),
+                header: header.map(|value| AtomicU32::new(value.to_bits())),
+                reset: AtomicU32::new(0),
+                spectrum: Mutex::new(Spectrum {
+                    analyzer: Analyzer::new(self.rate),
+                    samples: [vec![0.0; fft]],
+                    reset: 0,
+                }),
+            });
+            Meter {
+                wave,
+                levels: [0.0; 5],
+                view,
+            }
+        });
+    }
+
+    fn observed_layers(&self) -> Option<LayerWaves> {
+        let view = Arc::clone(&self.meter.as_ref()?.view);
+        Some(LayerWaves::from_static(move |layer, output| {
+            if layer == -1 { view.read(output) } else { 0 }
+        }))
+    }
+
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        if id != 0 {
+            return false;
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.clear();
+        }
+        true
     }
 
     fn parameter_count(&self) -> u32 {
@@ -146,11 +278,18 @@ impl Processor for Eq3 {
         let bands = self.bands.get_or_insert(target);
         let output_gain = f64::from(((self.params[9] - 0.5) * 48.0 * 0.166_096_4).exp2());
         let mut peak = 0.0_f32;
+        let mut levels = [0.0_f32; 5];
+        if let Some(meter) = &mut self.meter {
+            meter.wave.begin();
+        }
         for frame in frames.iter_mut() {
             for (gain, target) in bands.iter_mut().zip(target) {
                 *gain += (target - *gain) * self.smooth;
             }
             for (channel, sample) in frame.iter_mut().enumerate() {
+                if self.meter.is_some() {
+                    levels[0] = levels[0].max(sample.abs());
+                }
                 let sections = &mut self.sections[channel];
                 let low = cascade(f64::from(*sample), &mut sections[0], low_coeffs, 0);
                 let rest = cascade(f64::from(*sample), &mut sections[1], low_coeffs, 1);
@@ -158,11 +297,40 @@ impl Processor for Eq3 {
                 let high = cascade(rest, &mut sections[3], high_coeffs, 1);
                 let low = cascade(low, &mut sections[4], high_coeffs, 0)
                     + cascade(low, &mut sections[5], high_coeffs, 1);
-                *sample = (output_gain
-                    * (f64::from(bands[0]) * low
-                        + f64::from(bands[1]) * mid
-                        + f64::from(bands[2]) * high)) as f32;
+                let shaped = [
+                    f64::from(bands[0]) * low,
+                    f64::from(bands[1]) * mid,
+                    f64::from(bands[2]) * high,
+                ];
+                *sample = (output_gain * (shaped[0] + shaped[1] + shaped[2])) as f32;
+                if self.meter.is_some() {
+                    for (level, sample) in levels[2..].iter_mut().zip(shaped) {
+                        *level = level.max(sample.abs() as f32);
+                    }
+                }
                 peak = peak.max(sample.abs());
+            }
+            if let Some(meter) = &mut self.meter {
+                meter.wave.push(0, 0.5 * (frame[0] + frame[1]));
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.wave.end();
+            levels[1] = peak;
+            let fall = (-(frames.len() as f64) / (0.3 * self.rate)).exp() as f32;
+            for ((hold, level), slot) in meter.levels.iter_mut().zip(levels).zip(&meter.view.header)
+            {
+                *hold = level.max(*hold * fall);
+                slot.store(db(*hold).to_bits(), Ordering::Relaxed);
+            }
+            for (slot, value) in meter.view.header[9..14].iter().zip([
+                low as f32,
+                high as f32,
+                bands[0],
+                bands[1],
+                bands[2],
+            ]) {
+                slot.store(value.to_bits(), Ordering::Relaxed);
             }
         }
         self.quiet_frames = if silent && peak <= 1.0e-5 {

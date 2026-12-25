@@ -385,6 +385,20 @@ impl Mosaic {
         }
     }
 
+    pub(super) fn observe(&self, contour: &super::Contour) {
+        for bin in 0..64 {
+            let grain = self.directions[0].grains[bin * GRAINS / 64];
+            contour.write(
+                bin,
+                if grain.valid {
+                    grain.descriptor.rms
+                } else {
+                    0.0
+                },
+            );
+        }
+    }
+
     pub(super) fn record_hop(&mut self, a: &Analysis, b: &Analysis) {
         let clock = self.clock();
         let spacing = self.hop.max(self.history / GRAINS);

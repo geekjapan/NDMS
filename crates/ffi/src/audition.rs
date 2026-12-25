@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+mod cache;
+pub(crate) use cache::AuditionCache;
+
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_char};
 use std::path::{Path, PathBuf};

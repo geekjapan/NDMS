@@ -7,14 +7,16 @@ use std::sync::{
     atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-use ndms_effects::{EffectObserver, Frame};
+use ndms_effects::{ActionSender, EffectObserver, Frame};
 use ndms_instruments::{Instrument, MosaicReadback};
 use ndms_midi_effects::{MidiChain, MidiEffectObserver};
 
 use instrument::VoiceReadback;
 
 type MidiObservers = Vec<Option<MidiEffectObserver>>;
-type EffectObservers = Vec<Option<EffectObserver>>;
+
+pub(crate) type AudioObservation = (Option<EffectObserver>, Option<ActionSender>);
+type EffectObservers = Vec<AudioObservation>;
 
 /// Read-only handle for a prepared rack. Create it before moving the rack to audio.
 #[derive(Clone)]
@@ -31,7 +33,7 @@ struct State {
 impl RackReadback {
     pub(crate) fn new<'a>(
         chains: usize,
-        instruments: impl IntoIterator<Item = Option<&'a Instrument>>,
+        instruments: impl IntoIterator<Item = Option<&'a mut Instrument>>,
         midi: Vec<MidiObservers>,
         effects: Vec<EffectObservers>,
     ) -> Self {
@@ -64,8 +66,20 @@ impl RackReadback {
         self.0.midi.get(chain)?.get(index)?.as_ref()
     }
 
+    pub fn bind_device_telemetry(&self, policy: &ndms_effects::DeviceTelemetryPolicy) {
+        for (observer, _) in self.0.effects.iter().flatten() {
+            if let Some(observer) = observer {
+                observer.bind_device_telemetry(policy);
+            }
+        }
+    }
+
     pub fn effect(&self, chain: usize, index: usize) -> Option<&EffectObserver> {
-        self.0.effects.get(chain)?.get(index)?.as_ref()
+        self.0.effects.get(chain)?.get(index)?.0.as_ref()
+    }
+
+    pub fn effect_actions(&self, chain: usize, index: usize) -> Option<&ActionSender> {
+        self.0.effects.get(chain)?.get(index)?.1.as_ref()
     }
 
     pub fn voice_count(&self, chain: usize) -> Option<i32> {
@@ -74,6 +88,10 @@ impl RackReadback {
 
     pub fn mosaic(&self, chain: usize) -> Option<&MosaicReadback> {
         self.0.voices.get(chain)?.mosaic()
+    }
+
+    pub fn instrument_actions(&self, chain: usize) -> Option<&ActionSender> {
+        self.0.voices.get(chain)?.action_sender()
     }
 
     pub fn instrument_scope(&self, chain: usize, output: &mut [f32]) -> usize {

@@ -54,6 +54,7 @@ pub(super) fn prepare(
         write: 0,
         interval: None,
         meter_phase: 0.0,
+        meter: None,
         burst: None,
         manual: false,
         rng: SEED,
@@ -70,6 +71,7 @@ struct BeatRepeat {
     write: usize,
     interval: Option<f64>,
     meter_phase: f32,
+    meter: Option<Box<RepeatMeter>>,
     burst: Option<Burst>,
     manual: bool,
     rng: u32,
@@ -92,10 +94,50 @@ struct Burst {
 }
 
 struct RepeatFilter {
+    hz: f64,
+    octaves: f64,
     mode: usize,
     g: f64,
     k: f64,
     a: f64,
+}
+
+struct RepeatMeter {
+    timelining: bool,
+    levels: [f32; 3],
+    cells: [[f32; 64]; 3],
+    wave: [f32; 128],
+    clock: [f32; 8],
+    cell: usize,
+    wave_column: usize,
+    started: usize,
+    skipped: usize,
+    slice_beats: f32,
+    pitch: f32,
+    filter: [f32; 2],
+}
+
+impl Default for RepeatMeter {
+    fn default() -> Self {
+        Self {
+            timelining: false,
+            levels: [0.0; 3],
+            cells: [[-120.0; 64], [0.0; 64], [0.0; 64]],
+            wave: [0.0; 128],
+            clock: [0.0, 8.0, 4.0, 120.0, 1.0, 1.0, 4.0, 0.0],
+            cell: usize::MAX,
+            wave_column: usize::MAX,
+            started: 0,
+            skipped: 0,
+            slice_beats: 0.25,
+            pitch: 0.0,
+            filter: [0.0; 2],
+        }
+    }
+}
+
+fn repeat_db(level: f32) -> f32 {
+    20.0 * level.max(1e-6).log10()
 }
 
 impl BeatRepeat {
@@ -117,6 +159,12 @@ impl BeatRepeat {
         }
         let slice = (beats * spb).clamp(16.0, (self.ring.len() - 5) as f64);
         let gate = (steps(self.params[5], 16) as f64 / 16.0 * interval * spb).max(slice) as usize;
+        if let Some(meter) = &mut self.meter {
+            meter.started = meter.started.saturating_add(1);
+            meter.slice_beats = (slice / spb) as f32;
+            meter.pitch = 0.0;
+            meter.filter = [0.0; 2];
+        }
         self.burst = Some(Burst {
             forced,
             base: self.write,
@@ -154,6 +202,8 @@ impl Burst {
             let g = (PI * hz.clamp(20.0, 20000.0).min(rate * 0.45) / rate).tan();
             let k = 1.0 / q;
             RepeatFilter {
+                hz,
+                octaves: octaves.max(0.2),
                 mode,
                 g,
                 k,
@@ -196,21 +246,30 @@ impl Processor for BeatRepeat {
         let fade = (0.0015 * self.rate).max(8.0);
         let spb = self.rate * 60.0 / context.bpm.max(1.0);
         let mask = self.ring.len() - 1;
+        let meter_release = (-1.0 / (0.080 * self.rate)).exp() as f32;
+        if let Some(meter) = &mut self.meter {
+            meter.timelining = context.beat.is_finite();
+            meter.clock[1] = (2.0 * interval) as f32;
+            meter.clock[2] = interval as f32;
+            meter.clock[3] = context.bpm as f32;
+            meter.clock[6] = bar as f32;
+        }
 
         for (i, frame) in frames.iter_mut().enumerate() {
-            self.ring[self.write] = *frame;
+            let input = *frame;
+            self.ring[self.write] = input;
             let beat = context.beat + i as f64 / spb;
             let relative = (beat - offset) / interval;
             let index = relative.floor();
             if relative.is_finite() {
                 self.meter_phase = (relative - index) as f32;
             }
-            if self.interval.is_some_and(|previous| index > previous)
-                && !hold
-                && chance > 0.0
-                && self.random() < chance
-            {
-                self.start_burst(interval, spb, false);
+            if self.interval.is_some_and(|previous| index > previous) && !hold {
+                if chance > 0.0 && self.random() < chance {
+                    self.start_burst(interval, spb, false);
+                } else if let Some(meter) = &mut self.meter {
+                    meter.skipped = meter.skipped.saturating_add(1);
+                }
             }
             self.interval = Some(index);
 
@@ -282,12 +341,133 @@ impl Processor for BeatRepeat {
             for (dry, wet) in frame.iter_mut().zip(wet) {
                 *dry = *dry * (1.0 - mix) + (*dry * dry_gain + wet) * mix;
             }
+            if let Some(meter) = &mut self.meter {
+                let signal = |frame: Frame| frame[0].abs().max(frame[1].abs());
+                let input = signal(input);
+                for (previous, value) in
+                    meter
+                        .levels
+                        .iter_mut()
+                        .zip([input, signal(wet), signal(*frame)])
+                {
+                    *previous = if value > *previous {
+                        value
+                    } else {
+                        value + meter_release * (*previous - value)
+                    };
+                }
+                if let Some(burst) = &self.burst {
+                    meter.pitch = (12.0 * burst.speed.log2()) as f32;
+                    meter.filter = burst
+                        .filter
+                        .as_ref()
+                        .map_or([0.0; 2], |filter| [filter.hz as f32, filter.octaves as f32]);
+                }
+                if meter.timelining && beat >= 0.0 {
+                    let phase = (beat / (2.0 * interval)).fract();
+                    let cell = (phase * 64.0) as usize;
+                    let col = ((beat / interval).fract() * 128.0) as usize;
+                    let kind = match self.burst.as_ref() {
+                        None => 0.0,
+                        Some(burst) if burst.pass == 1 => 1.0,
+                        Some(_) => 2.0,
+                    };
+                    let gain = self.burst.as_ref().map_or(0.0, |burst| burst.gain as f32);
+                    let cells = &mut meter.cells;
+                    if cell != meter.cell {
+                        cells[0][cell] = -120.0;
+                        cells[1][cell] = 0.0;
+                        meter.cell = cell;
+                    }
+                    cells[0][cell] = cells[0][cell].max(repeat_db(input));
+                    cells[1][cell] = cells[1][cell].max(kind);
+                    cells[2][cell] = gain;
+                    if col != meter.wave_column {
+                        meter.wave[col] = 0.0;
+                        meter.wave_column = col;
+                    }
+                    meter.wave[col] = meter.wave[col].max(input);
+                    meter.clock[0] = phase as f32;
+                    meter.clock[4] = (beat / bar).floor() as f32 + 1.0;
+                    meter.clock[5] = (beat % bar) as f32 + 1.0;
+                }
+            }
             self.write = (self.write + 1) & mask;
         }
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
-        Some(crate::ScopeLayout::GainOnly)
+        Some(crate::ScopeLayout::Truncated(352))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert_with(Box::<RepeatMeter>::default);
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(16)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.meter else { return };
+        let [phase, window, interval, bpm, bar, beat, beats_per_bar, _] = meter.clock;
+        let (state, pass, passes, forced, gain) =
+            self.burst
+                .as_ref()
+                .map_or((0.0, 0.0, 0.0, 0.0, 0.0), |burst| {
+                    (
+                        if burst.pass == 1 { 1.0 } else { 2.0 },
+                        burst.pass as f32,
+                        if burst.forced {
+                            0.0
+                        } else {
+                            (burst.gate as f64 / burst.slice).ceil() as f32
+                        },
+                        f32::from(u8::from(burst.forced)),
+                        if burst.pass == 1 {
+                            0.0
+                        } else {
+                            burst.gain as f32 * 10.0_f32.powf((self.params[8] - 0.5) * 24.0 / 20.0)
+                        },
+                    )
+                });
+        let [input, repeat, out] = meter.levels.map(repeat_db);
+        output[..30].copy_from_slice(&[
+            input,
+            repeat,
+            out,
+            state,
+            pass,
+            passes,
+            self.meter_phase,
+            phase,
+            window,
+            interval,
+            meter.slice_beats,
+            meter.slice_beats * 60000.0 / bpm.max(1.0),
+            bpm,
+            bar,
+            beat,
+            self.rate as f32,
+            0.0,
+            0.0,
+            forced,
+            gain,
+            meter.pitch,
+            meter.filter[0],
+            meter.filter[1],
+            meter.started as f32,
+            f32::from(u8::from(meter.timelining)),
+            beats_per_bar,
+            beats_per_bar,
+            64.0,
+            128.0,
+            meter.skipped as f32,
+        ]);
+        for (out, cells) in output[32..224].chunks_exact_mut(64).zip(&meter.cells) {
+            out.copy_from_slice(cells);
+        }
+        output[224..].copy_from_slice(&meter.wave);
     }
 
     fn observed_gain(&self) -> f32 {
@@ -299,6 +479,9 @@ impl Processor for BeatRepeat {
         self.write = 0;
         self.interval = None;
         self.meter_phase = 0.0;
+        if let Some(meter) = &mut self.meter {
+            **meter = RepeatMeter::default();
+        }
         self.burst = None;
         self.manual = false;
         self.rng = SEED;
@@ -310,6 +493,9 @@ impl Processor for BeatRepeat {
     fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
         match id {
             0 => {
+                if let Some(meter) = &mut self.meter {
+                    **meter = RepeatMeter::default();
+                }
                 self.burst = None;
                 self.crossfade = 0.0;
                 self.filter_state = [[0.0; 2]; 2];

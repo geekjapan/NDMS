@@ -107,7 +107,7 @@ fn factory_and_legacy_state_sound_like_nota() {
 }
 
 #[test]
-fn malformed_state_and_react_are_reported() {
+fn malformed_state_is_reported_and_react_consumes_the_key() {
     let temp = tempfile::tempdir().unwrap();
     let doc = open(temp.path(), &FACTORY[..3], -1, 39);
     assert!(matches!(
@@ -115,10 +115,19 @@ fn malformed_state_and_react_are_reported() {
         Err(InstrumentError::Invalid(_))
     ));
     let doc = open(temp.path(), FACTORY, 0, 39);
-    assert!(matches!(
-        Instrument::prepare(&doc, &doc.manifest()["tracks"][0], RATE),
-        Err(InstrumentError::Unsupported(_))
-    ));
+    let track = &doc.manifest()["tracks"][0];
+    let mut dry = Instrument::prepare(&doc, track, RATE).unwrap();
+    let mut wet = Instrument::prepare(&doc, track, RATE).unwrap();
+    let mut dry_frames = [[0.0; 2]; 256];
+    let mut wet_frames = [[0.0; 2]; 256];
+    let key = [[0.5; 2]; 256];
+    let note = [on(0, 1, 60)];
+    allocation::assert_no_heap(|| {
+        dry.process(&mut dry_frames, &note);
+        wet.process_with_key(&mut wet_frames, &note, Some(&key));
+    });
+    assert_eq!(&dry_frames[..64], &wet_frames[..64]);
+    assert_ne!(&dry_frames[64..], &wet_frames[64..]);
 }
 
 #[test]

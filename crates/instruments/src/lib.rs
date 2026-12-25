@@ -26,8 +26,9 @@ pub use mosaic::{MosaicReadback, MosaicSourceKey, MosaicZoneAsset, read_mosaic_p
 
 use std::fs::File;
 use std::io::{self, Read};
+use std::sync::Arc;
 
-use ndms_effects::CompressorObserver;
+use ndms_effects::{ActionQueue, ActionSender, CompressorObserver, DeviceAction};
 use ndms_media::{Audio, MediaError};
 use ndms_midi::MidiEvent;
 use ndms_project::{ProjectDocument, ProjectError};
@@ -66,11 +67,40 @@ pub struct Parameter {
     pub units: &'static str,
 }
 
+#[derive(Clone, Copy)]
+pub struct LfoPlayback {
+    pub phase: f32,
+    pub value: f32,
+    pub previous: f32,
+    pub next: f32,
+}
+
+impl Default for LfoPlayback {
+    fn default() -> Self {
+        Self {
+            phase: -1.0,
+            value: 0.0,
+            previous: 0.0,
+            next: 0.0,
+        }
+    }
+}
+
 pub(crate) trait VoiceEngine: Send {
     fn event(&mut self, event: &MidiEvent);
     fn render(&mut self, output: &mut [[f32; 2]]);
+    fn render_with_key(&mut self, output: &mut [[f32; 2]], _: Option<&[[f32; 2]]>) {
+        self.render(output);
+    }
     fn reset(&mut self);
     fn tail_frames(&self) -> u64;
+    fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
+        None
+    }
+    fn apply_action(&mut self, _action: DeviceAction) {}
+    fn audition_active(&self) -> bool {
+        false
+    }
     fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
         None
     }
@@ -82,6 +112,19 @@ pub(crate) trait VoiceEngine: Send {
     }
     fn grain_scope(&self, _: &mut [f32]) -> usize {
         0
+    }
+    fn enable_part_tap(&mut self, _: usize, _: usize) -> Result<(), InstrumentError> {
+        Err(InstrumentError::Unsupported("instrument part tap"))
+    }
+    fn begin_part_block(&mut self) {}
+    fn part_output(&self, _: usize) -> Option<&[[f32; 2]]> {
+        None
+    }
+    fn supports_lfo_preview(&self) -> bool {
+        false
+    }
+    fn lfo_playback(&self, _: usize, _: usize) -> Option<LfoPlayback> {
+        None
     }
     fn active_voices(&self) -> Option<usize> {
         None
@@ -151,6 +194,7 @@ register_instruments! {
 
 pub struct Instrument {
     device: Option<Box<dyn VoiceEngine>>,
+    actions: Option<ActionQueue>,
 }
 
 enum StateSource<'a> {
@@ -204,7 +248,31 @@ impl Instrument {
         let sampler = sampler::Sampler::with_sample(&manifest, Some(audio), state, sample_rate)?;
         Ok(Self {
             device: Some(Box::new(sampler)),
+            actions: None,
         })
+    }
+
+    /// Prepares a Grain leaf against an owned sample sourced by the control thread.
+    pub fn prepare_rack_grain(
+        audio: Arc<Audio>,
+        root: i32,
+        state: Option<&[u8]>,
+        sample_rate: u32,
+    ) -> Result<Self, InstrumentError> {
+        Ok(Self {
+            device: Some(Box::new(grain::Grain::prepare_sample(
+                state,
+                sample_rate,
+                audio,
+                root.clamp(0, 127),
+            )?)),
+            actions: None,
+        })
+    }
+
+    /// Returns the Grain sample synthesized after creating a fresh instrument.
+    pub fn default_grain_sample(sample_rate: u32) -> Result<Audio, InstrumentError> {
+        grain::default_sample(sample_rate)
     }
 
     fn prepare_device(
@@ -219,7 +287,10 @@ impl Instrument {
         let kind = read_kind(instrument)?;
         let bypassed = optional(instrument, "bypassed", Value::as_bool)?.unwrap_or(false);
         if bypassed || kind == -2 {
-            return Ok(Self { device: None });
+            return Ok(Self {
+                device: None,
+                actions: None,
+            });
         }
         let index = REGISTRATIONS
             .iter()
@@ -244,16 +315,32 @@ impl Instrument {
         let device = PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?;
         Ok(Self {
             device: Some(device),
+            actions: None,
         })
     }
 
     /// Renders ordered events for a single track. An event at the end of the block
     /// takes effect on the next frame. The entire output buffer is overwritten.
     pub fn process(&mut self, output: &mut [[f32; 2]], events: &[MidiEvent]) {
+        self.process_with_key(output, events, None);
+    }
+
+    pub fn process_with_key(
+        &mut self,
+        output: &mut [[f32; 2]],
+        events: &[MidiEvent],
+        key: Option<&[[f32; 2]]>,
+    ) {
         output.fill([0.0; 2]);
+        let key_range = |start: usize, end: usize| {
+            key.map(|frames| &frames[start.min(frames.len())..end.min(frames.len())])
+        };
         let Some(device) = &mut self.device else {
             return;
         };
+        if let Some(actions) = &mut self.actions {
+            actions.drain(|action| device.apply_action(action));
+        }
         let mut cursor = 0;
         for event in events {
             let offset = event.frame_offset as usize;
@@ -261,13 +348,14 @@ impl Instrument {
                 break;
             }
             if offset > cursor {
-                device.render(&mut output[cursor..offset]);
+                device.render_with_key(&mut output[cursor..offset], key_range(cursor, offset));
                 cursor = offset;
             }
             device.event(event);
         }
         if cursor < output.len() {
-            device.render(&mut output[cursor..]);
+            let end = output.len();
+            device.render_with_key(&mut output[cursor..], key_range(cursor, end));
         }
     }
 
@@ -283,7 +371,25 @@ impl Instrument {
         }
     }
 
+    /// Attaches an editor action sender before moving the graph to audio.
+    pub fn enable_actions(&mut self) -> Option<ActionSender> {
+        let filter = self.device.as_deref()?.action_filter()?;
+        let actions = self.actions.get_or_insert_with(|| ActionQueue::new(filter));
+        Some(actions.sender().clone())
+    }
+
+    pub fn audition_active(&self) -> bool {
+        self.actions.as_ref().is_some_and(ActionQueue::is_pending)
+            || self
+                .device
+                .as_deref()
+                .is_some_and(VoiceEngine::audition_active)
+    }
+
     pub fn reset(&mut self) {
+        if let Some(actions) = &mut self.actions {
+            actions.drain(|_| {});
+        }
         if let Some(device) = &mut self.device {
             device.reset();
         }
@@ -308,6 +414,33 @@ impl Instrument {
         self.device
             .as_ref()
             .map_or(0, |device| device.grain_scope(output))
+    }
+
+    pub fn enable_part_tap(&mut self, part: usize, block: usize) -> Result<(), InstrumentError> {
+        self.device
+            .as_mut()
+            .ok_or(InstrumentError::Invalid("empty instrument"))?
+            .enable_part_tap(part, block)
+    }
+
+    pub fn begin_part_block(&mut self) {
+        if let Some(device) = &mut self.device {
+            device.begin_part_block();
+        }
+    }
+
+    pub fn part_output(&self, part: usize) -> Option<&[[f32; 2]]> {
+        self.device.as_ref()?.part_output(part)
+    }
+
+    pub fn supports_lfo_preview(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.supports_lfo_preview())
+    }
+
+    pub fn lfo_playback(&self, part: usize, lfo: usize) -> Option<LfoPlayback> {
+        self.device.as_ref()?.lfo_playback(part, lfo)
     }
 
     pub fn active_voices(&self) -> Option<usize> {
@@ -369,6 +502,56 @@ pub fn parameter_values(kind: i32, state: Option<&[u8]>) -> Result<Vec<f32>, Ins
         decode_params(state, &mut values, true)?;
     }
     Ok(values)
+}
+
+/// Preview authored modulation without changing the renderer's playhead or parameter state.
+pub fn instrument_lfo_preview(
+    doc: &ProjectDocument,
+    instrument: &Value,
+    state: Option<&[u8]>,
+    address: [usize; 3],
+    live: Option<LfoPlayback>,
+    output: &mut [f32],
+) -> Result<usize, InstrumentError> {
+    let kind = read_kind(instrument)?;
+    let loaded;
+    let state = if let Some(state) = state {
+        Some(state)
+    } else {
+        loaded = load_state(doc, instrument)?;
+        loaded.as_deref()
+    };
+    match kind {
+        1 if address == [0, 0, 0] => {
+            sampler::lfo_preview(&instrument["sampler"], state, live, output)
+        }
+        kind if kind == i64::from(twin::REGISTRATION.kind) => {
+            twin::lfo_preview(state, address, live, output)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// Draw the selected Twin modulation effect using its saved type, rate and depth.
+pub fn instrument_mod_fx_preview(
+    doc: &ProjectDocument,
+    instrument: &Value,
+    state: Option<&[u8]>,
+    part: usize,
+    side: usize,
+    output: &mut [[f32; 3]],
+) -> Result<usize, InstrumentError> {
+    if read_kind(instrument)? != i64::from(twin::REGISTRATION.kind) {
+        return Ok(0);
+    }
+    let loaded;
+    let state = if let Some(state) = state {
+        Some(state)
+    } else {
+        loaded = load_state(doc, instrument)?;
+        loaded.as_deref()
+    };
+    twin::mod_fx_preview(state, part, side, output)
 }
 
 /// Resolves a project's instrument state and reads its normalized controls.

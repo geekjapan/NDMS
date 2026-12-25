@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/event.h>
 #include <sys/select.h>
 #include <time.h>
@@ -16,6 +17,8 @@
 struct probe_counts {
     uint64_t waits;
     uint64_t file_operations;
+    uint64_t allocations;
+    uint64_t frees;
 };
 
 static _Atomic(pthread_t) traced_thread;
@@ -108,3 +111,26 @@ static int probe_openat(int directory, const char *path, int flags, ...) {
     return openat(directory, path, flags);
 }
 INTERPOSE(probe_openat, openat)
+
+#ifdef NDMS_RT_ALLOCATOR
+COUNTED(void *, malloc, allocations, (size_t size), (size))
+COUNTED(void *, calloc, allocations, (size_t n, size_t size), (n, size))
+COUNTED(void *, aligned_alloc, allocations, (size_t align, size_t size), (align, size))
+COUNTED(int, posix_memalign, allocations, (void **out, size_t align, size_t size), (out, align, size))
+
+static void *probe_realloc(void *pointer, size_t size) {
+    if (is_traced()) {
+        counts.allocations++;
+        if (pointer) counts.frees++;
+    }
+    return realloc(pointer, size);
+}
+INTERPOSE(probe_realloc, realloc)
+
+static void probe_free(void *pointer) {
+    if (pointer && is_traced()) counts.frees++;
+    free(pointer);
+}
+INTERPOSE(probe_free, free)
+
+#endif

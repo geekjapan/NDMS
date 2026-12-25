@@ -175,6 +175,10 @@ impl LoopPlayback {
         let fade_length = self.fade_frames.end - self.fade_frames.start;
         let edge = (3.0 * self.timing.sample_rate / 1000.0).min(fade_length * 0.5);
         let joined = self.fixed_edges.unwrap_or(self.joined_edges);
+        let cache = match &self.source {
+            Source::Warp(warp) => warp.ready_cache(),
+            _ => None,
+        };
         let mut occurrence: Option<Occurrence> = None;
         for (i, output) in output.iter_mut().enumerate() {
             let frame = (start + i as u64) as f64;
@@ -201,7 +205,7 @@ impl LoopPlayback {
                         * self.timing.sample_rate
                 }
             };
-            let Some([left, right]) = self.source.sample(audio, progress) else {
+            let Some([left, right]) = self.source.sample(audio, progress, cache) else {
                 continue;
             };
             let (volume, pan, adsr) = envelopes.map_or((1.0, 0.0, 1.0), |env| {
@@ -218,9 +222,14 @@ impl LoopPlayback {
 }
 
 impl Source {
-    fn sample(&self, audio: &Audio, progress: f64) -> Option<[f32; 2]> {
+    fn sample(
+        &self,
+        audio: &Audio,
+        progress: f64,
+        cache: Option<&crate::WarpPcm>,
+    ) -> Option<[f32; 2]> {
         match self {
-            Self::Warp(warp) => warp.loop_sample(audio, progress),
+            Self::Warp(warp) => warp.loop_sample(audio, progress, cache),
             Self::Varispeed {
                 frames,
                 ratio,

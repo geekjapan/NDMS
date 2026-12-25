@@ -13,9 +13,9 @@ use std::{
 };
 
 use crate::{
-    ApprovedBinary, AudioBlock, EditorInfo, ParameterEvent, ParameterTiming, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState,
-    wire::{self, MAX_EVENTS, Reply, Request, WORKER_ARGUMENT},
+    ApprovedBinary, AudioBlock, EditorInfo, MidiEvent, ParameterEvent, ParameterTiming,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
+    wire::{self, MAX_EVENTS, MAX_MIDI_EVENTS, Reply, Request, WORKER_ARGUMENT},
 };
 
 /// Runs discovery in the scanner worker for the approved set only.
@@ -102,6 +102,25 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
+    pub fn parameter_text(&mut self, id: u32) -> Result<String, PluginError> {
+        match self.process.request(&Request::ParameterText { id })? {
+            Reply::ParameterText(text) => Ok(text),
+            _ => Err(PluginError::Protocol("expected parameter text")),
+        }
+    }
+
+    pub fn take_last_touched(&mut self) -> Result<Option<u32>, PluginError> {
+        match self.process.request(&Request::TakeLastTouched)? {
+            Reply::LastTouched(id) => Ok(id),
+            _ => Err(PluginError::Protocol("expected editor gesture")),
+        }
+    }
+
+    pub fn set_automatic_sleep(&mut self, automatic: bool) -> Result<(), PluginError> {
+        self.process
+            .expect_done(&Request::SetSleepMode { automatic })
+    }
+
     pub fn open(
         worker: &Path,
         id: PluginId,
@@ -172,6 +191,24 @@ impl PluginHost {
         input: &AudioBlock,
         events: &[ParameterEvent],
     ) -> Result<AudioBlock, PluginError> {
+        self.process_with_midi(input, events, &[])
+    }
+
+    pub fn process_with_midi(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+        midi: &[MidiEvent],
+    ) -> Result<AudioBlock, PluginError> {
+        if (!self.info.instrument && !midi.is_empty())
+            || midi.len() > MAX_MIDI_EVENTS
+            || midi.iter().any(|event| !event.is_valid())
+            || midi
+                .windows(2)
+                .any(|pair| pair[0].frame_offset > pair[1].frame_offset)
+        {
+            return Err(PluginError::InvalidRequest("invalid instrument MIDI block"));
+        }
         if self.info.parameter_timing == ParameterTiming::BlockStart
             && events.iter().any(|event| event.frame_offset != 0)
         {
@@ -195,6 +232,7 @@ impl PluginHost {
         let Reply::Audio(output) = self.process.request(&Request::Process {
             input: input.to_vec(),
             events: events.to_vec(),
+            midi: midi.to_vec(),
         })?
         else {
             return Err(PluginError::Protocol("expected rendered audio"));

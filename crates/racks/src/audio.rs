@@ -375,10 +375,10 @@ impl PreparedChain {
 }
 
 impl AudioChild {
-    pub(crate) fn observe(&mut self) -> Option<ndms_effects::EffectObserver> {
+    pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
-            Self::Effect(effect) => effect.enable_observation(),
-            Self::Bypassed => None,
+            Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),
+            Self::Bypassed => (None, None),
         }
     }
 

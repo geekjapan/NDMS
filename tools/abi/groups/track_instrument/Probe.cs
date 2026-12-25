@@ -238,6 +238,84 @@ using (var playback = new Engine())
     Call("nota_track_mosaic_zone_sample_id");
 }
 
+float[] RenderFlux(string path, int sourceKind, int part)
+{
+    using var playback = new Engine();
+    playback.SetOfflineRender(true, 48000);
+    var flux = playback.Tracks.AddInstrument(InstrumentKind.FluxSynth);
+    var parameters = new float[] { 0.34f, 0.28f, 1f, 0f, 0f, 0.45f, 0.40f,
+        0.62f, 0.55f, 0f, 0f, 0.50f, 0.70f };
+    var state = new byte[parameters.Length * sizeof(float)];
+    Buffer.BlockCopy(parameters, 0, state, 0, state.Length);
+    Check(flux.SetInstrumentStateUndoable(state), "Author Flux React parameters");
+    var key = sourceKind switch
+    {
+        2 => playback.Tracks.AddInstrument(InstrumentKind.RhythmMachine),
+        3 => playback.Tracks.AddInstrument(InstrumentKind.InstrumentRack),
+        _ => playback.Tracks.AddAudio(),
+    };
+    Check(flux.Devices.DoesInstrumentAcceptSidechain() && !key.Devices.DoesInstrumentAcceptSidechain(),
+        "Flux sidechain capability");
+    key.DisconnectOutput();
+    flux.Clips.SetNotes(flux.Clips.AddMidi(0, 2), new[] { new MidiNote(60, 0, 1, 0.8f) });
+    if (sourceKind == 3)
+    {
+        int chain = key.Devices.EffectRackAt(-1).AddChain((int)InstrumentKind.Synth);
+        Check(chain >= 0, "Add the Rack source chain");
+        key.Clips.SetNotes(key.Clips.AddMidi(0, 2), new[] { new MidiNote(60, 0, 1, 0.8f) });
+        var automation = playback.MasterTrack.Automation;
+        int lane = automation.Add(AutomationTarget.Tempo);
+        Check(lane >= 0, "Add dynamic tempo");
+        automation.SetPoints(lane, new[] { new AutomationPoint(0, 120), new AutomationPoint(0.25, 100) });
+        if (part >= 0) part = chain;
+    }
+    else if (sourceKind == 2)
+        key.Clips.SetNotes(key.Clips.AddMidi(0, 2), new[] { new MidiNote(36, 0, 1, 0.9f) });
+    else
+        key.Clips.AddAudio(path, 0);
+    Check(flux.Devices.GetInstrumentSidechainKey() is { SourceTrackId: -1, Part: -1 }, "Internal key");
+    Check(flux.Devices.SetInstrumentSidechainKey(key.Id, 8) == -1, "Invalid source part");
+    if (sourceKind == 1)
+    {
+        flux.Devices.SetInstrumentSidechainSource(key.Id);
+        Check(flux.Devices.GetInstrumentSidechainSource() == key.Id, "Whole-track source");
+    }
+    else if (sourceKind == 2 || (sourceKind == 3 && part >= 0))
+    {
+        Check(flux.Devices.SetInstrumentSidechainKey(key.Id, part) == 0 &&
+            flux.Devices.GetInstrumentSidechainKey() is { } route &&
+            route.SourceTrackId == key.Id && route.Part == part, "Set a specific source part");
+    }
+    var output = new float[4096];
+    playback.Transport.Play();
+    playback.RenderOffline(output, 48000);
+    return output;
+}
+
+double Difference(float[] first, float[] second)
+{
+    double distance = 0;
+    for (int i = 0; i < first.Length; ++i)
+    {
+        double sample = first[i] - second[i];
+        distance += sample * sample;
+    }
+    return distance;
+}
+
+var keyPath = Path.Combine(args[0], "long-impulse-managed.wav");
+var dryFlux = RenderFlux(keyPath, 0, -1);
+Check(Difference(dryFlux, RenderFlux(keyPath, 1, -1)) > 0.01, "Whole-track key changes Flux PCM");
+Check(Difference(dryFlux, RenderFlux(keyPath, 2, 0)) > 0.001, "Kick part changes Flux PCM");
+Check(Difference(dryFlux, RenderFlux(keyPath, 2, 1)) < 0.000001, "A silent snare part leaves PCM unchanged");
+Check(Difference(RenderFlux(keyPath, 3, -2), RenderFlux(keyPath, 3, 0)) > 0.001,
+    "Dynamic-tempo Rack chain reaches Flux throughout each mixer block");
+Call("nota_track_instrument_accepts_sidechain");
+Call("nota_track_set_instrument_sidechain_source");
+Call("nota_track_instrument_sidechain_source");
+Call("nota_track_set_instrument_sidechain_key");
+Call("nota_track_instrument_sidechain_key");
+
 using (var playback = new Engine())
 {
     playback.SetOfflineRender(true, 48000);
@@ -259,4 +337,52 @@ using (var playback = new Engine())
     Check(pentad.ReadHeldNotes(pitches) == 1 && pitches[0] == 59, "Pentad release");
     Call("nota_track_active_voices");
     Call("nota_track_held_notes");
+}
+
+using (var previewEngine = new Engine())
+{
+    int Parameter(InstrumentEdit instrument, string id)
+    {
+        for (int index = 0; index < instrument.Count; ++index)
+            if (instrument.Id(index) == id) return index;
+        throw new InvalidOperationException($"Missing authored control {id}");
+    }
+    previewEngine.SetOfflineRender(true, 48000);
+    var samplerTrack = previewEngine.Tracks.AddInstrument(InstrumentKind.Sampler);
+    var samplerEdit = samplerTrack.Devices.EditInstrument();
+    samplerEdit.Set(Parameter(samplerEdit, "lfoshape"), 0.25f);
+    var wave = new float[8];
+    var idle = samplerEdit.ReadLfoPreview(0, wave);
+    Check(idle.Count == 8 && idle.Phase == -1 && wave[0] == -1 && wave[4] == 1,
+        "Sampler's authored triangle");
+
+    var twinTrack = previewEngine.Tracks.AddInstrument(InstrumentKind.Twin);
+    var twinEdit = twinTrack.Devices.EditInstrument();
+    using var preset = new MemoryStream();
+    using var writer = new BinaryWriter(preset);
+    writer.Write(new byte[] { (byte)'T', (byte)'W', (byte)'N', (byte)'1' });
+    writer.Write(twinEdit.Count);
+    for (int index = 0; index < twinEdit.Count; ++index)
+        writer.Write(twinEdit.Id(index) switch
+        {
+            "lo.a.lfo1shape" or "lo.a.modfxdepth" => 0.4f,
+            "lo.a.modfxtype" => 1f,
+            "lo.a.modfxrate" => 0f,
+            _ => twinEdit.Default(index),
+        });
+    Check(twinTrack.SetInstrumentStateUndoable(preset.ToArray()), "Author a Twin preset");
+    Check(twinEdit.ReadLfoPreview(0, wave).Count == wave.Length &&
+        wave[0] == 1 && wave[4] == 0 && wave[7] == -0.75f, "Twin's authored descending LFO");
+    var channels = new float[15];
+    Check(twinEdit.ReadModulationEffectPreview(channels) == 3 &&
+        channels[0] == 0 && channels[1] > 0.34f && channels[2] < -0.34f &&
+        Math.Abs(channels[3] - 0.4f) < 0.001f, "Twin's authored three-voice modulation");
+    Check(twinEdit.ReadModulationEffectPreview(channels, side: 1) == 1 &&
+        channels[1] == 0 && channels[2] == 0, "Independent Twin side selection");
+    previewEngine.Midi.NoteOn(twinTrack, 60, 0.8f);
+    previewEngine.RenderOffline(new float[512], 48000);
+    var active = twinEdit.ReadLfoPreview(0, wave);
+    Check(active.Count == wave.Length && active.Phase is >= 0 and < 1, "Live Twin LFO playhead");
+    Call("nota_instrument_lfo_preview");
+    Call("nota_instrument_mod_fx_preview");
 }

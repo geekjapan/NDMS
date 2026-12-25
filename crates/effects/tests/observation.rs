@@ -89,6 +89,7 @@ fn scoped_histories_and_replacement_keep_separate_observers() {
     let filter_meter = filter.enable_observation().unwrap();
     let mut scope = [0.0; EFFECT_SCOPE_CAPACITY];
     assert_eq!(filter_meter.read_scope(&mut scope[..5]), 5);
+    assert_eq!(filter_meter.read_layer_wave(0, &mut scope), 0);
     render(&mut filter, 12, 440.0, 0.75, 0);
     assert_eq!(filter_meter.read_scope(&mut scope), 6160);
     assert!((scope[0] - 0.34).abs() < 0.001);
@@ -168,4 +169,305 @@ fn stateful_waveform_and_scope_follow_the_loaded_asset() {
     assert!(scope.contains(&1.0));
     assert_eq!(loaded.read_layer_wave(3, &mut scope), 35);
     assert!(scope.contains(&1.0));
+}
+
+#[test]
+fn observed_scope_layouts_keep_native_return_lengths() {
+    for (kind, length, first, verify) in [
+        (0, 1040, 1, 5),
+        (1, 6158, 14, 4),
+        (2, 5131, 11, 4),
+        (3, 5131, 11, 4),
+        (7, 6160, 1, 9),
+        (8, 2128, 1, 25),
+        (9, 32, 1, 11),
+        (10, 1196, 1, 8),
+        (11, 352, 1, 15),
+        (13, 1056, 1, 18),
+        (15, 35, 6, 32),
+        (16, 272, 1, 7),
+        (18, 21, 1, 17),
+        (19, 416, 1, 10),
+        (20, 22, 22, 7),
+        (21, 20, 20, 13),
+        (22, 22, 22, 18),
+        (23, 32, 1, 10),
+        (24, 32, 1, 10),
+        (25, 32, 1, 14),
+        (26, 100, 1, 68),
+        (29, 11, 1, 7),
+    ] {
+        let mut effect = fx(kind, &[], None);
+        let observer = effect.enable_observation().unwrap();
+        let mut scope = [0.0; EFFECT_SCOPE_CAPACITY];
+        assert_eq!(
+            observer.read_scope(&mut scope[..first - 1]),
+            0,
+            "kind {kind}"
+        );
+        assert_eq!(
+            observer.read_scope(&mut scope[..first]),
+            first,
+            "kind {kind}"
+        );
+        render(&mut effect, 40, 440.0, 0.8, 0);
+        assert_eq!(observer.read_scope(&mut scope), length, "kind {kind}");
+        assert!(
+            scope[..length].iter().all(|value| value.is_finite()),
+            "kind {kind}"
+        );
+        assert!(scope[verify] > 0.0, "kind {kind} slot {verify}: {scope:?}");
+    }
+}
+
+#[test]
+fn opt_in_observation_does_not_allocate_or_free_during_processing() {
+    let mut scope = [0.0; EFFECT_SCOPE_CAPACITY];
+    for kind in [
+        0, 1, 2, 3, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 29,
+    ] {
+        let mut effect = fx(kind, &[], None);
+        let observer = effect.enable_observation().unwrap();
+        observer.read_scope(&mut scope);
+        let count = HEAP_OPS.with(|operations| {
+            operations.set(Some(0));
+            render(&mut effect, 12, 440.0, 0.75, 0);
+            effect.reset();
+            operations.replace(None).unwrap()
+        });
+        assert_eq!(count, 0, "kind {kind}");
+    }
+}
+
+struct TrackedAllocator;
+
+thread_local! {
+    static HEAP_OPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn record_allocation() {
+    HEAP_OPS.with(|count| {
+        if let Some(value) = count.get() {
+            count.set(Some(value + 1));
+        }
+    });
+}
+
+#[global_allocator]
+static ALLOCATOR: TrackedAllocator = TrackedAllocator;
+
+unsafe impl std::alloc::GlobalAlloc for TrackedAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        record_allocation();
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        record_allocation();
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        record_allocation();
+        unsafe { std::alloc::System.realloc(ptr, layout, size) }
+    }
+}
+
+#[test]
+fn fusion_contour_reports_current_filter_bank_and_stft_output() {
+    let mut contour = [0.0; 64];
+    for algorithm in [0.0, 4.0 / 14.0] {
+        let mut fusion = fx(29, &[(4, algorithm)], None);
+        let observer = fusion.enable_observation().unwrap();
+        render(&mut fusion, 40, 440.0, 0.8, 0);
+        let mut scope = [0.0; 11];
+        assert_eq!(observer.read_scope(&mut scope), 11);
+        assert!(scope[0] > 0.7 && scope[4] > 0.7);
+        assert_eq!(&scope[2..4], &[0.0; 2]);
+        assert_eq!(&scope[6..10], &[0.0, 1.0, 0.0, 0.0]);
+        assert!((scope[10] - fusion.latency_frames() as f32 * 1000.0 / RATE as f32).abs() < 1e-5);
+        assert_eq!(observer.read_layer_wave(0, &mut contour), 0);
+        assert_eq!(observer.read_layer_wave(1, &mut contour), 64);
+        assert!(
+            contour.iter().any(|&value| value > 0.05),
+            "algorithm {algorithm}: {contour:?}"
+        );
+        assert!(contour.iter().all(|value| (0.0..=1.0).contains(value)));
+        fusion.reset();
+        assert_eq!(observer.read_layer_wave(1, &mut contour[..7]), 7);
+        assert_eq!(&contour[..7], &[0.0; 7]);
+    }
+}
+
+#[test]
+fn eq3_meter_and_window_match_pinned_native() {
+    let mut effect = fx(16, &[(10, 1.0)], None);
+    let observer = effect.enable_observation().unwrap();
+    let mut scope = [0.0; 272];
+    assert_eq!(observer.read_scope(&mut scope[..16]), 16);
+    assert_eq!(scope[7], 0.0);
+    render(&mut effect, 50, 440.0, 0.9, 0);
+    assert_eq!(observer.read_scope(&mut scope), 272);
+    for (index, expected) in [
+        (0, -0.91527),
+        (1, -0.91535),
+        (2, -19.05529),
+        (3, -1.78409),
+        (4, -37.44705),
+        (9, 250.0061),
+        (10, 2499.7961),
+        (130, -1.00654),
+        (131, -1.84473),
+        (132, -5.32206),
+    ] {
+        assert!(
+            (scope[index] - expected).abs() < 0.015,
+            "slot {index}: {}",
+            scope[index]
+        );
+    }
+    assert_eq!(scope[7], 1.0);
+    assert_eq!(observer.read_layer_wave(0, &mut scope), 0);
+    effect.reset();
+    assert_eq!(observer.read_scope(&mut scope), 272);
+    assert_eq!(scope[7], 0.0);
+    assert_eq!(&scope[..5], &[-120.0; 5]);
+    assert!(scope[16..].iter().all(|&point| point == -150.0));
+}
+
+#[test]
+fn dynamic_eq_preserves_legacy_and_extended_analyzer_reads() {
+    let mut effect = fx(
+        13,
+        &[(1, 2.0), (2, 440.0), (5, 1.0), (6, -55.0), (7, -20.0)],
+        None,
+    );
+    let observer = effect.enable_observation().unwrap();
+    let mut scope = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut scope[..32]), 32);
+    assert_eq!(scope[22], 96.0);
+    assert_eq!(scope[18], 0.0);
+    render(&mut effect, 50, 440.0, 0.9, 0);
+    assert_eq!(observer.read_scope(&mut scope[..128]), 128);
+    assert!((scope[0] + 20.0).abs() < 0.001);
+    assert_eq!(scope[18], 1.0);
+    assert!(scope[32..128].iter().any(|&point| point > -30.0));
+    assert_eq!(observer.read_scope(&mut scope), 1056);
+    assert_eq!(scope[22], 256.0);
+    assert!(scope[32..288].iter().any(|&point| point > -3.0));
+    assert!(scope[288..544].iter().any(|&point| point > -30.0));
+    assert_eq!(&scope[800..], &[-150.0; 256]);
+    assert_eq!(observer.read_layer_wave(0, &mut scope), 0);
+}
+
+#[test]
+fn equalizer_spectrum_reads_external_key_without_changing_program_audio() {
+    let mut plain = fx(0, &[], None);
+    let mut observed = fx(0, &[], None);
+    let meter = observed.enable_observation().unwrap();
+    let program = [[0.25; 2]; 256];
+    let key = std::array::from_fn::<_, 256, _>(|index| {
+        [(std::f32::consts::TAU * index as f32 / 64.0).sin() * 0.5; 2]
+    });
+    for block in 0..40 {
+        let hint = ProcessContext {
+            start_frame: block * 256,
+            beat: 0.0,
+            bpm: 120.0,
+            beats_per_bar: 4.0,
+            sidechain: Some(ndms_effects::Sidechain {
+                frames: &key,
+                gain_db: 0.0,
+                mix: 1.0,
+            }),
+        };
+        let (mut reference, mut actual) = (program, program);
+        plain.process(&mut reference, hint);
+        observed.process(&mut actual, hint);
+        assert_eq!(actual, reference);
+    }
+    let mut scope = [0.0; 1040];
+    assert_eq!(meter.read_scope(&mut scope), 1040);
+    assert_eq!(&scope[8..10], &[1.0; 2]);
+    assert!(scope[784..].iter().any(|&point| point > -10.0));
+}
+
+#[test]
+fn vintage_scope_uses_native_transfer_curve_and_live_wow_history() {
+    let mut vintage = fx(8, &[], None);
+    let observer = vintage.enable_observation().unwrap();
+    let mut scope = [0.0; 2128];
+    render(&mut vintage, 50, 440.0, 0.9, 0);
+    assert_eq!(observer.read_scope(&mut scope), 2128);
+    for (slot, expected) in [
+        (0, 0.8999875),
+        (5, 288.0),
+        (6, 0.5499357),
+        (7, 7.000515),
+        (8, 7.163578),
+        (9, 9.142284),
+        (10, 11570.0),
+        (11, -45.68636),
+        (12, 0.2885624),
+        (15, -11.5629),
+        (17, -19.44242),
+        (19, -26.73328),
+    ] {
+        assert!(
+            (scope[slot] - expected).abs() < 0.02,
+            "slot {slot}: {}",
+            scope[slot]
+        );
+    }
+    assert!(scope[80..1104].iter().any(|&point| point.abs() > 2.0));
+    assert!(scope[1104..].iter().any(|&point| point.abs() > 2.0));
+    assert_eq!(observer.read_scope(&mut scope[..47]), 47);
+    vintage.reset();
+    observer.read_scope(&mut scope);
+    assert_eq!(scope[0], 0.0);
+    assert!(scope[80..].iter().all(|&point| point == 0.0));
+}
+
+#[test]
+fn lens_trace_keeps_pass_through_pcm_and_captures_key_with_trigger() {
+    let mut lens = fx(22, &[(15, 1.0 / 3.0)], None);
+    let observer = lens.enable_observation().unwrap();
+    let mut expected = [[0.0; 2]; 256];
+    for (i, frame) in expected.iter_mut().enumerate() {
+        *frame = [0.8 * (std::f32::consts::TAU * i as f32 / 64.0).sin(); 2];
+    }
+    let key = [[0.25; 2]; 256];
+    for block in 0..8 {
+        let mut pcm = expected;
+        lens.process(
+            &mut pcm,
+            ProcessContext {
+                start_frame: block * 256,
+                beat: 0.0,
+                bpm: 120.0,
+                beats_per_bar: 4.0,
+                sidechain: Some(ndms_effects::Sidechain {
+                    frames: &key,
+                    gain_db: 0.0,
+                    mix: 1.0,
+                }),
+            },
+        );
+        assert_eq!(pcm, expected);
+    }
+    let mut raw = [0.0; 512];
+    let count = observer.read_layer_wave(3, &mut raw);
+    assert_eq!(count, 77);
+    assert!(raw[..count].iter().any(|&value| value > 0.7));
+    assert_eq!(observer.read_layer_wave(2, &mut raw), 512);
+    assert!(raw.contains(&0.8));
+    assert_eq!(observer.read_layer_wave(5, &mut raw), 512);
+    assert_eq!(raw, [0.25; 512]);
+    assert_eq!(observer.read_layer_wave(0, &mut raw), 512);
+    assert!(raw.iter().any(|&db| db > -30.0));
+    assert_eq!(observer.read_layer_wave(1, &mut raw), 512);
+    assert!(raw.iter().any(|&db| db > -30.0));
+    assert_eq!(observer.read_layer_wave(4, &mut raw), 256);
+    assert_eq!(observer.read_layer_wave(-1, &mut raw), 0);
+    assert!(raw[..256].iter().any(|&level| level > 0.5));
 }

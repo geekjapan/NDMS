@@ -287,15 +287,154 @@ static void mosaic_readback(const char *path) {
     nota_engine_destroy(engine);
 }
 
+static void render_flux(const char *path, int source_kind, int part, float output[4096]) {
+    NotaEngine *engine = nota_engine_create();
+    assert(engine && nota_engine_set_offline_render(engine, 1, 48000.0) == NOTA_OK);
+    const int32_t flux = nota_engine_add_flux_synth_track(engine);
+    assert(flux > 0 && nota_track_instrument_accepts_sidechain(engine, flux) == 1);
+    const float state[] = {0.34f, 0.28f, 1.0f, 0.0f, 0.0f, 0.45f, 0.40f,
+                           0.62f, 0.55f, 0.0f, 0.0f, 0.50f, 0.70f};
+    assert(nota_track_instrument_set_state_undoable(engine, flux, (const uint8_t *)state, sizeof state) == 1);
+    const int32_t source = source_kind == 2 ? nota_engine_add_rhythm_track(engine)
+        : source_kind == 3 ? nota_engine_add_instrument_rack_track(engine) : nota_engine_add_audio_track(engine);
+    assert(source > 0 && nota_track_instrument_accepts_sidechain(engine, source) == 0);
+    assert(nota_track_set_main_output(engine, source, -1) == NOTA_MAIN_OUTPUT_OK);
+    const NotaNoteData tone = {.pitch = 60, .start_beat = 0, .length_beats = 1, .velocity = 0.8f};
+    assert(nota_track_add_midi_clip(engine, flux, 0, 2) == 0);
+    assert(nota_clip_set_notes(engine, flux, 0, &tone, 1) == NOTA_OK);
+    if (source_kind == 3) {
+        int32_t chain = nota_rack_add_chain(engine, source, 0);
+        assert(chain >= 0);
+        assert(nota_track_add_midi_clip(engine, source, 0, 2) == 0);
+        assert(nota_clip_set_notes(engine, source, 0, &tone, 1) == NOTA_OK);
+        const int32_t master = nota_engine_master_track_id(engine);
+        const int32_t lane = nota_track_add_automation_lane(engine, master, 6, -1, -1);
+        const NotaAutomationPoint tempo[] = {{0, 120, 0}, {0.25, 100, 0}};
+        assert(lane >= 0 && nota_track_automation_set_points(engine, master, lane, tempo, 2) == NOTA_OK);
+        if (part >= 0) part = chain;
+    } else if (source_kind == 2) {
+        const NotaNoteData kick = {.pitch = 36, .start_beat = 0, .length_beats = 1, .velocity = 0.9f};
+        assert(nota_track_add_midi_clip(engine, source, 0, 2) == 0);
+        assert(nota_clip_set_notes(engine, source, 0, &kick, 1) == NOTA_OK);
+    } else {
+        assert(nota_track_add_audio_clip(engine, source, path, 0) == 0);
+    }
+    int32_t route_source = -2, route_part = -2;
+    assert(nota_track_instrument_sidechain_key(engine, flux, &route_source, &route_part) == 0 &&
+           route_source == -1 && route_part == -1);
+    assert(nota_track_set_instrument_sidechain_key(engine, flux, source, 8) == -1);
+    if (source_kind == 1) {
+        nota_track_set_instrument_sidechain_source(engine, flux, source);
+        assert(nota_track_instrument_sidechain_source(engine, flux) == source);
+        assert(nota_track_instrument_sidechain_key(engine, flux, &route_source, &route_part) == 0 &&
+               route_source == source && route_part == -1);
+    } else if (source_kind == 2 || (source_kind == 3 && part >= 0)) {
+        assert(nota_track_set_instrument_sidechain_key(engine, flux, source, part) == 0);
+        assert(nota_track_instrument_sidechain_key(engine, flux, &route_source, &route_part) == 0 &&
+               route_source == source && route_part == part);
+    }
+    assert(nota_transport_play(engine) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, output, 2048, 48000.0) == NOTA_OK);
+    nota_engine_destroy(engine);
+}
+
+static void flux_sidechain(const char *path) {
+    float dry[4096], track[4096], pad[4096], quiet_pad[4096], rack[4096], dry_rack[4096];
+    render_flux(path, 0, -1, dry);
+    render_flux(path, 1, -1, track);
+    render_flux(path, 2, 0, pad);
+    render_flux(path, 2, 1, quiet_pad);
+    render_flux(path, 3, 0, rack);
+    render_flux(path, 3, -2, dry_rack);
+    double track_difference = 0, part_difference = 0, quiet_difference = 0, rack_difference = 0;
+    for (size_t i = 0; i < 4096; ++i) {
+        double a = track[i] - dry[i], b = pad[i] - dry[i], c = quiet_pad[i] - dry[i];
+        track_difference += a * a;
+        part_difference += b * b;
+        quiet_difference += c * c;
+        double d = rack[i] - dry_rack[i];
+        rack_difference += d * d;
+    }
+    assert(track_difference > 0.01 && part_difference > 0.001 && quiet_difference < 0.000001);
+    assert(rack_difference > 0.001);
+    CALL(nota_track_instrument_accepts_sidechain);
+    CALL(nota_track_set_instrument_sidechain_source);
+    CALL(nota_track_instrument_sidechain_source);
+    CALL(nota_track_set_instrument_sidechain_key);
+    CALL(nota_track_instrument_sidechain_key);
+}
+
+static int32_t parameter(NotaEngine *engine, int32_t track, const char *id) {
+    int32_t count = nota_plugin_param_count(engine, track, -1);
+    for (int32_t i = 0; i < count; ++i) {
+        const char *key = nota_plugin_param_id(engine, track, -1, i);
+        if (key && strcmp(key, id) == 0) return i;
+    }
+    return -1;
+}
+
+static void instrument_previews(void) {
+    NotaEngine *engine = nota_engine_create();
+    assert(engine && nota_engine_set_offline_render(engine, 1, 48000.0) == NOTA_OK);
+    int32_t sampler = nota_engine_add_sampler_instrument_track(engine);
+    int32_t shape = parameter(engine, sampler, "lfoshape");
+    assert(shape >= 0 && nota_plugin_param_set(engine, sampler, -1, shape, 0.25f) == NOTA_OK);
+    NotaLfoPreviewPosition pos;
+    float lfo[8];
+    assert(nota_instrument_lfo_preview(engine, sampler, -1, -1, 0, 0, 0, lfo, 8, &pos) == 8);
+    assert(pos.phase == -1.0f && lfo[0] == -1.0f && lfo[4] == 1.0f);
+    assert(nota_instrument_lfo_preview(engine, sampler, -1, -1, 0, 1, 0, lfo, 8, &pos) == 0);
+
+    int32_t twin = nota_engine_add_twin_track(engine);
+    int32_t lfo_shape = parameter(engine, twin, "lo.a.lfo1shape");
+    int32_t fx_type = parameter(engine, twin, "lo.a.modfxtype");
+    int32_t fx_depth = parameter(engine, twin, "lo.a.modfxdepth");
+    int32_t fx_rate = parameter(engine, twin, "lo.a.modfxrate");
+    assert(lfo_shape >= 0 && fx_type >= 0 && fx_depth >= 0 && fx_rate >= 0);
+    const int32_t count = nota_plugin_param_count(engine, twin, -1);
+    assert(count > 0 && count < 4096);
+    uint8_t preset[8 + 4096 * sizeof(float)] = {'T', 'W', 'N', '1'};
+    const uint32_t parameter_count = (uint32_t)count;
+    memcpy(preset + 4, &parameter_count, sizeof parameter_count);
+    for (int32_t index = 0; index < count; ++index) {
+        const float value = index == lfo_shape || index == fx_depth ? 0.4f
+            : index == fx_type ? 1.0f : index == fx_rate ? 0.0f
+            : nota_plugin_param_default(engine, twin, -1, index);
+        memcpy(preset + 8 + index * sizeof value, &value, sizeof value);
+    }
+    assert(nota_track_instrument_set_state_undoable(engine, twin, preset, 8 + count * sizeof(float)) == 1);
+    assert(nota_instrument_lfo_preview(engine, twin, -1, -1, 0, 0, 0, lfo, 8, &pos) == 8);
+    assert(lfo[0] == 1.0f && lfo[4] == 0.0f && lfo[7] == -0.75f);
+    float effect[15];
+    assert(nota_instrument_mod_fx_preview(engine, twin, -1, -1, 0, 0, effect, 5) == 3);
+    assert(effect[0] == 0 && effect[1] > 0.34f && effect[2] < -0.34f &&
+           effect[3] > 0.399f && effect[3] < 0.401f);
+    assert(nota_instrument_mod_fx_preview(engine, twin, -1, -1, 0, 1, effect, 5) == 1 &&
+           effect[1] == 0 && effect[2] == 0);
+    assert(nota_track_note_on(engine, twin, 60, 0.8f) == NOTA_OK);
+    float pcm[512];
+    assert(nota_engine_render_offline_at(engine, pcm, 256, 48000.0) == NOTA_OK);
+    assert(nota_instrument_lfo_preview(engine, twin, -1, -1, 0, 0, 0, lfo, 8, &pos) == 8 &&
+           pos.phase >= 0 && pos.phase < 1 && pos.value <= 1 && pos.value >= -1);
+    CALL(nota_instrument_lfo_preview);
+    CALL(nota_instrument_mod_fx_preview);
+    printf("layout NotaLfoPreviewPosition %zu %zu phase=%zu value=%zu\n",
+           sizeof(NotaLfoPreviewPosition), _Alignof(NotaLfoPreviewPosition),
+           offsetof(NotaLfoPreviewPosition, phase), offsetof(NotaLfoPreviewPosition, value));
+    nota_engine_destroy(engine);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     held_input();
     playback_readback();
     instrument_voices();
+    instrument_previews();
     char path[4096];
     int sample_length = snprintf(path, sizeof path, "%s/long-impulse.wav", argv[1]);
     assert(sample_length > 0 && (size_t)sample_length < sizeof path);
     sample_playheads(path);
+    flux_sidechain(path);
     mosaic_readback(path);
     int length = snprintf(path, sizeof path, "%s/パルス.wav", argv[1]);
     assert(length > 0 && (size_t)length < sizeof path);

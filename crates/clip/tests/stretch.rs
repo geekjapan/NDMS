@@ -253,3 +253,73 @@ fn isolated_impulses_match_reference_peaks_and_polarity() {
         }
     }
 }
+
+#[test]
+fn incremental_stretch_publishes_the_same_pcm_as_eager() {
+    let audio = calibration(48_000, 3);
+    let (mut shape, tempo, _) = stretch_fixture();
+    shape["warpMode"] = json!(1);
+    let clock = ClipTempo::prepare(&tempo).unwrap();
+    let eager =
+        Clip::prepare_with_source(&shape, Arc::clone(&audio), 2, 48_000, &clock, true).unwrap();
+    let activation = ndms_clip::WarpActivation::default();
+    let cache = ndms_clip::WarpCache::new(None, Some(activation.clone()));
+    let sibling = ndms_clip::WarpCache::new(None, Some(activation.clone()));
+    let mut request = None;
+    let deferred = Clip::prepare_with_warp(&shape, audio, 2, 48_000, &clock, true, &mut |input| {
+        request = Some(input);
+        Ok(Some(cache.clone()))
+    })
+    .unwrap();
+    assert_eq!(deferred.end_frame(), eager.end_frame());
+    let mut task = request.unwrap().start().unwrap();
+    let total = task.remaining();
+    task.step(16_384).unwrap();
+    assert_eq!(task.remaining(), total - 16_384);
+    let mut actual = vec![[0.0; 2]; eager.end_frame() as usize];
+    deferred.mix(&mut actual, 0..deferred.end_frame());
+    assert!(actual.iter().all(|frame| *frame == [0.0; 2]));
+    while task.remaining() != 0 {
+        task.step(16_384).unwrap();
+    }
+    let pcm = task.finish().unwrap();
+    cache.install(Arc::clone(&pcm));
+    sibling.install(pcm);
+    assert!(cache.current().is_none() && sibling.current().is_none());
+    activation.publish();
+    assert!(cache.ready() && sibling.ready());
+    deferred.mix(&mut actual, 0..deferred.end_frame());
+    let mut expected = vec![[0.0; 2]; eager.end_frame() as usize];
+    eager.mix(&mut expected, 0..eager.end_frame());
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn matching_geometry_does_not_hide_changed_source_pcm() {
+    let audio = calibration(48_000, 3);
+    let (shape, tempo, _) = stretch_fixture();
+    let clock = ClipTempo::prepare(&tempo).unwrap();
+    let capture = |audio| {
+        let mut request = None;
+        Clip::prepare_with_warp(&shape, audio, 2, 48_000, &clock, true, &mut |input| {
+            request = Some(input);
+            Ok(Some(ndms_clip::WarpCache::new(None, None)))
+        })
+        .unwrap();
+        request.unwrap()
+    };
+    let original = capture(Arc::clone(&audio));
+    let duplicate = Audio {
+        sample_rate: audio.sample_rate,
+        frames: audio.frames.clone(),
+    };
+    assert!(original.same_source_pcm(&capture(Arc::new(duplicate))));
+    let mut changed = Audio {
+        sample_rate: audio.sample_rate,
+        frames: audio.frames.clone(),
+    };
+    changed.frames[24_000][1] = -0.5;
+    let changed = capture(Arc::new(changed));
+    assert!(original.matches(&changed));
+    assert!(!original.same_source_pcm(&changed));
+}

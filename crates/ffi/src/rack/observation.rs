@@ -374,3 +374,57 @@ pub unsafe extern "C" fn nota_rack_chain_instrument_scope(
 ) -> i32 {
     unsafe { nota_rackdev_chain_instrument_scope(e, track, ROOT, chain, out, cap) }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rackdev_chain_device_action(
+    e: *mut NotaEngine,
+    track: i32,
+    host: i32,
+    chain: i32,
+    slot: i32,
+    id: i32,
+    index: i32,
+    value: f32,
+) {
+    let Ok(slot) = usize::try_from(slot) else {
+        return;
+    };
+    access(e, (), (), |engine| {
+        if let Some(sender) = chain_readback(engine, track, host, chain)
+            .and_then(|(rack, chain)| rack.effect_actions(chain, slot))
+        {
+            sender.enqueue(id, index, value);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rackdev_chain_instrument_action(
+    e: *mut NotaEngine,
+    track: i32,
+    host: i32,
+    chain: i32,
+    id: i32,
+    index: i32,
+    value: f32,
+) {
+    access(e, (), (), |engine| {
+        if let Some(sender) = chain_readback(engine, track, host, chain)
+            .and_then(|(rack, chain)| rack.instrument_actions(chain))
+        {
+            sender.enqueue(id, index, value);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rack_chain_instrument_action(
+    e: *mut NotaEngine,
+    track: i32,
+    chain: i32,
+    id: i32,
+    index: i32,
+    value: f32,
+) {
+    nota_rackdev_chain_instrument_action(e, track, ROOT, chain, id, index, value);
+}

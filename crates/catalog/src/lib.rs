@@ -43,15 +43,28 @@ pub enum Error {
 }
 
 #[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation {
+    requested: Arc<AtomicBool>,
+    guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
 
 impl Cancellation {
+    /// Treat a false host predicate as cancellation at every operation checkpoint.
+    pub fn with_guard(guard: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            requested: Arc::default(),
+            guard: Some(Arc::new(guard)),
+        }
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.requested.store(true, Ordering::Relaxed);
     }
 
     pub fn check(&self) -> Result<(), Error> {
-        if self.0.load(Ordering::Relaxed) {
+        if self.requested.load(Ordering::Relaxed)
+            || self.guard.as_ref().is_some_and(|guard| !guard())
+        {
             return Err(Error::Cancelled);
         }
         Ok(())

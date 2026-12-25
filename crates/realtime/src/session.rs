@@ -45,6 +45,9 @@ pub enum SessionOutcome {
         was_pending: bool,
     },
     ReturnedToArrangement,
+    TrackReturned {
+        track: usize,
+    },
     SlotQueued {
         track: usize,
         scene: usize,
@@ -103,7 +106,9 @@ pub enum SessionEventKind {
 pub(crate) enum Command {
     QueueScene(usize),
     CancelScene,
+    CancelSceneIfPending(usize),
     ReturnToArrangement,
+    ReturnTrackToArrangement(usize),
     QueueSlot {
         track: usize,
         scene: usize,
@@ -114,6 +119,10 @@ pub(crate) enum Command {
         velocity: f32,
     },
     CancelSlot(usize),
+    CancelSlotIfPending {
+        track: usize,
+        scene: usize,
+    },
     ReleaseSlot {
         track: usize,
         scene: usize,
@@ -293,11 +302,22 @@ impl SessionAudio {
             Command::CancelScene => SessionOutcome::Canceled {
                 was_pending: renderer.cancel_scene(),
             },
+            Command::CancelSceneIfPending(scene) => SessionOutcome::Canceled {
+                was_pending: renderer.pending_scene() == Some(scene) && renderer.cancel_scene(),
+            },
             Command::ReturnToArrangement => {
                 renderer.return_to_arrangement_with_session_changes(|change| {
                     self.transition(stamp, change)
                 });
                 SessionOutcome::ReturnedToArrangement
+            }
+            Command::ReturnTrackToArrangement(track) => {
+                match renderer.return_track_to_arrangement_with_session_changes(track, |change| {
+                    self.transition(stamp, change)
+                }) {
+                    Ok(()) => SessionOutcome::TrackReturned { track },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
             }
             Command::QueueSlot { track, scene } => {
                 match renderer.queue_slot_with_arrangement(track, scene, arrangement_running) {
@@ -330,6 +350,11 @@ impl SessionAudio {
                     was_pending: renderer.cancel_slot(track),
                 }
             }
+            Command::CancelSlotIfPending { track, scene } => SessionOutcome::SlotCanceled {
+                track,
+                was_pending: renderer.pending_slot(track) == Some(scene)
+                    && renderer.cancel_slot(track),
+            },
             Command::ReleaseSlot { track, scene } => match renderer.release_slot(track, scene) {
                 Ok(frame) => SessionOutcome::SlotReleased {
                     track,

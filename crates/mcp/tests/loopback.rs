@@ -276,6 +276,12 @@ fn http_refuses_foreign_origins_invalid_headers_and_large_bodies() {
     assert_eq!(client.send(&host, "Origin: null\r\n", "/", body).0, 403);
     assert_eq!(
         client
+            .send(&host, "Origin: null\r\n", "/", &" ".repeat(256 * 1024))
+            .0,
+        403
+    );
+    assert_eq!(
+        client
             .send(&host, "Origin: http://localhost\r\n", "/", body)
             .0,
         403

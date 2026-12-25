@@ -142,6 +142,8 @@ pub struct PluginInfo {
     /// The native plugin delay. The future realtime bridge must add its own buffering delay.
     pub latency_frames: u32,
     pub parameter_timing: ParameterTiming,
+    #[serde(default)]
+    pub instrument: bool,
     pub parameters: Vec<ParameterInfo>,
 }
 
@@ -169,12 +171,36 @@ pub struct ParameterInfo {
     pub default: f32,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParameterEvent {
     pub id: u32,
     pub frame_offset: u32,
     pub value: f32,
+}
+
+/// A MIDI 1.0 channel message at a sample offset within one worker block.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiEvent {
+    pub frame_offset: u32,
+    pub data: [u8; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<i32>,
+}
+
+impl MidiEvent {
+    pub fn is_valid(self) -> bool {
+        let [status, first, second] = self.data;
+        self.frame_offset < BLOCK_FRAMES as u32
+            && (0x80..0xf0).contains(&status)
+            && first < 128
+            && second < 128
+            && (!matches!(status & 0xf0, 0xc0 | 0xd0) || second == 0)
+            && self
+                .note_id
+                .is_none_or(|id| id >= 0 && matches!(status & 0xf0, 0x80 | 0x90))
+    }
 }
 
 /// Serialized native preset for the matching component. This does not contain DSP history.

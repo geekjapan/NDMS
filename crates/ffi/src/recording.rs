@@ -3,6 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod commit;
+pub(crate) mod monitor;
+mod self_test;
 pub(crate) mod session;
 
 use std::{collections::VecDeque, slice};
@@ -25,7 +27,13 @@ pub(crate) struct RecordingState {
     skipped: Vec<(i32, i32)>,
     start_status: i32,
     last_audio_start: f64,
-    pub(crate) pending_scene_tempo: Option<i32>,
+    pub(crate) monitor: monitor::Monitor,
+}
+
+impl RecordingState {
+    pub(crate) fn active(&self) -> bool {
+        self.take.is_some()
+    }
 }
 
 struct Block {
@@ -551,6 +559,22 @@ pub(crate) fn receives_session_midi(engine: &Engine, track: i32) -> bool {
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_push_midi_for_test(
+    engine: *mut NotaEngine,
+    source: i32,
+    status: i32,
+    channel: i32,
+    first: i32,
+    second: i32,
+) {
+    access(engine, (), (), |engine| {
+        let _ = crate::audio::AudioState::push_midi_message_for_test(
+            engine, source, status, channel, first, second,
+        );
+    });
+}
+
 pub(crate) fn record_midi(
     engine: &mut Engine,
     track: i32,
@@ -839,9 +863,7 @@ pub extern "C" fn nota_engine_set_recording(engine: *mut NotaEngine, enabled: i3
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_is_recording(engine: *const NotaEngine) -> i32 {
-    access(engine, 0, 0, |engine| {
-        i32::from(engine.recording.take.is_some())
-    })
+    access(engine, 0, 0, |engine| i32::from(engine.recording.active()))
 }
 
 #[unsafe(no_mangle)]
@@ -1005,60 +1027,77 @@ unsafe fn peaks(
         let Some(lane) = take.lane(track) else {
             return 0;
         };
-        let total = take.preview_len(lane);
-        if total == 0 {
-            return 0;
-        }
-        let (buckets, endpoints) = if let Some((from, to)) = range {
-            if !from.is_finite() || !to.is_finite() || to <= from {
-                return 0;
-            }
-            let origin = take.preview_origin();
-            let start_seconds = take.tempo.seconds_at(origin);
-            let first = take.tempo.seconds_at(origin + from);
-            let last = take.tempo.seconds_at(origin + to);
-            (points, Some((start_seconds, first, last)))
-        } else {
-            (points.min(total), None)
-        };
-        for bucket in 0..buckets {
-            let (begin, end) = if let Some((origin, first, last)) = endpoints {
-                let frame = |i| {
-                    (first + i as f64 / buckets as f64 * (last - first) - origin)
-                        * f64::from(take.rate)
-                };
-                (
-                    frame(bucket).floor().max(0.0) as usize,
-                    (frame(bucket + 1).ceil().max(0.0) as usize).min(total),
-                )
-            } else {
-                (bucket * total / buckets, (bucket + 1) * total / buckets)
-            };
-            let (min, max) = if begin >= end {
-                (1.0, -1.0)
-            } else {
-                let sample = |index| {
-                    let [left, right] = take.preview_frame(lane, index);
-                    match channel {
-                        1 => left,
-                        2 => right,
-                        _ => 0.5 * (left + right),
-                    }
-                };
-                let initial = sample(begin);
-                (begin + 1..end)
-                    .map(sample)
-                    .fold((initial, initial), |(min, max), sample| {
-                        (min.min(sample), max.max(sample))
-                    })
-            };
-            unsafe {
+        preview_peaks(
+            take,
+            lane,
+            channel,
+            points,
+            range,
+            |bucket, [min, max]| unsafe {
                 out.add(bucket * 2).write(min);
                 out.add(bucket * 2 + 1).write(max);
-            }
-        }
-        buckets as i32
+            },
+        )
     })
+}
+
+fn preview_peaks(
+    take: &Take,
+    lane: &AudioLane,
+    channel: i32,
+    points: usize,
+    range: Option<(f64, f64)>,
+    mut emit: impl FnMut(usize, [f32; 2]),
+) -> i32 {
+    let total = take.preview_len(lane);
+    if total == 0 {
+        return 0;
+    }
+    let (buckets, endpoints) = if let Some((from, to)) = range {
+        if !from.is_finite() || !to.is_finite() || to <= from {
+            return 0;
+        }
+        let origin = take.preview_origin();
+        let start_seconds = take.tempo.seconds_at(origin);
+        let first = take.tempo.seconds_at(origin + from);
+        let last = take.tempo.seconds_at(origin + to);
+        (points, Some((start_seconds, first, last)))
+    } else {
+        (points.min(total), None)
+    };
+    for bucket in 0..buckets {
+        let (begin, end) = if let Some((origin, first, last)) = endpoints {
+            let frame = |i| {
+                (first + i as f64 / buckets as f64 * (last - first) - origin) * f64::from(take.rate)
+            };
+            (
+                frame(bucket).floor().max(0.0) as usize,
+                (frame(bucket + 1).ceil().max(0.0) as usize).min(total),
+            )
+        } else {
+            (bucket * total / buckets, (bucket + 1) * total / buckets)
+        };
+        let (min, max) = if begin >= end {
+            (1.0, -1.0)
+        } else {
+            let sample = |index| {
+                let [left, right] = take.preview_frame(lane, index);
+                match channel {
+                    1 => left,
+                    2 => right,
+                    _ => 0.5 * (left + right),
+                }
+            };
+            let initial = sample(begin);
+            (begin + 1..end)
+                .map(sample)
+                .fold((initial, initial), |(min, max), sample| {
+                    (min.min(sample), max.max(sample))
+                })
+        };
+        emit(bucket, [min, max]);
+    }
+    buckets as i32
 }
 
 /// # Safety

@@ -5,9 +5,12 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicUsize, Ordering, fence},
 };
-use std::time::Instant;
 
 use crate::{CompressorObserver, Processor};
+
+pub(crate) mod cpu;
+use cpu::{CpuReadback, CpuTimer};
+pub use cpu::{DeviceTelemetryMode, DeviceTelemetryPolicy};
 
 /// Maximum supported scalar and history scope payload, in floats.
 pub const EFFECT_SCOPE_CAPACITY: usize = 16 + 3 * 2048;
@@ -15,9 +18,14 @@ pub const EFFECT_SCOPE_CAPACITY: usize = 16 + 3 * 2048;
 #[derive(Clone, Copy)]
 pub enum ScopeLayout {
     GainOnly,
+    Deferred,
     Fixed(usize),
     Truncated(usize),
     Sections(&'static [usize]),
+    CompleteHistory {
+        header: usize,
+        lengths: &'static [usize],
+    },
     History {
         header: usize,
         lengths: &'static [usize],
@@ -27,10 +35,10 @@ pub enum ScopeLayout {
 impl ScopeLayout {
     fn size(self) -> usize {
         match self {
-            Self::GainOnly => 0,
+            Self::GainOnly | Self::Deferred => 0,
             Self::Fixed(size) | Self::Truncated(size) => size,
             Self::Sections(sizes) => sizes.last().copied().unwrap_or_default(),
-            Self::History { header, .. } => header,
+            Self::History { header, .. } | Self::CompleteHistory { header, .. } => header,
         }
     }
 
@@ -38,6 +46,7 @@ impl ScopeLayout {
         match self {
             Self::Truncated(size) => size.min(max),
             Self::History { header, .. } => header.min(max),
+            Self::CompleteHistory { header, .. } if header <= max => header,
             Self::Sections(sizes) => sizes
                 .iter()
                 .rev()
@@ -53,9 +62,19 @@ impl ScopeLayout {
 struct SharedScope {
     gain: AtomicU32,
     revision: AtomicUsize,
-    cpu_requests: AtomicU32,
+    cpu: Option<(usize, CpuReadback)>,
     layout: ScopeLayout,
     scope: Box<[AtomicU32]>,
+}
+
+impl SharedScope {
+    fn write_cpu(&self, output: &mut [f32]) {
+        if let Some((index, cpu)) = &self.cpu
+            && let Some(sample) = output.get_mut(*index)
+        {
+            *sample = cpu.read();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -68,6 +87,17 @@ enum Source {
 pub struct EffectObserver(Source, Option<LayerWaves>);
 
 impl EffectObserver {
+    pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
+        match &self.0 {
+            Source::Compressor(observer) => observer.bind_device_telemetry(policy),
+            Source::Shared(shared) => {
+                if let Some((_, cpu)) = &shared.cpu {
+                    cpu.bind(policy);
+                }
+            }
+        }
+    }
+
     pub fn gain_reduction_db(&self) -> f32 {
         match &self.0 {
             Source::Compressor(observer) => observer.gain_reduction_db(),
@@ -76,6 +106,19 @@ impl EffectObserver {
     }
 
     pub fn read_layer_wave(&self, layer: i32, output: &mut [f32]) -> usize {
+        if let Source::Shared(scope) = &self.0
+            && matches!(
+                scope.layout,
+                ScopeLayout::History { .. } | ScopeLayout::CompleteHistory { .. }
+            )
+        {
+            return 0;
+        }
+        if layer == -1
+            && matches!(&self.0, Source::Shared(scope) if matches!(scope.layout, ScopeLayout::Deferred))
+        {
+            return 0;
+        }
         self.1.as_ref().map_or(0, |waves| waves.read(layer, output))
     }
 
@@ -84,11 +127,26 @@ impl EffectObserver {
             Source::Compressor(observer) => return observer.read(output),
             Source::Shared(shared) => shared,
         };
+        if matches!(shared.layout, ScopeLayout::Deferred) {
+            if let Some((_, cpu)) = &shared.cpu
+                && !output.is_empty()
+            {
+                cpu.observe();
+            }
+            let count = self
+                .1
+                .as_ref()
+                .map_or(0, |readback| readback.read(-1, output));
+            shared.write_cpu(&mut output[..count]);
+            return count;
+        }
         let count = shared.layout.readable(output.len());
         if count == 0 {
             return 0;
         }
-        shared.cpu_requests.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, cpu)) = &shared.cpu {
+            cpu.observe();
+        }
         for _ in 0..5 {
             let revision = shared.revision.load(Ordering::Acquire);
             if revision & 1 != 0 {
@@ -99,9 +157,16 @@ impl EffectObserver {
             }
             fence(Ordering::Acquire);
             if revision == shared.revision.load(Ordering::Relaxed) {
-                let (ScopeLayout::History { lengths, .. }, Some(waves)) = (shared.layout, &self.1)
-                else {
-                    return count;
+                shared.write_cpu(&mut output[..count]);
+                let Some(waves) = &self.1 else { return count };
+                let lengths = match shared.layout {
+                    ScopeLayout::History { lengths, .. } => lengths,
+                    ScopeLayout::CompleteHistory { lengths, .. }
+                        if output.len() - count >= lengths.iter().sum() =>
+                    {
+                        lengths
+                    }
+                    _ => return count,
                 };
                 let mut written = count;
                 for (layer, length) in lengths.iter().enumerate() {
@@ -123,20 +188,10 @@ impl EffectObserver {
     }
 }
 
-struct CpuMeter {
-    index: usize,
-    rate: u32,
-    request: u32,
-    lease: usize,
-    load: f32,
-    clock: Option<Instant>,
-    frames: usize,
-}
-
 pub(crate) struct Observation {
     readback: EffectObserver,
     scratch: Box<[f32]>,
-    cpu: Option<CpuMeter>,
+    cpu: Option<CpuTimer>,
 }
 
 impl Observation {
@@ -150,28 +205,21 @@ impl Observation {
         }
         let layout = processor.scope_layout()?;
         let len = layout.size();
+        let cpu_index = processor.scope_cpu_index();
         processor.enable_scope_sampling();
         let mut snapshot = Self {
             readback: EffectObserver(
                 Source::Shared(Arc::new(SharedScope {
                     gain: AtomicU32::new(0),
                     revision: AtomicUsize::new(0),
-                    cpu_requests: AtomicU32::new(0),
+                    cpu: cpu_index.map(|index| (index, CpuReadback::default())),
                     layout,
                     scope: (0..len).map(|_| AtomicU32::new(0)).collect(),
                 })),
                 processor.observed_layers(),
             ),
             scratch: vec![0.0; len].into_boxed_slice(),
-            cpu: processor.scope_cpu_index().map(|index| CpuMeter {
-                index,
-                rate,
-                request: 0,
-                lease: 0,
-                load: 0.0,
-                clock: None,
-                frames: 0,
-            }),
+            cpu: cpu_index.map(|_| CpuTimer::new(f64::from(rate))),
         };
         snapshot.update(processor);
         Some(snapshot)
@@ -182,23 +230,18 @@ impl Observation {
     }
 
     pub(crate) fn begin(&mut self, frames: usize) {
-        if let (Some(cpu), Source::Shared(shared)) = (&mut self.cpu, &self.readback.0) {
-            let request = shared.cpu_requests.load(Ordering::Relaxed);
-            if request != cpu.request {
-                cpu.request = request;
-                cpu.lease = (3 * cpu.rate as usize).clamp(4096, 4_800_000);
-            }
-            cpu.clock = (frames > 0 && cpu.lease > 0).then(Instant::now);
-            cpu.frames = frames;
-            cpu.lease = cpu.lease.saturating_sub(frames);
+        if let (Some(timer), Source::Shared(shared)) = (&mut self.cpu, &self.readback.0)
+            && let Some((_, cpu)) = &shared.cpu
+        {
+            timer.begin(cpu, frames);
         }
     }
 
     pub(crate) fn reset(&mut self) {
-        if let Some(cpu) = &mut self.cpu {
-            cpu.lease = 0;
-            cpu.load = 0.0;
-            cpu.clock = None;
+        if let (Some(timer), Source::Shared(shared)) = (&mut self.cpu, &self.readback.0)
+            && let Some((_, cpu)) = &shared.cpu
+        {
+            timer.reset(cpu);
         }
     }
 
@@ -209,20 +252,13 @@ impl Observation {
         shared
             .gain
             .store(processor.observed_gain().to_bits(), Ordering::Relaxed);
+        if let (Some(timer), Some((_, cpu))) = (&self.cpu, &shared.cpu) {
+            timer.finish(cpu);
+        }
         if self.scratch.is_empty() {
             return;
         }
-        if let Some(cpu) = &mut self.cpu {
-            cpu.load = cpu.clock.take().map_or(0.0, |start| {
-                let elapsed = start.elapsed().as_secs_f64();
-                let current = (elapsed * f64::from(cpu.rate) / cpu.frames as f64) as f32;
-                cpu.load + (current - cpu.load) * 0.1
-            });
-        }
         processor.observed_scope(&mut self.scratch);
-        if let Some(cpu) = &self.cpu {
-            self.scratch[cpu.index] = cpu.load;
-        }
         shared.revision.fetch_add(1, Ordering::AcqRel);
         for (destination, sample) in shared.scope.iter().zip(&self.scratch) {
             destination.store(sample.to_bits(), Ordering::Relaxed);
@@ -264,6 +300,40 @@ impl LayerWaves {
         self.read_window(layer, output, false)
     }
 
+    pub(crate) fn read_aligned(&self, output: &mut [Vec<f32>]) -> Option<usize> {
+        let LayerSource::Ring(state) = &self.0 else {
+            return None;
+        };
+        if state.layers.len() != output.len() || output.is_empty() {
+            return None;
+        }
+        for _ in 0..5 {
+            let revision = state.revision.load(Ordering::Acquire);
+            if revision & 1 != 0 {
+                continue;
+            }
+            let end = state.layers[0].cursor.load(Ordering::Relaxed);
+            for (layer, output) in state.layers.iter().zip(&mut *output) {
+                if end != layer.cursor.load(Ordering::Relaxed) || output.len() > layer.samples.len()
+                {
+                    return None;
+                }
+                let len = layer.samples.len();
+                let start = (end % len + len - output.len()) % len;
+                for (index, sample) in output.iter_mut().enumerate() {
+                    *sample = f32::from_bits(
+                        layer.samples[(start + index) % len].load(Ordering::Relaxed),
+                    );
+                }
+            }
+            fence(Ordering::Acquire);
+            if revision == state.revision.load(Ordering::Relaxed) {
+                return Some(end);
+            }
+        }
+        None
+    }
+
     fn read_window(&self, layer: i32, output: &mut [f32], oldest: bool) -> usize {
         let state = match &self.0 {
             LayerSource::Ring(state) => state,
@@ -280,11 +350,10 @@ impl LayerWaves {
                 continue;
             }
             let end = ring.cursor.load(Ordering::Relaxed);
-            let start = end.wrapping_sub(if oldest { size } else { count });
+            let start = (end % size + size - if oldest { size } else { count }) % size;
             for (index, sample) in output[..count].iter_mut().enumerate() {
-                *sample = f32::from_bits(
-                    ring.samples[start.wrapping_add(index) & (size - 1)].load(Ordering::Relaxed),
-                );
+                *sample =
+                    f32::from_bits(ring.samples[(start + index) % size].load(Ordering::Relaxed));
             }
             fence(Ordering::Acquire);
             if revision == state.revision.load(Ordering::Relaxed) {
@@ -302,7 +371,7 @@ pub(crate) struct WaveWriter<const LAYERS: usize> {
 
 impl<const LAYERS: usize> WaveWriter<LAYERS> {
     pub(crate) fn new(lengths: [usize; LAYERS]) -> Self {
-        assert!(lengths.iter().all(|n| n.is_power_of_two()));
+        assert!(lengths.iter().all(|&n| n > 0));
         Self {
             shared: Arc::new(WaveState {
                 revision: AtomicUsize::new(0),
@@ -329,7 +398,7 @@ impl<const LAYERS: usize> WaveWriter<LAYERS> {
     pub(crate) fn push(&mut self, layer: usize, sample: f32) {
         let ring = &self.shared.layers[layer];
         let cursor = &mut self.cursors[layer];
-        ring.samples[*cursor & (ring.samples.len() - 1)].store(sample.to_bits(), Ordering::Relaxed);
+        ring.samples[*cursor % ring.samples.len()].store(sample.to_bits(), Ordering::Relaxed);
         *cursor = cursor.wrapping_add(1);
     }
 
@@ -340,14 +409,18 @@ impl<const LAYERS: usize> WaveWriter<LAYERS> {
         self.shared.revision.fetch_add(1, Ordering::Release);
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn fill(&mut self, values: [f32; LAYERS]) {
         self.begin();
         self.cursors = [0; LAYERS];
-        for layer in &self.shared.layers {
+        for (layer, value) in self.shared.layers.iter().zip(values) {
             for sample in &layer.samples {
-                sample.store(0, Ordering::Relaxed);
+                sample.store(value.to_bits(), Ordering::Relaxed);
             }
         }
         self.end();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.fill([0.0; LAYERS]);
     }
 }

@@ -1,4 +1,4 @@
-# P09 の音声処理を一定周期で比較する
+# 音声処理を一定周期で比較する
 
 macOS arm64 上で元版 Nota と NDMS の Release ビルドを計測する。両方とも 48 kHz、128 フレーム、ステレオ、1 トラック。同じ合成インパルスを繰り返し処理する。どの工程も音声機器を開かない。
 
@@ -42,3 +42,23 @@ python3 tools/rt-check/bench.py run "$work" --scheduler mach-time-constraint --s
 | `trace_status` | Rust コールバックと同じスレッドで、挿入対象の libc、pthread、Mach の待機・ファイル関数の呼び出しが 0 件であることを確認する。 |
 
 待機は macOS の単調時計と `mach_wait_until` を使用する。ホスト負荷と OS のスケジューリングは開始時刻に影響する。トレースの観測範囲は [probe.c](probe.c) の関数に限られる。カーネル内の待機、直接システムコール、別スレッド、対象外の関数は計測外。
+
+## P11 と P13 を計測する
+
+ケースごとに空の作業ディレクトリを使う。P13 の単体計測には、キャプチャと同じコミットの Nota ソースが必要。C++ プローブはそのヘッダーでコンパイルし、キャプチャ済みのネイティブライブラリにリンクする。
+
+```bash
+p11=$(mktemp -d)
+p13=$(mktemp -d)
+CARGO_BUILD_JOBS=1 python3 tools/rt-check/bench.py prepare "$capture_dir/capture.json" "$p11" --case p11
+CARGO_BUILD_JOBS=1 python3 tools/rt-check/bench.py prepare "$capture_dir/capture.json" "$p13" --case p13 --nota-source "$nota_checkout"
+python3 tools/rt-check/bench.py run "$p11" --seconds 2 --trace-seconds 2
+python3 tools/rt-check/bench.py run "$p13" --seconds 2 --trace-seconds 2
+```
+
+ソースを `git archive` から展開した場合は、準備時に `--ndms-archive-revision` で元の完全なコミット SHA を指定する。長時間の計測では `--seconds` を省略する。P11 と P13 の総合判定には、元版と Rust の両方で確保・解放を観測するため `--trace-seconds` が必要。
+
+- **P11** は 32 本のステレオ音源をミックスし、各トラックの信号を 4 基のリターンのいずれかへポストフェーダーで送る。全トラックに固有の位置のインパルスを入れ、ドライ信号と重ねたときの各リターンの寄与を計算値で検証する。周期の残りでは各音源に異なる連続 PCM を流す。準備時間は元版の最終 Main 配線の編集とグラフ公開、Rust の完成したマニフェストからのミキサー構築をそれぞれ計測する。測定範囲は `routing_prepare_scope` に記録する。構築の予算は 20 ms。
+- **P13** は固定 Synth の 16 音を同時に保持し、Velocity で入力を 91 に変換する。PCM の発音とリリースを照合し、Velocity のバイパスと 16 音目の除去で出力が変わることを両側で確認する。別の無待機計測では 128 フレーム相当のブロックを 2,048 回処理する。1 ブロックの入力は 16 個のノートオンで、各イベントの位置、音高、識別子、変換後のベロシティを照合する。元版は登録済み Velocity の処理、Rust は Velocity 1 個の MIDI チェーンを計測する。変換の p99 予算は 0.25 ms。
+
+`captures/validation.json` に準備時の証拠を保存する。両ケースのタイミング工程は、同じ周期の元版 PCM を全サンプルの基準に使う。無音、クリップ、非有限値、出力差またはブロック数の違いがあれば失敗する。追加のトレースでは各実装のコールバックを呼ぶスレッドで、待機、ファイル操作、確保と解放の対象関数を観測する。実機のオーディオ I/O は対象外。

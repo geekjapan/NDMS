@@ -50,6 +50,7 @@ pub(super) fn prepare<const PHASER: bool>(
         clock: Clock::default(),
         sleep: Sleep::default(),
         smoothed: None,
+        meter: None,
         kernel: if PHASER {
             Kernel::AllPass {
                 memory: [[0.; 12]; 2],
@@ -70,7 +71,36 @@ struct Sweep<const PHASER: bool> {
     clock: Clock,
     sleep: Sleep,
     smoothed: Option<[f64; 5]>,
+    meter: Option<SweepMeter>,
     kernel: Kernel,
+}
+
+#[derive(Default)]
+struct SweepMeter {
+    peaks: [f32; 3],
+    taps: [f64; 2],
+    cycle: i64,
+    fraction: f64,
+    rate_hz: f64,
+    tempo: f64,
+    playing: bool,
+    locked: bool,
+    bar: f64,
+}
+
+fn magnitude(dry: f64, wet: f64, feedback: f64, phase: f64) -> f64 {
+    let (sine, cosine) = phase.sin_cos();
+    let signed = if feedback < 0.0 { -wet } else { wet };
+    let (nr, ni) = (signed * cosine, -signed * sine);
+    let (dr, di) = (1.0 - feedback * cosine, feedback * sine);
+    let den = dr * dr + di * di;
+    let re = dry + (nr * dr + ni * di) / den;
+    let im = (ni * dr - nr * di) / den;
+    re.hypot(im) / (dry + wet).max(0.001)
+}
+
+fn magnitude_db(value: f64) -> f32 {
+    (20.0 * value.max(1e-4).log10()) as f32
 }
 
 enum Kernel {
@@ -129,7 +159,30 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
             div,
         );
         let in_silent = silent(frames);
+        if let Some(meter) = &mut self.meter {
+            meter.rate_hz = if sync >= 0.5 && lfo.spb > 0.0 {
+                self.sr / (lfo.spb * div)
+            } else {
+                lfo.increment * self.sr
+            };
+            meter.tempo = context.bpm;
+            meter.playing = context.beat.is_finite();
+            meter.locked = lfo.locked;
+            meter.bar = context.beats_per_bar;
+        }
+        let mut peaks = [0.0_f32; 3];
+        let fall = 10.0_f32.powf(-(frames.len() as f32) / (0.3 * self.sr as f32));
         if in_silent && self.sleep.idle {
+            if let Some(meter) = &mut self.meter {
+                for peak in &mut meter.peaks {
+                    *peak *= fall;
+                }
+                if !lfo.locked {
+                    let next = self.clock.phase + lfo.increment * frames.len() as f64;
+                    meter.cycle = meter.cycle.wrapping_add(next.floor() as i64);
+                    meter.fraction = next.fract();
+                }
+            }
             self.clock.phase = fraction(self.clock.phase + lfo.increment * frames.len() as f64);
             return;
         }
@@ -150,6 +203,18 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
         }
         for (i, frame) in frames.iter_mut().enumerate() {
             let phase = lfo.phase(&mut self.clock, i);
+            if let Some(meter) = &mut self.meter {
+                if lfo.locked {
+                    let beat = lfo.beat + i as f64 / lfo.spb;
+                    let span = (beat / lfo.span).floor();
+                    let local = ((beat - span * lfo.span) / lfo.division).floor();
+                    meter.cycle = (span as i64).wrapping_mul(4096).wrapping_add(local as i64);
+                } else if self.clock.phase < phase {
+                    meter.cycle = meter.cycle.wrapping_add(1);
+                }
+                meter.fraction = self.clock.phase;
+                peaks[0] = peaks[0].max(peak(*frame));
+            }
             for (value, target) in values.iter_mut().zip(targets) {
                 *value += smoothing * (target - *value);
             }
@@ -160,10 +225,11 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
                     let delay = |phase| {
                         center * (1. + 0.92 * depth * shape(wave, phase)) * (self.sr * 0.001)
                     };
-                    let read = [
-                        line.read(0, delay(phase)),
-                        line.read(1, delay(phase + offset)),
-                    ];
+                    let times = [delay(phase), delay(phase + offset)];
+                    if let Some(meter) = &mut self.meter {
+                        meter.taps = times.map(|time| time * 1000.0 / self.sr);
+                    }
+                    let read = [line.read(0, times[0]), line.read(1, times[1])];
                     let push = std::array::from_fn(|ch| {
                         sanitize(f64::from(frame[ch] + feedback as f32 * read[ch])) as f32
                     });
@@ -191,10 +257,15 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
                         *stage_gain = (*stage_gain + fade).min(1.);
                     }
                     if *tick == 0 {
-                        *coefficients = [phase, phase + offset].map(|phase| {
-                            let hz = (center + 3. * depth * shape(wave, phase))
+                        let cutoff = [phase, phase + offset].map(|phase| {
+                            (center + 3. * depth * shape(wave, phase))
                                 .clamp(fc_low, fc_high)
-                                .exp2();
+                                .exp2()
+                        });
+                        if let Some(meter) = &mut self.meter {
+                            meter.taps = cutoff;
+                        }
+                        *coefficients = cutoff.map(|hz| {
                             let t = (std::f64::consts::PI * hz / self.sr).tan();
                             (t - 1.) / (t + 1.)
                         });
@@ -220,6 +291,15 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
                 *sample = ((dry * f64::from(*sample) + wet_gain * delayed) * norm) as f32;
             }
             out_peak = out_peak.max(peak(*frame));
+            if self.meter.is_some() {
+                peaks[1] = peaks[1].max(frame[0].abs());
+                peaks[2] = peaks[2].max(frame[1].abs());
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            for (held, peak) in meter.peaks.iter_mut().zip(peaks) {
+                *held = peak.max(*held * fall);
+            }
         }
         let flight = if PHASER {
             0
@@ -230,7 +310,98 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
             .update(in_silent, out_peak, feed_peak, frames.len(), flight);
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Truncated(32))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert_with(SweepMeter::default);
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(21)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.meter else { return };
+        use std::f64::consts::{PI, TAU};
+        let p = self.params;
+        let center = if PHASER {
+            exp_map(p[1], 50.0, 5000.0)
+        } else {
+            exp_map(p[1], 0.1, 8.0)
+        };
+        let taps = if meter.taps[0] > 0.0 {
+            meter.taps
+        } else {
+            [center; 2]
+        };
+        let count = [2, 4, 6, 8, 12][selector(p[9], 4)];
+        let fb = (f64::from(p[3]) - 0.5) * 1.9;
+        let (dry, wet) = weights(f64::from(p[4]));
+        let mag = |phase| magnitude(dry, wet, fb, phase);
+        let peak = magnitude_db(mag(if fb < 0.0 { PI } else { 0.0 }));
+        let (range, notch, null) = if PHASER {
+            let range = [-3.0, 3.0].map(|sign| center * (sign * f64::from(p[2])).exp2());
+            let phase = if fb < 0.0 { TAU } else { PI };
+            let notch = [taps[0], range[0], range[1]].map(|hz| {
+                let tangent = (PI * hz.min(self.sr * 0.49999) / self.sr).tan();
+                self.sr / PI * (tangent * (phase / (2.0 * count as f64)).tan()).atan()
+            });
+            (range, notch, magnitude_db(mag(phase)))
+        } else {
+            let delta = 0.92 * f64::from(p[2]);
+            let range = [center * (1.0 - delta), center * (1.0 + delta)];
+            let mut best = (PI, 1e9);
+            for step in 1..=180 {
+                let phase = f64::from(step) * TAU / 180.0;
+                let value = mag(phase);
+                if value < best.1 {
+                    best = (phase, value);
+                }
+            }
+            let notch =
+                [taps[0], range[1], range[0]].map(|delay| best.0 / (TAU * delay.max(1e-6) * 0.001));
+            (range, notch, magnitude_db(best.1))
+        };
+        let peaks = meter.peaks.map(|value| 20.0 * value.max(1e-6).log10());
+        let division = if PHASER { PHASER_DIV } else { FLANGER_DIV }[selector(p[7], 8)];
+        output[..24].copy_from_slice(&[
+            peaks[0],
+            peaks[1],
+            peaks[2],
+            taps[0] as f32,
+            taps[1] as f32,
+            meter.cycle.rem_euclid(2) as f32 + meter.fraction as f32,
+            meter.rate_hz as f32,
+            meter.tempo as f32,
+            f32::from(u8::from(meter.playing)),
+            f32::from(u8::from(meter.locked)),
+            self.sr as f32,
+            center as f32,
+            range[0] as f32,
+            range[1] as f32,
+            notch[0] as f32,
+            notch[1] as f32,
+            notch[2] as f32,
+            null,
+            peak,
+            division as f32,
+            meter.bar as f32,
+            0.0,
+            f32::from(u8::from(peaks[0] > -70.0)),
+            meter.cycle as f32,
+        ]);
+        if PHASER {
+            output[24] = count as f32;
+            output[25] = (count / 2 - usize::from(fb < 0.0)) as f32;
+        }
+    }
+
     fn reset(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            *meter = SweepMeter::default();
+        }
         self.clock = Clock::default();
         self.sleep = Sleep::default();
         self.smoothed = None;

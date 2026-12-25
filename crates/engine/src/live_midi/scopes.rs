@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-use ndms_instruments::GRAIN_SCOPE_VALUES;
+use ndms_instruments::{GRAIN_SCOPE_VALUES, LfoPlayback};
 
 use crate::{Frame, rack::TrackInstrument};
 use Ordering::{Acquire, Relaxed, Release};
@@ -56,6 +56,42 @@ impl GrainScope {
         self.samples[0].store(0, Relaxed);
         self.samples[1].store(0, Relaxed);
         self.written.store(2, Release);
+    }
+}
+
+pub(super) struct LfoTap {
+    phase: AtomicU32,
+    value: AtomicU32,
+    previous: AtomicU32,
+    next: AtomicU32,
+}
+
+impl Default for LfoTap {
+    fn default() -> Self {
+        Self {
+            phase: AtomicU32::new((-1.0_f32).to_bits()),
+            value: AtomicU32::new(0),
+            previous: AtomicU32::new(0),
+            next: AtomicU32::new(0),
+        }
+    }
+}
+
+impl LfoTap {
+    pub(super) fn publish(&self, playback: LfoPlayback) {
+        self.value.store(playback.value.to_bits(), Relaxed);
+        self.previous.store(playback.previous.to_bits(), Relaxed);
+        self.next.store(playback.next.to_bits(), Relaxed);
+        self.phase.store(playback.phase.to_bits(), Release);
+    }
+
+    pub(super) fn read(&self) -> LfoPlayback {
+        LfoPlayback {
+            phase: f32::from_bits(self.phase.load(Acquire)),
+            value: f32::from_bits(self.value.load(Relaxed)),
+            previous: f32::from_bits(self.previous.load(Relaxed)),
+            next: f32::from_bits(self.next.load(Relaxed)),
+        }
     }
 }
 

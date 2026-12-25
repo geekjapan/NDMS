@@ -212,13 +212,23 @@ mod macos {
             let Some(request) = request else {
                 return Ok(());
             };
+            unit.set_editor_visible(editor.has_window());
             let result = match request {
-                Request::Process { input, events } => input
+                Request::Process {
+                    input,
+                    events,
+                    midi,
+                } => input
                     .try_into()
                     .map_err(|_| PluginError::InvalidRequest("expected exactly 64 stereo frames"))
-                    .and_then(|input| unit.process(&input, &events))
+                    .and_then(|input| unit.process_with_midi(&input, &events, &midi))
                     .map(|output| Reply::Audio(output.to_vec())),
                 Request::GetParameter { id } => unit.parameter(id).map(Reply::Parameter),
+                Request::ParameterText { id } => unit.parameter_text(id).map(Reply::ParameterText),
+                Request::TakeLastTouched => Ok(Reply::LastTouched(unit.take_last_touched())),
+                Request::SetSleepMode { automatic } => {
+                    unit.set_automatic_sleep(automatic).map(|()| Reply::Done)
+                }
                 Request::SetParameter { id, value } => unit
                     .set_parameter(id, value)
                     .and_then(|()| notify_editor(unit.as_ref(), &editor, Some(id)))

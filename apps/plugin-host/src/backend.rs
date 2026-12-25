@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_plugins::{AudioBlock, ParameterEvent, PluginError, PluginInfo, PluginState};
+use ndms_plugins::{AudioBlock, MidiEvent, ParameterEvent, PluginError, PluginInfo, PluginState};
 
 pub trait PluginBackend {
     fn info(&self) -> &PluginInfo;
@@ -9,8 +9,35 @@ pub trait PluginBackend {
         input: &AudioBlock,
         events: &[ParameterEvent],
     ) -> Result<AudioBlock, PluginError>;
+    fn process_with_midi(
+        &mut self,
+        input: &AudioBlock,
+        events: &[ParameterEvent],
+        midi: &[MidiEvent],
+    ) -> Result<AudioBlock, PluginError> {
+        if !midi.is_empty() {
+            return Err(PluginError::InvalidRequest(
+                "this plugin has no instrument MIDI input",
+            ));
+        }
+        self.process(input, events)
+    }
     fn parameter(&mut self, id: u32) -> Result<f32, PluginError>;
     fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError>;
+    fn parameter_text(&self, _id: u32) -> Result<String, PluginError> {
+        Err(PluginError::Rejected(
+            "backend has no parameter formatter".into(),
+        ))
+    }
+    fn take_last_touched(&self) -> Option<u32> {
+        None
+    }
+    fn set_automatic_sleep(&mut self, _automatic: bool) -> Result<(), PluginError> {
+        Err(PluginError::Rejected(
+            "backend has no sleep-mode control".into(),
+        ))
+    }
+    fn set_editor_visible(&mut self, _visible: bool) {}
     fn state(&mut self) -> Result<PluginState, PluginError>;
     fn restore(&mut self, state: &PluginState) -> Result<(), PluginError>;
     fn reset(&mut self) -> Result<(), PluginError>;

@@ -518,11 +518,29 @@ impl Control {
         self.submit_session(stamp, SessionCommand::CancelScene)
     }
 
+    /// Cancel only if this scene is still pending when the callback dispatches the request.
+    pub fn cancel_scene_if_pending(
+        &mut self,
+        stamp: GraphStamp,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::CancelSceneIfPending(scene))
+    }
+
     pub fn return_to_arrangement(
         &mut self,
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         self.submit_session(stamp, SessionCommand::ReturnToArrangement)
+    }
+
+    /// Return one track at the callback boundary while preserving the global playback mode.
+    pub fn return_track_to_arrangement(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::ReturnTrackToArrangement(track))
     }
 
     pub fn queue_slot(
@@ -557,6 +575,16 @@ impl Control {
         track: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         self.submit_session(stamp, SessionCommand::CancelSlot(track))
+    }
+
+    /// Cancel only if this track still has the named slot pending at dispatch.
+    pub fn cancel_slot_if_pending(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::CancelSlotIfPending { track, scene })
     }
 
     pub fn release_slot(

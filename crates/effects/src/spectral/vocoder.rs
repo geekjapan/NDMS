@@ -76,6 +76,8 @@ struct Band {
     analysis_coefs: Coefficients,
     synth_coefs: Coefficients,
     envelope: f64,
+    meter: f64,
+    frequency: f64,
     live: bool,
 }
 
@@ -127,6 +129,8 @@ struct Vocoder {
     carrier_env: f64,
     unvoiced_hf: f64,
     unvoiced_all: f64,
+    meter: Option<[f32; 3]>,
+    external: bool,
 }
 
 pub(super) fn prepare(
@@ -190,6 +194,8 @@ impl Vocoder {
             carrier_env: 0.0,
             unvoiced_hf: 0.0,
             unvoiced_all: 0.0,
+            meter: None,
+            external: false,
         }
     }
 
@@ -215,6 +221,7 @@ impl Vocoder {
         for (index, band) in self.bands[..self.count].iter_mut().enumerate() {
             let analysis =
                 (low * (high / low).powf((index as f64 + 0.5) / self.count as f64)).min(nyquist);
+            band.frequency = analysis;
             let carrier = analysis * shift;
             band.live = carrier <= nyquist;
             band.analysis_coefs = Coefficients::at(analysis, q, self.rate);
@@ -291,6 +298,14 @@ impl Processor for Vocoder {
             .sidechain
             .filter(|key| key.frames.len() >= frames.len());
         let sc_gain = sc.map_or(1.0, |key| db_gain(f64::from(key.gain_db)));
+        self.external = sc.is_some();
+        let meters = self.meter.is_some();
+        if let Some(meter) = &mut self.meter {
+            let decay = (-(frames.len() as f64) / (0.3 * rate)).exp() as f32;
+            for peak in meter {
+                *peak *= decay;
+            }
+        }
         let coefficients = |seconds: f64| (-1.0 / (seconds * rate)).exp();
         let attenuate = |p: f64, low, high| coefficients(exp_map(p, low, high) * 0.001);
         let attack = attenuate(p[5], 0.5, 100.0);
@@ -388,6 +403,9 @@ impl Processor for Vocoder {
 
             let input = frame.map(f64::from);
             let modulator = 0.5 * (input[0] + input[1]) * mod_gain;
+            if let Some(meter) = &mut self.meter {
+                meter[0] = meter[0].max(modulator.abs() as f32);
+            }
             let saw = self.saw(saw_hz);
             let noise = [self.noise(), self.noise()];
             let track = sc.map_or([0.0; 2], |key| {
@@ -419,7 +437,16 @@ impl Processor for Vocoder {
                     for channel in 0..2 {
                         let path = &mut band.synthesis[channel];
                         let sample = path[1].bandpass(carrier[channel], band.synth_coefs);
-                        wet[channel] += path[0].bandpass(sample, band.synth_coefs) * weight;
+                        let sample = path[0].bandpass(sample, band.synth_coefs);
+                        wet[channel] += sample * weight;
+                        if meters && channel == 0 {
+                            let peak = sample.abs();
+                            band.meter = if peak > band.meter {
+                                peak
+                            } else {
+                                peak + (band.meter - peak) * slow_level
+                            };
+                        }
                     }
                 }
             }
@@ -470,13 +497,69 @@ impl Processor for Vocoder {
                     (dry_gain * input[channel] + wet_gain * soft(output) * self.duck) * output_gain;
                 let value = (self.pass * input[channel] + (1.0 - self.pass) * mixed) as f32;
                 frame[channel] = if value.is_finite() { value } else { 0.0 };
+                if let Some(meter) = &mut self.meter {
+                    meter[channel + 1] = meter[channel + 1].max(frame[channel].abs());
+                }
             }
         }
         self.flush_denormals();
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Truncated(100))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert([0.0; 3]);
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let levels = self.meter.unwrap_or([0.0; 3]);
+        output[..3].copy_from_slice(&levels);
+        output[3] = self.count as f32;
+        let display =
+            |level: f64| ((20.0 * level.max(1e-9).log10() + 54.0) / 54.0).clamp(0.0, 1.0) as f32;
+        output[4..].fill(0.0);
+        for (index, band) in self.bands[..self.count].iter().enumerate() {
+            output[4 + index] = display(band.envelope);
+            if band.live {
+                output[36 + index] = display(band.meter);
+            }
+            output[68 + index] = band.frequency as f32;
+        }
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let carrier = (p[8] * 2.0).round() as usize;
+        let name = ["saw", "noise", "track"][carrier];
+        let hold = if p[14] >= 0.5 { " - hold" } else { "" };
+        let missing = if carrier == 2 && !self.external {
+            " - no carrier track (passes through)"
+        } else {
+            ""
+        };
+        Some(format!(
+            "{} bands {:.0}-{:.0} Hz - Q {:.1} - formant {:+.0} st - attack {:.1} ms - release {:.0} ms - carrier {name} - unvoiced {:.0} % - mix {:.0} %{hold}{missing}",
+            8 + (p[0] * 24.0).round() as usize,
+            exp_map(f64::from(p[1]), 20.0, 1000.0),
+            exp_map(f64::from(p[2]), 2000.0, 20000.0),
+            1.0 + p[3] * 9.0,
+            ((p[4] - 0.5) * 24.0).round(),
+            exp_map(f64::from(p[5]), 0.5, 100.0),
+            exp_map(f64::from(p[6]), 5.0, 1000.0),
+            p[11] * 100.0,
+            p[12] * 100.0,
+        ))
+    }
+
     fn reset(&mut self) {
+        let observe = self.meter.is_some();
         *self = Self::new(self.params, self.rate);
+        self.meter = observe.then_some([0.0; 3]);
     }
 
     fn tail_frames(&self) -> u64 {

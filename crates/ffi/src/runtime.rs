@@ -11,8 +11,8 @@ use std::{
 };
 
 use ndms_engine::{
-    LiveMidiEvent, ModulatorObservers, NodeId, Renderer, ScopeObserver, StreamingObserver,
-    StreamingPolicy, StreamingStats, ValueObserver,
+    LiveMidiEvent, ModulatorObservers, NodeId, Renderer, ScopeObserver, StereoMaster,
+    StereoReadback, StreamingObserver, StreamingPolicy, StreamingStats, ValueObserver,
 };
 use ndms_io::{Output, OutputConfig, OutputProblem, OutputSettings};
 use ndms_project::ProjectDocument;
@@ -21,11 +21,40 @@ use ndms_transport::TempoMap;
 
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
+struct GraphSources<'a> {
+    document: &'a ProjectDocument,
+    overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
+    warp_build: &'a crate::warp_auto::build::WarpBuild,
+}
+
+impl GraphSources<'_> {
+    fn prepare(
+        &self,
+        rate: u32,
+    ) -> Result<(Renderer, crate::warp_auto::build::Provider), NotaResult> {
+        let mut provider = self.warp_build.provider(rate);
+        let renderer = Renderer::prepare_with_warp(
+            self.document,
+            rate,
+            [],
+            &Default::default(),
+            StreamingPolicy::Memory,
+            self.overrides,
+            &mut provider,
+        )
+        .map_err(|_| NotaResult::InvalidArg)?;
+        Ok((renderer, provider))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Runtime {
     preview: preview::Preview,
+    synthetic_preview: Option<(u32, preview::Mixer)>,
     output: Option<Output>,
+    master_stereo: StereoMaster,
     readback: GraphReadback,
+    device_telemetry: ndms_effects::DeviceTelemetryPolicy,
     revision: u64,
     retired_xruns: u64,
 }
@@ -33,7 +62,9 @@ pub(crate) struct Runtime {
 #[derive(Default)]
 struct GraphReadback {
     streaming: Option<StreamingObserver>,
+    stereo: Option<std::sync::Arc<StereoReadback>>,
     racks: Vec<ndms_engine::RackObserver>,
+    effects: Vec<ndms_engine::EffectReadback>,
     midi_effects: Vec<ndms_engine::MidiEffectReadback>,
     modulators: Vec<ModulatorObservers>,
     strip_latencies: Vec<usize>,
@@ -43,11 +74,21 @@ struct GraphReadback {
 }
 
 impl GraphReadback {
-    fn prepare(renderer: &mut Renderer) -> Result<Self, NotaResult> {
-        Ok(Self {
+    fn prepare(
+        renderer: &mut Renderer,
+        master_stereo: StereoMaster,
+        policy: &ndms_effects::DeviceTelemetryPolicy,
+    ) -> Result<Self, NotaResult> {
+        let graph = Self {
             racks: renderer.observe_racks(),
+            effects: renderer.observe_effects(),
             midi_effects: renderer.observe_midi_effects(),
             streaming: Some(renderer.streaming_observer()),
+            stereo: Some(
+                renderer
+                    .observe_stereo(Some(master_stereo))
+                    .map_err(|_| NotaResult::Unknown)?,
+            ),
             modulators: renderer.modulator_observers(),
             strip_latencies: (0..)
                 .map_while(|track| renderer.strip_latency(NodeId::Track(track)))
@@ -57,15 +98,70 @@ impl GraphReadback {
             instruments: renderer
                 .observe_instruments()
                 .map_err(|_| NotaResult::Unknown)?,
-        })
+        };
+        for effect in &graph.effects {
+            if let Some(observer) = &effect.observer {
+                observer.bind_device_telemetry(policy);
+            }
+        }
+        for rack in &graph.racks {
+            rack.readback.bind_device_telemetry(policy);
+        }
+        for voice in &graph.rhythm {
+            voice.compressor.bind_device_telemetry(policy);
+        }
+        Ok(graph)
     }
 }
 
 impl Runtime {
-    pub(crate) fn start(
+    pub(crate) fn device_telemetry_policy(&self) -> &ndms_effects::DeviceTelemetryPolicy {
+        &self.device_telemetry
+    }
+
+    pub(crate) fn play_cached_audio(
         &mut self,
-        document: &ProjectDocument,
-        overrides: &BTreeMap<PathBuf, StreamingPolicy>,
+        source: std::sync::Arc<ndms_media::Audio>,
+        start_seconds: f64,
+    ) -> bool {
+        self.preview.play_audio(source, start_seconds)
+    }
+
+    pub(crate) fn preview_scope(&self, out: &mut [f32]) -> usize {
+        self.preview.scope(out)
+    }
+
+    pub(crate) fn stop_audition_preview(&mut self) {
+        self.preview.stop();
+    }
+
+    pub(crate) fn render_preview_block(&mut self, output: &mut [[f32; 2]], rate: u32) {
+        if self.output.is_some() {
+            return;
+        }
+        if self
+            .synthetic_preview
+            .as_ref()
+            .is_none_or(|(old, _)| *old != rate)
+        {
+            self.synthetic_preview = Some((rate, self.preview.attach(rate)));
+        }
+        if let Some((_, mixer)) = &mut self.synthetic_preview {
+            self.preview.reclaim();
+            mixer.render(output);
+            for sample in output.iter_mut().flatten() {
+                *sample = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        graph: GraphSources<'_>,
         settings: &OutputSettings,
         beat: f64,
         playing: bool,
@@ -76,28 +172,28 @@ impl Runtime {
         }
         let negotiation = Output::negotiate(settings).map_err(|_| NotaResult::AudioDevice)?;
         let rate = negotiation.config().sample_rate;
-        let tempo =
-            TempoMap::from_manifest(document.manifest()).map_err(|_| NotaResult::InvalidArg)?;
-        let mut renderer = Renderer::prepare_with_streaming_overrides(
-            document,
-            rate,
-            StreamingPolicy::Memory,
-            overrides,
-        )
-        .map_err(|_| NotaResult::InvalidArg)?;
+        let tempo = TempoMap::from_manifest(graph.document.manifest())
+            .map_err(|_| NotaResult::InvalidArg)?;
+        let (mut renderer, provider) = graph.prepare(rate)?;
         let frame = tempo.beat_to_frame(beat, rate);
         renderer.seek(frame);
         renderer
             .preload_streaming_at(frame)
             .map_err(|_| NotaResult::Unknown)?;
-        let readback = GraphReadback::prepare(&mut renderer)?;
+        let master_stereo = StereoMaster::default();
+        let readback =
+            GraphReadback::prepare(&mut renderer, master_stereo.clone(), &self.device_telemetry)?;
         let stamp = self.next_stamp()?;
         self.stop();
         let mut mixer = self.preview.attach(rate);
+        let master_output = master_stereo.clone();
         let opened = negotiation.open_prepared_with_mix(
             renderer,
             stamp,
-            Some(Box::new(move |frames| mixer.render(frames))),
+            Some(Box::new(move |frames| {
+                mixer.render(frames);
+                master_output.observe(frames, rate);
+            })),
         );
         let mut output = match opened {
             Ok(output) => output,
@@ -109,8 +205,10 @@ impl Runtime {
         if playing {
             output.control().play();
         }
+        provider.commit();
         self.revision = stamp.revision;
         self.output = Some(output);
+        self.master_stereo = master_stereo;
         self.readback = readback;
         Ok(())
     }
@@ -125,12 +223,18 @@ impl Runtime {
     pub(crate) fn stop(&mut self) -> Option<(u64, u32)> {
         let position = self.position();
         self.readback = GraphReadback::default();
+        self.master_stereo = StereoMaster::default();
         if let Some(output) = self.output.take() {
             self.retired_xruns = self.retired_xruns.saturating_add(output.xrun_count());
             drop(output);
         }
+        self.synthetic_preview = None;
         self.preview.detach();
         position
+    }
+
+    pub(crate) fn has_output(&self) -> bool {
+        self.output.is_some()
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -165,11 +269,37 @@ impl Runtime {
             .map(StreamingObserver::stats)
     }
 
+    pub(crate) fn stereo_readback(&self) -> Option<&StereoReadback> {
+        self.graph_is_current().then_some(())?;
+        self.readback.stereo.as_deref()
+    }
+
     pub(crate) fn instrument_readback(&self) -> Option<&ndms_engine::InstrumentReadback> {
         if !self.graph_is_current() {
             return None;
         }
         self.readback.instruments.as_deref()
+    }
+
+    fn effect_readback(&self, id: ndms_engine::EffectId) -> Option<&ndms_engine::EffectReadback> {
+        if !self.graph_is_current() {
+            return None;
+        }
+        self.readback.effects.iter().find(|entry| entry.id == id)
+    }
+
+    pub(crate) fn effect_observer(
+        &self,
+        id: ndms_engine::EffectId,
+    ) -> Option<&ndms_engine::EffectObserver> {
+        self.effect_readback(id)?.observer.as_ref()
+    }
+
+    pub(crate) fn effect_action_sender(
+        &self,
+        id: ndms_engine::EffectId,
+    ) -> Option<&ndms_engine::ActionSender> {
+        self.effect_readback(id)?.actions.as_ref()
     }
 
     pub(crate) fn midi_effect_observer(
@@ -320,6 +450,7 @@ impl Runtime {
         &mut self,
         document: &ProjectDocument,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
+        warp_build: &crate::warp_auto::build::WarpBuild,
     ) -> Result<(), NotaResult> {
         let stamp = self.next_stamp()?;
         let Some(output) = &mut self.output else {
@@ -327,30 +458,41 @@ impl Runtime {
         };
         output.control().reclaim();
         self.preview.reclaim();
-        let mut renderer = Renderer::prepare_with_streaming_overrides(
+        let graph = GraphSources {
             document,
-            output.sample_rate(),
-            StreamingPolicy::Memory,
             overrides,
-        )
-        .map_err(|_| NotaResult::InvalidArg)?;
+            warp_build,
+        };
+        let (mut renderer, provider) = graph.prepare(output.sample_rate())?;
         renderer
             .preload_streaming_at(output.snapshot().position)
             .map_err(|_| NotaResult::Unknown)?;
-        let readback = GraphReadback::prepare(&mut renderer)?;
+        let readback = GraphReadback::prepare(
+            &mut renderer,
+            self.master_stereo.clone(),
+            &self.device_telemetry,
+        )?;
         output
             .control()
             .publish(stamp, renderer)
             .map_err(|_| NotaResult::Unknown)?;
+        provider.commit();
         self.revision = stamp.revision;
         self.readback = readback;
         Ok(())
     }
 
-    pub(crate) fn reset(&mut self, document: &ProjectDocument) {
+    pub(crate) fn reset(
+        &mut self,
+        document: &ProjectDocument,
+        warp_build: &crate::warp_auto::build::WarpBuild,
+    ) {
         self.preview.stop();
         self.preview.set_tone(false);
-        if self.publish(document, &BTreeMap::new()).is_err() {
+        if self
+            .publish(document, &BTreeMap::new(), warp_build)
+            .is_err()
+        {
             self.stop();
         }
         if let Some(output) = &mut self.output {
@@ -409,6 +551,13 @@ impl Runtime {
             .filter(|output| output.is_available())
             .map_or(0.0, Output::cpu_load)
     }
+
+    pub(crate) fn audio_thread_cpu_seconds(&self) -> Option<f64> {
+        self.output
+            .as_ref()
+            .filter(|output| output.is_available())
+            .and_then(Output::audio_thread_cpu_seconds)
+    }
 }
 
 fn submit_live_midi(
@@ -426,15 +575,25 @@ fn submit_live_midi(
 
 impl Engine {
     pub(crate) fn start_runtime(&mut self, restart: bool) -> Result<(), NotaResult> {
+        if self.hosted_nodes_active() {
+            return Err(NotaResult::AudioDevice);
+        }
         let settings = self.audio.output_settings()?;
         let document = self.playback_document()?;
         let overrides = self.streaming_overrides(&document, None)?;
         let beat = self.position();
         let playing = self.playing();
-        if let Err(error) = self
-            .runtime
-            .start(&document, &overrides, &settings, beat, playing, restart)
-        {
+        if let Err(error) = self.runtime.start(
+            GraphSources {
+                document: &document,
+                overrides: &overrides,
+                warp_build: &self.warp_build,
+            },
+            &settings,
+            beat,
+            playing,
+            restart,
+        ) {
             self.audio.set_output_state(
                 self.runtime.output_config(),
                 "Audio output could not be started".into(),

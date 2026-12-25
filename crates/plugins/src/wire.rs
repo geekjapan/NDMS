@@ -8,13 +8,14 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    BinaryFormat, EditorInfo, ParameterEvent, PluginDescriptor, PluginError, PluginId, PluginInfo,
-    PluginState,
+    BinaryFormat, EditorInfo, MidiEvent, ParameterEvent, PluginDescriptor, PluginError, PluginId,
+    PluginInfo, PluginState,
 };
 
 const MAGIC: [u8; 4] = *b"NDP3";
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 pub const MAX_EVENTS: usize = 64;
+pub const MAX_MIDI_EVENTS: usize = 128;
 pub const WORKER_ARGUMENT: &str = "--worker-v3";
 
 #[derive(Serialize, Deserialize)]
@@ -49,9 +50,18 @@ pub enum Request {
     Process {
         input: Vec<[f32; 2]>,
         events: Vec<ParameterEvent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        midi: Vec<MidiEvent>,
     },
     GetParameter {
         id: u32,
+    },
+    ParameterText {
+        id: u32,
+    },
+    TakeLastTouched,
+    SetSleepMode {
+        automatic: bool,
     },
     SetParameter {
         id: u32,
@@ -81,6 +91,8 @@ pub enum Reply {
     Info(PluginInfo),
     Audio(Vec<[f32; 2]>),
     Parameter(f32),
+    ParameterText(String),
+    LastTouched(Option<u32>),
     State(PluginState),
     Editor(Option<EditorInfo>),
     Done,

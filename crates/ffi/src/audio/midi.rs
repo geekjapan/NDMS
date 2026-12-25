@@ -305,6 +305,26 @@ impl MidiState {
         true
     }
 
+    pub(super) fn push_message_for_test(
+        &mut self,
+        source: i32,
+        message: ChannelMessage,
+    ) -> (Option<String>, VecDeque<(i32, u8, Performance)>) {
+        if !(0..SOURCES as i32).contains(&source) {
+            return (None, VecDeque::new());
+        }
+        let uid = self
+            .port_rows()
+            .into_iter()
+            .find(|row| row.source == source)
+            .and_then(|row| row.uid.into_string().ok());
+        // Run the same claims, learn and MPE decoder without consuming any
+        // other pending hardware or synthetic port messages.
+        let pending = std::mem::take(&mut self.instrument);
+        self.route(source, Message::Channel(message));
+        (uid, std::mem::replace(&mut self.instrument, pending))
+    }
+
     fn add_test_port(&mut self, name: &str, notify: bool) -> i32 {
         if name.is_empty() {
             return -1;

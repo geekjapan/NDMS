@@ -61,6 +61,54 @@ static void wave(const char* path) {
     assert(fclose(file) == 0);
 }
 
+static float scene_velocity(const char* path, float velocity, int stop) {
+    NotaEngine* e = nota_engine_create();
+    assert(e && nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
+    const int track = nota_engine_add_audio_track(e);
+    assert(track > 0 && nota_session_add_audio_clip(e, track, 0, path, 0.03125, 0, 480, 1.0f));
+    assert(nota_session_set_launch_quant(e, 0.03125) == NOTA_OK);
+    NotaSessionClipProps clip;
+    assert(nota_session_get_clip_props(e, track, 0, &clip));
+    clip.velocity_amount = 0.5f;
+    assert(nota_session_set_clip_props(e, track, 0, &clip) == NOTA_OK);
+    assert(nota_session_launch_slot_vel(e, track, 0, velocity) == NOTA_OK);
+    float output[2 * 481];
+    assert(nota_engine_render_offline_at(e, output, 270, 48000) == NOTA_OK);
+    const float sample = output[2 * 16];
+    if (stop) {
+        assert(!nota_arrangement_active(e));
+        assert(nota_session_stop_scene(e, 0) == NOTA_OK);
+        assert(nota_engine_render_offline_at(e, output, 479, 48000) == NOTA_OK);
+        assert(nota_session_playing_slot(e, track) == 0);
+        assert(nota_engine_render_offline_at(e, output, 2, 48000) == NOTA_OK);
+        assert(nota_session_playing_slot(e, track) < 0 && !nota_arrangement_active(e));
+    }
+    nota_engine_destroy(e);
+    return sample;
+}
+
+static void scene_signature(void) {
+    NotaEngine* e = nota_engine_create();
+    assert(e && nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
+    const int track = nota_engine_add_instrument_track(e);
+    assert(track > 0 && nota_session_add_midi_clip(e, track, 0, 4.0) == NOTA_OK);
+    assert(nota_transport_set_metronome(e, 1) == NOTA_OK);
+    assert(nota_session_set_launch_quant(e, 0) == NOTA_OK);
+    const NotaSceneProps props = {.color = -1, .sig_num = 7, .sig_den = 8};
+    assert(nota_session_set_scene_props(e, 0, &props) == NOTA_OK);
+    assert(nota_session_launch_scene(e, 0) == NOTA_OK);
+    float output[2 * 12128];
+    assert(nota_engine_render_offline_at(e, output, 12128, 48000) == NOTA_OK);
+    assert(nota_engine_poll(e) == NOTA_OK);
+    double bpm = -1.0;
+    int numerator = 0, denominator = 0;
+    assert(nota_session_take_scene_tempo(e, &bpm, &numerator, &denominator));
+    assert(bpm == 0.0 && numerator == 7 && denominator == 8);
+    assert(!nota_session_take_scene_tempo(e, &bpm, &numerator, &denominator));
+    assert(fabsf(output[2 * 12001] - 0.06521777f) < 1e-7f);
+    nota_engine_destroy(e);
+}
+
 static void capture(void) {
     NotaEngine* e = nota_engine_create();
     assert(e);
@@ -191,9 +239,24 @@ static void resample(const char* path) {
     nota_engine_destroy(e);
 }
 
+static void scene_clock_probe(const char* folder) {
+    char path[1024];
+    assert(snprintf(path, sizeof path, "%s/session-clock.wav", folder) < (int)sizeof path);
+    scene_signature();
+    wave(path);
+    const float full_velocity = scene_velocity(path, 1.0f, 0);
+    const float half_velocity = scene_velocity(path, 0.0f, 1);
+    assert(full_velocity > 0.0f && fabsf(half_velocity * 2.0f - full_velocity) < 1e-7f);
+    fprintf(stderr, "session clock: 7/8 click, %.9g/%.9g slot velocity, stop at frame 750\n",
+        half_velocity, full_velocity);
+    assert(!remove(path));
+}
+
 int main(int argc, char** argv) {
-    assert(argc == 2);
+    assert(argc == 2 || (argc == 3 && !strcmp(argv[2], "--clock-only")));
     assert(nota_set_data_dir(argv[1]) == NOTA_OK);
+    scene_clock_probe(argv[1]);
+    if (argc == 3) return 0;
     capture();
     scene_tempo();
     midi_take();
@@ -318,7 +381,7 @@ int main(int argc, char** argv) {
     assert(nota_session_slot_peaks(e, audio, -1, peaks, 2) == 0);
     PASS(nota_session_slot_peaks);
 
-    // Remove the custom-meter row before exercising the supported Session clock.
+    // Row 8 was used for the metadata round trip and is no longer needed.
     assert(nota_session_remove_scene(e, 8) == NOTA_OK);
     assert(nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
     assert(nota_session_launch_slot(e, midi, 0) == NOTA_OK);

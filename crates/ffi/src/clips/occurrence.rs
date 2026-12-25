@@ -12,7 +12,12 @@ use crate::{NotaEngine, NotaResult, access};
 use super::arrangement::slice_clip;
 use super::{AUDIO, ClipAddress, INVALID, MIDI, array_mut, field, items};
 
-fn occurrence(beat: f64, duration: f64, period: f64, offset: f64) -> Option<(f64, f64, f64)> {
+pub(super) fn occurrence(
+    beat: f64,
+    duration: f64,
+    period: f64,
+    offset: f64,
+) -> Option<(f64, f64, f64)> {
     if !period.is_finite()
         || period <= 0.
         || !offset.is_finite()

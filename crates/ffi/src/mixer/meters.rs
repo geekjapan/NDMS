@@ -56,10 +56,11 @@ impl Meters {
         renderer: &mut Renderer,
         main: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
-        track_count: usize,
         emit_session: impl FnMut(SessionTransition),
         mut tap: impl FnMut(NodeId, &[[f32; 2]]),
+        monitor: Option<(&mut crate::recording::monitor::Block, bool)>,
     ) -> Result<(), NotaResult> {
+        let track_count = renderer.session_track_count();
         self.tracks
             .try_reserve(track_count.saturating_sub(self.tracks.len()))
             .map_err(|_| NotaResult::Unknown)?;
@@ -78,22 +79,32 @@ impl Meters {
         self.tracks.fill(Samples::default());
         self.master = Samples::default();
         self.cue = Samples::default();
-        if renderer
-            .process_offline_with_meters_and_session_changes(
+        let emit_meter = |node, _, block: &[[f32; 2]]| {
+            if let NodeId::Track(index) = node
+                && let Some(meter) = self.tracks.get_mut(index)
+            {
+                meter.add(block);
+                tap(node, block);
+            }
+        };
+        let result = if let Some((monitor, playing)) = monitor {
+            renderer.process_offline_with_monitor(
                 main,
                 cue,
-                |node, _, block| {
-                    if let NodeId::Track(index) = node
-                        && let Some(meter) = self.tracks.get_mut(index)
-                    {
-                        meter.add(block);
-                        tap(node, block);
-                    }
-                },
+                emit_meter,
+                emit_session,
+                |track, _, output| monitor.render(track, output),
+                playing,
+            )
+        } else {
+            renderer.process_offline_with_meters_and_session_changes(
+                main,
+                cue,
+                emit_meter,
                 emit_session,
             )
-            .is_err()
-        {
+        };
+        if result.is_err() {
             self.tracks.fill(Samples::default());
             return Err(NotaResult::Unknown);
         }

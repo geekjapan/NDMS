@@ -9,9 +9,12 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
+
+import cases
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -56,7 +59,7 @@ def run_tool(command, log_path):
         subprocess.run(command, env=isolated_env(), stdout=log, stderr=subprocess.STDOUT, check=True)
 
 
-def prepare(capture, work):
+def prepare(capture, work, case="p09", archive_revision=None, nota_source=None):
     if not work.is_dir() or work.is_symlink() or any(work.iterdir()):
         raise ValueError("prepare needs an existing empty work directory")
     work = work.resolve()
@@ -76,6 +79,36 @@ def prepare(capture, work):
         raise ValueError("captured original library path or hash differs")
     if subprocess.check_output(["lipo", "-archs", library], text=True).strip() != "arm64":
         raise ValueError("expected a native arm64 original library")
+    header_hashes = {}
+    if case == "p13":
+        if nota_source is None:
+            raise ValueError("P13 requires --nota-source at the pinned original commit")
+        nota_source = nota_source.resolve()
+        if subprocess.check_output(["git", "-C", nota_source, "rev-parse", "HEAD"], text=True).strip() != receipt["original_commit"]:
+            raise ValueError("P13 --nota-source differs from the pinned original commit")
+        includes = [
+            nota_source / f"src/native/nota.engine/modules/{module}/include"
+            for module in ("devices", "dsp", "math")
+        ]
+        changes = subprocess.check_output(
+            ["git", "-C", nota_source, "status", "--porcelain", "--untracked-files=all",
+             "--", *includes], text=True
+        )
+        if changes:
+            raise ValueError("P13 --nota-source headers differ from the pinned original commit")
+        header_hashes = {
+            str(path.relative_to(nota_source)): digest(path)
+            for include in includes for path in sorted(include.rglob("*.h"))
+        }
+        run_tool(
+            ["xcrun", "clang++", "-std=c++20", "-O3", "-Wall", "-Wextra", "-Werror",
+             *(f"-I{include}" for include in includes), HERE / "velocity.cpp",
+             f"-L{library.parent}", f"-Wl,-rpath,{library.parent}", "-lnota_devices", "-lnota_dsp",
+             "-o", work / "original-velocity"], work / "original-velocity-build.log",
+        )
+        linked = binary_deps(work / "original-velocity")
+        if not all(any(f"libnota_{name}.dylib" in item for item in linked) for name in ("devices", "dsp")):
+            raise ValueError("P13 Velocity probe does not link to captured native modules")
 
     paths = {
         "reference": capture.parent / "reference.pcm",
@@ -96,6 +129,12 @@ def prepare(capture, work):
         raise ValueError("the reference project's normalized WAV differs from the captured WAV")
     shutil.copytree(bundle, work / "source.nota")
     shutil.copyfile(HERE / "probe.c", work / "probe.c")
+    if case != "p09":
+        manifest = read_json(work / "source.nota/project.json")
+        manifest["tracks"] = cases.prepare(
+            case, work, REPO / "crates/instruments/tests/reference/synth.bin", manifest
+        )
+        write_json(work / "source.nota/project.json", manifest)
 
     original = work / "original"
     run_tool(
@@ -108,11 +147,11 @@ def prepare(capture, work):
     )
     rust_project = work / "rust-build"
     rust_project.mkdir()
-    for source in ("native.rs", "paced.rs", "policy.rs"):
+    for source in ("native.rs", "paced.rs", "policy.rs", "velocity.rs"):
         shutil.copyfile(HERE / source, rust_project / source)
     dependencies = "\n".join(
         f"ndms-{name} = {{ path = {json.dumps(str(REPO / 'crates' / name))} }}"
-        for name in ("engine", "project", "realtime")
+        for name in ("engine", "midi", "midi-effects", "mixer", "project", "realtime", "transport")
     )
     (rust_project / "Cargo.toml").write_text(
         '[package]\nname = "ndms-rt-check"\nversion = "0.1.0"\nedition = "2024"\n'
@@ -121,7 +160,9 @@ def prepare(capture, work):
         '\n[profile.release]\ndebug = "line-tables-only"\n'
     )
     shutil.copyfile(REPO / "Cargo.lock", rust_project / "Cargo.lock")
-    rust_target = rust_project / "target"
+    rust_target = Path(os.environ.get("CARGO_TARGET_DIR", str(rust_project / "target"))).resolve()
+    if rust_target.is_relative_to(REPO):
+        raise ValueError("prepare needs a Cargo target directory outside the checkout")
     run_tool(
         [
             "cargo", "build", "--offline", "--release", "--manifest-path",
@@ -136,6 +177,35 @@ def prepare(capture, work):
         raise ValueError("Rust process links to the original engine")
     if not any("libnota_engine.dylib" in item for item in binary_deps(original)):
         raise ValueError("original process does not link to the captured engine")
+
+    case_receipt = {}
+    if case != "p09":
+        captures = work / "captures"
+        captures.mkdir()
+        variants = ("", "bypass", "fewer") if case == "p13" else ("",)
+        pcm = {}
+        for variant in variants:
+            for side in ("original", "rust"):
+                key = f"{side}-{variant or 'full'}"
+                pcm[key] = captures / f"{key}.f32le"
+                env = isolated_env()
+                if side == "original":
+                    data = captures / f"{key}-nota-data"
+                    data.mkdir()
+                    env["NOTA_DATA_DIR"] = str(data)
+                command = [work / side, work / "source.nota", work / "reference.pcm",
+                           captures / "unused.csv", "1", "--case", case, "--capture-pcm", pcm[key]]
+                if variant:
+                    command.extend(["--variant", variant])
+                with (captures / f"{key}.log").open("xb") as log:
+                    subprocess.run(command, cwd=captures, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                   timeout=45, check=True)
+        case_receipt = cases.compare_capture(
+            case, pcm["original-full"], pcm["rust-full"],
+            pcm.get("original-bypass"), pcm.get("rust-bypass"),
+            pcm.get("original-fewer"), pcm.get("rust-fewer"),
+        )
+        write_json(captures / "validation.json", case_receipt)
 
     original_modules = {
         str(module): digest(module) for module in sorted(library.parent.glob("libnota*.dylib"))
@@ -152,6 +222,26 @@ def prepare(capture, work):
             if path.is_file()
         },
     }
+    if case != "p09":
+        artifacts.update({
+            str(path.relative_to(work)): digest(path)
+            for path in sorted(captures.iterdir()) if path.is_file()
+        })
+    if case == "p13":
+        artifacts["original-velocity"] = digest(work / "original-velocity")
+    git_head = subprocess.run(
+        ["git", "-C", REPO, "rev-parse", "HEAD"], capture_output=True, text=True
+    )
+    if git_head.returncode == 0:
+        ndms_revision = git_head.stdout.strip()
+        if archive_revision is not None and ndms_revision != archive_revision:
+            raise ValueError("archive revision differs from checkout HEAD")
+    elif archive_revision is not None and len(archive_revision) == 40 and all(
+        digit in "0123456789abcdef" for digit in archive_revision
+    ):
+        ndms_revision = archive_revision
+    else:
+        raise ValueError("prepare from an archive requires --ndms-archive-revision with the full SHA")
     write_json(
         work / "setup.json",
         {
@@ -161,19 +251,23 @@ def prepare(capture, work):
             "original_modules": original_modules,
             "artifacts": artifacts,
             "capture_tools": receipt["tools"],
-            "ndms_git_head": subprocess.check_output(
-                ["git", "-C", REPO, "rev-parse", "HEAD"], text=True
-            ).strip(),
+            "ndms_git_head": ndms_revision,
+            **({"case": case, "case_pcm_validation": case_receipt} if case != "p09" else {}),
+            **({"ndms_archive_revision": archive_revision} if archive_revision else {}),
+            **({"nota_header_hashes": header_hashes} if header_hashes else {}),
             "ndms_sources": {
                 str(path.relative_to(REPO)): digest(path)
                 for path in sorted(
                     [
                         *HERE.glob("*.rs"),
                         HERE / "bench.py",
+                        HERE / "cases.py",
                         HERE / "probe.c",
+                        HERE / "velocity.cpp",
                         REPO / "tools/reference/abi.rs",
                         *(
-                            path for crate in ("engine", "media", "project", "realtime", "transport")
+                            path for crate in ("engine", "instruments", "media", "midi", "midi-effects",
+                                               "mixer", "project", "realtime", "transport")
                             for path in (REPO / "crates" / crate).rglob("*.rs")
                             if "target" not in path.parts
                         ),
@@ -193,12 +287,16 @@ def percentile99(values):
     return sorted(values)[(len(values) * 99 + 99) // 100 - 1]
 
 
-def summarize(rows, summary, seconds, traced):
+def summarize(rows, summary, seconds, traced, case_receipt=None):
     expected_blocks = seconds * RATE // BLOCK
     expected_impulses = sum(
         (expected_blocks + CYCLE_BLOCKS - 1 - peak // BLOCK) // CYCLE_BLOCKS
         for peak in (257, 513)
     )
+    if case_receipt is not None:
+        counts = case_receipt["nonzero_samples_per_block"]
+        cycles, partial = divmod(expected_blocks, CYCLE_BLOCKS)
+        expected_impulses = cycles * sum(counts) + sum(counts[:partial])
     if any(
         (
             len(rows) != expected_blocks,
@@ -275,7 +373,25 @@ def validate_policy(receipt):
         raise ValueError("Mach time-constraint readback or restoration differs")
 
 
-def phase(work, dest, side, seconds, trace=None, scheduler=None):
+def velocity_phase(work, dest, side, env):
+    command = [work / "original-velocity"] if side == "original" else [
+        work / "rust", "--velocity", work / "source.nota"
+    ]
+    stdout = dest / "velocity.json"
+    stderr = dest / "velocity.stderr"
+    with stdout.open("xb") as out, stderr.open("xb") as err:
+        subprocess.run(command, cwd=dest, env=env, stdout=out, stderr=err, timeout=45, check=True)
+    result = read_json(stdout)
+    if (result["blocks"], result["events"], result["velocity"]) != (2048, 32768, 91):
+        raise ValueError("P13 Velocity block count, event count or output velocity differs")
+    p99, maximum = result["process_p99_ns"], result["process_max_ns"]
+    if type(p99) is not int or type(maximum) is not int or not 0 < p99 <= maximum:
+        raise ValueError("P13 Velocity timing receipt differs")
+    result.update(status="PASS" if p99 <= 250_000 else "FAIL", budget_ns=250_000)
+    return result
+
+
+def phase(work, dest, side, seconds, trace=None, scheduler=None, case="p09", case_receipt=None):
     dest.mkdir()
     rows_path = dest / "blocks.csv"
     stdout = dest / "stdout.log"
@@ -288,7 +404,13 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None):
     if trace is not None:
         env.update(DYLD_INSERT_LIBRARIES=str(trace), NDMS_RT_PROBE="1")
     source = work / ("source.nota" if side == "rust" else "impulse.wav")
-    command = [work / side, source, work / "reference.pcm", rows_path, str(seconds)]
+    reference = work / "reference.pcm"
+    if case != "p09":
+        source = work / "source.nota"
+        reference = work / "captures/original-full.f32le"
+    command = [work / side, source, reference, rows_path, str(seconds)]
+    if case != "p09":
+        command.extend(["--case", case])
     result = {
         "side": side, "seconds": seconds, "path": dest.name,
         "traced": trace is not None, "status": "FAIL",
@@ -300,6 +422,8 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None):
         command.extend(["--mach-time-constraint", policy_path])
         result.update(scheduler_profile=scheduler, policy_receipt=policy_path.name)
     try:
+        if case == "p13" and trace is None:
+            result["velocity"] = velocity_phase(work, dest, side, env)
         with stdout.open("xb") as out, stderr.open("xb") as err:
             completed = subprocess.run(
                 command,
@@ -307,11 +431,28 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None):
             )
         result["returncode"] = completed.returncode
         completed.check_returncode()
-        summary = json.loads(stdout.read_text().splitlines()[-1])
+        output = stdout.read_text().splitlines()
+        summary = json.loads(output[-1])
         with rows_path.open(newline="") as stream:
-            result.update(summarize(list(csv.DictReader(stream)), summary, seconds, trace is not None))
+            result.update(summarize(list(csv.DictReader(stream)), summary, seconds, trace is not None,
+                                    case_receipt))
         keys = ["pcm_status", "process_status", "trace_status" if trace is not None else "schedule_status"]
-        if all(result[key] == "PASS" for key in keys):
+        if case != "p09" and trace is not None:
+            probe = json.loads(output[-2])
+            allocations, frees = probe["callback_allocations"], probe["callback_frees"]
+            result.update(probe_allocations=allocations, probe_frees=frees)
+            result["allocation_status"] = "PASS" if allocations == frees == 0 else "FAIL"
+            keys.append("allocation_status")
+        if case == "p11":
+            routing = json.loads(output[-3])["routing_prepare_ns"]
+            result.update(
+                routing_prepare_ns=routing,
+                routing_prepare_scope=("final Main route edit and graph publication" if side == "original"
+                                       else "Mixer::prepare_inserts on the completed routing manifest"),
+                routing_prepare_status="PASS" if 0 < routing <= 20_000_000 else "FAIL",
+            )
+            keys.append("routing_prepare_status")
+        if all(result[key] == "PASS" for key in keys) and result.get("velocity", {}).get("status", "PASS") == "PASS":
             result["status"] = "PASS"
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
         result["error"] = str(error)
@@ -339,6 +480,8 @@ def phase(work, dest, side, seconds, trace=None, scheduler=None):
 
 def run(work, seconds, trace_seconds, scheduler=None):
     setup = read_json(work / "setup.json")
+    case = setup.get("case", "p09")
+    case_receipt = setup.get("case_pcm_validation")
     if scheduler == MACH_POLICY and "tools/rt-check/policy.rs" not in setup["ndms_sources"]:
         raise ValueError("prepare new child binaries for the Mach time-constraint profile")
     inputs = {
@@ -362,29 +505,57 @@ def run(work, seconds, trace_seconds, scheduler=None):
         "phases": [],
         "trace": {"status": "NOT RUN"},
     }
+    if case != "p09":
+        report.update(case=case, case_pcm_validation=case_receipt)
     if scheduler is not None:
         report["scheduler_profile"] = scheduler
     write_json(report_file, report)
     print(f"report {report_file}", flush=True)
     for index, side in enumerate(ORDER, 1):
-        report["phases"].append(phase(work, dest / f"{index:02}-{side}", side, seconds, scheduler=scheduler))
+        report["phases"].append(phase(work, dest / f"{index:02}-{side}", side, seconds, scheduler=scheduler,
+                                      case=case, case_receipt=case_receipt))
         write_json(report_file, report)
     if trace_seconds:
         trace = dest / "probe.dylib"
         try:
             run_tool(
                 ["xcrun", "clang", "-std=c11", "-O2", "-dynamiclib", "-Wall", "-Wextra", "-Werror",
+                 *(["-DNDMS_RT_ALLOCATOR", "-fno-builtin"] if case != "p09" else []),
                  work / "probe.c", "-o", trace],
                 dest / "probe-build.log",
             )
             report["trace"] = phase(
-                work, dest / "05-rust-probe", "rust", trace_seconds, trace=trace, scheduler=scheduler
+                work, dest / "05-rust-probe", "rust", trace_seconds, trace=trace, scheduler=scheduler,
+                case=case, case_receipt=case_receipt,
             )
         except (OSError, subprocess.SubprocessError) as error:
             report["trace"] = {"status": "BLOCKED", "error": str(error)}
+        else:
+            if case != "p09":
+                report["original_trace"] = phase(
+                    work, dest / "06-original-probe", "original", trace_seconds, trace=trace,
+                    scheduler=scheduler, case=case, case_receipt=case_receipt,
+                )
+    if case != "p09":
+        report["allocation_status"] = (
+            "PASS" if all(report.get(kind, {}).get("allocation_status") == "PASS"
+                          for kind in ("trace", "original_trace"))
+            else "FAIL" if trace_seconds else "NOT RUN"
+        )
+        report["process_p99_by_side_ns"] = {}
+        for side in ("original", "rust"):
+            values = [item["process_p99_ns"] for item in report["phases"]
+                      if item["side"] == side and "process_p99_ns" in item]
+            if values:
+                report["process_p99_by_side_ns"][side] = {
+                    "runs": len(values), "median": statistics.median(values),
+                    "min": min(values), "max": max(values),
+                }
     report["status"] = "PASS" if (
         all(item["status"] == "PASS" for item in report["phases"])
         and report["trace"]["status"] in {"PASS", "NOT RUN"}
+        and (case == "p09" or (report["allocation_status"] == "PASS"
+                              and report["original_trace"]["status"] == "PASS"))
     ) else "FAIL"
     write_json(report_file, report)
     return report["status"] == "PASS"
@@ -401,11 +572,14 @@ def main():
     os.umask(0o077)
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise ValueError("native macOS arm64 is required")
-    parser = argparse.ArgumentParser(description="Paced synthetic callback comparison for P09")
+    parser = argparse.ArgumentParser(description="Paced synthetic callback comparison")
     subcommands = parser.add_subparsers(dest="command", required=True)
     prep = subcommands.add_parser("prepare")
     prep.add_argument("capture", type=Path)
     prep.add_argument("work", type=Path)
+    prep.add_argument("--case", choices=cases.CASES, default="p09")
+    prep.add_argument("--ndms-archive-revision", help="full commit SHA of a source-only git archive")
+    prep.add_argument("--nota-source", type=Path, help="pinned Nota header checkout for P13")
     compare = subcommands.add_parser("run")
     compare.add_argument("work", type=Path)
     compare.add_argument("--seconds", type=seconds, default=600, help="seconds per phase (default 600)")
@@ -413,7 +587,7 @@ def main():
     compare.add_argument("--scheduler", choices=(MACH_POLICY,), help="opt in to per-thread Mach scheduling")
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(args.capture, args.work.absolute())
+        prepare(args.capture, args.work.absolute(), args.case, args.ndms_archive_revision, args.nota_source)
         return 0
     return 0 if run(args.work.resolve(), args.seconds, args.trace_seconds, args.scheduler) else 1
 

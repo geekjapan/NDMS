@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::{RenderError, Renderer};
+use ndms_engine::{ParallelOfflineRenderer, RenderError, Renderer};
 
 /// A freshly prepared stereo arrangement renderer for offline export.
 pub trait ExportRenderer {
@@ -43,6 +43,24 @@ impl ExportRenderer for Renderer {
 
     fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
         self.process_offline(output)
+    }
+}
+
+impl ExportRenderer for ParallelOfflineRenderer {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate()
+    }
+
+    fn position(&self) -> u64 {
+        self.position()
+    }
+
+    fn duration_frames(&self) -> u64 {
+        self.duration_frames()
+    }
+
+    fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
+        self.process(output)
     }
 }
 

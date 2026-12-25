@@ -164,6 +164,23 @@ struct Detector {
     base_window: usize,
     pitch: Option<Pitch>,
     key: KeyAnalysis,
+    meter: Option<Box<PitchMeter>>,
+}
+
+struct PitchMeter {
+    current: [f32; 8],
+    history: [[f32; 384]; 3],
+    cursor: usize,
+}
+
+impl Default for PitchMeter {
+    fn default() -> Self {
+        Self {
+            current: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -120.0],
+            history: [[0.0; 384]; 3],
+            cursor: 0,
+        }
+    }
 }
 
 struct Pitch {
@@ -232,6 +249,7 @@ impl Detector {
             base_window,
             pitch: None,
             key: KeyAnalysis::default(),
+            meter: None,
         }
     }
 
@@ -274,6 +292,7 @@ impl Detector {
         bpm: f64,
         beats_per_bar: f64,
         params: &mut [f32; 37],
+        applied: f64,
     ) {
         let hop_seconds = self.hop as f64 / rate;
         let high = 24 + steps(params[14], 72);
@@ -334,9 +353,12 @@ impl Detector {
 
         let mut decision = Decision::initial(rate);
         decision.at = sample - (window / 2) as i64;
-        decision.semitones =
+        let manual_shift =
             (f64::from(params[4]) - 0.5) * 24.0 + (f64::from(params[11]) - 0.5) * 2.0;
+        decision.semitones = manual_shift;
+        let mut detected = [0.0_f32; 7];
         if let Some(lag) = peak_lag {
+            let confidence = self.nsdf[lag];
             let [prev, center, next] =
                 [self.nsdf[lag - 1], self.nsdf[lag], self.nsdf[lag + 1]].map(f64::from);
             let denominator = prev - 2.0 * center + next;
@@ -357,10 +379,21 @@ impl Detector {
             pitch.center += (pitch.smoothed - pitch.center) * (1.0 - (-hop_seconds / 0.12).exp());
             let human = f64::from(params[10]);
             let reference = pitch.smoothed * (1.0 - human) + pitch.center * human;
+            detected = [
+                pitch.smoothed as f32,
+                0.0,
+                (pitch.smoothed + applied) as f32,
+                0.0,
+                confidence,
+                hz as f32,
+                1.0,
+            ];
             if let Some(target) = snap(reference, scale_mask(params)) {
+                detected[1] = target as f32;
                 let limit = 1.0 + f64::from(params[6]) * 11.0;
                 let correction = (f64::from(params[2]) * (target - reference)).clamp(-limit, limit);
                 decision.semitones += correction;
+                detected[3] = (correction * 100.0) as f32;
             }
             let bar_seconds = 60.0 / bpm.max(20.0) * beats_per_bar.max(1.0);
             let decay = (-hop_seconds / (16.0 * bar_seconds)).exp();
@@ -379,6 +412,14 @@ impl Detector {
             }
         }
 
+        if let Some(meter) = &mut self.meter {
+            meter.current[..6].copy_from_slice(&detected[..6]);
+            meter.current[6] = if decision.sibilant { -1.0 } else { detected[6] };
+            meter.current[7] = (20.0 * rms.max(1e-6).log10()) as f32;
+            meter.history[0][meter.cursor] = detected[0];
+            meter.history[1][meter.cursor] = detected[2];
+            meter.cursor = (meter.cursor + 1) % 384;
+        }
         self.decisions[self.decisions_written % DECISIONS] = decision;
         self.decisions_written = self.decisions_written.wrapping_add(1);
         self.key.hops += 1;
@@ -616,6 +657,7 @@ impl Processor for AutoShift {
                     context.bpm,
                     context.beats_per_bar,
                     &mut self.params,
+                    self.synthesis.semitones,
                 );
             }
 
@@ -660,7 +702,109 @@ impl Processor for AutoShift {
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
-        Some(crate::ScopeLayout::GainOnly)
+        Some(crate::ScopeLayout::Truncated(1196))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.detector
+            .meter
+            .get_or_insert_with(Box::<PitchMeter>::default);
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(9)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.detector.meter else {
+            return;
+        };
+        let [
+            detected,
+            target,
+            shifted,
+            correction,
+            confidence,
+            hz,
+            voice,
+            input_db,
+        ] = meter.current;
+        let key = &self.detector.key;
+        let mask = scale_mask(&self.params);
+        let mut best = (-1.0_f32, 0.0_f32, -2.0_f32);
+        let mut second = best;
+        if key.total >= 0.4 {
+            for (scale, profile) in [&MAJOR, &MINOR].into_iter().enumerate() {
+                for pitch_class in 0..12 {
+                    let item = (
+                        pitch_class as f32,
+                        (scale + 1) as f32,
+                        key.correlation(profile, pitch_class) as f32,
+                    );
+                    if item.2 > best.2 {
+                        second = best;
+                        best = item;
+                    } else if item.2 > second.2 {
+                        second = item;
+                    }
+                }
+            }
+        }
+        let max = key.histogram.iter().copied().fold(0.0, f64::max);
+        let total: f64 = key.histogram.iter().sum();
+        let in_scale: f64 = key
+            .histogram
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| mask & (1 << index) != 0)
+            .map(|(_, weight)| weight)
+            .sum();
+        output[..32].copy_from_slice(&[
+            detected,
+            target,
+            shifted,
+            correction,
+            confidence,
+            hz,
+            f32::from(u8::from(voice > 0.0)),
+            f32::from(u8::from(voice < 0.0)),
+            self.rate as f32,
+            0.0,
+            self.latency as f32,
+            -1.0,
+            0.0,
+            0.0,
+            0.0,
+            f32::from(u8::from(key.learning)),
+            best.0,
+            best.1,
+            best.2.max(0.0),
+            second.0,
+            second.1,
+            second.2.max(0.0),
+            if total > 0.0 {
+                (in_scale / total) as f32
+            } else {
+                0.0
+            },
+            key.total as f32,
+            (384.0 * self.detector.hop as f64 / self.rate) as f32,
+            384.0,
+            f32::from(mask),
+            steps(self.params[0], 11) as f32,
+            (self.synthesis.semitones / 12.0).exp2() as f32,
+            input_db,
+            16.0,
+            0.0,
+        ]);
+        for (out, value) in output[32..44].iter_mut().zip(key.histogram) {
+            *out = if max > 0.0 { (value / max) as f32 } else { 0.0 };
+        }
+        for (out, history) in output[44..].chunks_exact_mut(384).zip(&meter.history) {
+            for (index, value) in out.iter_mut().enumerate() {
+                *value = history[(index + meter.cursor) % 384];
+            }
+        }
     }
 
     fn observed_gain(&self) -> f32 {
@@ -678,6 +822,9 @@ impl Processor for AutoShift {
         self.detector.decisions_written = 0;
         self.detector.pitch = None;
         self.detector.key = KeyAnalysis::default();
+        if let Some(meter) = &mut self.detector.meter {
+            **meter = PitchMeter::default();
+        }
         self.sample = 0;
         self.quiet = 0;
         self.synthesis = Synthesis::new(self.rate);

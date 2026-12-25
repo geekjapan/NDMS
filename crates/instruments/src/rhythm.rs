@@ -4,7 +4,7 @@
 
 use std::f64::consts::TAU;
 
-use ndms_effects::{CompressorObserver, Effect, ProcessContext};
+use ndms_effects::{CompressorObserver, Effect, Frame, ProcessContext};
 use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -597,6 +597,8 @@ pub(crate) struct Rhythm {
     pads: [Pad; PADS],
     effects: [Vec<(usize, Effect)>; PADS],
     effect_pads: [bool; PADS],
+    part_buffers: [Option<Vec<Frame>>; PADS],
+    part_at: usize,
     frame: u64,
     pattern: Pattern,
     bank: usize,
@@ -668,6 +670,8 @@ impl Rhythm {
             pads,
             effect_pads: effects.each_ref().map(|chain| !chain.is_empty()),
             effects,
+            part_buffers: Default::default(),
+            part_at: 0,
             frame: 0,
             pattern,
             bank: (values[BANK] * 3.0).round() as usize,
@@ -753,6 +757,31 @@ impl Rhythm {
 }
 
 impl VoiceEngine for Rhythm {
+    fn enable_part_tap(&mut self, part: usize, block: usize) -> Result<(), InstrumentError> {
+        let buffer = self
+            .part_buffers
+            .get_mut(part)
+            .ok_or(InstrumentError::Invalid("Rhythm pad"))?;
+        if buffer.is_none() {
+            let mut frames = Vec::new();
+            frames
+                .try_reserve_exact(block)
+                .map_err(|_| InstrumentError::Invalid("Rhythm part buffer size"))?;
+            frames.resize(block, [0.0; 2]);
+            *buffer = Some(frames);
+        }
+        Ok(())
+    }
+
+    fn begin_part_block(&mut self) {
+        self.part_at = 0;
+    }
+
+    fn part_output(&self, part: usize) -> Option<&[Frame]> {
+        let frames = self.part_buffers.get(part)?.as_ref()?;
+        Some(&frames[..self.part_at.min(frames.len())])
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(self.pads.iter().filter(|pad| pad.voice.active).count())
     }
@@ -779,6 +808,10 @@ impl VoiceEngine for Rhythm {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         let inverse_rate = 1.0 / self.rate;
+        let own_buffer: [bool; PADS] = std::array::from_fn(|index| {
+            self.effect_pads[index] || self.part_buffers[index].is_some()
+        });
+        let tapping = self.part_buffers.iter().any(Option::is_some);
         for output in output.chunks_mut(CHUNK) {
             let mut pad_buffers = [[[0.0; 2]; CHUNK]; PADS];
             let mut mix = [[0.0; 2]; CHUNK];
@@ -793,7 +826,7 @@ impl VoiceEngine for Rhythm {
                             pad.voice.active = false;
                             continue;
                         }
-                        let destination = if self.effect_pads[index] {
+                        let destination = if own_buffer[index] {
                             &mut pad_buffers[index][offset]
                         } else {
                             &mut *mixed
@@ -810,12 +843,23 @@ impl VoiceEngine for Rhythm {
                 beats_per_bar: 4.0,
                 sidechain: None,
             };
-            for (chain, buffer) in self.effects.iter_mut().zip(&mut pad_buffers) {
-                if chain.is_empty() {
+            for (index, (chain, buffer)) in
+                self.effects.iter_mut().zip(&mut pad_buffers).enumerate()
+            {
+                let tap = &mut self.part_buffers[index];
+                if chain.is_empty() && tap.is_none() {
                     continue;
                 }
                 for (_, effect) in chain {
                     effect.process(&mut buffer[..output.len()], context);
+                }
+                if let Some(tap) = tap {
+                    let start = self.part_at.min(tap.len());
+                    let end = self.part_at.saturating_add(output.len()).min(tap.len());
+                    for (destination, source) in tap[start..end].iter_mut().zip(&*buffer) {
+                        *destination =
+                            source.map(|sample| if sample.is_finite() { sample } else { 0.0 });
+                    }
                 }
                 for (mix, buffer) in mix[..output.len()].iter_mut().zip(buffer) {
                     for (mixed, processed) in mix.iter_mut().zip(buffer) {
@@ -831,6 +875,9 @@ impl VoiceEngine for Rhythm {
                 }
                 frame[0] += mixed[0] * self.volume;
                 frame[1] += mixed[1] * self.volume;
+            }
+            if tapping {
+                self.part_at = self.part_at.saturating_add(output.len());
             }
             self.frame = self.frame.saturating_add(output.len() as u64);
             if self.playing {
@@ -848,6 +895,7 @@ impl VoiceEngine for Rhythm {
             .flatten()
             .for_each(|(_, effect)| effect.reset());
         self.frame = 0;
+        self.part_at = 0;
         self.beat = 0.0;
         self.playing = false;
         self.last_step = None;

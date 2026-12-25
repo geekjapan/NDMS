@@ -481,3 +481,157 @@ fn custom_and_hosted_inserts_require_independent_approval_and_render_in_one_grap
         Err(RenderError::Custom { .. })
     ));
 }
+
+#[test]
+#[ignore = "uses the approved self-built VST3 note fixture and an independent host worker"]
+fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
+    use ndms_plugins::{BinaryFormat, StagedBinary, start_binary_playback_for_callback};
+
+    let worker = worker();
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST3_INSTRUMENT").unwrap());
+    let approval = StagedBinary::stage(BinaryFormat::Vst3, &path)
+        .unwrap()
+        .approve();
+    let id: PluginId = "vst3:4e444d53544553544e4f544556335431".parse().unwrap();
+    let beat = |frame| f64::from(frame) / 24_000.0;
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "transport":{"bpm":120},
+            "tracks":[{
+                "type":1,
+                "volume":1.0,
+                "pan":0.0,
+                "instrument":{"kind":-1,"pluginId":id.to_string()},
+                "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                    {"pitch":60,"start":beat(13),"length":beat(56),"velocity":1.0}
+                ]}],
+                "automation":[{"target":3,"deviceIndex":-1,"pluginParamId":"0","points":[
+                    {"beat":0,"value":0.5},{"beat":beat(21),"value":0.25}
+                ]}]
+            }]
+        }))
+        .unwrap();
+
+    assert!(Renderer::prepare(&project, RATE).is_err());
+    let open = || PluginHost::open_binary(&worker, id, &approval, RATE, TIMEOUT).unwrap();
+    assert!(PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, open()).is_err());
+    let mut bad_project = project.manifest().clone();
+    bad_project["tracks"][0]["automation"][0]["pluginParamId"] = json!("999");
+    let bad_project = project.with_manifest(bad_project).unwrap();
+    let offline = |project| {
+        HostedOfflineRenderer::prepare(
+            project,
+            RATE,
+            vec![PreparedOfflineHostedInsert::new_instrument(0, open()).unwrap()],
+        )
+    };
+    assert!(matches!(offline(&bad_project), Err(RenderError::Hosted(_))));
+    let mut dense = project.manifest().clone();
+    dense["tracks"][0]["midiClips"][0]["notes"] = json!(
+        (0..=ndms_plugins::wire::MAX_MIDI_EVENTS)
+            .map(|index| json!({"pitch":index % 128,"start":0.0,"length":0.1,"velocity":1.0}))
+            .collect::<Vec<_>>()
+    );
+    let dense = project.with_manifest(dense).unwrap();
+    let mut dense = offline(&dense).unwrap();
+    assert!(matches!(
+        dense.process(&mut [[0.0; 2]; 64]),
+        Err(RenderError::Hosted(_))
+    ));
+    assert!(dense.process(&mut [[0.0; 2]; 64]).is_err());
+    let mut old = None;
+    for partition in [11, 91, 128] {
+        let mut renderer = offline(&project).unwrap();
+        let mut main = [[0.0; 2]; 192];
+        let mut tap = [[0.0; 2]; 192];
+        for (main, tap) in main.chunks_mut(partition).zip(tap.chunks_mut(partition)) {
+            renderer.process_track_tap(main, 0, tap).unwrap();
+        }
+        assert_eq!(tap[..77], [[0.0; 2]; 77]);
+        assert_eq!(tap[77..85], [[0.5; 2]; 8]);
+        assert_eq!(tap[85..133], [[0.25; 2]; 48]);
+        assert_eq!(tap[133..], [[0.0; 2]; 59]);
+        if let Some(old) = old {
+            assert_eq!(main, old);
+        }
+        old = Some(main);
+        renderer.seek(0).unwrap();
+        assert_eq!(renderer.render(192, partition).unwrap().frames[..], main);
+    }
+
+    let (mut control, endpoint) = start_binary_playback_for_callback(
+        PlaybackConfig {
+            worker,
+            id,
+            sample_rate: RATE,
+            initial_state: None,
+            timeout: TIMEOUT,
+        },
+        &approval,
+        BLOCK_FRAMES,
+    )
+    .unwrap();
+    assert!(matches!(event(&mut control), PluginEvent::Ready(info) if info.instrument));
+    let control = Arc::new(Mutex::new(control));
+    let insert = PreparedHostedInsert::new_instrument(0, endpoint, control).unwrap();
+    let mut renderer = Renderer::prepare_with_hosted_inserts(&project, RATE, vec![insert]).unwrap();
+    let mut rejected = [[0.0; 2]; 1];
+    assert!(renderer.process_offline(&mut rejected).is_err());
+    let mut output = [[0.0; 2]; 192];
+    for block in output.chunks_mut(64) {
+        assert_eq!(watch_memory(|| renderer.process(block)), 0);
+        thread::sleep(Duration::from_millis(24));
+    }
+    close_pcm(&output, &old.unwrap());
+    let telemetry = renderer.hosted_telemetry();
+    assert_eq!(telemetry.inserts, 1);
+    assert_eq!(telemetry.underruns, 0);
+    assert_eq!(telemetry.minimum_pipeline_frames, 64);
+}
+
+#[test]
+#[ignore = "uses the approved self-built VST3 gain fixture and an independent host worker"]
+fn hosted_effect_automation_uses_the_stable_parameter_and_exact_breakpoint() {
+    use ndms_plugins::{BinaryFormat, StagedBinary};
+
+    let worker = worker();
+    let path = PathBuf::from(std::env::var_os("NDMS_TEST_VST3_FIXTURE").unwrap());
+    let approval = StagedBinary::stage(BinaryFormat::Vst3, &path)
+        .unwrap()
+        .approve();
+    let id: PluginId = "vst3:4e444d53544553544741494e56335431".parse().unwrap();
+    let (plain, _) = document();
+    let tempo = ndms_transport::TempoMap::from_manifest(plain.manifest()).unwrap();
+    let mut manifest = plain.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind":-1,"pluginId":id.to_string()}]);
+    let breakpoint = 101;
+    manifest["tracks"][0]["automation"] = json!([{
+        "target":3,"deviceIndex":0,"pluginParamId":"0",
+        "points":[{"beat":0,"value":0.5},{"beat":tempo.frame_to_beat(breakpoint, RATE),"value":0.25}]
+    }]);
+    let project = plain.with_manifest(manifest).unwrap();
+    let host = PluginHost::open_binary(&worker, id, &approval, RATE, TIMEOUT).unwrap();
+    let insert = PreparedOfflineHostedInsert::new(HostedNode::Track(0), 0, host).unwrap();
+    let mut wet = HostedOfflineRenderer::prepare(&project, RATE, vec![insert]).unwrap();
+    let mut dry = Renderer::prepare(&plain, RATE).unwrap();
+    let total = 256;
+    let mut main = [[0.0; 2]; 256];
+    let mut dry_tap = [[0.0; 2]; 256];
+    let mut wet_tap = [[0.0; 2]; 256];
+    dry.process_track_tap(&mut main, 0, &mut dry_tap).unwrap();
+    wet.process_track_tap(&mut main, 0, &mut wet_tap).unwrap();
+    for index in 0..total - BLOCK_FRAMES {
+        let frame = index as u64;
+        let expected_gain = if frame < 64 {
+            0.5
+        } else if frame < breakpoint {
+            0.5 - 0.25 * 64.0 / breakpoint as f32
+        } else {
+            0.25
+        };
+        for (wet, dry) in wet_tap[index + BLOCK_FRAMES].iter().zip(dry_tap[index]) {
+            assert!((wet - dry * expected_gain).abs() < 1e-6, "frame {index}");
+        }
+    }
+}

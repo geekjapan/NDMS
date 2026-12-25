@@ -6,6 +6,7 @@ mod asio;
 mod midi;
 mod mpe;
 mod parser;
+mod test_midi;
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
@@ -32,6 +33,17 @@ pub(crate) struct AudioState {
 }
 
 impl AudioState {
+    pub(crate) fn push_midi_message_for_test(
+        engine: &mut crate::state::Engine,
+        source: i32,
+        status: i32,
+        channel: i32,
+        first: i32,
+        second: i32,
+    ) -> Result<(), NotaResult> {
+        crate::audio::test_midi::submit(engine, source, status, channel, first, second)
+    }
+
     pub(crate) fn output_settings(&self) -> Result<OutputSettings, NotaResult> {
         let sample_rate = if self.sample_rate == 0.0 {
             None

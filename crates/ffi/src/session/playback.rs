@@ -55,7 +55,6 @@ pub extern "C" fn nota_session_launch_scene(engine: *mut NotaEngine, scene: i32)
             .queue_scene_with_arrangement(scene as usize, arrangement)
             .map_err(|_| INVALID)?;
         engine.set_playing(true);
-        engine.recording.pending_scene_tempo = Some(scene);
         Ok(())
     })
 }
@@ -99,7 +98,6 @@ pub extern "C" fn nota_session_cancel_scene_launch(
             return Err(NotaResult::Unknown);
         }
         if engine.session_renderer()?.cancel_scene() {
-            engine.recording.pending_scene_tempo = None;
             Ok(())
         } else {
             Err(NotaResult::Unknown)
@@ -172,7 +170,6 @@ pub extern "C" fn nota_session_back_to_arrangement(engine: *mut NotaEngine) -> N
                 crate::recording::session_transition(engine, transition);
             }
         }
-        engine.recording.pending_scene_tempo = None;
         Ok(())
     })
 }
@@ -270,7 +267,6 @@ pub extern "C" fn nota_session_stop_all(engine: *mut NotaEngine) -> NotaResult {
                 .stop_all_session()
                 .map_err(|_| INVALID)?;
         }
-        engine.recording.pending_scene_tempo = None;
         Ok(())
     })
 }
@@ -324,36 +320,22 @@ pub unsafe extern "C" fn nota_session_take_scene_tempo(
         return 0;
     }
     access(engine, 0, 0, |engine| {
-        let Some(request) = engine.recording.pending_scene_tempo else {
-            return 0;
-        };
-        let Some(renderer) = engine.cached_renderer() else {
-            return 0;
-        };
-        if renderer.active_scene() != Some(request as usize)
-            || renderer.pending_scene() == Some(request as usize)
-        {
+        if engine.cached_renderer().is_none() {
             return 0;
         }
-        let Some(config) = row(
-            &engine.document().manifest()["session"],
-            "scenes",
-            "index",
-            request,
-        ) else {
-            engine.recording.pending_scene_tempo = None;
+        let Ok(renderer) = engine.session_renderer() else {
             return 0;
         };
-        let desired = number(config, "tempo", 0.0);
-        let actual = renderer.session_bpm();
-        engine.recording.pending_scene_tempo = None;
-        if desired <= 0.0 || (desired - actual).abs() > 1e-6 {
+        let Some(change) = renderer.take_scene_clock_change() else {
             return 0;
-        }
+        };
+        let (num, den) = change.meter.map_or((0, 0), |meter| {
+            (i32::from(meter.numerator), i32::from(meter.denominator))
+        });
         unsafe {
-            write(bpm, actual);
-            write(numerator, 0);
-            write(denominator, 0);
+            write(bpm, change.bpm.unwrap_or(0.0));
+            write(numerator, num);
+            write(denominator, den);
         }
         1
     })

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota FusionShapeBank. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use super::Contour;
 use num_complex::{Complex32, Complex64};
 use std::f32::consts::PI;
 
@@ -237,7 +238,13 @@ impl ShapeBank {
         output
     }
 
-    pub(super) fn process(&mut self, a: [f32; 2], b: [f32; 2], pad: &Pad) -> [[f32; 2]; 2] {
+    pub(super) fn process(
+        &mut self,
+        a: [f32; 2],
+        b: [f32; 2],
+        pad: &Pad,
+        contour: Option<&Contour>,
+    ) -> [[f32; 2]; 2] {
         let sample = std::array::from_fn(|channel| {
             Self::channel(
                 &self.config,
@@ -248,6 +255,7 @@ impl ShapeBank {
                 self.semitones,
                 self.smooth,
                 self.control == 0,
+                if channel == 0 { contour } else { None },
             )
         });
         self.control = (self.control + 1) & 7;
@@ -264,6 +272,7 @@ impl ShapeBank {
         semitones: f32,
         smooth: bool,
         update: bool,
+        contour: Option<&Contour>,
     ) -> [f32; 2] {
         let m = pad.morph.clamp(0.0, 1.0);
         for (band, cfg) in bands.iter_mut().zip(config) {
@@ -284,7 +293,7 @@ impl ShapeBank {
         let edge = m.min(1.0 - m);
         let edge_taper = smoothstep(edge / 0.10);
         if update {
-            Self::update_gains(bands, pad, semitones, smooth, m, edge_taper);
+            Self::update_gains(bands, pad, semitones, smooth, m, edge_taper, contour);
         }
 
         let mut bank = [Complex32::default(); 2];
@@ -331,6 +340,7 @@ impl ShapeBank {
         smooth: bool,
         m: f32,
         edge_taper: f32,
+        contour: Option<&Contour>,
     ) {
         let count = bands.len();
         let gamma = blend(1.0, 0.25 + 1.45 * pad.gamma, edge_taper);
@@ -363,9 +373,17 @@ impl ShapeBank {
             let position = (i as f32 + shift).clamp(0.0, (count - 1) as f32);
             let first = position as usize;
             let next = (first + 1).min(count - 1);
+            let levels = env
+                .each_ref()
+                .map(|env| blend(env[first], env[next], position.fract()));
+            if let Some(contour) = contour {
+                contour.write(
+                    i * 64 / count,
+                    ((levels[0] + levels[1]) * 2.5).clamp(0.0, 1.0),
+                );
+            }
             let logs = std::array::from_fn::<_, 2, _>(|source| {
-                let level = blend(env[source][first], env[source][next], position.fract());
-                average[source] + gamma * ((level + 1e-6).ln() - average[source]).max(-6.9)
+                average[source] + gamma * ((levels[source] + 1e-6).ln() - average[source]).max(-6.9)
             });
             for source in 0..2 {
                 let other = 1 - source;

@@ -70,22 +70,6 @@ impl FreezeState {
         renderer.process_offline(frames)
     }
 
-    pub(crate) fn prepare_renderer(
-        &self,
-        doc: &ProjectDocument,
-        rate: u32,
-        track_index: impl FnMut(i32) -> Option<usize>,
-    ) -> Result<Renderer, RenderError> {
-        if self.frozen.is_empty() {
-            return Renderer::prepare(doc, rate);
-        }
-        Renderer::prepare_frozen_tracks_with_latency(
-            doc,
-            rate,
-            self.playback_sources(doc, rate, track_index)?,
-        )
-    }
-
     pub(crate) fn playback_sources(
         &self,
         doc: &ProjectDocument,

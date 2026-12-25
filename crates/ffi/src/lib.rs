@@ -10,6 +10,7 @@ mod custom;
 mod cv_identity;
 mod device_links;
 mod devices;
+mod diagnostics;
 mod encoding;
 mod freeze;
 mod gamepad;
@@ -26,8 +27,10 @@ mod rack_dev;
 mod recording;
 mod runtime;
 mod sample_loading;
+mod sections;
 mod session;
 mod state;
+mod telemetry;
 mod track_clip;
 mod track_instrument;
 mod track_io;
@@ -52,6 +55,7 @@ use std::{
     },
 };
 
+pub use diagnostics::NotaStereoMeasure;
 pub use sample_loading::NotaStreamingStats;
 use serde_json::json;
 use state::{Engine, MASTER_TRACK_ID};
@@ -553,6 +557,7 @@ unsafe fn render(
     frames: i32,
     rate: Option<u32>,
     must_be_stopped: bool,
+    device_block: bool,
 ) -> NotaResult {
     if out.is_null()
         || !out.is_aligned()
@@ -566,6 +571,9 @@ unsafe fn render(
         if must_be_stopped && engine.runtime.running() {
             return Err(NotaResult::AlreadyRunning);
         }
+        if !device_block {
+            engine.runtime.stop_audition_preview();
+        }
         const BLOCK: usize = 512;
         let frames = frames as usize;
         let mut block = [[0.0; 2]; BLOCK];
@@ -574,6 +582,10 @@ unsafe fn render(
             let chunk = &mut block[..(frames - start).min(BLOCK)];
             let cue_chunk = (!cue.is_null()).then(|| &mut cue_block[..chunk.len()]);
             engine.render(chunk, cue_chunk, rate)?;
+            if device_block {
+                let rate = engine.sample_rate();
+                engine.runtime.render_preview_block(chunk, rate);
+            }
             unsafe {
                 ptr::copy_nonoverlapping(
                     chunk.as_ptr(),
@@ -603,7 +615,7 @@ pub unsafe extern "C" fn nota_engine_render_offline(
     out: *mut f32,
     frames: i32,
 ) -> NotaResult {
-    unsafe { render(handle, out, ptr::null_mut(), frames, None, false) }
+    unsafe { render(handle, out, ptr::null_mut(), frames, None, false, false) }
 }
 
 /// # Safety
@@ -616,7 +628,17 @@ pub unsafe extern "C" fn nota_engine_render_offline_at(
     rate: f64,
 ) -> NotaResult {
     match sample_rate(rate) {
-        Ok(rate) => unsafe { render(handle, out, ptr::null_mut(), frames, Some(rate), true) },
+        Ok(rate) => unsafe {
+            render(
+                handle,
+                out,
+                ptr::null_mut(),
+                frames,
+                Some(rate),
+                true,
+                false,
+            )
+        },
         Err(error) => error,
     }
 }
@@ -629,7 +651,7 @@ pub unsafe extern "C" fn nota_engine_render_device_block(
     out: *mut f32,
     frames: i32,
 ) -> NotaResult {
-    unsafe { render(handle, out, ptr::null_mut(), frames, None, true) }
+    unsafe { render(handle, out, ptr::null_mut(), frames, None, true, true) }
 }
 
 /// # Safety
@@ -641,5 +663,5 @@ pub unsafe extern "C" fn nota_engine_render_device_block_cue(
     cue: *mut f32,
     frames: i32,
 ) -> NotaResult {
-    unsafe { render(handle, main, cue, frames, None, true) }
+    unsafe { render(handle, main, cue, frames, None, true, true) }
 }

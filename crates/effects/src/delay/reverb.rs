@@ -2,7 +2,11 @@
 // Adapted from Nota's Reverb at ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::{Ring, Sleep, exp_map, finite, index, normalized, one_pole, silent, sin_phase};
+use super::{
+    Ring, Sleep, exp_map, finite,
+    history::{EchoMeter, LENGTHS},
+    index, normalized, one_pole, silent, sin_phase,
+};
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
 
 #[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
@@ -74,6 +78,7 @@ pub(super) fn prepare(
         vintage_lp: 0.0,
         mono: 0.0,
         sleep: Sleep::default(),
+        meter: None,
     }))
 }
 
@@ -98,6 +103,32 @@ impl Comb {
         self.ring.push(finite(self.store.mul_add(feedback, input)));
         finite(output)
     }
+}
+
+/// Exercises the production comb read when floating-point wrapping rounds to the line length.
+pub fn reverb_comb_wrap_selftest() -> bool {
+    let mut tested = 0;
+    for size in [1000, 1500, 2000, 2500, 3000, 4000] {
+        for write in [2, 100, size / 2, size - 3] {
+            let head = write as f32;
+            let delay = head.next_up();
+            let position = (head - delay) + size as f32;
+            if position as usize != size {
+                continue;
+            }
+            let mut comb = Comb {
+                ring: Ring::new(size),
+                store: 0.0,
+            };
+            comb.ring.data[0] = 1.0;
+            comb.ring.write = write;
+            if comb.process(0.0, delay, 0.0, 0.0) != 1.0 {
+                return false;
+            }
+            tested += 1;
+        }
+    }
+    tested > 0
 }
 
 struct Control {
@@ -197,6 +228,7 @@ struct Reverb {
     vintage_lp: f32,
     mono: f32,
     sleep: Sleep,
+    meter: Option<EchoMeter>,
 }
 
 impl Reverb {
@@ -258,7 +290,79 @@ impl Processor for Reverb {
         true
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::CompleteHistory {
+            header: 11,
+            lengths: &LENGTHS,
+        })
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert_with(|| EchoMeter::new(self.rate));
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(3)
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        Some(self.meter.as_ref()?.readback())
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let [wet, left, right] = self.meter.as_ref().map_or([0.0; 3], |meter| meter.peaks);
+        let delay = self
+            .diffusion
+            .iter()
+            .map(|line| line.data.len())
+            .sum::<usize>();
+        output.copy_from_slice(&[
+            wet,
+            left,
+            right,
+            0.0,
+            self.rate as f32,
+            self.latency_frames() as f32,
+            self.control.rt60 as f32,
+            (self.control.effective_pre * 1000.0 / self.rate) as f32,
+            delay as f32,
+            f32::from(u8::from(self.control.freeze)),
+            f32::from(u8::from(self.control.early)),
+        ]);
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let name = ["Hall", "Room", "Plate", "Chamber"][(p[10] * 3.0).round() as usize];
+        if self.control.freeze {
+            return Some(format!(
+                "Freeze: {name} tail held, input muted - damp {:.0} % - mix {:.0} %",
+                p[1] * 100.0,
+                p[12] * 100.0
+            ));
+        }
+        let early = if p[15] >= 0.5 {
+            " - early reflections"
+        } else {
+            ""
+        };
+        let vintage = if p[17] >= 0.5 { " - vintage" } else { "" };
+        Some(format!(
+            "{name} - RT60 {:.2} s - pre {:.0} ms - diffuse {:.0} % - mix {:.0} %{early}{vintage}",
+            self.control.rt60,
+            p[2] * 200.0,
+            p[4] * 100.0,
+            self.control.mix * 100.0
+        ))
+    }
+
     fn reset(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
         self.kill_tail();
         self.rings().for_each(|ring| ring.write = 0);
         self.phase = 0.0;
@@ -283,12 +387,18 @@ impl Processor for Reverb {
         let in_silent = silent(frames);
         if in_silent && !c.freeze && self.sleep.idle {
             self.phase = (self.phase + c.mod_inc * frames.len() as f64).fract();
+            if let Some(meter) = &mut self.meter {
+                meter.silence(frames.len(), self.rate);
+            }
             return;
         }
         let scale = (self.rate / 44100.0) as f32;
         let input_gain = if c.freeze { 0.0 } else { 0.015 };
         let mut output_peak = 0.0_f32;
         let mut feed_peak = 0.0_f32;
+        if let Some(meter) = &mut self.meter {
+            meter.begin(frames.len(), self.rate);
+        }
         for frame in frames.iter_mut() {
             let dry = frame.map(finite);
             self.span = (c.span_target - self.span).mul_add(0.002, self.span);
@@ -363,17 +473,24 @@ impl Processor for Reverb {
                 self.mono = finite(c.mono.mul_add(side - self.mono, self.mono));
                 side -= self.mono;
             }
-            for (channel, wet) in [mid + side, mid - side].into_iter().enumerate() {
-                let mut wet = finite(wet * c.mix);
+            let mut wet_frame = [mid + side, mid - side];
+            for (channel, wet) in wet_frame.iter_mut().enumerate() {
+                *wet = finite(*wet * c.mix);
                 if wet.abs() > 1.2 {
-                    wet = wet.signum() * (1.2 + (wet.abs() - 1.2).tanh());
+                    *wet = wet.signum() * (1.2 + (wet.abs() - 1.2).tanh());
                 }
                 if c.vintage {
-                    wet = (wet * 2048.0).round() / 2048.0;
+                    *wet = (*wet * 2048.0).round() / 2048.0;
                 }
-                frame[channel] = finite(dry[channel].mul_add(c.dry, wet) * c.output);
+                frame[channel] = finite(dry[channel].mul_add(c.dry, *wet) * c.output);
                 output_peak = output_peak.max(frame[channel].abs());
             }
+            if let Some(meter) = &mut self.meter {
+                meter.push(dry, wet_frame, *frame, mid, 1.0);
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.end();
         }
         let flight = self.pre[0].data.len() as f64
             + 1617.0 * self.rate / 44100.0 * f64::from(c.span_target)

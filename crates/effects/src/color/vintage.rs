@@ -7,6 +7,9 @@ use super::{Biquad, Coeff, Ramp, SongClock, exp_map, parameter_index, random, ta
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
+mod observation;
+use observation::Meter;
+
 const DEFAULTS: [f32; 25] = [
     0.0, 0.35, 0.5, 0.30, 0.25, 0.30, 0.45, 0.20, 1.0, 0.5, 0.0, 0.5, 0.5, 0.0, 1.0, 0.0, 0.4621,
     0.5441, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
@@ -149,6 +152,45 @@ const CHARACTERS: [Character; 7] = [
 const DELAY: usize = 2048;
 const SEEDS: [u32; 3] = [0x9E37_79B9, 0x85EB_CA6B, 0xC2B2_AE35];
 
+fn curve_for(
+    model: &'static Character,
+    drive: f32,
+    stage: u8,
+    even: bool,
+) -> impl Fn(f32) -> f32 + Copy {
+    let gain = 1.0 + model.drive * drive * 3.0;
+    let bias = model.bias * (0.3 + drive);
+    let bias_dc = bias.tanh();
+    let makeup = (0.7 + 0.5 * model.drive * drive).recip();
+    move |x: f32| {
+        let pre = x * gain;
+        let y = if even {
+            let harmonic = 0.5 * (tanh(pre + 0.6) + tanh(0.6 - pre)) - 0.537_049_6;
+            x - harmonic * ((0.2 + 1.3 * drive) * 0.9 / (0.35 + 0.25 * gain))
+        } else {
+            let y = match model.shape {
+                1 => tanh(pre + bias) - bias_dc,
+                2 => pre / (1.0 + pre.abs()) * 1.2,
+                _ => tanh(pre),
+            };
+            y * makeup
+        };
+        match stage {
+            1 => (tanh(1.4 * y + 0.12) - 0.11943) * 0.75,
+            2 => y / (1.0 + 0.3 * y.abs()) * 1.1,
+            _ => y,
+        }
+    }
+}
+
+fn character(mode: f32, enabled: f32) -> &'static Character {
+    &CHARACTERS[if enabled < 0.5 {
+        6
+    } else {
+        (mode * 5.0).round() as usize
+    }]
+}
+
 pub(super) struct Vintage {
     params: [f32; 25],
     rate: f64,
@@ -170,6 +212,7 @@ pub(super) struct Vintage {
     compensation: f32,
     feed_peak: f32,
     quiet_frames: usize,
+    meter: Option<Meter>,
 }
 
 impl Vintage {
@@ -200,13 +243,36 @@ impl Vintage {
             compensation: 1.0,
             feed_peak: 0.0,
             quiet_frames: 0,
+            meter: None,
         }
     }
 }
 
 impl Processor for Vintage {
     fn reset(&mut self) {
+        let meter = self.meter.take();
         *self = Self::from_params(self.params, self.rate);
+        self.meter = meter;
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
+    }
+
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Deferred)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(2)
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter
+            .get_or_insert_with(|| Meter::new(self.rate, self.params));
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        self.meter.as_ref().map(Meter::layers)
     }
 
     fn tail_frames(&self) -> u64 {
@@ -223,6 +289,9 @@ impl Processor for Vintage {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         self.params[index as usize] = value.clamp(0.0, 1.0);
+        if let Some(meter) = &self.meter {
+            meter.set_parameter(index as usize, self.params[index as usize]);
+        }
         self.quiet_frames = 0;
         self.feed_peak = 0.0;
     }
@@ -255,11 +324,7 @@ impl Processor for Vintage {
             even,
             _,
         ] = self.params;
-        let model = &CHARACTERS[if character < 0.5 {
-            6
-        } else {
-            (mode * 5.0).round() as usize
-        }];
+        let model = self::character(mode, character);
         let rate = self.rate;
         let tone_model = (tone_model * 2.0).round() as u8;
         let tilt = f64::from(tone) - 0.5
@@ -340,38 +405,21 @@ impl Processor for Vintage {
             }
             return;
         }
-        let gain = 1.0 + model.drive * drive * 3.0;
-        let bias = model.bias * (0.3 + drive);
-        let bias_dc = bias.tanh();
-        let makeup = (0.7 + 0.5 * model.drive * drive).recip();
-        let stage = (stage * 2.0).round() as u8;
-        let curve = |x: f32| {
-            let pre = x * gain;
-            let y = if even >= 0.5 {
-                let harmonic = 0.5 * (tanh(pre + 0.6) + tanh(0.6 - pre)) - 0.537_049_6;
-                x - harmonic * ((0.2 + 1.3 * drive) * 0.9 / (0.35 + 0.25 * gain))
-            } else {
-                let y = match model.shape {
-                    1 => tanh(pre + bias) - bias_dc,
-                    2 => pre / (1.0 + pre.abs()) * 1.2,
-                    _ => tanh(pre),
-                };
-                y * makeup
-            };
-            match stage {
-                1 => (tanh(1.4 * y + 0.12) - 0.11943) * 0.75,
-                2 => y / (1.0 + 0.3 * y.abs()) * 1.1,
-                _ => y,
-            }
-        };
+        let curve = curve_for(model, drive, (stage * 2.0).round() as u8, even >= 0.5);
         self.output
             .begin(db_gain((output - 0.5) * 24.0), frames.len());
         let mut feed = 0.0_f32;
         let mut peak = 0.0_f32;
+        let mut input_peak = 0.0_f32;
+        let modulated = wow_depth + flutter_depth > 0.25;
         let stereo = stereo >= 0.5;
+        if let Some(meter) = &mut self.meter {
+            meter.begin();
+        }
         for (i, frame) in frames.iter_mut().enumerate() {
             let dry = *frame;
             let level = dry[0].abs().max(dry[1].abs());
+            input_peak = input_peak.max(level);
             self.envelope = level
                 + (self.envelope - level)
                     * if level > self.envelope {
@@ -395,8 +443,16 @@ impl Processor for Vintage {
                 self.wander += (self.wander_target - self.wander) * 0.002;
             }
             self.line[self.position] = dry;
-            let warped = if wow_depth + flutter_depth > 0.25 {
-                let flutter_depth = flutter_depth * (1.0 + f64::from(wander * self.wander));
+            let flutter_depth = flutter_depth * (1.0 + f64::from(wander * self.wander));
+            if let Some(meter) = &mut self.meter {
+                let depths = if modulated {
+                    [wow_depth, flutter_depth]
+                } else {
+                    [0.0; 2]
+                };
+                meter.sample(self.phase, depths, [wow_inc, flutter_inc]);
+            }
+            let warped = if modulated {
                 std::array::from_fn(|c| {
                     let offset = if stereo && c == 1 { 0.25 } else { 0.0 };
                     let tap = base_delay
@@ -424,6 +480,9 @@ impl Processor for Vintage {
                     if random(seed) < crackle_level * 0.0012 {
                         *value = (random(seed) * 0.7 + 0.2)
                             * if random(seed) < 0.5 { -1.0 } else { 1.0 };
+                        if let Some(meter) = &mut self.meter {
+                            meter.click();
+                        }
                     }
                 }
                 click = [self.click[0], self.click[usize::from(stereo)]]
@@ -459,6 +518,22 @@ impl Processor for Vintage {
                 frame[c] = dry[c] * (1.0 - mix) + wet[c] * self.compensation * gain * mix;
                 peak = peak.max(frame[c].abs());
             }
+        }
+        if let Some(meter) = &mut self.meter {
+            let bpm = if spb > 0.0 {
+                (60.0 * rate / spb) as f32
+            } else {
+                0.0
+            };
+            let delay = if modulated { base_delay as f32 } else { 0.0 };
+            meter.end(
+                frames.len(),
+                [input_peak, peak],
+                bpm,
+                delay,
+                self.compensation,
+                self.phase[0] as f32,
+            );
         }
         self.feed_peak = if feed > self.feed_peak {
             feed

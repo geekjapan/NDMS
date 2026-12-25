@@ -9,6 +9,9 @@ use crate::eq::filter::{self, Coefficients, STAGES, Shape};
 use crate::eq::natural::Natural;
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
 
+mod observation;
+use observation::Meter;
+
 const COUNT: usize = 137;
 const BANDS: usize = 8;
 const CONTROL: usize = 16;
@@ -352,6 +355,7 @@ pub(super) struct DynamicEq {
     dirty: bool,
     control: usize,
     quiet: usize,
+    meter: Option<Meter>,
 }
 
 impl DynamicEq {
@@ -380,6 +384,7 @@ impl DynamicEq {
             dirty: false,
             control: 0,
             quiet: 0,
+            meter: None,
         };
         result.reset();
         Ok(result)
@@ -442,6 +447,17 @@ impl Processor for DynamicEq {
             && silent_input
             && external.is_none_or(|e| silent(&e.frames[..frames.len()]))
         {
+            let latency = self.latency_frames();
+            if let Some(meter) = &mut self.meter {
+                let mut block = [0.0; 2];
+                meter.begin();
+                for _ in frames.iter() {
+                    meter.sample([0.0; 2], [0.0; 2], [0.0; 2], &mut block);
+                }
+                let fall = (-(frames.len() as f64) / (0.3 * self.rate)).exp() as f32;
+                meter.peaks.iter_mut().for_each(|peak| *peak *= fall);
+                meter.publish(&self.bands, latency, external.is_some());
+            }
             return;
         }
 
@@ -481,7 +497,13 @@ impl Processor for DynamicEq {
                     && !b.config.adaptive
                     && b.glide == b.config.target
             });
+        let mut peaks = [0.0; 2];
+        let mut levels = [-120.0_f64; BANDS];
+        if let Some(meter) = &mut self.meter {
+            meter.begin();
+        }
         for (index, frame) in frames.iter_mut().enumerate() {
+            let input = *frame;
             if !static_path {
                 if self.control == 0 {
                     for band in self.bands.iter_mut().filter(|b| b.config.active) {
@@ -495,8 +517,16 @@ impl Processor for DynamicEq {
                 self.control -= 1;
             }
             let key = external.map(|key| key.frames[index].map(|x| x * external_gain));
-            for band in self.bands.iter_mut().filter(|b| b.config.active) {
+            for (band, level) in self
+                .bands
+                .iter_mut()
+                .zip(&mut levels)
+                .filter(|(b, _)| b.config.active)
+            {
                 band.detect(*frame, key, detector, adaptive);
+                if self.meter.is_some() {
+                    *level = level.max(level_db(band.envelope));
+                }
             }
             let program = if delay != 0 {
                 self.delay.tick(*frame, delay)
@@ -522,6 +552,24 @@ impl Processor for DynamicEq {
                 run_bands(program)
             };
             *frame = output.map(|x| x * output_gain);
+            if let Some(meter) = &mut self.meter {
+                meter.sample(input, *frame, key.unwrap_or_default(), &mut peaks);
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            let seconds = frames.len() as f64 / self.rate;
+            let fall = (-seconds / 0.3).exp() as f32;
+            for ((held, measured), band) in meter.levels.iter_mut().zip(levels).zip(&self.bands) {
+                *held = if band.config.active {
+                    measured.max(*held - seconds * 40.0)
+                } else {
+                    -120.0
+                };
+            }
+            for (held, measured) in meter.peaks.iter_mut().zip(peaks) {
+                *held = measured.max(*held * fall);
+            }
+            meter.publish(&self.bands, delay, external.is_some());
         }
         self.quiet = if silent_input && silent(frames) {
             self.quiet.saturating_add(frames.len())
@@ -531,7 +579,23 @@ impl Processor for DynamicEq {
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
-        Some(crate::ScopeLayout::GainOnly)
+        Some(crate::ScopeLayout::Deferred)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(17)
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        let latency = self.latency_frames();
+        let meter = self
+            .meter
+            .get_or_insert_with(|| Meter::new(self.rate, latency));
+        meter.set_controls(self.params[125], self.params[127], self.params[129]);
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        self.meter.as_ref().map(Meter::layers)
     }
 
     fn observed_gain(&self) -> f32 {
@@ -559,6 +623,11 @@ impl Processor for DynamicEq {
         self.dirty = false;
         self.control = 0;
         self.quiet = 0;
+        let latency = self.latency_frames();
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+            meter.publish(&self.bands, latency, false);
+        }
     }
 
     fn parameter_count(&self) -> u32 {
@@ -577,6 +646,9 @@ impl Processor for DynamicEq {
                 *param = value;
                 self.dirty = true;
                 self.quiet = 0;
+                if let Some(meter) = &self.meter {
+                    meter.set_controls(self.params[125], self.params[127], self.params[129]);
+                }
             }
         }
     }

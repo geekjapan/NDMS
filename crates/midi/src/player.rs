@@ -4,6 +4,7 @@
 
 use ndms_transport::TempoMap;
 
+use crate::articulation;
 use crate::clip::{Clock, Placement, Sink};
 use crate::{MAX_BLOCK_EVENTS, MidiError, MidiEvent, MidiTimeline, Scheduled, Track, TrackKind};
 
@@ -55,6 +56,12 @@ struct Launch {
     beat: f64,
 }
 
+#[derive(Clone, Copy)]
+struct SceneBoundary {
+    launch: Launch,
+    apply_clock: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchOrigin {
     Scene,
@@ -103,6 +110,14 @@ pub struct SessionMeter {
     pub denominator: u8,
 }
 
+/// One-shot UI receipt of the scene settings issued to the transport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneClockChange {
+    pub scene: usize,
+    pub bpm: Option<f64>,
+    pub meter: Option<SessionMeter>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SessionClock {
     pub frame_offset: u32,
@@ -136,6 +151,9 @@ pub struct MidiPlayer {
     return_tracks: Vec<Option<bool>>,
     chase: Vec<bool>,
     scratch: Vec<Scheduled>,
+    articulation: articulation::State,
+    indexed_seam: Option<u64>,
+    restore_articulation: bool,
     changes: Vec<SlotChange>,
     position: u64,
     anchor_frame: u64,
@@ -143,7 +161,8 @@ pub struct MidiPlayer {
     scene_bpm: Option<f64>,
     scene_meter: Option<SessionMeter>,
     pending_scene: Option<Launch>,
-    pending_scene_clock: Option<Launch>,
+    pending_scene_clock: Option<SceneBoundary>,
+    scene_clock_change: Option<SceneClockChange>,
     active_scene: Option<usize>,
     scene_follow: Option<Launch>,
     reset: Option<Reset>,
@@ -153,6 +172,10 @@ pub struct MidiPlayer {
 impl MidiPlayer {
     pub(crate) fn new(timeline: &MidiTimeline, audio_enabled: bool) -> Self {
         let count = timeline.tracks.len();
+        let mut articulation = articulation::State::new(count, MAX_BLOCK_EVENTS);
+        if timeline.has_articulations {
+            articulation.reserve();
+        }
         Self {
             timeline_identity: timeline.identity,
             tempo: timeline.tempo.clone(),
@@ -168,6 +191,9 @@ impl MidiPlayer {
             return_tracks: vec![None; count],
             chase: vec![false; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
+            articulation,
+            indexed_seam: None,
+            restore_articulation: false,
             changes: Vec::with_capacity(count.saturating_mul(4)),
             position: 0,
             anchor_frame: 0,
@@ -176,6 +202,7 @@ impl MidiPlayer {
             scene_meter: None,
             pending_scene: None,
             pending_scene_clock: None,
+            scene_clock_change: None,
             active_scene: None,
             scene_follow: None,
             reset: None,
@@ -204,6 +231,10 @@ impl MidiPlayer {
     pub fn bpm(&self) -> f64 {
         self.scene_bpm
             .unwrap_or_else(|| self.tempo.bpm_at(self.beat()))
+    }
+
+    pub fn take_scene_clock_change(&mut self) -> Option<SceneClockChange> {
+        self.scene_clock_change.take()
     }
 
     pub fn scene_meter(&self) -> Option<SessionMeter> {
@@ -272,7 +303,7 @@ impl MidiPlayer {
         self.launches
             .get(track)?
             .as_ref()
-            .filter(|launch| launch.origin == LaunchOrigin::Slot || launch.slot.is_some())
+            .filter(|launch| launch.slot.is_some())
             .map(|launch| launch.timing.scene)
     }
 
@@ -489,6 +520,9 @@ impl MidiPlayer {
         self.schedule_scene(timeline, scene, beat, self.launch_beat(beat, self.quant))?;
         if !running {
             self.apply_scene_clock(timeline, scene);
+            if let Some(boundary) = &mut self.pending_scene_clock {
+                boundary.apply_clock = false;
+            }
         }
         Ok(self.pending_scene_frame().unwrap_or(self.position))
     }
@@ -536,9 +570,12 @@ impl MidiPlayer {
         }
         let first = self.first_scene_track_beat(scene).unwrap_or(scene_beat);
         self.pending_scene = Some(Launch { scene, beat: first });
-        self.pending_scene_clock = Some(Launch {
-            scene,
-            beat: scene_beat,
+        self.pending_scene_clock = Some(SceneBoundary {
+            launch: Launch {
+                scene,
+                beat: scene_beat,
+            },
+            apply_clock: true,
         });
         Ok(self.clock().frame(first, 0.0).max(self.position))
     }
@@ -597,9 +634,20 @@ impl MidiPlayer {
     }
 
     pub fn seek(&mut self, frame: u64) {
+        self.indexed_seam = None;
+        self.restore_articulation = false;
         self.return_to_arrangement();
         self.reset = Some(Reset::Seek);
         self.set_arrangement_position(frame);
+    }
+
+    pub fn wrap_arrangement(&mut self, landing: u64, indexed_seam: Option<u64>) {
+        self.seek(landing);
+        self.indexed_seam = indexed_seam;
+    }
+
+    pub fn has_articulation_holds(&self) -> bool {
+        self.articulation.has_holds()
     }
 
     /// Align a freshly initialized player with a running indexed Arrangement.
@@ -608,6 +656,9 @@ impl MidiPlayer {
         self.return_to_arrangement();
         self.sources.fill(Source::Arrangement);
         self.chase.fill(false);
+        self.articulation.clear();
+        self.indexed_seam = None;
+        self.restore_articulation = true;
         self.reset = None;
         self.set_arrangement_position(frame);
     }
@@ -615,6 +666,7 @@ impl MidiPlayer {
     /// Start the Session clock with Arrangement playback suspended.
     pub fn sync_session_only(&mut self, frame: u64) {
         self.sync_arrangement(frame);
+        self.restore_articulation = false;
         self.arrangement_running = false;
         self.sources.fill(Source::Silence);
     }
@@ -731,6 +783,7 @@ impl MidiPlayer {
             self.reset = None;
             self.sources.fill(Source::Silence);
             self.chase.fill(false);
+            self.articulation.clear();
             self.position = end;
         }
         result
@@ -746,6 +799,13 @@ impl MidiPlayer {
     ) -> Result<(), MidiError> {
         let start = range.start;
         let end = range.end;
+        if std::mem::take(&mut self.restore_articulation) {
+            timeline.articulation_chase.restore(
+                &timeline.arrangement,
+                &mut self.articulation,
+                start,
+            )?;
+        }
         while self.position < end {
             self.scratch.clear();
             self.changes.clear();
@@ -788,7 +848,7 @@ impl MidiPlayer {
                 self.active_scene = Some(launch.scene);
                 let origin = self
                     .pending_scene_clock
-                    .map_or(launch.beat, |clock| clock.beat);
+                    .map_or(launch.beat, |clock| clock.launch.beat);
                 self.scene_follow = timeline.scenes[launch.scene]
                     .follow
                     .filter(|_| timeline.follow)
@@ -801,10 +861,12 @@ impl MidiPlayer {
             if self.pending_scene.is_none()
                 && let Some(clock) = self
                     .pending_scene_clock
-                    .filter(|clock| self.is_due(clock.beat))
+                    .filter(|clock| self.is_due(clock.launch.beat))
             {
                 self.pending_scene_clock = None;
-                self.apply_scene_clock(timeline, clock.scene);
+                if clock.apply_clock {
+                    self.apply_scene_clock(timeline, clock.launch.scene);
+                }
             }
 
             for (index, track) in timeline.tracks.iter().enumerate() {
@@ -898,7 +960,8 @@ impl MidiPlayer {
                 .chain(self.pending_scene)
                 .chain(
                     self.pending_scene_clock
-                        .filter(|_| self.pending_scene.is_none()),
+                        .filter(|_| self.pending_scene.is_none())
+                        .map(|clock| clock.launch),
                 )
                 .chain(self.scene_follow.filter(|_| self.pending_scene.is_none()))
             {
@@ -937,6 +1000,11 @@ impl MidiPlayer {
                 self.scene_bpm,
             );
             let mut sink = Sink::new(&mut self.scratch, MAX_BLOCK_EVENTS, self.position..next);
+            if let Some(seam) = self.indexed_seam.take() {
+                for release in timeline.articulation_chase.seam(seam) {
+                    sink.put(self.position, release)?;
+                }
+            }
             for (index, track) in timeline.tracks.iter().enumerate() {
                 let chase = std::mem::take(&mut self.chase[index]);
                 for lane in &track.controllers {
@@ -945,6 +1013,23 @@ impl MidiPlayer {
                 match self.sources[index] {
                     Source::Silence => {}
                     Source::Arrangement => {
+                        if chase
+                            && track.arrangements.iter().any(|clip| {
+                                clip.active && clip.start <= beat && beat < clip.start + clip.length
+                            })
+                        {
+                            for action in timeline.articulation_chase.latch(
+                                &timeline.arrangement,
+                                index,
+                                self.position,
+                            ) {
+                                sink.put_articulation(
+                                    self.position,
+                                    action.event,
+                                    action.articulation,
+                                )?;
+                            }
+                        }
                         for clip in &track.arrangements {
                             clip.schedule(
                                 track.destination,
@@ -972,6 +1057,11 @@ impl MidiPlayer {
                     }
                 }
             }
+            self.scratch.sort_unstable_by_key(|entry| entry.key());
+            if timeline.has_articulations {
+                self.articulation
+                    .filter(&mut self.scratch, self.position..next)?;
+            }
             (callbacks.clock)(SessionClock {
                 frame_offset,
                 beat: self.beat(),
@@ -989,7 +1079,6 @@ impl MidiPlayer {
             for change_event in &self.changes {
                 change(*change_event);
             }
-            self.scratch.sort_unstable_by_key(|entry| entry.key());
             for entry in &self.scratch {
                 emit(MidiEvent {
                     frame_offset: (entry.frame - start) as u32,
@@ -1003,6 +1092,13 @@ impl MidiPlayer {
 
     fn apply_scene_clock(&mut self, timeline: &MidiTimeline, index: usize) {
         let scene = timeline.scenes[index];
+        if scene.bpm.is_some() || scene.meter.is_some() {
+            self.scene_clock_change = Some(SceneClockChange {
+                scene: index,
+                bpm: scene.bpm,
+                meter: scene.meter,
+            });
+        }
         if let Some(meter) = scene.meter {
             self.scene_meter = Some(meter);
         }

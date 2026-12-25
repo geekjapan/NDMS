@@ -4,6 +4,7 @@
 
 mod arrangement;
 mod clipboard;
+mod consolidate;
 mod levels;
 mod media;
 mod occurrence;

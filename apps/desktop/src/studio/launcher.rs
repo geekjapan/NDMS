@@ -3,17 +3,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Button, Key, Label, Response, RichText, Stroke, Ui};
-use ndms_session::{ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::song::array;
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
 
 use super::{
-    StudioInput, StudioLaunch, StudioPlayback, StudioRuntime, index, label, project_tracks,
-    track_name,
+    MAX_SCENES, StudioInput, StudioLaunch, StudioPlayback, StudioRuntime, index, label,
+    project_tracks, scene_count, track_name,
 };
 
+use super::authoring::Target;
+
+const EDIT_WIDTH: f32 = 27.0;
+const EDIT_GAP: f32 = 4.0;
 const SCENE_WIDTH: f32 = 196.0;
 const TRACK_WIDTH: f32 = 150.0;
 const ROW_HEIGHT: f32 = 34.0;
@@ -38,6 +42,7 @@ struct TrackColumn {
     midi: bool,
     audio: bool,
     slots: BTreeMap<usize, ClipSlot>,
+    no_stop: BTreeSet<usize>,
 }
 
 struct ClipSlot {
@@ -96,7 +101,7 @@ impl SessionGrid {
     pub(super) fn read(session: &ProjectSession) -> Self {
         let manifest = session.document().manifest();
         let config = &manifest["session"];
-        let scene_count = index(&manifest["sceneCount"]).unwrap_or(8).min(65_536);
+        let scene_count = scene_count(session);
         let mut audio_scenes = BTreeSet::new();
         let tracks = project_tracks(session)
             .iter()
@@ -134,6 +139,10 @@ impl SessionGrid {
                     midi: kind == 1,
                     audio: kind == 0,
                     slots,
+                    no_stop: array(&track["sessionNoStop"])
+                        .iter()
+                        .filter_map(index)
+                        .collect(),
                 })
             })
             .collect();
@@ -157,6 +166,7 @@ impl SessionGrid {
         runtime: &StudioRuntime,
         stamp: Stamp,
         held: &mut Option<HeldSlot>,
+        edit: &mut Option<Target>,
     ) -> StudioInput {
         let mut input = StudioInput::default();
         let launch = runtime.launch.as_ref().ok();
@@ -188,6 +198,30 @@ impl SessionGrid {
                     .clicked()
                 {
                     input.playback = Some(StudioPlayback::ReturnToArrangement);
+                }
+                if ui
+                    .add_enabled(
+                        launch.is_some_and(|runtime| runtime.slots.is_some()),
+                        theme::quiet_button("Stop All"),
+                    )
+                    .on_hover_text("Queue stops for all Session tracks.")
+                    .clicked()
+                {
+                    input.playback = Some(StudioPlayback::StopAll);
+                }
+                if ui
+                    .add_enabled(
+                        self.scene_count < MAX_SCENES && !runtime.session_recording,
+                        theme::quiet_button("New scene"),
+                    )
+                    .clicked()
+                {
+                    input.commands.push(Command::InsertSessionScene {
+                        scene: self.scene_count,
+                    });
+                }
+                if ui.add(theme::quiet_button("Session settings…")).clicked() {
+                    *edit = Some(Target::Settings);
                 }
                 if runtime.connectable && ui.add(theme::primary_button("Start playback")).clicked()
                 {
@@ -237,12 +271,48 @@ impl SessionGrid {
                         for scene in rows {
                             ui.push_id(scene, |ui| {
                                 ui.horizontal(|ui| {
-                                    self.show_scene(ui, scene, launch, &mut input);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = EDIT_GAP;
+                                        self.show_scene(ui, scene, launch, &mut input);
+                                        if edit_button(ui, format!("Edit scene {}", scene + 1)) {
+                                            *edit = Some(Target::Scene(scene));
+                                        }
+                                    });
                                     for track in &self.tracks {
                                         ui.push_id(track.id, |ui| {
-                                            show_slot(
-                                                ui, track, scene, launch, &mut input, stamp, held,
-                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = EDIT_GAP;
+                                                let editable = track.midi || track.audio;
+                                                let width = if editable {
+                                                    TRACK_WIDTH - EDIT_WIDTH - EDIT_GAP
+                                                } else {
+                                                    TRACK_WIDTH
+                                                };
+                                                show_slot(
+                                                    ui,
+                                                    track,
+                                                    scene,
+                                                    launch,
+                                                    &mut input,
+                                                    (stamp, held),
+                                                    width,
+                                                );
+                                                if editable
+                                                    && edit_button(
+                                                        ui,
+                                                        format!(
+                                                            "Edit slot on {} in scene {}",
+                                                            track.name,
+                                                            scene + 1
+                                                        ),
+                                                    )
+                                                {
+                                                    *edit = Some(Target::Slot {
+                                                        track: track.id,
+                                                        scene,
+                                                    });
+                                                }
+                                            });
                                         });
                                     }
                                 });
@@ -298,7 +368,7 @@ impl SessionGrid {
         };
         if launch_button(
             ui,
-            SCENE_WIDTH,
+            SCENE_WIDTH - EDIT_WIDTH - EDIT_GAP,
             format!("{title}{status}"),
             state,
             can_launch || is_cancel,
@@ -307,7 +377,7 @@ impl SessionGrid {
         .clicked()
         {
             input.playback = Some(if is_cancel {
-                StudioPlayback::CancelScene
+                StudioPlayback::CancelScene(scene)
             } else {
                 StudioPlayback::LaunchScene(scene)
             });
@@ -331,8 +401,8 @@ fn show_slot(
     scene: usize,
     launch: Option<&StudioLaunch>,
     input: &mut StudioInput,
-    stamp: Stamp,
-    held: &mut Option<HeldSlot>,
+    (stamp, held): (Stamp, &mut Option<HeldSlot>),
+    width: f32,
 ) {
     let slot = track.slots.get(&scene);
     let live = launch
@@ -350,10 +420,14 @@ fn show_slot(
                 .then_some("Audio Session playback is unavailable.");
             (slot.title.as_str(), reason)
         }
-        None if track.midi || track.audio && live.is_some() => ("Stop track", None),
+        None if !track.no_stop.contains(&scene)
+            && (track.midi || track.audio && live.is_some()) =>
+        {
+            ("Stop track", None)
+        }
         None => {
             ui.add_sized(
-                [TRACK_WIDTH, ROW_HEIGHT],
+                [width, ROW_HEIGHT],
                 Label::new(theme::secondary("Empty").color(MUTED)),
             );
             return;
@@ -383,7 +457,7 @@ fn show_slot(
     };
     let response = launch_button(
         ui,
-        TRACK_WIDTH,
+        width,
         format!("{title}{suffix}"),
         slot_state,
         live.is_some() && (reason.is_none() || is_cancel),
@@ -410,7 +484,10 @@ fn show_slot(
     } else if response.clicked() {
         input.select_track = Some(track.id);
         input.playback = Some(if is_cancel {
-            StudioPlayback::CancelSlot(track.id)
+            StudioPlayback::CancelSlot {
+                track: track.id,
+                scene,
+            }
         } else {
             StudioPlayback::LaunchSlot {
                 track: track.id,
@@ -418,6 +495,16 @@ fn show_slot(
             }
         });
     }
+}
+
+fn edit_button(ui: &mut Ui, name: String) -> bool {
+    let response = ui
+        .add_sized([EDIT_WIDTH, ROW_HEIGHT], Button::new("…"))
+        .on_hover_text(&name);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), &name)
+    });
+    response.clicked()
 }
 
 fn press_source(ui: &Ui, response: &Response) -> Option<PressSource> {

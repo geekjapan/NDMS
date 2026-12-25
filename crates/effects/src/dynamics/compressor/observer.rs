@@ -2,21 +2,24 @@
 // Scope layout follows Nota's Compressor at ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering, fence},
-    },
-    time::Instant,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, AtomicUsize, Ordering, fence},
+};
+
+use crate::observation::{
+    DeviceTelemetryPolicy,
+    cpu::{CpuReadback, CpuTimer},
 };
 
 const HEADER: usize = 14;
+const CPU_INDEX: usize = 11;
 const HISTORY: usize = 2048;
 pub const COMPRESSOR_SCOPE_CAPACITY: usize = HEADER + HISTORY * 3;
 
 struct Snapshot {
     revision: AtomicUsize,
-    cpu_requests: AtomicU32,
+    cpu: CpuReadback,
     scalar: [AtomicU32; HEADER],
     level_ring: [AtomicU32; HISTORY],
     reduction_ring: [AtomicU32; HISTORY],
@@ -29,6 +32,10 @@ struct Snapshot {
 pub struct CompressorObserver(Arc<Snapshot>);
 
 impl CompressorObserver {
+    pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
+        self.0.cpu.bind(policy);
+    }
+
     pub fn gain_reduction_db(&self) -> f32 {
         read(&self.0.scalar[4])
     }
@@ -40,7 +47,7 @@ impl CompressorObserver {
             return 0;
         }
         let data = &self.0;
-        data.cpu_requests.fetch_add(1, Ordering::Relaxed);
+        data.cpu.observe();
         for _ in 0..5 {
             let revision = data.revision.load(Ordering::Acquire);
             if revision & 1 != 0 {
@@ -78,6 +85,7 @@ impl CompressorObserver {
             }
             fence(Ordering::Acquire);
             if revision == data.revision.load(Ordering::Relaxed) {
+                output[CPU_INDEX] = data.cpu.read();
                 return count;
             }
         }
@@ -112,9 +120,7 @@ pub(crate) struct Telemetry {
     env_end: usize,
     key_end: usize,
     peaks: [f32; 4],
-    clock: Option<Instant>,
-    cpu_request: u32,
-    cpu_lease: usize,
+    cpu: CpuTimer,
 }
 
 impl Telemetry {
@@ -125,7 +131,7 @@ impl Telemetry {
         Self {
             observer: CompressorObserver(Arc::new(Snapshot {
                 revision: AtomicUsize::new(0),
-                cpu_requests: AtomicU32::new(0),
+                cpu: CpuReadback::default(),
                 scalar: scalar.map(|value| AtomicU32::new(value.to_bits())),
                 level_ring: std::array::from_fn(|_| AtomicU32::new(0)),
                 reduction_ring: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -141,9 +147,7 @@ impl Telemetry {
             env_end: 0,
             key_end: 0,
             peaks: [0.0; 4],
-            clock: None,
-            cpu_request: 0,
-            cpu_lease: 0,
+            cpu: CpuTimer::new(rate),
         }
     }
 
@@ -155,13 +159,7 @@ impl Telemetry {
         let data = &self.observer.0;
         data.revision.fetch_add(1, Ordering::AcqRel);
         self.peaks = [0.0; 4];
-        let request = data.cpu_requests.load(Ordering::Relaxed);
-        if request != self.cpu_request {
-            self.cpu_request = request;
-            self.cpu_lease = (self.rate * 3.0).clamp(4096.0, 4_800_000.0) as usize;
-        }
-        self.clock = (self.cpu_lease > 0 && frames > 0).then(Instant::now);
-        self.cpu_lease = self.cpu_lease.saturating_sub(frames);
+        self.cpu.begin(&data.cpu, frames);
     }
 
     pub(crate) fn sample(
@@ -207,7 +205,7 @@ impl Telemetry {
 
     pub(crate) fn finish(
         &self,
-        frames: usize,
+        _frames: usize,
         attack: f32,
         release: f32,
         bpm: f64,
@@ -219,11 +217,7 @@ impl Telemetry {
             let held = read(&data.scalar[index]);
             if value > held { value } else { held * 0.86 }
         };
-        let cpu = self.clock.map_or(0.0, |clock| {
-            let previous = read(&data.scalar[11]);
-            let load = (clock.elapsed().as_secs_f64() * self.rate / frames as f64) as f32;
-            previous + 0.1 * (load - previous)
-        });
+        self.cpu.finish(&data.cpu);
         let scalar = [
             peak(0, self.peaks[0]),
             peak(1, self.peaks[1]),
@@ -236,7 +230,7 @@ impl Telemetry {
             self.rate as f32,
             bpm as f32,
             latency as f32,
-            cpu,
+            0.0,
             f32::from(u8::from(external)),
             1.0,
         ];
@@ -250,7 +244,7 @@ impl Telemetry {
 
     pub(crate) fn reset(&mut self) {
         self.begin(0);
-        self.cpu_lease = 0;
+        self.cpu.reset(&self.observer.0.cpu);
         self.rms = [0.0; 2];
         self.level = [0.0; 2];
         self.env_frames = 0;

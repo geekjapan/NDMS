@@ -85,7 +85,7 @@ impl Insert {
             Self::Custom(custom) => custom.process(frames, context),
             Self::Rack(rack) => rack.process(frames, context),
             #[cfg(unix)]
-            Self::Hosted(hosted) => hosted.process(frames),
+            Self::Hosted(hosted) => hosted.process(frames, context.start_frame, &[]),
         }
     }
 
@@ -121,6 +121,55 @@ impl Effects {
             return None;
         };
         rack.readback()
+    }
+
+    pub(crate) fn visit_effect_readbacks(
+        &mut self,
+        mut register: impl FnMut(crate::EffectReadback),
+    ) {
+        let strips = self
+            .tracks
+            .iter_mut()
+            .enumerate()
+            .map(|(track, strip)| (NodeId::Track(track), strip));
+        for (node, strip) in strips.chain([(NodeId::Master, &mut self.master)]) {
+            for (slot, insert) in strip.iter_mut().enumerate() {
+                let Some(Insert::Leaf(effect)) = insert else {
+                    continue;
+                };
+                let observer = effect.enable_observation();
+                let actions = effect.enable_actions();
+                if observer.is_some() || actions.is_some() {
+                    register(crate::EffectReadback {
+                        id: EffectId {
+                            node,
+                            slot: Some(slot),
+                        },
+                        observer,
+                        actions,
+                    });
+                }
+            }
+        }
+    }
+
+    fn leaf_effect(&self, id: EffectId) -> Option<&Effect> {
+        let strip = match id.node {
+            NodeId::Track(track) => self.tracks.get(track)?,
+            NodeId::Master => &self.master,
+        };
+        let Insert::Leaf(effect) = strip.get(id.slot?)?.as_ref()? else {
+            return None;
+        };
+        Some(effect)
+    }
+
+    pub(crate) fn observer(&self, id: EffectId) -> Option<&ndms_effects::EffectObserver> {
+        self.leaf_effect(id)?.observer()
+    }
+
+    pub(crate) fn action_sender(&self, id: EffectId) -> Option<&ndms_effects::ActionSender> {
+        self.leaf_effect(id)?.action_sender()
     }
 
     pub(crate) fn observe_audio_racks(
@@ -381,6 +430,11 @@ impl Effects {
         let Some(effect) = strip[slot].as_mut() else {
             return false;
         };
+        #[cfg(unix)]
+        if let Insert::Hosted(hosted) = effect {
+            hosted.process(frames, start, &[]);
+            return false;
+        }
         let mut offset = 0;
         while offset < frames.len() {
             let frame = start.saturating_add(offset as u64);
@@ -694,6 +748,10 @@ fn validate_automation(
         };
         let location = format!("{location}, insert {}", slot + 1);
         if lane["target"].as_i64() == Some(3) {
+            #[cfg(unix)]
+            if matches!(effect, Insert::Hosted(_)) {
+                continue;
+            }
             return Err(unsupported(&location, "hosted effect parameter automation"));
         }
         let parameter = integer(lane, "paramIndex", -1, &location)?;

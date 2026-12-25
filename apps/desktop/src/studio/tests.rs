@@ -128,15 +128,23 @@ fn scene_and_slot_controls_use_acknowledged_state() {
     let (clicked, _) = frame(&ctx, activate(scene_cancel), |ui| {
         panel.show_session(ui, &session, &runtime)
     });
-    assert_eq!(clicked.playback, Some(StudioPlayback::CancelScene));
+    assert_eq!(clicked.playback, Some(StudioPlayback::CancelScene(0)));
     let (clicked, _) = frame(&ctx, activate(slot_cancel), |ui| {
         panel.show_session(ui, &session, &runtime)
     });
-    assert_eq!(clicked.playback, Some(StudioPlayback::CancelSlot(track)));
+    assert_eq!(
+        clicked.playback,
+        Some(StudioPlayback::CancelSlot { track, scene: 0 })
+    );
 
     let (_, tree) = frame(&ctx, vec![], |ui| {
         panel.show_session(ui, &session, &runtime)
     });
+    let (stop_all, _) = control(&tree, "Stop All");
+    let (clicked, _) = frame(&ctx, activate(stop_all), |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert_eq!(clicked.playback, Some(StudioPlayback::StopAll));
     let (stop, _) = control(&tree, "Stop Bass");
     let (return_to_arrangement, _) = control(&tree, "Return to Arrangement");
     let (clicked, _) = frame(&ctx, activate(stop), |ui| {
@@ -419,4 +427,249 @@ fn edited_cv_depth_changes_the_rendered_target_within_its_native_range() {
         let expected_gain = 10.0_f32.powf(gain_db / 20.0);
         assert!((render(&session) / dry - expected_gain).abs() < 1e-4);
     }
+}
+
+fn edit_runtime() -> StudioRuntime {
+    StudioRuntime {
+        launch: Err("Start playback to launch Session clips.".into()),
+        session_recording: false,
+        connectable: true,
+    }
+}
+
+fn edit_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.enable_accesskit();
+    ctx
+}
+
+fn click_session(
+    ctx: &egui::Context,
+    panel: &mut StudioState,
+    session: &ProjectSession,
+    runtime: &StudioRuntime,
+    label: &str,
+) -> StudioInput {
+    let (_, tree) = frame(ctx, vec![], |ui| panel.show_session(ui, session, runtime));
+    let (id, _) = control(&tree, label);
+    frame(ctx, activate(id), |ui| {
+        panel.show_session(ui, session, runtime)
+    })
+    .0
+}
+
+fn keyboard(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        })
+        .collect()
+}
+
+#[test]
+fn session_scene_authoring_works_disconnected_and_undoes_each_action() {
+    let mut session = session();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "New scene");
+    assert!(matches!(
+        &result.commands[..],
+        [Command::InsertSessionScene { scene: 8 }]
+    ));
+    session.apply(session.stamp(), &result.commands).unwrap();
+    assert_eq!(session.document().manifest()["sceneCount"], 9);
+    session.undo(session.stamp()).unwrap();
+
+    assert!(
+        click_session(&ctx, &mut panel, &session, &runtime, "Edit scene 1")
+            .commands
+            .is_empty()
+    );
+    let mut events = keyboard(egui::Key::A, egui::Modifiers::COMMAND);
+    events.push(egui::Event::Text("Reprise".into()));
+    assert!(
+        frame(&ctx, events, |ui| panel
+            .show_session(ui, &session, &runtime))
+        .0
+        .commands
+        .is_empty()
+    );
+    for text in ["126.5", "7/8", "12"] {
+        frame(
+            &ctx,
+            keyboard(egui::Key::Tab, egui::Modifiers::NONE),
+            |ui| panel.show_session(ui, &session, &runtime),
+        );
+        frame(&ctx, vec![egui::Event::Text(text.into())], |ui| {
+            panel.show_session(ui, &session, &runtime)
+        });
+    }
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "Save scene");
+    session.apply(session.stamp(), &result.commands).unwrap();
+    let scene = &session.document().manifest()["session"]["scenes"][0];
+    assert_eq!(scene["name"], "Reprise");
+    assert_eq!(scene["tempo"], 126.5);
+    assert_eq!(scene["sigNum"], 7);
+    assert_eq!(scene["sigDen"], 8);
+    assert_eq!(scene["follow"], true);
+    assert_eq!(scene["followBeats"], 12.0);
+
+    click_session(&ctx, &mut panel, &session, &runtime, "Edit scene 1");
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "Duplicate scene");
+    assert!(matches!(
+        &result.commands[..],
+        [Command::DuplicateSessionScene { scene: 0 }]
+    ));
+    session.apply(session.stamp(), &result.commands).unwrap();
+    let rows = &session.document().manifest()["session"]["scenes"];
+    assert_eq!(rows[1]["name"], "Reprise");
+    assert_eq!(rows[1]["index"], 1);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest()["sceneCount"], 8);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["session"]["scenes"][0]["name"],
+        "Intro"
+    );
+}
+
+#[test]
+fn session_slot_creation_duplicate_and_arrangement_copy_use_typed_commands() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    let open = "Edit slot on Bass in scene 4";
+    click_session(&ctx, &mut panel, &session, &runtime, open);
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "New MIDI clip");
+    assert!(
+        matches!(&result.commands[..], [Command::CreateSessionMidiClip {
+        track: id, scene: 3, length_beats: 4.,
+    }] if *id == track)
+    );
+    session.apply(session.stamp(), &result.commands).unwrap();
+
+    click_session(&ctx, &mut panel, &session, &runtime, open);
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "Duplicate slot");
+    assert!(matches!(
+        &result.commands[..],
+        [Command::CopySessionSlot {
+            source_scene: 3,
+            scene: 4,
+            move_slot: false,
+            ..
+        }]
+    ));
+    session.apply(session.stamp(), &result.commands).unwrap();
+
+    click_session(
+        &ctx,
+        &mut panel,
+        &session,
+        &runtime,
+        "Edit slot on Bass in scene 5",
+    );
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "Copy to Arrangement");
+    assert!(
+        matches!(&result.commands[..], [Command::SessionSlotToArrangement {
+        track: id, scene: 4, start_beat: 0.
+    }] if *id == track)
+    );
+    session.apply(session.stamp(), &result.commands).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiClips"][0]["lengthBeats"],
+        4.0
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(array(&session.document().manifest()["tracks"][0]["midiClips"]).is_empty());
+    assert_eq!(
+        array(&session.document().manifest()["tracks"][0]["sessionSlots"]).len(),
+        4
+    );
+}
+
+#[test]
+fn session_editor_rejects_invalid_keyboard_input_and_stale_scene_targets() {
+    let mut session = session();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    click_session(&ctx, &mut panel, &session, &runtime, "Edit scene 1");
+    frame(
+        &ctx,
+        keyboard(egui::Key::Tab, egui::Modifiers::NONE),
+        |ui| panel.show_session(ui, &session, &runtime),
+    );
+    frame(&ctx, vec![egui::Event::Text("NaN".into())], |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert!(
+        click_session(&ctx, &mut panel, &session, &runtime, "Save scene")
+            .commands
+            .is_empty()
+    );
+
+    session
+        .apply(session.stamp(), &[Command::InsertSessionScene { scene: 0 }])
+        .unwrap();
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert!(control(&tree, "Save scene").1.is_disabled());
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "Save scene");
+    assert!(result.commands.is_empty());
+    assert_eq!(
+        session.document().manifest()["session"]["scenes"][0]["index"],
+        1
+    );
+}
+
+#[test]
+fn session_slot_length_and_loop_are_saved_in_one_undo_step() {
+    let mut session = session();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    click_session(
+        &ctx,
+        &mut panel,
+        &session,
+        &runtime,
+        "Edit slot on Bass in scene 1",
+    );
+
+    frame(
+        &ctx,
+        keyboard(egui::Key::Tab, egui::Modifiers::NONE),
+        |ui| panel.show_session(ui, &session, &runtime),
+    );
+    let mut events = keyboard(egui::Key::A, egui::Modifiers::COMMAND);
+    events.push(egui::Event::Text("8".into()));
+    frame(&ctx, events, |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    let pending = click_session(&ctx, &mut panel, &session, &runtime, "Loop clip");
+    assert!(pending.commands.is_empty());
+
+    let result = click_session(&ctx, &mut panel, &session, &runtime, "Save slot");
+    assert!(matches!(&result.commands[..], [
+        Command::SetSessionSlot { settings, .. },
+        Command::SetSessionSlotLength { length_beats: 8., .. }
+    ] if settings.loop_enabled == Some(false)));
+    session.apply(session.stamp(), &result.commands).unwrap();
+    let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["lengthBeats"], 8.0);
+    assert_eq!(slot["loop"], false);
+    session.undo(session.stamp()).unwrap();
+    let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    assert!(slot["lengthBeats"].is_null());
+    assert!(slot["loop"].is_null());
 }

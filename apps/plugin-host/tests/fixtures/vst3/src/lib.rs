@@ -13,9 +13,21 @@ use vst3::{
     uid,
 };
 
-const CLASS_ID: TUID = uid(0x4e444d53, 0x54455354, 0x4741494e, 0x56335431);
+const INSTRUMENT: bool = cfg!(feature = "instrument");
+const CLASS_ID: TUID = if INSTRUMENT {
+    uid(0x4e444d53, 0x54455354, 0x4e4f5445, 0x56335431)
+} else {
+    uid(0x4e444d53, 0x54455354, 0x4741494e, 0x56335431)
+};
+const NAME: &str = if INSTRUMENT {
+    "NDMS VST3 Note"
+} else {
+    "NDMS VST3 Gain"
+};
 const DEFAULT_GAIN: f64 = 0.5;
 const AUDIO: i32 = MediaTypes_::kAudio as i32;
+const EVENT: i32 = MediaTypes_::kEvent as i32;
+const INPUT: i32 = BusDirections_::kInput as i32;
 
 fn ascii(output: &mut [c_char], value: &str) {
     for (to, from) in output.iter_mut().zip(value.bytes().chain([0])) {
@@ -33,6 +45,7 @@ struct Gain {
     processor_gain: AtomicU64,
     controller_gain: AtomicU64,
     mode: AtomicI32,
+    key: AtomicI32,
 }
 
 impl Gain {
@@ -41,6 +54,7 @@ impl Gain {
             processor_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
             controller_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
             mode: AtomicI32::new(ProcessModes_::kRealtime as i32),
+            key: AtomicI32::new(-1),
         }
     }
 
@@ -87,8 +101,12 @@ impl IComponentTrait for Gain {
         kResultOk
     }
 
-    unsafe fn getBusCount(&self, kind: MediaType, _: BusDirection) -> i32 {
-        i32::from(kind == AUDIO)
+    unsafe fn getBusCount(&self, kind: MediaType, direction: BusDirection) -> i32 {
+        i32::from(if INSTRUMENT {
+            (kind == AUDIO && direction != INPUT) || (kind == EVENT && direction == INPUT)
+        } else {
+            kind == AUDIO
+        })
     }
 
     unsafe fn getBusInfo(
@@ -98,16 +116,19 @@ impl IComponentTrait for Gain {
         index: i32,
         info: *mut BusInfo,
     ) -> tresult {
-        if kind != AUDIO || index != 0 || info.is_null() {
+        if unsafe { self.getBusCount(kind, direction) } == 0 || index != 0 || info.is_null() {
             return kInvalidArgument;
         }
         let info = unsafe { &mut *info };
         info.mediaType = kind;
         info.direction = direction;
-        info.channelCount = 2;
+        info.channelCount = if kind == EVENT { 16 } else { 2 };
         info.busType = BusTypes_::kMain as i32;
         info.flags = BusInfo_::BusFlags_::kDefaultActive;
-        utf16(&mut info.name, "Stereo");
+        utf16(
+            &mut info.name,
+            if kind == EVENT { "MIDI" } else { "Stereo" },
+        );
         kResultOk
     }
 
@@ -148,10 +169,13 @@ impl IAudioProcessorTrait for Gain {
         output: *mut SpeakerArrangement,
         outputs: i32,
     ) -> tresult {
-        if inputs != 1 || outputs != 1 || input.is_null() || output.is_null() {
+        if inputs != i32::from(!INSTRUMENT) || outputs != 1 || output.is_null() {
             return kResultFalse;
         }
-        if unsafe { *input == SpeakerArr::kStereo && *output == SpeakerArr::kStereo } {
+        if unsafe {
+            *output == SpeakerArr::kStereo
+                && (INSTRUMENT || (!input.is_null() && *input == SpeakerArr::kStereo))
+        } {
             kResultOk
         } else {
             kResultFalse
@@ -189,7 +213,10 @@ impl IAudioProcessorTrait for Gain {
         self.mode.store(setup.processMode, Ordering::Relaxed);
         kResultOk
     }
-    unsafe fn setProcessing(&self, _: TBool) -> tresult {
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        if state == 0 {
+            self.key.store(-1, Ordering::Relaxed);
+        }
         kResultOk
     }
 
@@ -230,29 +257,66 @@ impl IAudioProcessorTrait for Gain {
             }
             return kResultOk;
         }
-        if data.numInputs != 1
+        if data.numInputs != i32::from(!INSTRUMENT)
             || data.numOutputs != 1
-            || data.inputs.is_null()
+            || (!INSTRUMENT && data.inputs.is_null())
             || data.outputs.is_null()
         {
             return kInvalidArgument;
         }
-        let input = unsafe { &*data.inputs };
         let output = unsafe { &mut *data.outputs };
-        if input.numChannels != 2 || output.numChannels != 2 {
+        if output.numChannels != 2 {
             return kInvalidArgument;
         }
-        let input = unsafe { input.__field0.channelBuffers32 };
+        let input = if INSTRUMENT {
+            None
+        } else {
+            let input = unsafe { &*data.inputs };
+            if input.numChannels != 2 {
+                return kInvalidArgument;
+            }
+            Some(unsafe { input.__field0.channelBuffers32 })
+        };
         let output_channels = unsafe { output.__field0.channelBuffers32 };
+        let events = unsafe { ComRef::from_raw(data.inputEvents) };
+        let mut next = 0;
+        let mut key = self.key.load(Ordering::Relaxed);
         for (frame, edit) in edits.iter().enumerate().take(data.numSamples as usize) {
             if let Some(value) = edit {
                 gain = *value;
             }
+            if INSTRUMENT && let Some(events) = &events {
+                while next < unsafe { events.getEventCount() } {
+                    let mut event: Event = unsafe { std::mem::zeroed() };
+                    if unsafe { events.getEvent(next, &mut event) } != kResultOk {
+                        return kInvalidArgument;
+                    }
+                    if event.sampleOffset as usize > frame {
+                        break;
+                    }
+                    next += 1;
+                    match u32::from(event.r#type) {
+                        Event_::EventTypes_::kNoteOnEvent => {
+                            key = unsafe { event.__field0.noteOn.noteId };
+                        }
+                        Event_::EventTypes_::kNoteOffEvent
+                            if key == unsafe { event.__field0.noteOff.noteId } =>
+                        {
+                            key = -1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for channel in 0..2 {
-                let sample = unsafe { *(*input.add(channel)).add(frame) };
+                let sample = input.map_or_else(
+                    || if key == -1 { 0.0 } else { 1.0 },
+                    |input| unsafe { *(*input.add(channel)).add(frame) },
+                );
                 unsafe { *(*output_channels.add(channel)).add(frame) = sample * gain as f32 };
             }
         }
+        self.key.store(key, Ordering::Relaxed);
         output.silenceFlags = 0;
         self.processor_gain.store(gain.to_bits(), Ordering::Relaxed);
         kResultOk
@@ -318,7 +382,7 @@ impl IEditControllerTrait for Gain {
 
 struct Factory;
 impl Class for Factory {
-    type Interfaces = (IPluginFactory,);
+    type Interfaces = (IPluginFactory2,);
 }
 impl IPluginFactoryTrait for Factory {
     unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
@@ -342,7 +406,7 @@ impl IPluginFactoryTrait for Factory {
         info.cid = CLASS_ID;
         info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as i32;
         ascii(&mut info.category, "Audio Module Class");
-        ascii(&mut info.name, "NDMS VST3 Gain");
+        ascii(&mut info.name, NAME);
         kResultOk
     }
 
@@ -367,6 +431,26 @@ impl IPluginFactoryTrait for Factory {
     }
 }
 
+impl IPluginFactory2Trait for Factory {
+    unsafe fn getClassInfo2(&self, index: i32, info: *mut PClassInfo2) -> tresult {
+        let Some(info) = (unsafe { info.as_mut() }) else {
+            return kInvalidArgument;
+        };
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        info.cid = CLASS_ID;
+        info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as i32;
+        ascii(&mut info.category, "Audio Module Class");
+        ascii(&mut info.name, NAME);
+        ascii(
+            &mut info.subCategories,
+            if INSTRUMENT { "Instrument" } else { "Fx" },
+        );
+        kResultOk
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn bundleEntry(_: *mut c_void) -> bool {
@@ -382,7 +466,9 @@ pub extern "C" fn bundleExit() -> bool {
 #[unsafe(no_mangle)]
 pub extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
     ComWrapper::new(Factory)
-        .to_com_ptr::<IPluginFactory>()
+        .to_com_ptr::<IPluginFactory2>()
+        .unwrap()
+        .cast::<IPluginFactory>()
         .unwrap()
         .into_raw()
 }

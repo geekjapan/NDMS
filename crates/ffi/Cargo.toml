@@ -25,6 +25,7 @@ ndms-plugins = { path = "../plugins" }
 ndms-project = { path = "../project" }
 ndms-racks = { path = "../racks" }
 ndms-realtime = { path = "../realtime" }
+ndms-session = { path = "../session" }
 ndms-transport = { path = "../transport" }
 roxmltree = "0.21"
 rtrb = "0.4.1"
@@ -35,3 +36,6 @@ tempfile = "3"
 block2 = "0.6.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
+
+[dev-dependencies]
+ndms-storage = { path = "../storage" }

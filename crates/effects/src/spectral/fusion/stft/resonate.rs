@@ -433,6 +433,13 @@ impl Resonate {
         }
     }
 
+    pub(super) fn observe(&self, contour: &super::Contour) {
+        for bin in 0..64 {
+            let mode = &self.bank[0].modes[bin * MODES / 64];
+            contour.write(bin, (mode.target_gain * 2.0).clamp(0.0, 1.0));
+        }
+    }
+
     pub(super) fn process(&mut self, a: Frame, b: Frame, ctl: &Controls) -> [Frame; 2] {
         let morph = ctl.morph.clamp(0.0, 1.0);
         let ring = ctl.ring.clamp(0.0, 1.0);

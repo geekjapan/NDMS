@@ -10,6 +10,7 @@ pub mod modulation;
 mod pan;
 
 pub use automation::{Automation, AutomationError, Point};
+pub use graph::compensation_delay_selftest;
 use graph::{Graph, Stage};
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
@@ -76,6 +77,16 @@ pub struct Mixer {
     master_law: PanLaw,
     master_block: Option<(usize, usize)>,
     last_beat: f64,
+}
+
+/// Post-fader track audio or the address of a prepared instrument part tap.
+pub enum InstrumentKey<'a> {
+    Track(&'a [Frame]),
+    Part {
+        track: usize,
+        part: usize,
+        audible: bool,
+    },
 }
 
 impl Mixer {
@@ -249,8 +260,30 @@ impl Mixer {
         &mut self,
         start_frame: u64,
         main: &mut [Frame],
-        (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
+        outputs: (Option<&mut [Frame]>, Option<AuxInput<'_>>),
         mut source: impl FnMut(usize, u64, &mut [Frame]),
+        effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        observers: (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
+    ) {
+        self.process_keyed_sources(
+            start_frame,
+            main,
+            outputs,
+            |track, start, frames, _| source(track, start, frames),
+            effects,
+            observers,
+        );
+    }
+
+    pub fn process_keyed_sources(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
+        (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
+        mut source: impl FnMut(usize, u64, &mut [Frame], Option<InstrumentKey<'_>>),
         mut effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
         (mut before, mut after): (
             impl FnMut(NodeId, u64, &[Frame]),
@@ -299,7 +332,10 @@ impl Mixer {
                 let buffer = &mut buffer[..block.len()];
                 buffer.fill([0.0; 2]);
                 if let graph::Operation::Source(Some(track)) = operation {
-                    source(*track, start, buffer);
+                    let input = key
+                        .as_mut()
+                        .map(|key| key.instrument_key(ready, block.len()));
+                    source(*track, start, buffer, input);
                     if !own_delay.is_empty() {
                         for frame in buffer.iter_mut() {
                             *frame = own_delay.push(*frame);
@@ -357,6 +393,7 @@ impl Mixer {
                     }
                 }
             }
+            self.graph.refresh_feedback(block.len());
             block.copy_from_slice(&self.graph.stages[self.graph.main].buffer[..block.len()]);
             if let Some(output) = cue.as_deref_mut() {
                 output[offset..offset + block.len()]
@@ -420,7 +457,7 @@ impl Mixer {
                 input.delay.reset();
             }
             if let Some(key) = &mut stage.key {
-                key.delay.reset();
+                key.reset();
             }
         }
     }

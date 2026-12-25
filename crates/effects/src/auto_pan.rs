@@ -5,6 +5,10 @@
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
 
 const DEFAULTS: [f32; 9] = [0.6, 0.7, 0.0, 0.0, 0.5, 1.0, 0.0, 10.0 / 15.0, 0.0];
+const DIVISION_NAMES: [&str; 16] = [
+    "4/1", "2/1", "1/1", "1/2D", "1/2", "1/2T", "1/4D", "1/4", "1/4T", "1/8D", "1/8", "1/8T",
+    "1/16D", "1/16", "1/16T", "1/32",
+];
 const DIVISIONS: [f64; 16] = [
     16.0,
     8.0,
@@ -74,7 +78,7 @@ impl PanMeter {
 }
 
 fn pan(left: f32, right: f32) -> f32 {
-    (right - left) / (right + left).max(1e-6)
+    (right - left) / (right + left).max(0.001)
 }
 
 impl Processor for AutoPan {
@@ -149,6 +153,81 @@ impl Processor for AutoPan {
             1.0 - amount,
             cycle as f32,
         ]);
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        match id {
+            0 => {
+                let p = self.params;
+                let waveform = (p[2] * 4.0).round() as usize;
+                let name = ["Sine", "Triangle", "Saw", "Square", "S&H"][waveform];
+                let rate = if p[6] >= 0.5 {
+                    format!("sync {}", DIVISION_NAMES[(p[7] * 15.0).round() as usize])
+                } else {
+                    format!("{:.2} Hz", 0.01 * 4000.0_f64.powf(f64::from(p[0])))
+                };
+                let shape = if waveform == 4 { "glide" } else { "shape" };
+                let phase = p[4] * 360.0;
+                let mode = if phase <= 15.0 || phase >= 345.0 {
+                    "tremolo"
+                } else if (phase - 180.0).abs() <= 15.0 {
+                    "auto-pan"
+                } else {
+                    "offset pan"
+                };
+                Some(format!(
+                    "{name} - {rate} - {shape} {:.0} % - phase {phase:.0} deg ({mode}) - amount {:.0} % - mix {:.0} %",
+                    p[3] * 100.0,
+                    p[1] * 100.0,
+                    p[5] * 100.0
+                ))
+            }
+            1 if self.meter.is_some() => {
+                let mut scope = [0.0; 32];
+                self.observed_scope(&mut scope);
+                let level = |value: f32| {
+                    if value <= -119.0 {
+                        "-inf".into()
+                    } else {
+                        format!("{value:.1}")
+                    }
+                };
+                let gain = |value: f32| {
+                    if value < 0.001 {
+                        "-inf".into()
+                    } else {
+                        format!("{:.1}", 20.0 * value.log10())
+                    }
+                };
+                let lock = if scope[10] > 0.5 {
+                    " locked to the song"
+                } else if self.params[6] >= 0.5 {
+                    " free-running at the synced rate"
+                } else {
+                    ""
+                };
+                let transport = if scope[9] > 0.5 { "playing" } else { "stopped" };
+                Some(format!(
+                    "LFO {:.2} Hz (period {:.0} ms){lock} - window phase {:.2} of 2 cycles - gain L {} dB, R {} dB - pan {:+.0} % (swing {:+.0} .. {:+.0} %) - floor {} dB - in {} dBFS - out L {}, R {} dBFS - {:.1} BPM, bar {} beats - transport {transport} - CPU {:.2} %",
+                    scope[7],
+                    1000.0 / scope[7].max(1e-3),
+                    scope[6],
+                    gain(scope[3]),
+                    gain(scope[4]),
+                    scope[5] * 100.0,
+                    scope[16] * 100.0,
+                    scope[17] * 100.0,
+                    gain(scope[22]),
+                    level(scope[0]),
+                    level(scope[1]),
+                    level(scope[2]),
+                    scope[8],
+                    scope[19],
+                    scope[20] * 100.0,
+                ))
+            }
+            _ => None,
+        }
     }
 
     fn observed_gain(&self) -> f32 {

@@ -20,6 +20,8 @@ const MIN_POWER: f32 = 1.0e-10;
 type Spectrum = [Vec<Complex>; 2];
 
 mod algorithms;
+use super::Contour;
+
 mod envelope;
 mod envelope_glide;
 mod lattice;
@@ -712,7 +714,13 @@ impl Stft {
         }
     }
 
-    pub(super) fn process(&mut self, a: Frame, b: Frame, ctl: &Controls) -> [Frame; 2] {
+    pub(super) fn process(
+        &mut self,
+        a: Frame,
+        b: Frame,
+        ctl: &Controls,
+        contour: Option<&Contour>,
+    ) -> [Frame; 2] {
         let sample = self.path.sample as usize;
         let input_slot = sample & (self.inputs[0].len() - 1);
         let output_slot = sample & (self.output[0].len() - 1);
@@ -742,11 +750,24 @@ impl Stft {
             let [a, b] = &mut self.analysed;
             if let Some(resonate) = &mut self.resonate {
                 resonate.update_targets(ctl, a, b);
+                if let Some(contour) = contour {
+                    resonate.observe(contour);
+                }
             } else if let Some((mosaic, _)) = &mut self.mosaic {
                 mosaic.record_hop(a, b);
+                if let Some(contour) = contour {
+                    mosaic.observe(contour);
+                }
             } else {
                 self.path.transport_hop(ctl);
                 self.path.synthesize(0, b, a, ctl);
+                if let Some(contour) = contour {
+                    for bin in 0..64 {
+                        let k = 1 + bin * (self.path.bins - 2) / 63;
+                        let db = 20.0 * self.path.hybrid[0][k].norm().max(1e-5).log10();
+                        contour.write(bin, ((db + 80.0) / 80.0).clamp(0.0, 1.0));
+                    }
+                }
                 self.path.overlap(&mut self.output[0]);
                 self.path.synthesize(1, a, b, ctl);
                 self.path.overlap(&mut self.output[1]);

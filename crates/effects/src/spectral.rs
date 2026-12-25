@@ -18,7 +18,7 @@ pub(crate) fn prepare(
 ) -> Result<Box<dyn Processor>, EffectError> {
     match id {
         "fusion" => fusion::prepare(state, spec),
-        "lens" => lens::prepare(state),
+        "lens" => lens::prepare(state, spec),
         "prism" => prism::prepare(state, spec),
         "shifter" => shifter::prepare(state, spec),
         "strata" => strata::prepare(state, spec),

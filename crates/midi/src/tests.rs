@@ -926,6 +926,13 @@ fn scene_meter_and_tempo_wait_for_global_quant_after_an_earlier_slot() {
     );
     assert_eq!(stopped.scene_meter(), Some(meter));
     assert_eq!(stopped.bpm(), 90.0);
+    let change = stopped.take_scene_clock_change().unwrap();
+    assert_eq!(
+        (change.scene, change.bpm, change.meter),
+        (0, Some(90.0), Some(meter))
+    );
+    stopped.process(&midi, 1_000, |_| {}).unwrap();
+    assert_eq!(stopped.take_scene_clock_change(), None);
 }
 
 #[test]

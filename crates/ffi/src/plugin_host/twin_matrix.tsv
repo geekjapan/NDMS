@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Nota DAW Team and contributors. Twin matrix display labels from ea4778c2.
+# src/dst<TAB>index<TAB>label
+src	0	None
+src	1	LFO 1
+src	2	LFO 2
+src	3	LFO 3
+src	4	Filter env
+src	5	Amp env
+src	6	Mod env
+src	7	Velocity
+src	8	Release velocity
+src	9	Key
+src	10	Pressure
+src	11	Slide
+src	12	Bend
+src	13	Mod wheel
+src	14	Pitch wheel
+src	15	Pad X
+src	16	Pad Y
+src	17	Pad Z
+src	18	Random
+src	19	Macro 1
+src	20	Macro 2
+src	21	Macro 3
+src	22	Macro 4
+src	23	Macro 5
+src	24	Macro 6
+src	25	Macro 7
+src	26	Macro 8
+src	27	Seq gate
+src	28	Seq step
+dst	0	None
+dst	1	Morph
+dst	2	Pitch
+dst	3	Osc 1 pitch
+dst	4	Osc 2 pitch
+dst	5	Vibrato
+dst	6	Osc1 Wave
+dst	7	Osc1 PW
+dst	8	Osc1 Metal
+dst	9	Osc1 Fine
+dst	10	Osc1 Level
+dst	11	Osc1 Filter
+dst	12	Osc2 Wave
+dst	13	Osc2 PW
+dst	14	Osc2 Metal
+dst	15	Osc2 Fine
+dst	16	Osc2 Level
+dst	17	Osc2 Filter
+dst	18	Osc2 FM
+dst	19	Osc2 FilterFM
+dst	20	Noise Level
+dst	21	Noise Colour
+dst	22	Noise Filter
+dst	23	Multimode Cutoff
+dst	24	Multimode Resonance
+dst	25	Multimode Mode
+dst	26	Multimode KeyTrack
+dst	27	Multimode Env
+dst	28	Ladder Cutoff
+dst	29	Ladder Resonance
+dst	30	Ladder KeyTrack
+dst	31	Ladder Env
+dst	32	Filters Route
+dst	33	Filters Brute
+dst	34	Filters Drive
+dst	35	FilterEnv Attack
+dst	36	FilterEnv Decay
+dst	37	FilterEnv Sustain
+dst	38	FilterEnv Release
+dst	39	FilterEnv Velocity
+dst	40	FilterEnv Curve
+dst	41	AmpEnv Attack
+dst	42	AmpEnv Decay
+dst	43	AmpEnv Sustain
+dst	44	AmpEnv Release
+dst	45	AmpEnv Velocity
+dst	46	AmpEnv Curve
+dst	47	ModEnv Delay
+dst	48	ModEnv Attack
+dst	49	ModEnv Decay
+dst	50	ModEnv Sustain
+dst	51	ModEnv Release
+dst	52	ModEnv Velocity
+dst	53	LFO1 Rate
+dst	54	LFO1 Fade
+dst	55	LFO1 Amount
+dst	56	LFO2 Rate
+dst	57	LFO2 Fade
+dst	58	LFO2 Amount
+dst	59	LFO3 Rate
+dst	60	LFO3 Fade
+dst	61	LFO3 Amount
+dst	62	LFO3 Symmetry
+dst	63	LFO3 Curve
+dst	64	Perform Vibrato
+dst	65	Voice Drift
+dst	66	Voice UniDetune
+dst	67	Voice Spread
+dst	68	ModFX Rate
+dst	69	ModFX Depth
+dst	70	ModFX Mix
+dst	71	Delay Time
+dst	72	Delay Feedback
+dst	73	Delay Mix
+dst	74	Reverb Size
+dst	75	Reverb Damping
+dst	76	Reverb Mix

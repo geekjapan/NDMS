@@ -4,12 +4,13 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use ndms_analysis::{
     AnalysisError, AssetStatus, Cancellation, Candidate, Job, Model, Note, OnnxRuntime, Pin,
-    Progress, SampleKind, Stage, Stems, availability, rank_similar, runtime_pin, separate, timbre,
-    transcribe,
+    Progress, SampleKind, Stage, Stems, Timbre, availability, rank_similar, runtime_pin, separate,
+    timbre, transcribe,
 };
 use ndms_import::Preview;
 use ndms_media::Audio;
@@ -66,7 +67,17 @@ impl Assets {
 pub(super) enum Output {
     Midi(Vec<Note>),
     Stems(Stems),
-    Matches { rows: Vec<Similar>, skipped: usize },
+    Matches {
+        rows: Vec<Similar>,
+        skipped: usize,
+        profiles: Arc<[SampleProfile]>,
+    },
+}
+
+pub(super) struct SampleProfile {
+    pub(super) name: String,
+    pub(super) duration_sec: f64,
+    pub(super) timbre: Timbre,
 }
 
 pub(super) struct Similar {
@@ -238,17 +249,24 @@ fn find_similar(
     };
     let mut paths = BTreeSet::from([source.to_path_buf()]);
     let mut identifiers = Vec::new();
-    let mut signatures = Vec::new();
+    let mut profiles = Vec::new();
     let mut skipped = 0;
-    for (index, path) in chosen.iter().enumerate() {
+    for path in chosen {
         job.cancellation.check()?;
         if let Ok(resolved) = path.canonicalize()
             && paths.insert(resolved)
         {
-            match read_audio(path, job).and_then(|(_, audio)| timbre(&audio, job)) {
-                Ok(signature) => {
-                    identifiers.push(index.to_string());
-                    signatures.push(signature);
+            let profile = read_audio(path, job).and_then(|(_, audio)| {
+                Ok(SampleProfile {
+                    name: file_label(path),
+                    duration_sec: audio.frames.len() as f64 / f64::from(audio.sample_rate),
+                    timbre: timbre(&audio, job)?,
+                })
+            });
+            match profile {
+                Ok(profile) => {
+                    identifiers.push(profiles.len().to_string());
+                    profiles.push(profile);
                 }
                 Err(AnalysisError::Cancelled) => return Err(AnalysisError::Cancelled),
                 Err(_) => skipped += 1,
@@ -257,28 +275,34 @@ fn find_similar(
             skipped += 1;
         }
     }
-    if signatures.is_empty() {
+    if profiles.is_empty() {
         return Err(AnalysisError::Controls(
             "choose at least one distinct, readable candidate",
         ));
     }
     let candidates: Vec<_> = identifiers
         .iter()
-        .zip(&signatures)
-        .map(|(id, &timbre)| Candidate {
+        .zip(&profiles)
+        .map(|(id, profile)| Candidate {
             id,
             kind: SampleKind::Unknown,
-            timbre,
+            timbre: profile.timbre,
         })
         .collect();
     let rows = rank_similar(anchor, &candidates, MAX_CANDIDATES, job)?
         .into_iter()
         .map(|item| Similar {
-            name: file_label(&chosen[item.id.parse::<usize>().expect("internal sample index")]),
+            name: profiles[item.id.parse::<usize>().expect("internal sample index")]
+                .name
+                .clone(),
             distance: item.distance,
         })
         .collect();
-    Ok(Output::Matches { rows, skipped })
+    Ok(Output::Matches {
+        rows,
+        skipped,
+        profiles: profiles.into(),
+    })
 }
 
 pub(super) fn file_label(path: &Path) -> String {

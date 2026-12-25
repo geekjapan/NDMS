@@ -3062,6 +3062,8 @@ dependencies = [
  "ndms-project",
  "ndms-racks",
  "ndms-realtime",
+ "ndms-session",
+ "ndms-storage",
  "ndms-transport",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
@@ -3119,6 +3121,7 @@ dependencies = [
  "coreaudio-rs",
  "cpal",
  "crossbeam-queue",
+ "libc",
  "mach2",
  "midir",
  "ndms-engine",
@@ -3242,6 +3245,7 @@ dependencies = [
 name = "ndms-project"
 version = "0.1.0"
 dependencies = [
+ "ndms-media",
  "serde",
  "serde_json",
  "sha2 0.10.9",

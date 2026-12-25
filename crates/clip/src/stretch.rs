@@ -11,9 +11,9 @@ use crate::{ClipError, invalid, warp::WarpPlan};
 const BLOCK: usize = 16_384;
 const MAX_RATIO: f64 = 4.0;
 const INPUT_LIMIT: usize = BLOCK * 4 + 8192;
-const MAX_CACHE_FRAMES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_CACHE_FRAMES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mode {
     Beats,
     Tones,
@@ -33,79 +33,134 @@ pub(crate) fn render(
     if plan.cache_frames == 0 {
         return Ok(Vec::new());
     }
-    if !(1000..=768_000).contains(&device_rate) {
-        return Err(invalid("sample rate exceeds stretch cache limits"));
-    }
-    let length = usize::try_from(plan.cache_frames)
-        .ok()
-        .filter(|&length| length <= MAX_CACHE_FRAMES)
-        .ok_or_else(|| invalid("stretch cache exceeds the clip frame limit"))?;
-    let output_rate = f64::from(device_rate);
-    let rate_ratio = f64::from(audio.sample_rate) / output_rate;
-    let pitch_factor = ((f64::from(pitch) / 12.0).exp2() * rate_ratio) as f32;
-    if !(0.001..=1000.0).contains(&pitch_factor) {
-        return Err(invalid("pitch exceeds the supported stretch range"));
-    }
+    let mut work = Work::new(audio, channels, device_rate, pitch, mode, plan)?;
+    work.step(audio, plan, usize::MAX)?;
+    Ok(work.finish())
+}
 
-    let (window, hop) = match mode {
-        Mode::Beats => (0.06, 0.012),
-        Mode::Tones => (0.10, 0.025),
-        Mode::Texture => (0.22, 0.055),
-        Mode::Complex | Mode::ComplexPro => (0.12, 0.03),
-    };
-    let formant = if matches!(mode, Mode::ComplexPro) {
-        rate_ratio as f32
-    } else {
-        0.0
-    };
-    let mut stretch = Stretch::new(
-        i32::from(channels),
-        (output_rate * window) as i32,
-        (output_rate * hop) as i32,
-        pitch_factor,
-        formant,
-    )?;
+pub(crate) struct Work {
+    stretch: Stretch,
+    samples: Vec<[f32; 2]>,
+    channels: u16,
+    source: i64,
+    lead: f64,
+    written: usize,
+}
 
-    let mut cache = Vec::new();
-    cache
-        .try_reserve_exact(length)
-        .map_err(|_| invalid("unable to allocate the stretch cache"))?;
-    cache.resize(length, [0.0; 2]);
-
-    let source_at = |frame| plan.stream_source_at(frame, audio.frames.len());
-    let ratio_span = plan.ratio_span();
-    let start = source_at(0.0);
-    let probe = (source_at(ratio_span) - start) / ratio_span;
-    let ratio = if probe > 0.0 { probe } else { 1.0 }.clamp(1.0 / MAX_RATIO, MAX_RATIO);
-    let lookahead = (stretch.input_latency()
-        + (ratio * stretch.output_latency() as f64).ceil() as usize)
-        .clamp(1, INPUT_LIMIT);
-    let mut input = Input {
-        frames: &audio.frames,
-        start: start.round() as i64,
-        reversed: plan.reverse_source(),
-    };
-    stretch.seek(&input, lookahead)?;
-    input.start += lookahead as i64;
-    let lead = input.start as f64 - start;
-    let mut next_frame = 0;
-    for chunk in cache.chunks_mut(BLOCK) {
-        next_frame += chunk.len();
-        let source_end = (source_at(next_frame as f64) + lead).round() as i64;
-        let input_length = (source_end - input.start).clamp(0, INPUT_LIMIT as i64) as usize;
-        stretch.process(&input, input_length, chunk)?;
-        if channels == 1 {
-            for frame in chunk {
-                frame[1] = frame[0];
-            }
+impl Work {
+    pub(crate) fn new(
+        audio: &Audio,
+        channels: u16,
+        device_rate: u32,
+        pitch: f32,
+        mode: Mode,
+        plan: &WarpPlan,
+    ) -> Result<Self, ClipError> {
+        if !(1000..=768_000).contains(&device_rate) {
+            return Err(invalid("sample rate exceeds stretch cache limits"));
         }
-        input.start += input_length as i64;
+        let length = usize::try_from(plan.cache_frames)
+            .ok()
+            .filter(|&length| length <= MAX_CACHE_FRAMES)
+            .ok_or_else(|| invalid("stretch cache exceeds the clip frame limit"))?;
+        let output_rate = f64::from(device_rate);
+        let rate_ratio = f64::from(audio.sample_rate) / output_rate;
+        let pitch_factor = ((f64::from(pitch) / 12.0).exp2() * rate_ratio) as f32;
+        if !(0.001..=1000.0).contains(&pitch_factor) {
+            return Err(invalid("pitch exceeds the supported stretch range"));
+        }
+
+        let (window, hop) = match mode {
+            Mode::Beats => (0.06, 0.012),
+            Mode::Tones => (0.10, 0.025),
+            Mode::Texture => (0.22, 0.055),
+            Mode::Complex | Mode::ComplexPro => (0.12, 0.03),
+        };
+        let formant = if matches!(mode, Mode::ComplexPro) {
+            rate_ratio as f32
+        } else {
+            0.0
+        };
+        let mut stretch = Stretch::new(
+            i32::from(channels),
+            (output_rate * window) as i32,
+            (output_rate * hop) as i32,
+            pitch_factor,
+            formant,
+        )?;
+
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(length)
+            .map_err(|_| invalid("unable to allocate the stretch cache"))?;
+        samples.resize(length, [0.0; 2]);
+
+        let source_at = |frame| plan.stream_source_at(frame, audio.frames.len());
+        let ratio_span = plan.ratio_span();
+        let start = source_at(0.0);
+        let probe = (source_at(ratio_span) - start) / ratio_span;
+        let ratio = if probe > 0.0 { probe } else { 1.0 }.clamp(1.0 / MAX_RATIO, MAX_RATIO);
+        let lookahead = (stretch.input_latency()
+            + (ratio * stretch.output_latency() as f64).ceil() as usize)
+            .clamp(1, INPUT_LIMIT);
+        let mut input = Input {
+            frames: &audio.frames,
+            start: start.round() as i64,
+            reversed: plan.reverse_source(),
+        };
+        stretch.seek(&input, lookahead)?;
+        input.start += lookahead as i64;
+        Ok(Self {
+            stretch,
+            samples,
+            channels,
+            source: input.start,
+            lead: input.start as f64 - start,
+            written: 0,
+        })
     }
 
-    if cache.iter().flatten().any(|value| !value.is_finite()) {
-        return Err(invalid("stretch generated non-finite samples"));
+    pub(crate) fn written(&self) -> usize {
+        self.written
     }
-    Ok(cache)
+
+    pub(crate) fn step(
+        &mut self,
+        audio: &Audio,
+        plan: &WarpPlan,
+        budget: usize,
+    ) -> Result<(), ClipError> {
+        let start = self.written;
+        let end = self.samples.len().min(start.saturating_add(budget));
+        let mut input = Input {
+            frames: &audio.frames,
+            start: self.source,
+            reversed: plan.reverse_source(),
+        };
+        for chunk in self.samples[start..end].chunks_mut(BLOCK) {
+            let next = self.written + chunk.len();
+            let source_end =
+                (plan.stream_source_at(next as f64, audio.frames.len()) + self.lead).round() as i64;
+            let input_length = (source_end - input.start).clamp(0, INPUT_LIMIT as i64) as usize;
+            self.stretch.process(&input, input_length, chunk)?;
+            if self.channels == 1 {
+                for frame in chunk.iter_mut() {
+                    frame[1] = frame[0];
+                }
+            }
+            if chunk.iter().flatten().any(|value| !value.is_finite()) {
+                return Err(invalid("stretch generated non-finite samples"));
+            }
+            input.start += input_length as i64;
+            self.written = next;
+        }
+        self.source = input.start;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Vec<[f32; 2]> {
+        self.samples
+    }
 }
 
 struct Input<'a> {
@@ -115,6 +170,10 @@ struct Input<'a> {
 }
 
 struct Stretch(NonNull<c_void>);
+
+// SAFETY: The bridge owns an isolated DSP object with no thread-affine state.
+// Its sole owner can move between control threads; processing requires &mut self.
+unsafe impl Send for Stretch {}
 
 impl Stretch {
     fn new(

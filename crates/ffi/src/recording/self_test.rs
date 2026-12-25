@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Test cases adapted from Nota's EngineRecordingAudio.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::{drain_queued, lane, preview_peaks, queue_input, setup_take, stop_take};
+use crate::{NotaEngine, NotaResult, access, state::Engine};
+
+fn verify(success: bool) -> Result<(), NotaResult> {
+    success.then_some(()).ok_or(NotaResult::Unknown)
+}
+
+fn fixture(rate: u32) -> Result<(Engine, i32), NotaResult> {
+    let mut engine = Engine::new();
+    engine.set_mode(true, Some(rate))?;
+    let track = engine.add_track().ok_or(NotaResult::Unknown)?;
+    Ok((engine, track))
+}
+
+fn capture(engine: &mut Engine, track: i32, start: f64) -> Result<(), NotaResult> {
+    let mut take = setup_take(engine, start)?;
+    take.audio.push(lane(track, 0, 2));
+    engine.recording.take = Some(take);
+    Ok(())
+}
+
+fn feed(engine: &mut Engine, frames: &[[f32; 2]]) -> Result<(), NotaResult> {
+    queue_input(engine, frames.as_flattened(), 2)?;
+    drain_queued(engine)
+}
+
+fn wave(frame: usize, sample_rate: f32, gain: f32) -> [f32; 2] {
+    [(std::f32::consts::TAU * 440.0 * frame as f32 / sample_rate).sin() * gain; 2]
+}
+
+fn take_preview(
+    engine: &Engine,
+    channel: i32,
+    buckets: &mut [[f32; 2]],
+    range: Option<(f64, f64)>,
+) -> Result<(), NotaResult> {
+    let take = engine.recording.take.as_ref().ok_or(NotaResult::Unknown)?;
+    let lane = take.lane(0).ok_or(NotaResult::Unknown)?;
+    let count = preview_peaks(take, lane, channel, buckets.len(), range, |index, peak| {
+        buckets[index] = peak;
+    });
+    verify(count as usize == buckets.len())
+}
+
+fn row(engine: &Engine, track: i32) -> Result<&Value, NotaResult> {
+    let index = engine.track_index(track).ok_or(NotaResult::Unknown)?;
+    Ok(&engine.document().manifest()["tracks"][index])
+}
+
+fn signal_round_trip() -> Result<(), NotaResult> {
+    let (mut engine, track) = fixture(44_100)?;
+    capture(&mut engine, track, 0.0)?;
+    let frames: Vec<_> = (0..4410).map(|i| wave(i, 44_100.0, 0.5)).collect();
+    feed(&mut engine, &frames)?;
+    stop_take(&mut engine)?;
+    let path = row(&engine, track)?["audioClips"][0]["sample"]
+        .as_str()
+        .ok_or(NotaResult::Unknown)?;
+    let asset = engine
+        .sample_by_path(Path::new(path))
+        .ok_or(NotaResult::Unknown)?;
+    let pcm = asset.pcm(0..asset.frame_count())?;
+    verify(asset.sample_rate() == 44_100 && pcm.as_ref() == frames)
+}
+
+fn live_peaks() -> Result<(), NotaResult> {
+    let (mut engine, track) = fixture(48_000)?;
+    capture(&mut engine, track, 2.0)?;
+    let mut first: Vec<_> = (0..24_000).map(|i| wave(i, 48_000.0, 0.25)).collect();
+    first[1031] = [0.9; 2];
+    first[23_999] = [-0.85; 2];
+    feed(&mut engine, &first)?;
+    let mut original = [[0.0; 2]; 100];
+    take_preview(&engine, 0, &mut original, Some((0.0, 1.0)))?;
+    verify(original[4][1] == 0.9 && original[99][0] == -0.85)?;
+    let mut past = [[0.0; 2]; 2];
+    take_preview(&engine, 0, &mut past, Some((1.0, 2.0)))?;
+    verify(past == [[1.0, -1.0]; 2])?;
+    let mut whole = [[0.0; 2]; 100];
+    take_preview(&engine, 0, &mut whole, None)?;
+    verify(whole == original)?;
+
+    feed(&mut engine, &vec![[0.8, 0.2]; 48_000])?;
+    take_preview(&engine, 0, &mut whole, Some((0.0, 1.0)))?;
+    verify(whole == original)?;
+    for (channel, peak) in [(1, 0.8), (2, 0.2)] {
+        take_preview(&engine, channel, &mut past, Some((1.0, 3.0)))?;
+        verify(past == [[peak, peak]; 2])?;
+    }
+    let mut coarse = [[0.0; 2]];
+    take_preview(&engine, 0, &mut coarse, None)?;
+    verify(coarse == [[-0.85, 0.9]])?;
+
+    engine.recording.take = None;
+    engine.edit_manifest(|manifest| {
+        manifest["transport"]["loopOn"] = json!(true);
+        manifest["transport"]["loopEnd"] = json!(1.0);
+        Ok(())
+    })?;
+    capture(&mut engine, track, 0.0)?;
+    feed(&mut engine, &vec![[0.2; 2]; 24_000])?;
+    feed(&mut engine, &[[0.8; 2]; 1024])?;
+    let mut loop_peaks = [[0.0; 2]; 4];
+    take_preview(&engine, 0, &mut loop_peaks, Some((0.0, 1.0)))?;
+    verify(loop_peaks[0][1] == 0.8 && loop_peaks[2] == [0.2; 2])?;
+    feed(&mut engine, &vec![[0.2; 2]; 22_976])?;
+    feed(&mut engine, &[[0.1; 2]; 1024])?;
+    take_preview(&engine, 0, &mut loop_peaks, Some((0.0, 1.0)))?;
+    verify(loop_peaks[0] == [0.1, 0.2])
+}
+
+fn tempo_placement() -> Result<(), NotaResult> {
+    let (mut engine, track) = fixture(48_000)?;
+    engine.set_bpm(120.0)?;
+    capture(&mut engine, track, 4.0)?;
+    feed(&mut engine, &[[0.25; 2]; 4800])?;
+    engine.set_bpm(150.0)?;
+    feed(&mut engine, &[[0.25; 2]; 4800])?;
+    stop_take(&mut engine)?;
+    verify(row(&engine, track)?["audioClips"][0]["startBeat"].as_f64() == Some(5.0))?;
+
+    for (start, origin, frames, end) in [(0.0, 0, 336_000, 8.0), (5.0, 144_000, 96_000, 7.0)] {
+        let (mut engine, track) = fixture(48_000)?;
+        engine.edit_manifest(|manifest| {
+            manifest["transport"]["loopOn"] = json!(true);
+            manifest["transport"]["loopEnd"] = json!(8.0);
+            manifest["master"]["automation"] = json!([{
+                "target": 6, "points": [
+                    {"beat":0,"value":120}, {"beat":4,"value":120}, {"beat":4,"value":60}
+                ]
+            }]);
+            Ok(())
+        })?;
+        capture(&mut engine, track, start)?;
+        let window = engine
+            .recording
+            .take
+            .as_ref()
+            .and_then(|take| take.loop_window);
+        verify(window.is_some_and(|window| window.frames == 288_000 && window.origin == origin))?;
+        feed(&mut engine, &vec![[0.25; 2]; frames])?;
+        stop_take(&mut engine)?;
+        let track = row(&engine, track)?;
+        let clips = track["audioClips"].as_array().ok_or(NotaResult::Unknown)?;
+        let end_time = clips
+            .iter()
+            .filter_map(|clip| {
+                let start = clip["startBeat"].as_f64()?;
+                let frames = clip["lengthFrames"].as_u64()?;
+                Some(engine.seconds_at_beat(start) + frames as f64 / 48_000.0)
+            })
+            .fold(0.0, f64::max);
+        verify((engine.beat_at_seconds(end_time) - end).abs() < 1e-6)?;
+        if start == 0.0 {
+            let takes = track["takes"].as_array().ok_or(NotaResult::Unknown)?;
+            verify(takes.len() == 2 && takes[0]["lengthFrames"] == 288_000)?;
+        } else {
+            verify(clips[0]["startBeat"].as_f64() == Some(start))?;
+        }
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_record_selftest(engine: *mut NotaEngine) -> i32 {
+    access(engine, 0, 0, |_| {
+        i32::from(
+            signal_round_trip()
+                .and_then(|()| live_peaks())
+                .and_then(|()| tempo_placement())
+                .is_ok(),
+        )
+    })
+}

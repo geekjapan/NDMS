@@ -8,6 +8,7 @@ mod mono_clip;
 mod sidechain;
 mod spectrum;
 mod state_io;
+mod telemetry;
 
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};

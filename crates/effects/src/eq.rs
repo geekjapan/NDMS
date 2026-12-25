@@ -2,14 +2,17 @@
 // Adapted from Nota's Eq.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+pub(crate) mod analyzer;
 pub(crate) mod filter;
 mod linear;
 pub(crate) mod natural;
+mod observation;
 
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor, db_gain};
 use filter::{Coefficients, STAGES, Shape};
 use linear::Linear;
 use natural::Natural;
+use observation::Meter;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 const BANDS: usize = 8;
@@ -95,6 +98,7 @@ pub(crate) fn prepare(
         dirty: true,
         dc: [0.0; 2],
         quiet_frames: 0,
+        meter: None,
     };
     eq.update();
     Ok(Box::new(eq))
@@ -342,6 +346,7 @@ struct Eq {
     dirty: bool,
     dc: Frame,
     quiet_frames: usize,
+    meter: Option<Meter>,
 }
 
 impl Eq {
@@ -429,11 +434,49 @@ impl Processor for Eq {
         self.control_remaining = 0;
         self.quiet_frames = 0;
         self.dirty = true;
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
         match &mut self.phase {
             Phase::Linear(linear) => linear.reset(),
             Phase::Natural(natural) => **natural = Natural::default(),
             Phase::Zero => {}
         }
+    }
+
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Deferred)
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(4)
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        let latency = self.latency_frames();
+        let meter = self
+            .meter
+            .get_or_insert_with(|| Meter::new(self.rate, latency));
+        meter.controls(
+            self.params[59],
+            self.params[61],
+            self.params[69],
+            self.params[68],
+        );
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        self.meter.as_ref().map(Meter::layers)
+    }
+
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        if id != 0 {
+            return false;
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.clear();
+        }
+        true
     }
 
     fn latency_frames(&self) -> usize {
@@ -475,18 +518,43 @@ impl Processor for Eq {
             self.params[index] = value;
             self.dirty = true;
             self.quiet_frames = 0;
+            if let Some(meter) = &self.meter {
+                meter.controls(
+                    self.params[59],
+                    self.params[61],
+                    self.params[69],
+                    self.params[68],
+                );
+            }
         }
     }
 
-    fn process(&mut self, frames: &mut [Frame], _context: ProcessContext<'_>) {
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
         if self.dirty {
             self.update();
         }
+        let sidechain = context
+            .sidechain
+            .filter(|key| key.frames.len() >= frames.len());
+        let key_gain = sidechain.map_or(0.0, |key| db_gain(key.gain_db));
+        let key_frame = |index: usize| {
+            sidechain.map_or([0.0; 2], |key| key.frames[index].map(|x| x * key_gain))
+        };
+        let decay = (-(frames.len() as f64) / (0.3 * self.rate)).exp() as f32;
+        let auto_db = (20.0 * self.auto_target.log10()) as f32;
         let silent = frames.iter().flatten().all(|sample| sample.abs() <= 1e-5);
         if !matches!(self.phase, Phase::Linear(_)) && silent && self.quiet_frames > 16_384 {
+            if let Some(meter) = &mut self.meter {
+                meter.begin();
+                let mut peak = 0.0;
+                for index in 0..frames.len() {
+                    meter.sample([0.0; 2], [0.0; 2], key_frame(index), &mut peak);
+                }
+                meter.end([0.0; 2], decay, auto_db, sidechain.is_some());
+            }
             return;
         }
         let solo = self.params[SOLO].round() >= 1.0;
@@ -497,7 +565,12 @@ impl Processor for Eq {
         let rate = self.phase.rate(self.rate);
         let active = self.target.iter().any(|band| band.enabled);
         let mut peak = 0.0_f32;
-        for frame in frames.iter_mut() {
+        let mut input_peak = 0.0_f32;
+        if let Some(meter) = &mut self.meter {
+            meter.begin();
+        }
+        for (index, frame) in frames.iter_mut().enumerate() {
+            let input = *frame;
             let mut filter = |frame: Frame| {
                 if self.control_remaining == 0 {
                     for (state, band) in self.bands.iter_mut().zip(self.target) {
@@ -542,6 +615,12 @@ impl Processor for Eq {
                 *sample = (f64::from(*sample) * gains[0] * gains[1]) as f32;
                 peak = peak.max(sample.abs());
             }
+            if let Some(meter) = &mut self.meter {
+                meter.sample(input, *frame, key_frame(index), &mut input_peak);
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.end([input_peak, peak], decay, auto_db, sidechain.is_some());
         }
         self.quiet_frames = if silent && peak <= 1.0e-5 {
             self.quiet_frames.saturating_add(frames.len())

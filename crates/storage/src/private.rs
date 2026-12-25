@@ -21,13 +21,13 @@ pub fn create_file(path: &Path) -> io::Result<File> {
 }
 
 pub fn create_dir(path: &Path) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        DirBuilder::new().mode(0o700).create(path)
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    DirBuilder::new().create(path)
 }
 
 pub fn tempdir_in(builder: &mut Builder<'_, '_>, parent: &Path) -> io::Result<TempDir> {

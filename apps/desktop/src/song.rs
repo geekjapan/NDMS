@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 use eframe::egui::Context;
-use ndms_engine::Renderer;
-use ndms_media::Audio;
+use ndms_engine::{Renderer, StreamingPolicy};
+use ndms_media::{Audio, WavReader};
 use ndms_project::ProjectDocument;
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::{MeterMap, TempoMap};
@@ -220,25 +225,51 @@ pub struct Waveform {
 }
 
 impl Waveform {
-    fn from_audio(audio: Audio) -> Self {
-        let bin_frames = audio.frames.len().div_ceil(8192).max(1);
-        let peaks = audio
-            .frames
-            .chunks(bin_frames)
-            .map(|frames| {
-                frames
-                    .iter()
-                    .flatten()
-                    .fold([0.0_f32; 2], |[low, high], &sample| {
-                        [low.min(sample), high.max(sample)]
-                    })
-            })
-            .collect();
+    fn empty(sample_rate: u32, frames: usize) -> Self {
+        let bin_frames = frames.div_ceil(8192).max(1);
         Self {
-            sample_rate: audio.sample_rate,
-            frames: audio.frames.len(),
+            sample_rate,
+            frames,
             bin_frames,
-            peaks,
+            peaks: vec![[0.0; 2]; frames.div_ceil(bin_frames)],
+        }
+    }
+
+    fn from_audio(audio: Audio) -> Self {
+        let mut wave = Self::empty(audio.sample_rate, audio.frames.len());
+        wave.add_frames(0, &audio.frames);
+        wave
+    }
+
+    fn from_wav(path: &Path, cancelled: &AtomicBool) -> Result<Self, String> {
+        let mut reader = File::open(path)
+            .map_err(ndms_media::MediaError::from)
+            .and_then(WavReader::open)
+            .map_err(|error| error.to_string())?;
+        let mut wave = Self::empty(reader.sample_rate(), reader.len());
+        let mut block = [[0.0; 2]; 8192];
+        for start in (0..wave.frames).step_by(block.len()) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Waveform load cancelled".into());
+            }
+            let count = reader
+                .read_frames(start, &mut block)
+                .map_err(|error| error.to_string())?;
+            wave.add_frames(start, &block[..count]);
+        }
+        Ok(wave)
+    }
+
+    fn add_frames(&mut self, mut start: usize, mut frames: &[[f32; 2]]) {
+        while !frames.is_empty() {
+            let peak = &mut self.peaks[start / self.bin_frames];
+            let count = frames.len().min(self.bin_frames - start % self.bin_frames);
+            let (chunk, remaining) = frames.split_at(count);
+            *peak = chunk.iter().flatten().fold(*peak, |[low, high], &sample| {
+                [low.min(sample), high.max(sample)]
+            });
+            start += count;
+            frames = remaining;
         }
     }
 
@@ -257,6 +288,8 @@ pub struct Assets {
     pub waveforms: HashMap<String, Result<Arc<Waveform>, String>>,
     pub validation: Option<Result<u64, String>>,
     incoming: mpsc::Receiver<AssetResult>,
+    cancelled: Arc<AtomicBool>,
+    streaming: bool,
 }
 
 enum AssetResult {
@@ -265,15 +298,43 @@ enum AssetResult {
 }
 
 impl Assets {
+    #[cfg(test)]
     pub fn load(document: &ProjectDocument, ctx: &Context) -> Self {
+        Self::load_with_streaming(document, ctx, false)
+    }
+
+    pub(super) fn load_with_streaming(
+        document: &ProjectDocument,
+        ctx: &Context,
+        enabled: bool,
+    ) -> Self {
         let (_, incoming) = mpsc::channel();
         let mut assets = Self {
             waveforms: HashMap::new(),
             validation: None,
             incoming,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            streaming: enabled,
         };
         assets.refresh(document, ctx);
         assets
+    }
+
+    #[cfg(test)]
+    pub(super) fn streaming(&self) -> bool {
+        self.streaming
+    }
+
+    pub(super) fn set_streaming(
+        &mut self,
+        enabled: bool,
+        document: &ProjectDocument,
+        ctx: &Context,
+    ) {
+        if self.streaming != enabled {
+            self.streaming = enabled;
+            self.refresh(document, ctx);
+        }
     }
 
     pub fn refresh(&mut self, document: &ProjectDocument, ctx: &Context) {
@@ -290,32 +351,61 @@ impl Assets {
             .map(str::to_owned)
             .collect();
         let (sender, incoming) = mpsc::channel();
+        self.cancelled.store(true, Ordering::Relaxed);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancelled = Arc::clone(&cancelled);
         self.validation = None;
         self.incoming = incoming;
         let document = document.clone();
         let ctx = ctx.clone();
+        let streaming = self.streaming;
         std::thread::spawn(move || {
             for reference in references {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
                 let waveform = document
                     .resolve_sample(&reference)
                     .map_err(|error| error.to_string())
-                    .and_then(|path| Audio::read(&path).map_err(|error| error.to_string()))
-                    .map(Waveform::from_audio)
+                    .and_then(|path| {
+                        if streaming {
+                            Waveform::from_wav(&path, &cancelled)
+                        } else {
+                            Audio::read(&path)
+                                .map(Waveform::from_audio)
+                                .map_err(|error| error.to_string())
+                        }
+                    })
                     .map(Arc::new);
-                if sender
-                    .send(AssetResult::Waveform(reference, waveform))
-                    .is_err()
+                if cancelled.load(Ordering::Relaxed)
+                    || sender
+                        .send(AssetResult::Waveform(reference, waveform))
+                        .is_err()
                 {
                     return;
                 }
                 ctx.request_repaint();
             }
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
             let result = crate::custom_devices::prepare_inactive(&document)
                 .and_then(|document| {
-                    Renderer::prepare(&document, EXPORT_RATE).map_err(|error| error.to_string())
+                    let renderer = if streaming {
+                        Renderer::prepare_with_streaming(
+                            &document,
+                            EXPORT_RATE,
+                            StreamingPolicy::Disk,
+                        )
+                    } else {
+                        Renderer::prepare(&document, EXPORT_RATE)
+                    };
+                    renderer.map_err(|error| error.to_string())
                 })
                 .map(|renderer| renderer.duration_frames());
-            if sender.send(AssetResult::Validation(result)).is_ok() {
+            if !cancelled.load(Ordering::Relaxed)
+                && sender.send(AssetResult::Validation(result)).is_ok()
+            {
                 ctx.request_repaint();
             }
         });
@@ -336,18 +426,11 @@ impl Assets {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn waveform_uses_real_sample_extrema_and_preserves_offsets() {
-        let wave = Waveform::from_audio(Audio {
-            sample_rate: 48_000,
-            frames: vec![[0.0, 0.0], [0.25, -0.5], [0.75, 0.25], [0.0, 0.0]],
-        });
-        assert_eq!(wave.peaks(1, 2), [-0.5, 0.25]);
-        assert_eq!(wave.peaks(1, 3), [-0.5, 0.75]);
-        assert_eq!(wave.peaks(4, 8), [0.0, 0.0]);
+impl Drop for Assets {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -26,6 +26,7 @@ pub(super) fn prepare(state: &DeviceState<'_>, sr: f64) -> Result<Box<dyn Proces
         smoothed: None,
         hp_state: [[0.; 2]; 2],
         lp_state: [0.; 2],
+        meter: None,
     }))
 }
 
@@ -38,6 +39,22 @@ struct Chorus {
     smoothed: Option<Smoothed>,
     hp_state: [[f64; 2]; 2],
     lp_state: [f64; 2],
+    meter: Option<ChorusMeter>,
+}
+
+#[derive(Default)]
+struct ChorusMeter {
+    peaks: [f32; 3],
+    delays: [f64; 3],
+    detune: [f64; 3],
+    phase: f64,
+    cycle: i64,
+    mode: usize,
+    rate: f64,
+    tempo: f64,
+    bar: f64,
+    playing: bool,
+    locked: bool,
 }
 
 struct Smoothed {
@@ -103,7 +120,29 @@ impl Processor for Chorus {
             DIVISIONS[selector(division, 8)],
         );
         let in_silent = silent(frames);
+        let fall = 10.0_f32.powf(-(frames.len() as f32) / (0.3 * self.sr as f32));
+        if let Some(meter) = &mut self.meter {
+            meter.rate = if sync >= 0.5 && lfo.spb > 0.0 {
+                self.sr / (lfo.spb * lfo.division)
+            } else {
+                lfo.increment * self.sr
+            };
+            meter.tempo = ctx.bpm;
+            meter.bar = ctx.beats_per_bar;
+            meter.playing = ctx.beat.is_finite();
+            meter.locked = lfo.locked;
+        }
         if in_silent && self.sleep.idle {
+            if let Some(meter) = &mut self.meter {
+                for peak in &mut meter.peaks {
+                    *peak *= fall;
+                }
+                if !lfo.locked {
+                    let next = self.clock.phase + lfo.increment * frames.len() as f64;
+                    meter.cycle = meter.cycle.wrapping_add(next.floor() as i64);
+                    meter.phase = next.fract();
+                }
+            }
             self.clock.phase = fraction(self.clock.phase + lfo.increment * frames.len() as f64);
             return;
         }
@@ -115,8 +154,21 @@ impl Processor for Chorus {
         let mut lp_a = 0.;
         let mut feed_peak: f32 = 0.;
         let mut out_peak: f32 = 0.;
+        let mut peaks = [0.0_f32; 3];
         for (i, frame) in frames.iter_mut().enumerate() {
             let phase = lfo.phase(&mut self.clock, i);
+            if let Some(meter) = &mut self.meter {
+                if lfo.locked {
+                    let beat = lfo.beat + i as f64 / lfo.spb;
+                    let span = (beat / lfo.span).floor();
+                    let local = ((beat - span * lfo.span) / lfo.division).floor();
+                    meter.cycle = (span as i64).wrapping_mul(4096).wrapping_add(local as i64);
+                } else if self.clock.phase < phase {
+                    meter.cycle = meter.cycle.wrapping_add(1);
+                }
+                meter.phase = self.clock.phase;
+                peaks[0] = peaks[0].max(peak(*frame));
+            }
             if state.mode != mode {
                 state.fade -= fade_step;
                 if state.fade <= 0. {
@@ -198,6 +250,40 @@ impl Processor for Chorus {
                     ((dry * f64::from(*sample) + wet * state.fade * wet_sample) * norm) as f32;
             }
             out_peak = out_peak.max(peak(*frame));
+            if self.meter.is_some() {
+                peaks[1] = peaks[1].max(frame[0].abs());
+                peaks[2] = peaks[2].max(frame[1].abs());
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            for (held, peak) in meter.peaks.iter_mut().zip(peaks) {
+                *held = peak.max(*held * fall);
+            }
+            let mode = state.mode;
+            let phases = if mode == 1 {
+                [0.0, 1.0 / 3.0, 2.0 / 3.0]
+            } else {
+                [0.0, state.values[2], 0.0]
+            };
+            let count = if mode == 1 { 3 } else { 2 };
+            meter.mode = mode;
+            for (voice, offset) in phases.into_iter().enumerate() {
+                let phase = (meter.phase + offset) * TAU;
+                let depth = SWING_MS[mode] * state.values[0];
+                meter.delays[voice] = if voice < count {
+                    DELAY_MS[mode] + depth * phase.sin()
+                } else {
+                    0.0
+                };
+                meter.detune[voice] = if voice < count {
+                    1200.0
+                        * (1.0 - depth * 0.001 * TAU * meter.rate * phase.cos())
+                            .max(0.01)
+                            .log2()
+                } else {
+                    0.0
+                };
+            }
         }
         self.sleep.update(
             in_silent,
@@ -208,7 +294,74 @@ impl Processor for Chorus {
         );
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Truncated(32))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert_with(ChorusMeter::default);
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(25)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.meter else { return };
+        let p = self.params;
+        let mode = selector(p[1], 2);
+        let base = DELAY_MS[mode];
+        let depth = SWING_MS[mode] * f64::from(p[6]);
+        let voices = if mode == 1 { 3 } else { 2 };
+        let levels = meter.peaks.map(|value| 20.0 * value.max(1e-6).log10());
+        let fresh = meter.mode == mode && meter.delays[0] > 0.0;
+        output[..3].copy_from_slice(&levels);
+        for voice in 0..3 {
+            output[3 + voice] = if voice >= voices {
+                0.0
+            } else if fresh {
+                meter.delays[voice] as f32
+            } else {
+                base as f32
+            };
+            output[6 + voice] = if fresh && voice < voices {
+                meter.detune[voice] as f32
+            } else {
+                0.0
+            };
+        }
+        let hp = if p[5] >= 0.01 {
+            exp_map(p[5], 20.0, 2000.0)
+        } else {
+            0.0
+        };
+        output[9..28].copy_from_slice(&[
+            meter.cycle.rem_euclid(2) as f32 + meter.phase as f32,
+            meter.rate as f32,
+            meter.tempo as f32,
+            f32::from(u8::from(meter.playing)),
+            f32::from(u8::from(meter.locked)),
+            self.sr as f32,
+            base as f32,
+            (base - depth) as f32,
+            (base + depth) as f32,
+            (1200.0 * (1.0 + depth * 0.001 * TAU * meter.rate).log2()) as f32,
+            voices as f32,
+            mode as f32,
+            hp as f32,
+            p[8] * 200.0,
+            DIVISIONS[selector(p[3], 8)] as f32,
+            meter.bar as f32,
+            0.0,
+            f32::from(u8::from(levels[0] > -70.0)),
+            meter.cycle as f32,
+        ]);
+    }
+
     fn reset(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            *meter = ChorusMeter::default();
+        }
         self.clock = Clock::default();
         self.sleep = Sleep::default();
         self.line.reset();

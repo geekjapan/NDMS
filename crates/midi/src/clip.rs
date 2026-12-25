@@ -8,6 +8,7 @@ use ndms_transport::TempoMap;
 
 use crate::{
     Destination, ExpressionDimension, MAX_EVENTS, MidiError, MidiEvent, MidiEventKind, Scheduled,
+    articulation,
 };
 
 pub(crate) struct Clock<'a> {
@@ -79,6 +80,15 @@ impl<'a> Sink<'a> {
     }
 
     pub fn put(&mut self, frame: u64, event: MidiEvent) -> Result<(), MidiError> {
+        self.put_articulation(frame, event, articulation::Event::None)
+    }
+
+    pub fn put_articulation(
+        &mut self,
+        frame: u64,
+        event: MidiEvent,
+        articulation: articulation::Event,
+    ) -> Result<(), MidiError> {
         if self.window.contains(&frame) {
             let order = self.output.len();
             if order == self.limit {
@@ -88,6 +98,7 @@ impl<'a> Sink<'a> {
                 frame,
                 event,
                 order,
+                articulation,
             });
         }
         Ok(())
@@ -350,7 +361,6 @@ impl Clip {
                 end: begin + (total - local).min(if index == 0 { first_end } else { period }),
             };
             let first_frame = clock.frame(start, 0.0);
-            let mut previous_articulation = None;
             let first_event = self.events.partition_point(|event| {
                 event.beat < occurrence.begin
                     || clock.frame(occurrence.origin + event.beat, 0.0) < sink.window.start
@@ -398,31 +408,30 @@ impl Clip {
                     continue;
                 }
                 if let Some(art) = art {
-                    if art.momentary || previous_articulation != Some(art.index) || chased {
-                        let trigger = clock.frame(on_beat, shift - art.lead);
-                        let trigger = if chased {
-                            sink.window.start
-                        } else if session {
-                            trigger.max(first_frame)
-                        } else {
-                            trigger
-                        };
-                        articulation_events(
-                            dest,
-                            art,
-                            ArticulationTrigger {
-                                note_id,
-                                channel: note.channel,
-                                frame: trigger,
-                                release: off,
-                            },
-                            clock,
-                            sink,
-                        )?;
-                    }
-                    if !art.momentary {
-                        previous_articulation = Some(art.index);
-                    }
+                    let trigger = clock.frame(on_beat, shift - art.lead);
+                    let chase_switch = chase
+                        && (session || art.momentary)
+                        && trigger < sink.window.start
+                        && off > sink.window.start;
+                    let trigger = if chase_switch {
+                        sink.window.start
+                    } else if session {
+                        trigger.max(first_frame)
+                    } else {
+                        trigger
+                    };
+                    articulation_events(
+                        dest,
+                        art,
+                        ArticulationTrigger {
+                            note_id,
+                            channel: note.channel,
+                            frame: trigger,
+                            release: off,
+                        },
+                        clock,
+                        sink,
+                    )?;
                 }
                 sink.put(
                     on_event,
@@ -597,12 +606,15 @@ fn articulation_events(
     clock: &Clock<'_>,
     sink: &mut Sink<'_>,
 ) -> Result<(), MidiError> {
-    sink.put(
+    sink.put_articulation(
         trigger.frame,
         dest.event(
             trigger.channel,
             MidiEventKind::Articulation { index: art.index },
         ),
+        articulation::Event::Trigger {
+            momentary: art.momentary,
+        },
     )?;
     for (index, action) in art.actions.iter().enumerate() {
         let channel = action.channel.unwrap_or(trigger.channel);
@@ -616,24 +628,20 @@ fn articulation_events(
             },
             ActionKind::Keyswitch => {
                 let note_id = trigger.note_id ^ (1 << 63) ^ ((index as u64) << 52);
-                let release = if art.momentary {
-                    trigger.release
-                } else {
-                    trigger
-                        .frame
-                        .saturating_add(clock.sample_offset(20.0).round() as u64)
-                };
-                sink.put(
-                    release.max(trigger.frame.saturating_add(1)),
-                    dest.event(
-                        channel,
-                        MidiEventKind::NoteOff {
-                            note_id,
-                            pitch: action.data1,
-                            velocity: 0,
-                        },
-                    ),
-                )?;
+                if art.momentary {
+                    sink.put_articulation(
+                        trigger.release.max(trigger.frame.saturating_add(1)),
+                        dest.event(
+                            channel,
+                            MidiEventKind::NoteOff {
+                                note_id,
+                                pitch: action.data1,
+                                velocity: 0,
+                            },
+                        ),
+                        articulation::Event::MomentaryRelease,
+                    )?;
+                }
                 MidiEventKind::NoteOn {
                     note_id,
                     pitch: action.data1,
@@ -641,7 +649,16 @@ fn articulation_events(
                 }
             }
         };
-        sink.put(trigger.frame, dest.event(channel, kind))?;
+        let hold = if action.kind == ActionKind::Keyswitch && !art.momentary {
+            (clock.sample_offset(20.0).round() as u64).max(1)
+        } else {
+            0
+        };
+        sink.put_articulation(
+            trigger.frame,
+            dest.event(channel, kind),
+            articulation::Event::Action { hold },
+        )?;
     }
     Ok(())
 }

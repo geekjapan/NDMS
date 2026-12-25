@@ -53,7 +53,7 @@ fn shaped_value(a: &Value, b: &Value, t: f64) -> f64 {
     left + (field(b, "value", 0.0) - left) * t
 }
 
-fn boundary(points: &[Value], at: f64) -> Value {
+pub(super) fn boundary(points: &[Value], at: f64) -> Value {
     let upper = points.partition_point(|point| field(point, "beat", 0.0) <= at);
     let low = upper.saturating_sub(1);
     let mut point = points[low].clone();
@@ -69,7 +69,7 @@ fn boundary(points: &[Value], at: f64) -> Value {
     point
 }
 
-fn lane_slice(points: &[Value], from: f64, to: f64) -> Vec<Value> {
+pub(super) fn lane_slice(points: &[Value], from: f64, to: f64) -> Vec<Value> {
     if points.is_empty() {
         return Vec::new();
     }

@@ -249,6 +249,7 @@ struct Counters {
     latency_frames: AtomicU32,
     xruns: AtomicU64,
     cpu_load: AtomicU32,
+    callback_cpu_ns: AtomicU64,
 }
 
 impl Counters {
@@ -287,6 +288,21 @@ impl Counters {
     fn record_callback(&self, frames: u32) {
         self.callback_frames.store(frames, Relaxed);
         self.callback_count.fetch_add(1, Relaxed);
+    }
+
+    fn record_callback_cpu(&self, elapsed_ns: u64) {
+        let _ = self
+            .callback_cpu_ns
+            .fetch_update(Relaxed, Relaxed, |total| {
+                Some(total.max(1).saturating_add(elapsed_ns))
+            });
+    }
+
+    fn audio_thread_cpu_seconds(&self) -> Option<f64> {
+        self.callback_cpu_ns
+            .load(Relaxed)
+            .checked_sub(1)
+            .map(|ns| ns as f64 * 1e-9)
     }
 }
 
@@ -458,6 +474,11 @@ impl Output {
         f32::from_bits(self.counters.cpu_load.load(Relaxed))
     }
 
+    /// Cumulative CPU time actually spent in this stream's output callbacks.
+    pub fn audio_thread_cpu_seconds(&self) -> Option<f64> {
+        self.counters.audio_thread_cpu_seconds()
+    }
+
     /// Inject one synthetic dropout notification into the same counter as the native callback.
     pub fn xrun_selftest(&self) -> bool {
         let before = self.xrun_count();
@@ -530,6 +551,26 @@ fn normalized(sample: f32) -> f32 {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn thread_cpu_nanos() -> Option<u64> {
+    let mut stamp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut stamp) } != 0 {
+        return None;
+    }
+    u64::try_from(stamp.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(stamp.tv_nsec).ok()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn thread_cpu_nanos() -> Option<u64> {
+    None
+}
+
 fn write_output<T: Copy>(
     endpoint: &mut AudioEndpoint,
     output: &mut [T],
@@ -546,6 +587,7 @@ fn write_output<T: Copy>(
         return;
     }
     let started = Instant::now();
+    let cpu_start = thread_cpu_nanos();
     monitor.refresh();
     if monitor.active.is_some() || monitor.mix.is_some() {
         endpoint.process_interleaved_with_monitor(
@@ -567,11 +609,37 @@ fn write_output<T: Copy>(
     if config.pair != ChannelPair::default() {
         route_pair(output, channels, config.pair, silence);
     }
+    if let Some(start) = cpu_start
+        && let Some(elapsed) = thread_cpu_nanos().and_then(|end| end.checked_sub(start))
+    {
+        counters.record_callback_cpu(elapsed);
+    }
     let frames = output.len() / channels;
     if frames > 0 {
         let ratio = started.elapsed().as_secs_f64() * f64::from(config.sample_rate) / frames as f64;
         counters.record_load(ratio as f32);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn callback_cpu_clock_is_monotonic_and_reports_real_work() {
+    let counter = Counters::default();
+    assert_eq!(counter.audio_thread_cpu_seconds(), None);
+    let wall = Instant::now();
+    let start = thread_cpu_nanos().unwrap();
+    for _ in 0..32_768 {
+        std::hint::black_box(thread_cpu_nanos().unwrap());
+    }
+    let elapsed = thread_cpu_nanos().unwrap() - start;
+    assert!(elapsed > 0);
+    assert!(elapsed <= wall.elapsed().as_nanos() as u64);
+    counter.record_callback_cpu(elapsed);
+    assert_eq!(
+        counter.audio_thread_cpu_seconds(),
+        Some(elapsed as f64 * 1e-9)
+    );
+    eprintln!("thread CPU clock read {:.0} ns", elapsed as f64 / 32_768.0);
 }
 
 fn route_pair<T: Copy>(output: &mut [T], channels: usize, pair: ChannelPair, silence: T) {

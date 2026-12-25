@@ -14,6 +14,7 @@ use ndms_media::Audio;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 const QUEUE_SIZE: usize = 8;
+const SCOPE_FRAMES: usize = 4096;
 const DEFAULT_TONE_HZ: f32 = 440.0;
 const TONE_AMPLITUDE: f32 = 0.2;
 
@@ -25,6 +26,8 @@ struct Shared {
     looping: AtomicBool,
     tone: AtomicBool,
     tone_hz: AtomicU32,
+    scope: Box<[AtomicU32]>,
+    scope_write: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -58,6 +61,8 @@ impl Default for Preview {
                 looping: AtomicBool::new(false),
                 tone: AtomicBool::new(false),
                 tone_hz: AtomicU32::new(DEFAULT_TONE_HZ.to_bits()),
+                scope: (0..SCOPE_FRAMES).map(|_| AtomicU32::new(0)).collect(),
+                scope_write: AtomicU64::new(0),
             }),
             channel: None,
             cache: None,
@@ -87,13 +92,32 @@ impl Preview {
                 }
                 Arc::new(source)
             };
-        if !(seconds * f64::from(source.sample_rate)).is_finite()
-            || !self.play(source.clone(), seconds.max(0.0))
-        {
+        if !self.play_audio(source.clone(), seconds) {
             return false;
         }
         self.cache = Some((path, source));
         true
+    }
+
+    pub(super) fn play_audio(&mut self, source: Arc<Audio>, seconds: f64) -> bool {
+        if source.frames.is_empty()
+            || source.sample_rate == 0
+            || !(seconds * f64::from(source.sample_rate)).is_finite()
+        {
+            return false;
+        }
+        self.play(source, seconds.max(0.0))
+    }
+
+    pub(super) fn scope(&self, out: &mut [f32]) -> usize {
+        let count = out.len().min(SCOPE_FRAMES);
+        let write = self.shared.scope_write.load(Ordering::Acquire);
+        let start = write.wrapping_sub(count as u64);
+        for (index, sample) in out[..count].iter_mut().enumerate() {
+            let slot = start.wrapping_add(index as u64) as usize & (SCOPE_FRAMES - 1);
+            *sample = f32::from_bits(self.shared.scope[slot].load(Ordering::Relaxed));
+        }
+        count
     }
 
     fn play(&mut self, source: Arc<Audio>, start: f64) -> bool {
@@ -249,6 +273,7 @@ impl Mixer {
         let looping = self.shared.looping.load(Ordering::Relaxed);
         let step = f64::from(source.sample_rate) / f64::from(self.rate);
         let slope = (target - self.current_gain) / output.len() as f32;
+        let mut scope_write = self.shared.scope_write.load(Ordering::Relaxed);
         for (index, frame) in output.iter_mut().enumerate() {
             if self.source_position >= frames as f64 {
                 if !looping {
@@ -270,13 +295,23 @@ impl Mixer {
                 source.frames.get(low + 1).copied().unwrap_or([0.0; 2])
             };
             let gain = self.current_gain + slope * index as f32;
-            for (channel, value) in frame.iter_mut().enumerate() {
+            let sample = |channel: usize| {
                 let first = source.frames[low][channel];
-                *value += gain * (first + (next[channel] - first) * fraction);
-            }
+                gain * (first + (next[channel] - first) * fraction)
+            };
+            let left = sample(0);
+            let right = sample(1);
+            frame[0] += left;
+            frame[1] += right;
+            let slot = scope_write as usize & (SCOPE_FRAMES - 1);
+            self.shared.scope[slot].store((0.5 * (left + right)).to_bits(), Ordering::Relaxed);
+            scope_write = scope_write.wrapping_add(1);
             self.source_position += step;
         }
         self.current_gain = target;
+        self.shared
+            .scope_write
+            .store(scope_write, Ordering::Release);
         self.shared.position.store(
             (self.source_position / f64::from(source.sample_rate)).to_bits(),
             Ordering::Relaxed,

@@ -6,6 +6,7 @@ use std::sync::atomic::{
     fence,
 };
 
+use ndms_effects::ActionSender;
 use ndms_instruments::{GRAIN_SCOPE_VALUES, Instrument, MosaicReadback};
 
 const MIDI_PITCHES: usize = 128;
@@ -18,10 +19,15 @@ pub(super) struct VoiceReadback {
     sampler_position: AtomicU32,
     grain: Option<GrainScope>,
     mosaic: Option<MosaicReadback>,
+    actions: Option<ActionSender>,
 }
 
 impl VoiceReadback {
-    pub(super) fn new(instrument: Option<&Instrument>) -> Self {
+    pub(super) fn new(mut instrument: Option<&mut Instrument>) -> Self {
+        let actions = instrument
+            .as_deref_mut()
+            .and_then(Instrument::enable_actions);
+        let instrument = instrument.as_deref();
         Self {
             active: AtomicI32::new(
                 instrument
@@ -36,6 +42,7 @@ impl VoiceReadback {
                 .filter(|instrument| instrument.has_grain_scope())
                 .map(|_| GrainScope::new()),
             mosaic: instrument.and_then(Instrument::mosaic_readback).cloned(),
+            actions,
         }
     }
 
@@ -49,6 +56,10 @@ impl VoiceReadback {
 
     pub(super) fn mosaic(&self) -> Option<&MosaicReadback> {
         self.mosaic.as_ref()
+    }
+
+    pub(super) fn action_sender(&self) -> Option<&ActionSender> {
+        self.actions.as_ref()
     }
 
     pub(super) fn scope(&self, output: &mut [f32]) -> usize {

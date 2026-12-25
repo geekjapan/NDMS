@@ -6,7 +6,9 @@ mod external_midi;
 mod midi_roles;
 pub(crate) mod mosaic;
 mod parts;
+mod previews;
 mod sampler_state;
+mod sidechain;
 mod sounding;
 mod sources;
 

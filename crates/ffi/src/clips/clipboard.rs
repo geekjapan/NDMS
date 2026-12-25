@@ -23,7 +23,7 @@ const EPSILON: f64 = 1e-6;
 pub(crate) struct Clipboard {
     single: Option<ClipEntry>,
     block: Option<block::Block>,
-    last: Vec<(i32, i32)>,
+    pub(super) last: Vec<(i32, i32)>,
 }
 
 #[derive(Clone)]

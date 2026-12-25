@@ -2,6 +2,8 @@
 // Device identities adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod action;
+pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod auto_pan;
 mod color;
 #[path = "dynamics/compressor/observer.rs"]
@@ -21,8 +23,12 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub use compressor_observer::{COMPRESSOR_SCOPE_CAPACITY, CompressorObserver};
+pub use delay::reverb_comb_wrap_selftest;
 pub use metadata::{ParameterInfo, builtin_accepts_sidechain, builtin_parameters};
-pub use observation::{EFFECT_SCOPE_CAPACITY, EffectObserver, LayerWaves, ScopeLayout};
+pub use observation::{
+    DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY, EffectObserver, LayerWaves,
+    ScopeLayout,
+};
 
 pub type Frame = [f32; 2];
 
@@ -227,6 +233,7 @@ pub struct Effect {
     processor: Option<Box<dyn Processor>>,
     sample_rate: u32,
     observation: Option<observation::Observation>,
+    actions: Option<ActionQueue>,
 }
 
 impl std::fmt::Debug for Effect {
@@ -277,6 +284,7 @@ impl Effect {
                 processor: None,
                 sample_rate,
                 observation: None,
+                actions: None,
             });
         }
         let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
@@ -298,6 +306,7 @@ impl Effect {
             processor: Some(processor),
             sample_rate,
             observation: None,
+            actions: None,
         })
     }
 
@@ -388,6 +397,11 @@ impl Effect {
 
     pub fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if let Some(processor) = self.processor.as_deref_mut() {
+            if let Some(actions) = &mut self.actions {
+                actions.drain(|action| {
+                    processor.device_action(action.id, action.index, action.value);
+                });
+            }
             if let Some(observation) = &mut self.observation {
                 observation.begin(frames.len());
             }
@@ -404,6 +418,18 @@ impl Effect {
                 .processor
                 .as_deref_mut()
                 .is_some_and(|processor| processor.device_action(id, index, value))
+    }
+
+    /// Enables the existing realtime-safe device actions before graph publication.
+    pub fn enable_actions(&mut self) -> Option<ActionSender> {
+        self.processor.as_ref()?;
+        let filter = action::effect_filter(self.id?)?;
+        let queue = self.actions.get_or_insert_with(|| ActionQueue::new(filter));
+        Some(queue.sender().clone())
+    }
+
+    pub fn action_sender(&self) -> Option<&ActionSender> {
+        self.actions.as_ref().map(ActionQueue::sender)
     }
 
     /// Attach an observer on the control thread before this effect runs.
@@ -449,6 +475,9 @@ impl Effect {
     }
 
     pub fn reset(&mut self) {
+        if let Some(actions) = &mut self.actions {
+            actions.drain(|_| {});
+        }
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.reset();
             if let Some(observation) = &mut self.observation {

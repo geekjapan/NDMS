@@ -3,6 +3,8 @@
 mod json;
 mod note_starts;
 mod paths;
+mod prepared_audio;
+pub use prepared_audio::PreparedAudio;
 mod projection;
 mod scripting;
 mod staged_state;
@@ -15,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ndms_media::Audio;
 use paths::{SearchRoot, is_missing, reference_path};
 use serde_json::{Map, Value, json};
 use staged_state::{StagedState, verify_contents};
@@ -58,15 +61,31 @@ impl ProjectError {
     }
 }
 
+/// Position of a Grain voice in a prepared track or one nested Drum Rack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RackGrainAddress {
+    pub track: usize,
+    pub drum: Option<usize>,
+    pub chain: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RackGrainSource {
+    pub audio: Arc<Audio>,
+    pub root: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectDocument {
     bundle: Option<SearchRoot>,
     sample_roots: Vec<SearchRoot>,
     sample_files: Vec<(SearchRoot, PathBuf)>,
+    prepared_audio: BTreeMap<PathBuf, PreparedAudio>,
     staged_states: BTreeMap<String, StagedState>,
     staged_scripts: BTreeMap<String, StagedState>,
     removed_script_items: BTreeSet<String>,
     manifest: Value,
+    rack_grain_sources: Arc<BTreeMap<RackGrainAddress, RackGrainSource>>,
     original_version: u32,
     import_warnings: Vec<String>,
     warnings: Arc<[String]>,
@@ -110,12 +129,14 @@ impl ProjectDocument {
             bundle: Some(bundle),
             sample_roots,
             sample_files: Vec::new(),
+            prepared_audio: BTreeMap::new(),
             staged_states: BTreeMap::new(),
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
             manifest,
             original_version,
             import_warnings,
+            rack_grain_sources: Arc::default(),
             warnings: Arc::default(),
         };
         document.validate()?;
@@ -207,6 +228,16 @@ impl ProjectDocument {
         Ok(document)
     }
 
+    /// Attaches in-memory samples to a playback copy. Native project and rack
+    /// formats carry no external Grain sample field for these leaves.
+    pub fn set_rack_grain_sources(&mut self, sources: BTreeMap<RackGrainAddress, RackGrainSource>) {
+        self.rack_grain_sources = Arc::new(sources);
+    }
+
+    pub fn rack_grain_source(&self, address: RackGrainAddress) -> Option<&RackGrainSource> {
+        self.rack_grain_sources.get(&address)
+    }
+
     pub fn manifest(&self) -> &Value {
         &self.manifest
     }
@@ -274,12 +305,14 @@ impl ProjectDocument {
             bundle: self.bundle.clone(),
             sample_roots: self.sample_roots.clone(),
             sample_files: self.sample_files.clone(),
+            prepared_audio: self.prepared_audio.clone(),
             staged_states: self.staged_states.clone(),
             staged_scripts: self.staged_scripts.clone(),
             removed_script_items: self.removed_script_items.clone(),
             manifest,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
+            rack_grain_sources: self.rack_grain_sources.clone(),
             warnings: Arc::default(),
         };
         document.validate()?;
@@ -291,6 +324,7 @@ impl ProjectDocument {
             bundle: None,
             sample_roots: Vec::new(),
             sample_files: Vec::new(),
+            prepared_audio: BTreeMap::new(),
             staged_states: BTreeMap::new(),
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
@@ -306,6 +340,7 @@ impl ProjectDocument {
             }),
             original_version: CURRENT_VERSION,
             import_warnings: Vec::new(),
+            rack_grain_sources: Arc::default(),
             warnings: Arc::default(),
         }
     }

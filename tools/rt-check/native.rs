@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod paced;
+mod velocity;
 
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ndms_engine::Renderer;
+use ndms_mixer::Mixer;
 use ndms_project::ProjectDocument;
 use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
-use paced::{Probe, ProbeCounts, SAMPLES, SoftwareCallback};
+use ndms_transport::TempoMap;
+use paced::{Case, Probe, ProbeCounts, SAMPLES, SoftwareCallback};
 
 struct Engine {
     audio: AudioEndpoint,
@@ -69,8 +72,40 @@ fn probe(reference: &std::path::Path) -> Option<Probe> {
 }
 
 fn main() {
+    let mut command = std::env::args_os().skip(1);
+    if command.next().is_some_and(|arg| arg == "--velocity") {
+        let path = command.next().expect("P13 bundle");
+        assert!(command.next().is_none());
+        velocity::measure(path.as_ref());
+        return;
+    }
     let args = paced::Args::read();
-    let document = ProjectDocument::open(&args.input).expect("open synthetic bundle");
+    let mut document = ProjectDocument::open(&args.input).expect("open synthetic bundle");
+    if !args.variant.is_empty() {
+        let mut manifest = document.manifest().clone();
+        let track = &mut manifest["tracks"][0];
+        if args.variant == "bypass" {
+            track["midiEffects"][0]["bypassed"] = true.into();
+        } else {
+            track["midiClips"][0]["notes"]
+                .as_array_mut()
+                .unwrap()
+                .pop()
+                .unwrap();
+        }
+        document = document
+            .with_manifest(manifest)
+            .expect("apply P13 positive control");
+    }
+    if args.case == Case::P11 {
+        let tempo = TempoMap::from_manifest(document.manifest()).expect("parse P11 tempo");
+        let before = Instant::now();
+        let mixer = Mixer::prepare_inserts(&document, &tempo, paced::RATE, paced::BLOCK, |_| 0)
+            .expect("prepare P11 mixer");
+        let prepare = before.elapsed();
+        std::hint::black_box(mixer);
+        println!("{{\"routing_prepare_ns\":{}}}", prepare.as_nanos());
+    }
     let renderer = Renderer::prepare(&document, paced::RATE).expect("prepare synthetic renderer");
     let (mut control, audio) = connect(
         renderer,
@@ -80,6 +115,10 @@ fn main() {
         },
     );
     control.play();
-    let probe = probe(&args.reference);
+    let probe = if args.case == Case::P09 {
+        probe(&args.reference)
+    } else {
+        Probe::extended(&args.reference)
+    };
     paced::run(&args, Engine { audio, control }, probe.as_ref());
 }

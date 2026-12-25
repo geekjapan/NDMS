@@ -143,3 +143,93 @@ fn exercise(
     assert!(!leased_snapshot.exists());
     output
 }
+
+#[test]
+#[ignore = "requires an explicitly selected self-built NDMS VST3 instrument fixture"]
+fn vst3_instrument_receives_timed_notes_and_automation() {
+    use ndms_plugins::{MidiEvent, wire::MAX_MIDI_EVENTS};
+
+    let path =
+        std::env::var_os("NDMS_TEST_VST3_INSTRUMENT").expect("self-built instrument fixture");
+    let worker = Path::new(env!("CARGO_BIN_EXE_ndms-plugin-host"));
+    let id = "vst3:4e444d53544553544e4f544556335431".parse().unwrap();
+    assert!(PluginHost::open(worker, id, RATE, TIMEOUT).is_err());
+    let approval = StagedBinary::stage(BinaryFormat::Vst3, Path::new(&path))
+        .unwrap()
+        .approve();
+    let mut host = PluginHost::open_binary(worker, id, &approval, RATE, TIMEOUT).unwrap();
+    assert!(host.info().instrument);
+    let silence = [[0.0; 2]; BLOCK_FRAMES];
+    let event = |frame_offset, data| MidiEvent {
+        frame_offset,
+        data,
+        note_id: Some(123),
+    };
+    let on = event(13, [0x92, 60, 127]);
+    let off = event(5, [0x82, 60, 0]);
+    let gain = ParameterEvent {
+        id: 0,
+        frame_offset: 21,
+        value: 0.25,
+    };
+    assert!(
+        host.process_with_midi(&silence, &[], &[off, event(1, [0x92, 60, 127])])
+            .is_err()
+    );
+    assert!(
+        host.process_with_midi(&silence, &[], &[on; MAX_MIDI_EVENTS + 1])
+            .is_err()
+    );
+    assert!(
+        host.process_with_midi(&silence, &[], &[event(64, on.data)])
+            .is_err()
+    );
+    assert!(
+        host.process_with_midi(&silence, &[], &[event(1, [0xf0, 0, 0])])
+            .is_err()
+    );
+    let first = host.process_with_midi(&silence, &[gain], &[on]).unwrap();
+    assert_eq!(first[..13], [[0.0; 2]; 13]);
+    assert_eq!(first[13..21], [[0.5; 2]; 8]);
+    assert_eq!(first[21..], [[0.25; 2]; 43]);
+    let second = host.process_with_midi(&silence, &[], &[off]).unwrap();
+    assert_eq!(second[..5], [[0.25; 2]; 5]);
+    assert_eq!(second[5..], [[0.0; 2]; 59]);
+    let _ = host.process_with_midi(&silence, &[], &[on]).unwrap();
+    host.reset().unwrap();
+    assert_eq!(host.process(&silence, &[]).unwrap(), silence);
+    host.close().unwrap();
+
+    let (mut control, mut audio) = start_binary_playback_for_callback(
+        PlaybackConfig {
+            worker: worker.to_path_buf(),
+            id,
+            sample_rate: RATE,
+            initial_state: None,
+            timeout: TIMEOUT,
+        },
+        &approval,
+        64,
+    )
+    .unwrap();
+    let timeout = Instant::now() + TIMEOUT;
+    loop {
+        match control.poll_event() {
+            Some(PluginEvent::Ready(info)) => {
+                assert!(info.instrument);
+                break;
+            }
+            Some(other) => panic!("could not start instrument: {other:?}"),
+            None => (),
+        }
+        assert!(Instant::now() < timeout);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(audio.take_previous_block(), silence);
+    assert!(audio.submit_block_with_events(&silence, &[gain], &[on]));
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(audio.take_previous_block(), first);
+    assert!(audio.submit_block_with_events(&silence, &[], &[off]));
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(audio.take_previous_block(), second);
+}

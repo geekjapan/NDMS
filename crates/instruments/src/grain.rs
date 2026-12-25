@@ -3,6 +3,7 @@
 // Adapted from GrainSynth.cpp and GrainSynth.h at ea4778c2d0b1048340542d955fdaec28642636e7.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
 use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
@@ -173,7 +174,7 @@ struct Voice {
 }
 
 pub(crate) struct Grain {
-    audio: Audio,
+    audio: Arc<Audio>,
     root: i32,
     position: f64,
     scan_mode: usize,
@@ -215,6 +216,32 @@ impl Grain {
         if !sampler.is_null() && !sampler.is_object() {
             return Err(InstrumentError::Invalid("grain sampler data"));
         }
+        let params = Self::parameters(sampler, state)?;
+        let root = optional(sampler, "rootNote", Value::as_i64)?
+            .unwrap_or(60)
+            .clamp(0, 127) as i32;
+        let audio =
+            match optional(sampler, "sample", Value::as_str)?.filter(|path| !path.is_empty()) {
+                Some(path) => Audio::read(&doc.resolve_sample(path)?)?,
+                None => default_sample(sample_rate)?,
+            };
+        Self::from_audio(params, sample_rate, Arc::new(audio), root)
+    }
+
+    pub(crate) fn prepare_sample(
+        state: Option<&[u8]>,
+        sample_rate: u32,
+        audio: Arc<Audio>,
+        root: i32,
+    ) -> Result<Self, InstrumentError> {
+        let params = Self::parameters(&Value::Null, state)?;
+        Self::from_audio(params, sample_rate, audio, root)
+    }
+
+    fn parameters(
+        sampler: &Value,
+        state: Option<&[u8]>,
+    ) -> Result<[f32; PARAMETERS.len()], InstrumentError> {
         let mut params = PARAMETERS.map(|parameter| parameter.default);
         if let Some(state) = state {
             decode_params(state, &mut params, true)?;
@@ -231,14 +258,18 @@ impl Grain {
                 )?;
             }
         }
-        let root = optional(sampler, "rootNote", Value::as_i64)?
-            .unwrap_or(60)
-            .clamp(0, 127) as i32;
-        let audio =
-            match optional(sampler, "sample", Value::as_str)?.filter(|path| !path.is_empty()) {
-                Some(path) => Audio::read(&doc.resolve_sample(path)?)?,
-                None => default_sample(sample_rate)?,
-            };
+        Ok(params)
+    }
+
+    fn from_audio(
+        params: [f32; PARAMETERS.len()],
+        sample_rate: u32,
+        audio: Arc<Audio>,
+        root: i32,
+    ) -> Result<Self, InstrumentError> {
+        if audio.sample_rate == 0 || sample_rate == 0 {
+            return Err(InstrumentError::Invalid("zero sample rate"));
+        }
         if audio.frames.is_empty() {
             return Err(InstrumentError::Invalid("grain sample is empty"));
         }
@@ -592,7 +623,7 @@ fn grain_window(shape: usize, phase: f64) -> f32 {
     }
 }
 
-fn default_sample(sample_rate: u32) -> Result<Audio, InstrumentError> {
+pub(crate) fn default_sample(sample_rate: u32) -> Result<Audio, InstrumentError> {
     if !(1..=768_000).contains(&sample_rate) {
         return Err(InstrumentError::Invalid("grain sample rate"));
     }

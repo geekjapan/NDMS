@@ -3,7 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod chamber;
+mod history;
 mod reverb;
+pub use reverb::reverb_comb_wrap_selftest;
 
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
 
@@ -247,6 +249,7 @@ struct Delay {
     tape: Frame,
     mono: f32,
     sleep: Sleep,
+    meter: Option<history::EchoMeter>,
 }
 
 impl Delay {
@@ -273,6 +276,7 @@ impl Delay {
             tape: [0.0; 2],
             mono: 0.0,
             sleep: Sleep::default(),
+            meter: None,
         })
     }
 
@@ -352,7 +356,86 @@ impl Processor for Delay {
         true
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::CompleteHistory {
+            header: 11,
+            lengths: &history::LENGTHS,
+        })
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter
+            .get_or_insert_with(|| history::EchoMeter::new(self.rate));
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(3)
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        Some(self.meter.as_ref()?.readback())
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let [wet, left, right] = self.meter.as_ref().map_or([0.0; 3], |meter| meter.peaks);
+        let [ms_left, ms_right] = self
+            .current
+            .map(|delay| (delay * 1000.0 / self.rate) as f32);
+        output.copy_from_slice(&[
+            wet,
+            left,
+            right,
+            0.0,
+            self.rate as f32,
+            if self.spb > 0.0 {
+                (self.rate * 60.0 / self.spb) as f32
+            } else {
+                0.0
+            },
+            self.diffusion_delay() as f32,
+            f32::from(u8::from(self.params[11] >= 0.5)),
+            ms_left,
+            ms_right,
+            self.latency_frames() as f32,
+        ]);
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let [left, right] = self.current.map(|delay| delay * 1000.0 / self.rate);
+        let ping = if p[8] >= 0.5 { " - ping-pong" } else { "" };
+        let feedback = p[6] * 100.0;
+        let mix = p[12] * 100.0;
+        if p[11] >= 0.5 {
+            return Some(format!(
+                "Freeze: loop held, input muted - {left:.0} ms / {right:.0} ms - mix {mix:.0} %"
+            ));
+        }
+        if p[0] >= 0.5 && self.spb > 0.0 {
+            let names = ["1/16", "1/8T", "1/8", "1/8.", "1/4T", "1/4", "1/4.", "1/2"];
+            let left = (p[3] * 7.0).round() as usize;
+            let right = if p[5] >= 0.5 {
+                left
+            } else {
+                (p[4] * 7.0).round() as usize
+            };
+            return Some(format!(
+                "Sync {} / {}{ping} - feedback {feedback:.0} % - mix {mix:.0} %",
+                names[left], names[right]
+            ));
+        }
+        Some(format!(
+            "Free {left:.0} ms / {right:.0} ms{ping} - feedback {feedback:.0} % - mix {mix:.0} %"
+        ))
+    }
+
     fn reset(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            meter.reset();
+        }
         self.clear_loop();
         for ring in self.diffusion.iter_mut().flatten() {
             ring.write = 0;
@@ -436,6 +519,9 @@ impl Processor for Delay {
         let in_silent = silent(frames);
         if in_silent && !freeze && self.sleep.idle {
             self.phase = (self.phase + phase_inc * frames.len() as f64).fract();
+            if let Some(meter) = &mut self.meter {
+                meter.silence(frames.len(), self.rate);
+            }
             return;
         }
 
@@ -449,6 +535,9 @@ impl Processor for Delay {
         let mut output_peak = 0.0_f32;
         let mut feed_peak = 0.0_f32;
 
+        if let Some(meter) = &mut self.meter {
+            meter.begin(frames.len(), self.rate);
+        }
         for frame in frames.iter_mut() {
             if fade {
                 self.fade_position = (self.fade_position + 1).min(self.fade_frames);
@@ -523,6 +612,12 @@ impl Processor for Delay {
                 frame[channel] = finite(dry.mul_add(input[channel], mix * wet[channel]) * output);
                 output_peak = output_peak.max(frame[channel].abs());
             }
+            if let Some(meter) = &mut self.meter {
+                meter.push(input, wet, *frame, (wet[0] + wet[1]) * 0.5, mix);
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            meter.end();
         }
         let flight =
             self.current[0].max(self.current[1]).ceil() as u64 + self.diffusion_delay() as u64;

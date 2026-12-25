@@ -18,6 +18,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -292,11 +293,21 @@ impl McpServer {
 
     /// Permit requests for explicit per-operation installation or removal approval.
     pub fn set_download_requests_enabled(&mut self, enabled: bool) {
+        self.set_download_request_permissions(enabled, enabled);
+    }
+
+    /// Scope discovery and approval requests separately for installation and removal.
+    pub fn set_download_request_permissions(&mut self, install: bool, remove: bool) {
         self.catalogs
             .lock()
             .expect("MCP catalog lock")
             .host
-            .update(|gates| std::mem::replace(&mut gates.downloads, enabled) != enabled);
+            .update(|gates| {
+                let changed = gates.download_install != install || gates.download_remove != remove;
+                gates.download_install = install;
+                gates.download_remove = remove;
+                changed
+            });
     }
 
     /// Publish playback controls after the owner has installed a working transport callback.
@@ -504,7 +515,7 @@ async fn serve(
             biased;
             _ = &mut stopped => break,
             connection = listener.accept() => {
-                let Ok((stream, peer)) = connection else { break };
+                let Ok((mut stream, peer)) = connection else { break };
                 let Ok(slot) = connections.clone().try_acquire_owned() else { continue };
                 if !peer.ip().is_loopback() {
                     continue;
@@ -518,7 +529,13 @@ async fn serve(
                         .header_read_timeout(DEADLINE)
                         .max_buf_size(16 * 1024)
                         .keep_alive(false);
-                    let _ = timeout(CONNECTION_DEADLINE, http.serve_connection(TokioIo::new(stream), handler)).await;
+                    let reply = http.serve_connection(TokioIo::new(&mut stream), handler);
+                    if let Ok(Ok(())) = timeout(CONNECTION_DEADLINE, reply).await {
+                        // Hyper closed the write half. Unread request bytes can reset the reply on close.
+                        let mut rest = stream.take(MAX_BODY as u64 + 1);
+                        let mut sink = tokio::io::sink();
+                        let _ = timeout(Duration::from_millis(100), tokio::io::copy(&mut rest, &mut sink)).await;
+                    }
                 });
             }
         }

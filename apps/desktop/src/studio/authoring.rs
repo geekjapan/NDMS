@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::HashSet;
+
+use eframe::egui::{self, Ui};
+use ndms_session::{
+    Command, ProjectSession, SessionScenePatch, SessionSlotPatch, SessionTimeSignature, Stamp,
+    TrackId,
+};
+use serde_json::Value;
+
+use crate::song::array;
+use crate::theme::{self, WARNING};
+
+use super::{MAX_SCENES, index, project_tracks, scene_count, track_name};
+
+const MAX_BEATS: f64 = 100_000_000.;
+const LAUNCH_MODES: &[&str] = &["Trigger", "Gate", "Toggle", "Repeat"];
+const FOLLOW_ACTIONS: &[&str] = &[
+    "None", "Stop", "Again", "Previous", "Next", "First", "Last", "Any", "Other", "Jump",
+];
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Settings,
+    Scene(usize),
+    Slot { track: TrackId, scene: usize },
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    draft: Option<Draft>,
+}
+
+struct Draft {
+    stamp: Stamp,
+    title: String,
+    fields: Fields,
+    error: Option<String>,
+    focus: bool,
+}
+
+enum Fields {
+    Settings {
+        quant: String,
+        follow: bool,
+    },
+    Scene {
+        index: usize,
+        name: String,
+        tempo: String,
+        signature: String,
+        follow: String,
+    },
+    Slot {
+        track: TrackId,
+        scene: usize,
+        content: SlotFields,
+    },
+}
+
+enum SlotFields {
+    Empty {
+        can_create_midi: bool,
+        length: String,
+        stop: bool,
+    },
+    Clip(Box<ClipFields>),
+}
+
+struct ClipFields {
+    name: String,
+    length: String,
+    original_length: String,
+    mode: usize,
+    quant: String,
+    looping: bool,
+    follow_a: usize,
+    follow_b: usize,
+    chance_a: String,
+    chance_b: String,
+    follow_after: String,
+    jump_scene: String,
+    bypass_follow: bool,
+    duplicate_scene: String,
+    copy_beat: String,
+}
+
+impl Editor {
+    pub(super) fn open(&mut self, session: &ProjectSession, target: Target) {
+        self.draft = Draft::read(session, target);
+    }
+
+    pub(super) fn show(
+        &mut self,
+        context: &egui::Context,
+        session: &ProjectSession,
+        recording: bool,
+        output: &mut Vec<Command>,
+    ) {
+        let Some(draft) = &mut self.draft else { return };
+        if !egui::Popup::is_any_open(context)
+            && context
+                .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.draft = None;
+            return;
+        }
+        let current = draft.stamp == session.stamp();
+        let mut open = true;
+        let mut cancel = false;
+        let mut change = None;
+        egui::Window::new(&draft.title)
+            .id(egui::Id::new(("session-edit", draft.stamp.generation)))
+            .open(&mut open)
+            .default_width(360.)
+            .vscroll(true)
+            .show(context, |ui| {
+                if !current {
+                    ui.label(
+                        theme::secondary(
+                            "The project changed. Close this editor and reopen the current item.",
+                        )
+                        .color(WARNING),
+                    );
+                } else if recording {
+                    ui.label(
+                        theme::secondary("Stop Session recording before editing.").color(WARNING),
+                    );
+                }
+                ui.add_enabled_ui(current && !recording, |ui| {
+                    change = draft.fields.show(
+                        ui,
+                        current && !recording && std::mem::take(&mut draft.focus),
+                        scene_count(session),
+                    );
+                });
+                if let Some(error) = &draft.error {
+                    ui.label(theme::secondary(error).color(WARNING));
+                }
+                cancel = ui.button("Close editor").clicked();
+            });
+        if let Some(change) = change.filter(|_| !cancel && open && current && !recording) {
+            match change.and_then(|commands| {
+                session
+                    .preview(draft.stamp, &commands)
+                    .map_err(|error| error.to_string())?;
+                Ok(commands)
+            }) {
+                Ok(commands) => {
+                    output.extend(commands);
+                    open = false;
+                }
+                Err(error) => draft.error = Some(error),
+            }
+        }
+        if !open || cancel {
+            self.draft = None;
+        }
+    }
+
+    pub(super) fn discard_on_project_change(&mut self, stamp: Stamp) {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.stamp.generation != stamp.generation)
+        {
+            self.draft = None;
+        }
+    }
+}
+
+impl Draft {
+    fn read(session: &ProjectSession, target: Target) -> Option<Self> {
+        let config = &session.document().manifest()["session"];
+        let (title, fields) = match target {
+            Target::Settings => (
+                "Session settings".into(),
+                Fields::Settings {
+                    quant: number(&config["launchQuant"], 4.),
+                    follow: config["follow"].as_bool().unwrap_or(true),
+                },
+            ),
+            Target::Scene(scene) => {
+                if scene >= scene_count(session) {
+                    return None;
+                }
+                let value = array(&config["scenes"])
+                    .iter()
+                    .find(|row| index(&row["index"]).unwrap_or_default() == scene)
+                    .unwrap_or(&Value::Null);
+                let signature = index(&value["sigNum"])
+                    .zip(index(&value["sigDen"]))
+                    .filter(|&(a, b)| a > 0 && b > 0)
+                    .map_or_else(String::new, |(a, b)| format!("{a}/{b}"));
+                (
+                    format!("Edit scene {}", scene + 1),
+                    Fields::Scene {
+                        index: scene,
+                        name: text(&value["name"]),
+                        tempo: custom_number(&value["tempo"]),
+                        signature,
+                        follow: if value["follow"].as_bool() == Some(true) {
+                            number(&value["followBeats"], 32.)
+                        } else {
+                            String::new()
+                        },
+                    },
+                )
+            }
+            Target::Slot { track, scene } => {
+                if scene >= scene_count(session) {
+                    return None;
+                }
+                let track_index = session.track_index(track)?;
+                let row = &project_tracks(session)[track_index];
+                let track_kind = row["type"].as_u64().unwrap_or(0);
+                if !matches!(track_kind, 0 | 1) {
+                    return None;
+                }
+                let slots = array(&row["sessionSlots"]);
+                let occupied = |slot: &&Value| index(&slot["scene"]).unwrap_or_default() == scene;
+                let content = if let Some(slot) = slots.iter().find(occupied) {
+                    let occupied = slots
+                        .iter()
+                        .map(|slot| index(&slot["scene"]).unwrap_or_default())
+                        .collect::<HashSet<_>>();
+                    let next = (scene + 1..scene_count(session))
+                        .chain(0..scene)
+                        .find(|candidate| !occupied.contains(candidate));
+                    SlotFields::Clip(Box::new(ClipFields::read(slot, next)))
+                } else {
+                    SlotFields::Empty {
+                        can_create_midi: track_kind == 1,
+                        length: "4".into(),
+                        stop: !array(&row["sessionNoStop"])
+                            .iter()
+                            .any(|value| index(value) == Some(scene)),
+                    }
+                };
+                (
+                    format!("{} · Scene {}", track_name(row, track_index), scene + 1),
+                    Fields::Slot {
+                        track,
+                        scene,
+                        content,
+                    },
+                )
+            }
+        };
+        Some(Self {
+            stamp: session.stamp(),
+            title,
+            fields,
+            error: None,
+            focus: true,
+        })
+    }
+}
+
+type Changes = Option<Result<Vec<Command>, String>>;
+
+impl Fields {
+    fn show(&mut self, ui: &mut Ui, focus: bool, count: usize) -> Changes {
+        match self {
+            Self::Settings { quant, follow } => {
+                field(
+                    ui,
+                    "Launch quantization (beats)",
+                    quant,
+                    "0 = immediate",
+                    focus,
+                );
+                ui.checkbox(follow, "Enable follow actions");
+                ui.button("Save Session settings").clicked().then(|| {
+                    Ok(vec![
+                        Command::SetSessionLaunchQuant {
+                            beats: beats(quant, "Launch quantization", 0.)?,
+                        },
+                        Command::SetSessionFollowEnabled { enabled: *follow },
+                    ])
+                })
+            }
+            Self::Scene {
+                index,
+                name,
+                tempo,
+                signature,
+                follow,
+            } => {
+                let scene = *index;
+                field(ui, "Scene name", name, "Automatic", focus);
+                field(ui, "Scene tempo (BPM)", tempo, "Blank = inherited", false);
+                field(ui, "Time signature", signature, "e.g. 7/8", false);
+                field(ui, "Follow next (beats)", follow, "Blank = off", false);
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Save scene").clicked() {
+                        return Some((|| {
+                            Ok(vec![Command::SetSessionScene {
+                                scene,
+                                settings: SessionScenePatch {
+                                    name: Some(name.clone()),
+                                    tempo: Some(optional_number(
+                                        tempo,
+                                        "Scene tempo",
+                                        20.,
+                                        999.,
+                                        0.,
+                                    )?),
+                                    signature: Some(meter(signature)?),
+                                    follow_next_after_beats: Some(optional_number(
+                                        follow,
+                                        "Follow next",
+                                        0.,
+                                        MAX_BEATS,
+                                        0.,
+                                    )?),
+                                    ..SessionScenePatch::default()
+                                },
+                            }])
+                        })());
+                    }
+                    ui.add_enabled(count < MAX_SCENES, egui::Button::new("Duplicate scene"))
+                        .on_hover_text("Duplicate the saved scene and its slots.")
+                        .clicked()
+                        .then(|| Ok(vec![Command::DuplicateSessionScene { scene }]))
+                })
+                .inner
+            }
+            Self::Slot {
+                track,
+                scene,
+                content,
+            } => match content {
+                SlotFields::Empty {
+                    can_create_midi,
+                    length,
+                    stop,
+                } => {
+                    let (track, scene) = (*track, *scene);
+                    let stop_action = ui.checkbox(stop, "Show stop button").changed().then(|| {
+                        Ok(vec![Command::SetSessionSlotStopButton {
+                            track,
+                            scene,
+                            enabled: *stop,
+                        }])
+                    });
+                    if *can_create_midi {
+                        field(ui, "New clip length (beats)", length, "4", focus);
+                        if ui.button("New MIDI clip").clicked() {
+                            return Some(beats(length, "Clip length", 0.25).map(|length_beats| {
+                                vec![Command::CreateSessionMidiClip {
+                                    track,
+                                    scene,
+                                    length_beats,
+                                }]
+                            }));
+                        }
+                    } else {
+                        ui.label(theme::secondary(
+                            "Record Session audio or copy an Arrangement clip here.",
+                        ));
+                    }
+                    stop_action
+                }
+                SlotFields::Clip(clip) => clip.show(ui, *track, *scene, count, focus),
+            },
+        }
+    }
+}
+
+impl ClipFields {
+    fn read(value: &Value, next: Option<usize>) -> Self {
+        let length = number(&value["lengthBeats"], 4.);
+        Self {
+            original_length: length.clone(),
+            length,
+            name: text(&value["name"]),
+            mode: choice(&value["launchMode"], LAUNCH_MODES),
+            quant: value["quant"]
+                .as_f64()
+                .filter(|v| *v >= 0.)
+                .map_or_else(String::new, |v| v.to_string()),
+            looping: value["loop"].as_bool().unwrap_or(true),
+            follow_a: choice(&value["followA"], FOLLOW_ACTIONS),
+            follow_b: choice(&value["followB"], FOLLOW_ACTIONS),
+            chance_a: number(&value["chanceA"], 100.),
+            chance_b: number(&value["chanceB"], 0.),
+            follow_after: custom_number(&value["followBeats"]),
+            jump_scene: (index(&value["jumpScene"])
+                .unwrap_or_default()
+                .saturating_add(1))
+            .to_string(),
+            bypass_follow: value["followBypass"].as_bool().unwrap_or(false),
+            duplicate_scene: next.map_or_else(String::new, |scene| (scene + 1).to_string()),
+            copy_beat: "1".into(),
+        }
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        track: TrackId,
+        scene: usize,
+        count: usize,
+        focus: bool,
+    ) -> Changes {
+        field(ui, "Slot name", &mut self.name, "Automatic", focus);
+        field(ui, "Clip length (beats)", &mut self.length, "4", false);
+        select(ui, "Launch mode", &mut self.mode, LAUNCH_MODES);
+        field(
+            ui,
+            "Launch quantization (beats)",
+            &mut self.quant,
+            "Blank = use Session",
+            false,
+        );
+        ui.checkbox(&mut self.looping, "Loop clip");
+        ui.collapsing("Follow actions", |ui| {
+            select(ui, "Follow A", &mut self.follow_a, FOLLOW_ACTIONS);
+            select(ui, "Follow B", &mut self.follow_b, FOLLOW_ACTIONS);
+            field(ui, "Chance A", &mut self.chance_a, "0–100", false);
+            field(ui, "Chance B", &mut self.chance_b, "0–100", false);
+            field(
+                ui,
+                "Follow after (beats)",
+                &mut self.follow_after,
+                "Blank = use clip length",
+                false,
+            );
+            if self.follow_a == 9 || self.follow_b == 9 {
+                field(ui, "Jump to scene", &mut self.jump_scene, "1", false);
+            }
+            ui.checkbox(&mut self.bypass_follow, "Bypass follow actions");
+        });
+        if ui.button("Save slot").clicked() {
+            return Some(self.commands(track, scene, count));
+        }
+        ui.separator();
+        field(
+            ui,
+            "Duplicate to scene",
+            &mut self.duplicate_scene,
+            "Scene number",
+            false,
+        );
+        if ui
+            .button("Duplicate slot")
+            .on_hover_text("Duplicate the saved clip in this slot.")
+            .clicked()
+        {
+            return Some(
+                scene_number(&self.duplicate_scene, count).and_then(|target| {
+                    if target == scene {
+                        return Err("Choose a different scene to duplicate to.".into());
+                    }
+                    Ok(vec![Command::CopySessionSlot {
+                        source_track: track,
+                        source_scene: scene,
+                        track,
+                        scene: target,
+                        move_slot: false,
+                    }])
+                }),
+            );
+        }
+        field(
+            ui,
+            "Arrangement beat",
+            &mut self.copy_beat,
+            "Starts at beat 1",
+            false,
+        );
+        ui.button("Copy to Arrangement")
+            .on_hover_text("Copy the saved clip in this slot.")
+            .clicked()
+            .then(|| {
+                let beat = bounded(&self.copy_beat, "Arrangement beat", 1., MAX_BEATS + 1.)?;
+                Ok(vec![Command::SessionSlotToArrangement {
+                    track,
+                    scene,
+                    start_beat: beat - 1.,
+                }])
+            })
+    }
+
+    fn commands(&self, track: TrackId, scene: usize, count: usize) -> Result<Vec<Command>, String> {
+        let mut commands = vec![Command::SetSessionSlot {
+            track,
+            scene,
+            settings: SessionSlotPatch {
+                name: Some(self.name.clone()),
+                launch_mode: Some(self.mode as u8),
+                quant_beats: Some(optional_number(
+                    &self.quant,
+                    "Launch quantization",
+                    0.,
+                    MAX_BEATS,
+                    -1.,
+                )?),
+                loop_enabled: Some(self.looping),
+                follow_a: Some(self.follow_a as u8),
+                follow_b: Some(self.follow_b as u8),
+                chance_a: Some(chance(&self.chance_a)?),
+                chance_b: Some(chance(&self.chance_b)?),
+                follow_beats: Some(optional_number(
+                    &self.follow_after,
+                    "Follow after",
+                    0.,
+                    MAX_BEATS,
+                    0.,
+                )?),
+                jump_scene: if self.follow_a == 9 || self.follow_b == 9 {
+                    Some(scene_number(&self.jump_scene, count)?)
+                } else {
+                    None
+                },
+                follow_bypass: Some(self.bypass_follow),
+                ..SessionSlotPatch::default()
+            },
+        }];
+        if self.length != self.original_length {
+            commands.push(Command::SetSessionSlotLength {
+                track,
+                scene,
+                length_beats: beats(&self.length, "Clip length", 0.25)?,
+            });
+        }
+        Ok(commands)
+    }
+}
+
+fn field(ui: &mut Ui, name: &str, value: &mut String, hint: &str, focus: bool) {
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label(name);
+        let response = ui
+            .add(
+                egui::TextEdit::singleline(value)
+                    .desired_width(145.)
+                    .hint_text(hint),
+            )
+            .labelled_by(label.id);
+        if focus {
+            response.request_focus();
+        }
+    });
+}
+
+fn select(ui: &mut Ui, label: &'static str, current: &mut usize, names: &[&str]) {
+    ui.horizontal_wrapped(|ui| {
+        let label_response = ui.label(label);
+        egui::ComboBox::from_id_salt(label)
+            .selected_text(names[*current])
+            .show_ui(ui, |ui| {
+                for (value, name) in names.iter().enumerate() {
+                    ui.selectable_value(current, value, *name);
+                }
+            })
+            .response
+            .labelled_by(label_response.id);
+    });
+}
+
+fn choice(value: &Value, names: &[&str]) -> usize {
+    index(value)
+        .filter(|value| *value < names.len())
+        .unwrap_or_default()
+}
+
+fn number(value: &Value, fallback: f64) -> String {
+    value.as_f64().unwrap_or(fallback).to_string()
+}
+
+fn custom_number(value: &Value) -> String {
+    value
+        .as_f64()
+        .filter(|v| *v > 0.)
+        .map_or_else(String::new, |v| v.to_string())
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
+fn bounded(value: &str, label: &str, min: f64, max: f64) -> Result<f64, String> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| (min..=max).contains(value))
+        .ok_or_else(|| format!("{label} must be between {min} and {max}."))
+}
+
+fn optional_number(
+    value: &str,
+    label: &str,
+    min: f64,
+    max: f64,
+    empty: f64,
+) -> Result<f64, String> {
+    if value.trim().is_empty() {
+        Ok(empty)
+    } else {
+        bounded(value, label, min, max)
+    }
+}
+
+fn beats(value: &str, label: &str, min: f64) -> Result<f64, String> {
+    bounded(value, label, min, MAX_BEATS)
+}
+
+fn scene_number(value: &str, count: usize) -> Result<usize, String> {
+    value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|value| (1..=count).contains(value))
+        .map(|value| value - 1)
+        .ok_or_else(|| format!("Choose a scene from 1 to {count}."))
+}
+
+fn chance(value: &str) -> Result<u8, String> {
+    value
+        .trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|value| *value <= 100)
+        .ok_or_else(|| "Follow chance must be a whole number from 0 to 100.".into())
+}
+
+fn meter(value: &str) -> Result<SessionTimeSignature, String> {
+    if value.trim().is_empty() {
+        return Ok(SessionTimeSignature::Inherit);
+    }
+    let meter_part = |part: &str| {
+        part.trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=32).contains(n))
+    };
+    value
+        .split_once('/')
+        .and_then(|(a, b)| {
+            Some(SessionTimeSignature::Custom {
+                numerator: meter_part(a)?,
+                denominator: meter_part(b)?,
+            })
+        })
+        .ok_or_else(|| {
+            "Use a time signature such as 7/8, with both numbers between 1 and 32.".into()
+        })
+}

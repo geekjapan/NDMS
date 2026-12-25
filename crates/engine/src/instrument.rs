@@ -2,7 +2,8 @@
 
 use ndms_clip::Clip;
 use ndms_midi::{
-    MidiEvent, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource, SessionMeter,
+    MidiEvent, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource, SessionClock,
+    SessionMeter,
 };
 use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_transport::TempoMap;
@@ -23,6 +24,7 @@ enum Schedule {
     Session,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ClockPoint {
     pub offset: usize,
     pub beat: f64,
@@ -34,9 +36,75 @@ pub(crate) struct PlayedInstrument {
     pub instrument: TrackInstrument,
     pub chain: TrackMidi,
     pub dynamic_clock: bool,
+    rack_parts: Vec<RackPartTap>,
+    part_frames: usize,
+}
+
+struct RackPartTap {
+    part: usize,
+    frames: Vec<Frame>,
 }
 
 impl PlayedInstrument {
+    pub(crate) fn new(instrument: TrackInstrument, chain: TrackMidi, dynamic_clock: bool) -> Self {
+        Self {
+            instrument,
+            chain,
+            dynamic_clock,
+            rack_parts: Vec::new(),
+            part_frames: 0,
+        }
+    }
+
+    pub(crate) fn enable_part_tap(&mut self, part: usize) -> Result<(), RenderError> {
+        self.instrument.enable_part_tap(part)?;
+        if self.instrument.rack(None).is_some()
+            && !self.rack_parts.iter().any(|tap| tap.part == part)
+        {
+            let mut frames = allocated(MIX_FRAMES)?;
+            frames.resize(MIX_FRAMES, [0.0; 2]);
+            self.rack_parts.push(RackPartTap { part, frames });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn part_output(&self, part: usize) -> Option<&[Frame]> {
+        if let Some(tap) = self.rack_parts.iter().find(|tap| tap.part == part) {
+            return Some(&tap.frames[..self.part_frames]);
+        }
+        self.instrument.part_output(part)
+    }
+
+    fn begin_part_block(&mut self) {
+        self.part_frames = 0;
+        self.instrument.begin_part_block();
+    }
+
+    fn process_range(
+        &mut self,
+        (frames, key): (&mut [Frame], Option<&[Frame]>),
+        events: &[MidiEvent],
+        rate: u32,
+        start: u64,
+        beat: f64,
+        bpm: f64,
+    ) {
+        self.instrument
+            .process((frames, key), events, rate, start, beat, bpm);
+        if self.rack_parts.is_empty() {
+            return;
+        }
+        let end = (self.part_frames + frames.len()).min(MIX_FRAMES);
+        for tap in &mut self.rack_parts {
+            let destination = &mut tap.frames[self.part_frames..end];
+            let source = self.instrument.part_output(tap.part).unwrap_or_default();
+            let count = destination.len().min(source.len());
+            destination[..count].copy_from_slice(&source[..count]);
+            destination[count..].fill([0.0; 2]);
+        }
+        self.part_frames = end;
+    }
+
     pub fn custom_faulted(&self) -> bool {
         self.instrument.custom_faulted() || self.chain.custom_faulted()
     }
@@ -51,7 +119,7 @@ impl PlayedInstrument {
         tempo: &TempoMap,
         rate: u32,
         start: u64,
-        frames: &mut [Frame],
+        (frames, key): (&mut [Frame], Option<&[Frame]>),
         events: &mut [MidiEvent],
     ) {
         let clock = |frame| {
@@ -60,8 +128,7 @@ impl PlayedInstrument {
         };
         if !self.dynamic_clock {
             let (beat, bpm) = clock(start);
-            self.instrument
-                .process(frames, events, rate, start, beat, bpm);
+            self.process_range((frames, key), events, rate, start, beat, bpm);
             return;
         }
         let mut cursor = 0;
@@ -73,8 +140,11 @@ impl PlayedInstrument {
             }
             let start = start.saturating_add(offset as u64);
             let (beat, bpm) = clock(start);
-            self.instrument.process(
-                std::slice::from_mut(frame),
+            self.process_range(
+                (
+                    std::slice::from_mut(frame),
+                    key.map(|input| input.get(offset..offset + 1).unwrap_or_default()),
+                ),
                 &events[first..cursor],
                 rate,
                 start,
@@ -97,6 +167,8 @@ pub(crate) struct MidiRender {
     dispatched_stops: bool,
     ordered: Vec<(usize, MidiEvent)>,
     clocks: Vec<ClockPoint>,
+    captured_clocks: Vec<(u64, ClockPoint)>,
+    capture_end: u64,
     transitions: Vec<SessionTransition>,
     audio: Vec<(SessionAudioSegment, f32)>,
     input: Vec<MidiEvent>,
@@ -137,6 +209,8 @@ impl MidiRender {
             dispatched_stops: false,
             ordered: allocated(PLAYER_EVENTS)?,
             clocks: allocated(MIX_FRAMES)?,
+            captured_clocks: Vec::new(),
+            capture_end: 0,
             transitions: allocated(PLAYER_EVENTS)?,
             audio: allocated(if audio { PLAYER_EVENTS } else { 0 })?,
             input: allocated(input)?,
@@ -160,6 +234,42 @@ impl MidiRender {
         }
     }
 
+    pub fn observe_clock(&mut self, start: u64, frames: usize) -> Result<(), RenderError> {
+        self.captured_clocks.clear();
+        self.captured_clocks
+            .try_reserve_exact(frames)
+            .map_err(RenderError::MidiAllocation)?;
+        self.capture_end = start.saturating_add(frames as u64);
+        Ok(())
+    }
+
+    pub fn observed_clock_at(
+        &self,
+        frame: u64,
+        rate: u32,
+        tempo: &TempoMap,
+    ) -> Option<SessionClock> {
+        if frame >= self.capture_end {
+            return None;
+        }
+        let index = self
+            .captured_clocks
+            .partition_point(|&(at, _)| at <= frame)
+            .checked_sub(1)?;
+        let (at, clock) = self.captured_clocks[index];
+        let beat = if tempo.has_tempo_lane() {
+            tempo.frame_to_beat(frame, rate)
+        } else {
+            clock.beat + (frame - at) as f64 * clock.bpm / (60.0 * f64::from(rate))
+        };
+        Some(SessionClock {
+            frame_offset: (frame - at) as u32,
+            beat,
+            bpm: clock.bpm,
+            meter: clock.meter,
+        })
+    }
+
     pub fn uses_player(&self) -> bool {
         self.mode != Schedule::Indexed
     }
@@ -174,6 +284,18 @@ impl MidiRender {
             self.player.seek(frame);
             self.mode = Schedule::Chase;
         }
+    }
+
+    pub fn wrap_arrangement(&mut self, landing: u64, previous_end: u64) {
+        let indexed = self.mode == Schedule::Indexed;
+        if !self.timeline.has_articulation_switches() && !self.player.has_articulation_holds() {
+            self.seek(landing);
+            return;
+        }
+        self.live.reset();
+        self.player
+            .wrap_arrangement(landing, indexed.then_some(previous_end));
+        self.mode = Schedule::Chase;
     }
 
     pub fn queue_scene(
@@ -313,6 +435,8 @@ impl MidiRender {
             player,
             ordered,
             clocks,
+            captured_clocks,
+            capture_end,
             dispatched_stops,
             transitions,
             audio,
@@ -360,6 +484,17 @@ impl MidiRender {
         audio.sort_unstable_by_key(|(segment, _)| (segment.track, segment.frame_offset));
         let valid = result.is_ok() && !overflow && !transition_overflow && !audio_overflow;
         if valid {
+            if start < *capture_end {
+                let count = (*capture_end - start).min(u64::from(frames)) as usize;
+                let available = captured_clocks.capacity() - captured_clocks.len();
+                captured_clocks.extend(
+                    clocks
+                        .iter()
+                        .take_while(|point| point.offset < count)
+                        .take(available)
+                        .map(|point| (start.saturating_add(point.offset as u64), *point)),
+                );
+            }
             transitions.iter().copied().for_each(&mut emit);
         } else {
             player.return_to_arrangement();
@@ -417,7 +552,7 @@ impl MidiRender {
     }
 
     pub fn finish_block(&mut self) {
-        if self.mode == Schedule::Chase {
+        if self.mode == Schedule::Chase && !self.player.has_articulation_holds() {
             self.mode = Schedule::Indexed;
         }
     }
@@ -429,8 +564,9 @@ impl MidiRender {
         rate: u32,
         track: usize,
         start: u64,
-        frames: &mut [Frame],
+        (frames, key): (&mut [Frame], Option<&[Frame]>),
     ) -> Option<&[MidiEvent]> {
+        instrument.begin_part_block();
         let mut overflow = false;
         self.input.clear();
         if self.live.preview {
@@ -471,9 +607,9 @@ impl MidiRender {
         };
         if !overflow {
             if !self.live.preview && self.mode == Schedule::Session && !instrument.dynamic_clock {
-                render_session(instrument, &self.clocks, rate, start, frames, events);
+                render_session(instrument, &self.clocks, rate, start, (frames, key), events);
             } else {
-                instrument.render(tempo, rate, start, frames, events);
+                instrument.render(tempo, rate, start, (frames, key), events);
             }
             if !instrument.custom_faulted() {
                 self.live
@@ -506,7 +642,7 @@ fn render_session(
     clocks: &[ClockPoint],
     rate: u32,
     start: u64,
-    frames: &mut [Frame],
+    (frames, key): (&mut [Frame], Option<&[Frame]>),
     mut events: &mut [MidiEvent],
 ) {
     for (index, clock) in clocks.iter().enumerate() {
@@ -518,8 +654,11 @@ fn render_session(
         for event in current.iter_mut() {
             event.frame_offset -= clock.offset as u32;
         }
-        instrument.instrument.process(
-            &mut frames[clock.offset..end],
+        instrument.process_range(
+            (
+                &mut frames[clock.offset..end],
+                key.map(|input| input.get(clock.offset..end).unwrap_or_default()),
+            ),
             current,
             rate,
             start.saturating_add(clock.offset as u64),

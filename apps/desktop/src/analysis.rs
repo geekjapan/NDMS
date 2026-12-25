@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod jobs;
+mod sharing;
 
 use std::{
     future::Future,
@@ -12,9 +13,15 @@ use std::{
 };
 
 use eframe::egui::{self, Context, Ui};
-use ndms_analysis::{AssetStatus, Cancellation, Job, Model, Progress, Stage, runtime_pin};
+use ndms_analysis::{
+    AnalysisError, AssetStatus, Cancellation, Job, Model, Progress, Stage, runtime_pin,
+};
 
-use jobs::{AUDIO_EXTENSIONS, Assets, MAX_CANDIDATES, MAX_SECONDS, Operation, Output, file_label};
+use jobs::{
+    AUDIO_EXTENSIONS, Assets, MAX_CANDIDATES, MAX_SECONDS, Operation, Output, SampleProfile,
+    file_label,
+};
+use sharing::Sharing;
 
 #[derive(Default)]
 pub(crate) struct AnalysisPanel {
@@ -27,6 +34,8 @@ pub(crate) struct AnalysisPanel {
     dialog: Option<Dialog>,
     worker: Option<Worker>,
     error: Option<String>,
+    latest_samples: Option<Arc<[SampleProfile]>>,
+    sharing: Sharing,
 }
 
 type Dialog = Pin<Box<dyn Future<Output = Option<Selection>>>>;
@@ -58,6 +67,7 @@ impl Task {
 enum Completed {
     Assets(Assets),
     Analysis(Output),
+    InvalidModelAssets(AnalysisError),
     Saved(PathBuf),
 }
 
@@ -142,7 +152,7 @@ impl AnalysisPanel {
                     if let Some(folder) = self.assets.as_ref().map(|assets| &assets.folder) {
                         ui.label(file_label(folder));
                         if ui.button("Clear models").clicked() {
-                            self.assets = None;
+                            self.invalidate_model_sharing();
                             self.error = None;
                         }
                     }
@@ -214,10 +224,17 @@ impl AnalysisPanel {
             let folder = self.assets.as_ref().map(|assets| assets.folder.clone());
             let candidates = self.candidates.clone();
             let operation = self.operation;
+            if operation == Operation::Similarity {
+                self.invalidate_sample_sharing();
+            }
             self.start(ctx, Task::Analyze, move |job| {
-                jobs::run(operation, &source, &candidates, folder.as_deref(), job)
-                    .map(Completed::Analysis)
-                    .map_err(|error| error.to_string())
+                match jobs::run(operation, &source, &candidates, folder.as_deref(), job) {
+                    Ok(result) => Ok(Completed::Analysis(result)),
+                    Err(error @ AnalysisError::Asset(_)) => {
+                        Ok(Completed::InvalidModelAssets(error))
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
             });
         }
     }
@@ -301,7 +318,7 @@ impl AnalysisPanel {
                 ui.label("Four stereo stems are ready to save as tracks.");
                 "Separated Stems.nota"
             }
-            Output::Matches { rows, skipped } => {
+            Output::Matches { rows, skipped, .. } => {
                 ui.label("Matches, closest first");
                 egui::ScrollArea::vertical()
                     .max_height(220.0)
@@ -362,6 +379,7 @@ impl AnalysisPanel {
         self.dialog = None;
         match selection {
             Some(Selection::Assets(folder)) => {
+                self.invalidate_model_sharing();
                 self.start(ctx, Task::Verify, move |job| {
                     jobs::checked_assets(folder, job)
                         .map(Completed::Assets)
@@ -369,6 +387,7 @@ impl AnalysisPanel {
                 });
             }
             Some(Selection::Source(source)) => {
+                self.invalidate_sample_sharing();
                 self.source = Some(source);
                 self.output = None;
                 self.saved = None;
@@ -378,6 +397,7 @@ impl AnalysisPanel {
                 if candidates.len() > MAX_CANDIDATES {
                     self.error = Some(format!("Choose at most {MAX_CANDIDATES} candidate files."));
                 } else {
+                    self.invalidate_sample_sharing();
                     self.candidates = candidates;
                     self.output = None;
                     self.saved = None;
@@ -458,8 +478,15 @@ impl AnalysisPanel {
         match result {
             Ok(Completed::Assets(assets)) => self.assets = Some(assets),
             Ok(Completed::Analysis(output)) => {
+                if let Output::Matches { profiles, .. } = &output {
+                    self.latest_samples = Some(profiles.clone());
+                }
                 self.output = Some(Arc::new(output));
                 self.saved = None;
+            }
+            Ok(Completed::InvalidModelAssets(error)) => {
+                self.invalidate_model_sharing();
+                self.error = Some(error.to_string());
             }
             Ok(Completed::Saved(path)) => self.saved = Some(path),
             Err(error) => self.error = Some(error),

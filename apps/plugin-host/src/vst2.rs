@@ -332,6 +332,7 @@ impl Vst2Unit {
             offline: false,
             position: 0,
             info: PluginInfo {
+                instrument: false,
                 descriptor,
                 sample_rate,
                 latency_frames,

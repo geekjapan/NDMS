@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_midi::MidiError;
-pub use ndms_midi::SessionMeter;
+pub use ndms_midi::{SceneClockChange, SessionClock, SessionMeter};
 use thiserror::Error;
 
 use crate::{Renderer, TrackSource};
@@ -278,6 +278,32 @@ impl Renderer {
     /// The latest applied scene signature, if any. An authored meter lane leads DSP.
     pub fn session_meter(&self) -> Option<SessionMeter> {
         self.midi.as_ref()?.player.scene_meter()
+    }
+
+    /// Read the last applied scene clock change once, including automatic follows.
+    pub fn take_scene_clock_change(&mut self) -> Option<SceneClockChange> {
+        self.midi.as_mut()?.player.take_scene_clock_change()
+    }
+
+    pub fn has_session_clock(&self) -> bool {
+        self.midi
+            .as_ref()
+            .is_some_and(|midi| midi.uses_player() || midi.player.scene_meter().is_some())
+    }
+
+    /// Reserve readback for the next span on the control thread. Rendering appends
+    /// within the preallocated frame budget, even when it splits the span.
+    pub fn observe_session_clock(&mut self, frames: usize) -> Result<(), crate::RenderError> {
+        if let Some(midi) = &mut self.midi {
+            midi.observe_clock(self.position, frames)?;
+        }
+        Ok(())
+    }
+
+    pub fn observed_session_clock(&self, frame: u64) -> Option<SessionClock> {
+        self.midi
+            .as_ref()?
+            .observed_clock_at(frame, self.sample_rate, &self.tempo)
     }
 
     pub fn session_bpm(&self) -> f64 {

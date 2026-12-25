@@ -37,11 +37,13 @@ pub(crate) struct Strip {
     pub sends: [f32; SENDS],
     pub send_pre: [bool; SENDS],
     pub effects: Vec<Insert>,
+    pub instrument_key: Option<KeySpec>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeySpec {
     pub source: usize,
+    pub part: Option<usize>,
     pub pre: bool,
     pub gain_db: f32,
     pub mix: f32,
@@ -153,14 +155,35 @@ impl Strip {
             sends: std::array::from_fn(|i| send_gains.get(i).copied().unwrap_or(0.0)),
             send_pre: std::array::from_fn(|i| pre.get(i).copied().unwrap_or(false)),
             effects: Vec::new(),
+            instrument_key: None,
         };
         if !list(node, "cvLinks")?.is_empty() {
             return unsupported(format!("{id:?} CV links"));
         }
-        if !list(node, "nestedSidechains")?.is_empty()
-            || setting(&node["instrument"], "sidechainSource", -1)? != -1
+        if !list(node, "nestedSidechains")?.is_empty() {
+            return unsupported(format!("{id:?} nested sidechain"));
+        }
+        let instrument = &node["instrument"];
+        if kind == Kind::Instrument
+            && instrument["kind"].as_i64() == Some(11)
+            && !setting(instrument, "bypassed", false)?
+            && let Some(source) = track_index(
+                setting(instrument, "sidechainSource", -1)?,
+                track_count,
+                "sidechainSource",
+            )?
         {
-            return unsupported(format!("{id:?} nested or instrument sidechain"));
+            let part = setting::<i64>(instrument, "sidechainPart", -1)?;
+            if part < -1 {
+                return invalid("sidechainPart");
+            }
+            strip.instrument_key = Some(KeySpec {
+                source,
+                part: usize::try_from(part).ok(),
+                pre: false,
+                gain_db: 0.0,
+                mix: 1.0,
+            });
         }
 
         let devices = list(node, "devices")?;
@@ -276,6 +299,7 @@ fn read_key(device: &Value, tracks: usize) -> Result<Option<KeySpec>, MixerError
     }
     Ok(Some(KeySpec {
         source,
+        part: None,
         pre: setting(device, "sidechainTapPre", false)?,
         gain_db: number(device, "sidechainGain", 0.0)?,
         mix,

@@ -157,6 +157,7 @@ impl<'a> AudioLoader<'a> {
         reference: &str,
         location: &str,
         arrangement: bool,
+        prepared: Option<&ndms_project::PreparedAudio>,
     ) -> Result<AudioStorage, RenderError> {
         let decode = |source| RenderError::SampleDecode {
             reference: reference.into(),
@@ -168,9 +169,11 @@ impl<'a> AudioLoader<'a> {
                 .overrides
                 .and_then(|overrides| overrides.get(&path).copied())
                 .unwrap_or(self.config.default);
-            let storage = if policy == StreamingPolicy::Memory {
+            let storage = if let Some(prepared) = prepared {
+                self.cached_memory(Arc::clone(prepared.audio()), prepared.channels())
+            } else if policy == StreamingPolicy::Memory {
                 let (audio, channels) = Audio::read_with_channels(&path).map_err(decode)?;
-                self.cached_memory(audio, channels)
+                self.cached_memory(Arc::new(audio), channels)
             } else {
                 let file = File::open(&path).map_err(|error| decode(error.into()))?;
                 let metadata = file.try_clone().map_err(|error| decode(error.into()))?;
@@ -195,7 +198,7 @@ impl<'a> AudioLoader<'a> {
                     let (audio, channels) =
                         Audio::read_wav_file_with_decoded_limit(&file, threshold)
                             .map_err(decode)?;
-                    self.cached_memory(audio, channels)
+                    self.cached_memory(Arc::new(audio), channels)
                 }
             };
             self.files.insert(path.clone(), storage);
@@ -225,11 +228,11 @@ impl<'a> AudioLoader<'a> {
         }
     }
 
-    fn cached_memory(&mut self, audio: Audio, channels: u16) -> FileStorage {
+    fn cached_memory(&mut self, audio: Arc<Audio>, channels: u16) -> FileStorage {
         self.resident_bytes = self
             .resident_bytes
             .saturating_add(audio.frames.len() as u64 * 8);
-        FileStorage::Memory(Arc::new(audio), channels)
+        FileStorage::Memory(audio, channels)
     }
 
     pub(crate) fn start(self) -> Result<(Option<Streams>, StreamingObserver), RenderError> {

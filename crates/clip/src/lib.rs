@@ -25,6 +25,7 @@ use warp::WarpPlayback;
 
 pub use pages::{ClipPages, PAGE_FRAMES, PageObserver, PageRequest, PageStats, PageWindow};
 pub use tempo::ClipTempo;
+pub use warp::{WarpActivation, WarpCache, WarpPcm, WarpRequest, WarpWork};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClipError {
@@ -65,7 +66,7 @@ impl ClipAudio {
         }
     }
 
-    fn memory(&self) -> &Audio {
+    fn memory(&self) -> &Arc<Audio> {
         match self {
             Self::Memory(audio) => audio,
             Self::Pages(_) => unreachable!("transformed clips need decoded PCM"),
@@ -146,6 +147,7 @@ impl Clip {
             sample_rate,
             tempo,
             active,
+            None,
         )
     }
 
@@ -172,6 +174,28 @@ impl Clip {
             sample_rate,
             tempo,
             active,
+            None,
+        )
+    }
+
+    /// Use an externally staged warp cache while preserving normal clip geometry.
+    pub fn prepare_with_warp(
+        clip: &Value,
+        audio: Arc<Audio>,
+        channels: u16,
+        sample_rate: u32,
+        tempo: &ClipTempo,
+        active: bool,
+        deferred: &mut dyn FnMut(WarpRequest) -> Result<Option<WarpCache>, ClipError>,
+    ) -> Result<Self, ClipError> {
+        Self::prepare_inner(
+            clip,
+            ClipAudio::Memory(audio),
+            channels,
+            sample_rate,
+            tempo,
+            active,
+            Some(deferred),
         )
     }
 
@@ -182,6 +206,7 @@ impl Clip {
         sample_rate: u32,
         tempo: &ClipTempo,
         active: bool,
+        deferred: Option<&mut dyn FnMut(WarpRequest) -> Result<Option<WarpCache>, ClipError>>,
     ) -> Result<Self, ClipError> {
         if !clip.is_object() || sample_rate == 0 || audio.sample_rate() == 0 {
             return Err(invalid("expected a clip object and positive sample rates"));
@@ -252,6 +277,7 @@ impl Clip {
                 source_offset..source_offset + source_length as f64,
                 (audio.memory(), channels),
                 reversed,
+                deferred,
             )?;
             if looped {
                 let (looped, range) = LoopPlayback::prepare(
@@ -457,9 +483,10 @@ impl Clip {
                 );
             }
             Playback::Warp(warp) => {
+                let cache = warp.ready_cache();
                 for (i, output) in output.iter_mut().enumerate() {
                     let frame = start + i as u64;
-                    let sample = warp.sample(self.audio.memory(), frame);
+                    let sample = warp.sample(self.audio.memory(), frame, cache);
                     let shaped = self.apply_shape(sample, frame);
                     output[0] += shaped[0] * self.gain;
                     output[1] += shaped[1] * self.gain;

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::time::{Duration, Instant};
+
+use super::*;
+
+fn wait_validation(assets: &mut Assets) -> &Result<u64, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while assets.validation.is_none() {
+        assert!(Instant::now() < deadline, "asset validation did not finish");
+        assets.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assets.validation.as_ref().unwrap()
+}
+
+#[test]
+fn waveform_uses_real_sample_extrema_and_preserves_offsets() {
+    let wave = Waveform::from_audio(Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.0, 0.0], [0.25, -0.5], [0.75, 0.25], [0.0, 0.0]],
+    });
+    assert_eq!(wave.peaks(1, 2), [-0.5, 0.25]);
+    assert_eq!(wave.peaks(1, 3), [-0.5, 0.75]);
+    assert_eq!(wave.peaks(4, 8), [0.0, 0.0]);
+}
+
+#[test]
+fn disk_overview_matches_eager_bins_of_large_sparse_wav() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("large.wav");
+    Audio {
+        sample_rate: EXPORT_RATE,
+        frames: vec![[0.0; 2]],
+    }
+    .write_wav(&path)
+    .unwrap();
+
+    const HEADER: u64 = 44;
+    const DATA_BYTES: u32 = 24 * 1024 * 1024 + 24;
+    let frames = DATA_BYTES as usize / 8;
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(HEADER + u64::from(DATA_BYTES)).unwrap();
+    file.seek(SeekFrom::Start(4)).unwrap();
+    file.write_all(&(DATA_BYTES + 36).to_le_bytes()).unwrap();
+    file.seek(SeekFrom::Start(40)).unwrap();
+    file.write_all(&DATA_BYTES.to_le_bytes()).unwrap();
+    for (position, values) in [
+        (8191, [-0.75_f32, 0.125]),
+        (8192, [0.25, 0.5]),
+        (frames - 1, [-0.625, 0.875]),
+    ] {
+        file.seek(SeekFrom::Start(HEADER + position as u64 * 8))
+            .unwrap();
+        for value in values {
+            file.write_all(&value.to_le_bytes()).unwrap();
+        }
+    }
+    drop(file);
+
+    let disk = Waveform::from_wav(&path, &AtomicBool::new(false)).unwrap();
+    let memory = Waveform::from_audio(Audio::read(&path).unwrap());
+    assert_eq!(disk.frames, frames);
+    assert_eq!(disk.sample_rate, EXPORT_RATE);
+    assert_eq!(disk.bin_frames, memory.bin_frames);
+    assert!(disk.peaks.len() <= 8192);
+    assert_eq!(disk.peaks, memory.peaks);
+    assert_eq!(disk.peaks(8191, 8193), [-0.75, 0.5]);
+    assert_eq!(disk.peaks(frames - 1, frames), [-0.625, 0.875]);
+    assert!(Waveform::from_wav(&path, &AtomicBool::new(true)).is_err());
+
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = serde_json::json!([{
+        "type": 0,
+        "audioClips": [{
+            "sample": "large.wav",
+            "startBeat": 0.0,
+            "sourceOffsetFrames": frames - 512,
+            "lengthFrames": 512
+        }]
+    }]);
+    std::fs::write(directory.path().join("project.json"), manifest.to_string()).unwrap();
+    let doc = ProjectDocument::open(directory.path()).unwrap();
+    let mut assets = Assets::load_with_streaming(&doc, &Context::default(), true);
+    assert_eq!(*wait_validation(&mut assets).as_ref().unwrap(), 512);
+    let wave = assets.waveforms["large.wav"].as_ref().unwrap();
+    assert_eq!(wave.peaks(frames - 512, frames), [-0.625, 0.875]);
+}
+
+#[test]
+fn assets_discards_pending_validation_when_storage_mode_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tone.wav");
+    Audio {
+        sample_rate: EXPORT_RATE,
+        frames: vec![[0.125, -0.25]; 4800],
+    }
+    .write_wav(&path)
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = serde_json::json!([{
+        "type": 0,
+        "audioClips": [{
+            "sample": "tone.wav",
+            "startBeat": 0.0,
+            "lengthFrames": 4800,
+            "warpEnabled": 1,
+            "warpMode": 5,
+            "warpBeats": 0.25,
+            "warpMarkers": [{"src": 0.0, "beat": 0.0}, {"src": 4799.0, "beat": 0.25}]
+        }]
+    }]);
+    std::fs::write(directory.path().join("project.json"), manifest.to_string()).unwrap();
+    let doc = ProjectDocument::open(directory.path()).unwrap();
+    let ctx = Context::default();
+
+    let mut assets = Assets::load_with_streaming(&doc, &ctx, true);
+    assert!(assets.streaming());
+    assert!(
+        wait_validation(&mut assets)
+            .as_ref()
+            .unwrap_err()
+            .contains("warp")
+    );
+    let wave = Arc::clone(assets.waveforms["tone.wav"].as_ref().unwrap());
+    assert_eq!(wave.peaks(0, 4800), [-0.25, 0.125]);
+
+    assets.set_streaming(false, &doc, &ctx);
+    assert!(!assets.streaming());
+    assert!(assets.validation.is_none());
+    assert!(wait_validation(&mut assets).as_ref().is_ok());
+    assert!(Arc::ptr_eq(
+        &wave,
+        assets.waveforms["tone.wav"].as_ref().unwrap()
+    ));
+
+    assets.set_streaming(true, &doc, &ctx);
+    let obsolete = Arc::clone(&assets.cancelled);
+    assets.set_streaming(false, &doc, &ctx);
+    assert!(obsolete.load(Ordering::Relaxed));
+    assert!(wait_validation(&mut assets).as_ref().is_ok());
+}

@@ -20,10 +20,12 @@ use ndms_racks::{
 use serde_json::{Value, json};
 
 use crate::state::{Engine, MASTER_TRACK_ID};
-use crate::tracks::identity::{Edit, List, RoutingIdentities, with_edit};
+use crate::tracks::identity::{Edit, List, RoutingIdentities};
 use crate::{NotaEngine, NotaResult, access, guarded};
 
+pub(crate) mod grain;
 pub(crate) mod observation;
+mod selftest;
 
 const ROOT: i32 = -1;
 const NESTED_BASE: i32 = -100_000;
@@ -178,6 +180,21 @@ pub(crate) fn edit_rack_with_manifest<T>(
     })
 }
 
+pub(crate) fn edit_rack_with_routing<T>(
+    engine: &mut Engine,
+    track: i32,
+    host: i32,
+    edit: impl FnOnce(&mut RackState, &mut Value, LinkOwner) -> Result<T, NotaResult>,
+    adjust: impl FnOnce(&mut RoutingIdentities, &T),
+) -> Result<T, NotaResult> {
+    let owner = owner(engine, track)?;
+    let address = Address::from_host(host)?;
+    engine.edit_document_with_routing(
+        |document| rack_candidate(document, owner, address, edit),
+        adjust,
+    )
+}
+
 pub(crate) fn edit_rack_staged(
     engine: &mut Engine,
     track: i32,
@@ -287,12 +304,7 @@ fn edit_identity_index(
     adjust: impl FnOnce(&mut RoutingIdentities, &i32),
 ) -> i32 {
     access(handle, -1, -1, |engine| {
-        with_edit(
-            engine,
-            |engine| edit_rack_with_manifest(engine, track, ROOT, true, change),
-            adjust,
-        )
-        .unwrap_or(-1)
+        edit_rack_with_routing(engine, track, ROOT, change, adjust).unwrap_or(-1)
     })
 }
 

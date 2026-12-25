@@ -53,7 +53,7 @@ fn similarity_ranks_selected_calibration_and_preserves_inputs() {
         &mut job,
     )
     .unwrap();
-    let Output::Matches { rows, skipped } = output else {
+    let Output::Matches { rows, skipped, .. } = output else {
         panic!("expected similarity results")
     };
     assert_eq!(rows.len(), 2);
@@ -79,7 +79,7 @@ fn compressed_calibration_uses_the_same_analysis_input() {
         progress: &mut |_| {},
     };
     let result = jobs::run(Operation::Similarity, &flac, &[mp3], None, &mut job).unwrap();
-    let Output::Matches { rows, skipped } = result else {
+    let Output::Matches { rows, skipped, .. } = result else {
         panic!("expected similarity results")
     };
     assert_eq!(skipped, 0);
@@ -233,4 +233,175 @@ fn real_pinned_models_create_editable_projects_and_leave_originals_intact() {
     ));
     assert_eq!(fs::read(marker).unwrap(), b"keep this output");
     assert_eq!(fs::read(source).unwrap(), original_bytes);
+
+    let mut panel = super::AnalysisPanel::default();
+    let _ = panel.assets.replace(assets);
+    let mut server =
+        ndms_mcp::McpServer::start_with_toolsets(0, ndms_mcp::Toolsets::parse("ai").unwrap())
+            .unwrap();
+    assert!(!has_tool(&server, "list_ai_models"));
+    panel.share_models(&mut server).unwrap();
+    let inventory = mcp_tool_value(&server, "list_ai_models", serde_json::json!({}));
+    assert_eq!(inventory[0]["installed"], true);
+    assert_eq!(inventory[1]["installed"], true);
+    assert!(!inventory.to_string().contains("onnx"));
+    panel.revoke_model_sharing();
+    panel.sync_mcp(&mut server).unwrap();
+    assert!(!has_tool(&server, "list_ai_models"));
+    panel.share_models(&mut server).unwrap();
+    drop(server);
+    panel.clear_mcp();
+    let mut restarted =
+        ndms_mcp::McpServer::start_with_toolsets(0, ndms_mcp::Toolsets::parse("ai").unwrap())
+            .unwrap();
+    panel.sync_mcp(&mut restarted).unwrap();
+    assert!(!has_tool(&restarted, "list_ai_models"));
+    panel.share_models(&mut restarted).unwrap();
+    panel.invalidate_model_sharing();
+    panel.sync_mcp(&mut restarted).unwrap();
+    assert!(!has_tool(&restarted, "list_ai_models"));
+    assert!(panel.share_models(&mut restarted).is_err());
+}
+
+#[test]
+fn mcp_sample_grant_shares_only_opaque_candidate_metadata_and_expires() {
+    use crate::analysis::{AnalysisPanel, Completed, Task};
+    use ndms_mcp::{McpServer, Toolsets};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("local_source.wav");
+    let nearby = scratch.path().join("local_nearby.wav");
+    let version = scratch.path().join("local_version.wav");
+    let distant = scratch.path().join("local_distant.wav");
+    tone(&source, 440.0, 1.0);
+    tone(&nearby, 442.0, 1.1);
+    tone(&version, 447.0, 1.2);
+    tone(&distant, 4000.0, 1.3);
+
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library").unwrap()).unwrap();
+    let mut analysis = AnalysisPanel::default();
+    assert!(analysis.share_samples(&mut server).is_err());
+    assert!(!has_tool(&server, "search_samples"));
+    assert!(!has_tool(&server, "list_ai_models"));
+    analysis.start(
+        &eframe::egui::Context::default(),
+        Task::Analyze,
+        move |job| {
+            jobs::run(
+                Operation::Similarity,
+                &source,
+                &[nearby, version, distant],
+                None,
+                job,
+            )
+            .map(Completed::Analysis)
+            .map_err(|err| err.to_string())
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while analysis.worker.is_some() && Instant::now() < deadline {
+        analysis.sync_mcp(&mut server).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(analysis.worker.is_none() && analysis.error.is_none());
+    assert!(!has_tool(&server, "search_samples"));
+
+    let mut core = McpServer::start_with_toolsets(0, Toolsets::parse("core").unwrap()).unwrap();
+    assert_eq!(
+        analysis.share_samples(&mut core).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(!has_tool(&core, "search_samples"));
+    analysis.share_samples(&mut server).unwrap();
+    let shared = mcp_tool_value(&server, "search_samples", json!({}));
+    let samples = shared["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    let anchor = samples
+        .iter()
+        .find(|sample| sample["name"] == "Sample 1")
+        .unwrap();
+    let id = anchor["path"].as_str().unwrap();
+    assert!(id.starts_with("ndms-sample:"));
+    assert_eq!(anchor["durationSec"], 1.1);
+    let payload = shared.to_string();
+    assert!(!payload.contains("local_"));
+    assert!(!payload.contains(".wav"));
+    assert!(!payload.contains("timbre"));
+    let ranking = mcp_tool_value(
+        &server,
+        "find_similar_samples",
+        json!({"path":id, "count":2}),
+    );
+    assert_eq!(ranking[0]["name"], "Sample 2");
+    assert_eq!(ranking[1]["name"], "Sample 3");
+    assert_eq!(
+        mcp_tool_value(&server, "get_sample_info", json!({"path":id})),
+        *anchor
+    );
+
+    analysis.revoke_sample_sharing();
+    analysis.sync_mcp(&mut server).unwrap();
+    assert!(!has_tool(&server, "search_samples"));
+    analysis.share_samples(&mut server).unwrap();
+    let old_receipt = mcp_request(
+        &server,
+        "tools/call",
+        json!({"name":"get_sample_info", "arguments":{"path":id}}),
+    );
+    assert_eq!(old_receipt["result"]["isError"], true);
+    analysis.invalidate_sample_sharing();
+    analysis.sync_mcp(&mut server).unwrap();
+    assert!(!has_tool(&server, "search_samples"));
+    assert!(analysis.share_samples(&mut server).is_err());
+}
+
+fn has_tool(server: &ndms_mcp::McpServer, name: &str) -> bool {
+    mcp_request(server, "tools/list", serde_json::json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == name)
+}
+
+fn mcp_tool_value(
+    server: &ndms_mcp::McpServer,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let result = mcp_request(
+        server,
+        "tools/call",
+        serde_json::json!({"name":name, "arguments":arguments}),
+    );
+    assert_eq!(result["result"]["isError"], false);
+    serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn mcp_request(
+    server: &ndms_mcp::McpServer,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        time::Duration,
+    };
+
+    let address = server.local_addr();
+    let deadline = Duration::from_secs(5);
+    let mut stream = TcpStream::connect_timeout(&address, deadline).unwrap();
+    stream.set_read_timeout(Some(deadline)).unwrap();
+    stream.set_write_timeout(Some(deadline)).unwrap();
+    let payload =
+        serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}).to_string();
+    write!(stream, "POST /mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}", payload.len()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (header, json) = response.split_once("\r\n\r\n").unwrap();
+    assert!(header.starts_with("HTTP/1.1 200 "));
+    serde_json::from_str(json).unwrap()
 }

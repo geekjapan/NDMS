@@ -1,0 +1,1291 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Nota DAW Team and contributors. Built-in display metadata from ea4778c2.
+# kind<TAB>parameter ID<TAB>display label<TAB>discrete value count
+0	wave	Wave	0
+0	attack	Attack	0
+0	decay	Decay	0
+0	sustain	Sustain	0
+0	release	Release	0
+0	cutoff	Cutoff	0
+0	resonance	Resonance	0
+0	gain	Gain	0
+0	filtype	Filter Type	0
+0	filenv	Env →Cutoff	0
+0	pulsewidth	Pulse Width	0
+0	detune	Detune	0
+0	octave	Octave	0
+0	unison	Unison	0
+0	spread	Spread	0
+0	glide	Glide	0
+0	velamp	Vel →Vol	0
+0	pan	Pan	0
+0	voicemode	Voice Mode	0
+0	view	View	0
+1	volume	Out Volume	0
+1	pan	Out Pan	0
+1	transpose	Pitch Transpose	0
+1	detune	Pitch Detune	0
+1	start	Sample Start	0
+1	end	Sample End	0
+1	reverse	Sample Reverse	0
+1	loopmode	Loop Mode	0
+1	loopstart	Loop Start	0
+1	loopend	Loop End	0
+1	attack	Env Attack	0
+1	decay	Env Decay	0
+1	sustain	Env Sustain	0
+1	release	Env Release	0
+1	filtertype	Filter Type	0
+1	cutoff	Filter Cutoff	0
+1	resonance	Filter Resonance	0
+1	voicemode	Voice Mode	0
+1	loopxfade	Loop Crossfade	0
+1	keytrack	Filter Keytrack	0
+1	velamount	Voice Velocity	0
+1	gain	Sample Gain	0
+1	glide	Voice Glide	0
+1	pitchtrack	Pitch Keytrack	0
+1	envcutoff	Filter Env On	0
+1	envamount	Filter Env Amount	0
+1	output	Out Level	0
+1	dcurve	Env Decay Curve	0
+1	rcurve	Env Release Curve	0
+1	envexp	Env Exp	0
+1	lforate	LFO Rate	0
+1	lfosync	LFO Sync	0
+1	lfoshape	LFO Shape	0
+1	lforetrig	LFO Retrig	0
+1	lfopitch	LFO Pitch	0
+1	lfocutoff	LFO Cutoff	0
+1	lfovol	LFO Volume	0
+1	lfopan	LFO Pan	0
+1	penvatt	Pitch Env Attack	0
+1	penvdec	Pitch Env Decay	0
+1	penvamt	Pitch Env Amount	0
+1	filterdrive	Filter Drive	0
+1	spread	Stereo Spread	0
+1	panrandom	Pan Random	0
+1	bend	Pitch Bend	0
+1	bendrange	Bend Range	0
+1	modwheel	Mod Wheel	0
+1	wheellfo	Wheel → LFO	0
+1	wheelcutoff	Wheel → Cutoff	0
+1	pedal	Sustain Pedal	0
+1	mpepressure	Pressure → Cutoff	0
+1	pressurelevel	Pressure → Level	0
+1	mpeslide	MPE Slide	0
+1	fattack	Filter Attack	0
+1	fdecay	Filter Decay	0
+1	fsustain	Filter Sustain	0
+1	frelease	Filter Release	0
+1	filterslope	Filter Slope	0
+1	filternotch	Filter Notch	0
+1	velfilter	Vel → Cutoff	0
+1	velstart	Vel → Start	0
+1	randstart	Random Start	0
+2	malletvol	Mallet Volume	0
+2	malletstiff	Mallet Stiffness	0
+2	malletnoise	Mallet Noise	0
+2	malletcolor	Mallet Color	0
+2	noisevol	Noise Volume	0
+2	noiseenv	Noise Env	0
+2	noisetype	Noise Type	0
+2	noisefreq	Noise Freq	0
+2	noisereso	Noise Reso	0
+2	noisea	Noise Attack	0
+2	noised	Noise Decay	0
+2	noises	Noise Sustain	0
+2	noiser	Noise Release	0
+2	r1type	Res1 Type	0
+2	r1decay	Res1 Decay	0
+2	r1material	Res1 Material	0
+2	r1bright	Res1 Bright	0
+2	r1inharm	Res1 Inharm	0
+2	r1ratio	Res1 Ratio	0
+2	r1hit	Res1 Hit	0
+2	r1tune	Res1 Tune	0
+2	r2on	Res2 On	0
+2	r2type	Res2 Type	0
+2	r2decay	Res2 Decay	0
+2	r2material	Res2 Material	0
+2	r2bright	Res2 Bright	0
+2	r2inharm	Res2 Inharm	0
+2	r2ratio	Res2 Ratio	0
+2	r2hit	Res2 Hit	0
+2	r2tune	Res2 Tune	0
+2	structure	Res Structure	0
+2	tune	Tune	0
+2	fine	Fine	0
+2	noteoff	Note Off	0
+2	pan	Pan	0
+2	volume	Volume	0
+2	mono	Mono	0
+2	resmix	Res Mix	0
+2	noisedcurve	Noise Decay Curve	0
+2	noisercurve	Noise Release Curve	0
+2	noiseenvexp	Noise Env Exp	0
+3	macro1	Macro 1	0
+3	macro2	Macro 2	0
+3	macro3	Macro 3	0
+3	macro4	Macro 4	0
+3	macro5	Macro 5	0
+3	macro6	Macro 6	0
+3	macro7	Macro 7	0
+3	macro8	Macro 8	0
+4	macro1	Macro 1	0
+4	macro2	Macro 2	0
+4	macro3	Macro 3	0
+4	macro4	Macro 4	0
+4	macro5	Macro 5	0
+4	macro6	Macro 6	0
+4	macro7	Macro 7	0
+4	macro8	Macro 8	0
+5	table	Osc1 Table	0
+5	position	Osc1 Position	0
+5	warp	Osc1 Warp	0
+5	unison	Unison	0
+5	attack	Attack	0
+5	decay	Decay	0
+5	sustain	Sustain	0
+5	release	Release	0
+5	cutoff	Cutoff	0
+5	resonance	Resonance	0
+5	gain	Gain	0
+5	osc1warpmode	Osc1 Warp Mode	0
+5	osc1level	Osc1 Level	0
+5	osc1oct	Osc1 Octave	0
+5	osc1semi	Osc1 Semi	0
+5	osc1detune	Osc1 Detune	0
+5	osc1on	Osc1 On	0
+5	osc2table	Osc2 Table	0
+5	osc2position	Osc2 Position	0
+5	osc2warp	Osc2 Warp	0
+5	osc2warpmode	Osc2 Warp Mode	0
+5	osc2level	Osc2 Level	0
+5	osc2oct	Osc2 Octave	0
+5	osc2semi	Osc2 Semi	0
+5	osc2detune	Osc2 Detune	0
+5	osc2on	Osc2 On	0
+5	sublevel	Sub Level	0
+5	suboct	Sub Octave	0
+5	subwave	Sub Wave	0
+5	unidetune	Unison Detune	0
+5	unispread	Unison Spread	0
+5	fil1type	Filter 1 Type	0
+5	fil1slope	Filter 1 Slope	0
+5	fil1env	Filter 1 Env	0
+5	fil1lfo	Filter 1 LFO	0
+5	fil1key	Filter 1 Key	0
+5	fil2type	Filter 2 Type	0
+5	fil2freq	Filter 2 Freq	0
+5	fil2reso	Filter 2 Reso	0
+5	fil2slope	Filter 2 Slope	0
+5	fil2env	Filter 2 Env	0
+5	fil2lfo	Filter 2 LFO	0
+5	fil2key	Filter 2 Key	0
+5	routeosc1	Route Osc1	0
+5	routeosc2	Route Osc2	0
+5	routesub	Route Sub	0
+5	filseries	Filter Series	0
+5	env2attack	Env2 Attack	0
+5	env2decay	Env2 Decay	0
+5	env2sustain	Env2 Sustain	0
+5	env2release	Env2 Release	0
+5	lfo1rate	LFO1 Rate	0
+5	lfo1depth	LFO1 Depth	0
+5	lfo1shape	LFO1 Shape	0
+5	lfo1sync	LFO1 Sync	0
+5	lfo2rate	LFO2 Rate	0
+5	lfo2depth	LFO2 Depth	0
+5	lfo2shape	LFO2 Shape	0
+5	fxdrive	Drive	0
+5	fxchorus	Chorus	0
+5	fxchorusrate	Chorus Rate	0
+5	fxreverb	Reverb	0
+5	modwheel	Mod Wheel	0
+5	mono	Mono Mode	0
+5	mtx0_0	Env 1 → Pitch	0
+5	mtx0_1	Env 1 → Osc2 Pitch	0
+5	mtx0_2	Env 1 → Position	0
+5	mtx0_3	Env 1 → Cutoff	0
+5	mtx0_4	Env 1 → Reso	0
+5	mtx0_5	Env 1 → Level	0
+5	mtx0_6	Env 1 → Pan	0
+5	mtx1_0	Env 2 → Pitch	0
+5	mtx1_1	Env 2 → Osc2 Pitch	0
+5	mtx1_2	Env 2 → Position	0
+5	mtx1_3	Env 2 → Cutoff	0
+5	mtx1_4	Env 2 → Reso	0
+5	mtx1_5	Env 2 → Level	0
+5	mtx1_6	Env 2 → Pan	0
+5	mtx2_0	LFO 1 → Pitch	0
+5	mtx2_1	LFO 1 → Osc2 Pitch	0
+5	mtx2_2	LFO 1 → Position	0
+5	mtx2_3	LFO 1 → Cutoff	0
+5	mtx2_4	LFO 1 → Reso	0
+5	mtx2_5	LFO 1 → Level	0
+5	mtx2_6	LFO 1 → Pan	0
+5	mtx3_0	LFO 2 → Pitch	0
+5	mtx3_1	LFO 2 → Osc2 Pitch	0
+5	mtx3_2	LFO 2 → Position	0
+5	mtx3_3	LFO 2 → Cutoff	0
+5	mtx3_4	LFO 2 → Reso	0
+5	mtx3_5	LFO 2 → Level	0
+5	mtx3_6	LFO 2 → Pan	0
+5	mtx4_0	Velocity → Pitch	0
+5	mtx4_1	Velocity → Osc2 Pitch	0
+5	mtx4_2	Velocity → Position	0
+5	mtx4_3	Velocity → Cutoff	0
+5	mtx4_4	Velocity → Reso	0
+5	mtx4_5	Velocity → Level	0
+5	mtx4_6	Velocity → Pan	0
+5	mtx5_0	Key → Pitch	0
+5	mtx5_1	Key → Osc2 Pitch	0
+5	mtx5_2	Key → Position	0
+5	mtx5_3	Key → Cutoff	0
+5	mtx5_4	Key → Reso	0
+5	mtx5_5	Key → Level	0
+5	mtx5_6	Key → Pan	0
+5	mtx6_0	Mod Whl → Pitch	0
+5	mtx6_1	Mod Whl → Osc2 Pitch	0
+5	mtx6_2	Mod Whl → Position	0
+5	mtx6_3	Mod Whl → Cutoff	0
+5	mtx6_4	Mod Whl → Reso	0
+5	mtx6_5	Mod Whl → Level	0
+5	mtx6_6	Mod Whl → Pan	0
+5	mtx7_0	Random → Pitch	0
+5	mtx7_1	Random → Osc2 Pitch	0
+5	mtx7_2	Random → Position	0
+5	mtx7_3	Random → Cutoff	0
+5	mtx7_4	Random → Reso	0
+5	mtx7_5	Random → Level	0
+5	mtx7_6	Random → Pan	0
+5	mac0val	Macro 1	0
+5	mac0dest	Macro 1 Dest	0
+5	mac0amt	Macro 1 Amount	0
+5	mac1val	Macro 2	0
+5	mac1dest	Macro 2 Dest	0
+5	mac1amt	Macro 2 Amount	0
+5	mac2val	Macro 3	0
+5	mac2dest	Macro 3 Dest	0
+5	mac2amt	Macro 3 Amount	0
+5	mac3val	Macro 4	0
+5	mac3dest	Macro 4 Dest	0
+5	mac3amt	Macro 4 Amount	0
+5	mac4val	Macro 5	0
+5	mac4dest	Macro 5 Dest	0
+5	mac4amt	Macro 5 Amount	0
+5	mac5val	Macro 6	0
+5	mac5dest	Macro 6 Dest	0
+5	mac5amt	Macro 6 Amount	0
+5	mac6val	Macro 7	0
+5	mac6dest	Macro 7 Dest	0
+5	mac6amt	Macro 7 Amount	0
+5	mac7val	Macro 8	0
+5	mac7dest	Macro 8 Dest	0
+5	mac7amt	Macro 8 Amount	0
+5	bend	Pitch Bend	0
+5	bendrange	Bend Range	0
+5	outpan	Out Pan	0
+5	lfo2sync	LFO2 Sync	0
+5	fxdriveon	Drive On	0
+5	fxdrivemode	Drive Mode	0
+5	fxtone	Drive Tone	0
+5	fxchoruson	Chorus On	0
+5	fxchorusvoices	Chorus Voices	0
+5	fxreverbon	Reverb On	0
+5	fxreverbmode	Reverb Mode	0
+5	fxreverbsize	Reverb Size	0
+5	dcurve	Decay Curve	0
+5	rcurve	Release Curve	0
+5	envexp	Env Exp	0
+5	env2dcurve	Env2 Decay Curve	0
+5	env2rcurve	Env2 Release Curve	0
+5	env2exp	Env2 Exp	0
+6	osc1wave	Osc1 Wave	0
+6	osc1octave	Osc1 Octave	0
+6	osc1semi	Osc1 Semi	0
+6	osc1detune	Osc1 Detune	0
+6	osc1level	Osc1 Level	0
+6	osc1route	Osc1 →Filter	0
+6	osc2wave	Osc2 Wave	0
+6	osc2octave	Osc2 Octave	0
+6	osc2semi	Osc2 Semi	0
+6	osc2detune	Osc2 Detune	0
+6	osc2level	Osc2 Level	0
+6	osc2route	Osc2 →Filter	0
+6	noise	Noise	0
+6	noisecolor	Noise Color	0
+6	noiseroute	Noise →Filter	0
+6	fil1type	Filter 1 Type	0
+6	fil1freq	Filter 1 Freq	0
+6	fil1reso	Filter 1 Reso	0
+6	fil1env	Filter 1 Env	0
+6	fil1lfo	Filter 1 LFO	0
+6	fil1key	Filter 1 Key	0
+6	fil1tof2	To Filter 2	0
+6	fil2type	Filter 2 Type	0
+6	fil2freq	Filter 2 Freq	0
+6	fil2reso	Filter 2 Reso	0
+6	fil2env	Filter 2 Env	0
+6	fil2lfo	Filter 2 LFO	0
+6	fil2key	Filter 2 Key	0
+6	fattack	Filter Attack	0
+6	fdecay	Filter Decay	0
+6	fsustain	Filter Sustain	0
+6	frelease	Filter Release	0
+6	amp1pan	Amp1 Pan	0
+6	amp1level	Amp1 Level	0
+6	amp2pan	Amp2 Pan	0
+6	amp2level	Amp2 Level	0
+6	attack	Attack	0
+6	decay	Decay	0
+6	sustain	Sustain	0
+6	release	Release	0
+6	lfo1rate	LFO1 Rate	0
+6	lfo2rate	LFO2 Rate	0
+6	volume	Volume	0
+6	vibrate	Vibrato Rate	0
+6	vibamt	Vibrato	0
+6	unison	Unison	0
+6	glide	Glide	0
+6	velamp	Vel→Amp	0
+6	velfilter	Vel→Filter	0
+6	osc1phase	Osc1 Phase	0
+6	osc2phase	Osc2 Phase	0
+6	lfo1depth	LFO1 Depth	0
+6	lfo1shape	LFO1 Shape	0
+6	lfo1sync	LFO1 Sync	0
+6	lfo1fade	LFO1 Fade	0
+6	lfo2depth	LFO2 Depth	0
+6	lfo2shape	LFO2 Shape	0
+6	lfo2sync	LFO2 Sync	0
+6	lfo2fade	LFO2 Fade	0
+6	fil1slope	Filter 1 Slope	0
+6	fil2slope	Filter 2 Slope	0
+6	modwheel	Mod Wheel	0
+6	mono	Mono Mode	0
+6	outpan	Out Pan	0
+6	mtx0_0	Amp Env → Pitch	0
+6	mtx0_1	Amp Env → Osc2 Pitch	0
+6	mtx0_2	Amp Env → Cutoff	0
+6	mtx0_3	Amp Env → Reso	0
+6	mtx0_4	Amp Env → Level	0
+6	mtx0_5	Amp Env → Pan	0
+6	mtx1_0	Flt Env → Pitch	0
+6	mtx1_1	Flt Env → Osc2 Pitch	0
+6	mtx1_2	Flt Env → Cutoff	0
+6	mtx1_3	Flt Env → Reso	0
+6	mtx1_4	Flt Env → Level	0
+6	mtx1_5	Flt Env → Pan	0
+6	mtx2_0	LFO 1 → Pitch	0
+6	mtx2_1	LFO 1 → Osc2 Pitch	0
+6	mtx2_2	LFO 1 → Cutoff	0
+6	mtx2_3	LFO 1 → Reso	0
+6	mtx2_4	LFO 1 → Level	0
+6	mtx2_5	LFO 1 → Pan	0
+6	mtx3_0	LFO 2 → Pitch	0
+6	mtx3_1	LFO 2 → Osc2 Pitch	0
+6	mtx3_2	LFO 2 → Cutoff	0
+6	mtx3_3	LFO 2 → Reso	0
+6	mtx3_4	LFO 2 → Level	0
+6	mtx3_5	LFO 2 → Pan	0
+6	mtx4_0	Velocity → Pitch	0
+6	mtx4_1	Velocity → Osc2 Pitch	0
+6	mtx4_2	Velocity → Cutoff	0
+6	mtx4_3	Velocity → Reso	0
+6	mtx4_4	Velocity → Level	0
+6	mtx4_5	Velocity → Pan	0
+6	mtx5_0	Key → Pitch	0
+6	mtx5_1	Key → Osc2 Pitch	0
+6	mtx5_2	Key → Cutoff	0
+6	mtx5_3	Key → Reso	0
+6	mtx5_4	Key → Level	0
+6	mtx5_5	Key → Pan	0
+6	mtx6_0	Mod Whl → Pitch	0
+6	mtx6_1	Mod Whl → Osc2 Pitch	0
+6	mtx6_2	Mod Whl → Cutoff	0
+6	mtx6_3	Mod Whl → Reso	0
+6	mtx6_4	Mod Whl → Level	0
+6	mtx6_5	Mod Whl → Pan	0
+6	mac0val	Macro 1	0
+6	mac0dest	Macro 1 Dest	0
+6	mac0amt	Macro 1 Amount	0
+6	mac1val	Macro 2	0
+6	mac1dest	Macro 2 Dest	0
+6	mac1amt	Macro 2 Amount	0
+6	mac2val	Macro 3	0
+6	mac2dest	Macro 3 Dest	0
+6	mac2amt	Macro 3 Amount	0
+6	mac3val	Macro 4	0
+6	mac3dest	Macro 4 Dest	0
+6	mac3amt	Macro 4 Amount	0
+6	mac4val	Macro 5	0
+6	mac4dest	Macro 5 Dest	0
+6	mac4amt	Macro 5 Amount	0
+6	mac5val	Macro 6	0
+6	mac5dest	Macro 6 Dest	0
+6	mac5amt	Macro 6 Amount	0
+6	mac6val	Macro 7	0
+6	mac6dest	Macro 7 Dest	0
+6	mac6amt	Macro 7 Amount	0
+6	mac7val	Macro 8	0
+6	mac7dest	Macro 8 Dest	0
+6	mac7amt	Macro 8 Amount	0
+6	bend	Pitch Bend	0
+6	bendrange	Bend Range	0
+6	vibwheel	Vibrato → Wheel	0
+6	osc1shape	Osc1 Shape	0
+6	osc2shape	Osc2 Shape	0
+6	osc1pw	Osc1 Pulse Width	0
+6	osc2pw	Osc2 Pulse Width	0
+6	fildrive	Filter Drive	0
+6	drive	Drive	0
+6	univoices	Unison Voices	0
+6	unispread	Unison Spread	0
+6	legato	Legato	0
+6	wheellfo	Wheel → LFO	0
+6	view	View	0
+6	dcurve	Decay Curve	0
+6	rcurve	Release Curve	0
+6	envexp	Env Exp	0
+6	fdcurve	Filter Decay Curve	0
+6	frcurve	Filter Release Curve	0
+6	fenvexp	Filter Env Exp	0
+7	oscshape	Osc Shape	0
+7	oscpw	Pulse Width	0
+7	oscoctave	Osc Octave	0
+7	oscsemi	Osc Semi	0
+7	osclevel	Osc Level	0
+7	subwave	Sub Wave	0
+7	suboctave	Sub Octave	0
+7	sublevel	Sub Level	0
+7	filtype	Filter Type	0
+7	filslope	Filter Slope	0
+7	filfreq	Filter Freq	0
+7	filreso	Filter Reso	0
+7	fildrive	Filter Drive	0
+7	filenv	Filter Env	0
+7	filkey	Filter Key	0
+7	fillfo	Filter LFO	0
+7	fattack	Filter Attack	0
+7	fdecay	Filter Decay	0
+7	fsustain	Filter Sustain	0
+7	frelease	Filter Release	0
+7	attack	Attack	0
+7	decay	Decay	0
+7	sustain	Sustain	0
+7	release	Release	0
+7	lforate	LFO Rate	0
+7	lfowave	LFO Wave	0
+7	lfopitch	LFO →Pitch	0
+7	glide	Glide	0
+7	unison	Unison	0
+7	drive	Drive	0
+7	volume	Volume	0
+7	velamp	Vel→Amp	0
+7	velfilter	Vel→Filter	0
+7	mono	Mono	0
+7	bend	Pitch Bend	0
+7	bendrange	Bend Range	0
+7	modwheel	Mod Wheel	0
+7	outpan	Out Pan	0
+7	legato	Legato	0
+7	dcurve	Decay Curve	0
+7	rcurve	Release Curve	0
+7	envexp	Env Exp	0
+7	fdcurve	Filter Decay Curve	0
+7	frcurve	Filter Release Curve	0
+7	fenvexp	Filter Env Exp	0
+8	balls	Balls Count	0
+8	rate	Motion Rate	0
+8	sync	Motion Sync	0
+8	division	Motion Division	0
+8	freerate	Motion Time	0
+8	motion	Motion Curve	0
+8	quantize	Balls Quantize	0
+8	chordsort	Balls Sort	0
+8	spread	Spread Rate	0
+8	notelen	Voice Length	0
+8	tone	Voice Tone	0
+8	attack	Voice Attack	0
+8	release	Voice Release	0
+8	detune	Spread Detune	0
+8	volume	Volume	0
+8	wave	Voice Wave	0
+8	bright	Voice Bright	0
+8	fm	Voice FM	0
+8	decay	Voice Decay	0
+8	panspread	Spread Pan	0
+8	humanize	Spread Humanize	0
+8	hold	Balls Hold	0
+8	firstnote	Balls Restart	0
+8	root	Scale Root	0
+8	scalemode	Scale Mode	0
+8	reset	Balls Reset	0
+9	algo	Algorithm	0
+9	feedback	Feedback	0
+9	acoarse	A Coarse	0
+9	afine	A Fine	0
+9	alevel	A Level	0
+9	awave	A Wave	0
+9	aatk	A Attack	0
+9	adec	A Decay	0
+9	asus	A Sustain	0
+9	arel	A Release	0
+9	bcoarse	B Coarse	0
+9	bfine	B Fine	0
+9	blevel	B Level	0
+9	bwave	B Wave	0
+9	batk	B Attack	0
+9	bdec	B Decay	0
+9	bsus	B Sustain	0
+9	brel	B Release	0
+9	ccoarse	C Coarse	0
+9	cfine	C Fine	0
+9	clevel	C Level	0
+9	cwave	C Wave	0
+9	catk	C Attack	0
+9	cdec	C Decay	0
+9	csus	C Sustain	0
+9	crel	C Release	0
+9	dcoarse	D Coarse	0
+9	dfine	D Fine	0
+9	dlevel	D Level	0
+9	dwave	D Wave	0
+9	datk	D Attack	0
+9	ddec	D Decay	0
+9	dsus	D Sustain	0
+9	drel	D Release	0
+9	filtype	Filter Type	0
+9	filfreq	Filter Freq	0
+9	filreso	Filter Reso	0
+9	volume	Volume	0
+9	fmdepth	FM Depth	0
+9	glide	Glide	0
+9	veltofm	Vel to FM	0
+9	keylevel	Key to Level	0
+9	mono	Mono	0
+9	bend	Pitch Bend	0
+9	bendrange	Bend Range	0
+9	modwheel	Mod Wheel	0
+9	filkeytrk	Filter Key Track	0
+9	veltolevel	Vel to Level	0
+9	adcurve	A Decay Curve	0
+9	arcurve	A Release Curve	0
+9	aenvexp	A Env Exp	0
+9	bdcurve	B Decay Curve	0
+9	brcurve	B Release Curve	0
+9	benvexp	B Env Exp	0
+9	cdcurve	C Decay Curve	0
+9	crcurve	C Release Curve	0
+9	cenvexp	C Env Exp	0
+9	ddcurve	D Decay Curve	0
+9	drcurve	D Release Curve	0
+9	denvexp	D Env Exp	0
+9	asemi	A Semi	0
+9	bsemi	B Semi	0
+9	csemi	C Semi	0
+9	dsemi	D Semi	0
+10	position	Position	0
+10	scan	Scan	0
+10	spray	Spray	0
+10	grainsize	Grain Size	0
+10	density	Density	0
+10	coarse	Coarse	0
+10	fine	Fine	0
+10	spread	Spread	0
+10	posrand	Pos Rand	0
+10	pitchrand	Pitch Rand	0
+10	panrand	Pan Rand	0
+10	scanmode	Scan Mode	0
+10	filtype	Filter Type	0
+10	filfreq	Filter Freq	0
+10	filreso	Filter Reso	0
+10	attack	Attack	0
+10	decay	Decay	0
+10	sustain	Sustain	0
+10	release	Release	0
+10	volume	Volume	0
+10	pan	Pan	0
+10	grainshape	Grain Shape	0
+10	drywet	Dry/Wet	0
+11	vecx	Vector X	0
+11	vecy	Vector Y	0
+11	listen	Listen	0
+11	target	Target	0
+11	age	Age	0
+11	motion	Motion	0
+11	motrate	Motion Rate	0
+11	filter	Filter	0
+11	env	Env	0
+11	space	Space	0
+11	glide	Glide	0
+11	tune	Tune	0
+11	gain	Gain	0
+12	v0_tune	Kick Tune	0
+12	v0_decay	Kick Decay	0
+12	v0_punch	Kick Punch	0
+12	v0_tone	Kick Tone	0
+12	v0_drive	Kick Drive	0
+12	v0_level	Kick Level	0
+12	v0_pan	Kick Pan	0
+12	v1_tune	Snare Tune	0
+12	v1_decay	Snare Decay	0
+12	v1_punch	Snare Punch	0
+12	v1_tone	Snare Tone	0
+12	v1_drive	Snare Drive	0
+12	v1_level	Snare Level	0
+12	v1_pan	Snare Pan	0
+12	v2_tune	Clap Tune	0
+12	v2_decay	Clap Decay	0
+12	v2_punch	Clap Punch	0
+12	v2_tone	Clap Tone	0
+12	v2_drive	Clap Drive	0
+12	v2_level	Clap Level	0
+12	v2_pan	Clap Pan	0
+12	v3_tune	Rim Tune	0
+12	v3_decay	Rim Decay	0
+12	v3_punch	Rim Punch	0
+12	v3_tone	Rim Tone	0
+12	v3_drive	Rim Drive	0
+12	v3_level	Rim Level	0
+12	v3_pan	Rim Pan	0
+12	v4_tune	Closed Hat Tune	0
+12	v4_decay	Closed Hat Decay	0
+12	v4_punch	Closed Hat Punch	0
+12	v4_tone	Closed Hat Tone	0
+12	v4_drive	Closed Hat Drive	0
+12	v4_level	Closed Hat Level	0
+12	v4_pan	Closed Hat Pan	0
+12	v5_tune	Open Hat Tune	0
+12	v5_decay	Open Hat Decay	0
+12	v5_punch	Open Hat Punch	0
+12	v5_tone	Open Hat Tone	0
+12	v5_drive	Open Hat Drive	0
+12	v5_level	Open Hat Level	0
+12	v5_pan	Open Hat Pan	0
+12	v6_tune	Tom Tune	0
+12	v6_decay	Tom Decay	0
+12	v6_punch	Tom Punch	0
+12	v6_tone	Tom Tone	0
+12	v6_drive	Tom Drive	0
+12	v6_level	Tom Level	0
+12	v6_pan	Tom Pan	0
+12	v7_tune	Perc Tune	0
+12	v7_decay	Perc Decay	0
+12	v7_punch	Perc Punch	0
+12	v7_tone	Perc Tone	0
+12	v7_drive	Perc Drive	0
+12	v7_level	Perc Level	0
+12	v7_pan	Perc Pan	0
+12	swing	Perform Swing	0
+12	humanize	Perform Humanize	0
+12	accent	Perform Accent	0
+12	volume	Master Volume	0
+12	v0_start	Kick Start	0
+12	v0_length	Kick Length	0
+12	v0_reverse	Kick Reverse	0
+12	v1_start	Snare Start	0
+12	v1_length	Snare Length	0
+12	v1_reverse	Snare Reverse	0
+12	v2_start	Clap Start	0
+12	v2_length	Clap Length	0
+12	v2_reverse	Clap Reverse	0
+12	v3_start	Rim Start	0
+12	v3_length	Rim Length	0
+12	v3_reverse	Rim Reverse	0
+12	v4_start	Closed Hat Start	0
+12	v4_length	Closed Hat Length	0
+12	v4_reverse	Closed Hat Reverse	0
+12	v5_start	Open Hat Start	0
+12	v5_length	Open Hat Length	0
+12	v5_reverse	Open Hat Reverse	0
+12	v6_start	Tom Start	0
+12	v6_length	Tom Length	0
+12	v6_reverse	Tom Reverse	0
+12	v7_start	Perc Start	0
+12	v7_length	Perc Length	0
+12	v7_reverse	Perc Reverse	0
+12	glue	Master Glue	0
+12	macro1	Macro 1	0
+12	macro2	Macro 2	0
+12	macro3	Macro 3	0
+12	macro4	Macro 4	0
+12	macro5	Macro 5	0
+12	macro6	Macro 6	0
+12	macro7	Macro 7	0
+12	macro8	Macro 8	0
+12	bank	Perform Bank	4
+12	bank_switch	Perform Bank Switch	2
+13	tune	Master Tune	0
+13	glide	Glide Time	0
+13	glideon	Glide On	0
+13	modmix	Mod Mix	0
+13	oscmodon	Osc-Mod On	0
+13	filtmodon	Filter-Mod On	0
+13	osc3kbd	Osc3 Keyboard	0
+13	drift	Drift	0
+13	legato	Legato Mode	0
+13	decayon	Decay On	0
+13	a440	A-440 Tone	0
+13	bendrange	Bend Range	0
+13	priority	Note Priority	0
+13	unison	Unison Voices	0
+13	unidetune	Unison Detune	0
+13	volume	Output Volume	0
+13	basscomp	Bass Compensation	0
+13	velvca	Velocity Amp	0
+13	velvcf	Velocity Filter	0
+13	bend	Pitch Bend	0
+13	modwheel	Mod Wheel	0
+13	o1range	Osc1 Range	0
+13	o1wave	Osc1 Wave	0
+13	o2range	Osc2 Range	0
+13	o2tune	Osc2 Tune	0
+13	o2wave	Osc2 Wave	0
+13	o3range	Osc3 Range	0
+13	o3tune	Osc3 Tune	0
+13	o3wave	Osc3 Wave	0
+13	mix1lvl	Mixer Osc1 Level	0
+13	mix1on	Mixer Osc1 On	0
+13	mix2lvl	Mixer Osc2 Level	0
+13	mix2on	Mixer Osc2 On	0
+13	mix3lvl	Mixer Osc3 Level	0
+13	mix3on	Mixer Osc3 On	0
+13	noiselvl	Mixer Noise Level	0
+13	noiseon	Mixer Noise On	0
+13	noisetype	Mixer Noise Type	0
+13	extlvl	Mixer External Level	0
+13	exton	Mixer External On	0
+13	feedback	Mixer Feedback	0
+13	cutoff	Filter Cutoff	0
+13	emph	Filter Emphasis	0
+13	contour	Filter Contour	0
+13	kbd1	Filter Keyboard 1/3	0
+13	kbd2	Filter Keyboard 2/3	0
+13	fattack	Filter-Env Attack	0
+13	fdecay	Filter-Env Decay	0
+13	fsustain	Filter-Env Sustain	0
+13	aattack	Amp-Env Attack	0
+13	adecay	Amp-Env Decay	0
+13	asustain	Amp-Env Sustain	0
+13	fdcurve	Filter-Env Decay Curve	0
+13	frcurve	Filter-Env Release Curve	0
+13	fenvexp	Filter-Env Exp	0
+13	adcurve	Amp-Env Decay Curve	0
+13	arcurve	Amp-Env Release Curve	0
+13	aenvexp	Amp-Env Exp	0
+14	tune	Master Tune	0
+14	bend	Pitch Bend	0
+14	modwheel	Mod Wheel	0
+14	aftertouch	Aftertouch Amount	0
+14	bendrange	Bend Range	0
+14	glide	Glide Time	0
+14	glidemode	Glide Mode	0
+14	voicemode	Voice Mode	0
+14	polyphony	Voice Count	0
+14	alloc	Voice Allocation	0
+14	unison	Unison Stack	0
+14	unidetune	Unison Detune	0
+14	releaseon	Release Switch	0
+14	drift	Vintage Drift	0
+14	seed	Vintage Seed	0
+14	volume	Output Volume	0
+14	spread	Output Spread	0
+14	velamp	Velocity Amp	0
+14	velfilt	Velocity Filter	0
+14	atcutoff	Aftertouch Cutoff	0
+14	atlfo	Aftertouch LFO	0
+14	noisefloor	Analog Noise-Floor	0
+14	lowcomp	Filter Bass-Comp	0
+14	oversample	Quality Oversampling	0
+14	oaoct	Osc A Octave	0
+14	oasemi	Osc A Semitone	0
+14	oafine	Osc A Fine	0
+14	oasaw	Osc A Saw	0
+14	oapulse	Osc A Pulse	0
+14	oapw	Osc A Pulse-Width	0
+14	oasync	Osc A Sync	0
+14	oboct	Osc B Octave	0
+14	obsemi	Osc B Semitone	0
+14	obfine	Osc B Fine	0
+14	obsaw	Osc B Saw	0
+14	obtri	Osc B Triangle	0
+14	obpulse	Osc B Pulse	0
+14	obpw	Osc B Pulse-Width	0
+14	oblofreq	Osc B Lo-Freq	0
+14	obkbd	Osc B Keyboard	0
+14	mixa	Mixer Osc-A Level	0
+14	mixaon	Mixer Osc-A On	0
+14	mixb	Mixer Osc-B Level	0
+14	mixbon	Mixer Osc-B On	0
+14	mixnoise	Mixer Noise Level	0
+14	mixnoiseon	Mixer Noise On	0
+14	noisecolor	Mixer Noise Color	0
+14	cutoff	Filter Cutoff	0
+14	reso	Filter Resonance	0
+14	fenvamt	Filter Env-Amount	0
+14	keytrk	Filter Key-Track	0
+14	fattack	Filter-Env Attack	0
+14	fdecay	Filter-Env Decay	0
+14	fsustain	Filter-Env Sustain	0
+14	frelease	Filter-Env Release	0
+14	aattack	Amp-Env Attack	0
+14	adecay	Amp-Env Decay	0
+14	asustain	Amp-Env Sustain	0
+14	arelease	Amp-Env Release	0
+14	lforate	LFO Rate	0
+14	lfosaw	LFO Saw	0
+14	lfotri	LFO Triangle	0
+14	lfosquare	LFO Square	0
+14	lfoamt	LFO Initial-Amount	0
+14	lfosync	LFO Tempo-Sync	0
+14	wmmix	Wheel-Mod Source-Mix	0
+14	wmfreqa	Wheel-Mod Freq-A	0
+14	wmfreqb	Wheel-Mod Freq-B	0
+14	wmpwa	Wheel-Mod PW-A	0
+14	wmpwb	Wheel-Mod PW-B	0
+14	wmfilter	Wheel-Mod Filter	0
+14	pmenv	Poly-Mod Filter-Env	0
+14	pmoscb	Poly-Mod Osc-B	0
+14	pmfreqa	Poly-Mod Freq-A	0
+14	pmpwa	Poly-Mod PW-A	0
+14	pmfilter	Poly-Mod Filter	0
+14	fdcurve	Filter-Env Decay Curve	0
+14	frcurve	Filter-Env Release Curve	0
+14	fenvexp	Filter-Env Exp	0
+14	adcurve	Amp-Env Decay Curve	0
+14	arcurve	Amp-Env Release Curve	0
+14	aenvexp	Amp-Env Exp	0
+15	tune	Master Tune	0
+15	bend	Control Pitch-Bend	0
+15	modwheel	Control Mod-Wheel	0
+15	aftertouch	Control Aftertouch	0
+15	bendrange	Control Bend-Range	0
+15	volume	Output Volume	0
+15	oversample	Output Oversampling	0
+15	voicemode	Voice Mode	0
+15	truepoly	Voice True-Poly	0
+15	multitrig	Voice Multi-Trig	0
+15	unison	Voice Unison-Detune	0
+15	drift	Voice Drift	0
+15	glide	Voice Glide-Time	0
+15	glidetype	Voice Glide-Type	0
+15	glidegated	Voice Glide-Gated	0
+15	velvca	Output Velocity-VCA	0
+15	atcut	Output Aftertouch-Cutoff	0
+15	o1oct	Osc 1 Octave	0
+15	o1wave	Osc 1 Wave	0
+15	o2oct	Osc 2 Octave	0
+15	o2freq	Osc 2 Frequency	0
+15	o2wave	Osc 2 Wave	0
+15	o2sync	Osc 2 Sync	0
+15	o3oct	Osc 3 Octave	0
+15	o3freq	Osc 3 Frequency	0
+15	o3wave	Osc 3 Wave	0
+15	o4oct	Osc 4 Octave	0
+15	o4freq	Osc 4 Frequency	0
+15	o4wave	Osc 4 Wave	0
+15	o4sync	Osc 4 Sync	0
+15	pw	Osc Pulse-Width	0
+15	mix1	Mixer Osc-1	0
+15	mix2	Mixer Osc-2	0
+15	mix3	Mixer Osc-3	0
+15	mix4	Mixer Osc-4	0
+15	mixnoise	Mixer Noise	0
+15	mixext	Mixer Ext	0
+15	noisecolor	Mixer Noise-Color	0
+15	mixdrive	Mixer Drive	0
+15	filtmode	Filter Mode	0
+15	cutoff	Filter Cutoff	0
+15	reso	Filter Resonance	0
+15	spacing	Filter Spacing	0
+15	fenvamt	Filter Env-Amount	0
+15	kbdtrk	Filter Key-Track	0
+15	basscomp	Filter Bass-Comp	0
+15	fattack	Filter-Env Attack	0
+15	fdecay	Filter-Env Decay	0
+15	fsustain	Filter-Env Sustain	0
+15	frelease	Filter-Env Release	0
+15	aattack	Amp-Env Attack	0
+15	adecay	Amp-Env Decay	0
+15	asustain	Amp-Env Sustain	0
+15	arelease	Amp-Env Release	0
+15	lfowave	LFO Wave	0
+15	lforate	LFO Rate	0
+15	lfosync	LFO Tempo-Sync	0
+15	lfopitch	LFO Pitch	0
+15	lfocut	LFO Cutoff	0
+15	lfopwm	LFO PWM	0
+15	lfodest	LFO Destination	0
+15	dlytime	Delay Time	0
+15	dlyspacing	Delay Spacing	0
+15	dlyfb	Delay Feedback	0
+15	dlymix	Delay Mix	0
+15	dlyping	Delay Ping-Pong	0
+15	dlydigital	Delay Digital	0
+15	seqmode	Seq Mode	0
+15	seqrate	Seq Rate	0
+15	seqswing	Seq Swing	0
+15	seqorder	Seq Order	0
+15	seqlatch	Seq Latch	0
+15	seqlen	Seq Length	0
+15	seqratchet	Seq Ratchet	0
+15	arpoct	Seq Arp-Octaves	0
+15	st1	Seq-Type Step-01	0
+15	st2	Seq-Type Step-02	0
+15	st3	Seq-Type Step-03	0
+15	st4	Seq-Type Step-04	0
+15	st5	Seq-Type Step-05	0
+15	st6	Seq-Type Step-06	0
+15	st7	Seq-Type Step-07	0
+15	st8	Seq-Type Step-08	0
+15	st9	Seq-Type Step-09	0
+15	st10	Seq-Type Step-10	0
+15	st11	Seq-Type Step-11	0
+15	st12	Seq-Type Step-12	0
+15	st13	Seq-Type Step-13	0
+15	st14	Seq-Type Step-14	0
+15	st15	Seq-Type Step-15	0
+15	st16	Seq-Type Step-16	0
+15	sp1	Seq-Pitch Step-01	0
+15	sp2	Seq-Pitch Step-02	0
+15	sp3	Seq-Pitch Step-03	0
+15	sp4	Seq-Pitch Step-04	0
+15	sp5	Seq-Pitch Step-05	0
+15	sp6	Seq-Pitch Step-06	0
+15	sp7	Seq-Pitch Step-07	0
+15	sp8	Seq-Pitch Step-08	0
+15	sp9	Seq-Pitch Step-09	0
+15	sp10	Seq-Pitch Step-10	0
+15	sp11	Seq-Pitch Step-11	0
+15	sp12	Seq-Pitch Step-12	0
+15	sp13	Seq-Pitch Step-13	0
+15	sp14	Seq-Pitch Step-14	0
+15	sp15	Seq-Pitch Step-15	0
+15	sp16	Seq-Pitch Step-16	0
+15	atten1	Patch Atten-1	0
+15	atten2	Patch Atten-2	0
+15	c1src	Patch-Source Cable-01	0
+15	c1dst	Patch-Dest Cable-01	0
+15	c1amt	Patch-Depth Cable-01	0
+15	c2src	Patch-Source Cable-02	0
+15	c2dst	Patch-Dest Cable-02	0
+15	c2amt	Patch-Depth Cable-02	0
+15	c3src	Patch-Source Cable-03	0
+15	c3dst	Patch-Dest Cable-03	0
+15	c3amt	Patch-Depth Cable-03	0
+15	c4src	Patch-Source Cable-04	0
+15	c4dst	Patch-Dest Cable-04	0
+15	c4amt	Patch-Depth Cable-04	0
+15	c5src	Patch-Source Cable-05	0
+15	c5dst	Patch-Dest Cable-05	0
+15	c5amt	Patch-Depth Cable-05	0
+15	c6src	Patch-Source Cable-06	0
+15	c6dst	Patch-Dest Cable-06	0
+15	c6amt	Patch-Depth Cable-06	0
+15	c7src	Patch-Source Cable-07	0
+15	c7dst	Patch-Dest Cable-07	0
+15	c7amt	Patch-Depth Cable-07	0
+15	c8src	Patch-Source Cable-08	0
+15	c8dst	Patch-Dest Cable-08	0
+15	c8amt	Patch-Depth Cable-08	0
+15	c9src	Patch-Source Cable-09	0
+15	c9dst	Patch-Dest Cable-09	0
+15	c9amt	Patch-Depth Cable-09	0
+15	c10src	Patch-Source Cable-10	0
+15	c10dst	Patch-Dest Cable-10	0
+15	c10amt	Patch-Depth Cable-10	0
+15	c11src	Patch-Source Cable-11	0
+15	c11dst	Patch-Dest Cable-11	0
+15	c11amt	Patch-Depth Cable-11	0
+15	c12src	Patch-Source Cable-12	0
+15	c12dst	Patch-Dest Cable-12	0
+15	c12amt	Patch-Depth Cable-12	0
+15	fdcurve	Filter Env Decay Curve	0
+15	frcurve	Filter Env Release Curve	0
+15	fenvexp	Filter Env Exp	0
+15	adcurve	Amp Env Decay Curve	0
+15	arcurve	Amp Env Release Curve	0
+15	aenvexp	Amp Env Exp	0
+16	model	Model	0
+16	hard	Hammer Hardness	0
+16	velhard	Hammer Vel-Hardness	0
+16	noise	Hammer Noise	0
+16	decay	Resonator Decay	0
+16	body	Resonator Body	0
+16	bright	Resonator Bright	0
+16	keybright	Resonator Key-Bright	0
+16	sym	Pickup Symmetry	0
+16	dist	Pickup Distance	0
+16	pupos	Pickup Position	0
+16	damper	Damper Amount	0
+16	relnoise	Damper Release-Noise	0
+16	pedal	Damper Pedal	0
+16	tune	Play Tune	0
+16	age	Play Age	0
+16	stretch	Play Stretch	0
+16	voices	Play Voices	0
+16	preon	Preamp On	0
+16	drive	Preamp Drive	0
+16	bass	Preamp Bass	0
+16	treble	Preamp Treble	0
+16	tremon	Tremolo On	0
+16	tremmode	Tremolo Mode	0
+16	tremsync	Tremolo Sync	0
+16	tremrate	Tremolo Rate	0
+16	tremdepth	Tremolo Depth	0
+16	phaseron	Phaser On	0
+16	phaserrate	Phaser Rate	0
+16	phaserdepth	Phaser Depth	0
+16	choruson	Chorus On	0
+16	chorusmix	Chorus Mix	0
+16	cab	Cabinet Type	0
+16	volume	Output Volume	0
+16	pan	Output Pan	0
+16	view	View	0
+17	volume	Out Volume	0
+17	pan	Out Pan	0
+17	transpose	Pitch Transpose	0
+17	detune	Pitch Detune	0
+17	attack	Env Attack	0
+17	decay	Env Decay	0
+17	sustain	Env Sustain	0
+17	release	Env Release	0
+17	filtertype	Filter Type	0
+17	cutoff	Filter Cutoff	0
+17	resonance	Filter Resonance	0
+17	voicemode	Voice Mode	0
+17	keytrack	Filter Keytrack	0
+17	velamount	Voice Velocity	0
+17	glide	Voice Glide	0
+17	pitchtrack	Pitch Keytrack	0
+17	envcutoff	Filter Env On	0
+17	envamount	Filter Env Amount	0
+17	output	Out Level	0
+17	polyphony	Voice Polyphony	0
+17	perkey	Voice Per Key	0
+17	oldfade	Voice Old Fade	0
+17	relon	Release Triggers	0
+17	relvol	Release Volume	0
+17	rellen	Release Length	0
+17	velcurve	Voice Vel Curve	0
+17	pedal	Voice Pedal	0
+17	bendrange	MPE Bend Range	0
+17	mpepressure	MPE Pressure	0
+17	mpeslide	MPE Slide	0
+17	view	View	0
+17	dcurve	Env Decay Curve	0
+17	rcurve	Env Release Curve	0
+17	envexp	Env Exp	0
+18	mode	Patch Mode	3
+18	splitkey	Patch SplitKey	128
+18	share	Patch VoiceShare	5
+18	voices	Patch Voices	9
+18	padx	Pad X	0
+18	pady	Pad Y	0
+18	padz	Pad Z	0
+18	bendrange	Patch BendRange	4
+18	seq.on	Sequencer On	2
+18	seq.kind	Sequencer Kind	2
+18	seq.pattern	Sequencer Pattern	8
+18	seq.rate	Sequencer Rate	6
+18	seq.swing	Sequencer Swing	0
+18	seq.latch	Sequencer Latch	2
+18	seq.transpose	Sequencer Transpose	2
+18	seq.target	Sequencer Target	3
+18	arp.mode	Arp Mode	6
+18	arp.oct	Arp Octaves	4
+18	arp.gate	Arp Gate	0
+18	arp.hold	Arp Hold	2
+18	view	View	2
+18	part.morph	Morph	0
+18	part.voicemode	Voice Mode	4
+18	part.glide	Voice Glide	0
+18	part.glidelegato	Voice GlideLegato	2
+18	part.octave	Voice Octave	5
+18	part.vol	Out Volume	0
+18	part.pan	Out Pan	0
+18	part.fxon	Effects On	2
+18	part.macro1	Macros Macro1	0
+18	part.macro2	Macros Macro2	0
+18	part.macro3	Macros Macro3	0
+18	part.macro4	Macros Macro4	0
+18	part.macro5	Macros Macro5	0
+18	part.macro6	Macros Macro6	0
+18	part.macro7	Macros Macro7	0
+18	part.macro8	Macros Macro8	0
+18	side.o1wave	Osc1 Wave	0
+18	side.o1pw	Osc1 PW	0
+18	side.o1metal	Osc1 Metal	0
+18	side.o1coarse	Osc1 Coarse	49
+18	side.o1fine	Osc1 Fine	0
+18	side.o1level	Osc1 Level	0
+18	side.o1bal	Osc1 Filter	0
+18	side.o2wave	Osc2 Wave	0
+18	side.o2pw	Osc2 PW	0
+18	side.o2metal	Osc2 Metal	0
+18	side.o2coarse	Osc2 Coarse	49
+18	side.o2fine	Osc2 Fine	0
+18	side.o2level	Osc2 Level	0
+18	side.o2bal	Osc2 Filter	0
+18	side.sync	Osc2 Sync	2
+18	side.fm21	Osc2 FM	0
+18	side.fmfilt	Osc2 FilterFM	0
+18	side.o2lo	Osc2 LowFreq	2
+18	side.noiselevel	Noise Level	0
+18	side.noisecolor	Noise Colour	0
+18	side.noisebal	Noise Filter	0
+18	side.mmcut	Multimode Cutoff	0
+18	side.mmres	Multimode Resonance	0
+18	side.mmmode	Multimode Mode	0
+18	side.mmkey	Multimode KeyTrack	0
+18	side.mmenv	Multimode Env	0
+18	side.ldcut	Ladder Cutoff	0
+18	side.ldres	Ladder Resonance	0
+18	side.ldslope	Ladder Slope	2
+18	side.ldkey	Ladder KeyTrack	0
+18	side.ldenv	Ladder Env	0
+18	side.route	Filters Route	0
+18	side.brute	Filters Brute	0
+18	side.drive	Filters Drive	0
+18	side.fenva	FilterEnv Attack	0
+18	side.fenvd	FilterEnv Decay	0
+18	side.fenvs	FilterEnv Sustain	0
+18	side.fenvr	FilterEnv Release	0
+18	side.fenvvel	FilterEnv Velocity	0
+18	side.fenvcurve	FilterEnv Curve	0
+18	side.aenva	AmpEnv Attack	0
+18	side.aenvd	AmpEnv Decay	0
+18	side.aenvs	AmpEnv Sustain	0
+18	side.aenvr	AmpEnv Release	0
+18	side.aenvvel	AmpEnv Velocity	0
+18	side.aenvcurve	AmpEnv Curve	0
+18	side.menvdly	ModEnv Delay	0
+18	side.menva	ModEnv Attack	0
+18	side.menvd	ModEnv Decay	0
+18	side.menvs	ModEnv Sustain	0
+18	side.menvr	ModEnv Release	0
+18	side.menvvel	ModEnv Velocity	0
+18	side.menvloop	ModEnv Loop	2
+18	side.lfo1shape	LFO1 Shape	6
+18	side.lfo1rate	LFO1 Rate	0
+18	side.lfo1sync	LFO1 Sync	2
+18	side.lfo1div	LFO1 Division	14
+18	side.lfo1mode	LFO1 Mode	2
+18	side.lfo1retrig	LFO1 Retrigger	2
+18	side.lfo1fade	LFO1 Fade	0
+18	side.lfo1amt	LFO1 Amount	0
+18	side.lfo2shape	LFO2 Shape	6
+18	side.lfo2rate	LFO2 Rate	0
+18	side.lfo2sync	LFO2 Sync	2
+18	side.lfo2div	LFO2 Division	14
+18	side.lfo2mode	LFO2 Mode	2
+18	side.lfo2retrig	LFO2 Retrigger	2
+18	side.lfo2fade	LFO2 Fade	0
+18	side.lfo2amt	LFO2 Amount	0
+18	side.lfo3shape	LFO3 Shape	6
+18	side.lfo3rate	LFO3 Rate	0
+18	side.lfo3sync	LFO3 Sync	2
+18	side.lfo3div	LFO3 Division	14
+18	side.lfo3mode	LFO3 Mode	2
+18	side.lfo3retrig	LFO3 Retrigger	2
+18	side.lfo3fade	LFO3 Fade	0
+18	side.lfo3amt	LFO3 Amount	0
+18	side.lfo3sym	LFO3 Symmetry	0
+18	side.lfo3curve	LFO3 Curve	0
+18	side.vibamt	Perform Vibrato	0
+18	side.drift	Voice Drift	0
+18	side.unidetune	Voice UniDetune	0
+18	side.spread	Voice Spread	0
+18	side.spreadmode	Voice SpreadMode	3
+18	side.modfxtype	ModFX Type	4
+18	side.modfxrate	ModFX Rate	0
+18	side.modfxdepth	ModFX Depth	0
+18	side.modfxmix	ModFX Mix	0
+18	side.dlytime	Delay Time	0
+18	side.dlysync	Delay Sync	2
+18	side.dlydiv	Delay Division	8
+18	side.dlyfb	Delay Feedback	0
+18	side.dlypingpong	Delay PingPong	2
+18	side.dlymix	Delay Mix	0
+18	side.revsize	Reverb Size	0
+18	side.revdamp	Reverb Damping	0
+18	side.revmix	Reverb Mix	0
+18	side.modfxon	ModFX On	2
+18	side.dlyon	Delay On	2
+18	side.revon	Reverb On	2
+18	side.m1amt	Routing Depth1	0
+18	side.m2amt	Routing Depth2	0
+18	side.m3amt	Routing Depth3	0
+18	side.m4amt	Routing Depth4	0
+18	side.m5amt	Routing Depth5	0
+18	side.m6amt	Routing Depth6	0
+18	side.m7amt	Routing Depth7	0
+18	side.m8amt	Routing Depth8	0
+18	side.m9amt	Routing Depth9	0
+18	side.m10amt	Routing Depth10	0
+18	side.m11amt	Routing Depth11	0
+18	side.m12amt	Routing Depth12	0
+18	side.m13amt	Routing Depth13	0
+18	side.m14amt	Routing Depth14	0
+18	side.m15amt	Routing Depth15	0
+18	side.m16amt	Routing Depth16	0
+18	side.m17amt	Routing Depth17	0
+18	side.m18amt	Routing Depth18	0
+18	side.m19amt	Routing Depth19	0
+18	side.m20amt	Routing Depth20	0
+18	side.m21amt	Routing Depth21	0
+18	side.m22amt	Routing Depth22	0
+18	side.m23amt	Routing Depth23	0
+18	side.m24amt	Routing Depth24	0
+18	side.m25amt	Routing Depth25	0
+18	side.m26amt	Routing Depth26	0
+18	side.m27amt	Routing Depth27	0
+18	side.m28amt	Routing Depth28	0
+18	side.m29amt	Routing Depth29	0
+18	side.m30amt	Routing Depth30	0
+18	side.m31amt	Routing Depth31	0
+18	side.m32amt	Routing Depth32	0
+18	side.m33amt	Routing Depth33	0
+18	side.m34amt	Routing Depth34	0
+18	side.m35amt	Routing Depth35	0
+18	side.m36amt	Routing Depth36	0
+18	side.m37amt	Routing Depth37	0
+18	side.m38amt	Routing Depth38	0
+18	side.m39amt	Routing Depth39	0
+18	side.m40amt	Routing Depth40	0
+18	side.m41amt	Routing Depth41	0
+18	side.m42amt	Routing Depth42	0
+18	side.m43amt	Routing Depth43	0
+18	side.m44amt	Routing Depth44	0
+18	side.m45amt	Routing Depth45	0
+18	side.m46amt	Routing Depth46	0
+18	side.m47amt	Routing Depth47	0
+18	side.m48amt	Routing Depth48	0
+18	side.m49amt	Routing Depth49	0
+18	side.m50amt	Routing Depth50	0
+18	side.m51amt	Routing Depth51	0
+18	side.m52amt	Routing Depth52	0
+18	side.m53amt	Routing Depth53	0
+18	side.m54amt	Routing Depth54	0
+18	side.m55amt	Routing Depth55	0
+18	side.m56amt	Routing Depth56	0
+18	side.m57amt	Routing Depth57	0
+18	side.m58amt	Routing Depth58	0
+18	side.m59amt	Routing Depth59	0
+18	side.m60amt	Routing Depth60	0
+18	side.m61amt	Routing Depth61	0
+18	side.m62amt	Routing Depth62	0
+18	side.m63amt	Routing Depth63	0
+18	side.m64amt	Routing Depth64	0
+18	side.fenvdcurve	FilterEnv Decay Curve	0
+18	side.fenvrcurve	FilterEnv Release Curve	0
+18	side.fenvexp	FilterEnv Exp	2
+18	side.aenvdcurve	AmpEnv Decay Curve	0
+18	side.aenvrcurve	AmpEnv Release Curve	0
+18	side.aenvexp	AmpEnv Exp	2
+18	side.menvdcurve	ModEnv Decay Curve	0
+18	side.menvrcurve	ModEnv Release Curve	0
+18	side.menvexp	ModEnv Exp	2

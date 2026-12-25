@@ -350,6 +350,133 @@ fn session_receipts_and_transitions_report_actual_callback_state() {
 }
 
 #[test]
+fn conditional_cancellation_checks_the_pending_launch_at_dispatch() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    control.play();
+    audio.process(&mut [[0.0; 2]; 1]);
+
+    control.queue_scene(FIRST, 0).unwrap();
+    audio.process(&mut []);
+    assert_eq!(control.snapshot().pending_scene, Some(0));
+    control.poll_session_receipt().unwrap();
+
+    control.queue_scene(FIRST, 1).unwrap();
+    let replaced = control.cancel_scene_if_pending(FIRST, 0).unwrap();
+    let exact = control.cancel_scene_if_pending(FIRST, 1).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    control.poll_session_receipt().unwrap();
+    for (id, was_pending) in [(replaced, false), (exact, true)] {
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, id);
+        assert_eq!(receipt.outcome, SessionOutcome::Canceled { was_pending });
+    }
+    assert_eq!(control.snapshot().pending_scene, None);
+
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    audio.process(&mut []);
+    control.poll_session_receipt().unwrap();
+    control.queue_slot(FIRST, 0, 1).unwrap();
+    let replaced = control.cancel_slot_if_pending(FIRST, 0, 0).unwrap();
+    let exact = control.cancel_slot_if_pending(FIRST, 0, 1).unwrap();
+    let absent = control
+        .cancel_slot_if_pending(FIRST, usize::MAX, 1)
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    control.poll_session_receipt().unwrap();
+    for (id, track, was_pending) in [
+        (replaced, 0, false),
+        (exact, 0, true),
+        (absent, usize::MAX, false),
+    ] {
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, id);
+        assert_eq!(
+            receipt.outcome,
+            SessionOutcome::SlotCanceled { track, was_pending }
+        );
+    }
+    audio.process(&mut [[0.0; 2]; 256]);
+    assert!(control.poll_session_event().is_none());
+}
+
+#[test]
+fn return_track_at_dispatch_emits_only_its_transition_and_respects_stamps() {
+    let track = json!({
+        "type": 1,
+        "instrument": { "kind": 0 },
+        "sessionSlots": [{ "scene": 0, "lengthBeats": 1, "notes": [{ "pitch": 60, "length": 0.5 }] }]
+    });
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "sceneCount": 1, "session": { "launchQuant": 0 },
+            "tracks": [track.clone(), track]
+        }))
+        .unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&document, RATE).unwrap(), FIRST);
+    control.queue_scene(FIRST, 0).unwrap();
+    control.play();
+    audio.process(&mut [[0.0; 2]; 64]);
+    control.poll_session_receipt().unwrap();
+    for track in [0, 1] {
+        assert_eq!(
+            control.poll_session_event().unwrap().kind,
+            SessionEventKind::Transition(SessionTransition {
+                track,
+                scene: 0,
+                frame: 0,
+                started: true,
+            })
+        );
+    }
+    let returned = control.return_track_to_arrangement(FIRST, 0).unwrap();
+    control.read_slot(FIRST, 0).unwrap();
+    control.read_slot(FIRST, 1).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, returned);
+    assert_eq!(receipt.outcome, SessionOutcome::TrackReturned { track: 0 });
+    for (track, active) in [(0, None), (1, Some(0))] {
+        assert!(matches!(
+            control.poll_session_receipt().unwrap().outcome,
+            SessionOutcome::SlotState { track: actual, active: current, .. }
+                if actual == track && current == active
+        ));
+    }
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 64,
+            started: false,
+        })
+    );
+    audio.process(&mut [[0.0; 2]; 1]);
+    assert!(control.poll_session_event().is_none());
+
+    let old = [
+        control.return_track_to_arrangement(FIRST, 1).unwrap(),
+        control.cancel_scene_if_pending(FIRST, 0).unwrap(),
+        control.cancel_slot_if_pending(FIRST, 1, 0).unwrap(),
+    ];
+    let next_project = GraphStamp {
+        generation: FIRST.generation + 1,
+        revision: 0,
+    };
+    control.publish(next_project, session_renderer()).unwrap();
+    assert_eq!(
+        control.cancel_scene_if_pending(FIRST, 0),
+        Err(SessionSubmitError::Stale)
+    );
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    for id in old {
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, id);
+        assert_eq!(receipt.outcome, SessionOutcome::Stale);
+    }
+}
+
+#[test]
 fn launch_from_stopped_leaves_arrangement_silent_until_return() {
     let source = impulse();
     let mut manifest = source.manifest().clone();

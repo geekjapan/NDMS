@@ -71,6 +71,8 @@ pub(super) fn prepare(
         write: 0,
         quiet: 0,
         reduction: 0.0,
+        meter: None,
+        window: 1.0,
         gate: Gate::default(),
         filter_state: [[0.0; 2]; 2],
         pattern: Pattern::default(),
@@ -84,9 +86,85 @@ struct Shutter {
     write: usize,
     quiet: usize,
     reduction: f32,
+    meter: Option<Box<GateMeter>>,
+    window: f64,
     gate: Gate,
     filter_state: [[f32; 2]; 2],
     pattern: Pattern,
+}
+
+struct GateMeter {
+    levels: [f32; 3],
+    column: [f32; 3],
+    history: [[f32; 128]; 3],
+    column_samples: usize,
+    cursor: usize,
+    triggers: [u64; 64],
+    trigger_count: usize,
+    recent_triggers: usize,
+    gain: f32,
+    open_ratio: f32,
+    peak_reduction: f32,
+    bpm: f32,
+    external: bool,
+    pattern_beats: f32,
+}
+
+impl Default for GateMeter {
+    fn default() -> Self {
+        Self {
+            levels: [0.0; 3],
+            column: [0.0, 1.0, 0.0],
+            history: [[-120.0; 128], [0.0; 128], [-120.0; 128]],
+            column_samples: 0,
+            cursor: 0,
+            triggers: [0; 64],
+            trigger_count: 0,
+            recent_triggers: 0,
+            gain: 1.0,
+            open_ratio: 0.0,
+            peak_reduction: 0.0,
+            bpm: 120.0,
+            external: false,
+            pattern_beats: 0.0,
+        }
+    }
+}
+
+fn meter_db(level: f32) -> f32 {
+    20.0 * level.max(1e-6).log10()
+}
+
+impl GateMeter {
+    fn sample(
+        &mut self,
+        levels: [f32; 3],
+        gain: f32,
+        detector: f32,
+        release: f32,
+        column_size: usize,
+    ) {
+        for (prior, peak) in self.levels.iter_mut().zip(levels) {
+            *prior = if peak > *prior {
+                peak
+            } else {
+                peak + release * (*prior - peak)
+            };
+        }
+        self.gain = gain;
+        self.column[0] = self.column[0].max(levels[0]);
+        self.column[1] = self.column[1].min(gain);
+        self.column[2] = self.column[2].max(detector);
+        self.column_samples += 1;
+        if self.column_samples >= column_size {
+            self.history[0][self.cursor] = meter_db(self.column[0]);
+            self.history[1][self.cursor] = self.column[1];
+            self.history[2][self.cursor] = meter_db(self.column[2]);
+            self.cursor = (self.cursor + 1) % 128;
+            self.column = [0.0, 1.0, 0.0];
+            self.column_samples = 0;
+        }
+    }
 }
 
 struct Gate {
@@ -226,11 +304,31 @@ impl Processor for Shutter {
         }
         self.pattern.next_beat = Some(context.beat + frames.len() as f64 / spb);
         let output_beat = context.beat - lookahead as f64 / spb;
+        let meter_release = pole(80.0, self.rate);
+        let ratio_release = pole((self.window * 1000.0) as f32, self.rate);
+        let column_size = (self.window * self.rate / 128.0).round().max(1.0) as usize;
+        if let Some(meter) = &mut self.meter {
+            meter.bpm = context.bpm as f32;
+            meter.external = sidechain.is_some();
+            meter.pattern_beats = if locked { beats as f32 } else { 0.0 };
+        }
 
         let quiet_limit = 16_384 + self.delay.len();
         let silent =
             is_silent(frames) && sidechain.is_none_or(|key| is_silent(&key.frames[..frames.len()]));
         if silent && self.quiet > quiet_limit {
+            if let Some(meter) = &mut self.meter {
+                for _ in 0..frames.len() {
+                    meter.sample(
+                        [0.0; 3],
+                        meter.gain,
+                        self.gate.detector,
+                        meter_release,
+                        column_size,
+                    );
+                    meter.open_ratio *= ratio_release;
+                }
+            }
             if pattern {
                 if locked {
                     let cycles =
@@ -272,12 +370,15 @@ impl Processor for Shutter {
             let mut key = sidechain.map_or(0.5 * (frame[0] + frame[1]), |key| {
                 0.5 * (key.frames[i][0] * sidechain_gain + key.frames[i][1] * sidechain_gain)
             });
+            let raw_key = key.abs();
+            let input_peak = frame[0].abs().max(frame[1].abs());
             if filtered {
                 key = hp.process(key, &mut self.filter_state[0], true);
                 key = lp.process(key, &mut self.filter_state[1], false);
             }
             let detector = key.abs();
             let gate = &mut self.gate;
+            let was_open = gate.open;
             let detector_pole = if detector > gate.detector {
                 detector_attack
             } else {
@@ -354,7 +455,32 @@ impl Processor for Shutter {
             } else {
                 self.delay[read].map(|sample| sample * gain)
             };
-            peak = peak.max(frame[0].abs()).max(frame[1].abs());
+            let out_peak = frame[0].abs().max(frame[1].abs());
+            peak = peak.max(out_peak);
+            if let Some(meter) = &mut self.meter {
+                if gate.open && !was_open {
+                    meter.triggers[meter.trigger_count % 64] =
+                        context.start_frame.saturating_add(i as u64);
+                    meter.trigger_count = meter.trigger_count.saturating_add(1);
+                }
+                let engaged = f32::from(u8::from(gate.envelope > 0.5));
+                meter.open_ratio = engaged + ratio_release * (meter.open_ratio - engaged);
+                meter.sample(
+                    [input_peak, out_peak, raw_key],
+                    gain,
+                    gate.detector,
+                    meter_release,
+                    column_size,
+                );
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            let end = context.start_frame.saturating_add(frames.len() as u64);
+            meter.recent_triggers = meter.triggers[..meter.trigger_count.min(64)]
+                .iter()
+                .filter(|&&trigger| trigger <= end && (end - trigger) as f64 <= bar * spb)
+                .count();
+            meter.peak_reduction = meter.peak_reduction.max(self.reduction);
         }
         if silent
             && peak <= 1.0e-5
@@ -369,7 +495,89 @@ impl Processor for Shutter {
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
-        Some(crate::ScopeLayout::GainOnly)
+        Some(crate::ScopeLayout::Truncated(416))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert_with(Box::<GateMeter>::default);
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(11)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.meter else { return };
+        let p = self.params;
+        let threshold = -70.0 + p[0] * 70.0;
+        let close = threshold - p[1] * 24.0;
+        let detector = meter_db(self.gate.detector);
+        let state = if self.gate.open {
+            if self.gate.envelope < 0.99 {
+                1.0
+            } else if p[12] >= 0.5 || detector < close {
+                3.0
+            } else {
+                2.0
+            }
+        } else if self.gate.envelope > 0.01 {
+            4.0
+        } else {
+            0.0
+        };
+        output[..24].copy_from_slice(&[
+            meter_db(meter.levels[0]),
+            meter.gain,
+            self.reduction,
+            detector,
+            f32::from(u8::from(self.gate.open)),
+            state,
+            meter_db(meter.levels[1]),
+            meter.open_ratio,
+            meter.recent_triggers as f32,
+            meter.trigger_count as f32,
+            self.rate as f32,
+            0.0,
+            self.lookahead() as f32,
+            f32::from(u8::from(meter.external)),
+            meter_db(meter.levels[2]),
+            threshold,
+            close,
+            if p[5] <= 0.001 {
+                -120.0
+            } else {
+                -70.0 + 70.0 * p[5]
+            },
+            meter.peak_reduction,
+            meter.bpm,
+            self.window as f32,
+            128.0,
+            self.gate.envelope,
+            0.0,
+        ]);
+        for (output, history) in output[24..408].chunks_exact_mut(128).zip(&meter.history) {
+            for (i, sample) in output.iter_mut().enumerate() {
+                *sample = history[(meter.cursor + i) % 128];
+            }
+        }
+        let target = steps(p[16], 2);
+        let count = [8, 16, 32][steps(p[22], 2)];
+        let phase = self.pattern.phase as f32;
+        let value = if target == 0 {
+            1.0
+        } else {
+            1.0 - p[18] * (1.0 - self.pattern.value)
+        };
+        output[408..].copy_from_slice(&[
+            phase,
+            ((phase * count as f32) as usize).min(count - 1) as f32,
+            if target == 1 { value } else { 1.0 },
+            value,
+            target as f32,
+            count as f32,
+            meter.pattern_beats,
+            0.0,
+        ]);
     }
 
     fn observed_gain(&self) -> f32 {
@@ -378,6 +586,9 @@ impl Processor for Shutter {
 
     fn reset(&mut self) {
         self.reduction = 0.0;
+        if let Some(meter) = &mut self.meter {
+            **meter = GateMeter::default();
+        }
         self.delay.fill([0.0; 2]);
         self.write = 0;
         self.quiet = 0;

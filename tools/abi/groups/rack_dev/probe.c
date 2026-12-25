@@ -17,6 +17,96 @@
 
 static const uint8_t rack_v8[396];
 
+static void check_grain(const char *scratch) {
+    char path[4096];
+    int bytes = snprintf(path, sizeof(path), "%s/grain-retained.wav", scratch);
+    assert(bytes > 0 && (size_t)bytes < sizeof(path));
+    static const unsigned char header[] = {
+        'R','I','F','F',36,128,0,0,'W','A','V','E',
+        'f','m','t',' ',16,0,0,0,1,0,1,0,128,187,0,0,0,119,1,0,2,0,16,0,
+        'd','a','t','a',0,128,0,0
+    };
+    FILE *file = fopen(path, "wb");
+    assert(file && fwrite(header, 1, sizeof(header), file) == sizeof(header));
+    for (int i = 0; i < 16384; ++i) {
+        assert(fputc(0, file) == 0 && fputc(32, file) == 32);
+    }
+    assert(fclose(file) == 0);
+
+    NotaEngine *engine = nota_engine_create();
+    const int32_t nested_track = nota_engine_add_instrument_rack_track(engine);
+    assert(nested_track > 0 && nota_rackdev_add_chain(engine, nested_track, -1, 4) == 0);
+    assert(nota_rackdev_add_chain(engine, nested_track, -100000, 10) == 0);
+    assert(nota_rackdev_chain_grain_set_sample(engine, nested_track, -100000, 0, path, 33) == NOTA_OK);
+    NotaSamplerInfo nested;
+    assert(nota_rackdev_chain_grain_info(engine, nested_track, -100000, 0, &nested) == 1 &&
+           nested.sample_id > 0 && nested.root_note == 33);
+    const int32_t track = nota_engine_add_instrument_rack_track(engine);
+    assert(track > 0 && nota_rackdev_add_chain(engine, track, -1, 10) == 0);
+    assert(nota_rackdev_add_chain(engine, track, -1, 10) == 1);
+    const int64_t identity = nota_rackdev_chain_id(engine, track, -1, 1);
+    const uint64_t editor_before = nota_routing_object_id(engine, track, -1, 1, 0, -1);
+    NotaSamplerInfo before, first, loaded, copy, shifted;
+    NotaSampleInfo metadata;
+    assert(nota_rackdev_chain_grain_info(engine, track, -1, 1, &before) == 1 &&
+           before.sample_id > 0 && before.root_note == 60 && before.loop == 0);
+    assert(nota_sample_get_info(engine, before.sample_id, &metadata) == 1 &&
+           metadata.frames > 0 && metadata.channels == 1);
+    assert(nota_rackdev_chain_grain_set_sample(engine, track, -1, 2, path, 60) == NOTA_ERR_INVALID_ARG);
+    assert(nota_rackdev_chain_grain_set_sample(engine, track, -1, 1, path, -20) == NOTA_OK);
+    assert(nota_rackdev_chain_grain_info(engine, track, -1, 1, &first) == 1 &&
+           first.sample_id != before.sample_id && first.root_note == 0);
+    const uint64_t editor_first = nota_routing_object_id(engine, track, -1, 1, 0, -1);
+    assert(editor_first != 0 && editor_first != editor_before);
+    assert(nota_rackdev_chain_grain_set_sample(engine, track, -1, 1, path, 190) == NOTA_OK);
+    const uint64_t editor_loaded = nota_routing_object_id(engine, track, -1, 1, 0, -1);
+    assert(editor_loaded != 0 && editor_loaded != editor_first);
+    assert(nota_rackdev_chain_grain_info(engine, track, -1, 1, &loaded) == 1 &&
+           loaded.sample_id != first.sample_id && loaded.root_note == 127 && loaded.loop == 0);
+    assert(identity != 0 && nota_rackdev_chain_id(engine, track, -1, 1) == identity);
+    assert(nota_sample_get_info(engine, loaded.sample_id, &metadata) == 1 &&
+           metadata.frames == 16384 && metadata.channels == 1 && metadata.sample_rate == 48000);
+    assert(remove(path) == 0);
+    float preview[4] = {0};
+    assert(nota_sample_read(engine, loaded.sample_id, preview, 4) == 16384);
+    assert(CLOSE(preview[0], 0.25f) && CLOSE(preview[3], 0.25f));
+    assert(nota_sample_read(engine, nested.sample_id, preview, 4) == 16384 && CLOSE(preview[0], 0.25f));
+    assert(nota_rackdev_chain_grain_set_sample(engine, track, -1, 1, path, 65) == NOTA_ERR_INVALID_ARG);
+
+    assert(nota_engine_undo(engine) == NOTA_OK);
+    assert(nota_rackdev_chain_grain_info(engine, track, -1, 1, &shifted) == 1 &&
+           shifted.sample_id == first.sample_id && shifted.root_note == 0 &&
+           nota_routing_object_id(engine, track, -1, 1, 0, -1) == editor_first);
+    assert(nota_engine_redo(engine) == NOTA_OK);
+    assert(nota_rackdev_chain_grain_info(engine, track, -1, 1, &shifted) == 1 &&
+           shifted.sample_id == loaded.sample_id && shifted.root_note == 127 &&
+           nota_routing_object_id(engine, track, -1, 1, 0, -1) == editor_loaded);
+
+    assert(nota_rackdev_duplicate_chain(engine, track, -1, 1) == 2);
+    assert(nota_rackdev_chain_grain_info(engine, track, -1, 2, &copy) == 1 &&
+           copy.sample_id != loaded.sample_id && copy.root_note == 60 && copy.loop == 0);
+    assert(nota_rackdev_remove_chain(engine, track, -1, 2) == 1);
+    assert(nota_sample_get_info(engine, copy.sample_id, &metadata) == 0);
+    assert(nota_rackdev_remove_chain(engine, track, -1, 0) == 1);
+    assert(nota_rackdev_chain_grain_info(engine, track, -1, 0, &shifted) == 1 &&
+           shifted.sample_id == loaded.sample_id && nota_rackdev_chain_id(engine, track, -1, 0) == identity);
+
+    assert(nota_engine_set_offline_render(engine, 1, 48000.0) == NOTA_OK);
+    nota_rackdev_chain_instrument_param_set(engine, track, -1, 0, 22, 0.0f);
+    assert(nota_track_note_on(engine, track, 60, 1.0f) == NOTA_OK);
+    float block[1024];
+    float sum = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        assert(nota_engine_render_offline(engine, block, 512) == NOTA_OK);
+        for (size_t j = 0; j < sizeof(block) / sizeof(block[0]); ++j)
+            sum += block[j];
+    }
+    assert(sum > 1.0f);
+    CALL(nota_rackdev_chain_grain_set_sample);
+    CALL(nota_rackdev_chain_grain_info);
+    nota_engine_destroy(engine);
+}
+
 static void check_sampler_rack(NotaEngine *engine, const char *scratch) {
     const int32_t instrument_track = nota_engine_add_instrument_track(engine);
     assert(instrument_track > 0);
@@ -341,6 +431,17 @@ static void check_live_readback(NotaEngine *engine, const char *scratch) {
     assert(CLOSE(nota_rackdev_chain_device_gain_reduction(engine, track, audio, 0, pan),
         0.5f + 0.5f * (pan_scope[4] - pan_scope[3])));
 
+    const float phase_before = pan_scope[6];
+    nota_rackdev_chain_device_action(engine, track, audio, 0, pan, 99, 0, 0.0f);
+    assert(nota_engine_render_offline(engine, output, 64) == NOTA_OK);
+    assert(nota_rackdev_chain_device_scope(engine, track, audio, 0, pan, pan_scope, 32) == 32);
+    assert(pan_scope[6] >= phase_before);
+    nota_rackdev_chain_device_action(engine, track, audio, 0, pan, 0, 0, 0.0f);
+    assert(nota_engine_render_offline(engine, output, 64) == NOTA_OK);
+    assert(nota_rackdev_chain_device_scope(engine, track, audio, 0, pan, pan_scope, 32) == 32);
+    assert(pan_scope[6] < phase_before);
+    CALL(nota_rackdev_chain_device_action);
+
     float grains[17];
     assert(nota_rack_chain_instrument_scope(engine, track, grain, NULL, 17) == 0);
     assert(nota_rack_chain_instrument_scope(engine, track, grain, grains, 1) == 0);
@@ -365,6 +466,37 @@ static void check_live_readback(NotaEngine *engine, const char *scratch) {
     CALL(nota_midirack_chain_activity);
     CALL(nota_rack_chain_sampler_play_position);
     CALL(nota_rackdev_chain_sampler_play_position);
+}
+
+static void check_sampler_action(const char *scratch) {
+    NotaEngine *engine = nota_engine_create();
+    assert(engine);
+    const int32_t track = nota_engine_add_instrument_rack_track(engine);
+    char path[2048];
+    const int bytes = snprintf(path, sizeof(path), "%s/readback.wav", scratch);
+    assert(bytes > 0 && (size_t)bytes < sizeof(path));
+    const int32_t sample = nota_rack_add_sampler_chain(engine, track, path, 60, 0);
+    assert(track > 0 && sample == 0);
+    assert(nota_engine_set_offline_render(engine, 1, 48000.0) == NOTA_OK);
+    float output[128] = {0};
+    nota_rack_chain_instrument_action(engine, track, sample, 1, 128, 0.0f);
+    assert(nota_engine_render_offline(engine, output, 64) == NOTA_OK);
+    assert(nota_rack_chain_sampler_play_position(engine, track, sample) == -1.0f);
+    nota_rack_chain_instrument_action(engine, track, sample, 1, 60, 0.0f);
+    assert(nota_engine_render_offline(engine, output, 64) == NOTA_OK);
+    assert(nota_rack_chain_sampler_play_position(engine, track, sample) > 0.0f);
+    float peak = 0.0f;
+    for (size_t i = 0; i < 128; ++i) peak = fmaxf(peak, fabsf(output[i]));
+    assert(peak > 0.0f);
+    for (int n = 0; n < 72; ++n)
+        assert(nota_engine_render_offline(engine, output, 64) == NOTA_OK);
+    assert(nota_rack_chain_sampler_play_position(engine, track, sample) == -1.0f);
+    nota_rackdev_chain_instrument_action(engine, track, -1, sample, 1, 62, 0.0f);
+    assert(nota_engine_render_offline(engine, output, 64) == NOTA_OK);
+    assert(nota_rackdev_chain_sampler_play_position(engine, track, -1, sample) > 0.0f);
+    nota_engine_destroy(engine);
+    CALL(nota_rack_chain_instrument_action);
+    CALL(nota_rackdev_chain_instrument_action);
 }
 
 static void check_nested_midi_observation(NotaEngine *engine) {
@@ -615,7 +747,13 @@ int main(int argc, char **argv) {
     check_transfer(engine);
     check_mosaic(engine, argv[1]);
     check_live_readback(engine, argv[1]);
+    check_sampler_action(argv[1]);
     check_nested_midi_observation(engine);
+    check_grain(argv[1]);
+    assert(nota_engine_rack_device_selftest(NULL) == 0 && nota_engine_rack_device_selftest(engine) == 1);
+    assert(nota_engine_drum_rack_selftest(NULL) == 0 && nota_engine_drum_rack_selftest(engine) == 1);
+    CALL(nota_engine_rack_device_selftest);
+    CALL(nota_engine_drum_rack_selftest);
     nota_engine_destroy(engine);
     return 0;
 }

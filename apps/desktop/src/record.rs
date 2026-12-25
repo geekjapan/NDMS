@@ -13,7 +13,6 @@ use ndms_recording::{Recording, RecordingError};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use self::capture::{Capture, CaptureReport, Settings};
-use crate::song::Assets;
 use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Workspace, files};
 
@@ -469,7 +468,7 @@ impl Desktop {
                 .session
                 .commit_recorded_bundle(saved.review.origin.stamp, document)
                 .map(|_| {
-                    workspace.assets = Assets::load(workspace.session.document(), ctx);
+                    workspace.assets.refresh(workspace.session.document(), ctx);
                     workspace.refresh();
                     self.playback.update_graph(ctx, &workspace.session);
                 })

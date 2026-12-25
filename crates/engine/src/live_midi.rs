@@ -10,7 +10,7 @@ pub use ndms_midi::{MidiEvent as MidiWireEvent, MidiEventKind as LiveMidiKind};
 use crate::{Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument};
 
 mod scopes;
-use scopes::{GrainScope, OutputTap};
+use scopes::{GrainScope, LfoTap, OutputTap};
 
 pub const LIVE_MIDI_CAPACITY: usize = 1024;
 const MIDI_PITCHES: usize = 128;
@@ -96,6 +96,7 @@ struct TrackReadback {
     grain_scope: Option<Box<GrainScope>>,
     output: Option<OutputTap>,
     mosaic: Option<MosaicReadback>,
+    lfo: Option<Box<[[LfoTap; 3]; 2]>>,
 }
 
 impl TrackReadback {
@@ -117,11 +118,24 @@ impl TrackReadback {
             mosaic: instrument
                 .and_then(TrackInstrument::mosaic_readback)
                 .cloned(),
+            lfo: instrument
+                .filter(|instrument| instrument.supports_lfo_preview())
+                .map(|_| Box::default()),
         }
     }
 }
 
 impl InstrumentReadback {
+    pub fn lfo_playback(
+        &self,
+        track: usize,
+        part: usize,
+        lfo: usize,
+    ) -> Option<ndms_instruments::LfoPlayback> {
+        let tap = self.tracks.get(track)?.lfo.as_ref()?.get(part)?.get(lfo)?;
+        Some(tap.read())
+    }
+
     pub fn mosaic(&self, track: usize) -> Option<&MosaicReadback> {
         self.tracks.get(track)?.mosaic.as_ref()
     }
@@ -303,6 +317,11 @@ impl LiveMidi {
                 if let Some(scope) = &readback.grain_scope {
                     scope.reset();
                 }
+                if let Some(parts) = &readback.lfo {
+                    for tap in parts.iter().flatten() {
+                        tap.publish(ndms_instruments::LfoPlayback::default());
+                    }
+                }
                 if let Some(output) = &readback.output {
                     output.reset();
                 }
@@ -359,6 +378,13 @@ impl LiveMidi {
             }
             if let Some(output) = &readback.output {
                 output.publish(frames);
+            }
+            if let Some(parts) = &readback.lfo {
+                for (part, taps) in parts.iter().enumerate() {
+                    for (lfo, tap) in taps.iter().enumerate() {
+                        tap.publish(instrument.lfo_playback(part, lfo).unwrap_or_default());
+                    }
+                }
             }
             if !events.is_empty() {
                 let mut pitches = [0; MIDI_PITCHES];
@@ -482,6 +508,10 @@ impl Renderer {
 
     pub fn has_live_preview(&self) -> bool {
         self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
+            || self.tracks.iter().any(|source| {
+                matches!(source, TrackSource::Instrument(source)
+                    if source.instrument.rack(None).is_some_and(ndms_racks::InstrumentRack::audition_active))
+            })
     }
 
     /// Process live voices and the existing mixer while keeping the arrangement playhead still.

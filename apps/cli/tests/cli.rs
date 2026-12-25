@@ -399,6 +399,22 @@ fn streamed_wav_matches_memory_for_mix_range_and_normalized_stems() {
         assert_eq!(report["frames"], frame_count);
         assert_eq!(report["frames"], streamed["frames"], "{case}");
         assert_eq!(report["gain"], streamed["gain"], "{case}");
+        if case != "stems" {
+            let parallel = dir.path().join(format!("{case}-parallel"));
+            let result = success(
+                cli("render")
+                    .arg(&bundle)
+                    .arg(&parallel)
+                    .args(["--block-size", "769", "--workers", "2"])
+                    .args(args),
+            );
+            assert_eq!(result["frames"], frame_count);
+            assert_eq!(result["gain"], report["gain"]);
+            assert!(
+                fs::read(&memory).unwrap() == fs::read(&parallel).unwrap(),
+                "{case} differs on workers"
+            );
+        }
         let memory = report["files"].as_array().unwrap();
         let disk = streamed["files"].as_array().unwrap();
         assert_eq!(memory.len(), if case == "stems" { 2 } else { 1 });
@@ -436,6 +452,28 @@ fn streamed_wav_matches_memory_for_mix_range_and_normalized_stems() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("streaming with clip warp"));
     assert!(!missing.exists());
+}
+
+#[test]
+fn parallel_mix_rejects_incompatible_inputs_without_creating_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("missing.wav");
+    for args in [
+        &["--workers", "1"][..],
+        &["--workers", "33"],
+        &["--workers", "2", "--stream-wav"],
+        &["--workers", "2", "--stems"],
+        &["--workers", "2"],
+    ] {
+        let result = cli("render")
+            .arg(fixture())
+            .arg(&target)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{args:?}");
+        assert!(!target.exists());
+    }
 }
 
 #[test]
