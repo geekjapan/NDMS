@@ -99,26 +99,32 @@ fn process(
 #[test]
 fn processing_and_reset_do_not_allocate_or_free() {
     let (doc, tempo) = fixture();
-    let mut mixer = prepared(&doc, &tempo);
-    let mut main = [[0.0; 2]; BLOCK];
-    let mut cue = [[0.0; 2]; BLOCK];
-    let mut delay = [[0.0; 2]; BLOCK];
-    COUNTS.set(Some((0, 0)));
-    for block in 0..20 {
-        process(
-            &mut mixer,
-            block * BLOCK as u64,
-            &mut main,
-            &mut cue,
-            &mut delay,
-        );
-        black_box((&main, &cue));
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"] =
+        json!([{"builtinKind":1,"sidechainSource":0,"sidechainTapPre":true}]);
+    let feedback = doc.with_manifest(manifest).unwrap();
+    for doc in [&doc, &feedback] {
+        let mut mixer = prepared(doc, &tempo);
+        let mut main = [[0.0; 2]; BLOCK];
+        let mut cue = [[0.0; 2]; BLOCK];
+        let mut delay = [[0.0; 2]; BLOCK];
+        COUNTS.set(Some((0, 0)));
+        for block in 0..20 {
+            process(
+                &mut mixer,
+                block * BLOCK as u64,
+                &mut main,
+                &mut cue,
+                &mut delay,
+            );
+            black_box((&main, &cue));
+        }
+        mixer.reset();
+        let counts = COUNTS.replace(None);
+        assert_eq!(counts, Some((0, 0)));
+        assert!(main.iter().any(|frame| frame[0] > 0.0));
+        assert!(cue.iter().any(|frame| frame[0] > 0.0));
     }
-    mixer.reset();
-    let counts = COUNTS.replace(None);
-    assert_eq!(counts, Some((0, 0)));
-    assert!(main.iter().any(|frame| frame[0] > 0.0));
-    assert!(cue.iter().any(|frame| frame[0] > 0.0));
 }
 
 #[test]

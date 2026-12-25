@@ -193,6 +193,16 @@ pub(crate) fn slot(engine: &Engine, track: i32, scene: i32) -> Option<&Value> {
     )
 }
 
+fn replace_slot(engine: &mut Engine, edit: impl FnOnce(&mut Value) -> Result) -> Result {
+    // A new clip at the address invalidates a held clip gesture even when
+    // the old and new serialized slot data are identical.
+    engine.edit_document(true, |document| {
+        let mut manifest = document.manifest().clone();
+        edit(&mut manifest)?;
+        Ok((document.with_manifest(manifest).map_err(|_| INVALID)?, ()))
+    })
+}
+
 pub(crate) fn edit_slot(
     engine: &mut Engine,
     track: i32,

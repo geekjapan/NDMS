@@ -23,7 +23,7 @@ pub(super) struct Entry {
     vendor: String,
     category: String,
     pub(super) instrument: bool,
-    xml: String,
+    xml: Option<String>,
 }
 
 #[derive(Default)]
@@ -129,8 +129,10 @@ impl Catalog {
         };
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<KNOWNPLUGINS>\n");
         for entry in &self.entries {
-            xml.push_str(&entry.xml);
-            xml.push('\n');
+            if let Some(stored) = &entry.xml {
+                xml.push_str(stored);
+                xml.push('\n');
+            }
         }
         xml.push_str("</KNOWNPLUGINS>\n");
         atomic_text(dir, XML, &xml)?;
@@ -206,7 +208,7 @@ impl Entry {
             instrument: attr("isInstrument")
                 .parse::<i32>()
                 .is_ok_and(|value| value != 0),
-            xml: text.get(node.range())?.to_owned(),
+            xml: Some(text.get(node.range())?.to_owned()),
         })
     }
 
@@ -233,7 +235,7 @@ impl Entry {
             vendor: vendor.to_owned(),
             category: "Effect".into(),
             instrument: false,
-            xml,
+            xml: Some(xml),
         }
     }
 }
@@ -335,6 +337,34 @@ fn catalog<T>(op: impl FnOnce(&mut Catalog) -> T) -> Option<T> {
         *state = Some(Catalog::read(directory));
     }
     Some(op(state.as_mut().expect("catalog initialized")))
+}
+
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+pub(super) fn remember_verified_instrument(
+    descriptor: &ndms_plugins::PluginDescriptor,
+) -> Result<(), NotaResult> {
+    let identifier = descriptor.id.to_string();
+    catalog(|state| {
+        if let Some(current) = state
+            .entries
+            .iter()
+            .position(|entry| entry.identifier == identifier)
+        {
+            let entry = &mut state.entries[current];
+            entry.instrument = true;
+            return;
+        }
+        state.entries.push(Entry {
+            identifier,
+            name: descriptor.name.clone(),
+            format: "VST3".into(),
+            vendor: String::new(),
+            category: "Instrument".into(),
+            instrument: true,
+            xml: None,
+        });
+    })
+    .ok_or(NotaResult::Unknown)
 }
 
 pub(super) fn entry(index: i32) -> Option<Entry> {

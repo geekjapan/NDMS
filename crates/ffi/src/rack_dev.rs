@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod device;
+pub(crate) use device::nota_rackdev_chain_device_param_set;
 pub(crate) mod instrument;
 mod mosaic;
 pub(crate) mod plugin;
@@ -74,7 +75,7 @@ fn chain_limit(kind: RackKind) -> usize {
 
 fn chain_instrument(rack: &RackState, host: i32, kind: i32) -> Result<Child> {
     match (rack.kind, kind) {
-        (_, -1) => Ok(Child::default()),
+        (RackKind::Audio | RackKind::Midi, _) | (_, -1) => Ok(Child::default()),
         (RackKind::Instrument, 4) if host == -1 => child_instrument(kind),
         (RackKind::Instrument | RackKind::Drum, 0..=2 | 5..=18) => child_instrument(kind),
         _ => Err(INVALID),
@@ -88,17 +89,43 @@ pub extern "C" fn nota_rackdev_chain_count(e: *const NotaEngine, t: i32, host: i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_add_chain(e: *mut NotaEngine, t: i32, host: i32, kind: i32) -> i32 {
-    edit(e, t, host, true, -1, |rack| {
-        if rack.chains.len() >= chain_limit(rack.kind) {
-            return Err(INVALID);
+    access(e, -1, -1, |engine| {
+        let append = |engine: &mut crate::state::Engine| {
+            edit_rack(engine, t, host, true, |rack| {
+                if rack.chains.len() >= chain_limit(rack.kind) {
+                    return Err(INVALID);
+                }
+                let instrument = chain_instrument(rack, host, kind)?;
+                let pos = rack.chains.len() as i32;
+                rack.chains.push(Chain {
+                    instrument,
+                    ..Chain::default()
+                });
+                Ok(pos)
+            })
+        };
+        let address = crate::rack::Address::from_host(host);
+        if let (
+            Some(track),
+            Ok(address @ (crate::rack::Address::Instrument | crate::rack::Address::Pad(_))),
+        ) = (engine.track_index(t), address)
+        {
+            let outer = match address {
+                crate::rack::Address::Pad(index) => Some(index),
+                _ => None,
+            };
+            engine.edit_retaining_insert(
+                ndms_engine::EffectId {
+                    node: ndms_engine::NodeId::Track(track),
+                    slot: None,
+                },
+                ndms_engine::InsertContinuation::AppendInstrumentChain { outer },
+                append,
+            )
+        } else {
+            append(engine)
         }
-        let instrument = chain_instrument(rack, host, kind)?;
-        let pos = rack.chains.len() as i32;
-        rack.chains.push(Chain {
-            instrument,
-            ..Chain::default()
-        });
-        Ok(pos)
+        .unwrap_or(-1)
     })
 }
 
@@ -440,6 +467,12 @@ pub unsafe extern "C" fn nota_rackdev_set_chain_name(
     });
 }
 
+fn apply_mapping_macro(rack: &mut RackState, macro_index: i32) -> Result<()> {
+    let index = index(macro_index)?;
+    let value = *rack.macro_values.get(index).ok_or(INVALID)?;
+    rack.apply_macro(index, value).map_err(|_| INVALID)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_macro_get(
     e: *const NotaEngine,
@@ -461,8 +494,11 @@ pub extern "C" fn nota_rackdev_macro_set(
     value: f32,
 ) {
     edit(e, t, host, false, (), |rack| {
-        *at_mut(&mut rack.macro_values, index)? = finite(value)?.clamp(0., 1.);
-        rack.apply_initial_macros().map_err(|_| INVALID)
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|&i| i < rack.macro_values.len())
+            .ok_or(INVALID)?;
+        rack.apply_macro(index, finite(value)?).map_err(|_| INVALID)
     });
 }
 
@@ -555,7 +591,7 @@ pub extern "C" fn nota_rackdev_add_macro_mapping(
             });
             rack.mappings.len() - 1
         };
-        rack.apply_initial_macros().map_err(|_| INVALID)?;
+        apply_mapping_macro(rack, macro_index)?;
         Ok(at as i32)
     })
 }
@@ -606,7 +642,8 @@ pub extern "C" fn nota_rackdev_set_mapping_range(
         }
         let m = at_mut(&mut rack.mappings, index)?;
         (m.min, m.max) = (min, max);
-        rack.apply_initial_macros().map_err(|_| INVALID)?;
+        let macro_index = m.macro_index;
+        apply_mapping_macro(rack, macro_index)?;
         Ok(1)
     })
 }
@@ -630,8 +667,10 @@ pub extern "C" fn nota_rackdev_set_mapping_curve(
     curve: i32,
 ) -> i32 {
     edit(e, t, host, true, 0, |rack| {
-        at_mut(&mut rack.mappings, index)?.curve = curve.clamp(0, 3);
-        rack.apply_initial_macros().map_err(|_| INVALID)?;
+        let mapping = at_mut(&mut rack.mappings, index)?;
+        mapping.curve = curve.clamp(0, 3);
+        let macro_index = mapping.macro_index;
+        apply_mapping_macro(rack, macro_index)?;
         Ok(1)
     })
 }

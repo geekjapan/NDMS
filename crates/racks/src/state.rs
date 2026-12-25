@@ -747,7 +747,7 @@ impl RackState {
         Ok(())
     }
 
-    fn apply_macro(&mut self, index: usize, value: f32) -> Result<(), RackError> {
+    pub fn apply_macro(&mut self, index: usize, value: f32) -> Result<(), RackError> {
         let Some(slot) = self.macro_values.get_mut(index) else {
             return Ok(());
         };
@@ -833,6 +833,16 @@ impl RackState {
             return Err(RackError::Invalid("rack chain capacity"));
         }
         let destination = source + 1;
+        if self.kind == RackKind::Instrument
+            && ((destination >= MAX_MIDI_CHAINS && !source_chain.midi.is_empty())
+                || (destination < MAX_MIDI_CHAINS
+                    && self
+                        .chains
+                        .get(MAX_MIDI_CHAINS - 1)
+                        .is_some_and(|chain| !chain.midi.is_empty())))
+        {
+            return Err(RackError::Invalid("MIDI effect placement in rack chain"));
+        }
         let copies = self
             .mappings
             .iter()
@@ -1012,6 +1022,24 @@ fn map_audio(child: &mut Child, parameter: usize, target: f32) -> Result<(), Rac
     Ok(())
 }
 
+/// Byte offset of the append-only parameter words after a native Sampler program.
+pub fn sampler_parameter_start(data: &[u8]) -> Option<usize> {
+    let word = |offset: usize| {
+        Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
+    };
+    let (header, warp_count) = match data.get(..4)? {
+        b"SLC1" => (24, 0),
+        b"SLC2" => (48, word(28)?),
+        _ => return None,
+    };
+    let cuts = word(12)?;
+    if cuts > 63 || warp_count > 64 {
+        return None;
+    }
+    let start = header + cuts * 8 + warp_count * 16;
+    (start <= data.len()).then_some(start)
+}
+
 fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<(), RackError> {
     let payload = match &mut child.payload {
         Payload::Rack(rack) => return rack.apply_macro(parameter, target),
@@ -1027,24 +1055,49 @@ fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<()
     let Some(_) = registration.parameters.get(parameter) else {
         return Ok(());
     };
-    // Synthesizers using append-only float state can apply recalled macro values during
-    // preparation. Other instrument layouts need native-type parameter writers.
-    if !matches!(child.kind, 0 | 2 | 6..=11 | 13..=16)
-        || !payload.len().is_multiple_of(4)
-        || payload.len() > registration.parameters.len() * 4
-    {
-        return Err(RackError::Unsupported(
-            "macro target instrument state layout",
-        ));
+    if child.kind == 17 {
+        *payload = ndms_instruments::with_parameter_value(
+            child.kind,
+            Some(payload),
+            parameter,
+            target.clamp(0.0, 1.0),
+        )
+        .map_err(|_| RackError::Invalid("macro target Mosaic state"))?;
+        return Ok(());
     }
-    while payload.len() <= parameter * 4 {
+    let start = match child.kind {
+        1 => {
+            if payload.is_empty() {
+                let mut header = [0; 48];
+                header[..4].copy_from_slice(b"SLC2");
+                header[8..12].copy_from_slice(&36u32.to_le_bytes());
+                header[24..28].copy_from_slice(&16u32.to_le_bytes());
+                header[32..36].copy_from_slice(&0.001f32.to_le_bytes());
+                header[36..40].copy_from_slice(&0.001f32.to_le_bytes());
+                payload.extend_from_slice(&header);
+            }
+            sampler_parameter_start(payload)
+                .ok_or(RackError::Invalid("macro target sampler state"))?
+        }
+        0 | 2 | 6..=11 | 13..=16 => 0,
+        _ => {
+            return Err(RackError::Unsupported(
+                "macro target instrument state layout",
+            ));
+        }
+    };
+    let param_bytes = payload.len() - start;
+    if !param_bytes.is_multiple_of(4) || param_bytes > registration.parameters.len() * 4 {
+        return Err(RackError::Invalid("macro target instrument parameters"));
+    }
+    let offset = start + parameter * 4;
+    while payload.len() <= offset {
         payload.extend_from_slice(
-            &registration.parameters[payload.len() / 4]
+            &registration.parameters[(payload.len() - start) / 4]
                 .default
                 .to_le_bytes(),
         );
     }
-    payload[parameter * 4..parameter * 4 + 4]
-        .copy_from_slice(&target.clamp(0.0, 1.0).to_le_bytes());
+    payload[offset..offset + 4].copy_from_slice(&target.clamp(0.0, 1.0).to_le_bytes());
     Ok(())
 }

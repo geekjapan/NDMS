@@ -14,7 +14,12 @@ string[] method = args[0].Split('.');
 if (method.Length != 2)
     throw new ArgumentException("Expected Type.Method.");
 
-Type type = Assembly.GetExecutingAssembly().GetType($"Nota.SmokeTest.{method[0]}", throwOnError: true)!;
+#if FULL_PROJECT
+var tests = Assembly.Load("Nota.SmokeTest");
+#else
+var tests = Assembly.GetExecutingAssembly();
+#endif
+Type type = tests.GetType($"Nota.SmokeTest.{method[0]}", throwOnError: true)!;
 var entry = type.GetMethod(method[1], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, Type.EmptyTypes)
     ?? throw new MissingMethodException(type.Name, method[1]);
 

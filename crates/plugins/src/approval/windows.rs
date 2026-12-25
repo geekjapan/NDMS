@@ -145,6 +145,42 @@ impl ApprovedBinary {
     }
 }
 
+/// A trusted worker path held open without sharing write or delete access.
+#[derive(Clone, Debug)]
+pub struct WorkerExecutable {
+    path: PathBuf,
+    stamp: Stamp,
+    _lease: Arc<LaunchLock>,
+}
+
+impl WorkerExecutable {
+    pub fn new(path: &Path) -> Result<Self, PluginError> {
+        if !path.is_absolute() {
+            return Err(invalid(UNSAFE_ENTRY));
+        }
+        let path = absolute_local(path)?;
+        let (mut paths, file, stamp) = pin(&path, false)?;
+        paths.push(file);
+        Ok(Self {
+            path,
+            stamp,
+            _lease: Arc::new(LaunchLock { _handles: paths }),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn check(&self) -> Result<(), PluginError> {
+        let (_, _, stamp) = pin(&self.path, false)?;
+        if stamp != self.stamp {
+            return Err(invalid("approved host executable changed"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct Selection {
     format: BinaryFormat,
@@ -157,6 +193,7 @@ struct Selection {
 }
 
 /// Holds the verified snapshot's files and path components without sharing write or delete access.
+#[derive(Debug)]
 pub(crate) struct LaunchLock {
     _handles: Vec<File>,
 }

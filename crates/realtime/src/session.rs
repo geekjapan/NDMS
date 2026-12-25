@@ -109,6 +109,14 @@ pub enum SessionEventKind {
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
     QueueScene(usize),
+    QueueLandingScene {
+        scene: usize,
+        quantum: Option<f64>,
+    },
+    QueueSlotImmediate {
+        track: usize,
+        scene: usize,
+    },
     CancelScene,
     CancelSceneIfPending(usize),
     ReturnToArrangement,
@@ -320,6 +328,28 @@ impl SessionAudio {
             Command::QueueScene(scene) => {
                 match renderer.queue_scene_with_arrangement(scene, arrangement_running) {
                     Ok(frame) => SessionOutcome::Queued { scene, frame },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
+            Command::QueueLandingScene {
+                quantum: Some(quantum),
+                ..
+            } if !(0.0..=32.0).contains(&quantum) => {
+                SessionOutcome::Rejected(SceneError::IncompatibleClock)
+            }
+            Command::QueueLandingScene { scene, quantum } => {
+                match renderer.queue_landing_scene(scene, quantum) {
+                    Ok(frame) => SessionOutcome::Queued { scene, frame },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
+            Command::QueueSlotImmediate { track, scene } => {
+                match renderer.queue_slot_immediate(track, scene) {
+                    Ok(frame) => SessionOutcome::SlotQueued {
+                        track,
+                        scene,
+                        frame,
+                    },
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }

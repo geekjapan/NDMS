@@ -16,7 +16,7 @@ typedef struct NdmsRackInstrumentSelection {
     uint8_t digest[32];
 } NdmsRackInstrumentSelection;
 
-/* macOS control-thread APIs. Paths must be absolute, NUL-terminated UTF-8.
+/* Hosted-worker control-thread APIs. Paths must be absolute, NUL-terminated UTF-8.
    Stage copies one VST3 without executing it. Confirm the displayed source and
    digest before passing the returned receipt and the same class ID to approve.
    These return the same integer result codes as the Nota engine API. */

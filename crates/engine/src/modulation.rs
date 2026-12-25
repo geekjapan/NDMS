@@ -402,6 +402,57 @@ impl Modulation {
         readers.into_iter().map(|(_, reader)| reader).collect()
     }
 
+    pub(crate) fn audio_parameter(
+        &self,
+        insert: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<f32> {
+        let audio = Endpoint::Audio { insert, child };
+        let nested = match (insert.node, child) {
+            (NodeId::Track(track), Some((chain, slot))) => Some(Endpoint::InstrumentAudio {
+                track,
+                outer: insert.slot,
+                chain,
+                slot,
+            }),
+            _ => None,
+        };
+        self.ports
+            .iter()
+            .position(|port| {
+                port.address.parameter == parameter
+                    && (port.address.endpoint == audio || Some(port.address.endpoint) == nested)
+            })
+            .map(|index| self.values[index])
+    }
+
+    pub(crate) fn instrument_audio_parameter(
+        &self,
+        track: usize,
+        outer: usize,
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    ) -> Option<f32> {
+        let endpoint = Endpoint::InstrumentAudio {
+            track,
+            outer: Some(outer),
+            chain,
+            slot,
+        };
+        self.ports
+            .iter()
+            .position(|port| {
+                port.address
+                    == Address {
+                        endpoint,
+                        parameter,
+                    }
+            })
+            .map(|index| self.values[index])
+    }
+
     pub(crate) fn value(&self, strip: usize, id: i32) -> Option<f32> {
         self.program
             .value(*self.indices.get(&(strip, id))?, self.beat, self.seconds)

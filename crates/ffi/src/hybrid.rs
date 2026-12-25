@@ -72,6 +72,9 @@ fn set_mode(engine: &mut Engine, mode: Mode) -> Result<(), NotaResult> {
     }
     if !engine.runtime.running() {
         engine.runtime.set_hybrid_mode(mode);
+        if mode == Mode::Off {
+            engine.detach_simulated_hybrid();
+        }
         return Ok(());
     }
     let document = engine.playback_document()?;
@@ -127,7 +130,7 @@ pub unsafe extern "C" fn nota_engine_hybrid_stats(
         NotaResult::InvalidArg,
         NotaResult::Unknown,
         |engine| {
-            let stats = engine.runtime.hybrid_stats().into();
+            let stats = engine.runtime.hybrid_stats(engine.playing()).into();
             // SAFETY: The caller supplies writable aligned storage for one value.
             unsafe { output.write(stats) };
             NotaResult::Ok

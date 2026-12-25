@@ -1,7 +1,28 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import unittest
 
-from upstream_managed.run import assertion_status
+from upstream_managed.run import (
+    EXTENDED_SUITES,
+    PROJECT_NOT_RUN,
+    PROJECT_SUITES,
+    SUITES,
+    assertion_status,
+)
+
+
+class ProjectMethodsTest(unittest.TestCase):
+    def test_project_additions_do_not_rerun_projected_methods_or_capture(self):
+        offline = {
+            case for cases in (SUITES | EXTENDED_SUITES).values() for case in cases
+        }
+        project = [case for cases in PROJECT_SUITES.values() for case in cases]
+        self.assertEqual(len(project), len(set(project)))
+        self.assertTrue(offline.isdisjoint(project))
+        self.assertTrue(set(PROJECT_NOT_RUN).isdisjoint(project))
+        self.assertIn("MultiInputRecordTests.Run", project)
+        self.assertNotIn("LiveRecordTests.SessionAudioTake", project)
+        self.assertNotIn("GlobalRoutingTests.Run", project)
+        self.assertFalse(any(case.startswith("Program.") for case in project))
 
 
 class AssertionStatusTest(unittest.TestCase):

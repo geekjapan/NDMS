@@ -38,6 +38,7 @@ pub(crate) struct Strip {
     pub send_pre: [bool; SENDS],
     pub effects: Vec<Insert>,
     pub instrument_key: Option<KeySpec>,
+    pub instrument_rack_keys: Vec<(crate::RackKeyPath, KeySpec)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +54,7 @@ pub(crate) struct KeySpec {
 pub(crate) struct Insert {
     pub slot: Option<usize>,
     pub key: Option<KeySpec>,
+    pub rack_keys: Vec<((usize, usize), KeySpec)>,
     pub lanes: Vec<ParameterLane>,
 }
 
@@ -156,12 +158,10 @@ impl Strip {
             send_pre: std::array::from_fn(|i| pre.get(i).copied().unwrap_or(false)),
             effects: Vec::new(),
             instrument_key: None,
+            instrument_rack_keys: Vec::new(),
         };
         if !list(node, "cvLinks")?.is_empty() {
             return unsupported(format!("{id:?} CV links"));
-        }
-        if !list(node, "nestedSidechains")?.is_empty() {
-            return unsupported(format!("{id:?} nested sidechain"));
         }
         let instrument = &node["instrument"];
         if kind == Kind::Instrument
@@ -195,11 +195,91 @@ impl Strip {
                 strip.effects.push(Insert {
                     slot: Some(index),
                     key: read_key(device, track_count)?,
+                    rack_keys: Vec::new(),
                     lanes: Vec::new(),
                 });
             }
         }
-        strip.read_automation(node, devices.len())?;
+        for route in list(node, "nestedSidechains")? {
+            let Some(source) = track_index(
+                setting(route, "source", -1)?,
+                track_count,
+                "nested sidechain source",
+            )?
+            else {
+                continue;
+            };
+            let host = setting(route, "host", -1)?;
+            if !inserts {
+                return unsupported(format!("{id:?} nested sidechain"));
+            }
+            let part: i64 = setting(route, "part", -1)?;
+            let Some((chain, slot)) = rack_path(route)? else {
+                return invalid("nested sidechain path");
+            };
+            let mix = number(route, "mix", 1.0)?;
+            if !(0.0..=1.0).contains(&mix) {
+                return invalid("nested sidechain mix");
+            }
+            let key = KeySpec {
+                source,
+                part: usize::try_from(part).ok(),
+                pre: setting(route, "tapPre", false)?,
+                gain_db: number(route, "gainDb", 0.0)?,
+                mix,
+            };
+            if host == -1 || host <= -100_000 {
+                if kind != Kind::Instrument || !matches!(instrument["kind"].as_i64(), Some(3 | 4)) {
+                    return invalid("instrument rack sidechain host");
+                }
+                if setting(instrument, "bypassed", false)? || part == -2 {
+                    continue;
+                }
+                if part < -2 {
+                    return invalid("instrument rack sidechain part");
+                }
+                let drum = if host == -1 {
+                    None
+                } else {
+                    Some(usize::try_from(-100_000_i64 - host).map_err(|_| {
+                        MixerError::InvalidSetting("instrument rack sidechain host".into())
+                    })?)
+                };
+                let path = (drum, chain, slot);
+                if strip
+                    .instrument_rack_keys
+                    .iter()
+                    .any(|(other, _)| *other == path)
+                {
+                    return invalid("duplicate nested sidechain path");
+                }
+                strip.instrument_rack_keys.push((path, key));
+                continue;
+            }
+            if part == -2 {
+                continue;
+            }
+            if host < 0 || part < -1 {
+                return unsupported(format!("{id:?} nested sidechain"));
+            }
+            let host = index_field(host, devices.len(), "nested sidechain host")?;
+            if devices[host]["builtinKind"].as_i64() != Some(5) {
+                return unsupported(format!("{id:?} nested sidechain"));
+            }
+            let Some(insert) = strip
+                .effects
+                .iter_mut()
+                .find(|insert| insert.slot == Some(host))
+            else {
+                continue;
+            };
+            let path = (chain, slot);
+            if insert.rack_keys.iter().any(|(other, _)| *other == path) {
+                return invalid("duplicate nested sidechain path");
+            }
+            insert.rack_keys.push((path, key));
+        }
+        strip.read_automation(node, devices)?;
         if !inserts {
             if strip.effects.iter().any(|effect| !effect.lanes.is_empty()) {
                 return unsupported(format!(
@@ -219,13 +299,14 @@ impl Strip {
             strip.effects = vec![Insert {
                 slot: None,
                 key,
+                rack_keys: Vec::new(),
                 lanes: Vec::new(),
             }];
         }
         Ok(strip)
     }
 
-    fn read_automation(&mut self, node: &Value, device_count: usize) -> Result<(), MixerError> {
+    fn read_automation(&mut self, node: &Value, devices: &[Value]) -> Result<(), MixerError> {
         for lane in list(node, "automation")? {
             if !lane.is_object() {
                 return invalid("automation lane");
@@ -234,10 +315,12 @@ impl Strip {
             if !curve.is_active() {
                 continue;
             }
-            if !lane["chain"].is_null() || !lane["slot"].is_null() {
+            let child = rack_path(lane)?;
+            let target = setting(lane, "target", 0)?;
+            if child.is_some() && target != 2 {
                 return unsupported(format!("{:?} nested automation", self.id));
             }
-            match setting(lane, "target", 0)? {
+            match target {
                 0 if self.kind != Kind::Master => self.volume.curve = curve,
                 1 => self.pan.curve = curve,
                 5 => {}
@@ -267,7 +350,10 @@ impl Strip {
                     if slot < 0 {
                         return unsupported(format!("{:?} instrument automation", self.id));
                     }
-                    let slot = index_field(slot, device_count, "automation deviceIndex")?;
+                    let slot = index_field(slot, devices.len(), "automation deviceIndex")?;
+                    if child.is_some() && devices[slot]["builtinKind"].as_i64() != Some(5) {
+                        return unsupported(format!("{:?} nested automation", self.id));
+                    }
                     if let Some(effect) = self
                         .effects
                         .iter_mut()
@@ -288,6 +374,7 @@ impl Strip {
                             ParameterTarget::Plugin(id.into())
                         };
                         effect.lanes.push(ParameterLane {
+                            child,
                             target: parameter,
                             curve,
                         });
@@ -309,8 +396,12 @@ fn read_key(device: &Value, tracks: usize) -> Result<Option<KeySpec>, MixerError
     else {
         return Ok(None);
     };
-    if setting(device, "sidechainPart", -1)? != -1 {
-        return unsupported("instrument-part sidechain");
+    let part = setting::<i64>(device, "sidechainPart", -1)?;
+    if part == -2 {
+        return Ok(None);
+    }
+    if part < -1 {
+        return invalid("sidechainPart");
     }
     let mix = number(device, "sidechainMix", 1.0)?;
     if !(0.0..=1.0).contains(&mix) {
@@ -318,11 +409,26 @@ fn read_key(device: &Value, tracks: usize) -> Result<Option<KeySpec>, MixerError
     }
     Ok(Some(KeySpec {
         source,
-        part: None,
+        part: usize::try_from(part).ok(),
         pre: setting(device, "sidechainTapPre", false)?,
         gain_db: number(device, "sidechainGain", 0.0)?,
         mix,
     }))
+}
+
+/// Reads the optional chain and device indices of an authored rack address.
+pub fn rack_path(row: &Value) -> Result<Option<(usize, usize)>, MixerError> {
+    match (
+        setting::<i64>(row, "chain", -1)?,
+        setting::<i64>(row, "slot", -1)?,
+    ) {
+        (-1, -1) => Ok(None),
+        (chain, slot) if chain >= 0 && slot >= 0 => Ok(Some((
+            usize::try_from(chain).map_err(|_| MixerError::InvalidSetting("rack chain".into()))?,
+            usize::try_from(slot).map_err(|_| MixerError::InvalidSetting("rack slot".into()))?,
+        ))),
+        _ => invalid("rack child path"),
+    }
 }
 
 fn read_curve(node: &Value, key: &str) -> Result<Automation, MixerError> {

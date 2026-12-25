@@ -563,9 +563,14 @@ impl Desktop {
                 });
                 if self.view != View::Arrangement {
                     let input = if self.view == View::Session {
-                        let mut runtime = self
-                            .playback
-                            .studio_runtime(&workspace.session, self.recording.session_capture());
+                        let slot = self.recording.slot_indicator();
+                        let mut runtime = self.playback.studio_runtime(
+                            &workspace.session,
+                            self.recording.session_capture() || slot.is_some(),
+                        );
+                        if let Ok(launch) = &mut runtime.launch {
+                            launch.recording_slot = slot;
+                        }
                         runtime.connectable &= session_can_start;
                         self.studio.show_session(ui, &workspace.session, &runtime)
                     } else {
@@ -584,6 +589,14 @@ impl Desktop {
                     }
                     if let Some(action) = input.playback {
                         actions.push(Action::Studio(action));
+                    }
+                    if let Some((track, scene)) = input.record_slot {
+                        actions.push(Action::Recording(
+                            crate::record::RecordingAction::RecordSlot { track, scene },
+                        ));
+                    }
+                    if input.stop_slot_recording {
+                        actions.push(Action::Recording(crate::record::RecordingAction::Stop));
                     }
                     if input.open_session_recording {
                         actions.push(Action::Recording(

@@ -6,23 +6,23 @@ mod remote;
 mod typing;
 
 use std::collections::{BTreeMap, HashMap};
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use std::time::Instant;
 
 use eframe::egui::{self, Context, RichText, Ui};
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
 };
 use ndms_engine::{HybridCounters, HybridObserver, Renderer, StreamingObserver, StreamingPolicy};
 use ndms_io::{AudioDeviceInfo, DeviceInventory, Output, OutputNegotiation, OutputSettings};
 use ndms_plugins::PluginId;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use ndms_plugins::{
     ApprovedBinary, PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost,
     PluginState,
@@ -37,7 +37,7 @@ use crate::song::array;
 use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
 use crate::theme::*;
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 const HOST_WAIT: Duration = Duration::from_secs(3);
 
 type GraphResult = (
@@ -67,6 +67,7 @@ impl Drop for CancelPreparation {
 enum GraphDestination {
     Publish {
         beat: f64,
+        keep_session: bool,
     },
     Open {
         negotiation: OutputNegotiation,
@@ -80,7 +81,7 @@ struct Consent {
     device: DeviceId,
     id: PluginId,
     generation: u64,
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     binary: Option<ApprovedBinary>,
 }
 
@@ -92,7 +93,7 @@ struct HostedBinding {
     device: DeviceId,
     id: PluginId,
     state: Option<String>,
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     binary: Option<ApprovedBinary>,
 }
 
@@ -104,13 +105,13 @@ pub struct HostedPlan {
     lookahead: Option<HybridCounters>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[derive(Clone)]
 struct HostedWorker {
     binding: HostedBinding,
     control: Arc<Mutex<PluginControl>>,
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
 #[derive(Clone)]
 struct HostedWorker;
 
@@ -179,7 +180,7 @@ impl HostedPlan {
         .map_err(Into::into)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     fn prepare_live(
         self,
         document: &ProjectDocument,
@@ -207,7 +208,7 @@ impl HostedPlan {
         let frames = frames.ok_or(
             "The selected output did not report its callback size for the plug-in pipeline.",
         )?;
-        let worker = installed_host()?;
+        let worker = installed_worker("ndms-plugin-host")?;
         let mut inserts = Vec::with_capacity(self.inserts.len());
         let mut workers = Vec::with_capacity(self.inserts.len());
         for binding in self.inserts {
@@ -267,7 +268,7 @@ impl HostedPlan {
         .map_err(|error| error.to_string())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
     fn prepare_live(
         self,
         document: &ProjectDocument,
@@ -295,7 +296,7 @@ impl HostedPlan {
         .map_err(|error| error.to_string())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub fn prepare_offline(
         &self,
         document: &ProjectDocument,
@@ -303,7 +304,7 @@ impl HostedPlan {
         cancelled: &AtomicBool,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
-        let worker = installed_host().map_err(make_error)?;
+        let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
         let mut inserts = Vec::with_capacity(self.inserts.len());
         for binding in &self.inserts {
             if cancelled.load(Ordering::Acquire) {
@@ -342,7 +343,7 @@ impl HostedPlan {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 fn same_binary(left: Option<&ApprovedBinary>, right: Option<&ApprovedBinary>) -> bool {
     match (left, right) {
         (None, None) => true,
@@ -351,29 +352,35 @@ fn same_binary(left: Option<&ApprovedBinary>, right: Option<&ApprovedBinary>) ->
     }
 }
 
-#[cfg(unix)]
-fn installed_host() -> Result<std::path::PathBuf, String> {
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+pub(crate) fn installed_worker(name: &str) -> Result<std::path::PathBuf, String> {
     let executable = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .map_err(|error| error.to_string())?;
     let path = executable
         .parent()
         .ok_or("NDMS installation directory is unavailable.")?
-        .join("ndms-plugin-host");
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let metadata = path
         .symlink_metadata()
-        .map_err(|error| format!("Missing installed ndms-plugin-host: {error}"))?;
+        .map_err(|error| format!("Missing installed worker {name}: {error}"))?;
     if !metadata.file_type().is_file() {
-        return Err("The installed ndms-plugin-host is not a regular file.".into());
+        return Err(format!(
+            "The installed worker {name} is not a regular file."
+        ));
     }
     Ok(path)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 fn initial_state(
     document: &ProjectDocument,
     binding: &HostedBinding,
 ) -> Result<Option<PluginState>, String> {
+    #[cfg(not(target_os = "macos"))]
+    if binding.id.binary_format().is_none() {
+        return Err("Audio Unit playback is available on macOS.".into());
+    }
     binding
         .state
         .as_deref()
@@ -381,12 +388,7 @@ fn initial_state(
         .transpose()
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn initial_state(_: &ProjectDocument, _: &HostedBinding) -> Result<Option<PluginState>, String> {
-    Err("Audio Unit playback is available on macOS.".into())
-}
-
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 fn wait_ready(
     control: &mut PluginControl,
     id: PluginId,
@@ -411,7 +413,7 @@ fn wait_ready(
     Err("The plug-in worker did not report ready in time.".into())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 fn capture_host_state(
     control: &Arc<Mutex<PluginControl>>,
     cancelled: &AtomicBool,
@@ -459,7 +461,7 @@ impl Playback {
         if session.stamp() != approval.stamp {
             return Err("The project changed before the plug-in was approved.".into());
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         if approval.plugin_id.binary_format()
             != approval.binary.as_ref().map(ApprovedBinary::format)
         {
@@ -470,7 +472,7 @@ impl Playback {
             device: approval.device,
             id: approval.plugin_id,
             generation: approval.stamp.generation,
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             binary: approval.binary,
         };
         resolve_consent(session, &consent)
@@ -548,7 +550,7 @@ impl Playback {
                     device: permission.device,
                     id: permission.id,
                     state,
-                    #[cfg(unix)]
+                    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
                     binary: permission.binary.clone(),
                 }))
             })
@@ -757,6 +759,15 @@ impl Playback {
     }
 
     pub fn update_graph(&mut self, ctx: &Context, session: &ProjectSession) {
+        self.update_graph_with_session(ctx, session, false);
+    }
+
+    pub(crate) fn update_graph_with_session(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        keep_session: bool,
+    ) {
         self.custom_permissions.refresh(session);
         self.hosted_permissions
             .retain(|permission| resolve_consent(session, permission).is_some());
@@ -796,7 +807,10 @@ impl Playback {
                 rate,
                 frames,
                 self.hosted_workers.clone(),
-                GraphDestination::Publish { beat: self.beat },
+                GraphDestination::Publish {
+                    beat: self.beat,
+                    keep_session,
+                },
             )
         });
         match attempt {
@@ -855,10 +869,16 @@ impl Playback {
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
-            GraphDestination::Publish { .. } => {
+            GraphDestination::Publish { keep_session, .. } => {
                 if let Some(output) = &mut self.output {
-                    output.control().reclaim();
-                    match output.control().publish(target, renderer) {
+                    let control = output.control();
+                    control.reclaim();
+                    let result = if keep_session {
+                        control.publish_session_gates(target, renderer)
+                    } else {
+                        control.publish(target, renderer)
+                    };
+                    match result {
                         Ok(()) => {
                             self.hosted_workers = workers;
                             self.render_extent = Some((target, duration));
@@ -1077,6 +1097,7 @@ impl Playback {
                 beat: snapshot.session_beat,
                 bpm: snapshot.session_bpm,
                 playing: snapshot.playing,
+                recording_slot: None,
                 audio_slots: snapshot.session_audio_available,
             }),
         };
@@ -1332,7 +1353,7 @@ fn prepare_graph(
     let target = stamp(session);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
-        GraphDestination::Publish { beat } => *beat,
+        GraphDestination::Publish { beat, .. } => *beat,
     };
     let ctx = ctx.clone();
     let (sender, incoming) = mpsc::channel();
@@ -1678,7 +1699,10 @@ fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
             48_000,
             Some(128),
             Vec::new(),
-            GraphDestination::Publish { beat: 1.0 },
+            GraphDestination::Publish {
+                beat: 1.0,
+                keep_session: false,
+            },
         )?;
         let (target, graph) = job.result.recv_timeout(Duration::from_secs(10))?;
         assert_eq!(target, stamp(&session));
@@ -1741,7 +1765,7 @@ mod hosted_tests {
             track,
             device,
             plugin_id: PluginId::AppleLowPass,
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             binary: None,
         };
         let approved_at = approval.stamp;
@@ -1763,14 +1787,21 @@ mod hosted_tests {
             track,
             device,
             plugin_id: PluginId::AppleLowPass,
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             binary: None,
         };
         assert!(playback.approve_hosted(&session, stale).is_err());
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(windows, target_arch = "x86_64")
+    ))]
     #[test]
     #[ignore = "requires the self-built VST3 note fixture and installed scan/host workers"]
     fn vst3_instrument_reopens_silently_until_approved_and_matches_live_to_export()
@@ -1781,12 +1812,8 @@ mod hosted_tests {
         let path = std::env::var_os("NDMS_TEST_VST3_INSTRUMENT").expect("self-built VST3");
         let binary =
             StagedBinary::stage(BinaryFormat::Vst3, std::path::Path::new(&path))?.approve();
-        let worker = installed_host()?;
-        let catalog = scan_binary(
-            &worker.with_file_name("ndms-plugin-scan"),
-            &binary,
-            HOST_WAIT,
-        )?;
+        let worker = installed_worker("ndms-plugin-host")?;
+        let catalog = scan_binary(&installed_worker("ndms-plugin-scan")?, &binary, HOST_WAIT)?;
         let plugin_id = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
         assert_eq!(catalog.len(), 1);
         assert!(catalog[0].instrument && catalog[0].id == plugin_id);
@@ -1875,7 +1902,14 @@ mod hosted_tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(windows, target_arch = "x86_64")
+    ))]
     #[test]
     #[ignore = "requires self-built NDMS VST2/VST3 fixtures and sibling ndms-plugin-host"]
     fn selected_binary_uses_the_same_approval_and_state_for_live_and_offline_rendering()
@@ -1933,8 +1967,13 @@ mod hosted_tests {
                 }],
             )?;
             let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-            let mut plugin =
-                PluginHost::open_binary(&installed_host()?, plugin_id, &binary, 48_000, HOST_WAIT)?;
+            let mut plugin = PluginHost::open_binary(
+                &installed_worker("ndms-plugin-host")?,
+                plugin_id,
+                &binary,
+                48_000,
+                HOST_WAIT,
+            )?;
             plugin.set_parameter(0, 0.25)?;
             let state = plugin.save_state()?;
             plugin.close()?;

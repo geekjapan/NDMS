@@ -13,6 +13,7 @@ use crate::{Command, SessionError};
 #[derive(Debug)]
 pub(crate) enum Saved {
     Unsaved,
+    FirstNoteChange(Arc<NoteStarts>),
     NoteChanges(BTreeMap<(usize, usize), SavedNotes>),
     Document(Arc<ProjectDocument>),
 }
@@ -30,7 +31,7 @@ impl Saved {
 
     pub fn is_dirty(&self, document: &Arc<ProjectDocument>) -> bool {
         match self {
-            Self::Unsaved => true,
+            Self::Unsaved | Self::FirstNoteChange(_) => true,
             Self::NoteChanges(changed) => !changed.is_empty(),
             Self::Document(saved) => {
                 !Arc::ptr_eq(document, saved)
@@ -40,7 +41,36 @@ impl Saved {
         }
     }
 
+    pub fn captures(&self, patch: &Arc<NoteStarts>) -> bool {
+        matches!(self, Self::FirstNoteChange(saved) if Arc::ptr_eq(saved, patch))
+    }
+
+    fn note_preimages(&mut self, document: &ProjectDocument) {
+        let Self::FirstNoteChange(patch) = self else {
+            return;
+        };
+        let (track, clip) = patch.clip_position();
+        let notes = items(&document.manifest()["tracks"][track]["midiClips"][clip]["notes"]);
+        let mut starts = vec![None; notes.len()];
+        for (index, value) in patch.preimages() {
+            starts[*index] = Some(value.clone());
+        }
+        *self = Self::NoteChanges(BTreeMap::from([(
+            (track, clip),
+            SavedNotes {
+                starts,
+                count: patch.preimages().len(),
+            },
+        )]));
+    }
+
     pub fn consolidate(&mut self, document: &Arc<ProjectDocument>) -> Result<(), SessionError> {
+        if let Self::FirstNoteChange(patch) = self {
+            let mut saved = document.as_ref().clone();
+            saved.exchange_note_starts(&mut patch.as_ref().clone())?;
+            *self = Self::Document(Arc::new(saved));
+            return Ok(());
+        }
         let Self::NoteChanges(changed) = self else {
             return Ok(());
         };
@@ -62,7 +92,12 @@ impl Saved {
         Ok(())
     }
 
-    pub fn updated(&mut self, document: &ProjectDocument, delta: &NoteStarts) {
+    pub fn updated(&mut self, document: &ProjectDocument, delta: &Arc<NoteStarts>) {
+        if matches!(self, Self::NoteChanges(changed) if changed.is_empty()) {
+            *self = Self::FirstNoteChange(delta.clone());
+            return;
+        }
+        self.note_preimages(document);
         let Self::NoteChanges(changed) = self else {
             return;
         };

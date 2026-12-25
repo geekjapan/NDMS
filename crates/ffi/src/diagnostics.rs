@@ -83,27 +83,28 @@ pub extern "C" fn nota_engine_set_render_threads(
         if engine.runtime.running() {
             return Err(NotaResult::AlreadyRunning);
         }
-        if count != 0 {
-            return Err(NotaResult::InvalidArg);
-        }
+        engine.render_workers =
+            ndms_engine::RenderWorkers::new(count).map_err(|_| NotaResult::Unknown)?;
         Ok(())
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nota_engine_render_threads(_handle: *const NotaEngine) -> i32 {
-    // The renderer runs on its callback or the calling offline thread.
-    0
+pub extern "C" fn nota_engine_render_threads(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| {
+        engine.render_workers.cpu_seconds().len() as i32
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nota_engine_render_threads_cpu_seconds(_handle: *const NotaEngine) -> f64 {
-    // No render workers are started, so there is no summed worker CPU time.
-    0.0
+pub extern "C" fn nota_engine_render_threads_cpu_seconds(handle: *const NotaEngine) -> f64 {
+    access(handle, 0.0, 0.0, |engine| {
+        engine.render_workers.cpu_seconds().sum()
+    })
 }
 
 /// # Safety
-/// A non-null output with positive capacity must permit one aligned double write.
+/// A non-null output must permit writes of up to capacity aligned doubles.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nota_engine_audio_thread_cpu_seconds(
     handle: *const NotaEngine,
@@ -114,12 +115,20 @@ pub unsafe extern "C" fn nota_engine_audio_thread_cpu_seconds(
         return 0;
     }
     access(handle, 0, 0, |engine| {
+        let workers = engine.render_workers.cpu_seconds();
+        let written = 1 + workers.len() as i32;
+        if capacity < written {
+            return 0;
+        }
         let observed = engine
             .runtime
             .audio_thread_cpu_seconds()
             .unwrap_or(f64::NAN);
         unsafe { seconds.write(observed) };
-        1
+        for (index, value) in workers.enumerate() {
+            unsafe { seconds.add(index + 1).write(value) };
+        }
+        written
     })
 }
 

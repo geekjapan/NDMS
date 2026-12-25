@@ -93,6 +93,29 @@ fn edit<T: Copy>(
     })
 }
 
+fn edit_metadata<T: Copy>(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    (invalid, unchanged): (T, T),
+    is_unchanged: impl FnOnce(&RackState) -> Option<bool>,
+    change: impl FnOnce(&mut RackState) -> Result<T, NotaResult>,
+) -> T {
+    access(handle, invalid, invalid, |engine| {
+        let Some(host) = midi_host(index) else {
+            return invalid;
+        };
+        let Ok(rack) = read_rack(engine, track, host) else {
+            return invalid;
+        };
+        match is_unchanged(&rack) {
+            None => invalid,
+            Some(true) => unchanged,
+            Some(false) => edit_rack(engine, track, host, true, change).unwrap_or(invalid),
+        }
+    })
+}
+
 fn edit_links<T: Copy>(
     engine: *mut NotaEngine,
     track: i32,
@@ -101,11 +124,23 @@ fn edit_links<T: Copy>(
     change: impl FnOnce(&mut RackState, &mut Value, links::LinkOwner, i32) -> Result<T, NotaResult>,
     adjust: impl FnOnce(&mut RoutingIdentities, i32, &T),
 ) -> T {
+    edit_links_then(engine, track, host, default, change, adjust, |_, _| {})
+}
+
+fn edit_links_then<T: Copy>(
+    engine: *mut NotaEngine,
+    track: i32,
+    host: Option<i32>,
+    default: T,
+    change: impl FnOnce(&mut RackState, &mut Value, links::LinkOwner, i32) -> Result<T, NotaResult>,
+    adjust: impl FnOnce(&mut RoutingIdentities, i32, &T),
+    after: impl FnOnce(&mut crate::state::Engine, i32),
+) -> T {
     let Some(host) = host else {
         return default;
     };
     access(engine, default, default, |engine| {
-        with_edit(
+        let result = with_edit(
             engine,
             |engine| {
                 edit_rack_with_manifest(engine, track, host, true, |rack, manifest, owner| {
@@ -114,7 +149,8 @@ fn edit_links<T: Copy>(
             },
             |ids, result| adjust(ids, host, result),
         )
-        .unwrap_or(default)
+        .inspect(|_| after(engine, host));
+        result.unwrap_or(default)
     })
 }
 
@@ -224,7 +260,7 @@ macro_rules! child_abi {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn $remove(engine: *mut NotaEngine, track: i32, $($midi: i32,)? c: i32, index: i32) -> i32 {
-            edit_links(engine, track, $resolve, 0, |rack, manifest, owner, host| {
+            edit_links_then(engine, track, $resolve, 0, |rack, manifest, owner, host| {
                 let children = &mut chain_mut(rack, c)?.midi;
                 let index = usize::try_from(index).map_err(|_| INVALID)?;
                 if index >= children.len() {
@@ -247,7 +283,14 @@ macro_rules! child_abi {
                 links::remap_children(manifest, owner, host, c as usize, true, &remap)
                     .map_err(|_| INVALID)?;
                 Ok(1)
-            }, |ids, host, _| { ids.edit(List::Children{track,host,chain:c,midi:true}, Edit::Remove(index as usize)); })
+            }, |ids, host, _| { ids.edit(List::Children{track,host,chain:c,midi:true}, Edit::Remove(index as usize)); }, |engine, host| {
+                if host == -1
+                    && read_rack(engine, track, host).ok().is_some_and(|rack| chain(&rack, c).is_some_and(|chain| chain.midi.is_empty()))
+                    && let Some(id) = engine.routing_identities.query(track, host, c, 3, -1)
+                {
+                    engine.live_midi.exclude_rack_replay(track, id);
+                }
+            })
         }
 
         #[unsafe(no_mangle)]
@@ -488,10 +531,17 @@ pub unsafe extern "C" fn nota_midirack_set_chain_name(
         let Some(name) = (unsafe { input_string(name) }) else {
             return;
         };
-        edit(e, t, midi_host(mi), (), false, |rack| {
-            chain_mut(rack, c)?.name = name.to_owned();
-            Ok(())
-        });
+        edit_metadata(
+            e,
+            t,
+            mi,
+            ((), ()),
+            |rack| Some(chain(rack, c)?.name == name),
+            |rack| {
+                chain_mut(rack, c)?.name = name.to_owned();
+                Ok(())
+            },
+        );
     });
 }
 
@@ -738,10 +788,17 @@ pub unsafe extern "C" fn nota_midirack_set_macro_name(
         let Some(name) = (unsafe { input_string(name) }) else {
             return;
         };
-        edit(e, t, midi_host(mi), (), false, |rack| {
-            *rack.macro_names.get_mut(p as usize).ok_or(INVALID)? = name.to_owned();
-            Ok(())
-        });
+        edit_metadata(
+            e,
+            t,
+            mi,
+            ((), ()),
+            |rack| Some(rack.macro_names.get(p as usize)? == name),
+            |rack| {
+                *rack.macro_names.get_mut(p as usize).ok_or(INVALID)? = name.to_owned();
+                Ok(())
+            },
+        );
     });
 }
 
@@ -873,16 +930,26 @@ pub extern "C" fn nota_midirack_set_mapping_range(
     lo: f32,
     hi: f32,
 ) -> i32 {
-    edit(e, t, midi_host(mi), 0, false, |rack| {
-        if !lo.is_finite() || !hi.is_finite() {
-            return Err(INVALID);
-        }
-        let mapping = rack.mappings.get_mut(index as usize).ok_or(INVALID)?;
-        mapping.min = lo;
-        mapping.max = hi;
-        rack.apply_initial_macros().map_err(|_| INVALID)?;
-        Ok(1)
-    })
+    if !lo.is_finite() || !hi.is_finite() {
+        return 0;
+    }
+    edit_metadata(
+        e,
+        t,
+        mi,
+        (0, 1),
+        |rack| {
+            let mapping = rack.mappings.get(index as usize)?;
+            Some(mapping.min == lo && mapping.max == hi)
+        },
+        |rack| {
+            let mapping = rack.mappings.get_mut(index as usize).ok_or(INVALID)?;
+            mapping.min = lo;
+            mapping.max = hi;
+            rack.apply_initial_macros().map_err(|_| INVALID)?;
+            Ok(1)
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -893,11 +960,19 @@ pub extern "C" fn nota_midirack_set_mapping_curve(
     index: i32,
     curve: i32,
 ) -> i32 {
-    edit(e, t, midi_host(mi), 0, false, |rack| {
-        rack.mappings.get_mut(index as usize).ok_or(INVALID)?.curve = curve.clamp(0, 3);
-        rack.apply_initial_macros().map_err(|_| INVALID)?;
-        Ok(1)
-    })
+    let curve = curve.clamp(0, 3);
+    edit_metadata(
+        e,
+        t,
+        mi,
+        (0, 1),
+        |rack| Some(rack.mappings.get(index as usize)?.curve == curve),
+        |rack| {
+            rack.mappings.get_mut(index as usize).ok_or(INVALID)?.curve = curve;
+            rack.apply_initial_macros().map_err(|_| INVALID)?;
+            Ok(1)
+        },
+    )
 }
 
 unsafe fn input_string<'a>(pointer: *const c_char) -> Option<&'a str> {
@@ -984,3 +1059,79 @@ pub extern "C" fn nota_midirack_chain_device_command(
         crate::rack::observation::midi_command(e, track, host, chain, slot, command);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        devices::midi::nota_track_add_midi_effect,
+        history::{nota_engine_can_undo, nota_engine_clear_undo_history, nota_engine_undo},
+        track_instrument::nota_engine_add_instrument_track,
+    };
+
+    #[test]
+    fn midi_rack_metadata_has_one_undo_and_same_values_have_none() {
+        let engine = crate::nota_engine_create();
+        let track = nota_engine_add_instrument_track(engine);
+        let slot = nota_track_add_midi_effect(engine, track, 6);
+        assert_eq!(slot, 0);
+        let index = nota_midirack_add_macro_mapping(engine, track, slot, 0, 0, -3, 0, 0.1, 0.9);
+        assert_eq!(index, 0);
+        nota_engine_clear_undo_history(engine);
+
+        unsafe {
+            nota_midirack_set_chain_name(engine, track, slot, 0, c"Arp lead".as_ptr());
+            nota_midirack_set_chain_name(engine, track, slot, 0, c"Arp lead".as_ptr());
+            nota_midirack_set_macro_name(engine, track, slot, 0, c"Rate".as_ptr());
+            nota_midirack_set_macro_name(engine, track, slot, 0, c"Rate".as_ptr());
+        }
+        assert_eq!(
+            nota_midirack_set_mapping_curve(engine, track, slot, index, 2),
+            1
+        );
+        assert_eq!(
+            nota_midirack_set_mapping_curve(engine, track, slot, index, 2),
+            1
+        );
+        assert_eq!(
+            nota_midirack_set_mapping_range(engine, track, slot, index, 0.2, 0.8),
+            1
+        );
+        assert_eq!(
+            nota_midirack_set_mapping_range(engine, track, slot, index, 0.2, 0.8),
+            1
+        );
+        assert_eq!(
+            nota_midirack_set_mapping_curve(engine, track, slot, 3, 2),
+            0
+        );
+
+        let snapshot = || {
+            access(engine, None, None, |engine| {
+                let rack = read_rack(engine, track, MIDI_BASE).ok()?;
+                Some((
+                    rack.mappings[0].min,
+                    rack.mappings[0].curve,
+                    rack.macro_names[0].is_empty(),
+                    rack.chains[0].name.is_empty(),
+                ))
+            })
+            .unwrap()
+        };
+        assert_eq!(snapshot().0, 0.2);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert_eq!(snapshot().0, 0.1);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert_eq!(snapshot().1, 0);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert!(snapshot().2);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert!(snapshot().3);
+        assert_eq!(nota_engine_can_undo(engine), 0);
+        nota_engine_clear_undo_history(engine);
+        crate::nota_engine_destroy(engine);
+    }
+}
+
+#[cfg(test)]
+mod replay_tests;

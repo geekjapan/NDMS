@@ -446,6 +446,38 @@ impl MidiTimeline {
         }
     }
 
+    /// Releases Arrangement notes which would otherwise cross the loop boundary.
+    /// This index is built during render preparation, never at the seam.
+    pub fn arrangement_loop_releases(&self, end: u64) -> Vec<MidiEvent> {
+        let mut held = std::collections::BTreeMap::new();
+        for entry in
+            &self.arrangement[..self.arrangement.partition_point(|event| event.frame < end)]
+        {
+            let event = entry.event;
+            match event.kind {
+                MidiEventKind::NoteOn { note_id, pitch, .. } => {
+                    held.insert(
+                        (event.track, event.channel, note_id),
+                        MidiEvent {
+                            frame_offset: 0,
+                            kind: MidiEventKind::NoteOff {
+                                note_id,
+                                pitch,
+                                velocity: 0,
+                            },
+                            ..event
+                        },
+                    );
+                }
+                MidiEventKind::NoteOff { note_id, .. } => {
+                    held.remove(&(event.track, event.channel, note_id));
+                }
+                _ => {}
+            }
+        }
+        held.into_values().collect()
+    }
+
     /// Largest per-track event count in any window of this many frames.
     pub fn arrangement_max_track_events(&self, frames: u32) -> usize {
         let mut maximum = 0;

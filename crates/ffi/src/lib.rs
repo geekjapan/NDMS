@@ -195,10 +195,14 @@ pub extern "C" fn nota_engine_create() -> *mut NotaEngine {
         else {
             return ptr::null_mut();
         };
+        let mut engine = Engine::new();
+        let Ok(workers) = ndms_engine::RenderWorkers::new(-1) else {
+            return ptr::null_mut();
+        };
+        engine.render_workers = workers;
         let Ok(mut registry) = ENGINES.lock() else {
             return ptr::null_mut();
         };
-        let mut engine = Engine::new();
         if !engine.transport_runtime.bind_snapshot(id) {
             return ptr::null_mut();
         }
@@ -323,11 +327,11 @@ pub unsafe extern "C" fn nota_track_get_clip_info(
     clip: i32,
     out: *mut NotaClipInfo,
 ) -> i32 {
-    if out.is_null() || !out.is_aligned() || clip < 0 {
+    if out.is_null() || !out.is_aligned() {
         return 0;
     }
     access(handle, 0, 0, |engine| {
-        let Some(info) = engine.clip_info(track, clip as usize) else {
+        let Some(info) = engine.clip_info(track, clip) else {
             return 0;
         };
         unsafe { out.write(info) };
@@ -589,7 +593,10 @@ unsafe fn render(
         if must_be_stopped && engine.runtime.running() {
             return Err(NotaResult::AlreadyRunning);
         }
-        if !device_block {
+        if device_block {
+            engine.prepare_simulated_hybrid()?;
+        } else {
+            engine.detach_simulated_hybrid();
             engine.runtime.stop_audition_preview();
         }
         const BLOCK: usize = 512;

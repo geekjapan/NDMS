@@ -298,7 +298,7 @@ fn named_original_preset_and_unsupported_state_are_distinct() {
         json!({"kind":6}),
         json!({"kind":4,"slug":"random"}),
         json!({"kind":4,"state":"some/opaque/blob"}),
-        json!({"kind":0,"ccDestDevice":-1,"ccDestParam":3}),
+        json!({"kind":0,"ccDestDevice":-1,"ccDestChain":0,"ccDestParam":3}),
     ] {
         assert!(
             MidiChain::prepare(
@@ -309,6 +309,19 @@ fn named_original_preset_and_unsupported_state_are_distinct() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn disconnected_arp_keeps_its_authoring_selection_without_routing() {
+    let mut baseline = prepare(json!([{"kind":0}]));
+    let mut unarmed = prepare(json!([
+        {"kind":0,"ccDestDevice":-1,"ccDestParam":3,"ccDepth":0.6}
+    ]));
+    let input = [note(0, true, 60, 100, 1)];
+    assert_eq!(
+        run(&mut baseline, 0, 512, &input),
+        run(&mut unarmed, 0, 512, &input)
+    );
 }
 
 #[test]

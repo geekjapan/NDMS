@@ -339,6 +339,37 @@ impl Controls {
     }
 }
 
+#[derive(Default)]
+struct MaskFade {
+    wait: usize,
+    remaining: usize,
+    length: usize,
+}
+
+impl MaskFade {
+    fn active(&self) -> bool {
+        self.remaining != 0
+    }
+
+    fn blend(&self) -> f32 {
+        if self.wait == 0 {
+            1.0 - self.remaining as f32 / self.length as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.wait != 0 {
+            self.wait -= 1;
+        } else if self.active() {
+            self.remaining -= 1;
+            return !self.active();
+        }
+        false
+    }
+}
+
 pub(super) struct Color {
     params: [f32; 32],
     rate: f64,
@@ -360,8 +391,9 @@ pub(super) struct Color {
     protection: Protection,
     paths: [Path; 2],
     current: usize,
-    fade: usize,
-    fade_length: usize,
+    fade: MaskFade,
+    manual_fade_length: usize,
+    midi_key_mask: Option<u16>,
     onset_pole: f32,
     refractory: usize,
     meter: Option<Box<Meter>>,
@@ -398,8 +430,9 @@ impl Color {
             protection: Protection::new(rate),
             paths: std::array::from_fn(|_| Path::new(size, rate)),
             current: 0,
-            fade: 0,
-            fade_length: (0.15 * rate).round() as usize,
+            fade: MaskFade::default(),
+            manual_fade_length: (0.15 * rate).round() as usize,
+            midi_key_mask: None,
             onset_pole: f64::from(pole(rate, 10.0)).powf((size / 4) as f64) as f32,
             refractory: (0.08 * rate).round() as usize / (size / 4),
             meter: None,
@@ -411,7 +444,7 @@ impl Color {
         self.idle = true;
         self.quiet = 0;
         self.current = 0;
-        self.fade = 0;
+        self.fade = MaskFade::default();
         self.delay.fill((Bands::default(), PreDelta::default()));
         if let Some(pre) = &mut self.pre {
             pre.reset();
@@ -430,7 +463,7 @@ impl Color {
         }
     }
 
-    fn update(&mut self) {
+    fn update(&mut self, mask: u16, midi: bool) {
         let before = self.controls.band;
         self.controls.update(&self.params, self.snap);
         let band = self.controls.band;
@@ -440,13 +473,23 @@ impl Color {
         if before.post != band.post && band.post != 0.0 {
             self.shifted = tunings(self.rate, band.post);
         }
-        let mask = note_mask(&self.params);
         if self.snap {
             self.paths[self.current].reset(mask);
             self.snap = false;
-        } else if self.fade == 0 && mask != self.paths[self.current].mask {
+        } else if !self.fade.active() && mask != self.paths[self.current].mask {
             self.paths[1 - self.current].reset(mask);
-            self.fade = self.fade_length;
+            // The new path analyzes from the MIDI boundary, and fades in when
+            // that sample emerges from the main FFT delay.
+            let (wait, length) = if midi {
+                (self.fft.size, self.fft.hop)
+            } else {
+                (0, self.manual_fade_length)
+            };
+            self.fade = MaskFade {
+                wait,
+                remaining: length,
+                length,
+            };
         }
         let tunings = if band.post == 0.0 {
             &self.tunings
@@ -454,7 +497,7 @@ impl Color {
             &self.shifted
         };
         self.paths[self.current].tune(tunings, band, self.controls.current.resonance);
-        if self.fade > 0 {
+        if self.fade.active() {
             self.paths[1 - self.current].tune(tunings, band, self.controls.current.resonance);
         }
     }
@@ -462,7 +505,7 @@ impl Color {
     fn analyze(&mut self) {
         let shape = self.controls.current.morph > 1e-6
             && (self.paths[self.current].shifts()
-                || (self.fade > 0 && self.paths[1 - self.current].shifts()));
+                || (self.fade.active() && self.paths[1 - self.current].shifts()));
         if shape {
             self.dry_magnitude.fill(0.0);
             let mask = self.delay.len() - 1;
@@ -490,7 +533,7 @@ impl Color {
             refractory: self.refractory,
         };
         self.paths[self.current].analyze(&mut self.fft, &mut self.time, self.position, settings);
-        if self.fade > 0 {
+        if self.fade.active() {
             self.paths[1 - self.current].analyze(
                 &mut self.fft,
                 &mut self.time,
@@ -512,7 +555,12 @@ impl Color {
 impl Processor for Color {
     fn reset(&mut self) {
         self.position = 0;
+        self.midi_key_mask = self.midi_key_mask.map(|_| 0);
         self.clear_history();
+    }
+
+    fn set_midi_key_mask(&mut self, mask: Option<u16>) {
+        self.midi_key_mask = mask.map(|mask| mask & ALL_NOTES);
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -529,7 +577,11 @@ impl Processor for Color {
 
     fn observed_scope(&self, output: &mut [f32]) {
         if let Some(meter) = &self.meter {
-            meter.write(output, self.latency_frames());
+            meter.write(
+                output,
+                self.latency_frames(),
+                self.midi_key_mask.unwrap_or(0),
+            );
         }
     }
 
@@ -564,6 +616,8 @@ impl Processor for Color {
     fn process(&mut self, frames: &mut [Frame], _: ProcessContext<'_>) {
         let settle = self.tail_frames() as usize;
         let mask = self.delay.len() - 1;
+        let raw_key = self.midi_key_mask.unwrap_or(0);
+        let midi = self.midi_key_mask.is_some();
         for frame in frames {
             let input = frame.map(|v| clean(v).clamp(-64.0, 64.0));
             if self.idle {
@@ -577,15 +631,24 @@ impl Processor for Color {
                 }
                 self.idle = false;
             }
-            if self.snap || self.position.is_multiple_of(self.controls.period) {
-                self.update();
+            let key = if midi {
+                self.pre.as_ref().map_or(raw_key, Pre::delayed_mask)
+            } else {
+                0
+            };
+            if self.snap
+                || self.position.is_multiple_of(self.controls.period)
+                || (midi && !self.fade.active() && key != self.paths[self.current].mask)
+            {
+                let wanted = if midi { key } else { note_mask(&self.params) };
+                self.update(wanted, midi);
             }
             self.controls.advance();
 
             let bands = self.crossovers.split(input);
             let pre_ready = self.pre.as_ref().is_none_or(Pre::ready);
             let (bands, delta) = if let Some(pre) = &mut self.pre {
-                pre.sample(bands, (self.params[29] - 0.5) * 200.0)
+                pre.sample(bands, raw_key, (self.params[29] - 0.5) * 200.0)
             } else {
                 (bands, PreDelta::default())
             };
@@ -606,9 +669,9 @@ impl Processor for Color {
             let mut weight = if active { 1.0 } else { 0.0 };
             let (mut wet, mut tuned) =
                 current.sample(bands.mid, delayed.mid, settings, self.position);
-            if self.fade > 0 {
+            if self.fade.active() {
                 let next = &mut self.paths[1 - self.current];
-                let fade = 1.0 - self.fade as f32 / self.fade_length as f32;
+                let fade = self.fade.blend();
                 let (next_wet, next_tuned) =
                     next.sample(bands.mid, delayed.mid, settings, self.position);
                 tuned = std::array::from_fn(|c| lerp(tuned[c], next_tuned[c], fade));
@@ -665,13 +728,10 @@ impl Processor for Color {
                 0
             };
             self.position += 1;
-            if self.fade > 0 {
-                self.fade -= 1;
-                if self.fade == 0 {
-                    self.current = 1 - self.current;
-                }
+            if self.fade.advance() {
+                self.current = 1 - self.current;
             }
-            if self.quiet >= settle && self.fade == 0 {
+            if self.quiet >= settle && !self.fade.active() {
                 self.idle = true;
                 continue;
             }

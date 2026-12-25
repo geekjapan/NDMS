@@ -262,7 +262,7 @@ fn from_arrangement(engine: &mut Engine, track: i32, clip: i32, scene: i32, kind
         copied.as_object_mut().ok_or(INVALID)?.remove("name");
         json!({"scene":scene,"lengthBeats":length,"name":name,"audio":copied})
     };
-    engine.edit_manifest(|doc| {
+    replace_slot(engine, |doc| {
         let track = &mut doc["tracks"][index];
         *row_mut(track, "sessionSlots", "scene", scene)? = copied;
         reset_stop_button(track, scene)

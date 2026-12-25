@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
+
 use ndms_io::{InputClock, InputStatus, IoError, MidiInput, MidiInputPoll};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_recording::MidiInput as RecordingMidiInput;
@@ -10,6 +12,29 @@ pub(super) struct Source {
     tracks: Vec<usize>,
     channel_filter: u8,
     started: InputClock,
+    gate: Option<StartGate>,
+}
+
+struct StartGate {
+    frame: u64,
+    held: BTreeMap<(u8, u8), MidiEventKind>,
+}
+
+impl StartGate {
+    fn observe(&mut self, channel: u8, event: MidiEventKind) {
+        match event {
+            MidiEventKind::NoteOn {
+                pitch, velocity, ..
+            } if velocity > 0 => {
+                self.held.insert((channel, pitch), event);
+            }
+            MidiEventKind::NoteOff { pitch, .. } | MidiEventKind::NoteOn { pitch, .. } => {
+                self.held.remove(&(channel, pitch));
+            }
+            MidiEventKind::AllNotesOff => self.held.retain(|(ch, _), _| *ch != channel),
+            _ => (),
+        }
+    }
 }
 
 impl Source {
@@ -19,6 +44,7 @@ impl Source {
         tracks: Vec<usize>,
         sink: RecordingMidiInput,
         start_frame: u64,
+        quantized_start: Option<u64>,
     ) -> Result<Self, IoError> {
         let input = MidiInput::open(id)?;
         let started = InputClock {
@@ -31,6 +57,10 @@ impl Source {
             tracks,
             channel_filter,
             started,
+            gate: quantized_start.map(|frame| StartGate {
+                frame,
+                held: BTreeMap::new(),
+            }),
         })
     }
 
@@ -83,18 +113,44 @@ impl Source {
             if frame < clock.frame || stop.is_some_and(|end| frame >= end) {
                 continue;
             }
-            for &track in &self.tracks {
-                let event = MidiEvent {
-                    track,
-                    frame_offset: 0,
-                    role: 0,
-                    channel,
-                    kind,
-                };
-                self.sink.push(generation, frame, &[event]);
+            if let Some(gate) = &mut self.gate
+                && frame < gate.frame
+            {
+                gate.observe(channel, kind);
+                continue;
+            }
+            self.flush_gate(generation, frame, stop);
+            self.push(generation, frame, channel, kind);
+        }
+        let now = status
+            .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
+            .map_err(|error| error.to_string())?;
+        self.flush_gate(generation, now, stop);
+        Ok(())
+    }
+
+    fn flush_gate(&mut self, generation: u64, frame: u64, stop: Option<u64>) {
+        if self.gate.as_ref().is_some_and(|gate| frame >= gate.frame)
+            && let Some(gate) = self.gate.take()
+            && stop.is_none_or(|stop| stop > gate.frame)
+        {
+            for ((channel, _), event) in gate.held {
+                self.push(generation, gate.frame, channel, event);
             }
         }
-        Ok(())
+    }
+
+    fn push(&mut self, generation: u64, frame: u64, channel: u8, kind: MidiEventKind) {
+        for &track in &self.tracks {
+            let event = MidiEvent {
+                track,
+                frame_offset: 0,
+                role: 0,
+                channel,
+                kind,
+            };
+            self.sink.push(generation, frame, &[event]);
+        }
     }
 }
 

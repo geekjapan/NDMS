@@ -540,14 +540,13 @@ pub fn parameter_values(kind: i32, state: Option<&[u8]>) -> Result<Vec<f32>, Ins
         return twin::authoring::parameter_values(state);
     }
     let registration = float_state_registration(kind)?;
+    let (state, _) = parameter_state(kind, state)?;
     let mut values = registration
         .parameters
         .iter()
         .map(|parameter| parameter.default)
         .collect::<Vec<_>>();
-    if let Some(state) = state {
-        decode_params(state, &mut values, true)?;
-    }
+    decode_params(state, &mut values, true)?;
     Ok(values)
 }
 
@@ -634,19 +633,52 @@ pub fn with_parameter_value(
     if index >= values.len() {
         return Err(InstrumentError::Invalid("parameter index"));
     }
-    let mut output = state.unwrap_or_default().to_vec();
+    let (prefix, suffix) = parameter_state(kind, state)?;
+    let mut output = prefix.to_vec();
     for default in values.iter().take(index + 1).skip(output.len() / 4) {
         output.extend(default.to_le_bytes());
     }
     output[index * 4..(index + 1) * 4].copy_from_slice(&value.to_le_bytes());
-    Ok(output)
+    if kind == mosaic::REGISTRATION.kind {
+        let mut container = b"MOSC\x01\x00\x00\x00".to_vec();
+        container.extend((output.len() as u32 / 4).to_le_bytes());
+        container.extend(output);
+        container.extend((suffix.len() as u32).to_le_bytes());
+        container.extend_from_slice(suffix);
+        Ok(container)
+    } else {
+        output.extend_from_slice(suffix);
+        Ok(output)
+    }
+}
+
+fn parameter_state(kind: i32, state: Option<&[u8]>) -> Result<(&[u8], &[u8]), InstrumentError> {
+    let state = state.unwrap_or_default();
+    if kind == aurora::REGISTRATION.kind {
+        aurora::split_parameter_state(state)
+    } else if kind == mosaic::REGISTRATION.kind && !state.is_empty() {
+        mosaic::read_state(state).map(|(params, text)| (params, text.as_bytes()))
+    } else {
+        Ok((state, &[]))
+    }
 }
 
 fn float_state_registration(kind: i32) -> Result<Registration, InstrumentError> {
     match kind {
         0 => Ok(synth::REGISTRATION),
+        2 => Ok(physical::REGISTRATION),
+        5 => Ok(aurora::REGISTRATION),
         6 => Ok(volt::REGISTRATION),
         7 => Ok(bass::REGISTRATION),
+        8 => Ok(pendulum::REGISTRATION),
+        9 => Ok(operator::REGISTRATION),
+        10 => Ok(grain::REGISTRATION),
+        11 => Ok(flux::REGISTRATION),
+        13 => Ok(monolith::REGISTRATION),
+        14 => Ok(pentad::REGISTRATION),
+        15 => Ok(consort::REGISTRATION),
+        16 => Ok(keys::REGISTRATION),
+        17 => Ok(mosaic::REGISTRATION),
         _ => Err(InstrumentError::Unsupported(
             "editing this instrument state",
         )),

@@ -268,10 +268,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn parse_state(bytes: &[u8]) -> Result<(&[u8], [Slot; 2]), InstrumentError> {
-    let mut slots = [Slot::inactive(), Slot::inactive()];
+pub(crate) fn split_parameter_state(bytes: &[u8]) -> Result<(&[u8], &[u8]), InstrumentError> {
     if !bytes.ends_with(TAG) {
-        return Ok((bytes, slots));
+        return Ok((bytes, &[]));
     }
     let footer = bytes
         .len()
@@ -281,7 +280,20 @@ fn parse_state(bytes: &[u8]) -> Result<(&[u8], [Slot; 2]), InstrumentError> {
     let start = footer
         .checked_sub(length)
         .ok_or(InstrumentError::Invalid("Aurora state length"))?;
-    let trailer = bytes[start..footer]
+    if !bytes[start..footer].starts_with(TAG) {
+        return Err(InstrumentError::Invalid("Aurora state tag"));
+    }
+    Ok(bytes.split_at(start))
+}
+
+fn parse_state(bytes: &[u8]) -> Result<(&[u8], [Slot; 2]), InstrumentError> {
+    let mut slots = [Slot::inactive(), Slot::inactive()];
+    let (params, trailer) = split_parameter_state(bytes)?;
+    if trailer.is_empty() {
+        return Ok((params, slots));
+    }
+    let footer = trailer.len() - 8;
+    let trailer = trailer[..footer]
         .strip_prefix(TAG)
         .ok_or(InstrumentError::Invalid("Aurora state tag"))?;
     let mut reader = Reader(trailer);
@@ -323,7 +335,7 @@ fn parse_state(bytes: &[u8]) -> Result<(&[u8], [Slot; 2]), InstrumentError> {
     if !reader.0.is_empty() {
         return Err(InstrumentError::Invalid("extra Aurora table state data"));
     }
-    Ok((&bytes[..start], slots))
+    Ok((params, slots))
 }
 
 pub(super) fn load<'a>(

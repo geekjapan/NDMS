@@ -91,11 +91,18 @@ static void device_settings(NotaEngine* engine) {
     CALL(nota_audio_input_device);
 
     char text[] = "raw";
-    assert(nota_audio_effective_input_uid(engine, text, sizeof text) == 0);
-    assert(text[0] == '\0' && text[1] == 'a');
+    int input_len = nota_audio_effective_input_uid(engine, NULL, 0);
+    assert(input_len >= 0);
+    assert(nota_audio_effective_input_uid(engine, text, sizeof text) == input_len);
+    assert(text[input_len < 3 ? input_len : 3] == '\0');
+    if (input_len == 0) assert(text[1] == 'a');
+    assert(nota_audio_set_input_device(engine, "ndms-not-connected") == NOTA_OK);
+    assert(nota_audio_effective_input_uid(engine, NULL, 0) == input_len);
+    assert(nota_audio_set_input_device(engine, NULL) == NOTA_OK);
     CALL(nota_audio_effective_input_uid);
-    assert(nota_audio_effective_output_uid(engine, NULL, 0) == 0);
-    assert(nota_audio_effective_output_uid(engine, text, 1) == 0);
+    int output_len = nota_audio_effective_output_uid(engine, NULL, 0);
+    assert(output_len >= 0);
+    assert(nota_audio_effective_output_uid(engine, text, 1) == output_len);
     assert(text[0] == '\0');
     CALL(nota_audio_effective_output_uid);
 

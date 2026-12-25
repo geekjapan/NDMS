@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod capture;
+mod slot;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -24,13 +25,15 @@ pub(crate) struct RecordingState {
     phase: Phase,
     message: Option<String>,
     recovery_root: Option<PathBuf>,
+    active_slot: Option<slot::Active>,
+    slot_landing: Option<slot::Landing>,
 }
 
 #[derive(Default)]
 enum Phase {
     #[default]
     Idle,
-    Authorizing(mpsc::Receiver<Result<(), ndms_io::IoError>>, Stamp),
+    Authorizing(mpsc::Receiver<Result<(), ndms_io::IoError>>, Stamp, Intent),
     Capturing(Box<Capture>),
     Finishing(mpsc::Receiver<Finished>, PathBuf),
     Review(Box<Review>),
@@ -59,8 +62,15 @@ struct Saved {
     document: Result<ProjectDocument, RecordingError>,
 }
 
+#[derive(Clone, Copy)]
+enum Intent {
+    Existing,
+    Slot { track: TrackId, scene: usize },
+}
+
 pub(crate) enum RecordingAction {
     ShowSession,
+    RecordSlot { track: TrackId, scene: usize },
     Refresh,
     Start,
     Stop,
@@ -179,8 +189,15 @@ impl Desktop {
                 }
                 Err(error) => self.recording.message = Some(error.to_string()),
             },
+            RecordingAction::RecordSlot { track, scene } if !self.recording.busy() => {
+                self.recording.open = true;
+                self.recording.message = self
+                    .authorize_recording(ctx, Intent::Slot { track, scene })
+                    .err();
+                ctx.request_repaint();
+            }
             RecordingAction::Start if !self.recording.busy() => {
-                self.recording.message = self.authorize_recording(ctx).err();
+                self.recording.message = self.authorize_recording(ctx, Intent::Existing).err();
                 ctx.request_repaint();
             }
             RecordingAction::Stop => {
@@ -189,6 +206,15 @@ impl Desktop {
                     self.recording.message = Some("Recording canceled.".into());
                 }
                 self.poll_session_capture();
+                if let Some(active) = &mut self.recording.active_slot
+                    && let Phase::Capturing(capture) = &self.recording.phase
+                    && capture.before_start()
+                {
+                    active.cancelled = true;
+                    if active.boundary_queued {
+                        self.playback.cancel_recording_boundary(active.plan);
+                    }
+                }
                 if let Phase::Capturing(capture) = &mut self.recording.phase {
                     capture.request_stop();
                 }
@@ -224,30 +250,51 @@ impl Desktop {
         }
     }
 
-    fn authorize_recording(&mut self, ctx: &Context) -> Result<(), String> {
+    fn authorize_recording(&mut self, ctx: &Context, intent: Intent) -> Result<(), String> {
         let workspace = self
             .workspace
             .as_ref()
             .ok_or("Open or create a project first.")?;
         let stamp = workspace.session.stamp();
-        if self.recording.settings.session_slots || !capture::has_armed_hardware(&workspace.session)
-        {
-            return self.start_recording(stamp);
+        let hardware = match intent {
+            Intent::Existing => {
+                !self.recording.settings.session_slots
+                    && capture::has_armed_hardware(&workspace.session)
+            }
+            Intent::Slot { track, scene } => {
+                self.plan_slot(track, scene)?.kind == ndms_session::SessionTakeKind::Audio
+            }
+        };
+        if !hardware {
+            return self.start_intent(stamp, intent);
         }
-        if self.playback.playing || self.recording.settings.audio_device.is_none() {
+        if matches!(intent, Intent::Existing)
+            && (self.playback.playing || self.recording.settings.audio_device.is_none())
+        {
             return Err("Stop playback and select an audio input before recording.".into());
         }
-        if let Some(id) = &self.recording.settings.audio_device {
-            ndms_io::InputDevice::select(id).map_err(|error| error.to_string())?;
-        }
+        let id = self
+            .recording
+            .settings
+            .audio_device
+            .as_deref()
+            .ok_or("Select an audio input device.")?;
+        ndms_io::InputDevice::select(id).map_err(|error| error.to_string())?;
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         ndms_io::InputDevice::request_permission(move |result| {
             let _ = send.send(result);
             ctx.request_repaint();
         });
-        self.recording.phase = Phase::Authorizing(receive, stamp);
+        self.recording.phase = Phase::Authorizing(receive, stamp, intent);
         Ok(())
+    }
+
+    fn start_intent(&mut self, expected: Stamp, intent: Intent) -> Result<(), String> {
+        match intent {
+            Intent::Existing => self.start_recording(expected),
+            Intent::Slot { track, scene } => self.start_slot_recording(expected, track, scene),
+        }
     }
 
     fn start_recording(&mut self, expected: Stamp) -> Result<(), String> {
@@ -334,14 +381,15 @@ impl Desktop {
     }
 
     pub(crate) fn recording_tick(&mut self, ctx: &Context) {
-        if let Phase::Authorizing(receiver, expected) = &self.recording.phase {
-            let expected = *expected;
+        self.tick_slot_landing();
+        if let Phase::Authorizing(receiver, expected, intent) = &self.recording.phase {
+            let (expected, intent) = (*expected, *intent);
             match receiver.try_recv() {
                 Ok(result) => {
                     self.recording.phase = Phase::Idle;
                     self.recording.message = result
                         .map_err(|error| error.to_string())
-                        .and_then(|()| self.start_recording(expected))
+                        .and_then(|()| self.start_intent(expected, intent))
                         .err();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -352,6 +400,7 @@ impl Desktop {
             }
         }
         self.poll_session_capture();
+        self.poll_slot_recording();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             if capture.tick() {
                 let Phase::Capturing(capture) = std::mem::take(&mut self.recording.phase) else {
@@ -380,6 +429,12 @@ impl Desktop {
             Phase::Finishing(receiver, journal) => match receiver.try_recv() {
                 Ok(finished) => {
                     self.recording.open = true;
+                    if let Some(active) = self.recording.active_slot.take() {
+                        let journal = journal.clone();
+                        self.recording.phase = Phase::Idle;
+                        self.finish_slot_recording(ctx, active, finished, &journal);
+                        return;
+                    }
                     self.recording.phase = match finished.recording {
                         Ok(recording) => {
                             self.recording.message = finished.report.problem.clone();
@@ -399,6 +454,7 @@ impl Desktop {
                     };
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.recording.active_slot = None;
                     self.recording.message = Some(format!(
                         "The recording worker stopped. Recovery journal: {}",
                         journal.display()

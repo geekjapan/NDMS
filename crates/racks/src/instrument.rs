@@ -102,6 +102,19 @@ fn pad_fall(decay: f32, sample_rate: u32) -> f32 {
 }
 
 impl Branch {
+    fn is_builtin(&self) -> bool {
+        let native = match &self.source {
+            Some(Source::Hosted(_)) => false,
+            Some(Source::Drum(rack)) => rack.branches.iter().all(Self::is_builtin),
+            Some(Source::Instrument(_)) | None => true,
+        };
+        native
+            && !self
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, AudioChild::Hosted(_)))
+    }
+
     fn update_gains(&mut self) {
         self.gains = [
             self.gain * (1.0 - self.pan.max(0.0)),
@@ -144,6 +157,80 @@ struct Mono {
 }
 
 impl InstrumentRack {
+    /// Restore unchanged native branches through an append at this rack or a nested drum rack.
+    pub fn continue_appended_chain(&mut self, previous: &mut Self, outer: Option<usize>) -> bool {
+        if self.rate != previous.rate || !self.is_builtin() || !previous.is_builtin() {
+            return false;
+        }
+        if let Some(outer) = outer {
+            if self.branches.len() != previous.branches.len() {
+                return false;
+            }
+            let (Some(current), Some(old)) = (
+                self.branches.get_mut(outer),
+                previous.branches.get_mut(outer),
+            ) else {
+                return false;
+            };
+            let (Some(Source::Drum(current_drum)), Some(Source::Drum(old_drum))) =
+                (&mut current.source, &mut old.source)
+            else {
+                return false;
+            };
+            if !current_drum.continue_appended_chain(old_drum, None) {
+                return false;
+            }
+            std::mem::swap(&mut current.effects, &mut old.effects);
+            std::mem::swap(&mut current.midi, &mut old.midi);
+        } else if self.branches.len() != previous.branches.len() + 1 {
+            return false;
+        }
+        for (index, (next, old)) in self
+            .branches
+            .iter_mut()
+            .zip(&mut previous.branches)
+            .enumerate()
+        {
+            if Some(index) != outer {
+                std::mem::swap(next, old);
+            }
+        }
+        std::mem::swap(&mut self.drum_time, &mut previous.drum_time);
+        std::mem::swap(&mut self.mono, &mut previous.mono);
+        true
+    }
+
+    /// Move the native voice state when the original instrument becomes the first rack chain.
+    pub fn continue_grouped_instrument(&mut self, previous: &mut Instrument) -> bool {
+        let Some(Source::Instrument(next)) = self
+            .branches
+            .first_mut()
+            .and_then(|branch| branch.source.as_mut())
+        else {
+            return false;
+        };
+        std::mem::swap(next, previous);
+        true
+    }
+
+    pub fn grouped_midi_chain_mut(&mut self) -> Option<&mut MidiChain> {
+        self.branches.first_mut()?.midi.as_mut()
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.branches.iter().all(Branch::is_builtin)
+    }
+
+    pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
+        if let Some(AudioChild::Effect(next)) = self
+            .branches
+            .first_mut()
+            .and_then(|branch| branch.effects.get_mut(slot))
+        {
+            crate::continue_builtin_effect(next, previous);
+        }
+    }
+
     pub fn child_cc_value(&self, chain: usize, slot: usize) -> Option<f32> {
         self.branches.get(chain)?.midi.as_ref()?.cc_value(slot)
     }
@@ -444,6 +531,18 @@ impl InstrumentRack {
         }
     }
 
+    pub fn has_chain_midi_effects(&self) -> bool {
+        self.branches.iter().any(|branch| branch.midi.is_some())
+    }
+
+    pub fn midi_time_jump(&mut self, beats: f64) {
+        for branch in &mut self.branches {
+            if let Some(midi) = &mut branch.midi {
+                midi.time_jump(beats);
+            }
+        }
+    }
+
     pub fn tail_frames(&self) -> u64 {
         // Include delayed MIDI generated within an instrument chain after the last input note.
         self.tail
@@ -582,11 +681,22 @@ impl InstrumentRack {
         output: &mut [Frame],
         events: &[MidiEvent],
         context: ProcessContext<'a>,
+        sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+    ) {
+        self.process_routed(output, events, context, sidechain, |_, _| true);
+    }
+
+    pub fn process_routed<'a>(
+        &mut self,
+        output: &mut [Frame],
+        events: &[MidiEvent],
+        context: ProcessContext<'a>,
         mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+        admit: impl Fn(usize, &MidiEvent) -> bool,
     ) {
         let cap = self.scratch.len();
         if output.len() <= cap {
-            self.block(output, events, context, &mut sidechain);
+            self.block(output, events, context, &mut sidechain, &admit);
             return;
         }
         let mut remaining = events;
@@ -616,14 +726,20 @@ impl InstrumentRack {
                 beat: context.beat + offset as f64 * context.bpm / (60.0 * f64::from(self.rate)),
                 ..context
             };
-            self.block(chunk, &staged, sub, &mut |path| {
-                sidechain(path).and_then(|source| {
-                    Some(Sidechain {
-                        frames: source.frames.get(offset..end)?,
-                        ..source
+            self.block(
+                chunk,
+                &staged,
+                sub,
+                &mut |path| {
+                    sidechain(path).and_then(|source| {
+                        Some(Sidechain {
+                            frames: source.frames.get(offset..end)?,
+                            ..source
+                        })
                     })
-                })
-            });
+                },
+                &admit,
+            );
             staged.clear();
             self.timed_events = staged;
             remaining = &remaining[count..];
@@ -638,6 +754,7 @@ impl InstrumentRack {
         events: &[MidiEvent],
         context: ProcessContext<'a>,
         sidechain: &mut SidechainResolver<'a, '_>,
+        admit: &dyn Fn(usize, &MidiEvent) -> bool,
     ) {
         output.fill([0.0; 2]);
         self.part_frames = output.len();
@@ -696,9 +813,11 @@ impl InstrumentRack {
                     incoming
                         .iter()
                         .filter(|event| {
-                            note_on(event).is_none_or(|(pitch, velocity)| {
-                                contains(branch.key, pitch) && contains(branch.velocity, velocity)
-                            })
+                            admit(index, event)
+                                && note_on(event).is_none_or(|(pitch, velocity)| {
+                                    contains(branch.key, pitch)
+                                        && contains(branch.velocity, velocity)
+                                })
                         })
                         .take(EVENT_CAPACITY)
                         .copied(),
@@ -728,7 +847,12 @@ impl InstrumentRack {
                         readback.update_voices(index, leaf, branch.sampler);
                     }
                 }
-                Source::Drum(nested) => nested.process(scratch, events, context),
+                Source::Drum(nested) => {
+                    nested.process_with_sidechains(scratch, events, context, |path| match path {
+                        &[pad] => sidechain(&[(index, 0), pad]),
+                        _ => None,
+                    });
+                }
                 Source::Hosted(host) => {
                     scratch.fill([0.0; 2]);
                     host.process(scratch, events, context);

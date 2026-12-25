@@ -24,5 +24,11 @@ thiserror = "2"
 [dev-dependencies]
 tempfile = "3"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(any(unix, all(windows, target_arch = "x86_64")))'.dependencies]
 ndms-plugins = { path = "../plugins" }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }

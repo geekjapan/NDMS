@@ -673,3 +673,55 @@ fn session_slot_length_and_loop_are_saved_in_one_undo_step() {
     assert!(slot["lengthBeats"].is_null());
     assert!(slot["loop"].is_null());
 }
+
+#[test]
+fn armed_empty_slot_exposes_record_and_cancel_actions() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":1,
+            "tracks":[{"type":1,"armed":true,"name":"Synthetic"}]
+        }))
+        .unwrap();
+    let session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut panel = StudioState::default();
+    let mut runtime = StudioRuntime {
+        launch: Ok(StudioLaunch {
+            slots: Some(StudioSlots::default()),
+            playing: true,
+            ..StudioLaunch::default()
+        }),
+        session_recording: false,
+        connectable: false,
+    };
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    let (record, node) = control(
+        &tree,
+        "Record into this armed slot at the Session launch boundary.",
+    );
+    assert!(!node.is_disabled());
+    let (clicked, _) = frame(&ctx, activate(record), |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert_eq!(clicked.record_slot, Some((track, 0)));
+    runtime.launch.as_mut().unwrap().recording_slot = Some((track, 0, true));
+    runtime.session_recording = true;
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    let (cancel, node) = control(
+        &tree,
+        "Record into this armed slot at the Session launch boundary.",
+    );
+    assert!(!node.is_disabled());
+    let (clicked, _) = frame(&ctx, activate(cancel), |ui| {
+        panel.show_session(ui, &session, &runtime)
+    });
+    assert!(clicked.stop_slot_recording);
+    assert!(clicked.record_slot.is_none());
+}

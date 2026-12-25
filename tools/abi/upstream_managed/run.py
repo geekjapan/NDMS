@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Run selected, audited offline test methods from the pinned Nota C# source."""
+"""Run allowlisted methods from the pinned Nota C# source against both engines."""
 
 import argparse
 from collections import Counter
@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -122,6 +123,33 @@ EXTENDED_SUITES = {
         "EnvelopeEditingTests.Run",
     ),
 }
+PROJECT_SUITES = {
+    "project_history": (
+        "MixUndoTests.Mcp",
+        "MixUndoTests.McpTrackOperations",
+        "ParamSectionUndoTests.Sources",
+        "HistoryTests.RunMcp",
+    ),
+    "project_time": (
+        "MasterTempoLaneTests.Run",
+        "MasterAutomationTests.Run",
+        "MeterMapTests.Run",
+        "TempoFollowTests.Run",
+        "TempoHandOverrideTests.Run",
+        "ClipEditorTests.Run",
+    ),
+    "project_racks": (
+        "MidiRackTests.Mcp",
+        "RackMacroUndoTests.Take",
+        "RackMacroUndoTests.Retry",
+        "RackMacroUndoTests.Kit",
+        "RackChainMidiTests.ChainMidi",
+    ),
+    "project_recording": (
+        "MultiInputRecordTests.Run",
+        "GlobalRoutingTests.AudioRendering",
+    ),
+}
 RACK_FIXTURE_FILES = (
     "instrument.bin",
     "instrument.txt",
@@ -165,7 +193,12 @@ NOT_RUN = {
     "MeterMapTests.Run": "full file depends on the unavailable offline Presentation build",
     "TempoFollowTests.Run": "full file depends on the unavailable offline Presentation build",
     "TempoHandOverrideTests.Run": "full file depends on the unavailable offline Presentation build",
-    "Nota.SmokeTest.Program": "full entry point also requires uncached packages and contains cases outside the offline allowlist",
+    "Nota.SmokeTest.Program": "full entry point includes cases outside the allowlist",
+}
+PROJECT_NOT_RUN = {
+    "LiveRecordTests.SessionAudioTake": NOT_RUN["LiveRecordTests.SessionAudioTake"],
+    "GlobalRoutingTests.Run": EXTENDED_NOT_RUN["routing"]["GlobalRoutingTests.Run"],
+    "Nota.SmokeTest.Program": NOT_RUN["Nota.SmokeTest.Program"],
 }
 
 
@@ -293,7 +326,9 @@ def build(source, managed, output, suites=SUITES):
             texts[Path(path).name] = pinned_text(source, path)
     fixtures = {}
     if "racks" in suites:
-        rack_inputs = (TESTS + "Fixtures/racks-v8/" + name for name in RACK_FIXTURE_FILES)
+        rack_inputs = (
+            TESTS + "Fixtures/racks-v8/" + name for name in RACK_FIXTURE_FILES
+        )
         for relative in ("Nota.sln", *rack_inputs):
             path = output / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -306,7 +341,61 @@ def build(source, managed, output, suites=SUITES):
     for name, text in texts.items():
         (originals / name).write_text(text, encoding="utf-8")
         (used / name).write_text(project_source(name, text), encoding="utf-8")
-    project = build_dir / "Runner.csproj"
+    artifacts = compile_project(output, "Runner.csproj")
+    return artifacts, {
+        name: {
+            "pinned_sha256": contract.sha256(originals / name),
+            "compiled_sha256": contract.sha256(used / name),
+        }
+        for name in sorted(texts)
+    } | {name: {"pinned_sha256": digest} for name, digest in fixtures.items()}
+
+
+def build_project(source, managed, output, packages):
+    build_dir = output / "build"
+    build_dir.mkdir()
+    for name in ("SmokeHost.csproj", "Dispatch.cs"):
+        shutil.copyfile(HERE / name, build_dir / name)
+    archive = build_dir / "source.tar"
+    with archive.open("wb") as stream:
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                source,
+                "archive",
+                contract.PIN,
+                "--",
+                "VERSION",
+                "Directory.Build.props",
+                "assets/manual/manual-index.json.gz",
+                "src/managed",
+                TESTS,
+            ],
+            stdout=stream,
+            check=True,
+        )
+    with tarfile.open(archive) as pinned:
+        pinned.extractall(output / "nota", filter="data")
+    sources = {"source.tar": {"pinned_sha256": contract.sha256(archive)}}
+    for cases in PROJECT_SUITES.values():
+        for case in cases:
+            path = TESTS + case.split(".")[0] + ".cs"
+            sources[path] = {"pinned_sha256": contract.sha256(output / "nota" / path)}
+    artifacts = compile_project(output, "SmokeHost.csproj", packages)
+    for path in sources.keys() - {"source.tar"}:
+        sources[path]["compiled_sha256"] = contract.sha256(output / "nota" / path)
+        if sources[path]["compiled_sha256"] != sources[path]["pinned_sha256"]:
+            raise ValueError(f"managed build changed {path}")
+    # Keep the application boundary identical to the captured ABI client.
+    for name in DEPENDENCIES:
+        shutil.copyfile(managed / name, artifacts / name)
+    return artifacts, sources
+
+
+def compile_project(output, filename, packages=None):
+    build_dir = output / "build"
+    project = build_dir / filename
     config = build_dir / "NuGet.Config"
     config.write_text(
         "<configuration><packageSources><clear /></packageSources></configuration>\n",
@@ -327,6 +416,16 @@ def build(source, managed, output, suites=SUITES):
         ],
         "build": ["dotnet", "build", project, "-c", "Release", "--no-restore", "-m:1"],
     }
+    if packages is not None:
+        commands["restore"].extend(["--source", packages])
+        for command in commands.values():
+            command.extend(
+                [
+                    "-p:NotaSkipWebBuild=true",
+                    "-p:UseSharedCompilation=false",
+                    "-p:NuGetAudit=false",
+                ]
+            )
     for name, command in commands.items():
         path = output / f"{name}.log"
         with path.open("wb") as log:
@@ -337,18 +436,11 @@ def build(source, managed, output, suites=SUITES):
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 check=False,
-                timeout=90,
+                timeout=600 if packages is not None else 90,
             ).returncode
         if status:
             raise ValueError(f"{name} failed, see {path}")
-    artifacts = build_dir / "bin/Release/net10.0"
-    return artifacts, {
-        name: {
-            "pinned_sha256": contract.sha256(originals / name),
-            "compiled_sha256": contract.sha256(used / name),
-        }
-        for name in sorted(texts)
-    } | {name: {"pinned_sha256": digest} for name, digest in fixtures.items()}
+    return build_dir / "bin/Release/net10.0"
 
 
 def client_files(root, artifacts, library, native):
@@ -392,7 +484,7 @@ def assertion_status(ok, label):
     return "pass"
 
 
-def run_case(case, client, host, library, native, root):
+def run_case(case, client, host, library, native, root, entry="Nota.SmokeTest.dll"):
     root.mkdir()
     env = isolated_env(root)
     env.update(DYLD_PRINT_LIBRARIES="1", NOTA_DATA_DIR=str(root / "engine"))
@@ -403,7 +495,7 @@ def run_case(case, client, host, library, native, root):
     try:
         with stdout.open("wb") as out, stderr.open("wb") as err:
             status = subprocess.run(
-                [host, client / "Nota.SmokeTest.dll", case, root / "engine"],
+                [host, client / entry, case, root / "engine"],
                 cwd=root,
                 env=env,
                 stdout=out,
@@ -455,7 +547,9 @@ def run_case(case, client, host, library, native, root):
     }
 
 
-def run(source, capture, rust, abi, tested, managed, output, suites=SUITES):
+def run(
+    source, capture, rust, abi, tested, managed, output, suites=SUITES, packages=None
+):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("this runner requires macOS arm64")
     if not output.is_dir() or any(output.iterdir()):
@@ -488,7 +582,13 @@ def run(source, capture, rust, abi, tested, managed, output, suites=SUITES):
     ):
         raise ValueError("original managed assembly differs from the ABI evidence")
 
-    artifacts, sources = build(source, managed, output, suites)
+    if packages is None:
+        entry = "Nota.SmokeTest.dll"
+        artifacts, sources = build(source, managed, output, suites)
+    else:
+        entry = "SmokeHost.dll"
+        suites = PROJECT_SUITES
+        artifacts, sources = build_project(source, managed, output, packages)
     core_hashes = {name: contract.sha256(managed / name) for name in DEPENDENCIES}
     if any(
         contract.sha256(artifacts / name) != digest
@@ -505,7 +605,9 @@ def run(source, capture, rust, abi, tested, managed, output, suites=SUITES):
         client = client_files(root, artifacts, library, side == "original")
         results[side] = {
             suite: [
-                run_case(case, client, host, library, side == "original", root / case)
+                run_case(
+                    case, client, host, library, side == "original", root / case, entry
+                )
                 for case in cases
             ]
             for suite, cases in suites.items()
@@ -534,6 +636,8 @@ def run(source, capture, rust, abi, tested, managed, output, suites=SUITES):
             case["assertions_not_reached"] for case in results["rust"][suite]
         )
     omissions = NOT_RUN.copy() if suites.keys() & SUITES.keys() else {}
+    if packages is not None:
+        omissions.update(PROJECT_NOT_RUN)
     for suite in suites:
         omissions.update(EXTENDED_NOT_RUN.get(suite, {}))
     report = {
@@ -541,6 +645,8 @@ def run(source, capture, rust, abi, tested, managed, output, suites=SUITES):
         "target": triple,
         "libraries": {"original": original_sha, "rust": rust_sha},
         "dependencies": core_hashes,
+        "entry": entry,
+        "test_assembly_sha256": contract.sha256(artifacts / "Nota.SmokeTest.dll"),
         "sources": sources,
         "explicitly_not_run": omissions,
         "summary": summary,
@@ -566,15 +672,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "capture", "rust", "abi", "tested", "managed", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
         "--extra",
         action="append",
         choices=EXTENDED_SUITES,
         help="run an additional offline suite instead of the default 43 methods (repeatable)",
     )
+    selection.add_argument(
+        "--full-project",
+        nargs="?",
+        const=True,
+        type=Path,
+        metavar="NUGET_DIR",
+        help="build the pinned .csproj and run 17 additional audited methods using NuGet.org or a local package directory",
+    )
     args = parser.parse_args()
-    suites = {name: EXTENDED_SUITES[name] for name in args.extra} if args.extra else SUITES
+    suites = (
+        {name: EXTENDED_SUITES[name] for name in args.extra} if args.extra else SUITES
+    )
     try:
+        packages = args.full_project
+        if packages is True:
+            packages = "https://api.nuget.org/v3/index.json"
+        elif packages is not None:
+            packages = packages.resolve(strict=True)
+            if not packages.is_dir():
+                raise ValueError("expected a local NuGet directory")
         return run(
             *(
                 getattr(args, name).resolve()
@@ -589,6 +713,7 @@ def main():
                 )
             ),
             suites=suites,
+            packages=packages,
         )
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Upstream managed tests: {error}", file=sys.stderr)

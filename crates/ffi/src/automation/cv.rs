@@ -632,3 +632,84 @@ pub unsafe extern "C" fn nota_routing_set_cv_live_settings(
         i32::from(result.is_ok())
     })
 }
+
+pub(crate) fn remap_audio_ports(
+    manifest: &mut Value,
+    node: crate::devices::Node,
+    mapping: impl Fn(usize) -> usize,
+) {
+    for_audio_routes(manifest, |owner, target, route| {
+        if owner == node
+            && route["sourceKind"].as_i64() == Some(1)
+            && let Some(index) = route["sourceDevice"].as_u64()
+        {
+            route["sourceDevice"] = json!(mapping(index as usize));
+        }
+        if target == node
+            && route["targetKind"].as_i64().unwrap_or(0) == 0
+            && let Some(index) = route["device"].as_u64()
+        {
+            route["device"] = json!(mapping(index as usize));
+        }
+    });
+}
+
+pub(crate) fn update_audio_base(
+    manifest: &mut Value,
+    node: crate::devices::Node,
+    device: i32,
+    parameter: i32,
+    value: f32,
+) {
+    update_addressed_audio_base(manifest, node, device, None, parameter, value);
+}
+
+pub(crate) fn update_addressed_audio_base(
+    manifest: &mut Value,
+    node: crate::devices::Node,
+    device: i32,
+    child: Option<(i32, i32)>,
+    parameter: i32,
+    value: f32,
+) {
+    let (chain, slot) = child.unwrap_or((-1, -1));
+    for_audio_routes(manifest, |_, target, route| {
+        if target == node
+            && route["targetKind"].as_i64().unwrap_or(0) == 0
+            && signed(&route["targetChain"], -1) == chain
+            && signed(&route["targetSlot"], -1) == slot
+            && route["device"].as_i64() == Some(i64::from(device))
+            && route["param"].as_i64() == Some(i64::from(parameter))
+        {
+            route["base"] = json!(value);
+        }
+    });
+}
+
+fn for_audio_routes(
+    manifest: &mut Value,
+    mut visit: impl FnMut(crate::devices::Node, crate::devices::Node, &mut Value),
+) {
+    use crate::devices::Node;
+    let mut owner = |node, row: &mut Value| {
+        if let Some(links) = row.get_mut("cvLinks").and_then(Value::as_array_mut) {
+            for route in links {
+                let target = match route["targetTrack"].as_i64().unwrap_or(-1) {
+                    -1 => node,
+                    -2 => Node::Master,
+                    index if index >= 0 => Node::Track(index as usize),
+                    _ => continue,
+                };
+                visit(node, target, route);
+            }
+        }
+    };
+    if let Some(rows) = manifest["tracks"].as_array_mut() {
+        for (index, row) in rows.iter_mut().enumerate() {
+            owner(Node::Track(index), row);
+        }
+    }
+    if let Some(master) = manifest.get_mut("master") {
+        owner(Node::Master, master);
+    }
+}

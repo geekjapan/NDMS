@@ -48,15 +48,31 @@ pub fn pick_bundle(parent: Option<&Path>) -> Option<PathBuf> {
     picked.map(bundle_from_path)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(windows, target_arch = "x86_64")
+))]
 pub fn pick_plugin_binary(format: ndms_plugins::BinaryFormat) -> Option<PathBuf> {
+    use ndms_plugins::BinaryFormat;
+
     let title = match format {
-        ndms_plugins::BinaryFormat::Vst2 => "Choose a VST2 plug-in",
-        ndms_plugins::BinaryFormat::Vst3 => "Choose a VST3 plug-in",
+        BinaryFormat::Vst2 => "Choose a VST2 plug-in",
+        BinaryFormat::Vst3 => "Choose a VST3 plug-in",
     };
-    rfd::FileDialog::new()
-        .set_title(title)
-        .pick_file_or_folder()
+    let dialog = rfd::FileDialog::new().set_title(title);
+    #[cfg(target_os = "macos")]
+    return dialog.pick_file_or_folder();
+    #[cfg(not(target_os = "macos"))]
+    match format {
+        BinaryFormat::Vst2 => dialog
+            .add_filter("VST2", &[if cfg!(windows) { "dll" } else { "so" }])
+            .pick_file(),
+        BinaryFormat::Vst3 => dialog.pick_folder(),
+    }
 }
 
 pub fn bundle_from_path(path: PathBuf) -> PathBuf {

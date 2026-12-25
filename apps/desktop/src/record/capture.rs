@@ -14,7 +14,7 @@ use ndms_realtime::{GraphStamp, SessionEvent, SessionEventKind};
 use ndms_recording::{
     AudioRoute, CaptureStats, MidiMode, MidiRoute, Recorder, RecordingConfig, Source,
 };
-use ndms_session::ProjectSession;
+use ndms_session::{ProjectSession, SessionTakePlan};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
@@ -208,13 +208,46 @@ impl Capture {
         settings: &Settings,
         monitor_rate: Option<u32>,
     ) -> Result<(Self, Option<OutputMonitor>), String> {
+        Self::start_request(root, origin, session, beat, settings, monitor_rate, None)
+    }
+
+    pub(super) fn start_slot(
+        root: &Path,
+        origin: Origin,
+        session: &ProjectSession,
+        plan: SessionTakePlan,
+        settings: &Settings,
+        monitor_rate: Option<u32>,
+    ) -> Result<(Self, Option<OutputMonitor>), String> {
+        Self::start_request(
+            root,
+            origin,
+            session,
+            plan.start_beat,
+            settings,
+            monitor_rate,
+            Some(plan),
+        )
+    }
+
+    fn start_request(
+        root: &Path,
+        origin: Origin,
+        session: &ProjectSession,
+        beat: f64,
+        settings: &Settings,
+        monitor_rate: Option<u32>,
+        slot: Option<SessionTakePlan>,
+    ) -> Result<(Self, Option<OutputMonitor>), String> {
         let tracks = session.document().manifest()["tracks"]
             .as_array()
             .ok_or("The project does not contain a track list.")?;
         let mut selected_audio = Vec::new();
         let mut midi_routes = Vec::new();
         for (index, track) in tracks.iter().enumerate() {
-            if track["armed"].as_bool() != Some(true) {
+            if track["armed"].as_bool() != Some(true)
+                || slot.is_some_and(|plan| plan.track_index != index)
+            {
                 continue;
             }
             match track["type"].as_i64().unwrap_or_default() {
@@ -243,9 +276,13 @@ impl Capture {
             Some(InputDevice::select(id).map_err(|error| error.to_string())?)
         };
         let channels = device.as_ref().map_or(0, |device| device.config().channels);
-        let rate = device
-            .as_ref()
-            .map_or(48_000, |device| device.config().sample_rate);
+        let rate = device.as_ref().map_or_else(
+            || slot.map_or(48_000, |plan| plan.rate),
+            |device| device.config().sample_rate,
+        );
+        if slot.is_some_and(|plan| rate != plan.rate) {
+            return Err("The Session input and playback must use the same sample rate.".into());
+        }
         let mappings = selected_audio
             .iter()
             .map(|&(_, (first, width))| input_channels(first, width, channels))
@@ -288,7 +325,16 @@ impl Capture {
         };
         let tempo = TempoMap::from_manifest(session.document().manifest())
             .map_err(|error| error.to_string())?;
-        let span = range(&tempo, rate, beat, settings)?;
+        let span = if let Some(plan) = slot {
+            Range {
+                start: plan.capture_frame,
+                punch_in: Some(plan.start_frame),
+                punch_out: plan.stop_frame,
+                loop_frames: None,
+            }
+        } else {
+            range(&tempo, rate, beat, settings)?
+        };
         let delay = if device.is_some() {
             u64::from(settings.delay_in) + u64::from(settings.delay_out)
         } else {
@@ -337,7 +383,14 @@ impl Capture {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let midi = midi_plan
             .map(|(id, channel, tracks)| {
-                midi::Source::open(id, channel, tracks, stream.midi, span.start)
+                midi::Source::open(
+                    id,
+                    channel,
+                    tracks,
+                    stream.midi,
+                    span.start,
+                    slot.map(|plan| plan.start_frame),
+                )
             })
             .transpose()
             .map_err(|error| {
@@ -525,6 +578,30 @@ impl Capture {
 
     pub(super) fn monitoring(&self) -> bool {
         self.monitoring
+    }
+
+    pub(super) fn before_start(&self) -> bool {
+        let frame = self
+            .input
+            .as_ref()
+            .map_or(self.now, |input| input.status().next_frame);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let frame = if self.input.is_none() {
+            self.midi
+                .as_ref()
+                .and_then(|midi| midi.now(self.rate).ok())
+                .unwrap_or(frame)
+        } else {
+            frame
+        };
+        frame < self.span.punch_in.unwrap_or(self.span.start)
+    }
+
+    pub(super) fn fail_slot(&mut self, message: &str) {
+        self.report
+            .problem
+            .get_or_insert_with(|| message.to_owned());
+        self.request_stop();
     }
 
     pub(super) fn report(&self) -> &CaptureReport {

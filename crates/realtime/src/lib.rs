@@ -577,6 +577,24 @@ impl Control {
         self.submit_session(stamp, SessionCommand::QueueScene(scene))
     }
 
+    pub fn queue_landing_scene(
+        &mut self,
+        stamp: GraphStamp,
+        scene: usize,
+        quantum: Option<f64>,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::QueueLandingScene { scene, quantum })
+    }
+
+    pub fn queue_slot_immediate(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::QueueSlotImmediate { track, scene })
+    }
+
     pub fn cancel_scene(
         &mut self,
         stamp: GraphStamp,

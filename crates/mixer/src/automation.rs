@@ -179,6 +179,7 @@ pub(crate) enum ParameterTarget {
 
 #[derive(Debug)]
 pub(crate) struct ParameterLane {
+    pub child: Option<(usize, usize)>,
     pub target: ParameterTarget,
     pub curve: Automation,
 }

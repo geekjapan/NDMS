@@ -171,6 +171,12 @@ impl Review {
     }
 }
 
+#[cfg(windows)]
+fn installed_worker() -> Result<PathBuf, String> {
+    Err("Script execution is unavailable on Windows because no script sandbox is supported.".into())
+}
+
+#[cfg(not(windows))]
 fn installed_worker() -> Result<PathBuf, String> {
     let executable = std::env::current_exe()
         .map_err(|error| error.to_string())?

@@ -147,8 +147,37 @@ impl Drop for AnticipativeControl {
     }
 }
 
+enum CacheSource {
+    Clips(usize, Vec<Clip>),
+    Instrument(usize, Box<Renderer>),
+}
+
 fn start_lanes(
     lanes: Vec<super::WorkerLane>,
+    frame: u64,
+) -> Result<AnticipativeControl, RenderError> {
+    let control = start_cache_lanes(
+        lanes
+            .into_iter()
+            .map(|lane| {
+                lane.into_iter()
+                    .map(|(track, source)| {
+                        let TrackSource::Clips(clips) = source else {
+                            unreachable!("anticipative lanes take arrangement clips");
+                        };
+                        CacheSource::Clips(track, clips)
+                    })
+                    .collect()
+            })
+            .collect(),
+        frame,
+    )?;
+    control.wait_until_ready(frame, LOOKAHEAD, Duration::from_secs(5))?;
+    Ok(control)
+}
+
+fn start_cache_lanes(
+    lanes: Vec<Vec<CacheSource>>,
     frame: u64,
 ) -> Result<AnticipativeControl, RenderError> {
     let shared = Arc::new(Shared::default());
@@ -159,12 +188,15 @@ fn start_lanes(
         workers: Vec::with_capacity(lanes.len()),
     };
     for (index, lane) in lanes.into_iter().enumerate() {
+        let mut instruments = Vec::with_capacity(lane.len());
         let tracks = lane
             .into_iter()
-            .map(|(track, source)| {
-                let TrackSource::Clips(clips) = source else {
-                    unreachable!("anticipative lanes take arrangement clips");
+            .map(|source| {
+                let (track, clips, instrument) = match source {
+                    CacheSource::Clips(track, clips) => (track, clips, None),
+                    CacheSource::Instrument(track, renderer) => (track, Vec::new(), Some(renderer)),
                 };
+                instruments.push(instrument);
                 Arc::new(PreparedTrack::new(track, clips))
             })
             .collect::<Vec<_>>();
@@ -172,11 +204,10 @@ fn start_lanes(
         let state = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name(format!("ndms-anticipative-{index}"))
-            .spawn(move || run_worker(&state, &tracks))
+            .spawn(move || run_worker_with_instruments(&state, &tracks, &mut instruments))
             .map_err(ParallelRenderError::Spawn)?;
         control.workers.push(worker);
     }
-    control.wait_until_ready(frame, LOOKAHEAD, Duration::from_secs(5))?;
     Ok(control)
 }
 
@@ -470,21 +501,36 @@ impl Drop for Publication<'_> {
     }
 }
 
-fn run_worker(shared: &Shared, tracks: &[Arc<PreparedTrack>]) {
+fn run_worker_with_instruments(
+    shared: &Shared,
+    tracks: &[Arc<PreparedTrack>],
+    instruments: &mut [Option<Box<Renderer>>],
+) {
     shared.active_workers.fetch_add(1, Ordering::Release);
-    let result = std::panic::catch_unwind(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         'running: while !shared.stopped.load(Ordering::Acquire) {
             let first = page_at(shared.request.load(Ordering::Acquire));
             let mut worked = false;
             for relative in 0..LOOKAHEAD_PAGES {
                 let page = first + relative as u64;
-                for track in tracks {
+                for (track, instrument) in tracks.iter().zip(instruments.iter_mut()) {
                     if shared.stopped.load(Ordering::Relaxed)
                         || first != page_at(shared.request.load(Ordering::Acquire))
                     {
                         continue 'running;
                     }
-                    if track.render_page(page) {
+                    let rendered = if let Some(instrument) = instrument {
+                        track.slot(page).try_publish(page, |pcm| {
+                            instrument.render_hybrid_instrument(
+                                track.index,
+                                page.saturating_mul(MIX_FRAMES as u64),
+                                pcm,
+                            );
+                        })
+                    } else {
+                        track.render_page(page)
+                    };
+                    if rendered {
                         worked = true;
                         shared.worker_pages.fetch_add(1, Ordering::Relaxed);
                     }
@@ -494,7 +540,7 @@ fn run_worker(shared: &Shared, tracks: &[Arc<PreparedTrack>]) {
                 thread::sleep(IDLE);
             }
         }
-    });
+    }));
     if result.is_err() {
         shared.failed_workers.fetch_add(1, Ordering::Release);
         shared.stopped.store(true, Ordering::Release);

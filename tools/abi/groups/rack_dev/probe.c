@@ -595,9 +595,12 @@ int main(int argc, char **argv) {
     CALL(nota_rackdev_chain_device_param_max);
     assert(CLOSE(nota_rackdev_chain_device_param_get(engine, track, rack, 0, 0, 0), -6.0f));
     int32_t chain = nota_rackdev_add_chain(engine, track, rack, -1);
-    assert(chain == 2 && nota_rackdev_add_chain(engine, track, rack, 0) == -1);
+    assert(chain == 2);
+    int32_t empty = nota_rackdev_add_chain(engine, track, rack, 0);
+    assert(empty == 3 && nota_rackdev_chain_instrument_kind(engine, track, rack, empty) == -2);
+    assert(nota_rackdev_remove_chain(engine, track, rack, empty));
     CALL(nota_rackdev_add_chain);
-    assert(nota_rackdev_chain_instrument_kind(engine, track, rack, chain) == -1);
+    assert(nota_rackdev_chain_instrument_kind(engine, track, rack, chain) == -2);
     assert(nota_rackdev_chain_instrument_kind(engine, track, rack, -1) == -2);
     CALL(nota_rackdev_chain_instrument_kind);
     assert(nota_rackdev_add_chain_device(engine, track, rack, chain, 4) == 0);

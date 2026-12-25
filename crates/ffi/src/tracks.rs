@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 
 pub(crate) mod identity;
+pub(crate) mod send_history;
 
 use crate::{
     NotaEngine, NotaResult, access, change,
@@ -240,7 +241,7 @@ pub extern "C" fn nota_track_set_send(
         let result = engine.edit_live_manifest(|m| {
             set_send(&mut m["tracks"][index], bus, level)?;
             if (current == 0.) != (level == 0.) {
-                validate_routes(m)?;
+                validate_main_routes(m)?;
             }
             Ok(())
         });
@@ -297,13 +298,23 @@ pub unsafe extern "C" fn nota_track_set_send_connections(
             if !level.is_finite() || std::mem::replace(&mut seen[bus], true) {
                 return Err(NotaResult::InvalidArg);
             }
-            connections.push((bus, level));
-        }
-        engine.edit_manifest(|m| {
-            for (bus, level) in connections {
-                set_send(&mut m["tracks"][index], bus, level)?;
+            let row = &engine.document().manifest()["tracks"][index];
+            let before = send_level(row, bus);
+            if before != level {
+                connections.push((target, bus, before, level));
             }
-            validate_routes(m)
+        }
+        let changes = connections
+            .iter()
+            .map(|&(target, _, before, after)| {
+                ((id, target), send_history::SendChange { before, after })
+            })
+            .collect();
+        engine.edit_send_connections(changes, |manifest| {
+            for (_, bus, _, level) in connections {
+                set_send(&mut manifest["tracks"][index], bus, level)?;
+            }
+            validate_main_routes(manifest)
         })
     })
 }
@@ -333,9 +344,8 @@ fn valid_range<T>(ptr: *const T, count: usize) -> bool {
     count <= isize::MAX as usize / std::mem::size_of::<T>() && !ptr.is_null() && ptr.is_aligned()
 }
 
-fn validate_routes(manifest: &Value) -> Result<(), NotaResult> {
+fn main_edges(manifest: &Value) -> Vec<Vec<usize>> {
     let rows = tracks(manifest);
-    let mut groups = vec![Vec::new(); rows.len()];
     let mut edges = vec![Vec::new(); rows.len()];
     let returns = rows
         .iter()
@@ -345,9 +355,6 @@ fn validate_routes(manifest: &Value) -> Result<(), NotaResult> {
     for (index, row) in rows.iter().enumerate() {
         let as_index = |field: &str| row[field].as_u64().and_then(|id| usize::try_from(id).ok());
         let group = as_index("groupId");
-        if let Some(group) = group {
-            groups[index].push(group);
-        }
         if let Some(route) = if row["mainOutput"].is_null() {
             group
         } else {
@@ -360,15 +367,35 @@ fn validate_routes(manifest: &Value) -> Result<(), NotaResult> {
                 edges[index].push(target);
             }
         }
+    }
+    edges
+}
+
+pub(crate) fn validate_main_routes(manifest: &Value) -> Result<(), NotaResult> {
+    acyclic(&main_edges(manifest))
+}
+
+fn validate_routes(manifest: &Value) -> Result<(), NotaResult> {
+    let rows = tracks(manifest);
+    let mut groups = vec![Vec::new(); rows.len()];
+    let mut edges = main_edges(manifest);
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(group) = row["groupId"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+        {
+            groups[index].push(group);
+        }
         for fx in row["devices"].as_array().into_iter().flatten() {
             if let Some(source) = fx["sidechainSource"]
                 .as_u64()
                 .and_then(|source| usize::try_from(source).ok())
             {
-                edges
-                    .get_mut(source)
-                    .ok_or(NotaResult::InvalidArg)?
-                    .push(index);
+                let source_edges = edges.get_mut(source).ok_or(NotaResult::InvalidArg)?;
+                // Whole-track detectors can read the previous block in a cycle.
+                if fx["sidechainPart"].as_u64().is_some() {
+                    source_edges.push(index);
+                }
             }
         }
     }

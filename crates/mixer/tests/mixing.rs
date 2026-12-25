@@ -320,14 +320,6 @@ fn cycle_rejection_leaves_prior_graph_usable() {
         let replacement = Mixer::prepare(&document(bad), &tempo, 48_000, 7, |_| 0);
         assert!(matches!(replacement, Err(MixerError::Cycle)));
     }
-    let feedback = document(json!([
-        {"devices":[{"sidechainSource":1}]},
-        {"devices":[{"sidechainSource":0}]}
-    ]));
-    assert!(matches!(
-        Mixer::prepare(&feedback, &tempo, 48_000, 7, |_| 0),
-        Err(MixerError::SidechainFeedback)
-    ));
     assert_eq!(process(&mut current, &[[0.25; 2], [0.0; 2]]), before);
 }
 
@@ -573,4 +565,154 @@ fn pan_law_checkpoint_ramps_tracks_for_ten_ms_and_master_for_one_block() {
     master.reset();
     render(&mut master, &mut first);
     close(first[0], [0.0; 2]);
+}
+
+#[test]
+fn track_capture_opens_only_unmuted_upstream_main_and_send_paths() {
+    let tracks = json!([
+        {"mainOutput": 2, "pan": -1, "sends": [0.5]},
+        {"mainOutput": 2, "pan": -1, "mute": true},
+        {"pan": -1},
+        {"type": 2, "returnIndex": 0, "mainOutput": 2, "pan": -1},
+        {"solo": true, "pan": -1},
+    ]);
+    let mut mixer = Mixer::prepare_inserts(
+        &document(tracks),
+        &TempoMap::constant(120.0).unwrap(),
+        48_000,
+        7,
+        |_| 0,
+    )
+    .unwrap();
+    let render = |mixer: &mut Mixer| {
+        let mut main = [[0.0; 2]];
+        let mut tap = [[0.0; 2]];
+        mixer.process_inserts_tapped(
+            0,
+            &mut main,
+            None,
+            |track, _, frames| frames.fill([if track == 0 { 0.125 } else { 0.25 }, 0.0]),
+            |_, _, _, _, _| {},
+            |node, _, frames| {
+                if node == NodeId::Track(2) {
+                    tap.copy_from_slice(frames);
+                }
+            },
+        );
+        (main[0], tap[0])
+    };
+
+    let (main, before) = render(&mut mixer);
+    mixer.prepare_track_capture(2).unwrap();
+    mixer.activate_track_capture(2).unwrap();
+    let (during_main, during) = render(&mut mixer);
+    mixer.deactivate_track_capture();
+    let (after_main, after) = render(&mut mixer);
+
+    close(before, [0.25, 0.0]);
+    close(during, [0.4375, 0.0]);
+    close(after, before);
+    close(during_main, main);
+    close(after_main, main);
+}
+
+#[test]
+fn cyclic_root_and_rack_keys_read_their_previous_pre_and_post_taps() {
+    for reverse in [false, true] {
+        let root = usize::from(reverse);
+        let nested = 1 - root;
+        let mut tracks = [
+            json!({"volume":1.0,"devices":[{"builtinKind":1,"sidechainSource":nested}]}),
+            json!({"volume":0.5,"devices":[{"builtinKind":5}],
+                "nestedSidechains":[{"host":0,"chain":0,"slot":1,"source":root,"tapPre":true}]}),
+        ];
+        if reverse {
+            tracks.swap(0, 1);
+        }
+        let tempo = TempoMap::constant(120.0).unwrap();
+        let mut mixer =
+            Mixer::prepare_inserts(&document(json!(tracks)), &tempo, 48_000, 2, |_| 0).unwrap();
+        let mut heard = [[[0.; 2]; 15]; 2];
+        let mut render = |mixer: &mut Mixer, position: usize, n: usize| {
+            mixer.process_inserts(
+                position as u64,
+                &mut [[0.; 2]; 5][..n],
+                None,
+                |track, start, frames| {
+                    let role = usize::from(track == nested) as f32;
+                    for (i, frame) in frames.iter_mut().enumerate() {
+                        let value = (start as f32 + i as f32 + 2.0) / 64.0;
+                        *frame = [value, -value - role / 16.0];
+                    }
+                },
+                |effect, start, frames, key, params| {
+                    let side = if effect.node == NodeId::Track(root) {
+                        key
+                    } else {
+                        let key = params.rack_sidechain((0, 1)).unwrap();
+                        for frame in frames.iter_mut() {
+                            frame[0] *= 2.0;
+                        }
+                        key
+                    };
+                    assert!(side.connected);
+                    let channel = usize::from(effect.node == NodeId::Track(nested));
+                    let offset = start as usize;
+                    heard[channel][offset..offset + frames.len()].copy_from_slice(side.frames);
+                },
+            );
+        };
+        // The first callback spans several mixer chunks and separate calls.
+        mixer.begin_callback(5);
+        render(&mut mixer, 0, 3);
+        render(&mut mixer, 3, 2);
+        render(&mut mixer, 5, 3);
+        // Shorter callbacks must not leave stale samples after the valid previous tap.
+        render(&mut mixer, 8, 5);
+        mixer.reset();
+        render(&mut mixer, 13, 2);
+        for (channel, samples) in heard.into_iter().enumerate() {
+            assert_eq!(samples[..5], [[0.; 2]; 5]);
+            for i in 0..3 {
+                let original = (i as f32 + 2.0) / 64.0;
+                let shifted = (i as f32 + 7.0) / 64.0;
+                let expected = |value: f32| {
+                    if channel == 0 {
+                        [value, (-value - 1.0 / 16.0) * 0.5]
+                            .map(|sample| sample * std::f32::consts::FRAC_1_SQRT_2)
+                    } else {
+                        [value, -value]
+                    }
+                };
+                close(samples[5 + i], expected(original));
+                close(samples[8 + i], expected(shifted));
+            }
+            assert_eq!(samples[11..], [[0.; 2]; 4]);
+        }
+    }
+}
+
+#[test]
+fn a_self_key_is_delayed_for_the_whole_callback() {
+    let doc = document(json!([{
+        "devices":[{"builtinKind":1,"sidechainSource":0,"sidechainTapPre":true}]
+    }]));
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let mut mixer = Mixer::prepare_inserts(&doc, &tempo, 48_000, 256, |_| 0).unwrap();
+    let mut output = [[0.; 2]; 512];
+    for block in 0..2 {
+        mixer.process_inserts(
+            block * 512,
+            &mut output,
+            None,
+            |_, _, frames| frames.fill([0.125, -0.25]),
+            |_, _, frames, key, _| {
+                assert!(key.connected);
+                let expected = if block == 0 { [0.; 2] } else { [0.125, -0.25] };
+                assert!(key.frames.iter().all(|&frame| frame == expected));
+                frames.copy_from_slice(key.frames);
+            },
+        );
+    }
+    assert!(output.iter().all(|&frame| frame != [0.; 2]));
 }

@@ -94,11 +94,43 @@ fn later_source_arrangement_stream_matches_direct_pcm_across_blocks() {
         source["volume"] = json!(0.0);
         let mut empty = instrument();
         empty["volume"] = json!(0.0);
-        for block in [23, 128, 256] {
+        for block in [23, 128, 256, 512, 1024] {
             let routed = pcm(renderer(json!([receiver, source, empty])), block);
             for (actual, expected) in routed.iter().flatten().zip(expected.iter().flatten()) {
                 assert!((actual - expected).abs() <= 1e-6);
             }
+        }
+    }
+}
+
+#[test]
+fn master_midi_key_uses_the_muted_tracks_events_once_even_in_long_callbacks() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1, "mute":true, "instrument":{"kind":0}, "midiClips":[{
+                "startBeat":0, "lengthBeats":1, "notes":[
+                    {"pitch":60, "start":0, "length":0.02, "velocity":0.8},
+                    {"pitch":62, "start":0.02, "length":0.04, "velocity":0.8}
+                ]
+            }]}],
+            "master":{"devices":[{"builtinKind":27,"sidechainSource":0}]}
+        }))
+        .unwrap();
+    for block in [127, 256, 1024] {
+        let mut player = Renderer::prepare(&document, 48_000).unwrap();
+        let observer = player.observe_effects().pop().unwrap().observer.unwrap();
+        for expected in [4., 0.] {
+            let mut output = [[0.; 2]; 1024];
+            HEAP_OPS.set(Some(0));
+            for part in output.chunks_mut(block) {
+                player.process(part);
+            }
+            assert_eq!(HEAP_OPS.replace(None), Some(0));
+            assert!(!player.faulted());
+            let mut scope = [0.0; 1027];
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            assert_eq!(scope[1026], expected, "callback {block}");
         }
     }
 }

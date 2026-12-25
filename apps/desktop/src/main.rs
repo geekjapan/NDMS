@@ -284,7 +284,14 @@ impl Default for McpSettings {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(windows, target_arch = "x86_64")
+))]
 struct PendingBinarySelection {
     request: devices_editor::BinarySelection,
     result: std::sync::mpsc::Receiver<Result<ndms_plugins::StagedBinary, String>>,
@@ -322,7 +329,14 @@ struct Desktop {
     studio: studio::StudioState,
     recording: record::RecordingState,
     device_editor: devices_editor::DeviceEditor,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(windows, target_arch = "x86_64")
+    ))]
     pending_binary: Option<PendingBinarySelection>,
     #[cfg(target_os = "macos")]
     scripts: scripting::ScriptPanel,
@@ -408,7 +422,14 @@ impl Desktop {
             studio: studio::StudioState::default(),
             recording: record::RecordingState::with_recovery_root(state_root.as_deref()),
             device_editor: devices_editor::DeviceEditor::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ),
+                all(windows, target_arch = "x86_64")
+            ))]
             pending_binary: None,
             #[cfg(target_os = "macos")]
             scripts: scripting::ScriptPanel::default(),
@@ -492,7 +513,14 @@ impl Desktop {
         if !document.root().as_os_str().is_empty() {
             self.remember(document.root().to_path_buf());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ),
+            all(windows, target_arch = "x86_64")
+        ))]
         {
             self.pending_binary = None;
         }
@@ -627,7 +655,14 @@ impl Desktop {
                 self.reset_connections();
                 #[cfg(target_os = "macos")]
                 self.scripts.reset();
-                #[cfg(target_os = "macos")]
+                #[cfg(any(
+                    target_os = "macos",
+                    all(
+                        target_os = "linux",
+                        any(target_arch = "aarch64", target_arch = "x86_64")
+                    ),
+                    all(windows, target_arch = "x86_64")
+                ))]
                 {
                     self.pending_binary = None;
                 }
@@ -725,12 +760,17 @@ impl Desktop {
     }
 
     fn revision_changed(&mut self, ctx: &Context) {
+        self.revision_changed_with_session(ctx, false);
+    }
+
+    fn revision_changed_with_session(&mut self, ctx: &Context, keep_session: bool) {
         let Some(workspace) = &mut self.workspace else {
             return;
         };
         workspace.assets.refresh(workspace.session.document(), ctx);
         workspace.refresh();
-        self.playback.update_graph(ctx, &workspace.session);
+        self.playback
+            .update_graph_with_session(ctx, &workspace.session, keep_session);
         self.notice = None;
         if workspace.session.is_dirty() {
             self.autosave_at
@@ -932,7 +972,14 @@ impl Desktop {
         ctx.request_repaint_after(Duration::from_millis(25));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(windows, target_arch = "x86_64")
+    ))]
     fn tick_binary_selection(&mut self, ctx: &Context) {
         if self.exit_approved {
             return;
@@ -997,6 +1044,13 @@ impl Desktop {
     }
 
     fn dispatch(&mut self, action: Action, ctx: &Context) {
+        if self.recording.slot_indicator().is_some()
+            && matches!(action, Action::Stop | Action::PlayStop)
+        {
+            self.stop_slot_capture(None);
+            self.playback.stop();
+            return;
+        }
         if self.recording.capturing()
             && matches!(
                 action,
@@ -1109,8 +1163,12 @@ impl Desktop {
             Action::HostedApproval(approval) => {
                 if let Some(workspace) = &self.workspace {
                     let plugin = approval.plugin_id;
-                    match self.playback.approve_hosted(&workspace.session, approval) {
+                    match self
+                        .playback
+                        .approve_hosted(&workspace.session, approval.clone())
+                    {
                         Ok(()) => {
+                            self.device_editor.confirm_hosted_processing(&approval);
                             self.playback.update_graph(ctx, &workspace.session);
                             self.status(format!("Plug-in approved for this session: {plugin}"));
                         }
@@ -1119,6 +1177,12 @@ impl Desktop {
                 }
             }
             Action::Studio(action) => {
+                match action {
+                    studio::StudioPlayback::StopAll
+                    | studio::StudioPlayback::ReturnToArrangement => self.stop_slot_capture(None),
+                    studio::StudioPlayback::StopSlot(track) => self.stop_slot_capture(Some(track)),
+                    _ => (),
+                }
                 if let Some(workspace) = &self.workspace
                     && let Err(error) = self.playback.studio_action(&workspace.session, action)
                 {
@@ -1599,7 +1663,14 @@ impl eframe::App for Desktop {
             self.browser.stop_audition();
         }
         self.poll_panels(ctx);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ),
+            all(windows, target_arch = "x86_64")
+        ))]
         self.tick_binary_selection(ctx);
     }
 

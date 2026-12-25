@@ -8,6 +8,13 @@ use serde_json::Value;
 
 use crate::{RenderError, instrument_automation::AutomationClock};
 
+#[derive(Clone, Copy)]
+pub(crate) enum Sampling {
+    Stopped,
+    BlockStart,
+    SongGrid,
+}
+
 #[derive(Default)]
 pub(crate) struct MidiAutomation(Vec<Lane>);
 
@@ -131,20 +138,24 @@ impl MidiAutomation {
 
     pub(crate) fn apply(
         &self,
-        clock: AutomationClock<'_>,
+        (clock, sampling): (AutomationClock<'_>, Sampling),
         frame: u64,
         beat: f64,
         span: &mut usize,
         mut set: impl FnMut(usize, f32),
     ) {
         for lane in self.0.iter().filter(|lane| !lane.driven_by_cv) {
-            let value = lane.curve.sample_piece(
-                frame,
-                beat,
-                |frame| clock.beat(frame),
-                |beat| clock.sample(beat),
-                span,
-            );
+            let value = match sampling {
+                Sampling::Stopped => continue,
+                Sampling::BlockStart => lane.curve.value_at(beat),
+                Sampling::SongGrid => lane.curve.sample_piece(
+                    frame,
+                    beat,
+                    |frame| clock.beat(frame),
+                    |beat| clock.sample(beat),
+                    span,
+                ),
+            };
             set(lane.parameter, value);
         }
     }

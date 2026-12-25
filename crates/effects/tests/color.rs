@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_effects::{Effect, Frame, ProcessContext, builtin_parameters};
+use ndms_effects::{
+    Effect, Frame, ProcessContext, builtin_accepts_midi_key, builtin_accepts_sidechain,
+    builtin_parameters,
+};
 use serde_json::json;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -576,7 +579,7 @@ fn persisted_parameter_prefixes_and_invalid_states() {
             44_100,
             BLOCK
         )
-        .is_err()
+        .is_ok()
     );
 }
 
@@ -637,4 +640,140 @@ fn maximum_parameters_automation_and_wake_remain_finite() {
             }
         }
     }
+}
+
+fn render_key(
+    effect: &mut Effect,
+    frames: &mut [Frame],
+    spans: &[(usize, Option<u16>)],
+    block: usize,
+) {
+    let mut start = 0;
+    HEAP_OPERATIONS.with(|counter| counter.set(Some(0)));
+    for &(end, key) in spans {
+        for span in frames[start..end].chunks_mut(block) {
+            effect.set_midi_key_mask(key);
+            effect.process(
+                span,
+                ProcessContext {
+                    start_frame: start as u64,
+                    beat: start as f64 / 24_000.0,
+                    bpm: 120.0,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+            start += span.len();
+        }
+    }
+    let allocations = HEAP_OPERATIONS.with(|counter| counter.replace(None));
+    assert_eq!(allocations, Some(0));
+    assert_eq!(start, frames.len());
+}
+
+#[test]
+fn midi_key_color_changes_pcm_at_the_delayed_note_boundaries() {
+    const ON: usize = 293;
+    const OFF: usize = 4011;
+    const KEY: u16 = 1 << 1;
+    let oracle =
+        std::env::var_os("NDMS_COLOR_MIDI_NATIVE_PCM").map(|path| std::fs::read(path).unwrap());
+    let input = signal(48_000, true);
+    let spans = [(ON, Some(0)), (OFF, Some(KEY)), (FRAMES, Some(0))];
+    for (with_pre, pre) in [0.0, 1.0].into_iter().enumerate() {
+        let params = [(31, pre)];
+        let mut routed = prepare(27, &params, 48_000, BLOCK);
+        let mut audio = input.clone();
+        render_key(&mut routed, &mut audio, &spans, BLOCK);
+        let latency = routed.latency_frames();
+        let mut neutral = input.clone();
+        let mut held = input.clone();
+        render_key(
+            &mut prepare(27, &params, 48_000, BLOCK),
+            &mut neutral,
+            &[(FRAMES, Some(0))],
+            BLOCK,
+        );
+        render_key(
+            &mut prepare(27, &params, 48_000, BLOCK),
+            &mut held,
+            &[(ON, Some(0)), (FRAMES, Some(KEY))],
+            BLOCK,
+        );
+        assert_eq!(audio[..=ON + latency], neutral[..=ON + latency]);
+        assert_eq!(audio[..=OFF + latency], held[..=OFF + latency]);
+        for (boundary, reference) in [(ON, &neutral), (OFF, &held)] {
+            let at = boundary + latency;
+            assert!(peak_difference(&audio[at..at + 256], &reference[at..at + 256]) > 1e-3);
+        }
+
+        // Nota ea4778c2 Color::setMidiKeyBlock/process, aligned to each FFT delay.
+        let reference = [
+            [0.330_367_92, 0.254_004_15],
+            [0.403_434_37, 0.276_586_6],
+            [-0.928_128_5, -0.656_486_75],
+            [0.148_227_33, 0.005_270_365_6],
+        ];
+        let probes = [ON + 64, ON + 220, OFF + 64, OFF + 220].map(|sample| audio[sample + latency]);
+        assert!(peak_difference(&probes, &reference) < 2e-5);
+
+        let mut split = input.clone();
+        routed.reset();
+        render_key(&mut routed, &mut split, &spans, 17);
+        assert_eq!(audio, split);
+        if let Some(bytes) = &oracle {
+            let size = FRAMES * size_of::<Frame>();
+            let expected = bytes[with_pre * size..][..size]
+                .chunks_exact(size_of::<Frame>())
+                .map(|data| {
+                    std::array::from_fn(|channel| {
+                        let from = channel * size_of::<f32>();
+                        f32::from_le_bytes(data[from..][..4].try_into().unwrap())
+                    })
+                })
+                .collect::<Vec<Frame>>();
+            let difference = peak_difference(&audio, &expected);
+            println!("Pre {pre} native peak difference {difference}");
+            assert!(
+                difference < 2e-5,
+                "Pre {pre} native difference {difference}"
+            );
+        }
+    }
+}
+
+#[test]
+fn midi_key_scope_reports_the_raw_held_mask_during_silence_and_after_reset() {
+    assert!(builtin_accepts_midi_key(27));
+    assert_eq!(builtin_accepts_sidechain(27), Some(true));
+    assert!(!builtin_accepts_midi_key(26));
+    assert!(!builtin_accepts_midi_key(u32::MAX));
+
+    let mut color = prepare(27, &[(31, 1.0)], 48_000, BLOCK);
+    let observer = color.enable_observation().unwrap();
+    let mut scope = [0.0; 1027];
+    for (key, expected) in [(Some(0xf401), 0x401_u16), (Some(0), 0), (None, 0)] {
+        let mut silence = [[0.0; 2]; BLOCK];
+        render_key(&mut color, &mut silence, &[(BLOCK, key)], BLOCK);
+        assert_eq!(silence, [[0.0; 2]; BLOCK]);
+        assert_eq!(observer.read_scope(&mut scope), 1027);
+        assert_eq!(&scope[..2], &[48_000.0, 3072.0]);
+        assert_eq!(scope[1026], f32::from(expected));
+    }
+    render_key(
+        &mut color,
+        &mut [[0.0; 2]; BLOCK],
+        &[(BLOCK, Some(32))],
+        BLOCK,
+    );
+    color.reset();
+    assert_eq!(observer.read_scope(&mut scope), 1027);
+    assert_eq!(scope[1026], 0.0);
+
+    let input = signal(48_000, true);
+    let mut routed = input.clone();
+    let mut unrouted = input;
+    render(&mut color, &mut routed, 48_000, BLOCK);
+    render_key(&mut color, &mut unrouted, &[(FRAMES, None)], BLOCK);
+    assert!(peak_difference(&routed[4096..], &unrouted[4096..]) > 0.01);
 }

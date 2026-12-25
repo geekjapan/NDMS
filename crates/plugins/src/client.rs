@@ -416,7 +416,12 @@ struct Worker {
 
 impl Worker {
     fn spawn(executable: &Path, timeout: Duration) -> Result<Self, PluginError> {
+        #[cfg(unix)]
         let executable = executable.canonicalize()?;
+        #[cfg(windows)]
+        let pinned = crate::WorkerExecutable::new(&std::path::absolute(executable)?)?;
+        #[cfg(windows)]
+        let executable = pinned.path();
         Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), timeout)
     }
 
@@ -425,7 +430,12 @@ impl Worker {
         approval: &ApprovedBinary,
         timeout: Duration,
     ) -> Result<(Self, PathBuf), PluginError> {
+        #[cfg(unix)]
         let executable = executable.canonicalize()?;
+        #[cfg(windows)]
+        let pinned = crate::WorkerExecutable::new(&std::path::absolute(executable)?)?;
+        #[cfg(windows)]
+        let executable = pinned.path();
         #[cfg(unix)]
         let path = approval.validate_for_launch()?.to_owned();
         #[cfg(windows)]

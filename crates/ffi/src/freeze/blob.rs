@@ -54,6 +54,14 @@ struct Point {
 }
 
 impl Frozen {
+    pub(super) fn routing_latency(&self, rate: u32) -> usize {
+        self.routing.as_ref().map_or(0, |routing| {
+            (f64::from(routing.latency) * f64::from(rate) / routing.rate)
+                .round()
+                .min(f64::from(i32::MAX)) as usize
+        })
+    }
+
     pub(super) fn retain_audio_timing(&mut self, bpm: f64, source: Option<&Mapping>) {
         if self
             .mapping
@@ -269,6 +277,13 @@ impl Mapping {
 }
 
 impl Routing {
+    pub(super) fn new(latency: usize, rate: u32) -> Self {
+        Self {
+            latency: i32::try_from(latency).unwrap_or(i32::MAX),
+            rate: f64::from(rate),
+        }
+    }
+
     fn decode(bytes: &[u8]) -> Option<Option<Self>> {
         let mut read = Blob(bytes);
         if read.u32() != Some(FRT1) {
@@ -499,6 +514,35 @@ mod tests {
             ]
         );
         assert!(Frozen::decode(&bytes[..bytes.len() - 1], 48_000).is_none());
+    }
+
+    #[test]
+    fn large_freeze_routing_latency_scales_and_roundtrips_with_legacy_pcm() {
+        let frozen = Frozen {
+            audio: Arc::new(Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25, -0.5]],
+            }),
+            samples_per_beat: 24_000.0,
+            mapping: None,
+            routing: Some(Routing::new(69_120, 48_000)),
+        };
+        let bytes = frozen.encode(frozen.size().unwrap() as usize).unwrap();
+        let footer = bytes.len() - 16;
+        assert_eq!(&bytes[footer..footer + 4], b"FRT1");
+        let restored = Frozen::decode(&bytes, 44_100).unwrap();
+        assert_eq!(restored.routing_latency(48_000), 69_120);
+        assert_eq!(restored.routing_latency(96_000), 138_240);
+        assert_eq!(restored.routing_latency(44_100), 63_504);
+        assert_eq!(restored.audio.sample_rate, 48_000);
+        let mut invalid = bytes.clone();
+        invalid[footer + 8..].copy_from_slice(&f64::NAN.to_ne_bytes());
+        assert!(Frozen::decode(&invalid, 48_000).is_none());
+        assert!(Frozen::decode(&bytes[..footer + 8], 48_000).is_none());
+        let legacy = Frozen::decode(&bytes[..footer], 44_100).unwrap();
+        assert_eq!(legacy.routing_latency(48_000), 0);
+        assert_eq!(legacy.audio.sample_rate, 44_100);
+        assert_eq!(legacy.encode(footer).unwrap(), bytes[..footer]);
     }
 
     #[test]

@@ -152,3 +152,90 @@ fn arpeggiator_rate_automation_extends_an_offline_tail_without_enabling_hold() {
     );
     assert!(Renderer::prepare(&fixture(&doc, arp, automation(8, 1.0, false), 57), 48_000).is_err());
 }
+
+#[test]
+fn session_slot_reads_midi_automation_at_block_start() {
+    let slot = |pitch| {
+        json!([{"scene":0,"lengthBeats":1,"notes":[
+            {"pitch":pitch,"start":0.02,"length":0.01,"velocity":0.7}
+        ]}])
+    };
+    let run = |effect: Value, lane: Value, pitch| {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "session":{"launchQuantBeats":0,"scenes":[{"name":"Synthetic"}]},
+                "tracks":[{"type":1,"instrument":{"kind":0},"midiEffects":effect,
+                    "automation":lane,"sessionSlots":slot(pitch)}]
+            }))
+            .unwrap();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        renderer.queue_slot(0, 0).unwrap();
+        let mut pcm = [[0.0; 2]; 4096];
+        HEAP_OPS.set(Some(0));
+        for block in pcm.chunks_mut(128) {
+            renderer.process(block);
+        }
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        assert!(!renderer.faulted());
+        pcm
+    };
+    let direct = run(json!([]), json!([]), 69);
+    assert!(direct.iter().flatten().any(|sample| sample.abs() > 0.01));
+    let automated = run(
+        json!([{"kind":2,"params":[0,0,0]}]),
+        automation(2, 12.0, false),
+        57,
+    );
+    match_pcm(&direct, &automated);
+}
+
+#[test]
+fn midi_clip_volume_multiplies_arrangement_audio_on_the_mapped_sample_clock() {
+    let original = ProjectDocument::new();
+    let manifest = json!({
+        "formatVersion":39,
+        "transport":{"bpm":120},
+        "master":{"automation":[{"target":6,"points":[
+            {"beat":0.0,"value":120.0},{"beat":0.04,"value":60.0}
+        ]}]},
+        "tracks":[{"type":1,"instrument":{"kind":0},"midiClips":[
+            {"startBeat":0.01,"lengthBeats":0.10,"notes":[
+                {"pitch":57,"start":0.0,"length":0.09,"velocity":0.85}
+            ]},
+            {"startBeat":0.0396,"lengthBeats":0.0253,"notes":[]},
+            {"startBeat":0.02,"lengthBeats":0.05,"active":false,
+                "volumeEnvelope":[{"beat":0.0,"value":0.0}]}
+        ]}]
+    });
+    let reference = original.with_manifest(manifest.clone()).unwrap();
+    let mut shaped = manifest;
+    shaped["tracks"][0]["midiClips"][0]["volumeEnvelope"] = json!([{"beat":0.0,"value":0.25}]);
+    shaped["tracks"][0]["midiClips"][1]["volumeEnvelope"] = json!([{"beat":0.0,"value":0.5}]);
+    let shaped = original.with_manifest(shaped).unwrap();
+    let tempo = ndms_transport::TempoMap::from_manifest(reference.manifest()).unwrap();
+
+    let mut expected = render(&reference, 257);
+    let mut overlapping_signal = false;
+    for (sample, frame) in expected.iter_mut().enumerate() {
+        let frame_in = |start, length| {
+            let elapsed = sample as f64;
+            (tempo.sample_at(start, 48_000)..tempo.sample_at(start + length, 48_000))
+                .contains(&elapsed)
+        };
+        let first = frame_in(0.01, 0.10);
+        let second = frame_in(0.0396, 0.0253);
+        overlapping_signal |= first && second && frame[0].abs() > 1e-4;
+        let gain = match (first, second) {
+            (true, true) => 0.125,
+            (true, false) => 0.25,
+            (false, true) => 0.5,
+            _ => 1.0,
+        };
+        frame[0] *= gain;
+        frame[1] *= gain;
+    }
+    assert!(overlapping_signal);
+    match_pcm(&render(&shaped, 257), &expected);
+    match_pcm(&render(&shaped, 128), &expected);
+}

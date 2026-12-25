@@ -16,6 +16,10 @@ use thiserror::Error;
 
 use crate::{Frame, MIX_FRAMES, RenderError, Renderer, TrackSource};
 
+#[path = "render_workers.rs"]
+mod render_workers;
+pub use render_workers::RenderWorkers;
+
 #[path = "parallel_rt.rs"]
 pub(crate) mod realtime;
 pub(crate) use realtime::attached::{HybridClip, HybridLease};
@@ -295,15 +299,19 @@ impl Drop for ParallelOfflineRenderer {
 pub(crate) struct Block {
     start: u64,
     len: usize,
-    pcm: Box<[Frame; MIX_FRAMES]>,
+    pcm: Box<[Frame]>,
 }
 
 impl Block {
     fn new() -> Self {
+        Self::zeroed(MIX_FRAMES)
+    }
+
+    fn zeroed(capacity: usize) -> Self {
         Self {
             start: 0,
             len: 0,
-            pcm: Box::new([[0.0; 2]; MIX_FRAMES]),
+            pcm: vec![[0.0; 2]; capacity].into_boxed_slice(),
         }
     }
 
@@ -320,7 +328,13 @@ impl Block {
     }
 }
 
-type TrackBlocks = Vec<(usize, Block)>;
+struct Job {
+    track: usize,
+    source: TrackSource,
+    block: Block,
+}
+
+type TrackBlocks = Vec<Job>;
 
 struct Batch {
     start: u64,
@@ -330,6 +344,7 @@ struct Batch {
 
 #[derive(Default)]
 struct Progress {
+    cpu_nanos: AtomicU64,
     blocks: AtomicU64,
     tracks: AtomicU64,
 }
@@ -354,8 +369,12 @@ impl Worker {
         let progress = Arc::new(Progress::default());
         let worker_progress = Arc::clone(&progress);
         let scratch = sources
-            .iter()
-            .map(|(track, _)| (*track, Block::new()))
+            .into_iter()
+            .map(|(track, source)| Job {
+                track,
+                source,
+                block: Block::new(),
+            })
             .collect();
         let handle = thread::Builder::new()
             .name(format!("ndms-offline-render-{index}"))
@@ -364,7 +383,7 @@ impl Worker {
                     if cancellation.cancelled() {
                         break;
                     }
-                    for ((_, source), (_, block)) in sources.iter().zip(&mut batch.blocks) {
+                    for Job { source, block, .. } in &mut batch.blocks {
                         if cancellation.cancelled() {
                             return;
                         }
@@ -376,6 +395,10 @@ impl Worker {
                         worker_progress.tracks.fetch_add(1, Ordering::Relaxed);
                     }
                     worker_progress.blocks.fetch_add(1, Ordering::Relaxed);
+                    worker_progress.cpu_nanos.store(
+                        crate::thread_cpu_nanos().unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
                     if send_reply.send(batch.blocks).is_err() {
                         break;
                     }
@@ -417,7 +440,7 @@ impl Worker {
         let Ok(mut blocks) = self.replies.recv() else {
             return Err(self.disconnect_error());
         };
-        for (track, block) in &mut blocks {
+        for Job { track, block, .. } in &mut blocks {
             let TrackSource::ParallelAudio(target) = &mut tracks[*track] else {
                 unreachable!("the offline graph owns the worker's destination");
             };
@@ -447,9 +470,13 @@ impl Worker {
         // Each worker can have only one outstanding reply. Its one-slot reply
         // channel can take that reply even if the coordinator is unwinding.
         self.requests.take();
-        self.join_handle
+        let joined = self
+            .join_handle
             .take()
-            .is_none_or(|worker| worker.join().is_ok())
+            .is_none_or(|worker| worker.join().is_ok());
+        self.scratch.take();
+        let _ = self.replies.try_recv();
+        joined
     }
 }
 

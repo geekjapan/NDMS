@@ -12,6 +12,9 @@ mod approval;
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[path = "approval/windows.rs"]
 mod approval;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[doc(hidden)]
+pub use approval::WorkerExecutable;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub use approval::{ApprovedBinary, StagedBinary};
 

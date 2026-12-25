@@ -198,9 +198,14 @@ pub struct DeviceInventory {
     pub midi: MidiInventory,
 }
 
+/// Read audio device metadata without opening a stream or enumerating MIDI ports.
+pub fn enumerate_audio() -> Result<Vec<AudioDeviceInfo>, IoError> {
+    audio::enumerate()
+}
+
 pub fn enumerate() -> Result<DeviceInventory, IoError> {
     Ok(DeviceInventory {
-        audio: audio::enumerate()?,
+        audio: enumerate_audio()?,
         midi: midi::enumerate()?,
     })
 }
@@ -552,25 +557,7 @@ fn normalized(sample: f32) -> f32 {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn thread_cpu_nanos() -> Option<u64> {
-    let mut stamp = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut stamp) } != 0 {
-        return None;
-    }
-    u64::try_from(stamp.tv_sec)
-        .ok()?
-        .checked_mul(1_000_000_000)?
-        .checked_add(u64::try_from(stamp.tv_nsec).ok()?)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn thread_cpu_nanos() -> Option<u64> {
-    None
-}
+use ndms_engine::thread_cpu_nanos;
 
 fn write_output<T: Copy>(
     endpoint: &mut AudioEndpoint,

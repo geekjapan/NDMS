@@ -341,3 +341,101 @@ fn session_slot_audio_reaches_the_same_insert_chain() {
         assert_eq!(actual, expected, "Session render differs at frame {index}");
     }
 }
+
+fn write_rack(dir: &TempDir, children: Vec<ndms_racks::Child>) {
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Audio);
+    rack.chains.push(ndms_racks::Chain {
+        effects: children,
+        ..Default::default()
+    });
+    let states = dir.path().join("synthetic.nota/plugin-states");
+    fs::create_dir_all(&states).unwrap();
+    fs::write(states.join("rack.bin"), rack.encode().unwrap()).unwrap();
+}
+
+#[test]
+fn master_rack_child_receives_its_authored_detector() {
+    let program = [[0.05; 2]; 4096];
+    let mut detector = [[0.0; 2]; 4096];
+    detector[777..2800].fill([0.8; 2]);
+    let (dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/program.wav"}]},
+                {"mainOutput":-1,"audioClips":[{"sample":"samples/key.wav"}],
+                    "devices":[{"builtinKind":4,"params":[0,0,100,0,120,0,1]}]}
+            ],
+            "master":{
+                "devices":[{"builtinKind":5,"state":"plugin-states/rack.bin"}],
+                "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":1,"tapPre":true,"gainDb":-3}]
+            }
+        }),
+        &[("program.wav", &program), ("key.wav", &detector)],
+    );
+    write_rack(
+        &dir,
+        vec![ndms_racks::Child {
+            kind: 1,
+            params: vec![-35.0, 8.0, 0.1, 20.0, 0.0, 0.0, 100.0, 1.0],
+            ..Default::default()
+        }],
+    );
+    let pre = compare_paths(&doc, 4200);
+    let mut manifest = doc.manifest().clone();
+    manifest["master"]["nestedSidechains"][0]["tapPre"] = json!(false);
+    let post = compare_paths(&doc.with_manifest(manifest).unwrap(), 4200);
+    assert_eq!(pre[..777], post[..777]);
+    assert!(pre[1024][0] < post[1024][0] / 10.0);
+    assert!(post[1024][0] > 0.02);
+}
+
+#[test]
+fn rack_child_automation_changes_the_pcm_and_reports_the_applied_value() {
+    let input = [[0.25, -0.125]; 512];
+    let step = 93.0 / 24_000.0;
+    let (dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/level.wav"}],
+                "devices":[{"builtinKind":5,"state":"plugin-states/rack.bin"}],
+                "automation":[{"target":2,"deviceIndex":0,"chain":0,"slot":1,"paramIndex":8,
+                    "points":[{"beat":0,"value":0},{"beat":step,"value":0},{"beat":step,"value":1}]}]
+            }]
+        }),
+        &[("level.wav", &input)],
+    );
+    write_rack(
+        &dir,
+        vec![
+            ndms_racks::Child {
+                kind: 4,
+                ..Default::default()
+            },
+            ndms_racks::Child {
+                kind: 4,
+                ..Default::default()
+            },
+        ],
+    );
+    let rendered = compare_paths(&doc, 512);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["automation"] = json!([]);
+    let unautomated = compare_paths(&doc.with_manifest(manifest).unwrap(), 512);
+    assert!(unautomated[93][0] > 0.1 && unautomated[93][1] < -0.05);
+    assert_eq!(rendered[..93], unautomated[..93]);
+    assert_eq!(rendered[93], [unautomated[93][0], -unautomated[93][1]]);
+
+    let mut engine = Renderer::prepare(&doc, RATE).unwrap();
+    let effect = ndms_engine::EffectId {
+        node: ndms_engine::NodeId::Track(0),
+        slot: Some(0),
+    };
+    assert_eq!(engine.applied_rack_parameter(effect, (0, 1), 8), None);
+    engine.process(&mut [[0.; 2]; 128]);
+    assert_eq!(engine.applied_rack_parameter(effect, (0, 1), 8), Some(1.0));
+    assert_eq!(engine.applied_rack_parameter(effect, (0, 0), 8), None);
+    engine.seek(0);
+    assert_eq!(engine.applied_rack_parameter(effect, (0, 1), 8), None);
+}

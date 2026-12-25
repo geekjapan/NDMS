@@ -160,13 +160,29 @@ fn state_bytes(
     if raw.is_empty()
         && let Some(registration) = target.registration(device)
         && let Ok(params) = ndms_instruments::parameter_values(registration.kind, None)
+        && let Some(index) = params.len().checked_sub(1)
     {
-        return Some(
-            params
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect(),
-        );
+        if registration.kind == 10 && device["sampler"]["params"].is_array() {
+            return Some(
+                params
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, default)| {
+                        let value = device["sampler"]["params"][index]
+                            .as_f64()
+                            .map_or(*default, |value| value as f32);
+                        value.to_le_bytes()
+                    })
+                    .collect(),
+            );
+        }
+        return ndms_instruments::with_parameter_value(
+            registration.kind,
+            None,
+            index,
+            params[index],
+        )
+        .ok();
     }
     Some(raw)
 }
@@ -800,7 +816,7 @@ pub extern "C" fn nota_plugin_param_id(
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub(crate) fn normalized(native: f32, info: &ndms_plugins::ParameterInfo) -> f32 {
     if info.max > info.min {
         ((native - info.min) / (info.max - info.min)).clamp(0.0, 1.0)
@@ -1004,7 +1020,9 @@ fn put_parameter(
         return crate::instruments::rhythm::write_param(document, index_track, track, index, value);
     }
     let bytes = read_blob(document, device, "state", BLOB_MAX).ok_or(NotaResult::Unknown)?;
-    if matches!(registration.kind, 1 | 10) && bytes.is_empty() {
+    if (registration.kind == 1 && bytes.is_empty())
+        || (registration.kind == 10 && (bytes.is_empty() || device["sampler"]["params"].is_array()))
+    {
         let mut manifest = document.manifest().clone();
         let device = target.edit(&mut manifest).ok_or(NotaResult::InvalidArg)?;
         let mut params = device["sampler"]["params"]

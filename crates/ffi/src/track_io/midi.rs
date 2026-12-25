@@ -463,13 +463,6 @@ pub enum NotaMainOutputResult {
     Cycle = 4,
 }
 
-fn adjacent(track: &Value) -> Option<usize> {
-    let destination = track["mainOutput"]
-        .as_i64()
-        .unwrap_or_else(|| track["groupId"].as_i64().unwrap_or(-1));
-    usize::try_from(destination).ok()
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_track_set_main_output(
     handle: *mut NotaEngine,
@@ -485,16 +478,10 @@ pub extern "C" fn nota_track_set_main_output(
             let Some(index) = engine.track_index(id) else {
                 return Status::InvalidSource;
             };
-            let tracks = &engine.document().manifest()["tracks"];
-            let (encoded, mut next) = match destination {
-                -2 => (
-                    None,
-                    tracks[index]["groupId"]
-                        .as_u64()
-                        .and_then(|index| usize::try_from(index).ok()),
-                ),
-                -1 => (Some(-1), None),
-                MASTER_TRACK_ID => (Some(-2), None),
+            let encoded = match destination {
+                -2 => None,
+                -1 => Some(-1),
+                MASTER_TRACK_ID => Some(-2),
                 id => {
                     let Some(target) = engine.track_index(id) else {
                         return Status::InvalidDestination;
@@ -502,26 +489,12 @@ pub extern "C" fn nota_track_set_main_output(
                     if kind(engine, id, 1) {
                         return Status::IncompatibleDestination;
                     }
-                    (Some(target as i64), Some(target))
+                    Some(target as i64)
                 }
             };
-            let mut visited = HashSet::new();
-            while let Some(target) = next {
-                if target == index || !visited.insert(target) {
-                    return Status::Cycle;
-                }
-                next = tracks.get(target).and_then(adjacent);
-            }
-            match edit_track(engine, id, |track| match encoded {
-                Some(destination) => track["mainOutput"] = json!(destination),
-                None => {
-                    track
-                        .as_object_mut()
-                        .expect("track object")
-                        .remove("mainOutput");
-                }
-            }) {
+            match engine.edit_main_output(index, encoded) {
                 Ok(()) => Status::Ok,
+                Err(NotaResult::InvalidArg) => Status::Cycle,
                 Err(_) => Status::InvalidSource,
             }
         },
@@ -534,6 +507,9 @@ pub extern "C" fn nota_track_main_output(handle: *const NotaEngine, id: i32) -> 
         let Some(index) = engine.track_index(id) else {
             return -3;
         };
+        if let Some(target) = engine.orphaned_main_output(index) {
+            return target;
+        }
         match engine.document().manifest()["tracks"][index]["mainOutput"].as_i64() {
             None => -2,
             Some(-2) => MASTER_TRACK_ID,

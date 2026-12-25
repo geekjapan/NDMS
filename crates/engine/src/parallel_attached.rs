@@ -4,14 +4,15 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 use ndms_project::ProjectDocument;
 
 use crate::{Frame, MIX_FRAMES, RenderError, Renderer, TrackSource};
 
 use super::{
-    AnticipativeControl, AnticipativeMissPolicy, LOOKAHEAD, PreparedTrack, Readiness, Shared,
-    start_lanes,
+    AnticipativeControl, AnticipativeMissPolicy, CacheSource, LOOKAHEAD, PreparedTrack, Readiness,
+    Shared, start_cache_lanes,
 };
 
 /// Device-lifetime counters survive graph exchanges and mode changes. Read them
@@ -101,12 +102,39 @@ impl HybridObserver {
 pub(crate) struct HybridLease {
     control: AnticipativeControl,
     counters: HybridCounters,
+    instrument_pages: Vec<Option<HybridClip>>,
 }
 
 impl HybridLease {
     pub(crate) fn seek(&self, frame: u64) {
         if self.control.shared.request.swap(frame, Ordering::AcqRel) != frame {
             self.counters.invalidate();
+        }
+    }
+    pub(crate) fn read_instrument(&self, index: usize, frame: u64, output: &mut [Frame]) {
+        let Some(Some(source)) = self.instrument_pages.get(index) else {
+            return;
+        };
+        source.shared.request.store(frame, Ordering::Release);
+        let mut scratch = [[0.0; 2]; MIX_FRAMES];
+        let scratch = &mut scratch[..output.len()];
+        if matches!(
+            source.track.read_span(
+                frame,
+                scratch,
+                AnticipativeMissPolicy::Silence,
+                &source.shared
+            ),
+            Readiness::Cached
+        ) && output
+            .iter()
+            .zip(scratch.iter())
+            .all(|(live, ahead)| live.map(f32::to_bits) == ahead.map(f32::to_bits))
+        {
+            output.copy_from_slice(scratch);
+            source.counters.0.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            source.counters.0.misses.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -135,8 +163,8 @@ impl HybridClip {
             }
             Readiness::Missing => {
                 output.fill([0.0; 2]);
+                super::mix_clips(&self.track.clips, frame, output);
                 self.counters.0.misses.fetch_add(1, Ordering::Relaxed);
-                self.counters.0.drops.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -151,6 +179,27 @@ impl Renderer {
         project: &ProjectDocument,
         frame: u64,
         counters: HybridCounters,
+    ) -> Result<Option<HybridObserver>, RenderError> {
+        self.attach_device_hybrid(project, frame, counters, true)
+    }
+
+    /// Start device workers without waiting for the first cache page. The
+    /// simulator uses the ordinary realtime source on a cache miss.
+    pub fn enable_simulated_device_hybrid(
+        &mut self,
+        project: &ProjectDocument,
+        frame: u64,
+        counters: HybridCounters,
+    ) -> Result<Option<HybridObserver>, RenderError> {
+        self.attach_device_hybrid(project, frame, counters, false)
+    }
+
+    fn attach_device_hybrid(
+        &mut self,
+        project: &ProjectDocument,
+        frame: u64,
+        counters: HybridCounters,
+        preload: bool,
     ) -> Result<Option<HybridObserver>, RenderError> {
         if self.hybrid.is_some() {
             return Err(RenderError::InvalidSetting(
@@ -174,53 +223,184 @@ impl Renderer {
         {
             return Ok(None);
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         if self.effects.has_realtime_hosted() {
+            return Ok(None);
+        }
+
+        let mut receives = vec![false; tracks.len()];
+        for track in tracks {
+            if let Some(target) = track["mainOutput"]
+                .as_u64()
+                .and_then(|index| receives.get_mut(index as usize))
+            {
+                *target = true;
+            }
+        }
+        let eligible = self
+            .tracks
+            .iter()
+            .zip(tracks)
+            .enumerate()
+            .filter(|&(index, (source, track))| {
+                !receives[index]
+                    && track["armed"].as_bool() != Some(true)
+                    && (matches!(source, TrackSource::Clips(clips) if !clips.is_empty())
+                        || instrument_eligible(source, track))
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if eligible.is_empty() {
             return Ok(None);
         }
 
         let preferred = std::thread::available_parallelism()
             .map_or(1, |count| count.get())
             .min(4);
-        let eligible = self
-            .tracks
-            .iter()
-            .zip(tracks)
-            .filter(|(source, track)| {
-                matches!(source, TrackSource::Clips(clips) if !clips.is_empty())
-                    && track["armed"].as_bool() != Some(true)
-            })
-            .count();
-        if eligible == 0 {
+        let workers = preferred.min(eligible.len());
+        let mut lanes = (0..workers).map(|_| Vec::new()).collect::<Vec<_>>();
+        for (selected, &index) in eligible.iter().enumerate() {
+            let source = match &mut self.tracks[index] {
+                TrackSource::Clips(clips) => CacheSource::Clips(index, std::mem::take(clips)),
+                TrackSource::Instrument(_) => {
+                    let Ok(renderer) = Renderer::prepare(project, self.sample_rate) else {
+                        continue;
+                    };
+                    CacheSource::Instrument(index, Box::new(renderer))
+                }
+                _ => unreachable!("validated hybrid source"),
+            };
+            lanes[selected % workers].push(source);
+        }
+        lanes.retain(|lane| !lane.is_empty());
+        if lanes.is_empty() {
             return Ok(None);
         }
-
-        let workers = preferred.min(eligible);
-        let mut lanes = (0..workers).map(|_| Vec::new()).collect::<Vec<_>>();
-        let mut next = 0;
-        for (index, (source, manifest)) in self.tracks.iter_mut().zip(tracks).enumerate() {
-            if matches!(source, TrackSource::Clips(clips) if !clips.is_empty())
-                && manifest["armed"].as_bool() != Some(true)
-            {
-                lanes[next].push((index, std::mem::replace(source, TrackSource::Silent)));
-                next = (next + 1) % workers;
-            }
+        let control = start_cache_lanes(lanes, frame)?;
+        if preload {
+            let ready_frames = LOOKAHEAD - (frame % MIX_FRAMES as u64) as usize;
+            control.wait_until_ready(frame, ready_frames, Duration::from_secs(5))?;
         }
-        let control = start_lanes(lanes, frame)?;
+        let mut instrument_pages = (0..tracks.len()).map(|_| None).collect::<Vec<_>>();
         for track in &control.tracks {
-            self.tracks[track.index] = TrackSource::HybridClip(HybridClip {
+            let pages = HybridClip {
                 track: Arc::clone(track),
                 shared: Arc::clone(&control.shared),
                 counters: counters.clone(),
-            });
+            };
+            if matches!(self.tracks[track.index], TrackSource::Instrument(_)) {
+                instrument_pages[track.index] = Some(pages);
+            } else {
+                self.tracks[track.index] = TrackSource::HybridClip(pages);
+            }
         }
         let observer = HybridObserver {
             shared: Arc::clone(&control.shared),
             counters: counters.clone(),
-            tracks: eligible,
+            tracks: control.tracks.len(),
             total: self.tracks.len(),
         };
-        self.hybrid = Some(HybridLease { control, counters });
+        self.hybrid = Some(HybridLease {
+            control,
+            counters,
+            instrument_pages,
+        });
         Ok(Some(observer))
     }
+}
+
+impl Renderer {
+    pub fn has_device_hybrid(&self) -> bool {
+        self.hybrid.is_some()
+    }
+
+    /// Render a simulated device span through the prepared realtime graph.
+    pub fn process_device_hybrid_observed(
+        &mut self,
+        output: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        emit_meter: impl FnMut(crate::NodeId, u64, &[Frame]),
+        emit_session: impl FnMut(crate::SessionTransition),
+    ) -> Result<(), RenderError> {
+        if !self.has_device_hybrid() || cue.as_ref().is_some_and(|cue| cue.len() != output.len()) {
+            return Err(RenderError::InvalidSetting(
+                "invalid simulated device output".into(),
+            ));
+        }
+        self.process_segments(
+            output,
+            cue,
+            (|_, _, _| {}, emit_meter),
+            emit_session,
+            false,
+            None,
+        );
+        self.check_fault()
+    }
+
+    pub fn disable_device_hybrid(&mut self) {
+        let Some(lease) = self.hybrid.take() else {
+            return;
+        };
+        drop(lease);
+        for track in &mut self.tracks {
+            if matches!(track, TrackSource::HybridClip(_)) {
+                let TrackSource::HybridClip(audio) = std::mem::replace(track, TrackSource::Silent)
+                else {
+                    unreachable!("attached audio source");
+                };
+                let Ok(prepared) = Arc::try_unwrap(audio.track) else {
+                    unreachable!("the retired workers no longer own the audio source");
+                };
+                *track = TrackSource::Clips(prepared.clips);
+            }
+        }
+    }
+
+    pub(super) fn render_hybrid_instrument(
+        &mut self,
+        index: usize,
+        frame: u64,
+        output: &mut [Frame],
+    ) {
+        if self.position != frame {
+            self.seek(frame);
+        }
+        let (source, keys) =
+            crate::keyed_source(&mut self.tracks, index, None, Default::default(), frame);
+        let TrackSource::Instrument(instrument) = source else {
+            unreachable!("prepared worker instrument");
+        };
+        let midi = self.midi.as_mut().expect("instrument MIDI renderer");
+        assert!(
+            midi.schedule(frame, output.len() as u32, |_| {}),
+            "prepared instrument worker schedule"
+        );
+        let events = midi.process(
+            instrument,
+            &self.tempo,
+            self.sample_rate,
+            index,
+            (frame, self.arrangement_running),
+            (output, keys, None),
+        );
+        assert!(events.is_some(), "prepared instrument worker MIDI capacity");
+        midi.finish_block();
+        self.position = frame.saturating_add(output.len() as u64);
+    }
+}
+
+fn instrument_eligible(source: &TrackSource, track: &serde_json::Value) -> bool {
+    let empty = |key: &str| track[key].as_array().is_none_or(Vec::is_empty);
+    matches!(source, TrackSource::Instrument(_))
+        && track["instrument"]["kind"].as_i64() == Some(6)
+        && track["instrument"]["sidechainSource"]
+            .as_i64()
+            .is_none_or(|source| source < 0)
+        && track["midiFrom"].as_i64().is_none_or(|source| source < 0)
+        && !empty("midiClips")
+        && empty("midiEffects")
+        && empty("midiFromTracks")
+        && empty("automation")
+        && empty("sessionSlots")
 }

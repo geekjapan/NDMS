@@ -12,7 +12,7 @@ use crate::effects::Effects;
 use ndms_clip::{Clip, ClipError, ClipTempo};
 use ndms_media::Audio;
 use ndms_midi::MidiTimeline;
-use ndms_mixer::Mixer;
+use ndms_mixer::{Automation, Mixer, Point};
 use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap};
 use serde::de::DeserializeOwned;
@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::{
     HostedInserts, MIX_FRAMES, RenderError, Renderer, TrackSource, WarpCacheProvider, WarpClipId,
     custom::{CustomDevice, CustomPrograms},
-    instrument::{MAX_MIDI_SOURCES, MidiRender, PlayedInstrument, SessionClip},
+    instrument::{ClipVolume, MAX_MIDI_SOURCES, MidiRender, PlayedInstrument, SessionClip},
     metronome::Metronome,
     modulation::{Modulation, without_cv_links},
     rack::{TrackInstrument, TrackMidi},
@@ -58,9 +58,9 @@ pub(crate) fn renderer(
         .then(|| without_frozen_inserts(doc, &frozen))
         .transpose()?;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     let mut hosted = hosted;
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     let hosted_mixer_doc = hosted.mixer_document(mixer_doc.as_ref().unwrap_or(doc))?;
 
     let mut audio_by_path = AudioLoader::new(streaming);
@@ -69,6 +69,7 @@ pub(crate) fn renderer(
     let mut duration = 0;
     let mut has_instruments = false;
     let mut has_midi_effects = false;
+    let mut has_chain_midi_effects = false;
     let mut staged_midi = false;
 
     for (index, track) in tracks.iter().enumerate() {
@@ -106,7 +107,7 @@ pub(crate) fn renderer(
                     "arrangement audio on an instrument track",
                 ));
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             let (plugin, rack_hosts) = {
                 let address = ndms_mixer::EffectId {
                     node: ndms_mixer::NodeId::Track(index),
@@ -114,7 +115,7 @@ pub(crate) fn renderer(
                 };
                 (hosted.take(address), hosted.take_rack(address))
             };
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
             let rack_hosts = ndms_racks::RackHosts::default();
             let prepare_instrument = || {
                 TrackInstrument::prepare(
@@ -127,12 +128,12 @@ pub(crate) fn renderer(
                     (index, rack_hosts),
                 )
             };
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             let instrument = match plugin {
                 Some(hosted) => TrackInstrument::Hosted(Box::new(hosted)),
                 None => prepare_instrument()?,
             };
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
             let instrument = prepare_instrument()?;
             let automation = crate::instrument_automation::InstrumentAutomation::prepare(
                 track,
@@ -142,6 +143,15 @@ pub(crate) fn renderer(
             let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
             has_instruments = true;
             has_midi_effects |= !chain.is_empty();
+            has_chain_midi_effects |= instrument
+                .rack(None)
+                .is_some_and(ndms_racks::InstrumentRack::has_chain_midi_effects);
+            if loop_window.is_some() && !chain.supports_midi_loop() {
+                return Err(unsupported(
+                    "Transport",
+                    "arrangement looping with custom MIDI effects",
+                ));
+            }
             staged_midi |= chain.uses_intermediate();
             let dynamic_clock = tempo.has_tempo_lane()
                 && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.follows_tempo());
@@ -150,6 +160,7 @@ pub(crate) fn renderer(
                 chain,
                 dynamic_clock,
                 automation,
+                prepare_midi_clip_volume(track, &tempo, sample_rate)?,
             ))));
             continue;
         }
@@ -216,40 +227,51 @@ pub(crate) fn renderer(
             return Err(unsupported(&location, "audio clips on a group or return"));
         }
     }
-    for track in tracks {
-        let instrument = &track["instrument"];
-        if instrument["kind"].as_i64() != Some(11) || instrument["bypassed"].as_bool() == Some(true)
-        {
-            continue;
-        }
-        let source = setting::<i64>(instrument, "sidechainSource", -1)?;
-        let part = setting::<i64>(instrument, "sidechainPart", -1)?;
+    let mut enable_part = |source: i64, part: i64| -> Result<(), RenderError> {
         if let (Ok(source), Ok(part)) = (usize::try_from(source), usize::try_from(part)) {
-            let Some(TrackSource::Instrument(source)) = prepared.get_mut(source) else {
+            let Some(TrackSource::Instrument(instrument)) = prepared.get_mut(source) else {
                 return Err(unsupported(
-                    "Instrument sidechain",
+                    "Sidechain",
                     "a part without a source instrument",
                 ));
             };
-            source.enable_part_tap(part)?;
+            instrument.enable_part_tap(part)?;
         }
-    }
-    if loop_window.is_some() && has_midi_effects {
-        return Err(unsupported(
-            "Transport",
-            "arrangement looping with MIDI effects",
-        ));
+        Ok(())
+    };
+    for track in tracks
+        .iter()
+        .chain(std::iter::once(&doc.manifest()["master"]))
+    {
+        let instrument = &track["instrument"];
+        let listening = instrument["kind"].as_i64() == Some(11);
+        for device in list(track, "devices")?
+            .iter()
+            .chain(listening.then_some(instrument))
+        {
+            if device["bypassed"].as_bool() != Some(true) {
+                enable_part(
+                    setting(device, "sidechainSource", -1)?,
+                    setting(device, "sidechainPart", -1)?,
+                )?;
+            }
+        }
+        for route in list(track, "nestedSidechains")? {
+            enable_part(setting(route, "source", -1)?, setting(route, "part", -1)?)?;
+        }
     }
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
     let effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects)?;
     let modulation = Modulation::prepare(routed_doc, &effects, &prepared)?;
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     let mixer_doc = hosted_mixer_doc.as_ref().unwrap_or(routed_doc);
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
     let mixer_doc = routed_doc;
     let instrument_mixer_doc = crate::instrument_automation::mixer_document(mixer_doc, &prepared)?;
     let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(mixer_doc);
+    let key_mixer_doc = effects.midi_keys.mixer_document(mixer_doc)?;
+    let mixer_doc = key_mixer_doc.as_ref().unwrap_or(mixer_doc);
     let mixer_input = modulation
         .as_ref()
         .is_some_and(Modulation::has_links)
@@ -376,13 +398,18 @@ pub(crate) fn renderer(
                 RenderError::InvalidSetting("instrument duration exceeds the timeline".into())
             })?);
         }
+        let loop_releases = loop_window
+            .as_ref()
+            .filter(|_| has_midi_effects || has_chain_midi_effects)
+            .map(|window| timeline.arrangement_loop_releases(window.end));
         Some(MidiRender::new(
             timeline,
             has_midi_effects,
             staged_midi,
             allow_audio_session,
             tracks.len(),
-            midi_sources,
+            (midi_sources, loop_releases),
+            effects.midi_keys.sources(),
         )?)
     } else {
         None
@@ -400,17 +427,25 @@ pub(crate) fn renderer(
         |id| effects.latency(id),
     )?;
     if duration > 0 {
-        duration = duration
-            .checked_add(mixer.main_latency() as u64)
-            .and_then(|frames| frames.checked_add(effects.tail_frames()))
-            .ok_or_else(|| {
-                RenderError::InvalidSetting("insert tail exceeds the timeline".into())
-            })?;
+        let tail = effects.tail_frames();
+        duration = if tail == u64::MAX {
+            // Frozen effects remain renderable in bounded blocks. Default-range export
+            // still rejects an unbounded timeline.
+            u64::MAX
+        } else {
+            duration
+                .checked_add(mixer.main_latency() as u64)
+                .and_then(|frames| frames.checked_add(tail))
+                .ok_or_else(|| {
+                    RenderError::InvalidSetting("insert tail exceeds the timeline".into())
+                })?
+        };
     }
     let (streams, streaming_observer) = audio_by_path.start()?;
     let renderer = Renderer {
         sample_rate,
         position: 0,
+        preview_frame: None,
         duration,
         tracks: prepared,
         hybrid: None,
@@ -690,6 +725,44 @@ fn midi_sources(
             Ok(sources)
         })
         .collect()
+}
+
+fn prepare_midi_clip_volume(
+    track: &Value,
+    tempo: &TempoMap,
+    rate: u32,
+) -> Result<Vec<ClipVolume>, RenderError> {
+    let mut regions = Vec::new();
+    for clip in list(track, "midiClips")? {
+        if !setting(clip, "active", true)? {
+            continue;
+        }
+        let points = list(clip, "volumeEnvelope")?;
+        let length = setting(clip, "lengthBeats", 0.0)?;
+        if length <= 0.0 || points.is_empty() {
+            continue;
+        }
+        let points = points
+            .iter()
+            .map(|point| {
+                Ok(Point {
+                    beat: setting(point, "beat", 0.0)?,
+                    value: setting(point, "value", 1.0)?,
+                    curve: setting(point, "curve", 0.0)?,
+                })
+            })
+            .collect::<Result<Vec<_>, RenderError>>()?;
+        let curve = Automation::new(points)
+            .map_err(|error| RenderError::InvalidSetting(format!("MIDI clip volume: {error}")))?;
+        regions.push(ClipVolume::new(
+            setting(clip, "startBeat", 0.0)?,
+            length,
+            tempo,
+            rate,
+            curve,
+        ));
+    }
+    Ok(regions)
 }
 
 fn setting<T: DeserializeOwned>(object: &Value, field: &str, default: T) -> Result<T, RenderError> {

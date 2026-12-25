@@ -5,6 +5,7 @@
 mod fx;
 mod params;
 mod table;
+pub(crate) use table::split_parameter_state;
 
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;

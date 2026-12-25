@@ -6,8 +6,9 @@ pub mod custom;
 mod effect_observation;
 mod effects;
 pub use effect_observation::{ActionSender, EffectId, EffectObserver, EffectReadback};
+pub use effects::InsertContinuation;
 mod external_midi;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod hosted;
 mod instrument;
 mod instrument_automation;
@@ -19,16 +20,19 @@ pub use live_midi::{
 };
 mod midi_automation;
 mod midi_effects;
+mod midi_keys;
 pub use midi_effects::MidiEffectReadback;
 pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod metronome;
 mod modulation;
 pub use metronome::ClickDestination;
+mod thread_clock;
+pub use thread_clock::thread_cpu_nanos;
 mod parallel;
 pub use parallel::{
     AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,
     AnticipativeStats, HybridCounters, HybridObserver, HybridStatistics, ParallelCancellation,
-    ParallelOfflineRenderer, ParallelRenderError, ParallelWorkerStats,
+    ParallelOfflineRenderer, ParallelRenderError, ParallelWorkerStats, RenderWorkers,
 };
 mod prepare;
 mod rack;
@@ -69,11 +73,11 @@ pub use ndms_mixer::{
 };
 use ndms_mixer::{Mixer, MixerError};
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use hosted::HostedInserts;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
 type HostedInserts = ();
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub use hosted::{
     HostedInsertError, HostedNode, HostedOfflineRenderer, HostedTelemetry, PreparedHostedInsert,
     PreparedOfflineHostedInsert, PreparedOfflineRackEffect, PreparedOfflineRackInstrument,
@@ -154,7 +158,7 @@ pub enum RenderError {
     },
     #[error("custom device fault during processing")]
     CustomFault,
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     #[error(transparent)]
     Hosted(#[from] HostedInsertError),
     #[error("{location} cannot prepare rack: {source}")]
@@ -189,6 +193,7 @@ pub struct RhythmObserver {
 pub struct Renderer {
     sample_rate: u32,
     position: u64,
+    preview_frame: Option<u64>,
     duration: u64,
     tracks: Vec<TrackSource>,
     hybrid: Option<parallel::HybridLease>,
@@ -250,6 +255,16 @@ pub trait WarpCacheProvider {
 }
 
 impl Renderer {
+    /// Returns the last automation value written to an addressed audio rack child.
+    pub fn applied_rack_parameter(
+        &self,
+        id: ndms_mixer::EffectId,
+        child: (usize, usize),
+        parameter: u32,
+    ) -> Option<f32> {
+        self.effects.applied_rack_parameter(id, child, parameter)
+    }
+
     /// Resolve assets, decode PCM and validate the arrangement before processing starts.
     pub fn prepare(doc: &ProjectDocument, sample_rate: u32) -> Result<Self, RenderError> {
         Self::prepare_with_custom(doc, sample_rate, &CustomPrograms::default())
@@ -376,7 +391,7 @@ impl Renderer {
     }
 
     /// Build a live graph using only the explicitly supplied, already-opened endpoints.
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub fn prepare_with_hosted_inserts(
         doc: &ProjectDocument,
         rate: u32,
@@ -386,7 +401,7 @@ impl Renderer {
     }
 
     /// Assemble a realtime graph from already-opened hosts and independently approved programs.
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub fn prepare_with_hosted_inserts_and_custom(
         doc: &ProjectDocument,
         rate: u32,
@@ -396,7 +411,7 @@ impl Renderer {
         Self::prepare_with_hosted_sources(doc, rate, inserts, custom, StreamingPolicy::Memory)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub fn prepare_with_hosted_sources(
         doc: &ProjectDocument,
         rate: u32,
@@ -408,7 +423,7 @@ impl Renderer {
         Self::prepare_hosted(doc, rate, hosted, custom, policy)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub(crate) fn prepare_hosted(
         doc: &ProjectDocument,
         rate: u32,
@@ -430,7 +445,7 @@ impl Renderer {
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub fn hosted_telemetry(&self) -> HostedTelemetry {
         let mut telemetry = self.effects.hosted_telemetry();
         for source in &self.tracks {
@@ -443,7 +458,7 @@ impl Renderer {
         telemetry
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     pub(crate) fn take_hosted_error(&mut self) -> Option<ndms_plugins::PluginError> {
         self.effects.take_hosted_error().or_else(|| {
             self.tracks.iter_mut().find_map(|source| match source {
@@ -610,12 +625,19 @@ impl Renderer {
         preview: bool,
         mut monitor: Option<&mut MonitorSource<'_>>,
     ) {
+        if !preview {
+            self.preview_frame = None;
+        }
         self.custom_fault = false;
         if let Some(activity) = &mut self.routing_activity {
             activity.begin(output.len(), self.sample_rate);
         }
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
+        // Post-FX MIDI wires are produced once per span, before the mixer pulls sources.
+        let split_wires =
+            output.len() > MIX_FRAMES && self.midi.as_ref().is_some_and(MidiRender::has_routes);
         if self.modulation.is_none()
+            && !split_wires
             && (preview || (self.metronome.is_none() && !self.loop_armed && !player))
         {
             self.render_span(output, cue, (tap, meter), preview, monitor);
@@ -673,9 +695,24 @@ impl Renderer {
                 && self.position == window.end
             {
                 let start = window.start;
-                self.reset_instrument_sources();
-                if let Some(midi) = &mut self.midi {
-                    midi.wrap_arrangement(start, self.position);
+                if self
+                    .midi
+                    .as_mut()
+                    .is_some_and(|midi| midi.retain_midi_on_wrap(start))
+                {
+                    let jump = self.tempo.frame_to_beat(start, self.sample_rate)
+                        - self.tempo.frame_to_beat(self.position, self.sample_rate);
+                    for track in &mut self.tracks {
+                        if let TrackSource::Instrument(source) = track {
+                            source.chain.time_jump(jump);
+                            source.instrument.midi_time_jump(jump);
+                        }
+                    }
+                } else {
+                    self.reset_instrument_sources();
+                    if let Some(midi) = &mut self.midi {
+                        midi.wrap_arrangement(start, self.position);
+                    }
                 }
                 if let Some(modulation) = &mut self.modulation {
                     modulation.chase();
@@ -720,6 +757,7 @@ impl Renderer {
         if !self.faulted() {
             let Self {
                 mixer,
+                hybrid,
                 effects,
                 midi_cc,
                 modulation,
@@ -762,66 +800,79 @@ impl Renderer {
                     *sample_rate,
                     start,
                     (output.len(), activity),
+                    &mut effects.midi_keys,
                 );
             }
-            mixer.process_observed_keyed_sources(
+            mixer.process_observed_rack_keyed_sources(
                 start,
                 output,
                 (cue.as_deref_mut(), click),
-                |index, start, frames, instrument_key| {
-                    let (track, key) = keyed_source(tracks, index, instrument_key);
-                    if monitor
-                        .as_deref_mut()
-                        .is_some_and(|replace| replace(index, start, frames))
-                    {
-                        return;
-                    }
-                    match track {
-                        TrackSource::Instrument(instrument) => {
-                            if let Some(midi) = midi.as_mut() {
-                                midi_effects::update_cc(&midi_cc[index], instrument, true);
-                                let events = midi.process(
-                                    instrument,
-                                    tempo,
-                                    *sample_rate,
-                                    index,
-                                    start,
-                                    (frames, key, activity),
-                                );
-                                *faulted |= events.is_none();
-                                *custom_fault |= instrument.custom_faulted();
-                                midi_effects::update_cc(&midi_cc[index], instrument, false);
-                                if let Some(events) = events
-                                    && let Some(signals) = midi_signals.as_deref_mut()
-                                    && let Some(signal) = signals[index].as_mut()
-                                {
-                                    signal.update(events);
+                (
+                    tracks.as_mut_slice(),
+                    |tracks, index, start, frames, instrument_key, rack_keys| {
+                        let (track, keys) =
+                            keyed_source(tracks, index, instrument_key, rack_keys, start);
+                        if monitor
+                            .as_deref_mut()
+                            .is_some_and(|replace| replace(index, start, frames))
+                        {
+                            return;
+                        }
+                        match track {
+                            TrackSource::Instrument(instrument) => {
+                                if let Some(midi) = midi.as_mut() {
+                                    midi_effects::update_cc(&midi_cc[index], instrument, true);
+                                    let can_read_hybrid = hybrid.is_some()
+                                        && !preview
+                                        && !midi.uses_player()
+                                        && !midi.live.has_engaged_input();
+                                    let events = midi.process(
+                                        instrument,
+                                        tempo,
+                                        *sample_rate,
+                                        index,
+                                        (start, *arrangement_running),
+                                        (frames, keys, activity),
+                                    );
+                                    *faulted |= events.is_none();
+                                    *custom_fault |= instrument.custom_faulted();
+                                    if can_read_hybrid && let Some(hybrid) = hybrid {
+                                        hybrid.read_instrument(index, start, frames);
+                                    }
+                                    midi_effects::update_cc(&midi_cc[index], instrument, false);
+                                    if let Some(events) = events
+                                        && let Some(signals) = midi_signals.as_deref_mut()
+                                        && let Some(signal) = signals[index].as_mut()
+                                    {
+                                        signal.update(events);
+                                    }
                                 }
                             }
-                        }
-                        TrackSource::Clips(clips)
-                            if !preview
-                                && session_audio.is_some()
-                                && midi.as_ref().is_some_and(MidiRender::uses_player) =>
-                        {
-                            if let Some(midi) = midi.as_ref()
-                                && let Some(slots) = session_audio.as_ref()
+                            TrackSource::Clips(clips)
+                                if !preview
+                                    && session_audio.is_some()
+                                    && midi.as_ref().is_some_and(MidiRender::uses_player) =>
                             {
-                                midi.render_audio(index, start, frames, clips, &slots[index]);
+                                if let Some(midi) = midi.as_ref()
+                                    && let Some(slots) = session_audio.as_ref()
+                                {
+                                    midi.render_audio(index, start, frames, clips, &slots[index]);
+                                }
                             }
+                            source if !preview && *arrangement_running => {
+                                source.process_audio(start, frames)
+                            }
+                            _ => {}
                         }
-                        source if !preview && *arrangement_running => {
-                            source.process_audio(start, frames)
-                        }
-                        _ => {}
-                    }
-                },
-                |id, start, frames, key, params| {
+                    },
+                ),
+                |tracks, id, start, frames, key, params| {
                     let routes = match id.node {
                         NodeId::Track(track) => midi_cc[track].as_slice(),
                         NodeId::Master => &[],
                     };
-                    insert_fault |= effects.process(id, start, frames, key, params, routes);
+                    insert_fault |=
+                        effects.process(id, start, frames, key, params, (tracks, routes));
                     if let (Some(activity), Some(slot)) = (activity, id.slot) {
                         activity.audio_effect(
                             id.node,
@@ -956,6 +1007,30 @@ impl Renderer {
         instrument.rhythm_compressor(voice, slot)
     }
 
+    pub fn cv_audio_parameter(
+        &self,
+        insert: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<f32> {
+        self.modulation
+            .as_ref()?
+            .audio_parameter(insert, child, parameter)
+    }
+
+    pub fn cv_instrument_audio_parameter(
+        &self,
+        track: usize,
+        outer: usize,
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    ) -> Option<f32> {
+        self.modulation
+            .as_ref()?
+            .instrument_audio_parameter(track, outer, chain, slot, parameter)
+    }
+
     pub fn modulator_value(&self, node: NodeId, id: i32) -> Option<f32> {
         let index = match node {
             NodeId::Track(index) if index < self.tracks.len() => index,
@@ -1035,6 +1110,7 @@ impl Renderer {
     }
 
     pub fn seek(&mut self, frame: u64) {
+        self.preview_frame = None;
         self.seek_with_session_changes(frame, |_| {});
     }
 
@@ -1139,6 +1215,155 @@ impl Renderer {
         Some(source.saturating_add(self.effects.strip_latency(node)))
     }
 
+    /// Continue native processors through a sample-aligned offline graph edit.
+    /// Returns tracks whose instrument state already contains their held notes.
+    pub fn continue_insert_from(
+        &mut self,
+        previous: &mut Self,
+        id: EffectId,
+        change: InsertContinuation,
+    ) -> Vec<usize> {
+        if self.sample_rate != previous.sample_rate || self.position != previous.position {
+            return Vec::new();
+        }
+        if let InsertContinuation::Parameter { .. } = change {
+            self.effects
+                .continue_insert(&mut previous.effects, id, change);
+            return Vec::new();
+        }
+        let native = |source: &TrackSource| match source {
+            TrackSource::Instrument(source) => {
+                source.instrument.is_native() && source.chain.is_native()
+            }
+            _ => true,
+        };
+        if !self.tracks.iter().all(native) || !previous.tracks.iter().all(native) {
+            return Vec::new();
+        }
+
+        if let InsertContinuation::GroupAudio { count } = change {
+            self.effects
+                .continue_strip(&mut previous.effects, id, count, 1, |_, _| {});
+        }
+        let edited = if let NodeId::Track(track) = id.node {
+            Some(track)
+        } else {
+            None
+        };
+        let mut retained: Vec<_> = self
+            .continue_grouped_track(previous, id, change)
+            .into_iter()
+            .collect();
+        if retained.is_empty() && !matches!(change, InsertContinuation::GroupAudio { .. }) {
+            return retained;
+        }
+
+        for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
+            if Some(track) != edited
+                && let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
+                && next.instrument.continue_unchanged(&mut old.instrument)
+            {
+                next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
+                retained.push(track);
+            }
+        }
+        self.effects
+            .continue_other_strips(&mut previous.effects, id.node);
+        if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
+            midi.continue_unchanged_schedule(old);
+        }
+        self.arrangement_running = previous.arrangement_running;
+        self.loop_armed = previous.loop_armed;
+        std::mem::swap(&mut self.metronome, &mut previous.metronome);
+        if previous.has_live_preview() {
+            self.continue_live_preview(previous);
+        }
+        retained
+    }
+
+    fn continue_grouped_track(
+        &mut self,
+        previous: &mut Self,
+        id: EffectId,
+        change: InsertContinuation,
+    ) -> Option<usize> {
+        use crate::rack::TrackInstrument;
+        let NodeId::Track(track) = id.node else {
+            return None;
+        };
+        let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) =
+            (self.tracks.get_mut(track), previous.tracks.get_mut(track))
+        else {
+            return None;
+        };
+        if let InsertContinuation::GroupMidi { first, count } = change {
+            if !next.chain.seed_grouped_midi_rack(&old.chain, first, count) {
+                return None;
+            }
+            next.chain
+                .continue_grouped(&mut old.chain, first, count, 1, None);
+        } else if !matches!(change, InsertContinuation::GroupInstrument { .. }) {
+            next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
+        }
+        let mut unaffected_inserts = true;
+        let retained = match change {
+            InsertContinuation::GroupInstrument {
+                effects,
+                midi_first,
+                midi_count,
+            } => {
+                unaffected_inserts = false;
+                let old_chain = &mut old.chain;
+                match (&mut next.instrument, &mut old.instrument) {
+                    (TrackInstrument::Rack(rack, _), TrackInstrument::Leaf(old)) => {
+                        self.effects.continue_strip(
+                            &mut previous.effects,
+                            id,
+                            effects,
+                            0,
+                            |slot, old| {
+                                rack.continue_grouped_effect(slot, old);
+                            },
+                        );
+                        next.chain.continue_grouped(
+                            old_chain,
+                            midi_first,
+                            midi_count,
+                            0,
+                            rack.grouped_midi_chain_mut(),
+                        );
+                        rack.continue_grouped_instrument(old)
+                    }
+                    _ => false,
+                }
+            }
+            InsertContinuation::AppendInstrumentChain { outer } => {
+                match (
+                    next.instrument.rack_mut(None),
+                    old.instrument.rack_mut(None),
+                ) {
+                    (Some(next), Some(old)) => next.continue_appended_chain(old, outer),
+                    _ => false,
+                }
+            }
+            _ => next.instrument.continue_unchanged(&mut old.instrument),
+        };
+        if unaffected_inserts && !matches!(change, InsertContinuation::GroupAudio { .. }) {
+            self.effects
+                .continue_strip(&mut previous.effects, id, 0, 0, |_, _| {});
+        }
+        retained.then_some(track)
+    }
+
+    /// Enable control-side snapshots needed to move held MIDI devices into a new rack.
+    pub fn capture_offline_midi_boundaries(&mut self) {
+        for source in &mut self.tracks {
+            if let TrackSource::Instrument(source) = source {
+                source.chain.capture_held_boundaries();
+            }
+        }
+    }
+
     pub fn duration_frames(&self) -> u64 {
         self.duration
     }
@@ -1216,7 +1441,7 @@ impl Renderer {
                 feature: "an anticipative device graph".into(),
             });
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         if self.effects.has_realtime_hosted()
             || self.tracks.iter().any(|source| {
                 matches!(source, TrackSource::Instrument(source)
@@ -1236,6 +1461,24 @@ impl Renderer {
     /// This control-thread method can wait for disk. Use `process` in realtime.
     pub fn process_offline(&mut self, output: &mut [Frame]) -> Result<(), RenderError> {
         self.process_offline_outputs(output, None, (|_, _, _| {}, |_, _, _| {}), |_| {}, None)
+    }
+
+    /// Prepare an offline print of the track and its upstream routes under Solo.
+    pub fn prepare_track_capture(&mut self, track: usize) -> Result<(), RenderError> {
+        self.mixer.prepare_track_capture(track)?;
+        Ok(())
+    }
+
+    pub fn process_offline_freeze_tap(
+        &mut self,
+        output: &mut [Frame],
+        track: usize,
+        tap: &mut [Frame],
+    ) -> Result<(), RenderError> {
+        self.mixer.activate_track_capture(track)?;
+        let result = self.process_offline_track_tap(output, track, tap);
+        self.mixer.deactivate_track_capture();
+        result
     }
 
     pub fn process_offline_track_tap(
@@ -1280,18 +1523,28 @@ impl Renderer {
         emit_meter: impl FnMut(NodeId, u64, &[Frame]),
         emit_session: impl FnMut(SessionTransition),
     ) -> Result<(), RenderError> {
-        if output.len() != cue.len() {
+        self.process_offline_observed(output, Some(cue), emit_meter, emit_session)
+    }
+
+    /// An offline render can omit Cue audio while retaining Main, meter and Session observers.
+    pub fn process_offline_observed(
+        &mut self,
+        output: &mut [Frame],
+        cue: Option<&mut [Frame]>,
+        emit_meter: impl FnMut(NodeId, u64, &[Frame]),
+        emit_session: impl FnMut(SessionTransition),
+    ) -> Result<(), RenderError> {
+        if cue.as_ref().is_some_and(|cue| cue.len() != output.len()) {
             return Err(RenderError::InvalidSetting(
                 "Main and Cue lengths must match".into(),
             ));
         }
-        self.process_offline_outputs(
-            output,
-            Some(cue),
-            (|_, _, _| {}, emit_meter),
-            emit_session,
-            None,
-        )
+        self.process_offline_outputs(output, cue, (|_, _, _| {}, emit_meter), emit_session, None)
+    }
+
+    /// Reports whether the prepared graph can produce Cue samples without a caller-supplied input.
+    pub fn has_cue_audio(&self) -> bool {
+        self.mixer.has_cue_input() || self.metronome.is_some()
     }
 
     /// Replace selected raw track sources for an offline render. Return true from
@@ -1433,36 +1686,115 @@ impl TrackSource {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct InstrumentKeys<'a> {
+    pub rack_replays: &'a [LiveMidiEvent],
+    pub direct: Option<&'a [Frame]>,
+    rack: ndms_mixer::RackKeyBlock<'a>,
+    target: usize,
+    before: &'a [TrackSource],
+    after: &'a [TrackSource],
+    start: u64,
+}
+
+impl<'a> InstrumentKeys<'a> {
+    pub fn span(self, offset: usize, end: usize) -> Self {
+        Self {
+            direct: self
+                .direct
+                .map(|key| key.get(offset..end).unwrap_or_default()),
+            ..self
+        }
+    }
+
+    pub fn rack(
+        self,
+        path: &[(usize, usize)],
+        start: u64,
+        len: usize,
+    ) -> Option<ndms_effects::Sidechain<'a>> {
+        let address = match *path {
+            [(chain, slot)] => (None, chain, slot),
+            [(outer, _), (chain, slot)] => (Some(outer), chain, slot),
+            _ => return None,
+        };
+        let (key, part) = self.rack.get(address)?;
+        let offset = usize::try_from(start.checked_sub(self.start)?).ok()?;
+        let source = part.map_or(key.frames, |part| {
+            part_output(self.before, self.after, self.target, part).unwrap_or_default()
+        });
+        Some(ndms_effects::Sidechain {
+            frames: source.get(offset..offset + len).unwrap_or_default(),
+            gain_db: key.gain_db,
+            mix: key.mix,
+        })
+    }
+}
+
+fn part_output<'a>(
+    before: &'a [TrackSource],
+    after: &'a [TrackSource],
+    target: usize,
+    part: ndms_mixer::RackKeyPart,
+) -> Option<&'a [Frame]> {
+    let source = if part.track < target {
+        before.get(part.track)
+    } else if part.track > target {
+        after.get(part.track - target - 1)
+    } else {
+        None
+    };
+    match (part.audible, source) {
+        (true, Some(TrackSource::Instrument(source))) => {
+            source.key_part_output(part.part, part.pre)
+        }
+        _ => None,
+    }
+}
+
 fn keyed_source<'a>(
     tracks: &'a mut [TrackSource],
     target: usize,
     key: Option<ndms_mixer::InstrumentKey<'a>>,
-) -> (&'a mut TrackSource, Option<&'a [Frame]>) {
+    rack: ndms_mixer::RackKeyBlock<'a>,
+    start: u64,
+) -> (&'a mut TrackSource, InstrumentKeys<'a>) {
     use ndms_mixer::InstrumentKey;
 
     let (before, from_target) = tracks.split_at_mut(target);
     let (target_track, after) = from_target.split_first_mut().expect("prepared source");
-    let key = match key {
+    let direct = match key {
         Some(InstrumentKey::Track(frames)) => Some(frames),
         Some(InstrumentKey::Part {
             track,
             part,
             audible,
-        }) => {
-            let source = if track < target {
-                before.get(track)
-            } else if track > target {
-                after.get(track - target - 1)
-            } else {
-                None
-            };
-            let tap = match (audible, source) {
-                (true, Some(TrackSource::Instrument(source))) => source.part_output(part),
-                _ => None,
-            };
-            Some(tap.unwrap_or_default())
-        }
+        }) => Some(
+            part_output(
+                before,
+                after,
+                target,
+                ndms_mixer::RackKeyPart {
+                    track,
+                    part,
+                    audible,
+                    pre: false,
+                },
+            )
+            .unwrap_or_default(),
+        ),
         None => None,
     };
-    (target_track, key)
+    (
+        target_track,
+        InstrumentKeys {
+            rack_replays: &[],
+            direct,
+            rack,
+            target,
+            before,
+            after,
+            start,
+        },
+    )
 }

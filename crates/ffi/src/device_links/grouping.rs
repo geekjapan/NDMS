@@ -243,7 +243,31 @@ fn group(
         fx_run.first..fx_run.end(),
         midi_run.first..midi_run.end(),
     );
-    let result = engine.edit_document(true, |document| {
+    let node = match owner {
+        LinkOwner::Track(index) => ndms_engine::NodeId::Track(index),
+        LinkOwner::Master => ndms_engine::NodeId::Master,
+    };
+    let id = ndms_engine::EffectId {
+        node,
+        slot: (!with_instrument && !has_midi).then_some(fx_run.first),
+    };
+    let continuation = if with_instrument {
+        ndms_engine::InsertContinuation::GroupInstrument {
+            effects: fx_run.count,
+            midi_first: midi_run.first,
+            midi_count: midi_run.count,
+        }
+    } else if has_midi {
+        ndms_engine::InsertContinuation::GroupMidi {
+            first: midi_run.first,
+            count: midi_run.count,
+        }
+    } else {
+        ndms_engine::InsertContinuation::GroupAudio {
+            count: fx_run.count,
+        }
+    };
+    let result = engine.edit_retaining_insert(id, continuation, |engine| engine.edit_document(true, |document| {
         let mut manifest = document.manifest().clone();
         let mut chain = Chain {
             effects: fx.iter().map(|row| child(document,row,Family::Effect)).collect::<Result<_,_>>()?,
@@ -302,7 +326,7 @@ fn group(
             list_mut(node,field)?.splice(run.first..run.end(),[row]);
         }
         Ok((document.with_manifest(manifest).map_err(|_|INVALID)?,host))
-    });
+    }));
     if result.is_ok() {
         identities.install(engine);
     }
@@ -653,4 +677,126 @@ pub extern "C" fn nota_track_unwrap_rack(handle: *mut NotaEngine, track: i32, in
     access(handle, -1, -1, |engine| {
         ungroup(engine, track, Family::Effect, index).map_or(-1, |(count, _)| count)
     })
+}
+
+#[cfg(test)]
+#[test]
+fn offline_wrap_moves_a_live_builtin_tail_into_the_rack() {
+    let engine = crate::nota_engine_create();
+    let track = crate::access(engine, -1, -1, |engine| {
+        engine
+            .add_track_row(json!({
+                "type": 1,
+                "instrument": {"kind": 0},
+                "devices": [{"builtinKind": 2}],
+                "midiClips": [{"startBeat":0.0,"lengthBeats":4.0,
+                    "notes":[{"pitch":60,"start":0.0,"length":0.25,"velocity":1.0}]}]
+            }))
+            .unwrap()
+    });
+    let rate = 44_100.0;
+    for parameter in [12, 19] {
+        assert_eq!(
+            crate::devices::nota_device_set_param(engine, track, 0, parameter, 1.0),
+            NotaResult::Ok
+        );
+    }
+    assert_eq!(crate::nota_transport_play(engine), NotaResult::Ok);
+    let render = || {
+        let mut output = [0.0_f32; 1024];
+        assert_eq!(
+            unsafe { crate::nota_engine_render_offline_at(engine, output.as_mut_ptr(), 512, rate) },
+            NotaResult::Ok
+        );
+        let energy: f32 = output.iter().map(|sample| sample * sample).sum();
+        (energy / output.len() as f32).sqrt()
+    };
+    (0..30).for_each(|_| {
+        render();
+    });
+    assert_eq!(
+        crate::devices::nota_device_set_param(engine, track, 0, 11, 1.0),
+        NotaResult::Ok
+    );
+    for _ in 0..29 {
+        render();
+    }
+    let before = render();
+    assert_eq!(nota_track_wrap_device_in_rack(engine, track, 0), 0);
+    let after = render();
+    assert!(
+        before > 1e-4 && after > before * 0.5,
+        "tail: {before} → {after}"
+    );
+    crate::nota_engine_destroy(engine);
+}
+
+#[cfg(test)]
+#[test]
+fn offline_group_preserves_voices_and_delivers_original_note_off() {
+    fn session() -> (*mut NotaEngine, i32) {
+        let handle = crate::nota_engine_create();
+        let track = access(handle, -1, -1, |engine| {
+            engine
+                .add_track_row(json!({
+                    "type": 1,
+                    "instrument": {"kind": 0},
+                    "midiEffects": [{"kind": 1}, {"kind": 2}],
+                    "midiClips": [{"startBeat": 0.0, "lengthBeats": 4.0,
+                        "notes": [{"pitch": 60, "start": 0.0, "length": 0.25, "velocity": 1.0}]}]
+                }))
+                .unwrap()
+        });
+        assert_ne!(
+            access(handle, -1, -1, |engine| {
+                engine
+                    .add_track_row(json!({
+                        "type": 1,
+                        "instrument": {"kind": 0},
+                        "midiClips": [{"startBeat": 0.0, "lengthBeats": 4.0,
+                            "notes": [{"pitch": 46, "start": 0.0, "length": 0.5, "velocity": 0.6}]}]
+                    }))
+                    .unwrap()
+            }),
+            track
+        );
+        assert_eq!(crate::nota_transport_play(handle), NotaResult::Ok);
+        (handle, track)
+    }
+
+    fn block(handle: *mut NotaEngine) -> [f32; 1024] {
+        let mut output = [0.0; 1024];
+        assert_eq!(
+            unsafe {
+                crate::nota_engine_render_offline_at(handle, output.as_mut_ptr(), 512, 44_100.0)
+            },
+            NotaResult::Ok
+        );
+        output
+    }
+
+    for (instrument, first, count) in [(0, 0, 2), (0, 1, 1), (1, 0, 2), (1, 1, 1)] {
+        let (edited, track) = session();
+        let (reference, _) = session();
+        assert_eq!(block(edited), block(reference));
+        let host = nota_track_group_devices(edited, track, first, count, instrument, -1, 0);
+        assert_eq!(host, if instrument == 1 { -1 } else { -1000 - first });
+        let mut peak = 0.0_f32;
+        let mut release = 0.0_f32;
+        for _ in 0..100 {
+            let a = block(edited);
+            let b = block(reference);
+            assert!(
+                a.iter()
+                    .zip(b)
+                    .all(|(actual, expected)| (actual - expected).abs() <= 1e-6),
+                "instrument {instrument}, run {first}+{count}, peak {peak}"
+            );
+            release = a.into_iter().map(f32::abs).fold(0.0, f32::max);
+            peak = peak.max(release);
+        }
+        assert!(peak > 0.01 && release < 1e-6, "peak {peak}, end {release}");
+        crate::nota_engine_destroy(edited);
+        crate::nota_engine_destroy(reference);
+    }
 }

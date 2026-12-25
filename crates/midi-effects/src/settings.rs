@@ -300,7 +300,12 @@ impl Settings {
         }
         let device = integer(value, "ccDestDevice", -2)?;
         let parameter = integer(value, "ccDestParam", -1)?;
-        if parameter >= 0 && device == -1 {
+        if parameter >= 0
+            && device == -1
+            && value["ccDestChain"]
+                .as_i64()
+                .is_some_and(|chain| chain >= 0)
+        {
             return Err(MidiEffectError::Unsupported("Arp Map/CC device routing"));
         }
         let mut settings = Self::new(kind, value.clone());

@@ -65,6 +65,7 @@ pub(crate) struct Runtime {
     readback: GraphReadback,
     device_telemetry: ndms_effects::DeviceTelemetryPolicy,
     hybrid: crate::hybrid::Configuration,
+    simulated_hybrid: Option<ndms_engine::HybridObserver>,
     revision: u64,
     retired_xruns: u64,
 }
@@ -138,7 +139,31 @@ impl Runtime {
         self.hybrid.mode = mode;
     }
 
-    pub(crate) fn hybrid_stats(&self) -> ndms_engine::HybridStatistics {
+    pub(crate) fn attach_simulated_hybrid(
+        &self,
+        renderer: &mut Renderer,
+        document: &ProjectDocument,
+        frame: u64,
+    ) -> Result<Option<ndms_engine::HybridObserver>, NotaResult> {
+        if self.hybrid.mode == crate::hybrid::Mode::Off {
+            return Ok(None);
+        }
+        renderer
+            .enable_simulated_device_hybrid(document, frame, self.hybrid.counters.clone())
+            .map_err(|_| NotaResult::Unknown)
+    }
+
+    pub(crate) fn update_simulated_hybrid(
+        &mut self,
+        observer: Option<ndms_engine::HybridObserver>,
+    ) {
+        if self.simulated_hybrid.is_some() {
+            self.hybrid.counters.invalidate();
+        }
+        self.simulated_hybrid = observer;
+    }
+
+    pub(crate) fn hybrid_stats(&self, playing: bool) -> ndms_engine::HybridStatistics {
         if let Some(output) = self.output.as_ref().filter(|output| output.is_available()) {
             let snapshot = output.snapshot();
             if !snapshot.closed && !snapshot.faulted && snapshot.stamp.revision == self.revision {
@@ -151,7 +176,10 @@ impl Runtime {
                 };
             }
         }
-        self.hybrid.counters.stats()
+        self.simulated_hybrid.as_ref().map_or_else(
+            || self.hybrid.counters.stats(),
+            |observer| observer.stats(playing),
+        )
     }
 
     pub(crate) fn device_telemetry_policy(&self) -> &ndms_effects::DeviceTelemetryPolicy {

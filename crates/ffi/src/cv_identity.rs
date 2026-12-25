@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::{NotaResult, state::MASTER_TRACK_ID};
+use crate::{NotaResult, state::MASTER_TRACK_ID, tracks::identity::RoutingIdentities};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Endpoint([i32; 12]);
@@ -27,6 +27,54 @@ struct Route {
 pub(crate) struct CvIdentities(HashMap<i32, Vec<Route>>);
 
 impl CvIdentities {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Retain connection identities when a rack edit moves their logical ports.
+    pub(crate) fn rebind_moved(
+        &self,
+        before: &Value,
+        after: &Value,
+        ids: &[i32],
+        old_routing: &RoutingIdentities,
+        new_routing: &RoutingIdentities,
+    ) -> Self {
+        let mut result = Self::default();
+        for (owner, old_routes) in &self.0 {
+            let old = owner_routes(before, ids, *owner);
+            let mut candidates: HashMap<StablePorts, Vec<Signature>> = HashMap::new();
+            for row in owner_routes(after, ids, *owner) {
+                if let Some(ports) = stable_ports(row, *owner, ids, new_routing) {
+                    candidates
+                        .entry(ports)
+                        .or_default()
+                        .push(signature(row, *owner, ids));
+                }
+            }
+            let rebound = old_routes
+                .iter()
+                .copied()
+                .zip(old)
+                .filter_map(|(mut route, row)| {
+                    let Some(ports) = stable_ports(row, *owner, ids, old_routing) else {
+                        return Some(route);
+                    };
+                    let matches = candidates.get_mut(&ports)?;
+                    let index = matches.iter().position(|next| {
+                        next.base == route.signature.base
+                            && next.depth == route.signature.depth
+                            && next.mode == route.signature.mode
+                    })?;
+                    route.signature = matches.remove(index);
+                    Some(route)
+                })
+                .collect();
+            result.0.insert(*owner, rebound);
+        }
+        result
+    }
+
     pub(crate) fn get(&self, track: i32, index: usize) -> Option<u64> {
         self.0.get(&track)?.get(index).map(|route| route.id)
     }
@@ -110,6 +158,74 @@ impl CvIdentities {
         }
         Ok((Self(result), next))
     }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct StablePorts {
+    source: (u64, i32),
+    target: (u64, i32),
+}
+
+fn owner_routes<'a>(manifest: &'a Value, ids: &[i32], owner: i32) -> &'a [Value] {
+    let row = if owner == MASTER_TRACK_ID {
+        &manifest["master"]
+    } else if let Some(index) = ids.iter().position(|&id| id == owner) {
+        &manifest["tracks"][index]
+    } else {
+        return &[];
+    };
+    row["cvLinks"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn stable_ports(
+    row: &Value,
+    owner: i32,
+    ids: &[i32],
+    routing: &RoutingIdentities,
+) -> Option<StablePorts> {
+    let target_track = match small(row, "targetTrack", -1) {
+        -2 => MASTER_TRACK_ID,
+        -1 => owner,
+        index => *ids.get(usize::try_from(index).ok()?)?,
+    };
+    let port = |track, kind, device, chain, slot, parameter| {
+        let (object_kind, leaf_slot) = match (kind, chain) {
+            (0, -1) => (1, device),
+            (0, _) => (1, slot),
+            (1, _) => (0, -1),
+            (2, -1) => (2, device),
+            (2, _) => (2, i32::try_from(-1000i64 - i64::from(slot)).ok()?),
+            _ => return None,
+        };
+        Some((
+            routing.query(track, device, chain, object_kind, leaf_slot)?,
+            parameter,
+        ))
+    };
+    let source = if small(row, "sourceKind", 0) == 0 {
+        (
+            routing.query(owner, -1, -1, 5, small(row, "source", -1))?,
+            -1,
+        )
+    } else {
+        port(
+            owner,
+            0,
+            small(row, "sourceDevice", -1),
+            small(row, "sourceChain", -1),
+            small(row, "sourceSlot", -1),
+            small(row, "sourceParam", -1),
+        )?
+    };
+    let target = port(
+        target_track,
+        small(row, "targetKind", 0),
+        small(row, "device", -1),
+        small(row, "targetChain", -1),
+        small(row, "targetSlot", -1),
+        small(row, "param", -1),
+    )?;
+    Some(StablePorts { source, target })
 }
 
 fn small(row: &Value, field: &str, default: i32) -> i32 {

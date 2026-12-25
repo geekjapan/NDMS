@@ -3003,6 +3003,7 @@ dependencies = [
 name = "ndms-engine"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "ndms-clip",
  "ndms-custom",
  "ndms-effects",
@@ -3019,6 +3020,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3124,7 +3126,6 @@ dependencies = [
  "coreaudio-rs",
  "cpal",
  "crossbeam-queue",
- "libc",
  "mach2",
  "midir",
  "ndms-engine",

@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "macos")]
 use std::ffi::{CStr, c_char};
-use std::fs::{self, Metadata};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{
+    fs::{self, Metadata},
+    os::unix::fs::MetadataExt,
+};
 
 use ndms_engine::custom::CustomPrograms;
 use ndms_engine::{
@@ -53,11 +60,16 @@ impl Drop for StartPermit {
 
 #[derive(Clone)]
 pub(super) struct TrustedWorker {
+    #[cfg(unix)]
     path: PathBuf,
+    #[cfg(unix)]
     stamp: [u64; 7],
+    #[cfg(windows)]
+    executable: ndms_plugins::WorkerExecutable,
 }
 
 impl TrustedWorker {
+    #[cfg(unix)]
     pub(super) fn new(path: &Path) -> Result<Self, NotaResult> {
         if !path.is_absolute() {
             return Err(NotaResult::InvalidArg);
@@ -67,6 +79,7 @@ impl TrustedWorker {
         Ok(Self { path, stamp })
     }
 
+    #[cfg(unix)]
     fn stamp(path: &Path) -> Result<[u64; 7], NotaResult> {
         let meta: Metadata = fs::symlink_metadata(path).map_err(|_| NotaResult::InvalidArg)?;
         if !meta.is_file() || meta.mode() & 0o111 == 0 || meta.mode() & 0o022 != 0 {
@@ -83,8 +96,19 @@ impl TrustedWorker {
         ])
     }
 
+    #[cfg(windows)]
+    pub(super) fn new(path: &Path) -> Result<Self, NotaResult> {
+        Ok(Self {
+            executable: ndms_plugins::WorkerExecutable::new(path)
+                .map_err(|_| NotaResult::InvalidArg)?,
+        })
+    }
+
     pub(super) fn check(&self) -> bool {
-        Self::stamp(&self.path).is_ok_and(|stamp| stamp == self.stamp)
+        #[cfg(unix)]
+        return Self::stamp(&self.path).is_ok_and(|stamp| stamp == self.stamp);
+        #[cfg(windows)]
+        return self.executable.check().is_ok();
     }
 
     pub(super) fn open_binary(
@@ -94,20 +118,35 @@ impl TrustedWorker {
         rate: u32,
         timeout: Duration,
     ) -> Result<PluginHost, PluginError> {
-        if !self.check() {
-            return Err(PluginError::InvalidRequest(
-                "approved host executable changed",
-            ));
+        #[cfg(unix)]
+        {
+            if !self.check() {
+                return Err(PluginError::InvalidRequest(
+                    "approved host executable changed",
+                ));
+            }
+            PluginHost::open_binary(&self.path, id, approval, rate, timeout)
         }
-        PluginHost::open_binary(&self.path, id, approval, rate, timeout)
+        #[cfg(windows)]
+        {
+            self.executable.check()?;
+            PluginHost::open_binary(self.executable.path(), id, approval, rate, timeout)
+        }
     }
 
     fn open(&self, rate: u32, timeout: Duration) -> Result<PluginHost, PluginError> {
+        #[cfg(windows)]
+        {
+            let _ = (rate, timeout);
+            Err(PluginError::UnsupportedId(STOCK_ID.into()))
+        }
+        #[cfg(unix)]
         if !self.check() {
             return Err(PluginError::InvalidRequest(
                 "approved host executable changed",
             ));
         }
+        #[cfg(unix)]
         PluginHost::open(&self.path, PluginId::AppleLowPass, rate, timeout)
     }
 }

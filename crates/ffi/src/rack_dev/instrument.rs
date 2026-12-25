@@ -17,7 +17,11 @@ pub extern "C" fn nota_rackdev_chain_instrument_kind(
     host: i32,
     chain: i32,
 ) -> i32 {
-    read(e, t, host, -2, |rack| Some(child(rack, chain)?.kind))
+    read(e, t, host, -2, |rack| {
+        let instrument = child(rack, chain)?;
+        // -1 identifies a plug-in. An empty chain has no instrument (-2).
+        (instrument.kind != -1 || !instrument.plugin_id.is_empty()).then_some(instrument.kind)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -34,7 +38,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_name(
         chain,
         c"".as_ptr(),
         |child| Some(string_pointer(instrument_name(child))),
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         |node| Some(string_pointer(&node.info().descriptor.name)),
     )
 }
@@ -65,7 +69,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_count(
         chain,
         0,
         |child| Some(instrument_param_count(child)),
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         |node| i32::try_from(node.info().parameters.len()).ok(),
     )
 }
@@ -85,7 +89,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_name(
         chain,
         c"".as_ptr(),
         |child| instrument_param_name(child, param).map(string_pointer),
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         |node| {
             Some(string_pointer(
                 &node
@@ -113,7 +117,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_id(
         chain,
         c"".as_ptr(),
         |child| instrument_param_id(child, param).map(string_pointer),
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         |node| {
             Some(string_pointer(
                 &node
@@ -142,7 +146,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_get(
         chain,
         0.0,
         |child| instrument_param_value(child, param),
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         |node| {
             let parameter = node
                 .info()
@@ -172,7 +176,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_default(
         chain,
         0.0,
         |child| instrument_param_default(child, param),
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         |node| {
             let parameter = node.info().parameters.get(usize::try_from(param).ok()?)?;
             Some(crate::plugin_host::normalized_stock_value(
@@ -390,10 +394,17 @@ pub unsafe extern "C" fn nota_rackdev_chain_sampler_info(
     if out.is_null() || !out.is_aligned() {
         return 0;
     }
-    read(e, t, host, 0, |r| {
-        let info = crate::rack::sampler_info(at(&r.chains, chain)?)?;
+    access(e, 0, 0, |engine| {
+        let Ok(rack) = crate::rack::read_rack(engine, t, host) else {
+            return 0;
+        };
+        let Some(info) = at(&rack.chains, chain)
+            .and_then(|chain| crate::rack::sampler_info(chain, &mut engine.rack_sampler_assets))
+        else {
+            return 0;
+        };
         unsafe { ptr::write(out, info) };
-        Some(1)
+        1
     })
 }
 

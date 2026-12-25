@@ -60,7 +60,10 @@ fn sidechain(value: &Value) -> Result<NestedSidechain, RackError> {
         chain: index(value, "chain", 0)?,
         slot: int(value, "slot", 0)?,
         source: option_index(value, "source")?,
-        part: option_index(value, "part")?,
+        part: match int(value, "part", -1)? {
+            -2 => None,
+            _ => option_index(value, "part")?,
+        },
         tap_pre: value
             .get("tapPre")
             .filter(|value| !value.is_null())
@@ -70,7 +73,7 @@ fn sidechain(value: &Value) -> Result<NestedSidechain, RackError> {
         gain_db: float(value, "gainDb", 0.0)?,
         mix: float(value, "mix", 1.0)?.clamp(0.0, 1.0),
     };
-    if route.host < INSTRUMENT
+    if (route.host < INSTRUMENT && drum_host_index(route.host).is_none())
         || route.slot < INSTRUMENT
         || (route.source.is_none() && route.part.is_some())
     {
@@ -508,8 +511,12 @@ fn remap_in_place(
             if let (LinkOwner::Track(source), Some(part)) = (edited, route.part)
                 && host == INSTRUMENT
                 && route.source == Some(source)
+                && !change_index(item, "part", part, map)?
             {
-                return change_index(item, "part", part, map);
+                if drum_host_index(route.host).is_none() {
+                    return Ok(false);
+                }
+                item["part"] = json!(-2);
             }
             Ok(true)
         })?;

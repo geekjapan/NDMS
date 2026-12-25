@@ -46,8 +46,14 @@ pub fn builtin_parameters(kind: u32) -> Option<&'static [ParameterInfo]> {
         .map(|device| device.parameters)
 }
 
+/// Whether the builtin accepts a sidechain, including MIDI-only keys.
 pub fn builtin_accepts_sidechain(kind: u32) -> Option<bool> {
     data::DEVICES
         .get(kind as usize)
         .map(|device| device.accepts_sidechain)
+}
+
+/// Whether the builtin accepts routed MIDI pitch classes instead of a PCM key.
+pub fn builtin_accepts_midi_key(kind: u32) -> bool {
+    kind == 27
 }

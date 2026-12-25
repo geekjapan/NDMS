@@ -410,12 +410,11 @@ fn place(
         let mapper = paths::insert(family, at, 1);
         paths::remap(manifest, target, &mapper)?;
         if family == Family::Midi {
-            let target = if retain_cc {
-                paths::cc_address(&clip.row, false).and_then(mapper)
-            } else {
-                None
-            };
-            paths::set_cc_address(&mut clip.row, false, target);
+            if !retain_cc {
+                paths::set_cc_address(&mut clip.row, false, None);
+            } else if let Some(address) = paths::cc_address(&clip.row, false) {
+                paths::set_cc_address(&mut clip.row, false, mapper(address));
+            }
         }
         list_mut(bus_mut(manifest, target)?, family.field())?.insert(at, clip.row);
     }

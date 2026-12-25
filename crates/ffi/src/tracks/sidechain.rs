@@ -73,8 +73,14 @@ impl Destination {
     }
 
     fn capability(self) -> i32 {
-        if self.kind != 1 || self.builtin < 0 {
+        if self.kind == 0 {
+            return i32::from(self.chain == -1 && self.builtin == 11);
+        }
+        if self.builtin < 0 {
             return 0;
+        }
+        if ndms_effects::builtin_accepts_midi_key(self.builtin as u32) {
+            return 2;
         }
         i32::from(ndms_effects::builtin_accepts_sidechain(self.builtin as u32).unwrap_or(false))
     }
@@ -114,7 +120,12 @@ impl Destination {
             part: if source < 0 {
                 -1
             } else {
-                node[field("sidechainPart", "part")].as_i64().unwrap_or(-1) as i32
+                let part = node[field("sidechainPart", "part")].as_i64().unwrap_or(-1) as i32;
+                if crate::device_links::part_exists(engine, source, part) {
+                    part
+                } else {
+                    -2
+                }
             },
             pre: i32::from(
                 node[field("sidechainTapPre", "tapPre")]
@@ -141,7 +152,11 @@ impl Destination {
         };
         let source = source.map_or(-1, |index| index as i32);
         if self.chain == -1 {
-            let device = &mut bus["devices"][self.slot as usize];
+            let device = if self.kind == 0 {
+                &mut bus["instrument"]
+            } else {
+                &mut bus["devices"][self.slot as usize]
+            };
             let device = device.as_object_mut().ok_or(NotaResult::InvalidArg)?;
             for (field, value) in [
                 ("sidechainSource", json!(source)),
@@ -224,7 +239,7 @@ pub extern "C" fn nota_routing_set_sidechain(
         || !gain.is_finite()
         || !(0. ..=1.).contains(&mix)
         || source == MASTER_TRACK_ID
-        || (source >= 0 && part >= 0)
+        || (source >= 0 && part < -1)
     {
         return -1;
     }
@@ -237,6 +252,12 @@ pub extern "C" fn nota_routing_set_sidechain(
         let source_index = if source < 0 {
             None
         } else {
+            if part >= 0
+                && (destination.capability() == 2
+                    || !crate::device_links::part_exists(engine, source, part))
+            {
+                return -1;
+            }
             let Some(index) = engine.track_index(source) else {
                 return -1;
             };
@@ -244,7 +265,7 @@ pub extern "C" fn nota_routing_set_sidechain(
         };
         let settings = Settings {
             source: source.max(-1),
-            part: -1,
+            part: if source < 0 { -1 } else { part },
             pre,
             gain,
             mix,
@@ -288,8 +309,11 @@ fn fits(manifest: &Value) -> bool {
             }
         }
         for route in bus["nestedSidechains"].as_array().into_iter().flatten() {
-            if let Some(source) = route["source"].as_u64() {
-                used.insert((source, route["part"].as_i64().unwrap_or(-1)));
+            let part = route["part"].as_i64().unwrap_or(-1);
+            if let Some(source) = route["source"].as_u64()
+                && part >= -1
+            {
+                used.insert((source, part));
             }
         }
         if bus["monitor"].as_bool() == Some(true)

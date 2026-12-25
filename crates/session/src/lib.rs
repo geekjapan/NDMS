@@ -16,6 +16,8 @@ mod program_authoring;
 mod properties;
 mod rack_edit;
 mod rack_transactions;
+mod session_take;
+pub use session_take::{SessionTakeFollow, SessionTakeKind, SessionTakeMaterial, SessionTakePlan};
 mod recording;
 mod routing;
 mod section_edit;
@@ -126,7 +128,7 @@ struct Snapshot {
 #[derive(Debug)]
 enum History {
     Snapshot(Snapshot),
-    NoteStarts(NoteStarts),
+    NoteStarts(Arc<NoteStarts>),
 }
 
 impl History {
@@ -141,7 +143,7 @@ impl History {
             match entry {
                 Self::Snapshot(previous) => snapshot = previous.clone(),
                 Self::NoteStarts(patch) => {
-                    let mut patch = patch.clone();
+                    let mut patch = patch.as_ref().clone();
                     Arc::make_mut(&mut snapshot.document).exchange_note_starts(&mut patch)?;
                 }
             }
@@ -677,7 +679,7 @@ impl ProjectSession {
             }
             let revision = self.next_revision()?;
             let document = Arc::make_mut(&mut self.current.document);
-            let patch = document.move_note_starts(plan.track, plan.clip, plan.values)?;
+            let patch = Arc::new(document.move_note_starts(plan.track, plan.clip, plan.values)?);
             self.saved.updated(document, &patch);
             self.undo.push_back(History::NoteStarts(patch));
             if self.undo.len() > UNDO_LIMIT {
@@ -709,10 +711,22 @@ impl ProjectSession {
         Ok(())
     }
 
-    fn exchange_note_starts(&mut self, patch: &mut NoteStarts) -> Result<(), SessionError> {
+    fn exchange_note_starts(&mut self, patch: &mut Arc<NoteStarts>) -> Result<(), SessionError> {
+        // The newest inverse and the save point share the same exact preimages. When
+        // we return to that save point, the inverse can take them back without cloning.
+        let returns_to_save_point = self.saved.captures(patch);
+        if returns_to_save_point {
+            self.saved = note_journal::Saved::current();
+        }
         let document = Arc::make_mut(&mut self.current.document);
-        document.exchange_note_starts(patch)?;
-        self.saved.updated(document, patch);
+        let result = document.exchange_note_starts(Arc::make_mut(patch));
+        if result.is_err() && returns_to_save_point {
+            self.saved = note_journal::Saved::FirstNoteChange(patch.clone());
+        }
+        result?;
+        if !returns_to_save_point {
+            self.saved.updated(document, patch);
+        }
         Ok(())
     }
 

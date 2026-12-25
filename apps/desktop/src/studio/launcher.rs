@@ -25,6 +25,7 @@ const ROW_HEIGHT: f32 = 34.0;
 pub(super) struct SessionGrid {
     scene_count: usize,
     launch_quant: f64,
+    record_length: f64,
     follow: bool,
     scenes: BTreeMap<usize, Scene>,
     audio_scenes: BTreeSet<usize>,
@@ -41,6 +42,7 @@ struct TrackColumn {
     name: String,
     midi: bool,
     audio: bool,
+    armed: bool,
     slots: BTreeMap<usize, ClipSlot>,
     no_stop: BTreeSet<usize>,
 }
@@ -138,6 +140,7 @@ impl SessionGrid {
                     name: track_name(track, track_index),
                     midi: kind == 1,
                     audio: kind == 0,
+                    armed: track["armed"] == true,
                     slots,
                     no_stop: array(&track["sessionNoStop"])
                         .iter()
@@ -149,6 +152,7 @@ impl SessionGrid {
         Self {
             scene_count,
             launch_quant: config["launchQuant"].as_f64().unwrap_or(4.0),
+            record_length: config["recordLength"].as_f64().unwrap_or(0.0),
             follow: config["follow"].as_bool().unwrap_or(true),
             scenes: array(&config["scenes"])
                 .iter()
@@ -184,6 +188,31 @@ impl SessionGrid {
                 } else {
                     "Follow off"
                 }));
+                ui.add_enabled_ui(!runtime.session_recording, |ui| {
+                    egui::ComboBox::from_id_salt("session-take-length")
+                        .selected_text(if self.record_length > 0.0 {
+                            format!("Record · {} beats", self.record_length)
+                        } else {
+                            "Record · open".into()
+                        })
+                        .show_ui(ui, |ui| {
+                            for beats in [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
+                                let label = if beats == 0.0 {
+                                    "Open".into()
+                                } else {
+                                    format!("{beats} beats")
+                                };
+                                if ui
+                                    .selectable_label(beats == self.record_length, label)
+                                    .clicked()
+                                {
+                                    input
+                                        .commands
+                                        .push(Command::SetSessionRecordLength { beats });
+                                }
+                            }
+                        });
+                });
                 if let Some(launch) = launch {
                     ui.label(theme::digits(
                         format!("{:.2} beat  ·  {:.1} BPM", launch.beat + 1.0, launch.bpm),
@@ -292,7 +321,7 @@ impl SessionGrid {
                                                     ui,
                                                     track,
                                                     scene,
-                                                    launch,
+                                                    runtime,
                                                     &mut input,
                                                     (stamp, held),
                                                     width,
@@ -399,12 +428,43 @@ fn show_slot(
     ui: &mut Ui,
     track: &TrackColumn,
     scene: usize,
-    launch: Option<&StudioLaunch>,
+    runtime: &StudioRuntime,
     input: &mut StudioInput,
     (stamp, held): (Stamp, &mut Option<HeldSlot>),
     width: f32,
 ) {
+    let launch = runtime.launch.as_ref().ok();
+    let another_recording = runtime.session_recording;
     let slot = track.slots.get(&scene);
+    if slot.is_none() && track.armed && (track.midi || track.audio) {
+        let recording = launch
+            .and_then(|launch| launch.recording_slot)
+            .filter(|&(target, row, _)| target == track.id && row == scene);
+        let (label, button_state) = match recording {
+            Some((_, _, true)) => ("Cancel recording · Queued", LaunchState::Queued),
+            Some(_) => ("Stop recording", LaunchState::Active),
+            None => ("Record slot", LaunchState::Ready),
+        };
+        let able = launch.is_some_and(|launch| launch.playing && launch.slots.is_some());
+        if launch_button(
+            ui,
+            width,
+            label.to_owned(),
+            button_state,
+            recording.is_some() || (able && !another_recording),
+            "Record into this armed slot at the Session launch boundary.",
+        )
+        .clicked()
+        {
+            input.select_track = Some(track.id);
+            if recording.is_some() {
+                input.stop_slot_recording = true;
+            } else {
+                input.record_slot = Some((track.id, scene));
+            }
+        }
+        return;
+    }
     let live = launch
         .filter(|runtime| track.midi || track.audio && runtime.audio_slots)
         .and_then(|runtime| runtime.slots.as_ref());

@@ -2,7 +2,7 @@
 // ABI and lane semantics adapted from Nota's EngineAutomationWrite.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-mod cv;
+pub(crate) mod cv;
 mod diagnostics;
 mod modulation;
 mod nested;

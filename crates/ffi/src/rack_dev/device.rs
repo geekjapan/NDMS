@@ -4,6 +4,7 @@ use super::*;
 use crate::rack::{effect_name, effect_parameters, instrument_param_count, set_effect_param};
 use crate::tracks::identity::{Edit, List, with_edit};
 use ndms_effects::{Effect, ParameterInfo};
+use ndms_racks::links::LinkOwner;
 
 fn child(rack: &RackState, chain: i32, slot: i32) -> Option<&Child> {
     at(&at(&rack.chains, chain)?.effects, slot)
@@ -136,18 +137,18 @@ pub extern "C" fn nota_rackdev_move_chain_device(
     to: i32,
 ) -> i32 {
     access(e, 0, 0, |engine| {
-        with_edit(
+        crate::rack::edit_rack_with_routing(
             engine,
-            |engine| {
-                edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
-                    let chain = index(chain)?;
-                    let map = rack
-                        .move_child(chain, false, index(from)?, index(to)?)
-                        .map_err(|_| INVALID)?;
-                    links::remap_children(manifest, owner, host, chain, false, &map)
-                        .map_err(|_| INVALID)?;
-                    Ok(to as usize)
-                })
+            t,
+            host,
+            |rack, manifest, owner| {
+                let chain = index(chain)?;
+                let map = rack
+                    .move_child(chain, false, index(from)?, index(to)?)
+                    .map_err(|_| INVALID)?;
+                links::remap_children(manifest, owner, host, chain, false, &map)
+                    .map_err(|_| INVALID)?;
+                Ok(to as usize)
             },
             |ids, result| {
                 ids.edit(
@@ -312,17 +313,50 @@ pub extern "C" fn nota_rackdev_chain_device_param_get(
     slot: i32,
     param: i32,
 ) -> f32 {
-    read(e, t, host, 0., |r| {
-        let child = child(r, chain, slot)?;
-        let p = index(param).ok()?;
-        let meta = effect_parameters(child).get(p)?;
-        Some(
-            child
-                .params
-                .get(p)
-                .copied()
-                .unwrap_or_else(|| param_default(child.kind, child.params.len(), p, *meta)),
-        )
+    access(e, 0., 0., |engine| {
+        let current = (|| {
+            let node = if t == crate::state::MASTER_TRACK_ID {
+                ndms_engine::NodeId::Master
+            } else {
+                ndms_engine::NodeId::Track(engine.track_index(t)?)
+            };
+            use crate::rack::Address;
+            let path = (index(chain).ok()?, index(slot).ok()?);
+            let parameter = u32::try_from(param).ok()?;
+            let renderer = engine.cached_renderer()?;
+            let slot = match Address::from_host(host).ok()? {
+                Address::Audio(slot) => Some(slot),
+                Address::Instrument => None,
+                Address::Midi(_) => return None,
+                Address::Pad(outer) => {
+                    let ndms_engine::NodeId::Track(track) = node else {
+                        return None;
+                    };
+                    return renderer
+                        .cv_instrument_audio_parameter(track, outer, path.0, path.1, parameter);
+                }
+            };
+            let insert = ndms_engine::EffectId { node, slot };
+            renderer
+                .applied_midi_cc_parameter(insert, Some(path), parameter)
+                .or_else(|| renderer.cv_audio_parameter(insert, Some(path), parameter))
+                .or_else(|| renderer.applied_rack_parameter(insert, path, parameter))
+        })();
+        current
+            .or_else(|| {
+                let rack = read_rack(engine, t, host).ok()?;
+                let child = child(&rack, chain, slot)?;
+                let p = index(param).ok()?;
+                let meta = effect_parameters(child).get(p)?;
+                Some(
+                    child
+                        .params
+                        .get(p)
+                        .copied()
+                        .unwrap_or_else(|| param_default(child.kind, child.params.len(), p, *meta)),
+                )
+            })
+            .unwrap_or(0.)
     })
 }
 
@@ -336,8 +370,24 @@ pub extern "C" fn nota_rackdev_chain_device_param_set(
     param: i32,
     value: f32,
 ) {
-    edit(e, t, host, false, (), |r| {
-        set_effect_param(child_mut(r, chain, slot)?, param, value)
+    access(e, (), (), |engine| {
+        let _ = edit_rack_with_manifest(engine, t, host, false, |rack, manifest, owner| {
+            let child = child_mut(rack, chain, slot)?;
+            set_effect_param(child, param, value)?;
+            let node = match owner {
+                LinkOwner::Track(index) => crate::devices::Node::Track(index),
+                LinkOwner::Master => crate::devices::Node::Master,
+            };
+            crate::automation::cv::update_addressed_audio_base(
+                manifest,
+                node,
+                host,
+                Some((chain, slot)),
+                param,
+                child.params[param as usize],
+            );
+            Ok(())
+        });
     });
 }
 

@@ -410,7 +410,7 @@ pub extern "C" fn nota_session_copy_slot(
             .iter()
             .any(|scene| scene.as_i64() == Some(i64::from(src_scene)));
         copy["scene"] = json!(dst_scene);
-        engine.edit_manifest(|doc| {
+        replace_slot(engine, |doc| {
             let track = &mut doc["tracks"][target];
             *row_mut(track, "sessionSlots", "scene", dst_scene)? = copy;
             let stop = rows_mut(track, "sessionNoStop")?;
@@ -421,4 +421,79 @@ pub extern "C" fn nota_session_copy_slot(
             Ok(())
         })
     })
+}
+
+#[cfg(test)]
+mod clip_replacement_tests {
+    use std::{ffi::CString, mem::MaybeUninit};
+
+    use crate::{
+        NotaClipInfo, NotaEngine, NotaResult, access, history::nota_engine_edit_count,
+        nota_engine_create, nota_engine_destroy, nota_track_add_audio_clip,
+        nota_track_get_clip_info, session::media::nota_session_audio_from_arrangement,
+    };
+
+    use super::nota_session_copy_slot;
+
+    fn snapshot(handle: *mut NotaEngine, track: i32, clip: i32) -> Option<(f64, f64, i32, i32)> {
+        let mut output = MaybeUninit::<NotaClipInfo>::uninit();
+        let ok = unsafe { nota_track_get_clip_info(handle, track, clip, output.as_mut_ptr()) };
+        (ok != 0).then(|| {
+            let info = unsafe { output.assume_init() };
+            (info.start_beat, info.length_beats, info.kind, info.active)
+        })
+    }
+
+    #[test]
+    fn identical_audio_slot_replacement_invalidates_a_held_snapshot() {
+        let handle = nota_engine_create();
+        let track = access(handle, -1, -1, |engine| engine.add_track().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.wav");
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 48_000],
+        }
+        .write_wav(&file)
+        .unwrap();
+        let path = CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(
+            unsafe { nota_track_add_audio_clip(handle, track, path.as_ptr(), 0.0) },
+            0
+        );
+        for scene in [0, 1] {
+            assert_eq!(
+                nota_session_audio_from_arrangement(handle, track, 0, scene),
+                NotaResult::Ok
+            );
+        }
+        let expected = (0.0, 2.0, 0, 1);
+        assert_eq!(snapshot(handle, track, 0), Some(expected));
+        assert_eq!(snapshot(handle, track, -2), Some(expected));
+        assert_eq!(snapshot(handle, track, -3), Some(expected));
+        for unavailable in [-1, -4, i32::MIN] {
+            assert!(snapshot(handle, track, unavailable).is_none());
+        }
+
+        let before = nota_engine_edit_count(handle);
+        assert_eq!(
+            nota_session_copy_slot(handle, track, 0, track, 0),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_engine_edit_count(handle), before);
+        assert_eq!(
+            nota_session_copy_slot(handle, track, 1, track, 0),
+            NotaResult::Ok
+        );
+        assert_eq!(snapshot(handle, track, -2), Some(expected));
+        assert_eq!(nota_engine_edit_count(handle), before + 1);
+
+        assert_eq!(
+            nota_session_audio_from_arrangement(handle, track, 0, 0),
+            NotaResult::Ok
+        );
+        assert_eq!(snapshot(handle, track, -2), Some(expected));
+        assert_eq!(nota_engine_edit_count(handle), before + 2);
+        nota_engine_destroy(handle);
+    }
 }

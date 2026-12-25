@@ -207,7 +207,7 @@ fn audio_rack_uses_saved_chain_gain_and_rejects_unwired_nested_routes() {
     );
     assert!(matches!(
         Renderer::prepare(&doc, RATE),
-        Err(RenderError::Mixer(_))
+        Err(RenderError::Unsupported { feature, .. }) if feature == "rack child audio sidechain"
     ));
 }
 

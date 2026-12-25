@@ -4,6 +4,7 @@
 mod clipboard;
 mod grouping;
 mod nested;
+pub(crate) use nested::part_exists;
 mod paths;
 
 pub(crate) use clipboard::{Clipboard, RackClip, place_rack_midi_route};

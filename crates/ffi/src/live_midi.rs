@@ -11,6 +11,9 @@ use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 pub(crate) struct LiveMidi {
     audition: Option<i32>,
     held: [u64; 2],
+    active_notes: std::collections::BTreeMap<(i32, u8, u8), u8>,
+    excluded_rack_replays:
+        std::collections::BTreeMap<(i32, u8, u8), std::collections::BTreeSet<u64>>,
 }
 
 impl LiveMidi {
@@ -18,6 +21,62 @@ impl LiveMidi {
         Self {
             audition: None,
             held: self.held,
+            active_notes: Default::default(),
+            excluded_rack_replays: Default::default(),
+        }
+    }
+    pub(crate) fn has_active_notes(&self) -> bool {
+        !self.active_notes.is_empty()
+    }
+
+    pub(crate) fn exclude_rack_replay(&mut self, track: i32, chain: u64) {
+        for &address in self.active_notes.keys().filter(|(id, _, _)| *id == track) {
+            self.excluded_rack_replays
+                .entry(address)
+                .or_default()
+                .insert(chain);
+        }
+    }
+
+    pub(crate) fn restore_notes(
+        &self,
+        engine: &Engine,
+        renderer: &mut ndms_engine::Renderer,
+        retained_tracks: &[usize],
+    ) {
+        for (&(id, channel, pitch), &velocity) in &self.active_notes {
+            if let Some(track) = engine
+                .track_index(id)
+                .filter(|track| !retained_tracks.contains(track))
+            {
+                let kind = MidiEventKind::NoteOn {
+                    note_id: live_note_id(id, pitch),
+                    pitch,
+                    velocity,
+                };
+                let mut excluded = 0;
+                if let Some(chains) = self.excluded_rack_replays.get(&(id, channel, pitch)) {
+                    for chain in 0..128 {
+                        if engine
+                            .routing_identities
+                            .query(id, -1, chain, 3, -1)
+                            .is_some_and(|identity| chains.contains(&identity))
+                        {
+                            excluded |= 1u128 << chain;
+                        }
+                    }
+                }
+                renderer.resume_live_note_excluding(
+                    LiveMidiEvent::new(MidiEvent {
+                        frame_offset: 0,
+                        track,
+                        role: 0,
+                        channel,
+                        kind,
+                    }),
+                    excluded,
+                );
+            }
         }
     }
 }
@@ -86,7 +145,7 @@ fn submit(
         if !route {
             continue;
         }
-        let note_id = |pitch: u8| (1 << 63) | (u64::from(info.id as u32) << 8) | u64::from(pitch);
+        let note_id = |pitch| live_note_id(info.id, pitch);
         let kind = match event {
             Event::Note {
                 pitch,
@@ -155,6 +214,16 @@ fn submit(
             *word &= !mask;
         }
         for id in selected {
+            let address = (id, channel, pitch);
+            engine.live_midi.excluded_rack_replays.remove(&address);
+            if down {
+                engine
+                    .live_midi
+                    .active_notes
+                    .insert(address, midi_velocity(velocity));
+            } else {
+                engine.live_midi.active_notes.remove(&address);
+            }
             crate::recording::record_midi(engine, id, pitch, velocity, down, -1);
         }
     }
@@ -186,6 +255,10 @@ fn note(
             0,
         )
     })
+}
+
+fn live_note_id(track: i32, pitch: u8) -> u64 {
+    (1 << 63) | (u64::from(track as u32) << 8) | u64::from(pitch)
 }
 
 fn midi_velocity(normalized: f32) -> u8 {

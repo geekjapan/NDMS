@@ -126,6 +126,31 @@ pub struct MidiRack {
 }
 
 impl MidiRack {
+    /// Initialise the original note routes before the first block of a newly grouped chain.
+    pub fn continue_grouped_notes(
+        &mut self,
+        input: [Option<MidiEvent>; MAX_PITCH],
+        output: [Option<MidiEvent>; MAX_PITCH],
+    ) {
+        if let [branch] = self.branches.as_mut_slice() {
+            self.routing = input.map(|note| u16::from(note.is_some()));
+            self.held = output.map(|note| Held {
+                count: u8::from(note.is_some()),
+                first: note,
+            });
+            self.sounding.clear();
+            self.sounding.extend(output.into_iter().flatten());
+            branch.output = output;
+        }
+    }
+
+    pub fn grouped_midi_chain_mut(&mut self) -> Option<&mut MidiChain> {
+        let [branch] = self.branches.as_mut_slice() else {
+            return None;
+        };
+        Some(&mut branch.effects)
+    }
+
     pub fn child_cc_value(&self, chain: usize, slot: usize) -> Option<f32> {
         self.branches.get(chain)?.effects.cc_value(slot)
     }

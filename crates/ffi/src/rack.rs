@@ -14,7 +14,7 @@ use ndms_instruments::REGISTRATIONS;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use ndms_racks::{
-    Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState,
+    Chain, Child, EmbeddedSample, Payload, RackKind, RackState,
     links::{self, LinkOwner},
 };
 use serde_json::{Value, json};
@@ -24,7 +24,9 @@ use crate::tracks::identity::{Edit, List, RoutingIdentities};
 use crate::{NotaEngine, NotaResult, access, guarded};
 
 pub(crate) mod grain;
+pub(crate) mod history;
 pub(crate) mod observation;
+pub(crate) mod sampler_assets;
 mod selftest;
 
 const ROOT: i32 = -1;
@@ -39,7 +41,7 @@ thread_local! {
 }
 
 #[derive(Clone, Copy)]
-enum Address {
+pub(crate) enum Address {
     Instrument,
     Audio(usize),
     Midi(usize),
@@ -47,7 +49,7 @@ enum Address {
 }
 
 impl Address {
-    fn from_host(host: i32) -> Result<Self, NotaResult> {
+    pub(crate) fn from_host(host: i32) -> Result<Self, NotaResult> {
         match host {
             ROOT => Ok(Self::Instrument),
             0.. => Ok(Self::Audio(host as usize)),
@@ -502,14 +504,7 @@ pub extern "C" fn nota_rack_chain_instrument_kind(
     track: i32,
     index: i32,
 ) -> i32 {
-    get(handle, track, -2, |rack| {
-        let child = &chain(rack, index)?.instrument;
-        Some(if child.kind == -1 && child.plugin_id.is_empty() {
-            -2
-        } else {
-            child.kind
-        })
-    })
+    crate::rack_dev::instrument::nota_rackdev_chain_instrument_kind(handle, track, ROOT, index)
 }
 
 macro_rules! chain_scalar {
@@ -820,14 +815,7 @@ fn instrument_param_start(kind: i32, data: &[u8]) -> Option<usize> {
     if kind != 1 {
         return matches!(kind, 0 | 2 | 6..=11 | 13..=16).then_some(0);
     }
-    let word = |index: usize| {
-        Some(u32::from_le_bytes(data.get(index..index + 4)?.try_into().ok()?) as usize)
-    };
-    match data.get(..4)? {
-        b"SLC1" => Some(24 + word(12)?.checked_mul(8)?),
-        b"SLC2" => Some(48 + word(12)?.checked_mul(8)? + word(28)?.checked_mul(16)?),
-        _ => None,
-    }
+    ndms_racks::sampler_parameter_start(data)
 }
 
 fn instrument_bytes(child: &Child) -> Result<Vec<u8>, NotaResult> {
@@ -862,6 +850,12 @@ pub(crate) fn instrument_param_value(child: &Child, param: i32) -> Option<f32> {
     if data.is_empty() {
         return Some(default);
     }
+    if child.kind == 17 {
+        return ndms_instruments::parameter_values(child.kind, Some(data))
+            .ok()?
+            .get(param)
+            .copied();
+    }
     let offset = instrument_param_start(child.kind, data)?.checked_add(param.checked_mul(4)?)?;
     let Some(bytes) = data.get(offset..offset.checked_add(4)?) else {
         return Some(default);
@@ -878,11 +872,20 @@ pub(crate) fn set_instrument_param(
     let value = finite(value)?.clamp(0.0, 1.0);
     let index = idx(param)?;
     if let Payload::Rack(rack) = &mut child.payload {
-        *rack.macro_values.get_mut(index).ok_or(BAD)? = value;
-        return rack.apply_initial_macros().map_err(|_| BAD);
+        if index >= rack.macro_values.len() {
+            return Err(BAD);
+        }
+        return rack.apply_macro(index, value).map_err(|_| BAD);
     }
     if instrument_param_default(child, param).is_none() {
         return Err(BAD);
+    }
+    if child.kind == 17 {
+        let state =
+            ndms_instruments::with_parameter_value(child.kind, child.payload.bytes(), index, value)
+                .map_err(|_| BAD)?;
+        child.payload = Payload::Bytes(state);
+        return Ok(());
     }
     let mut data = instrument_bytes(child)?;
     let start = instrument_param_start(child.kind, &data)
@@ -1141,16 +1144,9 @@ pub extern "C" fn nota_rack_chain_device_param_set(
     param: i32,
     value: f32,
 ) {
-    set(handle, track, |rack| {
-        set_effect_param(
-            chain_mut(rack, index)?
-                .effects
-                .get_mut(idx(slot)?)
-                .ok_or(BAD)?,
-            param,
-            value,
-        )
-    });
+    crate::rack_dev::nota_rackdev_chain_device_param_set(
+        handle, track, ROOT, index, slot, param, value,
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -1180,10 +1176,7 @@ pub extern "C" fn nota_rack_macro_get(handle: *const NotaEngine, track: i32, ind
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_macro_set(handle: *mut NotaEngine, track: i32, index: i32, value: f32) {
-    set(handle, track, |rack| {
-        *rack.macro_values.get_mut(idx(index)?).ok_or(BAD)? = finite(value)?.clamp(0.0, 1.0);
-        rack.apply_initial_macros().map_err(|_| BAD)
-    });
+    crate::rack_dev::nota_rackdev_macro_set(handle, track, ROOT, index, value);
 }
 
 #[unsafe(no_mangle)]
@@ -1222,76 +1215,28 @@ pub unsafe extern "C" fn nota_rack_set_macro_name(
     });
 }
 
-fn macro_target(
-    rack: &RackState,
-    chain_index: i32,
-    device_index: i32,
-    param: i32,
-) -> Result<(), NotaResult> {
-    let index = idx(param)?;
-    if device_index == -3 {
-        return if param == 0 { Ok(()) } else { Err(BAD) };
-    }
-    let chain = chain(rack, chain_index).ok_or(BAD)?;
-    let valid = match device_index {
-        -2 => index < 4,
-        -1 => param < instrument_param_count(&chain.instrument),
-        ..=MIDI_BASE => {
-            let slot = (i64::from(MIDI_BASE) - i64::from(device_index)) as usize;
-            chain
-                .midi
-                .get(slot)
-                .and_then(|child| ndms_midi_effects::MidiEffectKind::ALL.get(child.kind as usize))
-                .is_some_and(|kind| index < kind.param_count())
-        }
-        0.. => chain
-            .effects
-            .get(device_index as usize)
-            .is_some_and(|child| index < effect_parameters(child).len()),
-        _ => false,
-    };
-    if valid { Ok(()) } else { Err(BAD) }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_add_macro_mapping(
     handle: *mut NotaEngine,
     track: i32,
     macro_index: i32,
-    mut chain: i32,
+    chain: i32,
     device: i32,
     parameter: i32,
     min: f32,
     max: f32,
 ) -> i32 {
-    edit_index(handle, track, |rack, _, _| {
-        if !(0..8).contains(&macro_index) {
-            return Err(BAD);
-        }
-        macro_target(rack, chain, device, parameter)?;
-        if device == -3 {
-            chain = -1;
-        }
-        if let Some(index) = rack.mappings.iter().position(|mapping| {
-            mapping.chain == chain && mapping.device == device && mapping.parameter == parameter
-        }) {
-            rack.mappings[index].macro_index = macro_index;
-            rack.apply_initial_macros().map_err(|_| BAD)?;
-            return Ok(index as i32);
-        }
-        let index = rack.mappings.len();
-        rack.mappings.push(MacroMapping {
-            macro_index,
-            chain,
-            device,
-            parameter,
-            min: finite(min)?,
-            max: finite(max)?,
-            curve: 0,
-        });
-        rack.apply_initial_macros().map_err(|_| BAD)?;
-        Ok(index as i32)
-    })
+    crate::rack_dev::nota_rackdev_add_macro_mapping(
+        handle,
+        track,
+        ROOT,
+        macro_index,
+        chain,
+        device,
+        parameter,
+        min,
+        max,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1351,15 +1296,7 @@ pub extern "C" fn nota_rack_set_mapping_range(
     min: f32,
     max: f32,
 ) -> i32 {
-    i32::from(
-        edit_index(handle, track, |rack, _, _| {
-            let mapping = rack.mappings.get_mut(idx(index)?).ok_or(BAD)?;
-            mapping.min = finite(min)?;
-            mapping.max = finite(max)?;
-            rack.apply_initial_macros().map_err(|_| BAD)?;
-            Ok(1)
-        }) == 1,
-    )
+    crate::rack_dev::nota_rackdev_set_mapping_range(handle, track, ROOT, index, min, max)
 }
 
 #[unsafe(no_mangle)]
@@ -1380,13 +1317,7 @@ pub extern "C" fn nota_rack_set_mapping_curve(
     index: i32,
     curve: i32,
 ) -> i32 {
-    i32::from(
-        edit_index(handle, track, |rack, _, _| {
-            rack.mappings.get_mut(idx(index)?).ok_or(BAD)?.curve = curve.clamp(0, 3);
-            rack.apply_initial_macros().map_err(|_| BAD)?;
-            Ok(1)
-        }) == 1,
-    )
+    crate::rack_dev::nota_rackdev_set_mapping_curve(handle, track, ROOT, index, curve)
 }
 
 pub(crate) fn load_sample(
@@ -1668,8 +1599,10 @@ const _: () = {
     assert!(offset_of!(NotaRackSamplerInfo, r#loop) == 12);
 };
 
-pub(crate) fn sampler_info(chain: &Chain) -> Option<NotaRackSamplerInfo> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
+pub(crate) fn sampler_info(
+    chain: &Chain,
+    assets: &mut sampler_assets::Assets,
+) -> Option<NotaRackSamplerInfo> {
     if chain.instrument.kind != 1 {
         return None;
     }
@@ -1680,21 +1613,8 @@ pub(crate) fn sampler_info(chain: &Chain) -> Option<NotaRackSamplerInfo> {
             r#loop: 0,
         });
     };
-    // Rack blobs store PCM, without a native process-local asset handle. Use the
-    // embedded media's identity so trim, root-note and mixer edits keep the handle.
-    let sample_id = if sample.samples.is_empty() {
-        0
-    } else {
-        let mut hash = DefaultHasher::new();
-        sample.sample_rate.to_bits().hash(&mut hash);
-        sample.channels.hash(&mut hash);
-        for value in &sample.samples {
-            value.to_bits().hash(&mut hash);
-        }
-        ((hash.finish() as i64) & i64::MAX).max(1)
-    };
     Some(NotaRackSamplerInfo {
-        sample_id,
+        sample_id: assets.resolve(sample).ok()?,
         root_note: sample.root,
         r#loop: i32::from(sample.loop_enabled),
     })
@@ -1712,8 +1632,9 @@ pub unsafe extern "C" fn nota_rack_chain_sampler_info(
     if out.is_null() || !out.is_aligned() {
         return 0;
     }
-    let Some(info) = get(handle, track, None, |rack| {
-        Some(sampler_info(chain(rack, index)?))
+    let Some(info) = access(handle, None, None, |engine| {
+        let rack = read_rack(engine, track, ROOT).ok()?;
+        sampler_info(chain(&rack, index)?, &mut engine.rack_sampler_assets)
     }) else {
         return 0;
     };

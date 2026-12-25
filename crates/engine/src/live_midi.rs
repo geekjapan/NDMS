@@ -19,6 +19,7 @@ const MIDI_PITCHES: usize = 128;
 pub struct LiveMidiEvent {
     event: MidiEvent,
     addressed_controller: bool,
+    excluded_rack_chains: u128,
 }
 
 impl LiveMidiEvent {
@@ -26,7 +27,16 @@ impl LiveMidiEvent {
         Self {
             event,
             addressed_controller: false,
+            excluded_rack_chains: 0,
         }
+    }
+
+    pub(crate) fn excludes_rack_event(self, chain: usize, event: &MidiEvent) -> bool {
+        self.excluded_rack_chains & (1 << chain) != 0
+            && self.event.track == event.track
+            && self.event.channel == event.channel
+            && matches!((self.event.kind, event.kind),
+                (MidiEventKind::NoteOn { note_id: a, .. }, MidiEventKind::NoteOn { note_id: b, .. }) if a == b)
     }
 
     fn is_valid_wire(self) -> bool {
@@ -58,6 +68,7 @@ impl LiveMidiEvent {
         Self {
             event,
             addressed_controller: true,
+            excluded_rack_chains: 0,
         }
     }
 }
@@ -256,7 +267,6 @@ pub(crate) struct LiveMidi {
     instruments: Option<InstrumentObserver>,
     block_start: u64,
     pub(crate) preview: bool,
-    preview_frame: Option<u64>,
     engaged: bool,
 }
 
@@ -279,9 +289,12 @@ impl LiveMidi {
             instruments: None,
             block_start: 0,
             preview: false,
-            preview_frame: None,
             engaged: false,
         })
+    }
+
+    pub(crate) fn has_engaged_input(&self) -> bool {
+        self.engaged
     }
 
     pub(crate) fn begin_block(&mut self, start: u64, preview: bool) {
@@ -293,14 +306,10 @@ impl LiveMidi {
         if frames != 0 {
             self.pending.clear();
         }
-        if !self.preview {
-            self.preview_frame = None;
-        }
     }
 
     pub(crate) fn reset(&mut self) {
         self.pending.clear();
-        self.preview_frame = None;
         self.engaged = false;
         if let Some(observer) = &mut self.instruments {
             for (track, readback) in observer.state.iter_mut().zip(&observer.shared.tracks) {
@@ -332,6 +341,14 @@ impl LiveMidi {
             for value in values {
                 value.store(f32::NAN.to_bits(), Relaxed);
             }
+        }
+    }
+
+    pub(crate) fn pending_at(&self, start: u64) -> &[LiveMidiEvent] {
+        if start == self.block_start {
+            &self.pending
+        } else {
+            &[]
         }
     }
 
@@ -500,8 +517,43 @@ impl Renderer {
         if events.len() > LIVE_MIDI_CAPACITY - live.pending.len() {
             return Err(LiveMidiError::Full);
         }
-        live.pending.extend_from_slice(events);
+        for item in events {
+            if let MidiEventKind::NoteOff { note_id, .. } = item.event.kind {
+                live.pending.retain(|queued| {
+                    queued.event.track != item.event.track
+                        || queued.event.channel != item.event.channel
+                        || !matches!(queued.event.kind, MidiEventKind::NoteOn { note_id: held, .. } if held == note_id)
+                });
+            }
+            if item.excluded_rack_chains == 0
+                && matches!(item.event.kind, MidiEventKind::NoteOn { .. })
+            {
+                live.pending.retain(|queued| {
+                    queued.excluded_rack_chains == 0
+                        || queued.event.track != item.event.track
+                        || queued.event.channel != item.event.channel
+                        || !matches!((queued.event.kind, item.event.kind),
+                            (MidiEventKind::NoteOn { note_id: old, .. }, MidiEventKind::NoteOn { note_id: new, .. }) if old == new)
+                });
+            }
+            live.pending.push(*item);
+        }
         live.engaged = true;
+        Ok(())
+    }
+
+    pub fn has_pending_live_midi(&self) -> bool {
+        self.midi
+            .as_ref()
+            .is_some_and(|midi| !midi.live.pending.is_empty())
+    }
+
+    /// Transfer undispatched input between preparations of the same track layout.
+    pub fn inherit_pending_live_midi(&mut self, previous: &mut Self) -> Result<(), LiveMidiError> {
+        if let Some(midi) = &mut previous.midi {
+            self.queue_live_midi(&midi.live.pending)?;
+            midi.live.pending.clear();
+        }
         Ok(())
     }
 
@@ -516,8 +568,39 @@ impl Renderer {
         self.midi.as_ref()?.live.receipts.get(track, controller)
     }
 
+    /// Restore a held note after rebuilding an offline graph, without duplicating pending input.
+    pub fn resume_live_note(&mut self, event: LiveMidiEvent) {
+        self.resume_live_note_excluding(event, 0);
+    }
+
+    pub fn resume_live_note_excluding(
+        &mut self,
+        mut event: LiveMidiEvent,
+        excluded_rack_chains: u128,
+    ) {
+        let Some(midi) = &self.midi else { return };
+        if !midi
+            .live
+            .pending
+            .iter()
+            .any(|queued| queued.event == event.event)
+        {
+            event.excluded_rack_chains = excluded_rack_chains;
+            let _ = self.queue_live_midi(&[event]);
+        }
+    }
+
+    pub(crate) fn continue_live_preview(&mut self, previous: &mut Self) {
+        self.preview_frame = previous.preview_frame;
+        let _ = self.inherit_pending_live_midi(previous);
+        if let (Some(next), Some(old)) = (&mut self.midi, &previous.midi) {
+            next.live.engaged |= old.live.engaged;
+        }
+    }
+
     pub fn has_live_preview(&self) -> bool {
-        self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
+        self.modulation.is_some()
+            || self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
             || self.tracks.iter().any(|source| {
                 matches!(source, TrackSource::Instrument(source)
                     if source.instrument.rack(None).is_some_and(ndms_racks::InstrumentRack::audition_active))
@@ -535,16 +618,10 @@ impl Renderer {
             return;
         }
         let transport_frame = self.position;
-        self.position = self
-            .midi
-            .as_ref()
-            .and_then(|midi| midi.live.preview_frame)
-            .unwrap_or(transport_frame);
+        self.position = self.preview_frame.unwrap_or(transport_frame);
         self.process_block(main, cue, (|_, _, _| {}, |_, _, _| {}), true);
         let render_frame = self.position;
         self.position = transport_frame;
-        if let Some(midi) = &mut self.midi {
-            midi.live.preview_frame = Some(render_frame);
-        }
+        self.preview_frame = Some(render_frame);
     }
 }

@@ -5,6 +5,7 @@
 mod automation;
 mod graph;
 mod manifest;
+pub use manifest::rack_path;
 pub mod modulation;
 
 mod pan;
@@ -36,6 +37,7 @@ pub struct EffectId {
 #[derive(Clone, Copy, Debug)]
 pub struct Sidechain<'a> {
     pub frames: &'a [Frame],
+    pub part: Option<RackKeyPart>,
     pub connected: bool,
     pub gain_db: f32,
     pub mix: f32,
@@ -252,10 +254,11 @@ impl Mixer {
         self.process_inserts_with_aux(start_frame, main, (cue, None), source, effects, observers);
     }
 
-    /// Keep a Master pan-law transition aligned to a complete device callback.
+    /// Keep pan-law transitions and feedback taps aligned to a complete device callback.
     pub fn begin_callback(&mut self, frames: usize) {
-        self.master_block =
-            (frames != 0 && self.master_law != self.graph.law).then_some((0, frames));
+        self.master_block = (frames != 0
+            && (self.master_law != self.graph.law || self.graph.has_feedback()))
+        .then_some((0, frames));
     }
 
     pub fn process_inserts_with_aux(
@@ -302,13 +305,46 @@ impl Mixer {
         );
     }
 
+    /// Whether the prepared graph has a track or return routed to Cue.
+    pub fn has_cue_input(&self) -> bool {
+        !self.graph.stages[self.graph.cue].inputs.is_empty()
+    }
+
     pub fn process_observed_keyed_sources(
         &mut self,
         start_frame: u64,
         main: &mut [Frame],
-        (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
+        (cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
         mut source: impl FnMut(usize, u64, &mut [Frame], Option<InstrumentKey<'_>>),
         mut effects: impl FnMut(EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        (before, after, boundary): (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, &[Frame]),
+        ),
+    ) {
+        self.process_observed_rack_keyed_sources(
+            start_frame,
+            main,
+            (cue, aux),
+            (&mut (), |_, track, start, frames, key, _| {
+                source(track, start, frames, key)
+            }),
+            |_, id, start, frames, key, params| effects(id, start, frames, key, params),
+            (before, after, boundary),
+        );
+    }
+
+    pub fn process_observed_rack_keyed_sources<S: ?Sized>(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
+        (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
+        (sources, mut source): (
+            &mut S,
+            impl FnMut(&mut S, usize, u64, &mut [Frame], Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
+        ),
+        mut effects: impl FnMut(&S, EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
         (mut before, mut after, mut boundary): (
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
@@ -325,10 +361,25 @@ impl Mixer {
         }
         let max_block = self.beats.len();
         let law = self.graph.law;
+        let cue_active = self.has_cue_input() || aux.is_some_and(|aux| aux.cue.is_some());
         let main_len = main.len();
         let (elapsed, callback_len) = self.master_block.unwrap_or((0, main_len));
-        for (block_index, block) in main.chunks_mut(max_block).enumerate() {
-            let offset = block_index * max_block;
+        let feedback = self.graph.has_feedback();
+        let mut offset = 0;
+        let mut last_block_size = 0;
+        while offset < main_len {
+            let history_offset = if feedback {
+                (elapsed + offset) % graph::FEEDBACK_FRAMES
+            } else {
+                0
+            };
+            let limit = if feedback {
+                max_block.min(graph::FEEDBACK_FRAMES - history_offset)
+            } else {
+                max_block
+            };
+            let end = offset + limit.min(main_len - offset);
+            let block = &mut main[offset..end];
             let start = start_frame.saturating_add(offset as u64);
             let beats = &mut self.beats[..block.len()];
             if self.graph.automated {
@@ -345,12 +396,16 @@ impl Mixer {
                 duration: callback_len as f64,
             });
             for i in 0..self.graph.stages.len() {
+                if i == self.graph.cue && !cue_active {
+                    continue;
+                }
                 let (ready, rest) = self.graph.stages.split_at_mut(i);
                 let Stage {
                     operation,
                     inputs,
                     buffer,
                     key,
+                    rack_keys,
                     own_delay,
                     ..
                 } = &mut rest[0];
@@ -359,8 +414,23 @@ impl Mixer {
                 if let graph::Operation::Source(Some(track), _) = operation {
                     let input = key
                         .as_mut()
-                        .map(|key| key.instrument_key(ready, block.len()));
-                    source(*track, start, buffer, input);
+                        .map(|key| key.instrument_key(ready, block.len(), history_offset));
+                    for (_, key) in rack_keys.iter_mut() {
+                        if key.part().is_none() {
+                            key.instrument_key(ready, block.len(), history_offset);
+                        }
+                    }
+                    source(
+                        sources,
+                        *track,
+                        start,
+                        buffer,
+                        input,
+                        RackKeyBlock {
+                            keys: rack_keys,
+                            frames: block.len(),
+                        },
+                    );
                     if !own_delay.is_empty() {
                         for frame in buffer.iter_mut() {
                             *frame = own_delay.push(*frame);
@@ -391,20 +461,29 @@ impl Mixer {
                     graph::Operation::Source(_, node) => boundary(*node, buffer),
                     graph::Operation::Effect { id, lanes } => {
                         let sidechain = match key {
-                            Some(key) => key.render(&ready[key.from].buffer[..block.len()]),
+                            Some(key) => key.render(ready, block.len(), history_offset),
                             None => Sidechain {
                                 frames: silent,
+                                part: None,
                                 connected: false,
                                 gain_db: 0.0,
                                 mix: 1.0,
                             },
                         };
+                        for (_, key) in rack_keys.iter_mut() {
+                            key.render(ready, block.len(), history_offset);
+                        }
                         effects(
+                            sources,
                             *id,
                             start,
                             buffer,
                             sidechain,
-                            ParameterBlock { lanes, beats },
+                            ParameterBlock {
+                                lanes,
+                                beats,
+                                rack_keys,
+                            },
                         );
                     }
                     graph::Operation::Fader(fader) => {
@@ -418,11 +497,21 @@ impl Mixer {
                     }
                 }
             }
-            self.graph.refresh_feedback(block.len());
+            if feedback {
+                let finish = elapsed + end == callback_len
+                    || history_offset + block.len() == graph::FEEDBACK_FRAMES;
+                self.graph
+                    .refresh_feedback(history_offset, block.len(), finish);
+            }
             block.copy_from_slice(&self.graph.stages[self.graph.main].buffer[..block.len()]);
             if let Some(output) = cue.as_deref_mut() {
-                output[offset..offset + block.len()]
-                    .copy_from_slice(&self.graph.stages[self.graph.cue].buffer[..block.len()]);
+                let output = &mut output[offset..offset + block.len()];
+                if cue_active {
+                    output
+                        .copy_from_slice(&self.graph.stages[self.graph.cue].buffer[..block.len()]);
+                } else {
+                    output.fill([0.0; 2]);
+                }
             }
             if let Some(fade) = &mut self.fade {
                 fade.elapsed += block.len() as f64;
@@ -430,6 +519,8 @@ impl Mixer {
                     self.fade = None;
                 }
             }
+            last_block_size = block.len();
+            offset = end;
         }
         if main_len != 0 {
             if elapsed + main_len >= callback_len {
@@ -438,7 +529,7 @@ impl Mixer {
             } else {
                 self.master_block = Some((elapsed + main_len, callback_len));
             }
-            self.last_beat = self.beats[(main_len - 1) % max_block];
+            self.last_beat = self.beats[last_block_size - 1];
             self.has_processed = true;
         }
     }
@@ -509,17 +600,35 @@ impl Mixer {
         }
     }
 
+    /// Prepare the additional upstream paths used by a track freeze.
+    pub fn prepare_track_capture(&mut self, track: usize) -> Result<(), MixerError> {
+        self.graph.prepare_capture(track)
+    }
+
+    /// Open only the paths into the captured track that were gated by Solo.
+    pub fn activate_track_capture(&mut self, track: usize) -> Result<(), MixerError> {
+        self.graph.activate_capture(track)
+    }
+
+    pub fn deactivate_track_capture(&mut self) {
+        self.graph.set_capture_active(false);
+    }
+
     /// Clear routing delay history after a discontinuity. Reset the external
     /// effect processors separately.
     pub fn reset(&mut self) {
         self.master_law = self.graph.law;
         self.master_block = None;
+        self.graph.reset_capture();
         for stage in &mut self.graph.stages {
             stage.own_delay.reset();
             for input in &mut stage.inputs {
                 input.delay.reset();
             }
             if let Some(key) = &mut stage.key {
+                key.reset();
+            }
+            for (_, key) in &mut stage.rack_keys {
                 key.reset();
             }
         }
@@ -589,10 +698,35 @@ pub enum Parameter<'a> {
     Plugin(&'a str),
 }
 
+/// Chain insert address, including an optional nested Drum Rack chain.
+pub type RackKeyPath = (Option<usize>, usize, usize);
+
+#[derive(Clone, Copy, Default)]
+pub struct RackKeyBlock<'a> {
+    keys: &'a [(RackKeyPath, graph::Key)],
+    frames: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RackKeyPart {
+    pub track: usize,
+    pub part: usize,
+    pub audible: bool,
+    pub pre: bool,
+}
+
+impl<'a> RackKeyBlock<'a> {
+    pub fn get(self, path: RackKeyPath) -> Option<(Sidechain<'a>, Option<RackKeyPart>)> {
+        let (_, key) = self.keys.iter().find(|(address, _)| *address == path)?;
+        Some((key.sidechain(self.frames), key.part()))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ParameterBlock<'a> {
     lanes: &'a [automation::ParameterLane],
     beats: &'a [f64],
+    rack_keys: &'a [(RackKeyPath, graph::Key)],
 }
 
 impl ParameterBlock<'_> {
@@ -600,12 +734,29 @@ impl ParameterBlock<'_> {
     pub fn lanes(&self) -> impl Iterator<Item = (Parameter<'_>, &Automation)> + '_ {
         self.lanes
             .iter()
+            .filter(|lane| lane.child.is_none())
             .map(|lane| (lane.parameter(), &lane.curve))
+    }
+
+    pub fn addressed_lanes(
+        &self,
+    ) -> impl Iterator<Item = (Option<(usize, usize)>, Parameter<'_>, &Automation)> + '_ {
+        self.lanes
+            .iter()
+            .map(|lane| (lane.child, lane.parameter(), &lane.curve))
+    }
+
+    pub fn rack_sidechain(&self, path: (usize, usize)) -> Option<Sidechain<'_>> {
+        self.rack_keys
+            .iter()
+            .find(|(address, _)| *address == (None, path.0, path.1))
+            .map(|(_, key)| key.sidechain(self.beats.len()))
     }
 
     pub fn values(&self, offset: usize) -> impl Iterator<Item = (Parameter<'_>, f32)> {
         self.lanes
             .iter()
+            .filter(|lane| lane.child.is_none())
             .map(move |lane| (lane.parameter(), lane.curve.value_at(self.beats[offset])))
     }
 }

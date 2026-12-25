@@ -39,7 +39,13 @@ Calls("nota_audio_set_output_device", "nota_audio_set_input_device",
     "nota_audio_set_buffer_frames", "nota_audio_set_sample_rate", "nota_audio_set_wasapi_exclusive",
     "nota_audio_output_device", "nota_audio_input_device", "nota_audio_sample_rate",
     "nota_audio_buffer_frames", "nota_audio_wasapi_exclusive");
-Require(audio.EffectiveInputUid == "" && audio.EffectiveOutputUid == "");
+var defaultInput = audio.EffectiveInputUid;
+var defaultOutput = audio.EffectiveOutputUid;
+audio.SetInputDevice("");
+audio.SetOutputDevice("");
+Require(audio.EffectiveInputUid == defaultInput && audio.EffectiveOutputUid == defaultOutput);
+audio.SetInputDevice("確認入力");
+audio.SetOutputDevice("確認出力");
 Calls("nota_audio_effective_input_uid", "nota_audio_effective_output_uid");
 Require(audio.NegotiatedSampleRate == 0 && audio.NegotiatedBufferFrames == 0);
 Calls("nota_audio_negotiated_sample_rate", "nota_audio_negotiated_buffer_frames");

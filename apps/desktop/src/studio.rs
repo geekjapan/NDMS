@@ -25,6 +25,8 @@ pub(crate) struct StudioInput {
     pub(crate) commands: Vec<Command>,
     pub(crate) select_track: Option<TrackId>,
     pub(crate) playback: Option<StudioPlayback>,
+    pub(crate) record_slot: Option<(TrackId, usize)>,
+    pub(crate) stop_slot_recording: bool,
     pub(crate) open_session_recording: bool,
     pub(crate) stop_session_recording: bool,
     pub(crate) start_playback: bool,
@@ -61,6 +63,7 @@ pub(crate) struct StudioLaunch {
     pub(crate) beat: f64,
     pub(crate) bpm: f64,
     pub(crate) playing: bool,
+    pub(crate) recording_slot: Option<(TrackId, usize, bool)>,
 }
 
 #[derive(Default)]

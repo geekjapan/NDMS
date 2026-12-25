@@ -149,6 +149,60 @@ fn actual_worker_lanes_reproduce_main_cue_and_seek_pcm_in_the_prepared_graph() {
 }
 
 #[test]
+fn reusable_lanes_follow_the_actual_graph_across_edits_and_unwind() {
+    let mut workers = ndms_engine::RenderWorkers::new(2).unwrap();
+    for project in [routed_project(), reference(), routed_project()] {
+        let mut serial = Renderer::prepare(&project, RATE).unwrap();
+        let mut pooled = Renderer::prepare(&project, RATE).unwrap();
+        for len in [1, 512, 127, 256, 64] {
+            let mut expected = vec![[0.0; 2]; len];
+            let mut expected_cue = expected.clone();
+            let mut actual = expected.clone();
+            let mut cue = actual.clone();
+            serial
+                .process_offline_observed(
+                    &mut expected,
+                    Some(&mut expected_cue),
+                    |_, _, _| {},
+                    |_| {},
+                )
+                .unwrap();
+            workers
+                .process_offline_observed(
+                    &mut pooled,
+                    &mut actual,
+                    Some(&mut cue),
+                    |_, _, _| {},
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(expected, actual);
+            assert_eq!(expected_cue, cue);
+        }
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            workers
+                .process_offline_observed(
+                    &mut pooled,
+                    &mut [[0.0; 2]; 64],
+                    None,
+                    |_, _, _| panic!("meter observer"),
+                    |_| {},
+                )
+                .unwrap()
+        }));
+        assert!(stopped.is_err());
+        serial.seek(0);
+        pooled.seek(0);
+        assert_eq!(
+            serial.render(500, 128).unwrap().frames,
+            pooled.render(500, 128).unwrap().frames
+        );
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(workers.cpu_seconds().all(|v| v.is_finite() && v > 0.0));
+}
+
+#[test]
 fn explicit_stop_and_cancellation_do_not_fall_back_to_serial() {
     let doc = routed_project();
     let mut renderer = ParallelOfflineRenderer::prepare(&doc, RATE, 16).unwrap();

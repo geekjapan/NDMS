@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
+use std::{borrow::Cow, path::Path};
+
+use ndms_transport::{MeterMap, TempoMap};
+use serde_json::{Value, json};
+
+use crate::{ProjectSession, SessionError, Stamp, TrackId};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionTakeKind {
+    Audio,
+    Midi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionTakeFollow {
+    pub scene: usize,
+    pub quantum: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SessionTakePlan {
+    pub stamp: Stamp,
+    pub track: TrackId,
+    pub track_index: usize,
+    pub scene: usize,
+    pub kind: SessionTakeKind,
+    pub rate: u32,
+    pub capture_frame: u64,
+    pub start_frame: u64,
+    pub stop_frame: Option<u64>,
+    pub start_beat: f64,
+    pub follow: Option<SessionTakeFollow>,
+    fixed_length: Option<f64>,
+    own_length: bool,
+    rounding: f64,
+}
+
+pub enum SessionTakeMaterial<'a> {
+    Audio { root: &'a Path, sample: &'a Path },
+    Midi { clip: Value },
+}
+
+impl SessionTakePlan {
+    pub fn new(
+        session: &ProjectSession,
+        track: TrackId,
+        scene: usize,
+        rate: u32,
+        capture_frame: u64,
+    ) -> Result<Self, SessionError> {
+        if rate == 0 {
+            return Err(SessionError::InvalidEdit("invalid recording rate"));
+        }
+        let project = session.document().manifest();
+        let tracks = &project["tracks"];
+        let (track_index, kind) = empty_armed_slot(session, track, scene)?;
+        let tempo = TempoMap::from_manifest(project)
+            .map_err(|_| SessionError::InvalidEdit("invalid recording tempo"))?;
+        let meter = MeterMap::from_manifest(project)
+            .map_err(|_| SessionError::InvalidEdit("invalid recording meter"))?;
+        let beat = tempo.frame_to_beat(capture_frame, rate);
+        let transport = &project["session"];
+        let quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
+        let start_beat = if quant > 0.0 {
+            let nearest = (beat / quant).round() * quant;
+            if tempo.beat_to_frame(nearest, rate) == capture_frame {
+                nearest
+            } else {
+                (beat / quant - 1e-9).ceil() * quant
+            }
+        } else {
+            beat
+        };
+        if !start_beat.is_finite() {
+            return Err(SessionError::InvalidEdit("invalid recording boundary"));
+        }
+        let start_frame = tempo.beat_to_frame(start_beat, rate).max(capture_frame);
+        let bar = f64::from(meter.at_beat(start_beat).marker.numerator);
+        let setting = at_scene(&tracks[track_index]["sessionTakeLengths"], scene);
+        let mode = setting["mode"].as_u64().unwrap_or(0);
+        let fixed_length = match mode {
+            1 => None,
+            2 => Some(
+                setting["bars"].as_f64().unwrap_or(0.0) * bar
+                    + setting["beats"].as_f64().unwrap_or(0.0),
+            ),
+            _ => transport["recordLength"]
+                .as_f64()
+                .filter(|length| *length > 0.0),
+        };
+        let stop_frame = fixed_length.map(|length| tempo.beat_to_frame(start_beat + length, rate));
+        if stop_frame.is_some_and(|stop| stop <= start_frame) {
+            return Err(SessionError::InvalidEdit(
+                "recording length is below one frame",
+            ));
+        }
+        let rule = at_scene(&tracks[track_index]["sessionLandingRules"], scene);
+        let destination = match rule["action"].as_u64() {
+            Some(1) => Some((scene + 1) % scene_count(project)),
+            Some(2) => rule["targetScene"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok()),
+            _ => None,
+        };
+        let follow = destination
+            .filter(|&scene| scene < scene_count(project) && transport["follow"] != false)
+            .map(|scene| SessionTakeFollow {
+                scene,
+                quantum: rule["quantBeats"]
+                    .as_f64()
+                    .filter(|value| (0.0..=32.0).contains(value)),
+            });
+        Ok(Self {
+            stamp: session.stamp(),
+            track,
+            track_index,
+            scene,
+            kind,
+            rate,
+            capture_frame,
+            start_frame,
+            stop_frame,
+            start_beat,
+            fixed_length,
+            own_length: mode == 2,
+            rounding: if quant >= 1.0 { quant } else { bar },
+            follow,
+        })
+    }
+
+    pub fn clip_length(&self, tempo: &TempoMap, stop: u64) -> Option<f64> {
+        if stop <= self.start_frame {
+            return None;
+        }
+        if let Some(length) = self.fixed_length
+            && (!self.own_length || self.stop_frame.is_some_and(|end| stop >= end))
+        {
+            return Some(length);
+        }
+        let elapsed = (tempo.frame_to_beat(stop, self.rate) - self.start_beat).max(0.0);
+        let bars = (elapsed / self.rounding).round().max(1.0) * self.rounding;
+        Some(self.fixed_length.map_or(bars, |limit| limit.min(bars)))
+    }
+}
+
+impl ProjectSession {
+    /// Lands a capture in its original empty, armed slot as one undoable edit.
+    pub fn commit_session_take(
+        &mut self,
+        plan: &SessionTakePlan,
+        length: f64,
+        material: SessionTakeMaterial<'_>,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(plan.stamp)?;
+        let (track, kind) = empty_armed_slot(self, plan.track, plan.scene)?;
+        if track != plan.track_index || kind != plan.kind || !length.is_finite() || length <= 0.0 {
+            return Err(SessionError::InvalidEdit(
+                "recording target or length changed",
+            ));
+        }
+        let preview = self.build_preview(
+            plan.stamp,
+            |candidate| {
+                let mut slot = json!({"scene":plan.scene,"lengthBeats":length,"loop":true});
+                match (kind, material) {
+                    (SessionTakeKind::Audio, SessionTakeMaterial::Audio { root, sample }) => {
+                        let approved = candidate.document.with_sample_file(root, sample)?;
+                        let file = sample.canonicalize()?;
+                        let (_, file) = approved
+                            .sample_files()
+                            .find(|(_, path)| *path == file)
+                            .ok_or(SessionError::InvalidEdit(
+                                "staged recording asset not found",
+                            ))?;
+                        let reference = file
+                            .to_str()
+                            .ok_or(SessionError::InvalidEdit("invalid recording path"))?;
+                        slot["audio"] = json!({
+                            "sample":reference,"startBeat":0.0,"active":true,
+                            "sourceOffsetFrames":0,"gain":1.0,
+                        });
+                        candidate.document = Cow::Owned(approved);
+                    }
+                    (SessionTakeKind::Midi, SessionTakeMaterial::Midi { clip }) => {
+                        for key in ["notes", "controllers", "events"] {
+                            if let Some(rows) = clip.get(key) {
+                                slot[key] = rows.clone();
+                            }
+                        }
+                        if slot["notes"].is_null() {
+                            slot["notes"] = json!([]);
+                        }
+                    }
+                    _ => {
+                        return Err(SessionError::InvalidEdit(
+                            "recording type does not match the slot",
+                        ));
+                    }
+                }
+                let row = &mut candidate.manifest["tracks"][track];
+                if row["sessionSlots"].is_null() {
+                    row["sessionSlots"] = json!([]);
+                }
+                row["sessionSlots"]
+                    .as_array_mut()
+                    .ok_or(SessionError::InvalidEdit("invalid Session slot list"))?
+                    .push(slot);
+                Ok(())
+            },
+            false,
+        )?;
+        self.commit_preview(preview)
+    }
+}
+
+fn scene_count(project: &Value) -> usize {
+    project["sceneCount"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(8)
+}
+
+fn at_scene(rows: &Value, scene: usize) -> &Value {
+    rows.as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["scene"].as_u64() == Some(scene as u64))
+        })
+        .unwrap_or(&Value::Null)
+}
+
+fn empty_armed_slot(
+    session: &ProjectSession,
+    track: TrackId,
+    scene: usize,
+) -> Result<(usize, SessionTakeKind), SessionError> {
+    let project = session.document().manifest();
+    let index = session
+        .track_index(track)
+        .ok_or(SessionError::InvalidEdit("track unavailable"))?;
+    let row = &project["tracks"][index];
+    let kind = match row["type"].as_u64().unwrap_or(0) {
+        0 => SessionTakeKind::Audio,
+        1 => SessionTakeKind::Midi,
+        _ => {
+            return Err(SessionError::InvalidEdit(
+                "track cannot record Session takes",
+            ));
+        }
+    };
+    if row["armed"] != true
+        || scene >= scene_count(project)
+        || !at_scene(&row["sessionSlots"], scene).is_null()
+    {
+        return Err(SessionError::InvalidEdit(
+            "choose an empty slot on an armed track",
+        ));
+    }
+    Ok((index, kind))
+}

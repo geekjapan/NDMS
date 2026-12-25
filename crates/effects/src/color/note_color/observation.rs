@@ -175,13 +175,12 @@ impl Meter {
         self.refresh = !self.refresh;
     }
 
-    pub(super) fn write(&self, output: &mut [f32], latency: usize) {
+    pub(super) fn write(&self, output: &mut [f32], latency: usize, midi_mask: u16) {
         output[0] = self.rate as f32;
         output[1] = latency as f32;
         output[2..BINS + 2].copy_from_slice(&self.result[0]);
         output[BINS + 2..SCOPE - 1].copy_from_slice(&self.result[1]);
-        // A MIDI-key source must be attached for native to return a held mask.
-        output[SCOPE - 1] = 0.0;
+        output[SCOPE - 1] = f32::from(midi_mask);
     }
 }
 

@@ -158,10 +158,16 @@ struct Overlap {
     weight: f32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PreFrame {
+    bands: Bands,
+    mask: u16,
+}
+
 pub(super) struct Pre {
     fft: Fft,
     pitch: Pitch,
-    delay: Vec<Bands>,
+    delay: Vec<PreFrame>,
     overlap: Vec<Overlap>,
     time: Vec<f32>,
     position: usize,
@@ -178,7 +184,7 @@ impl Pre {
         Self {
             fft: Fft::new(size),
             pitch: Pitch::new(size),
-            delay: vec![Bands::default(); size],
+            delay: vec![PreFrame::default(); size],
             overlap: vec![Overlap::default(); 2 * size],
             time: vec![0.0; size],
             position: 0,
@@ -196,8 +202,12 @@ impl Pre {
         self.position >= self.delay.len()
     }
 
+    pub(super) fn delayed_mask(&self) -> u16 {
+        self.delay[self.position & (self.delay.len() - 1)].mask
+    }
+
     pub(super) fn reset(&mut self) {
-        self.delay.fill(Bands::default());
+        self.delay.fill(PreFrame::default());
         self.overlap.fill(Overlap::default());
         self.pitch.reset();
         self.position = 0;
@@ -205,10 +215,14 @@ impl Pre {
         self.blend = 0.0;
     }
 
-    pub(super) fn sample(&mut self, input: Bands, target: f32) -> (Bands, PreDelta) {
+    pub(super) fn sample(&mut self, bands: Bands, mask: u16, target: f32) -> (Bands, PreDelta) {
         let size = self.delay.len();
         let hop = self.fft.hop;
-        let mut delayed = std::mem::replace(&mut self.delay[self.position & (size - 1)], input);
+        let mut delayed = std::mem::replace(
+            &mut self.delay[self.position & (size - 1)],
+            PreFrame { bands, mask },
+        )
+        .bands;
         let out = self.position & (self.overlap.len() - 1);
         let rendered = std::mem::take(&mut self.overlap[out]);
         let snap = self.position == 0;
@@ -255,7 +269,7 @@ impl Pre {
         let size = self.delay.len();
         self.pitch.analyze(
             &mut self.fft,
-            |i| self.delay[(self.position + i) & (size - 1)].mid,
+            |i| self.delay[(self.position + i) & (size - 1)].bands.mid,
             ratio,
             false,
             true,

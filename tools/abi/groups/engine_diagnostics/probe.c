@@ -61,6 +61,11 @@ int main(int argc, char **argv) {
     assert(nota_engine_audio_thread_cpu_seconds(engine, &cpu, 0) == 0 && cpu == 123.0);
     assert(nota_engine_audio_thread_cpu_seconds(engine, &cpu, 1) == 1 && isnan(cpu));
     puts("call nota_engine_audio_thread_cpu_seconds");
+    assert(nota_engine_set_render_threads(engine, 2) == NOTA_OK);
+    assert(nota_engine_render_threads(engine) == 2);
+    double workers[] = {-2.0, -2.0, -2.0, -2.0};
+    assert(nota_engine_audio_thread_cpu_seconds(engine, workers, 2) == 0);
+    assert(workers[0] == -2 && workers[1] == -2 && workers[2] == -2);
     assert(nota_engine_set_offline_render(engine, 1, 48000) == NOTA_OK);
     int mono = nota_engine_add_audio_track(engine);
     int anti = nota_engine_add_audio_track(engine);
@@ -79,6 +84,9 @@ int main(int argc, char **argv) {
     float output[256];
     for (int block = 0; block < 420; ++block)
         assert(nota_engine_render_offline(engine, output, 128) == NOTA_OK);
+    assert(nota_engine_audio_thread_cpu_seconds(engine, workers, 3) == 3);
+    assert(isnan(workers[0]) && workers[1] >= 0 && workers[2] >= 0 && workers[3] == -2);
+    assert(nota_engine_render_threads_cpu_seconds(engine) > 0);
     assert(nota_engine_stereo_measures(engine, rows, 5) == 4);
     assert(rows[0].track_id == mono && rows[1].track_id == anti && rows[2].track_id == ret);
     assert(rows[3].track_id == nota_engine_master_track_id(engine) && rows[4].track_id == -10);

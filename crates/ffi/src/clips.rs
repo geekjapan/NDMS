@@ -173,9 +173,16 @@ impl ClipAddress {
     }
 }
 
-pub(crate) fn arrangement_info(engine: &Engine, track: i32, clip: usize) -> Option<NotaClipInfo> {
-    let address = ClipAddress::arrangement(engine, track, i32::try_from(clip).ok()?).ok()?;
+pub(crate) fn snapshot_info(engine: &Engine, track: i32, clip: i32) -> Option<NotaClipInfo> {
+    let address = ClipAddress::resolve(engine, track, clip).ok()?;
     let clip = address.get(engine);
+    if address.slot {
+        if address.kind != AUDIO {
+            return None;
+        }
+        let path = std::path::Path::new(clip["sample"].as_str()?);
+        engine.sample_by_path(path)?;
+    }
     let start_beat = field(clip, "startBeat", 0.);
     let length_beats =
         arrangement::clip_end(engine, address.kind, clip).map_or(0., |end| end - start_beat);

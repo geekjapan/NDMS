@@ -2,9 +2,15 @@
 
 use std::io;
 
+#[cfg(not(windows))]
 fn main() -> io::Result<()> {
     enter_sandbox()?;
     ndms_scripts::worker::serve(io::stdin().lock(), io::stdout().lock())
+}
+
+#[cfg(windows)]
+fn main() -> io::Result<()> {
+    enter_sandbox()
 }
 
 #[cfg(target_os = "macos")]

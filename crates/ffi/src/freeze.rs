@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::{NotaEngine, NotaResult, access, state::Engine};
 
-use self::blob::{Frozen, MAX_FRAMES, Mapping, capture_profile};
+use self::blob::{Frozen, MAX_FRAMES, Mapping, Routing, capture_profile};
 pub use paste::nota_track_paste_audio_frames;
 
 #[derive(Default)]
@@ -55,6 +55,7 @@ struct Capture {
     rate: u32,
     samples_per_beat: f64,
     mapping: Option<Mapping>,
+    routing: Routing,
 }
 
 impl FreezeState {
@@ -124,7 +125,7 @@ impl FreezeState {
             let count = frames.len().min(capture.pcm.len() - capture.cursor);
             if count > 0 {
                 let (capture_output, remaining) = frames.split_at_mut(count);
-                renderer.process_offline_track_tap(
+                renderer.process_offline_freeze_tap(
                     capture_output,
                     track_index,
                     &mut capture.pcm[capture.cursor..capture.cursor + count],
@@ -156,7 +157,7 @@ impl FreezeState {
                 Some(
                     frozen
                         .for_playback(&tempo, rate)
-                        .map(|audio| (index, audio, 0)),
+                        .map(|audio| (index, audio, frozen.routing_latency(rate))),
                 )
             })
             .collect()
@@ -190,6 +191,9 @@ fn capture(engine: &mut Engine, track: i32, start: f64, end: f64, tail: bool) ->
         return None;
     }
     let mapping = capture_profile(doc.manifest(), rate, start)?;
+    let renderer = engine.session_renderer().ok()?;
+    let latency = renderer.track_tap_latency(index)?;
+    renderer.prepare_track_capture(index).ok()?;
     let frames = frames as usize;
     let mut pcm = Vec::new();
     pcm.try_reserve_exact(frames).ok()?;
@@ -201,6 +205,7 @@ fn capture(engine: &mut Engine, track: i32, start: f64, end: f64, tail: bool) ->
         rate,
         samples_per_beat: f64::from(rate) * 60.0 / beats,
         mapping,
+        routing: Routing::new(latency, rate),
     });
     Some(frames as i64)
 }
@@ -247,7 +252,7 @@ pub extern "C" fn nota_track_freeze_end(engine: *mut NotaEngine, track: i32) {
             }),
             samples_per_beat: capture.samples_per_beat,
             mapping: capture.mapping.map(Arc::new),
-            routing: None,
+            routing: Some(capture.routing),
         };
         engine.freeze.frozen.insert(track, frozen);
         engine.invalidate_renderer();

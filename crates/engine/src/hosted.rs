@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use crate::{RenderError, Renderer, StreamingPolicy, custom::CustomPrograms};
 
+#[cfg(unix)]
 pub(crate) mod diagnostics;
 
 const MAX_HOSTED_LATENCY: usize = 1_048_576;
@@ -560,6 +561,7 @@ impl OfflineHost {
 enum Host {
     Realtime(Box<RealtimeHost>),
     Offline(Box<OfflineHost>),
+    #[cfg(unix)]
     Trace(diagnostics::TraceSink),
 }
 
@@ -568,6 +570,7 @@ impl Host {
         match self {
             Self::Realtime(host) => host.endpoint.info(),
             Self::Offline(host) => Some(host.host.info()),
+            #[cfg(unix)]
             Self::Trace(_) => None,
         }
     }
@@ -595,8 +598,11 @@ impl HostedProcessor {
         tempo: Arc<TempoMap>,
         automation: automation::AutomationLanes,
     ) -> Result<Self, HostedInsertError> {
-        let instrument =
-            host.info().is_some_and(|info| info.instrument) || matches!(&host, Host::Trace(_));
+        let instrument = match &host {
+            #[cfg(unix)]
+            Host::Trace(_) => true,
+            _ => host.info().is_some_and(|info| info.instrument),
+        };
         Ok(Self {
             host,
             input: [[0.0; 2]; BLOCK_FRAMES],
@@ -641,6 +647,7 @@ impl HostedProcessor {
                     host.fail(error);
                 }
             }
+            #[cfg(unix)]
             Host::Trace(_) => {}
         }
     }
@@ -651,6 +658,7 @@ impl HostedProcessor {
                 self.wet = match &mut self.host {
                     Host::Realtime(host) => host.endpoint.take_previous_wet(),
                     Host::Offline(host) => host.output.take(),
+                    #[cfg(unix)]
                     Host::Trace(_) => None,
                 };
             }
@@ -746,7 +754,9 @@ impl HostedProcessor {
                 }
             }
             Host::Offline(_) => {}
+            #[cfg(unix)]
             Host::Trace(sink) if !self.invalid_tile => sink.submit(midi),
+            #[cfg(unix)]
             Host::Trace(_) => self.dropped_events = true,
         }
         if let Some(midi) = &mut self.midi {
@@ -770,14 +780,14 @@ impl HostedProcessor {
                 late_blocks: host.endpoint.late_blocks(),
                 minimum_pipeline_frames: u64::from(host.endpoint.pipeline_latency_frames()),
             },
-            Host::Offline(_) | Host::Trace(_) => HostedTelemetry::default(),
+            _ => HostedTelemetry::default(),
         }
     }
 
     pub(crate) fn take_error(&mut self) -> Option<PluginError> {
         match &mut self.host {
             Host::Offline(host) => host.error.take(),
-            Host::Realtime(_) | Host::Trace(_) => None,
+            _ => None,
         }
     }
 }

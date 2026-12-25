@@ -284,6 +284,56 @@ impl Device {
     }
 }
 
+struct HeldAtBoundary {
+    notes: Vec<Note>,
+    overflow: bool,
+}
+
+impl HeldAtBoundary {
+    fn new() -> Self {
+        Self {
+            notes: Vec::with_capacity(128),
+            overflow: false,
+        }
+    }
+
+    fn update(&mut self, incoming: impl Iterator<Item = Note>) {
+        for note in incoming {
+            let previous = self
+                .notes
+                .iter()
+                .position(|held| held.id == note.id && held.key(note));
+            if note.on && note.velocity > 0.0 {
+                if let Some(index) = previous {
+                    self.notes[index] = note;
+                } else if self.notes.len() < self.notes.capacity() {
+                    self.notes.push(note);
+                } else {
+                    self.overflow = true;
+                }
+            } else if let Some(index) = previous {
+                self.notes.swap_remove(index);
+            }
+        }
+    }
+
+    fn single_notes_by_pitch(&self) -> Option<[Option<MidiEvent>; 128]> {
+        if self.overflow {
+            return None;
+        }
+        let mut pitches = [None; 128];
+        for &note in &self.notes {
+            if pitches[usize::from(note.pitch)]
+                .replace(note.event(0))
+                .is_some()
+            {
+                return None;
+            }
+        }
+        Some(pitches)
+    }
+}
+
 /// A prepared MIDI effects chain for one track. Input uses block-relative offsets
 /// and is ordered by frame, with all-notes-off events first at a shared frame.
 pub struct MidiChain {
@@ -295,6 +345,7 @@ pub struct MidiChain {
     tempo: TempoMap,
     sample_rate: u32,
     overflowed: bool,
+    held: Option<Vec<HeldAtBoundary>>,
 }
 
 impl MidiChain {
@@ -366,6 +417,7 @@ impl MidiChain {
             tempo: tempo.clone(),
             sample_rate,
             overflowed: false,
+            held: None,
         })
     }
 
@@ -424,6 +476,51 @@ impl MidiChain {
             frames = frames.saturating_add(extra.ceil() as u64);
         }
         Some(frames)
+    }
+
+    /// Capture note ownership across each processor boundary for offline graph edits.
+    pub fn capture_held_boundaries(&mut self) {
+        if self.held.is_none() {
+            self.held = Some(
+                (0..=self.devices.len())
+                    .map(|_| HeldAtBoundary::new())
+                    .collect(),
+            );
+        }
+    }
+
+    /// Notes crossing a boundary, when the destination can represent them by pitch.
+    pub fn held_by_pitch_at(&self, boundary: usize) -> Option<[Option<MidiEvent>; 128]> {
+        self.held.as_ref()?.get(boundary)?.single_notes_by_pitch()
+    }
+
+    /// Move a processor's runtime state into a prepared slot for the same authored device.
+    pub fn continue_processor(&mut self, slot: usize, previous: &mut Self, old_slot: usize) {
+        let (Some(next), Some(old)) = (
+            self.devices.get_mut(slot),
+            previous.devices.get_mut(old_slot),
+        ) else {
+            return;
+        };
+        if self.sample_rate != previous.sample_rate
+            || next.settings.kind != old.settings.kind
+            || next.settings.bypassed != old.settings.bypassed
+        {
+            return;
+        }
+        self.clock = previous.clock;
+        std::mem::swap(&mut next.effect, &mut old.effect);
+        if let (Some(next), Some(old)) = (&mut self.held, &previous.held) {
+            // Adjacent moves may share an input/output boundary. Copy within fixed capacity.
+            for (target, source) in [(slot + 1, old_slot + 1), (0, old_slot)]
+                .into_iter()
+                .take(if slot == 0 { 2 } else { 1 })
+            {
+                next[target].notes.clear();
+                next[target].notes.extend_from_slice(&old[source].notes);
+                next[target].overflow = old[source].overflow;
+            }
+        }
     }
 
     pub fn kind(&self, index: usize) -> Option<MidiEffectKind> {
@@ -497,6 +594,12 @@ impl MidiChain {
     }
 
     pub fn reset(&mut self) {
+        if let Some(held) = &mut self.held {
+            for boundary in held {
+                boundary.notes.clear();
+                boundary.overflow = false;
+            }
+        }
         for device in &mut self.devices {
             device.effect.reset();
             device.publish();
@@ -672,6 +775,9 @@ impl MidiChain {
         let notes = input
             .clone()
             .filter_map(|e| Note::input(e, note_duration, origin));
+        if let Some(held) = &mut self.held {
+            held[0].update(notes.clone());
+        }
         let (first, rest) = self.devices.split_first_mut().unwrap();
         self.a.clear();
         first.process(
@@ -683,6 +789,9 @@ impl MidiChain {
                 overflowed: &mut self.overflowed,
             },
         );
+        if let Some(held) = &mut self.held {
+            held[1].update(self.a.iter().copied());
+        }
         if !self.a.is_empty() {
             pulse(0);
         }
@@ -697,6 +806,9 @@ impl MidiChain {
                     overflowed: &mut self.overflowed,
                 },
             );
+            if let Some(held) = &mut self.held {
+                held[index + 2].update(self.b.iter().copied());
+            }
             if !self.b.is_empty() {
                 pulse(index + 1);
             }

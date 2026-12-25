@@ -118,6 +118,8 @@ impl Permission {
         if !host.info().instrument {
             return Err(NotaResult::InvalidArg);
         }
+        #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+        super::catalog::remember_verified_instrument(&host.info().descriptor)?;
         self.approved = Some(approved);
         Ok(())
     }
@@ -155,7 +157,6 @@ unsafe fn text<'a>(input: *const c_char) -> Result<&'a str, NotaResult> {
 ///
 /// # Safety
 /// The paths and ID are NUL-terminated UTF-8. The output points to a writable receipt.
-#[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ndms_pluginhost_stage_rack_instrument(
     engine: *mut NotaEngine,
@@ -183,7 +184,6 @@ pub unsafe extern "C" fn ndms_pluginhost_stage_rack_instrument(
 ///
 /// # Safety
 /// The ID is NUL-terminated UTF-8. The receipt points to a readable selection.
-#[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ndms_pluginhost_approve_rack_instrument(
     engine: *mut NotaEngine,
@@ -207,7 +207,6 @@ pub unsafe extern "C" fn ndms_pluginhost_approve_rack_instrument(
     })
 }
 
-#[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn ndms_pluginhost_cancel_rack_instrument_selection(
     engine: *mut NotaEngine,
@@ -218,7 +217,6 @@ pub extern "C" fn ndms_pluginhost_cancel_rack_instrument_selection(
     })
 }
 
-#[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn ndms_pluginhost_revoke_rack_instrument(engine: *mut NotaEngine) -> NotaResult {
     change(engine, |engine| {

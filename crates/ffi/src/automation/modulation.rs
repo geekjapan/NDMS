@@ -212,11 +212,10 @@ fn add(
             }
         }
     }
-    let id = engine.allocate_modulator_id(track)?;
-    row["id"] = json!(id);
-    engine.edit_manifest(|manifest| {
+    engine.edit_new_modulator(track, |manifest, id| {
+        row["id"] = json!(id);
         list_mut(&mut owner.edit(manifest)["modulators"])?.push(row);
-        Ok(id)
+        Ok(())
     })
 }
 

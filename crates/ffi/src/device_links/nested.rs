@@ -126,7 +126,7 @@ fn wants_midi(engine: &Engine, track: i32, host: i32, chain: i32, slot: i32, kin
     false
 }
 
-fn part_exists(engine: &Engine, track: i32, part: i32) -> bool {
+pub(crate) fn part_exists(engine: &Engine, track: i32, part: i32) -> bool {
     if part == -1 {
         return engine.track_index(track).is_some();
     }

@@ -23,7 +23,7 @@ fn key(handle: *mut NotaEngine, track: i32, index: i32, source: i32, part: i32) 
         let source_index = if source < 0 {
             -1
         } else {
-            if index == -1 || part != -1 || source == track {
+            if index == -1 || part != -1 {
                 return -1;
             }
             let Some(source) = engine.track_index(source) else {

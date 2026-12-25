@@ -318,7 +318,17 @@ mod tests {
     #[test]
     fn staging_a_file_never_starts_scanning_and_stale_selection_is_discarded() {
         let scratch = tempfile::tempdir().unwrap();
-        let file = scratch.path().join("snapshot-test.dylib");
+        let extension = if cfg!(windows) {
+            "dll"
+        } else if cfg!(target_os = "linux") {
+            "so"
+        } else {
+            "dylib"
+        };
+        let file = scratch
+            .path()
+            .join("snapshot-test")
+            .with_extension(extension);
         std::fs::write(&file, b"non-executable stage test input").unwrap();
 
         let mut session = ProjectSession::new(ProjectDocument::new());

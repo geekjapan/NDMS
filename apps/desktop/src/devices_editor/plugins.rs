@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{self, Context, Ui};
+#[cfg(target_os = "macos")]
+use ndms_plugins::PluginDescriptor;
 use ndms_plugins::{
-    ApprovedBinary, ParameterInfo, PluginDescriptor, PluginError, PluginHost, PluginId,
-    StagedBinary,
+    ApprovedBinary, ParameterInfo, PluginError, PluginHost, PluginId, StagedBinary,
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
 
 use super::{BinarySelection, Card, HostedApproval, read_hosted_state};
-use crate::{mixer, theme};
+use crate::{mixer, playback::installed_worker as worker, theme};
 
 mod binaries;
 
@@ -26,8 +26,11 @@ const POLL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(super) struct PluginInspector {
+    #[cfg(target_os = "macos")]
     scan: Option<Receiver<Result<Vec<PluginDescriptor>, String>>>,
+    #[cfg(target_os = "macos")]
     scan_requested: bool,
+    #[cfg(target_os = "macos")]
     catalog: Option<Result<Vec<PluginDescriptor>, String>>,
     editor: Option<ActiveEditor>,
     pending_open: Option<Target>,
@@ -43,6 +46,7 @@ struct ActiveEditor {
     events: Receiver<HostEvent>,
     phase: Phase,
     parameters: Vec<(ParameterInfo, f32)>,
+    #[cfg(target_os = "macos")]
     claims: Vec<i32>,
     claim_version: u64,
     keys: Vec<ndms_plugins::EditorKeyEvent>,
@@ -76,9 +80,13 @@ enum NativeWindow {
 }
 
 enum HostCommand {
+    #[cfg(target_os = "macos")]
     Claims(u64, Vec<i32>),
     Reopen,
-    SetParameter { id: u32, value: f32 },
+    SetParameter {
+        id: u32,
+        value: f32,
+    },
     Save,
     Close,
 }
@@ -106,6 +114,7 @@ enum HostEvent {
 }
 
 impl super::DeviceEditor {
+    #[cfg(target_os = "macos")]
     pub(crate) fn editor_input(
         &mut self,
         ctx: &Context,
@@ -141,12 +150,14 @@ impl super::DeviceEditor {
 
 impl PluginInspector {
     pub(super) fn take_approval(&mut self) -> Option<HostedApproval> {
-        let approval = self.approval.take()?;
+        self.approval.take()
+    }
+
+    pub(super) fn confirm_processing(&mut self, approval: &HostedApproval) {
         self.allowed.insert(
             (approval.stamp.generation, approval.device),
             approval.binary.clone(),
         );
-        Some(approval)
     }
 
     pub(super) fn processing_allowed(&self, session: &ProjectSession, card: Card<'_>) -> bool {
@@ -191,6 +202,7 @@ impl PluginInspector {
             self.approval = None;
         }
 
+        #[cfg(target_os = "macos")]
         if std::mem::take(&mut self.scan_requested) {
             self.catalog = None;
             match scan_plugins() {
@@ -213,6 +225,7 @@ impl PluginInspector {
             }
         }
 
+        #[cfg(target_os = "macos")]
         if let Some(receiver) = &self.scan {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -344,6 +357,7 @@ impl PluginInspector {
         commands: &mut Vec<Command>,
     ) {
         self.binaries.catalog(ui, session, track, index, commands);
+        #[cfg(target_os = "macos")]
         ui.collapsing("Audio Units", |ui| {
             if ui
                 .add_enabled(
@@ -461,10 +475,11 @@ impl PluginInspector {
                     }));
                 }
                 Phase::EditorOpen | Phase::EditorClosed | Phase::Parameters(_) => {
-                    let can_open_window = matches!(
-                        editor.phase,
-                        Phase::EditorClosed | Phase::Parameters(NativeWindow::Closed)
-                    );
+                    let can_open_window = cfg!(target_os = "macos")
+                        && matches!(
+                            editor.phase,
+                            Phase::EditorClosed | Phase::Parameters(NativeWindow::Closed)
+                        );
                     if can_open_window
                         && ui.button("Open native window").clicked()
                         && editor.request.try_send(HostCommand::Reopen).is_ok()
@@ -535,7 +550,10 @@ pub(super) fn supported(card: Card<'_>) -> bool {
 }
 
 pub(super) fn plugin_id(card: Card<'_>) -> Option<PluginId> {
-    let plugin = card.value["pluginId"].as_str()?.parse().ok()?;
+    let plugin: PluginId = card.value["pluginId"].as_str()?.parse().ok()?;
+    if !cfg!(target_os = "macos") && plugin.binary_format().is_none() {
+        return None;
+    }
     match card.stage {
         DeviceKind::Audio if card.value["builtinKind"].as_i64() == Some(-1) => Some(plugin),
         DeviceKind::Instrument
@@ -592,23 +610,7 @@ fn state_reference(value: &serde_json::Value) -> Result<Option<String>, String> 
     }
 }
 
-fn worker(name: &str) -> Result<PathBuf, String> {
-    let executable = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .map_err(|error| error.to_string())?;
-    let path = executable
-        .parent()
-        .ok_or("NDMS installation directory is unavailable.")?
-        .join(name);
-    let metadata = path
-        .symlink_metadata()
-        .map_err(|error| format!("Missing installed worker {name}: {error}"))?;
-    if !metadata.is_file() || metadata.is_symlink() {
-        return Err(format!("Invalid installed worker: {name}."));
-    }
-    Ok(path)
-}
-
+#[cfg(target_os = "macos")]
 fn scan_plugins() -> Result<Receiver<Result<Vec<PluginDescriptor>, String>>, String> {
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -651,6 +653,7 @@ fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, S
         events,
         phase: Phase::Opening,
         parameters: Vec::new(),
+        #[cfg(target_os = "macos")]
         claims: Vec::new(),
         claim_version: 0,
         keys: Vec::new(),
@@ -712,8 +715,10 @@ fn run_editor(
     if event.send(initial_event).is_err() {
         return host.close().map_err(|error| error.to_string());
     }
-    let mut claimed = Vec::new();
-    let mut version = 0;
+    #[cfg(target_os = "macos")]
+    let (mut claimed, mut version) = (Vec::new(), 0);
+    #[cfg(not(target_os = "macos"))]
+    let (claimed, version) = (Vec::new(), 0);
     loop {
         let delay = if open && !claimed.is_empty() {
             Duration::from_millis(12)
@@ -721,6 +726,7 @@ fn run_editor(
             POLL
         };
         match commands.recv_timeout(delay) {
+            #[cfg(target_os = "macos")]
             Ok(HostCommand::Claims(next, tokens)) => {
                 version = next;
                 claimed = tokens;

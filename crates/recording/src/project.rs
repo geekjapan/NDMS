@@ -7,7 +7,9 @@ use std::path::Path;
 
 use ndms_midi::{ExpressionDimension, MidiEventKind};
 use ndms_project::ProjectDocument;
-use ndms_session::{ProjectSession, Stamp};
+use ndms_session::{
+    ProjectSession, SessionTakeFollow, SessionTakeKind, SessionTakeMaterial, SessionTakePlan, Stamp,
+};
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
@@ -15,6 +17,85 @@ use crate::spool::{Event, Recording, Take};
 use crate::{MidiMode, RecordingError, SessionSpan};
 
 impl Recording {
+    /// Lands a single take in its original Session slot without saving another bundle.
+    pub fn commit_session_slot(
+        &self,
+        session: &mut ProjectSession,
+        plan: &SessionTakePlan,
+    ) -> Result<(Stamp, Option<SessionTakeFollow>), RecordingError> {
+        let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
+        if self.config.generation != plan.stamp.generation
+            || self.config.sample_rate != plan.rate
+            || selected.start_frame != plan.start_frame
+            || self.config.session_slots
+        {
+            return Err(RecordingError::Data("Session take timing"));
+        }
+        let timeline = Timeline {
+            map: TempoMap::from_manifest(session.document().manifest())?,
+            rate: plan.rate,
+        };
+        let stop = selected.start_frame.saturating_add(selected.frame_count);
+        let length = plan
+            .clip_length(&timeline.map, stop)
+            .ok_or(RecordingError::Empty)?;
+        let (material, audible) = match plan.kind {
+            SessionTakeKind::Audio => {
+                let [audio] = selected.audio.as_slice() else {
+                    return Err(RecordingError::Data("Session audio route"));
+                };
+                if audio.track != plan.track_index || selected.frame_count == audio.missing_frames {
+                    return Err(RecordingError::Empty);
+                }
+                (
+                    SessionTakeMaterial::Audio {
+                        root: &self.assets,
+                        sample: &audio.path,
+                    },
+                    true,
+                )
+            }
+            SessionTakeKind::Midi => {
+                let [route] = self.config.midi.as_slice() else {
+                    return Err(RecordingError::Data("Session MIDI route"));
+                };
+                if route.track != plan.track_index || !selected.audio.is_empty() {
+                    return Err(RecordingError::Data("Session MIDI target"));
+                }
+                let frame_count = selected.frame_count.min(
+                    timeline
+                        .map
+                        .beat_to_frame(plan.start_beat + length, plan.rate)
+                        .saturating_sub(plan.start_frame),
+                );
+                let span = Take {
+                    start_frame: selected.start_frame,
+                    frame_count,
+                    capture_start: selected.capture_start,
+                    audio: Vec::new(),
+                };
+                let first = span.capture_start;
+                let events = self
+                    .event_range(first, first + frame_count)
+                    .iter()
+                    .filter_map(|event| match *event {
+                        Event::Midi { frame, event } if event.track == plan.track_index => {
+                            Some((frame - first, event.channel, event.kind))
+                        }
+                        _ => None,
+                    });
+                let mut clip = json!({"notes":[]});
+                let placement =
+                    fold_midi(&mut MidiFold::default(), events, &span, &timeline, false);
+                let audible = !placement.notes.is_empty();
+                placement.add_to_clip(&mut clip, 0.0, &timeline)?;
+                (SessionTakeMaterial::Midi { clip }, audible)
+            }
+        };
+        let stamp = session.commit_session_take(plan, length, material)?;
+        Ok((stamp, if audible { plan.follow } else { None }))
+    }
+
     /// Saves a new bundle using the session revision supplied by the caller.
     /// The session and its existing bundle remain available independently.
     pub fn commit(

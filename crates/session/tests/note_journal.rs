@@ -261,3 +261,27 @@ fn recording_rebases_prior_note_moves_and_keeps_stable_ids() {
     assert_eq!(session.note_id(clip, 1), Some(added_note));
     assert!(!session.is_dirty());
 }
+
+#[test]
+fn a_mixed_edit_consolidates_exact_short_and_long_saved_number_tokens() {
+    for token in ["0.2500", "2.5e-1", "0.25000000000000000000000000000001025"] {
+        let (base, _) = fixture();
+        let mut manifest = base.document().manifest().clone();
+        manifest["tracks"][0]["midiClips"][0]["notes"][0]["start"] =
+            serde_json::from_str(token).unwrap();
+        let mut session = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+        let original = session.document().manifest().clone();
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        let note = session.note_id(clip, 0).unwrap();
+        move_note(&mut session, note, 1.);
+        session
+            .apply(session.stamp(), &[Command::SetTempo { bpm: 135. }])
+            .unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert!(session.is_dirty());
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.is_dirty());
+    }
+}

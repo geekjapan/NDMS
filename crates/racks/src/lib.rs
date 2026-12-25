@@ -12,7 +12,7 @@ mod midi;
 mod observation;
 mod state;
 
-pub use audio::AudioRack;
+pub use audio::{AudioRack, continue_builtin_effect};
 pub use hosted::{
     HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument, HostedInstrumentAddress,
     HostedInstruments, RackHosts,
@@ -21,7 +21,10 @@ pub use instrument::InstrumentRack;
 pub use midi::MidiRack;
 pub use observation::RackReadback;
 
-pub use state::{Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState};
+pub use state::{
+    Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState,
+    sampler_parameter_start,
+};
 
 const MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
 

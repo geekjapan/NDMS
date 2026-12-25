@@ -23,7 +23,56 @@ pub(crate) struct Graph {
     pub main_input: usize,
     pub cue: usize,
     tracks: Vec<usize>,
-    feedback_keys: Vec<(usize, usize)>,
+    feedback_keys: Vec<FeedbackKey>,
+    capture: Option<CaptureRoutes>,
+}
+
+pub(crate) const FEEDBACK_FRAMES: usize = 16_384;
+
+#[derive(Debug)]
+struct FeedbackKey {
+    consumer: usize,
+    source: usize,
+    child: Option<usize>,
+}
+
+#[derive(Debug)]
+struct PreviousTap {
+    frames: Vec<Frame>,
+    last_len: usize,
+}
+
+impl PreviousTap {
+    fn new() -> Result<Self, MixerError> {
+        Ok(Self {
+            frames: zeroed(FEEDBACK_FRAMES)?,
+            last_len: 0,
+        })
+    }
+
+    fn publish(&mut self, offset: usize, source: &[Frame], finish: bool) {
+        let end = offset + source.len();
+        self.frames[offset..end].copy_from_slice(source);
+        if finish {
+            if end < self.last_len {
+                self.frames[end..self.last_len].fill([0.0; 2]);
+            }
+            self.last_len = end;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.frames.fill([0.0; 2]);
+        self.last_len = 0;
+    }
+}
+
+#[derive(Debug)]
+struct CaptureRoutes {
+    track: usize,
+    active: bool,
+    inputs: Vec<(usize, usize, Delay)>,
+    sources: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -32,8 +81,39 @@ pub(crate) struct Stage {
     pub inputs: Vec<Input>,
     pub buffer: Vec<Frame>,
     pub key: Option<Key>,
+    pub rack_keys: Vec<(crate::RackKeyPath, Key)>,
     pub own_delay: Delay,
     pub arrival: usize,
+    capture_source: Option<usize>,
+}
+
+impl Stage {
+    fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.key
+            .iter()
+            .chain(self.rack_keys.iter().map(|(_, key)| key))
+    }
+
+    fn keys_mut(&mut self) -> impl Iterator<Item = (Option<usize>, &mut Key)> {
+        self.key.iter_mut().map(|key| (None, key)).chain(
+            self.rack_keys
+                .iter_mut()
+                .enumerate()
+                .map(|(index, (_, key))| (Some(index), key)),
+        )
+    }
+
+    fn previous_tap<'a>(
+        key: &'a mut Option<Key>,
+        rack_keys: &'a mut [(crate::RackKeyPath, Key)],
+        child: Option<usize>,
+    ) -> &'a mut PreviousTap {
+        let key = match child {
+            Some(child) => &mut rack_keys[child].1,
+            None => key.as_mut().expect("prepared feedback key"),
+        };
+        key.previous.as_mut().expect("prepared feedback tap")
+    }
 }
 
 #[derive(Debug)]
@@ -170,6 +250,7 @@ pub(crate) struct Input {
     pub delay: Delay,
     gain: f32,
     enabled: bool,
+    capture_allowed: bool,
 }
 
 impl Input {
@@ -179,6 +260,7 @@ impl Input {
             delay: Delay::default(),
             gain: 1.0,
             enabled: true,
+            capture_allowed: false,
         }
     }
 
@@ -215,7 +297,7 @@ pub(crate) struct Key {
     spec: KeySpec,
     enabled: bool,
     buffer: Vec<Frame>,
-    previous: Option<Vec<Frame>>,
+    previous: Option<PreviousTap>,
 }
 
 impl Key {
@@ -223,6 +305,7 @@ impl Key {
         &'a mut self,
         ready: &'a [Stage],
         frames: usize,
+        history_offset: usize,
     ) -> InstrumentKey<'a> {
         if let Some(part) = self.spec.part {
             return InstrumentKey::Part {
@@ -231,12 +314,8 @@ impl Key {
                 audible: self.enabled,
             };
         }
-        let source = self
-            .previous
-            .as_deref()
-            .unwrap_or_else(|| &ready[self.from].buffer);
-        let output = &mut self.buffer[..frames];
-        Self::feed(output, &source[..frames], &mut self.delay, self.enabled);
+        self.feed_frames(ready, frames, history_offset);
+        let output = &self.buffer[..frames];
         InstrumentKey::Track(output)
     }
 
@@ -249,15 +328,46 @@ impl Key {
     pub fn reset(&mut self) {
         self.delay.reset();
         if let Some(previous) = &mut self.previous {
-            previous.fill([0.0; 2]);
+            previous.reset();
         }
     }
 
-    pub fn render(&mut self, source: &[Frame]) -> Sidechain<'_> {
-        let frames = &mut self.buffer[..source.len()];
-        Self::feed(frames, source, &mut self.delay, self.enabled);
+    fn feed_frames(&mut self, ready: &[Stage], frames: usize, history_offset: usize) {
+        let source = match &self.previous {
+            Some(tap) => &tap.frames[history_offset..history_offset + frames],
+            None => &ready[self.from].buffer[..frames],
+        };
+        Self::feed(
+            &mut self.buffer[..frames],
+            source,
+            &mut self.delay,
+            self.enabled,
+        );
+    }
+
+    pub fn render(
+        &mut self,
+        ready: &[Stage],
+        frames: usize,
+        history_offset: usize,
+    ) -> Sidechain<'_> {
+        self.feed_frames(ready, frames, history_offset);
+        self.sidechain(frames)
+    }
+
+    pub fn part(&self) -> Option<crate::RackKeyPart> {
+        Some(crate::RackKeyPart {
+            track: self.spec.source,
+            part: self.spec.part?,
+            audible: self.enabled,
+            pre: self.spec.pre,
+        })
+    }
+
+    pub fn sidechain(&self, frames: usize) -> Sidechain<'_> {
         Sidechain {
-            frames,
+            frames: &self.buffer[..frames],
+            part: self.part(),
             connected: true,
             gain_db: self.spec.gain_db,
             mix: self.spec.mix,
@@ -415,9 +525,8 @@ impl Connections {
                 .any(|&ancestor| muted(&strips[ancestor]))
     }
 
-    fn routes(&self, strips: &[Strip], source: usize, target: usize) -> bool {
+    fn routes_without_solo(&self, strips: &[Strip], source: usize, target: usize) -> bool {
         !muted(&strips[source])
-            && self.solo[source]
             && self.ancestors[source].iter().all(|&group| {
                 !muted(&strips[group])
                     || (strips[group].cue
@@ -461,15 +570,23 @@ impl Graph {
             })
             .collect();
         for (index, strip) in strips.iter_mut().enumerate() {
-            let dry_source = (matches!(strip.kind, Kind::Audio | Kind::Instrument)
-                && (connections.own_solo[index] || strip.cue || !connections.solo[index]))
-                .then_some(index);
+            let source = matches!(strip.kind, Kind::Audio | Kind::Instrument).then_some(index);
+            let dry_source = source
+                .filter(|_| connections.own_solo[index] || strip.cue || !connections.solo[index]);
             let dry = builder.stage(
                 Operation::Source(dry_source, strip.id),
-                dry_source.map_or(0, &mut source_latency),
+                source.map_or(0, &mut source_latency),
             );
+            builder.stages[dry].capture_source = source.filter(|_| dry_source.is_none());
             if let Some(key) = strip.instrument_key.filter(|_| dry_source.is_some()) {
-                keys.push((dry, key));
+                keys.push((index, dry, None, key));
+            }
+            if dry_source.is_some() {
+                keys.extend(
+                    mem::take(&mut strip.instrument_rack_keys)
+                        .into_iter()
+                        .map(|(path, key)| (index, dry, Some(path), key)),
+                );
             }
             let mut wet = dry;
             for insert in mem::take(&mut strip.effects) {
@@ -487,8 +604,13 @@ impl Graph {
                 );
                 builder.connect(effect, Input::new(wet));
                 if let Some(key) = insert.key {
-                    keys.push((effect, key));
+                    keys.push((index, effect, None, key));
                 }
+                keys.extend(
+                    insert.rack_keys.into_iter().map(|((chain, slot), key)| {
+                        (index, effect, Some((None, chain, slot)), key)
+                    }),
+                );
                 wet = effect;
             }
             automated |= strip.volume.is_automated() || strip.pan.is_automated();
@@ -528,7 +650,8 @@ impl Graph {
             let tap = taps[source];
             if let Some(target) = strip.main {
                 let mut input = Input::new(tap.post);
-                input.enabled = connections.routes(&strips, source, target);
+                input.capture_allowed = connections.routes_without_solo(&strips, source, target);
+                input.enabled = input.capture_allowed && connections.solo[source];
                 builder.connect(taps[target].dry, input);
             }
             for (bus, &gain) in strip.sends.iter().enumerate() {
@@ -539,7 +662,9 @@ impl Graph {
                         tap.post
                     };
                     let mut input = Input::new(from);
-                    input.enabled = connections.routes(&strips, source, target);
+                    input.capture_allowed =
+                        connections.routes_without_solo(&strips, source, target);
+                    input.enabled = input.capture_allowed && connections.solo[source];
                     input.gain = gain;
                     builder.connect(taps[target].dry, input);
                 }
@@ -548,11 +673,29 @@ impl Graph {
                 builder.connect(cue, Input::new(tap.wet));
             }
         }
-        for (stage, spec) in keys {
+        // The native renderer prepares all of a strip's taps in one routing job.
+        // Mark every key in a strip-level cycle, even when its dry tap is already available.
+        let mut key_routes = vec![Vec::new(); strips.len()];
+        for &(consumer, _, _, spec) in &keys {
+            key_routes[spec.source].push(consumer);
+        }
+        let mut visited = vec![false; strips.len()];
+        let mut pending = Vec::with_capacity(strips.len());
+        for (consumer, stage, path, spec) in keys {
+            let previous = reachable(
+                &key_routes,
+                consumer,
+                spec.source,
+                &mut visited,
+                &mut pending,
+            );
+            if previous && spec.part.is_some() {
+                return Err(MixerError::SidechainFeedback);
+            }
             let source = &strips[spec.source];
             let enabled = !connections.muted(&strips, spec.source)
                 || (spec.pre && matches!(source.kind, Kind::Audio | Kind::Instrument));
-            builder.stages[stage].key = Some(Key {
+            let key = Key {
                 from: if spec.pre || spec.part.is_some() {
                     taps[spec.source].dry
                 } else {
@@ -562,8 +705,13 @@ impl Graph {
                 spec,
                 enabled,
                 buffer: zeroed(block)?,
-                previous: None,
-            });
+                previous: previous.then(PreviousTap::new).transpose()?,
+            };
+            if let Some(path) = path {
+                builder.stages[stage].rack_keys.push((path, key));
+            } else {
+                builder.stages[stage].key = Some(key);
+            }
         }
         let main = taps[master_index].post;
         let main_input = taps[master_index].dry;
@@ -571,19 +719,116 @@ impl Graph {
         builder.finish((main, main_input), cue, tracks, automated, law)
     }
 
-    pub(crate) fn refresh_feedback(&mut self, frames: usize) {
-        for &(consumer, source) in &self.feedback_keys {
-            let (early, late) = self.stages.split_at_mut(source.max(consumer));
-            let (key, written) = if source < consumer {
-                (&mut late[0].key, &early[source].buffer)
-            } else {
-                (&mut early[consumer].key, &late[0].buffer)
-            };
-            let Some(previous) = key.as_mut().and_then(|key| key.previous.as_mut()) else {
+    pub(crate) fn prepare_capture(&mut self, track: usize) -> Result<(), MixerError> {
+        let Some(&target) = self
+            .tracks
+            .get(track)
+            .filter(|&&target| target != self.main)
+        else {
+            return Err(MixerError::InvalidSetting("invalid capture track".into()));
+        };
+        self.set_capture_active(false);
+        let mut visited = vec![false; target + 1];
+        visited[target] = true;
+        let mut capture = CaptureRoutes {
+            track,
+            active: false,
+            inputs: Vec::new(),
+            sources: Vec::new(),
+        };
+        // Stages are topologically ordered, so only inputs leading to the
+        // capture tap are visited. The remaining mixer outputs keep their gates.
+        for to in (0..=target).rev() {
+            if !visited[to] {
                 continue;
+            }
+            let stage = &self.stages[to];
+            if stage.capture_source.is_some() {
+                capture.sources.push(to);
+            }
+            for (slot, input) in stage.inputs.iter().enumerate() {
+                if input.enabled || input.capture_allowed {
+                    visited[input.from] = true;
+                }
+                if !input.enabled && input.capture_allowed {
+                    let delay = stage.arrival - self.stages[input.from].arrival;
+                    capture.inputs.push((to, slot, Delay::new(delay)?));
+                }
+            }
+        }
+        self.capture = Some(capture);
+        Ok(())
+    }
+
+    pub(crate) fn activate_capture(&mut self, track: usize) -> Result<(), MixerError> {
+        if self
+            .capture
+            .as_ref()
+            .is_none_or(|capture| capture.track != track)
+        {
+            self.prepare_capture(track)?;
+        }
+        self.set_capture_active(true);
+        Ok(())
+    }
+
+    pub(crate) fn set_capture_active(&mut self, active: bool) {
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        if capture.active == active {
+            return;
+        }
+        capture.active = active;
+        for (to, slot, delay) in &mut capture.inputs {
+            let input = &mut self.stages[*to].inputs[*slot];
+            input.enabled = active;
+            mem::swap(&mut input.delay, delay);
+        }
+        for &at in &capture.sources {
+            let stage = &mut self.stages[at];
+            if let Operation::Source(source, _) = &mut stage.operation {
+                *source = if active { stage.capture_source } else { None };
+            }
+        }
+    }
+
+    pub(crate) fn reset_capture(&mut self) {
+        if let Some(capture) = &mut self.capture {
+            for (_, _, delay) in &mut capture.inputs {
+                delay.reset();
+            }
+        }
+    }
+
+    pub fn has_feedback(&self) -> bool {
+        !self.feedback_keys.is_empty()
+    }
+
+    pub(crate) fn refresh_feedback(&mut self, offset: usize, frames: usize, finish: bool) {
+        for &FeedbackKey {
+            consumer,
+            source,
+            child,
+        } in &self.feedback_keys
+        {
+            let (key, rack_keys, samples) = match source.cmp(&consumer) {
+                std::cmp::Ordering::Less => {
+                    let (early, late) = self.stages.split_at_mut(consumer);
+                    let stage = &mut late[0];
+                    (&mut stage.key, &mut stage.rack_keys, &early[source].buffer)
+                }
+                std::cmp::Ordering::Greater => {
+                    let (early, late) = self.stages.split_at_mut(source);
+                    let stage = &mut early[consumer];
+                    (&mut stage.key, &mut stage.rack_keys, &late[0].buffer)
+                }
+                std::cmp::Ordering::Equal => {
+                    let stage = &mut self.stages[consumer];
+                    (&mut stage.key, &mut stage.rack_keys, &stage.buffer)
+                }
             };
-            previous[..frames].copy_from_slice(&written[..frames]);
-            previous[frames..].fill([0.0; 2]);
+            Stage::previous_tap(key, rack_keys, child).publish(offset, &samples[..frames], finish);
         }
     }
 
@@ -631,8 +876,10 @@ impl Builder {
             inputs: Vec::new(),
             buffer: Vec::new(),
             key: None,
+            rack_keys: Vec::new(),
             own_delay: Delay::default(),
             arrival: latency,
+            capture_source: None,
         });
         index
     }
@@ -649,36 +896,44 @@ impl Builder {
         automated: bool,
         law: PanLaw,
     ) -> Result<Graph, MixerError> {
-        let mut successors = vec![Vec::new(); self.stages.len()];
+        let mut audio = vec![Vec::new(); self.stages.len()];
         for (to, stage) in self.stages.iter().enumerate() {
             for input in &stage.inputs {
-                successors[input.from].push(to);
+                audio[input.from].push(to);
             }
-            if !matches!(stage.operation, Operation::Source(..))
-                && let Some(key) = &stage.key
-            {
-                successors[key.from].push(to);
+        }
+        let mut candidates = audio.clone();
+        for (to, stage) in self.stages.iter().enumerate() {
+            for key in stage.keys().filter(|key| key.previous.is_none()) {
+                candidates[key.from].push(to);
             }
         }
         let mut feedback_keys = Vec::new();
         let mut visited = vec![false; self.stages.len()];
         let mut pending = Vec::with_capacity(self.stages.len());
         for (to, stage) in self.stages.iter_mut().enumerate() {
-            if matches!(stage.operation, Operation::Source(..))
-                && let Some(key) = &mut stage.key
-            {
-                if reachable(&successors, to, key.from, &mut visited, &mut pending) {
+            for (child, key) in stage.keys_mut() {
+                // A detector may also form a cycle through main or send audio.
+                let cycle = key.previous.is_none()
+                    && reachable(&candidates, to, key.from, &mut visited, &mut pending);
+                if cycle {
                     if key.spec.part.is_some() {
                         return Err(MixerError::SidechainFeedback);
                     }
-                    key.previous = Some(zeroed(self.block)?);
-                    feedback_keys.push((to, key.from));
+                    key.previous = Some(PreviousTap::new()?);
+                }
+                if key.previous.is_some() {
+                    feedback_keys.push(FeedbackKey {
+                        consumer: to,
+                        source: key.from,
+                        child,
+                    });
                 } else {
-                    successors[key.from].push(to);
+                    audio[key.from].push(to);
                 }
             }
         }
-        let order = topological(&successors).map_err(|_| MixerError::SidechainFeedback)?;
+        let order = topological(&audio)?;
         let mut positions = vec![0; order.len()];
         for (position, &stage) in order.iter().enumerate() {
             positions[stage] = position;
@@ -691,25 +946,43 @@ impl Builder {
             tracks: tracks.iter().map(|&i| positions[i]).collect(),
             feedback_keys: feedback_keys
                 .into_iter()
-                .map(|(to, from)| (positions[to], positions[from]))
+                .map(|key| FeedbackKey {
+                    consumer: positions[key.consumer],
+                    source: positions[key.source],
+                    child: key.child,
+                })
                 .collect(),
             automated,
             law,
+            capture: None,
         };
         let mut stages: Vec<_> = self.stages.into_iter().map(Some).collect();
         for stage_index in order {
             let mut stage = stages[stage_index].take().unwrap();
-            let own_source = matches!(stage.operation, Operation::Source(Some(_), _));
+            let own_source = matches!(stage.operation, Operation::Source(Some(_), _))
+                || stage.capture_source.is_some();
             let mut arrival = if own_source { stage.arrival } else { 0 };
             for input in &mut stage.inputs {
                 input.from = positions[input.from];
                 // Mute and solo gate audio without changing the latency of an authored route.
                 arrival = arrival.max(graph.stages[input.from].arrival);
             }
-            if let Some(key) = &mut stage.key {
+            for key in stage
+                .key
+                .iter_mut()
+                .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
+            {
                 key.from = positions[key.from];
                 if key.enabled && key.previous.is_none() {
                     arrival = arrival.max(graph.stages[key.from].arrival);
+                }
+            }
+            for key in stage
+                .key
+                .iter_mut()
+                .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
+            {
+                if key.enabled && key.previous.is_none() {
                     key.delay = Delay::new(arrival - graph.stages[key.from].arrival)?;
                 }
             }

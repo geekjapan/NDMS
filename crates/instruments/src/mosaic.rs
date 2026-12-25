@@ -997,7 +997,7 @@ impl VoiceEngine for Mosaic {
     }
 }
 
-fn read_state(state: &[u8]) -> Result<(&[u8], &str), InstrumentError> {
+pub(crate) fn read_state(state: &[u8]) -> Result<(&[u8], &str), InstrumentError> {
     const INVALID: InstrumentError = InstrumentError::Invalid("Mosaic state");
     let Some((header, rest)) = state.split_at_checked(12) else {
         return Err(INVALID);

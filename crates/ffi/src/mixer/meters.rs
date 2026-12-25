@@ -15,30 +15,30 @@ struct Samples {
 impl Samples {
     fn add(&mut self, samples: &[[f32; 2]]) {
         self.frames += samples.len();
-        for frame in samples {
-            for (channel, sample) in frame.iter().enumerate() {
-                if sample.is_finite() {
-                    self.peaks[channel] = self.peaks[channel].max(sample.abs());
-                    self.squares[channel] += f64::from(*sample).powi(2);
-                }
-            }
+        for &[left, right] in samples {
+            self.observe([finite(left), finite(right)]);
         }
     }
 
     fn clamp_and_add(&mut self, samples: &mut [[f32; 2]]) {
         self.frames += samples.len();
         for frame in samples {
-            for (channel, sample) in frame.iter_mut().enumerate() {
-                let value = if sample.is_finite() {
-                    sample.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                *sample = value;
-                self.peaks[channel] = self.peaks[channel].max(value.abs());
-                self.squares[channel] += f64::from(value).powi(2);
-            }
+            *frame = [
+                finite(frame[0]).clamp(-1.0, 1.0),
+                finite(frame[1]).clamp(-1.0, 1.0),
+            ];
+            self.observe(*frame);
         }
+    }
+
+    #[inline]
+    fn observe(&mut self, [left, right]: [f32; 2]) {
+        self.peaks[0] = self.peaks[0].max(left.abs());
+        self.peaks[1] = self.peaks[1].max(right.abs());
+        let left = f64::from(left);
+        let right = f64::from(right);
+        self.squares[0] += left * left;
+        self.squares[1] += right * right;
     }
 
     fn meter(self) -> NotaMeter {
@@ -50,6 +50,11 @@ impl Samples {
             rms_r: (self.squares[1] / count).sqrt() as f32,
         }
     }
+}
+
+#[inline]
+fn finite(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
 }
 
 #[derive(Default)]
@@ -69,7 +74,7 @@ impl Meters {
 
     pub(crate) fn render(
         &mut self,
-        renderer: &mut Renderer,
+        (renderer, workers): (&mut Renderer, &mut ndms_engine::RenderWorkers),
         main: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
         emit_session: impl FnMut(SessionTransition),
@@ -81,16 +86,17 @@ impl Meters {
             .try_reserve(track_count.saturating_sub(self.tracks.len()))
             .map_err(|_| NotaResult::Unknown)?;
         self.tracks.resize(track_count, Samples::default());
-        let cue = match cue {
+        let mut cue = match cue {
             Some(cue) if cue.len() != main.len() => return Err(NotaResult::InvalidArg),
-            Some(cue) => cue,
-            None => {
+            Some(cue) => Some(cue),
+            None if renderer.has_cue_audio() || monitor.is_some() => {
                 self.cue_buffer
                     .try_reserve(main.len().saturating_sub(self.cue_buffer.len()))
                     .map_err(|_| NotaResult::Unknown)?;
                 self.cue_buffer.resize(main.len(), [0.0; 2]);
-                &mut self.cue_buffer
+                Some(self.cue_buffer.as_mut_slice())
             }
+            None => None,
         };
         self.tracks.fill(Samples::default());
         self.master = Samples::default();
@@ -106,16 +112,24 @@ impl Meters {
         let result = if let Some((monitor, playing)) = monitor {
             renderer.process_offline_with_monitor(
                 main,
-                cue,
+                cue.as_deref_mut().expect("Cue buffer for monitor render"),
                 emit_meter,
                 emit_session,
                 |track, _, output| monitor.render(track, output),
                 playing,
             )
-        } else {
-            renderer.process_offline_with_meters_and_session_changes(
+        } else if renderer.has_device_hybrid() {
+            renderer.process_device_hybrid_observed(
                 main,
-                cue,
+                cue.as_deref_mut(),
+                emit_meter,
+                emit_session,
+            )
+        } else {
+            workers.process_offline_observed(
+                renderer,
+                main,
+                cue.as_deref_mut(),
                 emit_meter,
                 emit_session,
             )
@@ -126,7 +140,9 @@ impl Meters {
         }
         tap(NodeId::Master, main);
         self.master.clamp_and_add(main);
-        self.cue.clamp_and_add(cue);
+        if let Some(cue) = cue {
+            self.cue.clamp_and_add(cue);
+        }
         Ok(())
     }
 
@@ -142,5 +158,76 @@ impl Meters {
 
     pub(super) fn cue(&self) -> NotaMeter {
         self.cue.meter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_media::Audio;
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    #[test]
+    fn cue_meter_reports_routed_audio_with_or_without_caller_buffers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cue.wav");
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.125, -0.25]; 512],
+        }
+        .write_wav(&path)
+        .unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
+        let directory = std::fs::canonicalize(directory.path()).unwrap();
+        for enabled in [false, true] {
+            let doc = ProjectDocument::new()
+                .with_sample_file(&directory, &path)
+                .unwrap()
+                .with_manifest(json!({
+                    "formatVersion":39,
+                    "tracks":[{"type":0, "cue":enabled, "audioClips":[
+                        {"sample":path.to_str().unwrap(), "startBeat":0}
+                    ]}]
+                }))
+                .unwrap();
+            let mut meters = Meters::default();
+            let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+            let original = render_meters(&mut meters, &mut renderer, None);
+            let private_cue = meters.cue();
+            renderer.seek(0);
+            let mut cue = [[f32::NAN; 2]; 128];
+            let explicit = render_meters(&mut meters, &mut renderer, Some(&mut cue));
+            assert_eq!(
+                original.map(|frame| frame.map(f32::to_bits)),
+                explicit.map(|frame| frame.map(f32::to_bits))
+            );
+            let explicit_cue = meters.cue();
+            assert_eq!(private_cue.peak_l.to_bits(), explicit_cue.peak_l.to_bits());
+            assert_eq!(private_cue.peak_r.to_bits(), explicit_cue.peak_r.to_bits());
+            assert_eq!(private_cue.rms_l.to_bits(), explicit_cue.rms_l.to_bits());
+            assert_eq!(private_cue.rms_r.to_bits(), explicit_cue.rms_r.to_bits());
+            assert_eq!(cue.iter().flatten().any(|value| *value != 0.0), enabled);
+            assert_eq!(private_cue.peak_r > 0.0, enabled);
+        }
+    }
+
+    fn render_meters(
+        meters: &mut Meters,
+        renderer: &mut Renderer,
+        cue: Option<&mut [[f32; 2]]>,
+    ) -> [[f32; 2]; 128] {
+        let mut main = [[0.0; 2]; 128];
+        meters
+            .render(
+                (renderer, &mut ndms_engine::RenderWorkers::default()),
+                &mut main,
+                cue,
+                |_| {},
+                |_, _| {},
+                None,
+            )
+            .unwrap();
+        main
     }
 }

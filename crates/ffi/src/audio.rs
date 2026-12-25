@@ -116,11 +116,11 @@ unsafe fn utf8<'a>(value: *const c_char) -> Result<&'a str, NotaResult> {
         .map_err(|_| NotaResult::InvalidArg)
 }
 
-fn visible(device: &Device, input: bool) -> bool {
+fn visible(device: &AudioDeviceInfo, input: bool) -> bool {
     let channels = if input {
-        device.parameters.input_channels
+        device.input_channels
     } else {
-        device.parameters.output_channels
+        device.output_channels
     };
     channels.is_some_and(|channels| channels > 0)
 }
@@ -128,14 +128,10 @@ fn visible(device: &Device, input: bool) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_audio_refresh_devices() {
     guarded((), || {
-        if let Ok(inventory) = ndms_io::enumerate()
+        if let Ok(inventory) = ndms_io::enumerate_audio()
             && let Ok(mut devices) = DEVICES.lock()
         {
-            *devices = inventory
-                .audio
-                .into_iter()
-                .filter_map(Device::new)
-                .collect();
+            *devices = inventory.into_iter().filter_map(Device::new).collect();
         }
     });
 }
@@ -145,7 +141,7 @@ fn device_count(input: bool) -> i32 {
         DEVICES.lock().map_or(0, |devices| {
             devices
                 .iter()
-                .filter(|device| visible(device, input))
+                .filter(|device| visible(&device.parameters, input))
                 .count() as i32
         })
     })
@@ -161,7 +157,7 @@ fn device_field(index: i32, input: bool, uid: bool) -> *const c_char {
         };
         devices
             .iter()
-            .filter(|device| visible(device, input))
+            .filter(|device| visible(&device.parameters, input))
             .nth(index)
             .map_or(ptr::null(), |device| {
                 if uid {
@@ -248,6 +244,24 @@ pub extern "C" fn nota_audio_input_device(handle: *const NotaEngine) -> *const c
     })
 }
 
+fn effective_device<'a>(devices: &'a [AudioDeviceInfo], chosen: &str, input: bool) -> &'a str {
+    let mut default = "";
+    for device in devices.iter().filter(|d| visible(d, input)) {
+        if device.id == chosen {
+            return &device.id;
+        }
+        let is_default = if input {
+            device.is_default_input
+        } else {
+            device.is_default_output
+        };
+        if is_default {
+            default = &device.id;
+        }
+    }
+    default
+}
+
 unsafe fn effective_uid(handle: *const NotaEngine, out: *mut c_char, cap: i32, input: bool) -> i32 {
     access(handle, 0, 0, |engine| {
         let chosen = if input {
@@ -255,27 +269,10 @@ unsafe fn effective_uid(handle: *const NotaEngine, out: *mut c_char, cap: i32, i
         } else {
             &engine.audio.output_uid
         };
-        let Ok(devices) = DEVICES.lock() else {
-            return 0;
-        };
-        let found = devices
-            .iter()
-            .find(|device| visible(device, input) && &device.parameters.id == chosen)
-            .or_else(|| {
-                devices.iter().find(|device| {
-                    visible(device, input)
-                        && if input {
-                            device.parameters.is_default_input
-                        } else {
-                            device.parameters.is_default_output
-                        }
-                })
-            });
-        let output = engine.audio.output.as_ref().filter(|_| !input);
-        let value = found
-            .map(|device| device.uid.as_bytes())
-            .or_else(|| output.map(|device| device.device_id.as_bytes()))
-            .unwrap_or_default();
+        // The list published to C callers is a snapshot. A staged device may
+        // have disappeared, or this may precede the first explicit refresh.
+        let inventory = ndms_io::enumerate_audio().unwrap_or_default();
+        let value = effective_device(&inventory, chosen, input).as_bytes();
         if !out.is_null() && cap > 0 {
             let len = value.len().min(cap as usize - 1);
             unsafe {
@@ -398,4 +395,29 @@ pub extern "C" fn nota_audio_poll_device_event(handle: *mut NotaEngine) -> i32 {
         let previous = std::mem::replace(&mut engine.audio.device_event, event);
         if event == previous { 0 } else { event }
     })
+}
+
+#[test]
+fn effective_device_follows_the_requested_direction_and_current_default() {
+    let device = |id: &str, input, output| AudioDeviceInfo {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        is_default_input: input,
+        is_default_output: output,
+        input_channels: Some(if output { 0 } else { 2 }),
+        output_channels: Some(if input { 0 } else { 2 }),
+        sample_rate: None,
+        buffer_frames: None,
+    };
+    let devices = [
+        device("mic", true, false),
+        device("out", false, true),
+        device("duplex", false, false),
+    ];
+    assert_eq!(effective_device(&devices, "out", true), "mic");
+    assert_eq!(effective_device(&devices, "absent", false), "out");
+    assert_eq!(effective_device(&devices, "", true), "mic");
+    assert_eq!(effective_device(&devices, "duplex", true), "duplex");
+    assert_eq!(effective_device(&devices[..1], "duplex", true), "mic");
+    assert_eq!(effective_device(&devices[..1], "mic", false), "");
 }

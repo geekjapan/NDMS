@@ -239,6 +239,23 @@ pub struct MidiEffectReadback {
 }
 
 impl Renderer {
+    pub fn applied_midi_cc_parameter(
+        &self,
+        effect: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<f32> {
+        let NodeId::Track(track) = effect.node else {
+            return None;
+        };
+        let slot = effect.slot?;
+        self.midi_cc.get(track)?.iter().rev().find_map(|route| {
+            (route.slot == slot && route.child == child && route.parameter == parameter)
+                .then(|| route.value.get())
+                .flatten()
+        })
+    }
+
     pub fn observe_midi_effects(&mut self) -> Vec<MidiEffectReadback> {
         let mut readbacks = Vec::new();
         self.visit_midi_effects(|readback| readbacks.push(readback));

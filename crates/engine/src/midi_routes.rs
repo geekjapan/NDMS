@@ -19,9 +19,16 @@ impl MidiRoutes {
     pub(super) fn new(
         mut inputs: Vec<Vec<usize>>,
         wire_capacity: usize,
+        key_sources: impl Iterator<Item = usize>,
     ) -> Result<Option<Self>, RenderError> {
         let mut required = vec![false; inputs.len()];
         let mut max_wires = 0;
+        for source in key_sources {
+            *required.get_mut(source).ok_or_else(|| {
+                RenderError::InvalidSetting("MIDI sidechain source does not exist".into())
+            })? = true;
+            max_wires = 1;
+        }
         for (receiver, input) in inputs.iter_mut().enumerate() {
             if input.is_empty() {
                 continue;

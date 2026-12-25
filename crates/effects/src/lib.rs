@@ -25,7 +25,9 @@ use thiserror::Error;
 
 pub use compressor_observer::{COMPRESSOR_SCOPE_CAPACITY, CompressorObserver};
 pub use delay::reverb_comb_wrap_selftest;
-pub use metadata::{ParameterInfo, builtin_accepts_sidechain, builtin_parameters};
+pub use metadata::{
+    ParameterInfo, builtin_accepts_midi_key, builtin_accepts_sidechain, builtin_parameters,
+};
 pub use observation::{
     DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY, EffectObserver, LayerWaves,
     ScopeLayout,
@@ -105,6 +107,10 @@ pub trait Processor: Send {
     fn reset(&mut self);
     fn parameter_count(&self) -> u32;
     fn set_parameter(&mut self, index: u32, value: f32);
+
+    /// Set the held pitch classes for the next processing span on the audio thread.
+    /// None means no route; Some(0) means a routed but empty key.
+    fn set_midi_key_mask(&mut self, _mask: Option<u16>) {}
 
     fn supports_parameter(&self, index: u32) -> bool {
         index < self.parameter_count()
@@ -321,14 +327,6 @@ impl Effect {
         bytes: Option<&[u8]>,
         spec: PrepareSpec,
     ) -> Result<Box<dyn Processor>, EffectError> {
-        if id == "color"
-            && device
-                .get("sidechainSource")
-                .and_then(Value::as_i64)
-                .is_some_and(|source| source >= 0)
-        {
-            return Err(EffectError::Unsupported("Color MIDI key input".into()));
-        }
         if let Some(reference) = device.get("state").filter(|state| !state.is_null()) {
             if reference.as_str().is_none_or(str::is_empty) {
                 return Err(EffectError::Invalid(
@@ -397,6 +395,14 @@ impl Effect {
             && processor.supports_parameter(index)
         {
             processor.set_parameter(index, value);
+        }
+    }
+
+    /// Set a 12-bit MIDI pitch-class mask before rendering the corresponding span.
+    /// None restores the device's unrouted behavior.
+    pub fn set_midi_key_mask(&mut self, mask: Option<u16>) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_midi_key_mask(mask);
         }
     }
 

@@ -10,11 +10,11 @@ use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
 use crate::{
-    Frame, MIX_FRAMES, RenderError,
+    Frame, InstrumentKeys, MIX_FRAMES, RenderError,
     custom::{CustomDevice, CustomPrograms},
     instrument::push_bounded,
     instrument_automation::AutomationClock,
-    midi_automation::MidiAutomation,
+    midi_automation::{MidiAutomation, Sampling},
     prepare::custom_device,
 };
 
@@ -23,7 +23,7 @@ pub(crate) enum TrackInstrument {
     Rack(Box<InstrumentRack>, MeterMap),
     Custom(Box<CustomDevice>),
     ExternalMidi(Option<Box<dyn crate::ExternalMidiOutput>>),
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     Hosted(Box<crate::hosted::HostedProcessor>),
 }
 
@@ -87,6 +87,28 @@ impl TrackInstrument {
         ))
     }
 
+    pub(crate) fn is_native(&self) -> bool {
+        match self {
+            Self::Leaf(_) => true,
+            Self::Rack(rack, _) => rack.is_builtin(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) -> bool {
+        match (self, previous) {
+            (Self::Leaf(next), Self::Leaf(old)) => {
+                std::mem::swap(next, old);
+                true
+            }
+            (Self::Rack(next, _), Self::Rack(old, _)) if old.is_builtin() && next.is_builtin() => {
+                std::mem::swap(next, old);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn custom_device(&self) -> Option<&CustomDevice> {
         match self {
             Self::Custom(custom) => Some(custom),
@@ -121,6 +143,12 @@ impl TrackInstrument {
         match outer {
             Some(outer) => rack.nested_drum_mut(outer),
             None => Some(rack),
+        }
+    }
+
+    pub(crate) fn midi_time_jump(&mut self, beats: f64) {
+        if let Self::Rack(rack, _) = self {
+            rack.midi_time_jump(beats);
         }
     }
 
@@ -223,7 +251,7 @@ impl TrackInstrument {
     pub(crate) fn latency_frames(&self) -> usize {
         match self {
             Self::Leaf(_) | Self::ExternalMidi(_) => 0,
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             Self::Hosted(hosted) => hosted.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack, _) => rack.latency_frames(),
@@ -234,7 +262,7 @@ impl TrackInstrument {
         match self {
             Self::Leaf(leaf) => Some(leaf.tail_frames()),
             Self::ExternalMidi(_) => Some(0),
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             Self::Hosted(_) => Some(0),
             Self::Custom(custom) => Some(custom.tail_frames()),
             Self::Rack(rack, _) => {
@@ -254,7 +282,7 @@ impl TrackInstrument {
                     destination.flush();
                 }
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             Self::Hosted(hosted) => hosted.reset(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack, _) => rack.reset(),
@@ -263,7 +291,7 @@ impl TrackInstrument {
 
     pub(crate) fn process(
         &mut self,
-        (frames, key): (&mut [Frame], Option<&[Frame]>),
+        (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
         events: &[MidiEvent],
         rate: u32,
         start: u64,
@@ -277,11 +305,11 @@ impl TrackInstrument {
                 }
                 frames.fill([0.0; 2]);
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             Self::Hosted(hosted) => hosted.process(frames, start, events),
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, f64::from(rate) * 60.0 / bpm, true);
-                leaf.process_with_key(frames, events, key);
+                leaf.process_with_key(frames, events, keys.direct);
             }
             Self::Custom(custom) => {
                 let _ = custom.process_instrument(
@@ -295,17 +323,27 @@ impl TrackInstrument {
                     },
                 );
             }
-            Self::Rack(rack, meter) => rack.process(
-                frames,
-                events,
-                ProcessContext {
-                    start_frame: start,
-                    beat,
-                    bpm,
-                    beats_per_bar: meter.at_beat(beat).marker.beats_per_bar(),
-                    sidechain: None,
-                },
-            ),
+            Self::Rack(rack, meter) => {
+                let len = frames.len();
+                rack.process_routed(
+                    frames,
+                    events,
+                    ProcessContext {
+                        start_frame: start,
+                        beat,
+                        bpm,
+                        beats_per_bar: meter.at_beat(beat).marker.beats_per_bar(),
+                        sidechain: None,
+                    },
+                    |path| keys.rack(path, start, len),
+                    |chain, event| {
+                        !keys
+                            .rack_replays
+                            .iter()
+                            .any(|replay| replay.excludes_rack_event(chain, event))
+                    },
+                );
+            }
         }
     }
 }
@@ -336,6 +374,122 @@ pub(crate) struct TrackMidi {
 }
 
 impl TrackMidi {
+    pub(crate) fn is_native(&self) -> bool {
+        self.stages
+            .iter()
+            .all(|stage| !matches!(stage, MidiStage::Custom(_)))
+    }
+
+    pub(crate) fn capture_held_boundaries(&mut self) {
+        for stage in &mut self.stages {
+            if let MidiStage::Leaf(_, chain) = stage {
+                chain.capture_held_boundaries();
+            }
+        }
+    }
+
+    pub(crate) fn seed_grouped_midi_rack(
+        &mut self,
+        old: &Self,
+        first: usize,
+        count: usize,
+    ) -> bool {
+        let Some((input, offset)) = old.leaf_at(first) else {
+            return false;
+        };
+        let Some((output, end)) = first
+            .checked_add(count)
+            .and_then(|end| end.checked_sub(1))
+            .and_then(|last| old.leaf_at(last))
+        else {
+            return false;
+        };
+        let (Some(input), Some(output)) = (
+            input.held_by_pitch_at(offset),
+            output.held_by_pitch_at(end + 1),
+        ) else {
+            return false;
+        };
+        if let Some(rack) = self.midi_rack_mut(first) {
+            rack.continue_grouped_notes(input, output);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn continue_grouped(
+        &mut self,
+        old: &mut Self,
+        first: usize,
+        moved: usize,
+        inserted: usize,
+        mut grouped: Option<&mut MidiChain>,
+    ) {
+        let Some(end) = first.checked_add(moved) else {
+            return;
+        };
+        for index in 0..old.automation.len() {
+            let destination = if index < first {
+                Some(index)
+            } else if index >= end {
+                Some(index - moved + inserted)
+            } else {
+                None
+            };
+            if let Some((before, from)) = old.leaf_mut_at(index) {
+                if let Some(destination) = destination {
+                    if let Some((next, to)) = self.leaf_mut_at(destination) {
+                        next.continue_processor(to, before, from);
+                    }
+                } else if let Some(next) = grouped.as_deref_mut() {
+                    next.continue_processor(index - first, before, from);
+                } else if let Some(next) = self
+                    .midi_rack_mut(first)
+                    .and_then(MidiRack::grouped_midi_chain_mut)
+                {
+                    next.continue_processor(index - first, before, from);
+                }
+            } else if let Some(destination) = destination
+                && let (Some(next), Some(before)) =
+                    (self.midi_rack_mut(destination), old.midi_rack_mut(index))
+            {
+                std::mem::swap(next, before);
+            }
+        }
+    }
+
+    fn leaf_at(&self, index: usize) -> Option<(&MidiChain, usize)> {
+        self.stages.iter().find_map(|stage| {
+            if let MidiStage::Leaf(first, chain) = stage {
+                let offset = index.checked_sub(*first)?;
+                chain.kind(offset)?;
+                Some((chain, offset))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn leaf_mut_at(&mut self, index: usize) -> Option<(&mut MidiChain, usize)> {
+        self.stages.iter_mut().find_map(|stage| {
+            if let MidiStage::Leaf(first, chain) = stage {
+                let offset = index.checked_sub(*first)?;
+                chain.kind(offset)?;
+                Some((chain, offset))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn midi_rack_mut(&mut self, index: usize) -> Option<&mut MidiRack> {
+        self.stages.iter_mut().find_map(|stage| match stage {
+            MidiStage::Rack(slot, rack) if *slot == index => Some(rack.as_mut()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn child_cc_value(&self, rack: usize, chain: usize, slot: usize) -> Option<f32> {
         self.stages.iter().find_map(|stage| match stage {
             MidiStage::Rack(index, stage) if *index == rack => stage.child_cc_value(chain, slot),
@@ -546,6 +700,22 @@ impl TrackMidi {
         self.stages.is_empty()
     }
 
+    pub(crate) fn supports_midi_loop(&self) -> bool {
+        self.stages
+            .iter()
+            .all(|stage| !matches!(stage, MidiStage::Custom(_)))
+    }
+
+    pub(crate) fn time_jump(&mut self, beats: f64) {
+        for stage in &mut self.stages {
+            match stage {
+                MidiStage::Leaf(_, chain) => chain.time_jump(beats),
+                MidiStage::Rack(_, rack) => rack.time_jump(beats),
+                MidiStage::Custom(_) => {}
+            }
+        }
+    }
+
     pub(crate) fn uses_intermediate(&self) -> bool {
         self.stages.len() > 1
     }
@@ -587,11 +757,11 @@ impl TrackMidi {
         timeline: &MidiTimeline,
         clock: AutomationClock<'_>,
         start: u64,
-        (frames, track, activity, rolling): (
+        (frames, track, activity, sampling): (
             u32,
             usize,
             Option<crate::routing_activity::ActivityBlock<'_>>,
-            bool,
+            Sampling,
         ),
         input: &mut [MidiEvent],
         (output, intermediate): (&mut Vec<MidiEvent>, &mut Vec<MidiEvent>),
@@ -606,7 +776,7 @@ impl TrackMidi {
                 intermediate.as_mut_slice()
             };
             output.clear();
-            let automation = rolling
+            let automation = (!matches!(sampling, Sampling::Stopped))
                 .then(|| stage.slot())
                 .flatten()
                 .and_then(|slot| self.automation.get(slot))
@@ -618,9 +788,15 @@ impl TrackMidi {
                 let beat = clock.beat(frame);
                 let mut span = (frames - offset) as usize;
                 if let Some(automation) = automation {
-                    automation.apply(clock, frame, beat, &mut span, |parameter, value| {
-                        stage.set_automated(parameter, value);
-                    });
+                    automation.apply(
+                        (clock, sampling),
+                        frame,
+                        beat,
+                        &mut span,
+                        |parameter, value| {
+                            stage.set_automated(parameter, value);
+                        },
+                    );
                 }
                 let span = span as u32;
                 let count = source.partition_point(|event| event.frame_offset < offset + span);

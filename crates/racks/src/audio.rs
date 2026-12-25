@@ -109,7 +109,23 @@ impl Compensation {
     }
 }
 
+/// Move a live built-in effect into an already prepared slot of the same processor.
+pub fn continue_builtin_effect(current: &mut Effect, previous: &mut Effect) {
+    if current.id() == previous.id() && current.latency_frames() == previous.latency_frames() {
+        std::mem::swap(current, previous);
+    }
+}
+
 impl AudioRack {
+    pub fn is_builtin(&self) -> bool {
+        self.chains.iter().all(|chain| {
+            chain
+                .devices
+                .iter()
+                .all(|child| !matches!(child, AudioChild::Hosted(_)))
+        })
+    }
+
     pub fn readback(&self) -> Option<&RackReadback> {
         self.readback.as_ref()
     }
@@ -126,6 +142,17 @@ impl AudioRack {
                 RackReadback::new(self.chains.len(), std::iter::empty(), Vec::new(), effects)
             })
             .clone()
+    }
+
+    /// Replace a freshly prepared built-in child with the matching live processor.
+    pub fn continue_effect(&mut self, chain: usize, slot: usize, previous: &mut Effect) {
+        if let Some(AudioChild::Effect(current)) = self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.devices.get_mut(slot))
+        {
+            continue_builtin_effect(current, previous);
+        }
     }
 
     pub fn prepare(state: &RackState, spec: PrepareSpec) -> Result<Self, RackError> {
@@ -285,6 +312,16 @@ impl AudioRack {
             .and_then(|chain| chain.devices.get_mut(slot))
         {
             device.set_parameter(parameter, value);
+        }
+    }
+
+    pub fn set_chain_midi_key_mask(&mut self, chain: usize, slot: usize, mask: Option<u16>) {
+        if let Some(AudioChild::Effect(device)) = self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.devices.get_mut(slot))
+        {
+            device.set_midi_key_mask(mask);
         }
     }
 

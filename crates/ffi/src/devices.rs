@@ -330,19 +330,18 @@ pub extern "C" fn nota_track_move_device(
         with_edit(
             engine,
             |engine| {
-                structural_manifest(engine, |manifest| {
-                    let track = node.get_mut(manifest);
-                    let rows = row_list(track, "devices")?;
+                engine.edit_cv_paths_in_order(|manifest| {
+                    let rows = row_list(node.get_mut(manifest), "devices")?;
                     let value = rows.remove(from);
                     rows.insert(to, value);
-                    remap_audio(track, |old| {
-                        Some(match old {
-                            value if value == from => to,
-                            value if from < value && value <= to => value - 1,
-                            value if to <= value && value < from => value + 1,
-                            value => value,
-                        })
-                    });
+                    let map = |old| match old {
+                        value if value == from => to,
+                        value if from < value && value <= to => value - 1,
+                        value if to <= value && value < from => value + 1,
+                        value => value,
+                    };
+                    remap_audio(node.get_mut(manifest), |old| Some(map(old)));
+                    crate::automation::cv::remap_audio_ports(manifest, node, map);
                     Ok(())
                 })
             },
@@ -453,9 +452,12 @@ pub extern "C" fn nota_device_get_param(
                 node,
                 slot: Some(usize::try_from(index).ok()?),
             };
-            engine
-                .cached_renderer()?
-                .automated_effect_parameter(id, usize::try_from(parameter).ok()?)
+            let renderer = engine.cached_renderer()?;
+            let parameter = u32::try_from(parameter).ok()?;
+            renderer
+                .applied_midi_cc_parameter(id, None, parameter)
+                .or_else(|| renderer.cv_audio_parameter(id, None, parameter))
+                .or_else(|| renderer.automated_effect_parameter(id, parameter as usize))
         };
         automated()
             .or_else(|| audio_parameter(engine, track, index, parameter))
@@ -478,9 +480,41 @@ pub extern "C" fn nota_device_set_param(
         if !value.is_finite() {
             return Ok(());
         }
-        engine.edit_live_manifest(|manifest| {
-            put_audio_parameter(node.get_mut(manifest), index, parameter, value)
-        })
+        let edit = |engine: &mut Engine| {
+            engine.edit_live_manifest(|manifest| {
+                put_audio_parameter(node.get_mut(manifest), index, parameter, value)?;
+                if let Some(value) = audio_parameter_from(node.read(manifest), index, parameter) {
+                    crate::automation::cv::update_audio_base(
+                        manifest, node, index, parameter, value,
+                    );
+                }
+                Ok(())
+            })
+        };
+        let row = device(node.read(engine.document().manifest()), index);
+        if let (Some(row), Ok(slot), Ok(param)) =
+            (row, usize::try_from(index), u32::try_from(parameter))
+            && let Some(info) = metadata(row, parameter)
+            && info.flags & ndms_effects::ParameterInfo::CONFIG == 0
+        {
+            let node = match node {
+                Node::Track(index) => ndms_engine::NodeId::Track(index),
+                Node::Master => ndms_engine::NodeId::Master,
+            };
+            engine.edit_retaining_insert(
+                ndms_engine::EffectId {
+                    node,
+                    slot: Some(slot),
+                },
+                ndms_engine::InsertContinuation::Parameter {
+                    index: param,
+                    value: value.clamp(info.minimum, info.maximum),
+                },
+                edit,
+            )
+        } else {
+            edit(engine)
+        }
     })
 }
 

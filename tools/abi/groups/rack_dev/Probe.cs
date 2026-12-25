@@ -8,6 +8,10 @@ Require(address >= 0);
 var rack = track.Devices.EffectRackAt(address);
 var chain = rack.AddChain();
 Require(chain >= 0 && rack.ChainCount == chain + 1);
+var empty = rack.AddChain(0);
+Require(empty == chain + 1 && rack.GetChainInstrumentKind(chain) == -2 &&
+        rack.GetChainInstrumentKind(empty) == -2 && rack.RemoveChain(empty),
+        "Audio racks add empty chains regardless of the instrument argument");
 Call("add_chain");
 Call("chain_count");
 
