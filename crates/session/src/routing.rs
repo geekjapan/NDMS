@@ -499,13 +499,25 @@ pub(crate) fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
         main.push(edges);
     }
     for (target, node) in tracks.iter().enumerate() {
-        for device in items(&node["devices"]) {
+        let instrument = &node["instrument"];
+        let flux = (node["type"].as_u64() == Some(1)
+            && instrument["kind"].as_i64() == Some(11)
+            && instrument["bypassed"].as_bool() != Some(true))
+        .then_some(instrument);
+        for device in items(&node["devices"]).iter().chain(flux) {
             if let Some(source) = device["sidechainSource"]
                 .as_u64()
                 .map(|index| index as usize)
             {
                 main.get_mut(source)
                     .ok_or(SessionError::InvalidEdit("missing sidechain track"))?
+                    .push(target);
+            }
+        }
+        for key in items(&node["nestedSidechains"]) {
+            if let Some(source) = key["source"].as_u64().map(|index| index as usize) {
+                main.get_mut(source)
+                    .ok_or(SessionError::InvalidEdit("missing nested sidechain track"))?
                     .push(target);
             }
         }

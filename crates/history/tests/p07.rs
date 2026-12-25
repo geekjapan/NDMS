@@ -621,3 +621,45 @@ fn legacy_script_without_a_fingerprint_still_saves_and_records_history() {
         SCRIPT_TEXT.as_bytes()
     );
 }
+
+#[test]
+fn autosave_keeps_changes_to_an_exact_external_audio_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let media = temp.path().canonicalize().unwrap();
+    let selected = media.join("selected.wav");
+    let updated = media.join("new.wav");
+    for (path, frames, level) in [(&selected, 2, 0.25), (&updated, 3, 0.5)] {
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[level, -level]; frames],
+        }
+        .write_wav(path)
+        .unwrap();
+    }
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type": 0, "audioClips": [{"sample": selected}]}]);
+    let unsaved = ProjectDocument::new()
+        .with_sample_file(&media, &selected)
+        .unwrap()
+        .with_manifest(manifest)
+        .unwrap();
+
+    let state = RecoveryStore::new(&media.join("recovery"));
+    let mut session = state.begin_session().unwrap();
+    assert!(session.autosave(&unsaved, None).unwrap());
+    fs::rename(&updated, &selected).unwrap();
+    assert!(session.autosave(&unsaved, None).unwrap());
+    assert!(!session.autosave(&unsaved, None).unwrap());
+    drop(session);
+
+    let candidate = state.discover().unwrap().unwrap();
+    assert!(candidate.original_path.is_none());
+    let destination = media.join("restored.nota");
+    let restored = candidate.restore(&destination).unwrap();
+    let reference = restored.manifest()["tracks"][0]["audioClips"][0]["sample"]
+        .as_str()
+        .unwrap();
+    let sample = restored.resolve_sample(reference).unwrap();
+    assert!(sample.starts_with(&destination));
+    assert_eq!(Audio::read(&sample).unwrap().frames, vec![[0.5, -0.5]; 3]);
+}

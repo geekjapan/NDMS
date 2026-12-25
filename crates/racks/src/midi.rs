@@ -776,8 +776,10 @@ fn priority(kind: MidiEventKind) -> u8 {
             controller: 64..=69,
             value: 0,
         } => 2,
+        MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
         MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
         MidiEventKind::ControlChange { .. }
+        | MidiEventKind::AddressedPedal { .. }
         | MidiEventKind::ProgramChange { .. }
         | MidiEventKind::PitchBend { .. }
         | MidiEventKind::ChannelPressure { .. }

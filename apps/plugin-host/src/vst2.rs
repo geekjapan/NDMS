@@ -22,6 +22,8 @@ use vst::{
     plugin::OpCode,
 };
 
+mod editor;
+
 const MAX_PARAMETERS: i32 = 1024;
 const MAX_EVENTS: usize = 1024;
 const MAX_CHUNK: usize = 32 * 1024;
@@ -66,22 +68,34 @@ impl HostContext {
 }
 
 extern "C" fn host_callback(
-    _effect: *mut AEffect,
+    effect: *mut AEffect,
     opcode: i32,
-    _index: i32,
-    _value: isize,
-    _data: *mut c_void,
+    index: i32,
+    value: isize,
+    data: *mut c_void,
     _option: f32,
 ) -> isize {
     if opcode == HostOp::Version as i32 {
         return 2400;
+    }
+    let opcode = HostOp::try_from(opcode);
+    if matches!(opcode, Ok(HostOp::SizeWindow)) {
+        let control = HOST.with(|host| unsafe {
+            host.get()
+                .as_ref()
+                .is_none_or(|host| host.level.get() == ProcessLevel::User as i32)
+        });
+        return isize::from(control && editor::resize(effect, index, value));
+    }
+    if matches!(opcode, Ok(HostOp::CanDo)) {
+        return isize::from(editor::can_resize(data));
     }
     HOST.with(|host| {
         // Foreign callbacks on other threads cannot use the worker's control state.
         let Some(host) = (unsafe { host.get().as_ref() }) else {
             return 0;
         };
-        match HostOp::try_from(opcode) {
+        match opcode {
             Ok(HostOp::CurrentId) => host.id as isize,
             Ok(HostOp::GetSampleRate) => host.sample_rate as isize,
             Ok(HostOp::GetBlockSize) => BLOCK_FRAMES as isize,
@@ -98,6 +112,7 @@ struct Effect {
     host: Box<HostContext>,
     _library: Library,
     processing: bool,
+    editor: Option<editor::Attachment>,
 }
 
 impl Effect {
@@ -134,6 +149,7 @@ impl Effect {
             host,
             _library: library,
             processing: false,
+            editor: None,
         };
         if plugin.dispatch(OpCode::GetApiVersion, 0, 0, ptr::null_mut(), 0.0) < 2400 {
             return Err(PluginError::Rejected(
@@ -205,6 +221,7 @@ impl Effect {
 
 impl Drop for Effect {
     fn drop(&mut self) {
+        self.close_editor();
         self.stop();
         self.dispatch(OpCode::Shutdown, 0, 0, ptr::null_mut(), 0.0);
     }
@@ -536,6 +553,21 @@ impl PluginBackend for Vst2Unit {
     fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {
         self.offline = offline;
         Ok(())
+    }
+
+    fn attach_editor(
+        &mut self,
+        view: &objc2::rc::Retained<objc2_app_kit::NSView>,
+    ) -> Result<(u32, u32), PluginError> {
+        self.plugin.open_editor(view)
+    }
+
+    fn idle_editor(&mut self) {
+        self.plugin.idle_editor();
+    }
+
+    fn detach_editor(&mut self) {
+        self.plugin.close_editor();
     }
 
     fn close(self: Box<Self>) -> Result<(), PluginError> {

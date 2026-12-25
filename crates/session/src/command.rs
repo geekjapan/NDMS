@@ -253,6 +253,11 @@ pub enum Command {
         start_beat: f64,
         length_beats: f64,
     },
+    ConsolidateMidiClips {
+        tracks: Vec<TrackId>,
+        start_beat: f64,
+        end_beat: f64,
+    },
     CreateAudioClip {
         track: TrackId,
         start_beat: f64,
@@ -494,6 +499,12 @@ pub enum Command {
         device: DeviceId,
         index: usize,
     },
+    MoveDeviceToTrack {
+        device: DeviceId,
+        track: TrackId,
+        index: usize,
+        copy: bool,
+    },
     RemoveDevice {
         device: DeviceId,
     },
@@ -529,6 +540,11 @@ pub enum Command {
     SetDeviceSidechain {
         device: DeviceId,
         source: Option<TrackId>,
+    },
+    SetInstrumentSidechain {
+        device: DeviceId,
+        source: Option<TrackId>,
+        part: Option<u8>,
     },
     SetSamplerSample {
         device: DeviceId,
@@ -587,6 +603,10 @@ pub enum Command {
     EditRack {
         rack: DeviceId,
         edit: crate::RackEdit,
+    },
+    InsertHostedInstrument {
+        track: TrackId,
+        plugin_id: ndms_plugins::PluginId,
     },
     InsertHostedPlugin {
         track: TrackId,

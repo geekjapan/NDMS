@@ -55,6 +55,7 @@ pub trait PluginBackend {
         ))
     }
     fn detach_editor(&mut self) {}
+    fn idle_editor(&mut self) {}
     fn editor_target(&self) -> Option<objc2_audio_toolbox::AudioUnit> {
         None
     }

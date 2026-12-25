@@ -697,9 +697,27 @@ impl HostedProcessor {
                 self.invalid_tile |= !self.invalid_tile && !midi.push(event, self.tile_offset);
             }
         }
+        self.check_offline_events();
+    }
+
+    fn check_offline_events(&mut self) {
+        // Offline output must never silently omit a press or move a release to the next tile.
+        if let Host::Offline(host) = &mut self.host
+            && !host.failed
+            && (self.invalid_tile
+                || self
+                    .midi
+                    .as_deref()
+                    .is_some_and(midi::MidiBlock::incomplete))
+        {
+            host.fail(PluginError::InvalidRequest(
+                "hosted events exceed a render tile's bounds",
+            ));
+        }
     }
 
     fn render_tile(&mut self) {
+        self.check_offline_events();
         self.tile_offset = 0;
         let parameters = &self.parameters[..self.parameter_count];
         let midi = self
@@ -722,15 +740,9 @@ impl HostedProcessor {
                 }
             }
             Host::Offline(host) if !host.failed => {
-                if self.invalid_tile {
-                    host.fail(PluginError::InvalidRequest(
-                        "hosted events exceed a render tile's bounds",
-                    ));
-                } else {
-                    match host.host.process_with_midi(&self.input, parameters, midi) {
-                        Ok(wet) => host.output = Some(wet),
-                        Err(error) => host.fail(error),
-                    }
+                match host.host.process_with_midi(&self.input, parameters, midi) {
+                    Ok(wet) => host.output = Some(wet),
+                    Err(error) => host.fail(error),
                 }
             }
             Host::Offline(_) => {}
@@ -738,6 +750,7 @@ impl HostedProcessor {
             Host::Trace(_) => self.dropped_events = true,
         }
         if let Some(midi) = &mut self.midi {
+            self.dropped_events |= midi.take_dropped();
             if self.invalid_tile {
                 midi.reset();
             } else {

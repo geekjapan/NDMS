@@ -49,7 +49,7 @@ impl LiveMidiEvent {
             MidiEventKind::ProgramChange { program } => program <= 127,
             MidiEventKind::Expression { pitch, value, .. } => pitch <= 127 && value.is_finite(),
             MidiEventKind::Articulation { .. } | MidiEventKind::AllNotesOff => true,
-            MidiEventKind::ArticulationAction(_) => false,
+            MidiEventKind::ArticulationAction(_) | MidiEventKind::AddressedPedal { .. } => false,
         }
     }
 
@@ -349,7 +349,16 @@ impl LiveMidi {
             if input.len() == input.capacity() {
                 return false;
             }
-            input.push(event.event);
+            let mut delivered = event.event;
+            if event.addressed_controller
+                && let MidiEventKind::ControlChange {
+                    controller: controller @ (64 | 66),
+                    value,
+                } = delivered.kind
+            {
+                delivered.kind = MidiEventKind::AddressedPedal { controller, value };
+            }
+            input.push(delivered);
         }
         let inserted = input.len() - len;
         input[offset_zero..].rotate_right(inserted);

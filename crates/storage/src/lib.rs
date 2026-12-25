@@ -112,6 +112,8 @@ fn save_as_with(
     }
 
     assets::prepare(document, &stage, &mut manifest)?;
+    #[cfg(test)]
+    tests::pause_save("before-manifest", stage.path());
     stage.write_manifest(|file| {
         let mut writer = io::BufWriter::new(file);
         serde_json::to_writer_pretty(&mut writer, &manifest)?;
@@ -120,6 +122,8 @@ fn save_as_with(
             .and_then(|()| writer.flush())
             .map_err(|source| SaveError::io(stage.path(), source))
     })?;
+    #[cfg(test)]
+    tests::pause_save("after-manifest", stage.path());
     ProjectDocument::open(stage.path())?;
     stage.publish(&destination)?;
     let committed = |source| SaveError::Committed {
@@ -127,6 +131,8 @@ fn save_as_with(
         source: Box::new(source),
     };
     destination.sync().map_err(committed)?;
+    #[cfg(test)]
+    tests::pause_save("published", destination.path());
     ProjectDocument::open(destination.path()).map_err(|error| committed(error.into()))
 }
 

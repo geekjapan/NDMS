@@ -3,6 +3,8 @@
 
 //! Production note delivery checks against device-free terminal sinks.
 
+mod articulation;
+
 use ndms_instruments::diagnostics::{self, Delivery};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -298,4 +300,240 @@ mod tests {
     fn hosted_keyswitches_keep_wire_order_and_release_at_overlap_and_seam_boundaries() {
         assert!(super::articulation_delivery());
     }
+
+    #[test]
+    fn hosted_pedals_keep_channels_while_builtin_pedals_release_on_the_last_channel() {
+        use super::*;
+
+        let document = input(json!({"type":1,"instrument":{"kind":0}})).unwrap();
+        for controller in [64, 66] {
+            let (mut builtin, builtin_trace) = segmented_renderer(&document).unwrap();
+            let (host, host_trace) = hosted::diagnostics::instrument(RATE).unwrap();
+            let mut hosted = Renderer::prepare_hosted(
+                &document,
+                RATE,
+                host,
+                &Default::default(),
+                StreamingPolicy::Memory,
+            )
+            .unwrap();
+            for (channel, value) in [(0, 127), (1, 127), (0, 0), (1, 0)] {
+                let pedal = LiveMidiEvent::new(event(
+                    0,
+                    channel,
+                    MidiEventKind::ControlChange { controller, value },
+                ));
+                for renderer in [&mut builtin, &mut hosted] {
+                    renderer.queue_live_midi(&[pedal]).unwrap();
+                    renderer.process(&mut [[0.0; 2]; 64]);
+                }
+            }
+            let hosted = host_trace.blocks().unwrap();
+            assert!(hosted.iter().flatten().map(|event| event.data).eq([
+                [0xb0, controller, 127],
+                [0xb1, controller, 127],
+                [0xb0, controller, 0],
+                [0xb1, controller, 0],
+            ]));
+            let builtin = builtin_trace.results().unwrap();
+            assert!(
+                builtin
+                    .iter()
+                    .filter_map(|event| match event {
+                        Delivery::Event(event) => Some((event.channel, event.kind)),
+                        Delivery::Render(_) => None,
+                    })
+                    .eq([
+                        (
+                            0,
+                            MidiEventKind::ControlChange {
+                                controller,
+                                value: 127
+                            }
+                        ),
+                        (
+                            1,
+                            MidiEventKind::ControlChange {
+                                controller,
+                                value: 0
+                            }
+                        ),
+                    ])
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_chain_and_nested_pad_deliver_keyswitches_and_pedals_after_rack_midi_effects() {
+        for nested in [false, true] {
+            assert_rack_delivery(nested);
+        }
+    }
+
+    fn assert_rack_delivery(nested: bool) {
+        use super::*;
+        use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+        const PLUGIN: &str = "vst3:42424242424242424242424242424242";
+        let mut rack = RackState::empty(RackKind::Instrument);
+        let leaf = Child {
+            plugin_id: PLUGIN.into(),
+            ..Child::default()
+        };
+        let instrument = if nested {
+            let mut drum = RackState::empty(RackKind::Drum);
+            drum.chains.push(Chain {
+                instrument: leaf,
+                trigger: 60,
+                ..Chain::default()
+            });
+            Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            }
+        } else {
+            leaf
+        };
+        rack.chains.push(Chain {
+            instrument,
+            midi: vec![Child {
+                kind: 4,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind: 0,
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let (empty, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let render = |mapped: bool| {
+            let mut manifest = empty.manifest().clone();
+            manifest["tracks"] = json!([{
+                "type":1,"instrument":{"kind":3,"state":state},
+                "articulationMap":{
+                    "format":"nota-articulation-map","version":1,
+                    "articulations":[{"id":1,"actions":[
+                        {"kind":"keyswitch","channel":2,"data1":24,"data2":100}
+                    ]}]
+                },
+                "midiClips":[{"lengthBeats":1.0,"notes":[
+                    {"start":100.0/SPB,"length":200.0/SPB,"pitch":60,"velocity":1.0,
+                     "articulation":i32::from(mapped)}
+                ]}]
+            }]);
+            let document = empty.with_manifest(manifest).unwrap();
+            let (inserts, trace) =
+                hosted::diagnostics::rack_instrument(RATE, PLUGIN, nested.then_some(0)).unwrap();
+            let mut renderer = Renderer::prepare_hosted(
+                &document,
+                RATE,
+                inserts,
+                &Default::default(),
+                StreamingPolicy::Memory,
+            )
+            .unwrap();
+            let pcm = renderer.render(1152, 64).unwrap().frames;
+            for controller in [64, 66] {
+                for (channel, value) in [(0, 127), (1, 127), (0, 0), (1, 0)] {
+                    renderer
+                        .queue_live_midi(&[LiveMidiEvent::new(event(
+                            0,
+                            channel,
+                            MidiEventKind::ControlChange { controller, value },
+                        ))])
+                        .unwrap();
+                    renderer.process(&mut [[0.0; 2]; 64]);
+                }
+            }
+            (pcm, trace.blocks().unwrap())
+        };
+        let (ordinary_audio, _) = render(false);
+        let (articulated_audio, wire) = render(true);
+        assert_eq!(articulated_audio, ordinary_audio);
+        assert!(ordinary_audio.iter().any(|sample| sample[0].abs() > 1e-6));
+        assert!(matches!(wire[1].as_slice(), [key, note]
+            if key.frame_offset == 36 && key.data == [0x91, 24, 100]
+            && note.frame_offset == 36 && note.data[0] == 0x90 && note.data[1] == 60));
+        assert!(matches!(wire[16].as_slice(), [release]
+            if release.frame_offset == 36 && release.data == [0x81, 24, 0]));
+        for (block, controller) in [(18, 64), (22, 66)] {
+            assert!(
+                wire[block..block + 4]
+                    .iter()
+                    .flatten()
+                    .map(|event| event.data)
+                    .eq([
+                        [0xb0, controller, 127],
+                        [0xb1, controller, 127],
+                        [0xb0, controller, 0],
+                        [0xb1, controller, 0],
+                    ])
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn default_and_addressed_channel_one_hold_one_physical_pedal_until_both_release() {
+    let document = input(json!({"type":1,"instrument":{"kind":0}})).unwrap();
+    for controller in [64, 66] {
+        let (mut builtin, instruments) = segmented_renderer(&document).unwrap();
+        let (host, wire) = hosted::diagnostics::instrument(RATE).unwrap();
+        let mut hosted = Renderer::prepare_hosted(
+            &document,
+            RATE,
+            host,
+            &Default::default(),
+            StreamingPolicy::Memory,
+        )
+        .unwrap();
+        for (addressed, value) in [(false, 127), (true, 127), (false, 0), (true, 0)] {
+            let event = event(0, 0, MidiEventKind::ControlChange { controller, value });
+            let event = if addressed {
+                LiveMidiEvent::addressed_controller(event)
+            } else {
+                LiveMidiEvent::new(event)
+            };
+            for renderer in [&mut builtin, &mut hosted] {
+                renderer.queue_live_midi(&[event]).unwrap();
+                renderer.process(&mut [[0.0; 2]; 64]);
+            }
+        }
+        let wire = wire.blocks().unwrap();
+        assert_eq!(wire.len(), 4);
+        assert!(wire[2].is_empty());
+        assert_eq!(wire[3][0].data, [0xb0, controller, 0]);
+        let delivered = instruments.results().unwrap();
+        assert!(
+            delivered
+                .iter()
+                .filter_map(|item| match item {
+                    Delivery::Event(event) => Some(event.kind),
+                    Delivery::Render(_) => None,
+                })
+                .eq([
+                    MidiEventKind::ControlChange {
+                        controller,
+                        value: 127
+                    },
+                    MidiEventKind::ControlChange {
+                        controller,
+                        value: 0
+                    },
+                ])
+        );
+    }
+}
+
+/// Runs the pinned articulation behavior checks and returns the first failing case.
+pub fn articulation_cases() -> i32 {
+    articulation::run().err().unwrap_or_default()
 }

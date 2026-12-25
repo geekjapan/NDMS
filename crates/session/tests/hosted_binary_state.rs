@@ -59,3 +59,81 @@ fn vst_state_is_staged_as_opaque_plugin_bytes_and_undoable() {
         );
     }
 }
+
+#[test]
+fn vst3_instrument_uses_its_own_identity_and_cannot_overwrite_an_authored_instrument() {
+    use serde_json::json;
+
+    let plugin = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":0}}, {"type":0},
+            {"type":1,"instrument":{"kind":0,"params":[0.125]}}
+        ]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let insert = |track, plugin_id| Command::InsertHostedInstrument { track, plugin_id };
+    let track = session.track_id(0).unwrap();
+    let audio = session.track_id(1).unwrap();
+    let authored = session.track_id(2).unwrap();
+    let original = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let stamp = session.stamp();
+    for command in [
+        insert(audio, plugin),
+        insert(authored, plugin),
+        insert(track, PluginId::Vst2(123)),
+        insert(track, PluginId::AppleLowPass),
+    ] {
+        assert!(session.apply(stamp, &[command]).is_err());
+        assert_eq!(session.stamp(), stamp);
+    }
+    session.apply(stamp, &[insert(track, plugin)]).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    assert_ne!(original, device);
+    assert!(session.hosted_device(track, original, plugin).is_none());
+    assert!(session.hosted_device(audio, device, plugin).is_none());
+    assert!(
+        session
+            .hosted_device(track, device, PluginId::Vst3([1; 16]))
+            .is_none()
+    );
+    let (slot, node) = session.hosted_device(track, device, plugin).unwrap();
+    assert_eq!(slot, None);
+    assert_eq!(node["bypassed"], true);
+    assert!(
+        session
+            .apply(session.stamp(), &[insert(track, plugin)])
+            .is_err()
+    );
+    let bytes = b"opaque instrument state\0\xff";
+    let state = || Command::SetHostedPluginState {
+        device,
+        expected_state: None,
+        bytes: bytes.to_vec(),
+    };
+    assert!(session.apply(stamp, &[state()]).is_err());
+    session.apply(session.stamp(), &[state()]).unwrap();
+    assert!(session.apply(session.stamp(), &[state()]).is_err());
+    let reference = session.hosted_device(track, device, plugin).unwrap().1["state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let file = session.document().resolve_bundle_file(&reference).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+    session.undo(session.stamp()).unwrap();
+    assert!(session.hosted_device(track, device, plugin).unwrap().1["state"].is_null());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.device_id(track, DeviceKind::Instrument, 0),
+        Some(original)
+    );
+    assert!(session.hosted_device(track, device, plugin).is_none());
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.hosted_device(track, device, plugin).unwrap().1["state"],
+        reference
+    );
+    session.replace(ProjectDocument::new());
+    assert!(session.apply(session.stamp(), &[state()]).is_err());
+}

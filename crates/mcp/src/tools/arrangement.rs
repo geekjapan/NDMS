@@ -142,12 +142,59 @@ pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Resul
     }
 }
 
+fn consolidate_clips(
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let tracks: Vec<TrackId> =
+        serde_json::from_value(args["trackIds"].clone()).map_err(|_| "Invalid track ids")?;
+    let last_midi = |session: &ProjectSession, track: TrackId| {
+        let position = session.track_index(track)?;
+        let node = &session.document().manifest()["tracks"][position];
+        let index = items(&node["midiClips"]).len().checked_sub(1)?;
+        Some((index, session.clip_id(track, ClipKind::Midi, index)?))
+    };
+    let mut before = tracks
+        .iter()
+        .map(|&track| {
+            let position = session.track_index(track).ok_or("Unknown track id")?;
+            Ok((position, track, last_midi(session, track)))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    before.sort_unstable_by_key(|(position, _, _)| *position);
+    before.dedup_by_key(|(position, _, _)| *position);
+    session
+        .apply(
+            stamp,
+            &[Command::ConsolidateMidiClips {
+                tracks,
+                start_beat: number(&args["startBeat"], f64::NAN).max(0.),
+                end_beat: number(&args["endBeat"], f64::NAN),
+            }],
+        )
+        .map_err(session_error)?;
+    Ok(json!(
+        before
+            .into_iter()
+            .filter_map(|(_, track, previous)| {
+                let (index, clip) = last_midi(session, track)?;
+                (Some((index, clip)) != previous)
+                    .then(|| json!({"trackId":track,"clipIndex":index}))
+            })
+            .collect::<Vec<_>>()
+    ))
+}
+
 pub(super) fn edit(
     name: &str,
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
+    if name == "consolidate_clips" {
+        return consolidate_clips(args, session, stamp);
+    }
     if name == "ungroup" {
         let group: TrackId =
             serde_json::from_value(args["groupId"].clone()).map_err(|_| "Invalid group id")?;

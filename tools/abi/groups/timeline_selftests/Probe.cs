@@ -29,6 +29,11 @@ Check(engine.Diagnostics.RunTimedEventsSelfTest());
 Check(transport.IsTempoAutomated && before.SequenceEqual(automation.GetPoints(lane)));
 Console.WriteLine("call nota_engine_timed_events_selftest");
 
+result = engine.Diagnostics.RunArticulationSelfTest();
+if (result != 0) throw new InvalidOperationException($"Articulation selftest failed at check {result}");
+Check(transport.IsTempoAutomated && before.SequenceEqual(automation.GetPoints(lane)));
+Console.WriteLine("call nota_engine_articulation_selftest");
+
 static void Check(bool condition)
 {
     if (!condition) throw new InvalidOperationException("Tempo ownership state differed");

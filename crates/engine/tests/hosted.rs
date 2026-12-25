@@ -534,12 +534,14 @@ fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
             .collect::<Vec<_>>()
     );
     let dense = project.with_manifest(dense).unwrap();
-    let mut dense = offline(&dense).unwrap();
-    assert!(matches!(
-        dense.process(&mut [[0.0; 2]; 64]),
-        Err(RenderError::Hosted(_))
-    ));
-    assert!(dense.process(&mut [[0.0; 2]; 64]).is_err());
+    for frames in [1, 64] {
+        let mut dense = offline(&dense).unwrap();
+        assert!(matches!(
+            dense.process(&mut [[0.0; 2]; 64][..frames]),
+            Err(RenderError::Hosted(_))
+        ));
+        assert!(dense.process(&mut [[0.0; 2]; 64]).is_err());
+    }
     let mut old = None;
     for partition in [11, 91, 128] {
         let mut renderer = offline(&project).unwrap();

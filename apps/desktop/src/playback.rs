@@ -18,7 +18,7 @@ use eframe::egui::{self, Context, RichText, Ui};
 use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
 };
-use ndms_engine::{Renderer, StreamingObserver, StreamingPolicy};
+use ndms_engine::{HybridCounters, HybridObserver, Renderer, StreamingObserver, StreamingPolicy};
 use ndms_io::{AudioDeviceInfo, DeviceInventory, Output, OutputNegotiation, OutputSettings};
 use ndms_plugins::PluginId;
 #[cfg(unix)]
@@ -28,7 +28,7 @@ use ndms_plugins::{
 };
 use ndms_project::ProjectDocument;
 use ndms_realtime::{GraphStamp, SessionEvent, SessionOutcome, SessionRequestId, Snapshot};
-use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
+use ndms_session::{DeviceId, ProjectSession, TrackId};
 use ndms_transport::TempoMap;
 
 use crate::custom_devices;
@@ -39,7 +39,10 @@ use crate::theme::*;
 #[cfg(unix)]
 const HOST_WAIT: Duration = Duration::from_secs(3);
 
-type GraphResult = (GraphStamp, Result<PreparedGraph, String>);
+type GraphResult = (
+    GraphStamp,
+    Result<(PreparedGraph, Option<HybridObserver>), String>,
+);
 
 struct PreparedGraph {
     renderer: Renderer,
@@ -84,7 +87,7 @@ struct Consent {
 #[cfg_attr(not(unix), allow(dead_code))]
 struct HostedBinding {
     track: usize,
-    slot: usize,
+    slot: Option<usize>,
     device: DeviceId,
     id: PluginId,
     state: Option<String>,
@@ -97,6 +100,7 @@ pub struct HostedPlan {
     inserts: Vec<HostedBinding>,
     custom: custom_devices::Plan,
     policy: StreamingPolicy,
+    lookahead: Option<HybridCounters>,
 }
 
 #[cfg(unix)]
@@ -114,6 +118,8 @@ pub struct Playback {
     output: Option<Output>,
     streaming: StreamingPolicy,
     disk_observer: Option<StreamingObserver>,
+    lookahead: Option<HybridCounters>,
+    hybrid_observer: Option<(GraphStamp, HybridObserver)>,
     settings: OutputSettings,
     pending: Option<GraphRequest>,
     hosted_permissions: Vec<Consent>,
@@ -234,15 +240,18 @@ impl HostedPlan {
             .map_err(|error| error.to_string())?;
             wait_ready(&mut control, binding.id, cancelled)?;
             let control = Arc::new(Mutex::new(control));
-            inserts.push(
-                PreparedHostedInsert::new(
+            let insert = match binding.slot {
+                Some(slot) => PreparedHostedInsert::new(
                     HostedNode::Track(binding.track),
-                    binding.slot,
+                    slot,
                     effect,
                     control.clone(),
-                )
-                .map_err(|error| error.to_string())?,
-            );
+                ),
+                None => {
+                    PreparedHostedInsert::new_instrument(binding.track, effect, control.clone())
+                }
+            };
+            inserts.push(insert.map_err(|error| error.to_string())?);
             workers.push(HostedWorker { binding, control });
         }
         Renderer::prepare_with_hosted_sources(
@@ -311,14 +320,13 @@ impl HostedPlan {
             }
             host.set_offline(true)
                 .map_err(|error| make_error(error.to_string()))?;
-            inserts.push(
-                PreparedOfflineHostedInsert::new(
-                    HostedNode::Track(binding.track),
-                    binding.slot,
-                    host,
-                )
-                .map_err(|error| make_error(error.to_string()))?,
-            );
+            let insert = match binding.slot {
+                Some(slot) => {
+                    PreparedOfflineHostedInsert::new(HostedNode::Track(binding.track), slot, host)
+                }
+                None => PreparedOfflineHostedInsert::new_instrument(binding.track, host),
+            };
+            inserts.push(insert.map_err(|error| make_error(error.to_string()))?);
         }
         let document = self.custom.prepare_document(document).map_err(make_error)?;
         HostedOfflineRenderer::prepare_with_sources(
@@ -390,7 +398,7 @@ fn wait_ready(
         match control.poll_event() {
             Some(PluginEvent::Ready(info)) if info.descriptor.id == id => return Ok(()),
             Some(PluginEvent::Ready(_)) => {
-                return Err("The plug-in worker reported a different Audio Unit.".into());
+                return Err("The plug-in worker reported a different component.".into());
             }
             Some(PluginEvent::Failed(error) | PluginEvent::CommandRejected(error)) => {
                 return Err(error.to_string());
@@ -431,19 +439,12 @@ fn capture_host_state(
 fn resolve_consent<'a>(
     session: &'a ProjectSession,
     consent: &Consent,
-) -> Option<(usize, usize, &'a serde_json::Value)> {
+) -> Option<(usize, Option<usize>, &'a serde_json::Value)> {
     if session.stamp().generation != consent.generation {
         return None;
     }
     let track = session.track_index(consent.track)?;
-    let (slot, effect) = array(&session.document().manifest()["tracks"][track]["devices"])
-        .iter()
-        .enumerate()
-        .find(|(slot, effect)| {
-            session.device_id(consent.track, DeviceKind::Audio, *slot) == Some(consent.device)
-                && effect["builtinKind"].as_i64() == Some(-1)
-                && effect["pluginId"].as_str().and_then(|id| id.parse().ok()) == Some(consent.id)
-        })?;
+    let (slot, effect) = session.hosted_device(consent.track, consent.device, consent.id)?;
     Some((track, slot, effect))
 }
 
@@ -496,19 +497,16 @@ impl Playback {
                     self.beat = tempo.frame_to_beat(snapshot.position, snapshot.sample_rate);
                 }
             }
-            self.pending = None;
-            self.output = None;
-            self.snapshot = None;
-            self.graph_target = None;
-            self.render_extent = None;
-            self.slots.clear();
-            self.studio_requests.clear();
-            self.preparing = false;
-            self.playing = false;
-            self.peak = [0.0; 2];
-            self.error = None;
+            self.disconnect_output();
         }
         Ok(Some(notice))
+    }
+
+    pub fn set_lookahead(&mut self, enabled: bool) {
+        if enabled != self.lookahead.is_some() {
+            self.disconnect_output();
+            self.lookahead = enabled.then(HybridCounters::default);
+        }
     }
 
     pub fn set_streaming(&mut self, enabled: bool) {
@@ -557,6 +555,7 @@ impl Playback {
             inserts: inserts?,
             custom: self.custom_permissions.plan(session)?,
             policy: self.streaming,
+            lookahead: self.lookahead.clone(),
         })
     }
 
@@ -582,7 +581,7 @@ impl Playback {
     ) -> Result<(), String> {
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        if plan.is_active() || plan.has_custom() || plan.streams_wav() {
+        if plan.is_active() || plan.has_custom() || plan.streams_wav() || plan.lookahead.is_some() {
             let negotiation = Output::negotiate(&settings).map_err(|error| error.to_string())?;
             let config = negotiation.config();
             let previous = if self
@@ -743,6 +742,7 @@ impl Playback {
         self.playing = false;
         self.peak = [0.0; 2];
         self.disk_observer = None;
+        self.hybrid_observer = None;
         self.hosted_workers.clear();
         self.snapshot = None;
         self.graph_target = None;
@@ -840,7 +840,7 @@ impl Playback {
             self.setup_failed("This audio graph was replaced by a newer edit.".into());
             return;
         }
-        let graph = match result {
+        let (graph, observer) = match result {
             Ok(graph) => graph,
             Err(error) => {
                 self.setup_failed(error);
@@ -848,6 +848,7 @@ impl Playback {
             }
         };
         let PreparedGraph { renderer, workers } = graph;
+        let hybrid_observer = observer.map(|observer| (target, observer));
         let duration = renderer.duration_frames();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
@@ -860,6 +861,12 @@ impl Playback {
                             self.hosted_workers = workers;
                             self.render_extent = Some((target, duration));
                             self.disk_observer = disk_observer;
+                            if self.hybrid_observer.is_some()
+                                && let Some(counters) = &self.lookahead
+                            {
+                                counters.invalidate();
+                            }
+                            self.hybrid_observer = hybrid_observer;
                             self.error = None;
                         }
                         Err(error) => self.setup_failed(error.to_string()),
@@ -885,6 +892,7 @@ impl Playback {
                         self.install_stream_state(target, settings, workers);
                         self.render_extent = Some((target, duration));
                         self.disk_observer = disk_observer;
+                        self.hybrid_observer = hybrid_observer;
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
                         }
@@ -945,7 +953,7 @@ impl Playback {
             self.error = Some(if snapshot.hosted_callback_exceeds_pipeline {
                 "The device callback exceeded the plug-in buffer. Reconnect the output to rebuild processing.".into()
             } else {
-                "A hosted Audio Unit stopped responding. Playback stopped.".into()
+                "A hosted plug-in stopped responding. Playback stopped.".into()
             });
             self.playing = false;
             self.peak = [0.0; 2];
@@ -971,7 +979,7 @@ impl Playback {
             }
         }
         if self.playing && snapshot.hosted_underruns > 0 && self.error.is_none() {
-            self.error = Some("A hosted Audio Unit missed its audio deadline.".into());
+            self.error = Some("A hosted plug-in missed its audio deadline.".into());
         }
         if status.needs_reconnect || faulted || snapshot.closed || snapshot.render_faulted {
             if self.playing || self.error.is_none() {
@@ -1227,6 +1235,22 @@ impl Playback {
                 stats.read_errors
             ));
         }
+        if self.lookahead.is_some() {
+            if let Some((stamp, observer)) = &self.hybrid_observer
+                && let Some(snapshot) = self.snapshot.filter(|snapshot| snapshot.stamp == *stamp)
+            {
+                let stats = observer.stats(snapshot.playing);
+                ui.label(format!(
+                    "Lookahead · {} buffered / {} live tracks · {} hits / {} misses · {} invalidations · {} drops",
+                    stats.anticipative_tracks, stats.live_tracks, stats.cache_hits, stats.cache_misses,
+                    stats.invalidations, stats.drop_ticks
+                ));
+            } else {
+                ui.label(secondary(
+                    "Lookahead set to Auto · no buffered tracks in the current mix.",
+                ));
+            }
+        }
         egui::Grid::new("output-settings-live")
             .num_columns(2)
             .spacing([18.0, 7.0])
@@ -1316,18 +1340,31 @@ fn prepare_graph(
         .name("ndms-prepare-graph".into())
         .spawn(move || {
             let stream = plan.streams_wav();
+            let lookahead = plan.lookahead.clone();
             let result = plan
                 .prepare_live(&document, rate, callback_frames, previous, &worker_cancel)
-                .and_then(|graph| {
-                    if stream {
-                        let tempo = TempoMap::from_manifest(document.manifest())
-                            .map_err(|e| e.to_string())?;
+                .and_then(|mut graph| {
+                    if worker_cancel.load(Ordering::Acquire) {
+                        return Err("Playback preparation cancelled.".into());
+                    }
+                    let frame = TempoMap::from_manifest(document.manifest())
+                        .map_err(|e| e.to_string())?
+                        .beat_to_frame(warm_beat, rate);
+                    let observer = if stream {
                         graph
                             .renderer
-                            .preload_streaming_at(tempo.beat_to_frame(warm_beat, rate))
-                            .map_err(|error| error.to_string())?;
-                    }
-                    Ok(graph)
+                            .preload_streaming_at(frame)
+                            .map_err(|e| e.to_string())?;
+                        None
+                    } else if let Some(counters) = lookahead {
+                        graph
+                            .renderer
+                            .enable_device_hybrid(&document, frame, counters)
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        None
+                    };
+                    Ok((graph, observer))
                 });
             if sender.send((target, result)).is_ok() {
                 ctx.request_repaint();
@@ -1605,10 +1642,85 @@ fn channel(ui: &mut Ui, label: &str, value: &mut u16, channels: u16) {
         });
 }
 
+#[test]
+fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let bundle = dir.path().join("Lookahead.nota");
+    std::fs::create_dir(&bundle)?;
+    let mut source = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.0; 2]; 48_000],
+    };
+    source.frames[24_017] = [0.25, -0.125];
+    source.write_wav(&bundle.join("pulse.wav"))?;
+    std::fs::write(
+        bundle.join("project.json"),
+        serde_json::json!({
+            "formatVersion":39,"transport":{"bpm":120},
+            "tracks":[
+                {"type":0,"audioClips":[{"sample":"pulse.wav"}]},
+                {"type":0,"armed":true,"audioClips":[{"sample":"pulse.wav"}]}
+            ]
+        })
+        .to_string(),
+    )?;
+    let session = ProjectSession::new(ProjectDocument::open(&bundle)?);
+    let context = Context::default();
+    let mut playback = Playback::default();
+    let prepare = |p: &Playback| -> Result<_, Box<dyn std::error::Error>> {
+        let job = prepare_graph(
+            &context,
+            &session,
+            p.hosted_plan(&session)?,
+            48_000,
+            Some(128),
+            Vec::new(),
+            GraphDestination::Publish { beat: 1.0 },
+        )?;
+        let (target, graph) = job.result.recv_timeout(Duration::from_secs(10))?;
+        assert_eq!(target, stamp(&session));
+        Ok(graph?)
+    };
+    let render = |mut graph: PreparedGraph| {
+        graph.renderer.seek(24_000);
+        let mut frames = [[0.0; 2]; 128];
+        graph.renderer.process(&mut frames);
+        frames
+    };
+    let (serial, off) = prepare(&playback)?;
+    assert!(off.is_none());
+    let expected = render(serial);
+    assert!(expected[17][0] > 0.0);
+    playback.set_lookahead(true);
+    let (mut graph, active) = prepare(&playback)?;
+    let observer = active.unwrap();
+    let start = observer.stats(true);
+    assert!(start.active);
+    assert_eq!((start.anticipative_tracks, start.live_tracks), (1, 1));
+    assert!(!observer.stats(false).active);
+    graph.renderer.seek(24_000);
+    let mut output = [[0.0; 2]; 128];
+    graph.renderer.process(&mut output);
+    assert_eq!(output, expected);
+    let stats = observer.stats(true);
+    assert!(stats.cache_hits > 0);
+    assert_eq!((stats.cache_misses, stats.drop_ticks), (0, 0));
+    drop(graph);
+    assert!(!observer.stats(true).active);
+    playback.set_streaming(true);
+    let (_, disk) = prepare(&playback)?;
+    assert!(disk.is_none());
+    playback.set_streaming(false);
+    playback.set_lookahead(false);
+    assert!(prepare(&playback)?.1.is_none());
+    Ok(())
+}
+
 #[cfg(test)]
 mod hosted_tests {
     use super::*;
-    use ndms_session::Command;
+    use ndms_session::{Command, DeviceKind};
 
     #[test]
     fn approval_binds_only_the_exact_live_device_and_project_generation()
@@ -1653,6 +1765,111 @@ mod hosted_tests {
             binary: None,
         };
         assert!(playback.approve_hosted(&session, stale).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the self-built VST3 note fixture and installed scan/host workers"]
+    fn vst3_instrument_reopens_silently_until_approved_and_matches_live_to_export()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ndms_plugins::{BinaryFormat, StagedBinary, scan_binary};
+        use serde_json::json;
+
+        let path = std::env::var_os("NDMS_TEST_VST3_INSTRUMENT").expect("self-built VST3");
+        let binary =
+            StagedBinary::stage(BinaryFormat::Vst3, std::path::Path::new(&path))?.approve();
+        let worker = installed_host()?;
+        let catalog = scan_binary(
+            &worker.with_file_name("ndms-plugin-scan"),
+            &binary,
+            HOST_WAIT,
+        )?;
+        let plugin_id = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+        assert_eq!(catalog.len(), 1);
+        assert!(catalog[0].instrument && catalog[0].id == plugin_id);
+        let beat = |frame| f64::from(frame) / 24_000.0;
+        let project = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1, "instrument":{"kind":-2}, "volume":1.0, "pan":0.0,
+                "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                    {"pitch":60,"start":beat(13),"length":beat(56),"velocity":1.0}
+                ]}]
+            }]
+        }))?;
+        let mut session = ProjectSession::new(project);
+        let track = session.track_id(0).unwrap();
+        session.apply(
+            session.stamp(),
+            &[Command::InsertHostedInstrument { track, plugin_id }],
+        )?;
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let mut host = PluginHost::open_binary(&worker, plugin_id, &binary, 48_000, HOST_WAIT)?;
+        host.set_parameter(0, 0.25)?;
+        let bytes = host.save_state()?.as_bytes().to_vec();
+        host.close()?;
+        session.apply(
+            session.stamp(),
+            &[Command::SetHostedPluginState {
+                device,
+                expected_state: None,
+                bytes,
+            }],
+        )?;
+        let mut playback = Playback::default();
+        let approval = crate::devices_editor::HostedApproval {
+            stamp: session.stamp(),
+            track,
+            device,
+            plugin_id,
+            binary: Some(binary),
+        };
+        playback.approve_hosted(&session, approval.clone())?;
+        assert!(!playback.hosted_plan(&session)?.is_active());
+        session.apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: false,
+            }],
+        )?;
+        assert!(playback.hosted_plan(&session)?.is_active());
+        let scratch = tempfile::tempdir()?;
+        let saved = scratch.path().join("Instrument.nota");
+        ndms_storage::save_as(session.document(), &saved)?;
+        session.replace(ProjectDocument::open(&saved)?);
+        assert!(!playback.hosted_plan(&session)?.is_active());
+        assert!(playback.approve_hosted(&session, approval.clone()).is_err());
+        let track = session.track_id(0).unwrap();
+        playback.approve_hosted(
+            &session,
+            crate::devices_editor::HostedApproval {
+                stamp: session.stamp(),
+                track,
+                device: session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+                ..approval
+            },
+        )?;
+
+        let cancel = AtomicBool::new(false);
+        let plan = playback.hosted_plan(&session)?;
+        let mut offline = plan.prepare_offline(session.document(), 48_000, &cancel)?;
+        let mut main = [[0.0; 2]; 192];
+        let mut tap = [[0.0; 2]; 192];
+        offline.process_track_tap(&mut main, 0, &mut tap)?;
+        assert_eq!(tap[..77], [[0.0; 2]; 77]);
+        assert_eq!(tap[77..133], [[0.25; 2]; 56]);
+        assert_eq!(tap[133..], [[0.0; 2]; 59]);
+        assert!(main[77][0] > 0.0);
+        let mut graph =
+            plan.prepare_live(session.document(), 48_000, Some(64), Vec::new(), &cancel)?;
+        let mut live = [[0.0; 2]; 192];
+        for block in live.chunks_mut(64) {
+            graph.renderer.process(block);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(graph.renderer.hosted_telemetry().underruns, 0);
+        assert_eq!(live, main);
         Ok(())
     }
 

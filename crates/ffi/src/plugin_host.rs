@@ -14,23 +14,31 @@ use crate::guarded;
 mod catalog;
 mod device;
 mod parameter;
+#[cfg(unix)]
 pub(crate) mod rack_editor;
+#[cfg(unix)]
 mod rack_instrument;
+#[cfg(unix)]
 mod runtime;
+#[cfg(unix)]
 pub(crate) use device::normalized as normalized_stock_value;
+#[cfg(unix)]
 pub(crate) use runtime::Runtime;
 #[cfg(target_os = "macos")]
 pub(crate) use runtime::stock_diagnostic_host;
 
+#[cfg(unix)]
 pub(crate) fn stock_table_id() -> &'static str {
     runtime::STOCK_ID
 }
 
+#[cfg(unix)]
 pub(crate) fn stock_catalog_effect(index: i32) -> bool {
     catalog::entry(index)
         .is_some_and(|entry| !entry.instrument && entry.identifier == runtime::STOCK_ID)
 }
 
+#[cfg(unix)]
 pub(crate) fn catalog_rack_instrument(index: i32) -> Option<ndms_plugins::PluginId> {
     let entry = catalog::entry(index)?;
     entry.instrument.then_some(())?;

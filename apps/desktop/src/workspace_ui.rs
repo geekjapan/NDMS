@@ -81,6 +81,7 @@ impl Desktop {
                 && self.export.is_none();
             let previous = self.settings.current.stream_wav;
             self.settings.show(ctx, can_switch);
+            self.playback.set_lookahead(self.settings.current.lookahead);
             let enabled = self.settings.current.stream_wav;
             if previous != enabled {
                 self.playback.set_streaming(enabled);

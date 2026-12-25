@@ -2,7 +2,9 @@
 // Editor key and diagnostic contracts adapted from Nota's EditorKeys and EngineAutomationWrite.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::collections::{BTreeMap, VecDeque};
+#[cfg(any(test, unix))]
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
 
 use ndms_engine::Renderer;
@@ -10,7 +12,9 @@ use ndms_plugins::{EditorKeyEvent, MAX_EDITOR_KEYS, editor_key_token};
 use ndms_project::ProjectDocument;
 use serde_json::json;
 
-use crate::{NotaEngine, NotaResult, access, guarded};
+#[cfg(target_os = "macos")]
+use crate::NotaResult;
+use crate::{NotaEngine, access, guarded};
 
 #[derive(Default)]
 struct Keys {
@@ -22,9 +26,11 @@ struct Keys {
 static KEYS: LazyLock<Mutex<Keys>> = LazyLock::new(Default::default);
 
 /// The worker's delivery lease supplies releases even when its process exits unexpectedly.
+#[cfg(any(test, unix))]
 #[derive(Default)]
 pub(crate) struct EditorLease(BTreeMap<i32, usize>);
 
+#[cfg(any(test, unix))]
 impl EditorLease {
     pub(crate) fn deliver(&mut self, events: Vec<EditorKeyEvent>) {
         let Ok(mut keys) = KEYS.lock() else { return };
@@ -59,12 +65,14 @@ impl EditorLease {
     }
 }
 
+#[cfg(any(test, unix))]
 impl Drop for EditorLease {
     fn drop(&mut self) {
         self.release();
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn claims() -> Vec<i32> {
     KEYS.lock()
         .map_or_else(|_| Vec::new(), |keys| keys.claimed.clone())

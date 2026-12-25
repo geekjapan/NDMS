@@ -360,16 +360,16 @@ impl Instrument {
             if offset > output.len() {
                 break;
             }
-            if !self.pedals.deliver(*event) {
+            let Some(event) = self.pedals.message(*event) else {
                 continue;
-            }
+            };
             if offset > cursor {
                 device.render_with_key(&mut output[cursor..offset], key_range(cursor, offset));
                 cursor = offset;
             }
             device.event(&MidiEvent {
                 frame_offset: 0,
-                ..*event
+                ..event
             });
         }
         if cursor < output.len() {

@@ -20,6 +20,15 @@ pub extern "C" fn nota_engine_timed_events_selftest(handle: *mut NotaEngine) -> 
     })
 }
 
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_articulation_selftest(handle: *mut NotaEngine) -> i32 {
+    if !access(handle, false, false, |_| true) {
+        return -1;
+    }
+    guarded(-1, ndms_engine::release_diagnostics::articulation_cases)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_midi_ctl_selftest(handle: *mut NotaEngine) -> i32 {
     if !access(handle, false, false, |_| true) {

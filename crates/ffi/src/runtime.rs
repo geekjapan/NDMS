@@ -21,6 +21,13 @@ use ndms_transport::TempoMap;
 
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
+#[derive(Clone, Copy)]
+pub(crate) enum GraphClock {
+    Frame,
+    Beat,
+    SessionGates,
+}
+
 struct GraphSources<'a> {
     document: &'a ProjectDocument,
     overrides: &'a BTreeMap<PathBuf, StreamingPolicy>,
@@ -516,7 +523,7 @@ impl Runtime {
         warp_build: &crate::warp_auto::build::WarpBuild,
         routing_activity: Option<ndms_engine::RoutingActivityPlan>,
         track_ids: &[i32],
-        preserve_beat: bool,
+        clock: GraphClock,
     ) -> Result<(), NotaResult> {
         self.publish_graph_with(
             GraphSources {
@@ -526,7 +533,7 @@ impl Runtime {
                 track_ids,
             },
             routing_activity,
-            preserve_beat,
+            clock,
             false,
         )
     }
@@ -550,7 +557,7 @@ impl Runtime {
                 track_ids,
             },
             Some(routing_activity),
-            false,
+            GraphClock::Frame,
             true,
         )
     }
@@ -559,7 +566,7 @@ impl Runtime {
         &mut self,
         graph: GraphSources<'_>,
         routing_activity: Option<ndms_engine::RoutingActivityPlan>,
-        preserve_beat: bool,
+        clock: GraphClock,
         keep_existing_serial: bool,
     ) -> Result<(), NotaResult> {
         let stamp = self.next_stamp()?;
@@ -573,7 +580,7 @@ impl Runtime {
             self.external_midi
                 .prepare(graph.document.manifest(), graph.track_ids, &mut renderer);
         let outgoing = output.snapshot();
-        let preload = if preserve_beat {
+        let preload = if matches!(clock, GraphClock::Beat) {
             renderer.arrangement_frame_at(outgoing.session_beat)
         } else {
             outgoing.position
@@ -593,10 +600,10 @@ impl Runtime {
         )?;
         readback.hybrid = hybrid;
         let control = output.control();
-        let published = if preserve_beat {
-            control.publish_preserving_beat(stamp, renderer)
-        } else {
-            control.publish(stamp, renderer)
+        let published = match clock {
+            GraphClock::Frame => control.publish(stamp, renderer),
+            GraphClock::Beat => control.publish_preserving_beat(stamp, renderer),
+            GraphClock::SessionGates => control.publish_session_gates(stamp, renderer),
         };
         published.map_err(|_| NotaResult::Unknown)?;
         self.external_midi.commit(external);
@@ -627,7 +634,7 @@ impl Runtime {
                 warp_build,
                 routing_activity,
                 &[],
-                false,
+                GraphClock::Frame,
             )
             .is_err()
         {

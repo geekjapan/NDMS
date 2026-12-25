@@ -157,6 +157,37 @@ async def run(endpoint, playback, approved_data):
             group = await call("group_tracks", {"trackIds": [instrument, track]})
             assert (await call("get_overview"))["tracks"][0]["id"] == group
             assert await call("undo") is True
+            instrument_device = {"track": instrument, "chain": "instrument"}
+            control = (await call("describe_device", {"device": instrument_device}))["parameters"][0]
+            assert await call("add_instrument_param_automation", {"trackId": instrument, "paramId": control["id"]}) == 0
+            assert (await call("list_automation", {"trackId": instrument}))[0]["deviceIndex"] == -1
+            assert await call("undo") is True
+
+            flux = await call("add_instrument_track", {"kind": 11})
+            await call("set_instrument_sidechain", {"trackId": flux, "sourceTrackId": track})
+            sidechain = await call("get_instrument_sidechain", {"trackId": flux})
+            assert sidechain["accepts"] and sidechain["sourceTrackId"] == track
+            assert await call("undo") is True
+            assert (await call("get_instrument_sidechain", {"trackId": flux}))["sourceTrackId"] == -1
+            transfer = await call("move_device_to_track", {
+                "trackId": track, "targetTrackId": flux, "chain": "audio", "index": 1, "copy": True,
+            })
+            assert transfer == {"index": 0, "sidechainCleared": False, "linksDropped": False, "sourceTrackRemoved": False}
+            assert (await call("list_devices", {"trackId": flux}))[0]["builtinKind"] == 4
+            assert await call("undo") is True
+
+            for beat, pitch in [(0, 60), (1, 64)]:
+                clip = await call("add_midi_clip", {"trackId": flux, "startBeat": beat, "lengthBeats": 1})
+                await call("set_clip_notes", {"trackId": flux, "clipIndex": clip, "notes": [
+                    {"pitch": pitch, "start": 0, "length": 0.5, "velocity": 0.75},
+                ]})
+            assert await call("consolidate_clips", {"trackIds": [flux], "startBeat": 0, "endBeat": 2}) == [
+                {"trackId": flux, "clipIndex": 0},
+            ]
+            notes = await call("get_clip_notes", {"trackId": flux, "clipIndex": 0})
+            assert [(note["start"], note["pitch"]) for note in notes] == [(0, 60), (1, 64)]
+            assert await call("undo") is True
+
             assert await call("insert_scene", {"at": 0}) == 0
             await call("set_scene", {"scene": 0, "name": "SDK Test", "tempo": 123})
             await call("add_session_midi_clip", {"trackId": instrument, "scene": 0})
@@ -211,7 +242,7 @@ async def run(endpoint, playback, approved_data):
                 },
                 "tools_list": stats(list_samples),
                 "set_device_params": stats(edit_samples),
-                "validation": "all measured calls succeeded, invalid batch unchanged, rack sibling isolated, grouping, scene and section edits, rack mapping, undo confirmed",
+                "validation": "all measured calls succeeded, invalid batch unchanged, rack sibling isolated, grouping, scene and section edits, stable instrument automation, Flux key, device transfer, MIDI consolidation, rack mapping, undo confirmed",
             }
 
 

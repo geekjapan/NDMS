@@ -13,7 +13,7 @@ use ndms_plugins::{
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
 
-use super::{BinarySelection, Card, HostedApproval, array, read_hosted_state};
+use super::{BinarySelection, Card, HostedApproval, read_hosted_state};
 use crate::{mixer, theme};
 
 mod binaries;
@@ -349,6 +349,17 @@ impl PluginInspector {
             self.binaries.choose_for_device(ui, session, track, plugin);
             return;
         }
+        if self
+            .binaries
+            .instrument(plugin)
+            .is_some_and(|instrument| instrument != (card.stage == DeviceKind::Instrument))
+        {
+            ui.label(theme::secondary(
+                "This plug-in does not match the selected device type.",
+            ));
+            self.binaries.choose_for_device(ui, session, track, plugin);
+            return;
+        }
         if self.processing_allowed(session, card) {
             ui.label(theme::secondary(
                 "Processing allowed for this project session.",
@@ -478,10 +489,16 @@ pub(super) fn supported(card: Card<'_>) -> bool {
 }
 
 pub(super) fn plugin_id(card: Card<'_>) -> Option<PluginId> {
-    if card.stage != DeviceKind::Audio || card.value["builtinKind"].as_i64() != Some(-1) {
-        return None;
+    let plugin = card.value["pluginId"].as_str()?.parse().ok()?;
+    match card.stage {
+        DeviceKind::Audio if card.value["builtinKind"].as_i64() == Some(-1) => Some(plugin),
+        DeviceKind::Instrument
+            if card.value["kind"].as_i64() == Some(-1) && matches!(plugin, PluginId::Vst3(_)) =>
+        {
+            Some(plugin)
+        }
+        _ => None,
     }
-    card.value["pluginId"].as_str()?.parse().ok()
 }
 
 impl Target {
@@ -511,23 +528,10 @@ impl Target {
         if session.stamp().generation != self.generation || !same_binary {
             return false;
         }
-        let Some(index) = session.track_index(self.track) else {
-            return false;
-        };
-        array(&session.document().manifest()["tracks"][index]["devices"])
-            .iter()
-            .enumerate()
-            .find(|(slot, _)| {
-                session.device_id(self.track, DeviceKind::Audio, *slot) == Some(self.device)
-            })
-            .is_some_and(|(slot, value)| {
-                plugin_id(Card {
-                    id: self.device,
-                    stage: DeviceKind::Audio,
-                    slot,
-                    value,
-                }) == Some(self.plugin)
-                    && state_reference(value).is_ok_and(|reference| reference == self.reference)
+        session
+            .hosted_device(self.track, self.device, self.plugin)
+            .is_some_and(|(_, value)| {
+                state_reference(value).is_ok_and(|reference| reference == self.reference)
             })
     }
 }

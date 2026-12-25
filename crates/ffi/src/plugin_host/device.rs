@@ -12,7 +12,9 @@ use ndms_project::ProjectDocument;
 use ndms_racks::{Child, Payload, RackKind, RackState};
 use serde_json::{Value, json};
 
-use super::{autoload_blocked, cached_string, catalog, parameter, runtime};
+#[cfg(unix)]
+use super::runtime;
+use super::{autoload_blocked, cached_string, catalog, parameter};
 use crate::state::{Engine, MASTER_TRACK_ID};
 use crate::{NotaEngine, NotaResult, access, change};
 
@@ -223,6 +225,7 @@ unsafe fn get_state(
     previews: bool,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
+        #[cfg(unix)]
         if let Some(state) = runtime::save_state(engine, track, device) {
             return state.map_or(0, |state| unsafe {
                 copy_state(state.as_bytes(), out, capacity)
@@ -328,6 +331,7 @@ pub unsafe extern "C" fn nota_plugin_set_state(
         if size > BLOB_MAX || (size != 0 && data.is_null()) {
             return Err(NotaResult::Unknown);
         }
+        #[cfg(unix)]
         if size != 0 {
             let bytes = unsafe { std::slice::from_raw_parts(data, size) };
             if let Some(result) = runtime::restore_state(engine, track, device, bytes) {
@@ -473,9 +477,12 @@ pub extern "C" fn nota_track_add_effect_plugin(
         let effect = if let Some(effect) = frozen_device(index, false) {
             effect
         } else {
+            #[cfg(unix)]
             return catalog::entry(index)
                 .and_then(|entry| runtime::approved_stock_insert(engine, track, &entry))
                 .unwrap_or(-1);
+            #[cfg(not(unix))]
+            return -1;
         };
         let track_index = engine.track_index(track);
         engine
@@ -506,6 +513,7 @@ pub extern "C" fn nota_device_plugin_load_state(
     device: i32,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
+        #[cfg(unix)]
         if let Some((state, _, _)) = runtime::status_runtime(engine, track, device) {
             return state;
         }
@@ -528,16 +536,15 @@ pub extern "C" fn nota_device_plugin_load_reason_code(
     device: i32,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
-        runtime::status_runtime(engine, track, device).map_or_else(
-            || {
-                Target::new(engine, track, device)
-                    .and_then(|target| target.read(engine.document().manifest()))
-                    .and_then(|row| row["ndmsPluginLoadReason"].as_i64())
-                    .and_then(|reason| i32::try_from(reason).ok())
-                    .unwrap_or(0)
-            },
-            |(_, reason, _)| reason,
-        )
+        #[cfg(unix)]
+        if let Some((_, reason, _)) = runtime::status_runtime(engine, track, device) {
+            return reason;
+        }
+        Target::new(engine, track, device)
+            .and_then(|target| target.read(engine.document().manifest()))
+            .and_then(|row| row["ndmsPluginLoadReason"].as_i64())
+            .and_then(|reason| i32::try_from(reason).ok())
+            .unwrap_or(0)
     })
 }
 
@@ -548,12 +555,13 @@ pub extern "C" fn nota_device_plugin_load_reason_arg(
     device: i32,
 ) -> *const c_char {
     access(engine, c"".as_ptr(), c"".as_ptr(), |engine| {
-        let detail = runtime::status_runtime(engine, track, device)
-            .map(|(_, _, text)| text)
-            .or_else(|| {
-                Target::new(engine, track, device)?
-                    .read(engine.document().manifest())?["ndmsPluginLoadArgument"].as_str()
-            })
+        #[cfg(unix)]
+        if let Some((_, _, detail)) = runtime::status_runtime(engine, track, device) {
+            return cached_string(detail);
+        }
+        let detail = Target::new(engine, track, device)
+            .and_then(|target| target.read(engine.document().manifest()))
+            .and_then(|row| row["ndmsPluginLoadArgument"].as_str())
             .unwrap_or_default();
         cached_string(detail)
     })
@@ -594,6 +602,7 @@ pub extern "C" fn nota_plugin_param_count(
     device: i32,
 ) -> i32 {
     access(engine, 0, 0, |engine| {
+        #[cfg(unix)]
         if let Some(host) = runtime::attached(engine, track, device) {
             return host.info().parameters.len() as i32;
         }
@@ -623,11 +632,15 @@ fn with_parameter<T: Copy>(
     param: i32,
     fallback: T,
     builtin: impl FnOnce(&ProjectDocument, Target, &Value, usize) -> Option<T>,
-    hosted: impl FnOnce(&mut ndms_plugins::PluginHost, ndms_plugins::ParameterInfo) -> Option<T>,
+    #[cfg(unix)] hosted: impl FnOnce(
+        &mut ndms_plugins::PluginHost,
+        ndms_plugins::ParameterInfo,
+    ) -> Option<T>,
 ) -> T {
     access(engine, fallback, fallback, |engine| {
         let result = || {
             let index = usize::try_from(param).ok()?;
+            #[cfg(unix)]
             if let Some(host) = runtime::attached(engine, track, slot) {
                 let info = host.info().parameters.get(index)?.clone();
                 return hosted(host, info);
@@ -671,6 +684,7 @@ pub extern "C" fn nota_plugin_param_name(
             let id = target.registration(row)?.parameters.get(index)?.id;
             Some(cached_string(&parameter::name(kind, id)?))
         },
+        #[cfg(unix)]
         |_, info| Some(cached_string(&info.name)),
     )
 }
@@ -698,6 +712,7 @@ pub extern "C" fn nota_plugin_param_text(
                 value,
             )?))
         },
+        #[cfg(unix)]
         |host, info| Some(cached_string(&host.parameter_text(info.id).ok()?)),
     )
 }
@@ -722,6 +737,7 @@ pub extern "C" fn nota_plugin_param_steps(
                 registration.parameters.get(index)?.id,
             ))
         },
+        #[cfg(unix)]
         |_, _| Some(0),
     )
 }
@@ -749,6 +765,7 @@ pub extern "C" fn nota_plugin_param_step_text(
                 step,
             )?))
         },
+        #[cfg(unix)]
         |_, _| None,
     )
 }
@@ -778,10 +795,12 @@ pub extern "C" fn nota_plugin_param_id(
             let param = target.registration(row)?.parameters.get(index)?;
             Some(cached_string(param.id))
         },
+        #[cfg(unix)]
         |_, info| Some(cached_string(&info.id.to_string())),
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn normalized(native: f32, info: &ndms_plugins::ParameterInfo) -> f32 {
     if info.max > info.min {
         ((native - info.min) / (info.max - info.min)).clamp(0.0, 1.0)
@@ -804,6 +823,7 @@ pub extern "C" fn nota_plugin_param_default(
         param,
         0.0,
         |_, target, row, index| Some(target.registration(row)?.parameters.get(index)?.default),
+        #[cfg(unix)]
         |_, info| Some(normalized(info.default, &info)),
     )
 }
@@ -855,6 +875,7 @@ pub extern "C" fn nota_plugin_param_get(
         param,
         0.0,
         |doc, target, row, index| parameter_value(doc, target, row, track, index),
+        #[cfg(unix)]
         |host, info| Some(normalized(host.parameter(info.id).ok()?, &info)),
     )
 }
@@ -874,6 +895,7 @@ pub extern "C" fn nota_plugin_param_set(
             return Err(NotaResult::InvalidArg);
         }
         let value = value.clamp(0.0, 1.0);
+        #[cfg(unix)]
         if let Some(host) = runtime::attached(engine, track, device) {
             let info = host
                 .info()

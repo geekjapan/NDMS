@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::time::Duration;
+use std::{net::Ipv4Addr, time::Duration};
 
 use eframe::egui::{self, ScrollArea, Ui};
-use ndms_remote::{Access, Client, Device, HostCapabilities, RemoteEvent, RemoteHub};
+use ndms_remote::{
+    Access, Client, Device, HostCapabilities, PrivateNetwork, RemoteEvent, RemoteHub,
+};
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
 
-use crate::theme;
+use crate::{studio::StudioRuntime, theme};
+
+mod presentation;
 
 pub(crate) struct RemoteAction {
     generation: Option<u64>,
@@ -15,7 +19,8 @@ pub(crate) struct RemoteAction {
 }
 
 enum Intent {
-    Start,
+    StartLoopback(u16),
+    StartPrivate(PrivateNetwork, u16),
     Stop,
     NewCode,
     ClosePairing,
@@ -30,6 +35,129 @@ pub(crate) struct RemotePanel {
     capabilities: HostCapabilities,
     error: Option<String>,
     drain: bool,
+    listen: ListenSettings,
+    presentation: presentation::Presentation,
+}
+
+#[derive(Default)]
+struct ListenSettings {
+    port: String,
+    private_ip: String,
+    client_ips: String,
+    accepted: bool,
+}
+
+impl ListenSettings {
+    fn port(&self) -> Result<u16, &'static str> {
+        let input = self.port.trim();
+        if input.is_empty() {
+            return Ok(0);
+        }
+        input
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or("Enter a port from 1 to 65535, or leave it blank.")
+    }
+
+    fn private_network(&self) -> Result<PrivateNetwork, String> {
+        let address = self
+            .private_ip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "Enter this computer’s private IPv4 address.")?;
+        let peers = self
+            .client_ips
+            .split(',')
+            .map(|text| text.trim().parse::<Ipv4Addr>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Enter allowed client IPv4 addresses separated by commas.")?;
+        PrivateNetwork::new(address, peers).map_err(|error| error.to_string())
+    }
+
+    fn controls(&mut self, ui: &mut Ui, has_project: bool) -> Option<Intent> {
+        ui.label(theme::secondary(
+            "Remote is stopped. Choose how clients can connect.",
+        ));
+        let port_changed = ui
+            .horizontal(|ui| {
+                ui.label("TCP port");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.port)
+                        .hint_text("Automatic")
+                        .desired_width(90.0)
+                        .char_limit(5),
+                )
+                .changed()
+            })
+            .inner;
+        if port_changed || !has_project {
+            self.accepted = false;
+        }
+        let port = self.port();
+        if let Err(message) = port {
+            ui.colored_label(theme::DANGER, message);
+        }
+        if let Ok(port) = port
+            && ui
+                .add_enabled(has_project, theme::primary_button("Start on this computer"))
+                .clicked()
+        {
+            self.accepted = false;
+            return Some(Intent::StartLoopback(port));
+        }
+        ui.label(theme::secondary(
+            "Use a fixed port for a local USB forward.",
+        ));
+        ui.collapsing("Private network · unencrypted HTTP", |ui| {
+            ui.colored_label(theme::DANGER, "Plaintext HTTP and WebSocket");
+            ui.label(
+                "Someone who can observe or interfere with this network can read pairing codes, +                 session tokens, project data and control messages. Start only on a network you +                 trust. Control approval permits transport and editing actions.",
+            );
+            ui.label("This computer’s private IPv4 address");
+            let address_changed = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.private_ip)
+                        .desired_width(160.0)
+                        .char_limit(15),
+                )
+                .changed();
+            ui.label("Allowed client IPv4 addresses (comma-separated)");
+            let peers_changed = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.client_ips)
+                        .desired_width(ui.available_width())
+                        .char_limit(272),
+                )
+                .changed();
+            if address_changed || peers_changed {
+                self.accepted = false;
+            }
+            let network = self.private_network();
+            if let Err(message) = &network
+                && !(self.private_ip.is_empty() && self.client_ips.is_empty())
+            {
+                ui.colored_label(theme::DANGER, message);
+            }
+            ui.add_enabled_ui(has_project && network.is_ok() && port.is_ok(), |ui| {
+                ui.checkbox(&mut self.accepted, "I trust this network and accept plaintext access for this start.");
+            });
+            if let (Ok(network), Ok(port)) = (network, port)
+                && ui
+                    .add_enabled(
+                        has_project && self.accepted,
+                        theme::primary_button("Start private network access"),
+                    )
+                    .clicked()
+            {
+                self.accepted = false;
+                return Some(Intent::StartPrivate(network, port));
+            }
+            None
+        })
+        .body_returned
+        .flatten()
+    }
 }
 
 impl RemotePanel {
@@ -37,9 +165,30 @@ impl RemotePanel {
         self.hub.address().is_some()
     }
 
-    pub(crate) fn set_host_capabilities(&mut self, capabilities: HostCapabilities) {
+    pub(crate) fn has_active_clients(&self) -> bool {
+        self.running() && self.hub.has_active_clients()
+    }
+
+    pub(crate) fn set_host_capabilities(&mut self, mut capabilities: HostCapabilities) {
+        capabilities.macros = self.presentation.has_controls();
+        capabilities.xy = capabilities.macros;
         self.hub.set_host_capabilities(capabilities);
         self.capabilities = capabilities;
+    }
+
+    pub(crate) fn present(
+        &mut self,
+        session: &ProjectSession,
+        runtime: &StudioRuntime,
+        classic: bool,
+    ) {
+        self.presentation
+            .update(&self.hub, session, runtime, classic);
+        if !self.capabilities.macros && self.presentation.has_controls() {
+            self.capabilities.macros = true;
+            self.capabilities.xy = true;
+            self.hub.set_host_capabilities(self.capabilities);
+        }
     }
 
     pub(crate) fn suspend(&self) -> Vec<RemoteEvent> {
@@ -47,6 +196,8 @@ impl RemotePanel {
     }
 
     pub(crate) fn stop(&mut self) {
+        self.listen.accepted = false;
+        self.presentation.clear();
         if self.running() {
             self.hub.stop();
             self.drain = true;
@@ -63,12 +214,17 @@ impl RemotePanel {
         session: Option<&ProjectSession>,
     ) -> Option<RemoteAction> {
         let mut action = None;
-        ui.label(theme::secondary(
-            "Accept connections from clients on this Mac over loopback.",
-        ));
         theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(address) = self.hub.address() {
+                if self.hub.is_private() {
+                    ui.colored_label(
+                        theme::DANGER,
+                        "Private network active · pairing and control traffic are unencrypted",
+                    );
+                } else {
+                    ui.label(theme::secondary("Loopback only"));
+                }
                 ui.horizontal(|ui| {
                     ui.colored_label(theme::GREEN, "Listening");
                     ui.hyperlink_to(
@@ -96,15 +252,7 @@ impl RemotePanel {
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             } else {
-                ui.horizontal(|ui| {
-                    ui.label(theme::secondary("Remote is stopped."));
-                    if ui
-                        .add_enabled(session.is_some(), theme::primary_button("Start Remote"))
-                        .clicked()
-                    {
-                        action = Some(Intent::Start);
-                    }
-                });
+                action = self.listen.controls(ui, session.is_some());
                 if session.is_none() {
                     ui.label(theme::secondary("Open a project first."));
                 }
@@ -151,7 +299,10 @@ impl RemotePanel {
         if !matches!(&action.intent, Intent::Stop)
             && (action.generation != generation
                 || (generation.is_none()
-                    && matches!(&action.intent, Intent::Start | Intent::NewCode)))
+                    && matches!(
+                        &action.intent,
+                        Intent::StartLoopback(_) | Intent::StartPrivate(_, _) | Intent::NewCode
+                    )))
         {
             self.error = Some("Open the project and try the Remote action again.".into());
             return;
@@ -163,9 +314,17 @@ impl RemotePanel {
 
     fn handle(&mut self, intent: Intent) -> Result<(), String> {
         match intent {
-            Intent::Start => {
-                self.hub.start(0).map_err(|error| {
+            Intent::StartLoopback(port) => {
+                self.hub.start(port).map_err(|error| {
                     format!("Could not start Remote on loopback · {}.", error.kind())
+                })?;
+            }
+            Intent::StartPrivate(network, port) => {
+                self.hub.start_private(network, port).map_err(|error| {
+                    format!(
+                        "Could not start Remote on the private network · {}.",
+                        error.kind()
+                    )
                 })?;
             }
             Intent::Stop => self.stop(),
@@ -289,7 +448,7 @@ mod tests {
         assert!(panel.error.is_some());
         assert!(panel.hub.active_pairing_code().is_none());
 
-        mutate(&mut panel, &session, Intent::Start);
+        mutate(&mut panel, &session, Intent::StartLoopback(0));
         let address = panel.hub.address().unwrap();
         assert!(address.ip().is_loopback());
         assert!(TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok());
@@ -320,7 +479,7 @@ mod tests {
         panel.dispatch(
             RemoteAction {
                 generation: Some(original.stamp().generation),
-                intent: Intent::Start,
+                intent: Intent::StartLoopback(0),
             },
             Some(&replacement),
         );

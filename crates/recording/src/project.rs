@@ -516,7 +516,7 @@ fn fold_midi(
             MidiEventKind::PolyPressure { pitch, value } => placement.events.push(json!({
                 "beat": beat(frame) - start_beat, "channel": channel + 1, "pitch": pitch, "pressure": value
             })),
-            MidiEventKind::ArticulationAction(_) => {}
+            MidiEventKind::ArticulationAction(_) | MidiEventKind::AddressedPedal { .. } => {}
             MidiEventKind::Articulation { index } => articulation[usize::from(channel)] = Some(index),
         }
     }

@@ -678,7 +678,14 @@ impl InstrumentRack {
             };
             self.routed.clear();
             if let Some(pad) = &branch.pad {
-                route_pad(pad, pads, &groups, events, &mut self.routed);
+                route_pad(
+                    pad,
+                    pads,
+                    &groups,
+                    events,
+                    &mut self.routed,
+                    matches!(source, Source::Hosted(_)),
+                );
             } else if self.drum_time.is_none() {
                 let incoming = if branch.midi.is_some() {
                     events
@@ -889,11 +896,22 @@ fn route_pad(
     groups: &[i32; 128],
     input: &[MidiEvent],
     output: &mut Vec<MidiEvent>,
+    hosted: bool,
 ) {
     let mut last_hit = None;
     for event in input.iter().take(EVENT_CAPACITY) {
         let tuned = |pitch| (i32::from(pitch) + pad.tune).clamp(0, 127) as u8;
         let kind = match event.kind {
+            MidiEventKind::ArticulationAction(_)
+            | MidiEventKind::ControlChange {
+                controller: 64 | 66,
+                ..
+            }
+            | MidiEventKind::AddressedPedal { .. }
+                if hosted =>
+            {
+                event.kind
+            }
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,

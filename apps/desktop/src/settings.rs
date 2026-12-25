@@ -105,6 +105,10 @@ impl Language {
             "Tools" => "ツール",
             "Settings…" => "設定…",
             "Settings" => "設定",
+            "Lookahead for eligible audio tracks" => "対応する音声トラックを先読みする",
+            "Lookahead uses background workers for audio clips in memory. Other tracks use live processing." => {
+                "メモリ上の音声クリップをバックグラウンドで先読みし、それ以外のトラックは再生時に処理します。"
+            }
             "Stream arrangement WAVs from disk" => "アレンジメントの WAV をディスクから読み込む",
             "Switch while stopped. This disconnects audio output. Warp, clip loops and Session audio require memory playback." => {
                 "停止中に切り替えると出力を切断します。ワープ、クリップ内ループ、Session 音声はメモリ再生が必要です。"
@@ -174,6 +178,7 @@ pub struct Preferences {
     pub language: Language,
     pub classic: bool,
     pub stream_wav: bool,
+    pub lookahead: bool,
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
 }
 
@@ -369,6 +374,9 @@ impl Settings {
             ui.add_enabled(can_change_storage, egui::Checkbox::new(&mut draft.stream_wav, tr("Stream arrangement WAVs from disk")));
             ui.small(tr("Switch while stopped. This disconnects audio output. Warp, clip loops and Session audio require memory playback."));
             ui.separator();
+            ui.add_enabled(can_change_storage && !draft.stream_wav, egui::Checkbox::new(&mut draft.lookahead, tr("Lookahead for eligible audio tracks")));
+            ui.small(tr("Lookahead uses background workers for audio clips in memory. Other tracks use live processing."));
+            ui.separator();
             ui.strong(tr("Keyboard shortcuts"));
             egui::ScrollArea::vertical()
                 .max_height(275.0)
@@ -419,6 +427,7 @@ impl Settings {
         }
         if !can_change_storage {
             draft.stream_wav = self.current.stream_wav;
+            draft.lookahead = self.current.lookahead;
         }
         if apply {
             self.current = self.draft.take().unwrap();

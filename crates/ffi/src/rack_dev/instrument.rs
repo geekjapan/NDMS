@@ -34,6 +34,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_name(
         chain,
         c"".as_ptr(),
         |child| Some(string_pointer(instrument_name(child))),
+        #[cfg(unix)]
         |node| Some(string_pointer(&node.info().descriptor.name)),
     )
 }
@@ -64,6 +65,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_count(
         chain,
         0,
         |child| Some(instrument_param_count(child)),
+        #[cfg(unix)]
         |node| i32::try_from(node.info().parameters.len()).ok(),
     )
 }
@@ -83,6 +85,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_name(
         chain,
         c"".as_ptr(),
         |child| instrument_param_name(child, param).map(string_pointer),
+        #[cfg(unix)]
         |node| {
             Some(string_pointer(
                 &node
@@ -110,6 +113,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_id(
         chain,
         c"".as_ptr(),
         |child| instrument_param_id(child, param).map(string_pointer),
+        #[cfg(unix)]
         |node| {
             Some(string_pointer(
                 &node
@@ -138,6 +142,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_get(
         chain,
         0.0,
         |child| instrument_param_value(child, param),
+        #[cfg(unix)]
         |node| {
             let parameter = node
                 .info()
@@ -167,6 +172,7 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_default(
         chain,
         0.0,
         |child| instrument_param_default(child, param),
+        #[cfg(unix)]
         |node| {
             let parameter = node.info().parameters.get(usize::try_from(param).ok()?)?;
             Some(crate::plugin_host::normalized_stock_value(

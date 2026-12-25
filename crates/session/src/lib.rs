@@ -167,7 +167,15 @@ impl EditPreview {
     }
 }
 
+/// Maximum distinct whole-track and instrument-part sidechain routes.
+pub const SIDECHAIN_ROUTE_CAPACITY: usize = device::SIDECHAIN_ROUTE_CAPACITY;
+
 impl ProjectSession {
+    /// Saved source addresses shared by audio effects, racks and instruments.
+    pub fn sidechain_routes(&self) -> std::collections::BTreeSet<(usize, i64)> {
+        device::sidechain_keys(self.document().manifest())
+    }
+
     pub fn new(document: ProjectDocument) -> Self {
         let current = Snapshot {
             ids: Arc::new(Identities::new(document.manifest())),

@@ -244,6 +244,43 @@ impl MidiPlayer {
         )
     }
 
+    /// Rebind a player after a gate or articulation map edit with stable track IDs.
+    pub fn rebind_session(
+        &mut self,
+        old: &MidiTimeline,
+        next: &MidiTimeline,
+        replacement: &mut Self,
+    ) -> bool {
+        if self.timeline_identity != old.identity
+            || replacement.timeline_identity != next.identity
+            || old.sample_rate != next.sample_rate
+            || old.scenes.len() != next.scenes.len()
+            || old.tracks.len() != next.tracks.len()
+        {
+            return false;
+        }
+        for (track, source) in self.sources.iter().enumerate() {
+            if let Source::Slot { index, .. } = *source {
+                let Some(before) = old.tracks[track].slots.get(index) else {
+                    return false;
+                };
+                let Some(after) = next.tracks[track].slots.get(index) else {
+                    return false;
+                };
+                if before.scene != after.scene
+                    || before.length() != after.length()
+                    || before.looped() != after.looped()
+                {
+                    return false;
+                }
+            }
+        }
+        self.articulation
+            .adopt_prepared_storage(&mut replacement.articulation);
+        self.timeline_identity = next.identity;
+        true
+    }
+
     pub fn position(&self) -> u64 {
         self.position
     }
@@ -1140,7 +1177,7 @@ impl MidiPlayer {
                 }
             }
             self.scratch.sort_unstable_by_key(|entry| entry.key());
-            if timeline.has_articulations {
+            if timeline.has_articulations || self.articulation.has_holds() {
                 self.articulation
                     .filter(&mut self.scratch, self.position..next)?;
             }

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Loopback-only phone control. Constructing a hub does not open a listener.
+//! Phone control. Constructing a hub does not open a listener.
 //! The host calls `tick` on its project and transport owner thread.
 
+mod controls;
+mod listener_policy;
+mod local_address;
 mod network;
 mod pairing;
 mod protocol;
@@ -16,13 +19,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ndms_session::{Command, ProjectSession, TrackId};
+use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use ndms_transport::{TempoMap, Transport};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
+pub use controls::{ControlBinding, ControlDevice, ControlKnob, ControlPage, TrackControls};
+pub use listener_policy::PrivateNetwork;
 pub use pairing::{Access, Device, PairingCode};
 
+use listener_policy::ListenerPolicy;
 use pairing::Pairing;
 use protocol::{Action, ClientSettings, Packet, Request, VERSION};
 
@@ -180,9 +186,12 @@ struct Core {
     queue: VecDeque<Queued>,
     suspended: bool,
     generation: u64,
+    catalog_revision: u64,
     catalog: snapshot::Catalog,
     flags: TransportFlags,
     extras: Vec<Value>,
+    presentation_generation: u64,
+    controls: controls::Catalog,
     selected_track: Option<TrackId>,
     capabilities: HostCapabilities,
 }
@@ -201,6 +210,8 @@ struct Peer {
     pedals: BTreeSet<(TrackId, u8, u8)>,
     gestures: HashMap<(TrackId, Fader), f64>,
     macro_gesture: Option<MacroGesture>,
+    control_cursor: controls::Cursor,
+    control_gesture: Option<controls::Gesture>,
     direct: mpsc::Sender<Value>,
     snapshot: watch::Sender<Arc<Vec<Value>>>,
     closed: watch::Sender<Option<&'static str>>,
@@ -230,6 +241,7 @@ struct MacroGesture {
 struct Queued {
     connection: u64,
     generation: u64,
+    revision: u64,
     action: QueuedAction,
 }
 
@@ -255,9 +267,12 @@ impl RemoteHub {
                 queue: VecDeque::new(),
                 suspended: false,
                 generation: 0,
+                catalog_revision: 0,
                 catalog: snapshot::Catalog::default(),
                 flags: TransportFlags::default(),
                 extras: Vec::new(),
+                presentation_generation: 0,
+                controls: controls::Catalog::default(),
                 selected_track: None,
                 capabilities: HostCapabilities::default(),
             })),
@@ -267,10 +282,37 @@ impl RemoteHub {
 
     /// Explicitly enable Remote on IPv4 loopback. A zero port asks the OS for a free port.
     pub fn start(&mut self, port: u16) -> io::Result<SocketAddr> {
-        if let Some(addr) = self.address() {
-            return Ok(addr);
+        if let Some(server) = &self.server
+            && !server.private
+        {
+            return Ok(server.address);
         }
-        let server = network::Running::start(port, Arc::clone(&self.core), self.name.clone())?;
+        self.start_listening(ListenerPolicy::Loopback, port)
+    }
+
+    /// Start plaintext HTTP and WebSocket on the selected local private address.
+    /// Callers must show the transport risks and obtain approval for this start.
+    /// Starting clears the previous pairing code and trusted devices.
+    pub fn start_private(&mut self, network: PrivateNetwork, port: u16) -> io::Result<SocketAddr> {
+        self.start_listening(ListenerPolicy::Private(network), port)
+    }
+
+    fn start_listening(&mut self, policy: ListenerPolicy, port: u16) -> io::Result<SocketAddr> {
+        if self.server.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Stop Remote before changing network access.",
+            ));
+        }
+        // The listener cannot authorize a WebSocket until the previous grants are cleared.
+        let mut core = lock(&self.core);
+        let private = policy.is_private();
+        let server =
+            network::Running::start(policy, port, Arc::clone(&self.core), self.name.clone())?;
+        if private {
+            core.pairing.clear_grants();
+            core.queue.clear();
+        }
         let addr = server.address;
         self.server = Some(server);
         Ok(addr)
@@ -278,6 +320,7 @@ impl RemoteHub {
 
     /// Mark every connected peer for release. Call `tick` to deliver note-offs to the host.
     pub fn stop(&mut self) {
+        let private = self.server.as_ref().is_some_and(|server| server.private);
         if let Some(server) = self.server.take() {
             server.stop();
         }
@@ -285,11 +328,20 @@ impl RemoteHub {
         for peer in core.connections.values_mut() {
             peer.close("bye");
         }
-        core.pairing.invalidate_code();
+        if private {
+            core.pairing.clear_grants();
+            core.queue.clear();
+        } else {
+            core.pairing.invalidate_code();
+        }
     }
 
     pub fn address(&self) -> Option<SocketAddr> {
         self.server.as_ref().map(|server| server.address)
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.server.as_ref().is_some_and(|server| server.private)
     }
 
     pub fn pairing_code(&self) -> io::Result<PairingCode> {
@@ -325,6 +377,13 @@ impl RemoteHub {
             .collect()
     }
 
+    pub fn has_active_clients(&self) -> bool {
+        lock(&self.core)
+            .connections
+            .values()
+            .any(|peer| peer.device.is_some() && !peer.is_closed())
+    }
+
     pub fn set_access(&self, device_id: &str, access: Access) -> bool {
         let mut core = lock(&self.core);
         let changed = core.pairing.set_access(device_id, access);
@@ -336,6 +395,7 @@ impl RemoteHub {
             {
                 peer.gestures.clear();
                 peer.macro_gesture = None;
+                peer.control_gesture = None;
             }
         }
         changed
@@ -383,6 +443,7 @@ impl RemoteHub {
             peer.release_pedals(connection, generation, &mut events, |_| true);
             peer.gestures.clear();
             peer.macro_gesture = None;
+            peer.control_gesture = None;
         }
         events
     }
@@ -395,7 +456,8 @@ impl RemoteHub {
     /// Supply presentation messages the desktop already derives from the live engine.
     pub fn set_presentation(&self, generation: u64, messages: &[Value]) {
         let mut core = lock(&self.core);
-        if core.generation == generation {
+        if core.generation <= generation {
+            core.presentation_generation = generation;
             core.extras = messages
                 .iter()
                 .filter(|message| {
@@ -417,6 +479,16 @@ impl RemoteHub {
                 .take(16)
                 .cloned()
                 .collect();
+        }
+    }
+
+    pub fn set_controls(&self, stamp: Stamp, tracks: Vec<TrackControls>) {
+        let mut core = lock(&self.core);
+        if core.generation <= stamp.generation {
+            core.controls = controls::Catalog {
+                stamp: Some(stamp),
+                tracks,
+            };
         }
     }
 
@@ -447,6 +519,29 @@ fn lock(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
 }
 
 impl Peer {
+    fn control(
+        &mut self,
+        session: &mut ProjectSession,
+        track: TrackId,
+        phase: u8,
+        kind: controls::GestureKind,
+        bindings: [Option<ControlBinding>; 2],
+        values: [f64; 2],
+    ) {
+        if phase == 1 {
+            self.control_gesture = Some(controls::Gesture::new(
+                session.stamp(),
+                track,
+                kind,
+                bindings,
+            ));
+        } else if phase == 2
+            && let Some(gesture) = self.control_gesture.take()
+        {
+            gesture.finish(session, track, kind, &bindings, values);
+        }
+    }
+
     fn release_pedals(
         &mut self,
         connection: u64,
@@ -610,6 +705,7 @@ impl Core {
         self.queue.push_back(Queued {
             connection,
             generation,
+            revision: self.catalog_revision,
             action,
         });
         true
@@ -666,13 +762,23 @@ impl Core {
         self.flags = TransportFlags::from_manifest(session.document().manifest());
         if project_changed {
             self.generation = generation;
+        }
+        if self.presentation_generation != generation {
             self.extras.clear();
+        }
+        if self
+            .controls
+            .stamp
+            .is_some_and(|stamp| stamp.generation != generation)
+        {
+            self.controls = controls::Catalog::default();
         }
         if self.connections.is_empty() {
             self.queue.clear();
             return events;
         }
         self.catalog = snapshot::Catalog::from_session(session);
+        let before = session.stamp();
         for (&connection, peer) in &mut self.connections {
             let closed = peer.is_closed();
             let clear_pedals = closed
@@ -698,14 +804,21 @@ impl Core {
             if project_changed {
                 peer.gestures.clear();
                 peer.macro_gesture = None;
+                peer.control_gesture = None;
+                peer.control_cursor = controls::Cursor::default();
             }
-            peer.selection.track = self.catalog.choose_track(
+            let selected = self.catalog.choose_track(
                 peer.selection.track,
                 peer.selection
                     .follow
                     .then_some(self.selected_track)
                     .flatten(),
             );
+            if selected != peer.selection.track {
+                peer.control_cursor = controls::Cursor::default();
+                peer.control_gesture = None;
+            }
+            peer.selection.track = selected;
         }
         self.connections.retain(|_, peer| !peer.is_closed());
 
@@ -734,12 +847,20 @@ impl Core {
                         peer.release(connection, &mut events, |pitch, _| held.contains(&pitch))
                     }
                     QueuedAction::Command(Action::Panic) => {
+                        peer.control_gesture = None;
                         peer.release(connection, &mut events, |_, _| false);
                         // The issuing peer is temporarily absent from self.connections.
                         peer.pedals.retain(|&key| !self.pedal_held(key));
                         peer.release_pedals(connection, generation, &mut events, |_| true);
                     }
                     QueuedAction::Command(action) => {
+                        if action.needs_current_layout()
+                            && queued.revision != session.stamp().revision
+                        {
+                            peer.control_gesture = None;
+                            self.connections.insert(connection, peer);
+                            continue;
+                        }
                         if !self.capabilities.supports(&action) {
                             peer.send(json!({"t":"toast","msg":"The host does not support this operation."}));
                         } else if !action.needs_control() || device.access == Access::Control {
@@ -758,6 +879,20 @@ impl Core {
                 }
             }
             self.connections.insert(connection, peer);
+        }
+        self.catalog_revision = session.stamp().revision;
+        if session.stamp() != before {
+            events.retain(|event| {
+                !matches!(
+                    event.action,
+                    HostAction::Scene { .. }
+                        | HostAction::Launch { .. }
+                        | HostAction::StopSlot { .. }
+                        | HostAction::StopAll
+                        | HostAction::Cancel { .. }
+                        | HostAction::CancelScene { .. }
+                )
+            });
         }
         self.catalog.refresh_mixer(session);
         snapshot::push(self, session, transport, host);
@@ -783,6 +918,10 @@ impl Core {
         let generation = self.generation;
         match action {
             A::Track { id } if self.catalog.playable(id) => {
+                if track != Some(id) {
+                    peer.control_gesture = None;
+                    peer.control_cursor = controls::Cursor::default();
+                }
                 peer.selection.track = Some(id);
                 peer.selection.follow = false;
             }
@@ -791,16 +930,40 @@ impl Core {
                 peer.selection.track = self
                     .catalog
                     .choose_track(track, on.then_some(self.selected_track).flatten());
+                if peer.selection.track != track {
+                    peer.control_gesture = None;
+                    peer.control_cursor = controls::Cursor::default();
+                }
             }
-            A::Mfollow { on: false } => peer.macro_gesture = None,
+            A::Mfollow { on: false } => {
+                peer.macro_gesture = None;
+                peer.control_gesture = None;
+            }
             A::Sub { s, i, id } => {
-                peer.selection.screen = clean_screen(&s);
+                let screen = clean_screen(&s);
+                if screen != peer.selection.screen {
+                    peer.control_gesture = None;
+                }
+                peer.selection.screen = screen;
                 if device.access == Access::Control
                     && self.capabilities.macros
                     && peer.selection.screen == "Macros"
                     && let Some(i) = i.filter(|&i| i >= 0)
                     && id.is_none_or(|id| track == Some(id))
                 {
+                    if let Some(surface) = self.controls.on_track(track) {
+                        let cursor = peer.control_cursor.choose(
+                            surface,
+                            "deviceAt",
+                            i,
+                            peer.selection.macro_pages != 0,
+                        );
+                        if cursor != peer.control_cursor {
+                            peer.control_cursor = cursor;
+                            peer.control_gesture = None;
+                        }
+                        return None;
+                    }
                     return Some(HostAction::Navigate {
                         track: track?,
                         direction: i,
@@ -1011,7 +1174,31 @@ impl Core {
             A::CancelScene { i } if i < self.catalog.scenes => {
                 return Some(HostAction::CancelScene { scene: i });
             }
-            A::Xy { v, v2, ph, s } if ph <= 2 => {
+            A::Xy { v, v2, ph, s, i } if ph <= 2 && i <= 2 => {
+                if self.controls.stamp.is_some() {
+                    if self.controls.stamp != Some(session.stamp())
+                        || s == "tilt"
+                        || peer.selection.screen != "XY"
+                    {
+                        peer.control_gesture = None;
+                        return None;
+                    }
+                    let track = track?;
+                    let (_, pair) = self.controls.on_track(Some(track))?.xy.as_ref()?;
+                    let bindings = [
+                        (i != 2).then(|| pair[0].binding.clone()),
+                        (i != 1).then(|| pair[1].binding.clone()),
+                    ];
+                    peer.control(
+                        session,
+                        track,
+                        ph,
+                        controls::GestureKind::Xy(i),
+                        bindings,
+                        [v, v2],
+                    );
+                    return None;
+                }
                 let source = if s == "tilt" { s } else { "pad".into() };
                 return Some(HostAction::Xy {
                     track: track?,
@@ -1030,6 +1217,34 @@ impl Core {
                 pg,
             } if i < 8 && ph <= 2 => {
                 let track = track?;
+                if self.controls.stamp.is_some() {
+                    if self.controls.stamp != Some(session.stamp())
+                        || id.is_some_and(|id| id != track)
+                        || peer.selection.screen != "Macros"
+                    {
+                        peer.control_gesture = None;
+                        return None;
+                    }
+                    let surface = self.controls.on_track(Some(track))?;
+                    let Some(knob) = peer.control_cursor.knob(
+                        surface,
+                        i,
+                        (di, pg),
+                        peer.selection.macro_pages != 0,
+                    ) else {
+                        peer.control_gesture = None;
+                        return None;
+                    };
+                    peer.control(
+                        session,
+                        track,
+                        ph,
+                        controls::GestureKind::Macro(i),
+                        [Some(knob.binding.clone()), None],
+                        [v, 0.0],
+                    );
+                    return None;
+                }
                 if ph == 1 && id.is_none_or(|id| id == track) {
                     peer.macro_gesture = Some(MacroGesture {
                         track,
@@ -1060,6 +1275,27 @@ impl Core {
                     "track" | "device" | "page" | "deviceAt" | "pageAt"
                 ) && (-1..=127).contains(&i) =>
             {
+                if self.controls.stamp.is_some() {
+                    if self.controls.stamp != Some(session.stamp())
+                        || peer.selection.screen != "Macros"
+                    {
+                        return None;
+                    }
+                    if s == "track" {
+                        peer.selection.track = self.catalog.step_track(track, i);
+                        peer.selection.follow = false;
+                        peer.control_cursor = controls::Cursor::default();
+                    } else if let Some(surface) = self.controls.on_track(track) {
+                        peer.control_cursor = peer.control_cursor.choose(
+                            surface,
+                            &s,
+                            i,
+                            peer.selection.macro_pages != 0,
+                        );
+                    }
+                    peer.control_gesture = None;
+                    return None;
+                }
                 return Some(HostAction::Navigate {
                     track: track?,
                     direction: i,

@@ -14,7 +14,7 @@ use std::{
 
 use crossbeam_queue::ArrayQueue;
 use ndms_engine::{ExternalMidiOutput, Renderer};
-use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_midi::{MidiEvent, MidiEventKind, PedalRoutes};
 use serde_json::Value;
 
 const CAPACITY: usize = 4096;
@@ -69,13 +69,32 @@ impl Route {
             && settings["channel"].as_u64().unwrap_or(1) == u64::from(self.channel) + 1
     }
 
-    fn submit(&self, events: &[MidiEvent], sample_rate: u32) {
+    fn submit(&self, events: &[MidiEvent], sample_rate: u32, pedals: &mut [PedalRoutes; 2]) {
         if events.is_empty() || sample_rate == 0 || self.status.load(Relaxed) != 1 {
             return;
         }
         let start = Instant::now();
         for event in events {
+            let pedal = match event.kind {
+                MidiEventKind::ControlChange {
+                    controller: controller @ (64 | 66),
+                    value,
+                } => Some((controller, value, false)),
+                MidiEventKind::AddressedPedal {
+                    controller: controller @ (64 | 66),
+                    value,
+                } => Some((controller, value, true)),
+                _ => None,
+            };
+            if let Some((controller, value, addressed)) = pedal
+                && !pedals[usize::from(controller == 66)]
+                    .apply(event.channel, addressed, value >= 64)
+                    .0
+            {
+                continue;
+            }
             let payload = if event.kind == MidiEventKind::AllNotesOff {
+                pedals.fill(PedalRoutes::default());
                 Payload::Flush
             } else if let Some(word) = wire_word(self.channel, event.kind) {
                 Payload::Wire(word)
@@ -116,15 +135,25 @@ impl Route {
     }
 }
 
-struct Producer(Arc<Route>);
+struct Producer {
+    route: Arc<Route>,
+    pedals: [PedalRoutes; 2],
+    last_epoch: u64,
+}
 
 impl ExternalMidiOutput for Producer {
     fn submit(&mut self, events: &[MidiEvent], rate: u32) {
-        self.0.submit(events, rate);
+        let epoch = self.route.epoch.load(Acquire);
+        if epoch != self.last_epoch {
+            self.pedals.fill(PedalRoutes::default());
+            self.last_epoch = epoch;
+        }
+        self.route.submit(events, rate, &mut self.pedals);
     }
 
     fn flush(&mut self) {
-        self.0.flush();
+        self.pedals.fill(PedalRoutes::default());
+        self.route.flush();
     }
 }
 
@@ -137,7 +166,8 @@ fn wire_word(channel: u8, kind: MidiEventKind) -> Option<u32> {
         MidiEventKind::NoteOff {
             pitch, velocity, ..
         } => (0x80, pitch, velocity),
-        MidiEventKind::ControlChange { controller, value } => (0xb0, controller, value),
+        MidiEventKind::ControlChange { controller, value }
+        | MidiEventKind::AddressedPedal { controller, value } => (0xb0, controller, value),
         MidiEventKind::PolyPressure { pitch, value } => (0xa0, pitch, value),
         MidiEventKind::ChannelPressure { value } => (0xd0, value, 0),
         MidiEventKind::PitchBend { value } => (0xe0, value as u8 & 127, (value >> 7) as u8 & 127),
@@ -217,7 +247,14 @@ impl Routes {
                     |binding| Arc::clone(&binding.route),
                 );
             let audible = !instrument["bypassed"].as_bool().unwrap_or(false)
-                && renderer.connect_external_midi(index, Box::new(Producer(route.clone())));
+                && renderer.connect_external_midi(
+                    index,
+                    Box::new(Producer {
+                        route: route.clone(),
+                        pedals: Default::default(),
+                        last_epoch: route.epoch.load(Acquire),
+                    }),
+                );
             bindings.insert(id, Binding { route, audible });
         }
         Prepared(bindings)
@@ -564,9 +601,9 @@ mod tests {
                 .pop()
                 .expect("the renderer emitted external MIDI");
             assert!(matches!(first.payload, Payload::Wire(0x2092_3c5b)));
-            route.submit(&[key; CAPACITY], 48_000);
+            route.submit(&[key; CAPACITY], 48_000, &mut Default::default());
             assert_eq!(route.queue.len(), CAPACITY);
-            route.submit(&[key; 5], 48_000);
+            route.submit(&[key; 5], 48_000, &mut Default::default());
             track
         });
         assert!(track > 0);
@@ -589,12 +626,54 @@ mod tests {
             pitch: 61,
             velocity: 0,
         });
-        route.submit(&[on; CAPACITY], 48_000);
-        route.submit(&[off], 48_000);
+        route.submit(&[on; CAPACITY], 48_000, &mut Default::default());
+        route.submit(&[off], 48_000, &mut Default::default());
         assert_eq!(route.dropped.load(Relaxed), 1);
         assert!(route.emergency_release.load(Acquire));
-        route.submit(&[on], 48_000);
+        route.submit(&[on], 48_000, &mut Default::default());
         assert_eq!(route.dropped.load(Relaxed), 2);
         assert_eq!(route.queue.pop().unwrap().epoch, 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn external_producer_only_releases_shared_physical_pedal_after_both_sources() {
+    let route = Arc::new(Route::new("fixture", "fixture", "", 0));
+    route.status.store(1, Relaxed);
+    let mut sender = Producer {
+        route: route.clone(),
+        pedals: Default::default(),
+        last_epoch: 0,
+    };
+    for (addressed, value) in [(false, 127), (true, 127), (false, 0), (true, 0)] {
+        let kind = if addressed {
+            MidiEventKind::AddressedPedal {
+                controller: 64,
+                value,
+            }
+        } else {
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value,
+            }
+        };
+        sender.submit(
+            &[MidiEvent {
+                track: 0,
+                role: 0,
+                frame_offset: 0,
+                channel: 0,
+                kind,
+            }],
+            48_000,
+        );
+    }
+    assert!(
+        matches!(route.queue.pop().unwrap().payload, Payload::Wire(value) if value == word(0xb0,64,127))
+    );
+    assert!(
+        matches!(route.queue.pop().unwrap().payload, Payload::Wire(value) if value == word(0xb0,64,0))
+    );
+    assert!(route.queue.is_empty());
 }

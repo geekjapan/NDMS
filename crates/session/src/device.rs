@@ -8,7 +8,11 @@ use crate::edit::{Candidate, list, object, set_bool, validate_number};
 use crate::identity::DevicePosition;
 use crate::{Command, DeviceId, DeviceKind, SessionError};
 
+mod transfer;
+
 const MIDI_RACK_BASE: i64 = -1000;
+const DRUM_RACK_BASE: i64 = -100_000;
+pub(crate) const SIDECHAIN_ROUTE_CAPACITY: usize = 16;
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     use Command::*;
@@ -51,8 +55,21 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let moved = ids.remove(position.index);
             ids.insert(*index, moved);
         }
+        MoveDeviceToTrack {
+            device,
+            track,
+            index,
+            copy,
+        } => {
+            let source = position(edit, *device)?;
+            let destination = edit.track_index(*track)?;
+            transfer::transfer(edit, source, destination, *index, *copy)?;
+        }
         RemoveDevice { device } => {
             let position = position(edit, *device)?;
+            if position.kind == DeviceKind::Instrument {
+                require_unused_flux_part(&edit.manifest, position.track)?;
+            }
             let count = edit.ids.0[position.track].devices(position.kind).len();
             let mapping = (0..count)
                 .map(|old| (old != position.index).then(|| old - usize::from(old > position.index)))
@@ -79,7 +96,25 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         }
         SetDeviceBypass { device, bypassed } => {
             let position = position(edit, *device)?;
-            set_bool(get_mut(edit, position)?, "bypassed", *bypassed)?;
+            if position.kind == DeviceKind::Instrument && *bypassed {
+                require_unused_flux_part(&edit.manifest, position.track)?;
+            }
+            let node = get_mut(edit, position)?;
+            let validate = position.kind == DeviceKind::Instrument
+                && node["kind"].as_i64() == Some(11)
+                && node["sidechainSource"].as_u64().is_some()
+                && node["bypassed"].as_bool().unwrap_or(false) != *bypassed;
+            set_bool(node, "bypassed", *bypassed)?;
+            edit.validate_audio_routes |= validate;
+        }
+        SetInstrumentSidechain {
+            device,
+            source,
+            part,
+        } => {
+            let position = position(edit, *device)?;
+            let source = source.map(|id| edit.track_index(id)).transpose()?;
+            set_instrument_sidechain(edit, position, source, *part)?;
         }
         SetDeviceSidechain { device, source } => {
             let pos = position(edit, *device)?;
@@ -186,6 +221,35 @@ fn field(kind: DeviceKind) -> &'static str {
     }
 }
 
+pub(crate) fn insert_instrument(
+    edit: &mut Candidate<'_>,
+    track: usize,
+    instrument: Value,
+) -> Result<(), SessionError> {
+    let node = &edit.manifest["tracks"][track];
+    if node["type"].as_u64() != Some(1) {
+        return Err(SessionError::InvalidEdit(
+            "instruments require an instrument track",
+        ));
+    }
+    let pristine = node["instrument"].is_null() || node["instrument"] == json!({"kind":0});
+    if !node["instrument"].is_null() && node["instrument"] != json!({"kind":-2}) && !pristine {
+        return Err(SessionError::InvalidEdit(
+            "remove current instrument before inserting a new one",
+        ));
+    }
+    if pristine && instrument == json!({"kind":0}) {
+        return Ok(());
+    }
+    if pristine {
+        remap(edit, track, DeviceKind::Instrument, &[None])?;
+    }
+    let node = &mut edit.manifest["tracks"][track];
+    object(node, "track")?.insert("instrument".into(), instrument);
+    edit.ids.0[track].instrument = Some(DeviceId::new());
+    Ok(())
+}
+
 fn insert(
     edit: &mut Candidate<'_>,
     track: usize,
@@ -205,15 +269,6 @@ fn insert(
                 "instrument position must be zero",
             ));
         }
-        let pristine = node["instrument"].is_null() || node["instrument"] == json!({"kind":0});
-        if !node["instrument"].is_null() && node["instrument"] != json!({"kind":-2}) && !pristine {
-            return Err(SessionError::InvalidEdit(
-                "remove current instrument before inserting a new one",
-            ));
-        }
-        if pristine && builtin_kind == 0 {
-            return Ok(());
-        }
         if !matches!(builtin_kind, 3 | 4 | 20)
             && !ndms_instruments::REGISTRATIONS
                 .iter()
@@ -221,17 +276,11 @@ fn insert(
         {
             return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
         }
-        if pristine {
-            remap(edit, track, kind, &[None])?;
-        }
-        let node = &mut edit.manifest["tracks"][track];
         let mut instrument = json!({"kind":builtin_kind});
         if builtin_kind == 1 {
             instrument["sampler"] = json!({"sample":"","rootNote":60,"loop":false,"params":[]});
         }
-        object(node, "track")?.insert("instrument".into(), instrument);
-        edit.ids.0[track].instrument = Some(DeviceId::new());
-        return Ok(());
+        return insert_instrument(edit, track, instrument);
     }
     let params = defaults(kind, builtin_kind)
         .ok_or(SessionError::InvalidEdit("effect kind is unavailable"))?;
@@ -479,14 +528,8 @@ pub(crate) fn remap(
 ) -> Result<(), SessionError> {
     let owner = &mut edit.manifest["tracks"][track];
     rewrite_rows(owner, "automation", |lane| {
-        let target = lane["target"].as_u64().unwrap_or(0);
-        if !matches!(target, 2..=4) {
+        let Some(address) = automation_address(lane) else {
             return Ok(false);
-        }
-        let address = if target == 4 && lane["chain"].is_null() {
-            Address::Plain(DeviceKind::Midi)
-        } else {
-            Address::Host
         };
         rewrite_index(lane, "deviceIndex", kind, address, mapping)
     })?;
@@ -521,6 +564,127 @@ pub(crate) fn remap(
         remap_cv(master, None, track, kind, mapping)?;
     }
     Ok(())
+}
+
+fn set_instrument_sidechain(
+    edit: &mut Candidate<'_>,
+    position: DevicePosition,
+    source: Option<usize>,
+    part: Option<u8>,
+) -> Result<(), SessionError> {
+    if position.kind != DeviceKind::Instrument
+        || get(edit, position)["kind"].as_i64() != Some(11)
+        || get(edit, position)["pluginId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        || edit.manifest["tracks"][position.track]["type"].as_u64() != Some(1)
+    {
+        return Err(SessionError::InvalidEdit(
+            "instrument sidechain requires Flux",
+        ));
+    }
+    if source == Some(position.track) {
+        return Err(SessionError::InvalidEdit(
+            "Flux cannot listen to its own track",
+        ));
+    }
+    if let Some(part) = part {
+        let source = source.ok_or(SessionError::InvalidEdit("a part needs a source track"))?;
+        let track = &edit.manifest["tracks"][source];
+        let instrument = &track["instrument"];
+        if track["type"].as_u64() != Some(1)
+            || track["frozenState"]
+                .as_str()
+                .is_some_and(|state| !state.is_empty())
+            || instrument["bypassed"].as_bool() == Some(true)
+        {
+            return Err(SessionError::InvalidEdit(
+                "source has no playable instrument parts",
+            ));
+        }
+        let part = usize::from(part);
+        let present = match instrument["kind"].as_i64() {
+            Some(12) => part < 8,
+            Some(3 | 4) => {
+                let address = DevicePosition {
+                    track: source,
+                    kind: DeviceKind::Instrument,
+                    index: 0,
+                };
+                let state = crate::rack_edit::read_at(&edit.document, instrument, address)?;
+                part < state.chains.len()
+            }
+            _ => false,
+        };
+        if !present {
+            return Err(SessionError::InvalidEdit(
+                "unknown instrument sidechain part",
+            ));
+        }
+    }
+    let instrument = get_mut(edit, position)?;
+    let next_source = source.map_or(-1, |source| source as i64);
+    let next_part = part.map_or(-1, i64::from);
+    if instrument["sidechainSource"].as_i64().unwrap_or(-1) == next_source
+        && instrument["sidechainPart"].as_i64().unwrap_or(-1) == next_part
+    {
+        return Ok(());
+    }
+    instrument["sidechainSource"] = json!(next_source);
+    instrument["sidechainPart"] = json!(next_part);
+    if source.is_some() && sidechain_keys(&edit.manifest).len() > SIDECHAIN_ROUTE_CAPACITY {
+        return Err(SessionError::InvalidEdit(
+            "all sixteen sidechain routes are in use",
+        ));
+    }
+    edit.validate_audio_routes = true;
+    Ok(())
+}
+
+fn require_unused_flux_part(manifest: &Value, source: usize) -> Result<(), SessionError> {
+    if crate::identity::items(&manifest["tracks"])
+        .iter()
+        .map(|track| &track["instrument"])
+        .any(|instrument| {
+            instrument["kind"].as_i64() == Some(11)
+                && instrument["sidechainSource"].as_u64() == Some(source as u64)
+                && instrument["sidechainPart"].as_u64().is_some()
+        })
+    {
+        return Err(SessionError::InvalidEdit(
+            "instrument is a Flux sidechain part source",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn sidechain_keys(manifest: &Value) -> std::collections::BTreeSet<(usize, i64)> {
+    let mut keys = std::collections::BTreeSet::new();
+    for track in crate::identity::items(&manifest["tracks"])
+        .iter()
+        .chain(std::iter::once(&manifest["master"]))
+    {
+        for listener in crate::identity::items(&track["devices"])
+            .iter()
+            .chain(std::iter::once(&track["instrument"]))
+        {
+            if let Some(source) = listener["sidechainSource"].as_u64() {
+                let part = listener["sidechainPart"].as_i64().unwrap_or(-1);
+                if part >= -1 {
+                    keys.insert((source as usize, part));
+                }
+            }
+        }
+        for listener in crate::identity::items(&track["nestedSidechains"]) {
+            if let Some(source) = listener["source"].as_u64() {
+                let part = listener["part"].as_i64().unwrap_or(-1);
+                if part >= -1 {
+                    keys.insert((source as usize, part));
+                }
+            }
+        }
+    }
+    keys
 }
 
 fn remap_cv(
@@ -572,6 +736,43 @@ enum Address {
     Host,
 }
 
+fn automation_address(lane: &Value) -> Option<Address> {
+    let target = lane["target"].as_u64()?;
+    if !matches!(target, 2..=4) {
+        return None;
+    }
+    if lane["chain"].as_i64().is_some_and(|chain| chain >= 0) {
+        return Some(Address::Host);
+    }
+    match target {
+        2 => Some(Address::Plain(DeviceKind::Audio)),
+        3 if lane["deviceIndex"].as_i64() == Some(-1) => Some(Address::Host),
+        3 => Some(Address::Plain(DeviceKind::Audio)),
+        4 => Some(Address::Plain(DeviceKind::Midi)),
+        _ => None,
+    }
+}
+
+fn decode_index(address: Address, raw: i64) -> Option<(DeviceKind, usize)> {
+    let (kind, index) = match (address, raw) {
+        (Address::Host, -1) => (DeviceKind::Instrument, 0),
+        (Address::Host, n) if n <= DRUM_RACK_BASE => return None,
+        (Address::Host, n) if n <= MIDI_RACK_BASE => (DeviceKind::Midi, MIDI_RACK_BASE - n),
+        (Address::Host, n) if n >= 0 => (DeviceKind::Audio, n),
+        (Address::Plain(kind), n) if n >= 0 => (kind, n),
+        _ => return None,
+    };
+    Some((kind, usize::try_from(index).ok()?))
+}
+
+fn encode_index(address: Address, kind: DeviceKind, index: usize) -> i64 {
+    if matches!(address, Address::Host) && kind == DeviceKind::Midi {
+        MIDI_RACK_BASE - index as i64
+    } else {
+        index as i64
+    }
+}
+
 fn rewrite_index(
     node: &mut Value,
     key: &'static str,
@@ -579,27 +780,19 @@ fn rewrite_index(
     address: Address,
     mapping: &[Option<usize>],
 ) -> Result<bool, SessionError> {
-    let Some(raw) = node[key].as_i64() else {
+    let Some((target, index)) = node[key]
+        .as_i64()
+        .and_then(|raw| decode_index(address, raw))
+    else {
         return Ok(false);
-    };
-    let (target, index) = match (address, raw) {
-        (Address::Host, -1) => (DeviceKind::Instrument, 0),
-        (Address::Host, n) if n <= MIDI_RACK_BASE => (DeviceKind::Midi, MIDI_RACK_BASE - n),
-        (Address::Host, n) if n >= 0 => (DeviceKind::Audio, n),
-        (Address::Plain(target), n) if n >= 0 => (target, n),
-        _ => return Ok(false),
     };
     if target != kind {
         return Ok(false);
     }
-    match mapping.get(index as usize) {
+    match mapping.get(index) {
         Some(Some(new)) => {
-            if *new != index as usize {
-                let encoded = if matches!(address, Address::Host) && kind == DeviceKind::Midi {
-                    MIDI_RACK_BASE - *new as i64
-                } else {
-                    *new as i64
-                };
+            if *new != index {
+                let encoded = encode_index(address, kind, *new);
                 object(node, "device reference")?.insert(key.into(), json!(encoded));
             }
             Ok(false)

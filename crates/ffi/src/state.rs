@@ -23,6 +23,7 @@ use crate::{
     gestures::{Key as MixKey, Values as MixValues},
     history::History,
     mixer::Meters,
+    runtime::GraphClock,
     tracks::identity::RoutingIdentities,
 };
 
@@ -162,6 +163,7 @@ pub(crate) struct Engine {
     section_names: Vec<Option<CString>>,
     tempo: TempoMap,
     renderer: Option<Renderer>,
+    gate_renderer: Option<Renderer>,
     rate: u32,
     frame: u64,
     playing: bool,
@@ -175,6 +177,7 @@ pub(crate) struct Engine {
     pub(crate) audition_cache: crate::audition::AuditionCache,
     pub(crate) mosaic_status: crate::track_instrument::mosaic::MosaicStatusCache,
     pub(crate) runtime: crate::runtime::Runtime,
+    #[cfg(unix)]
     pub(crate) hosted: crate::plugin_host::Runtime,
     pub(crate) custom: crate::custom::CustomState,
     pub(crate) preset_tags: crate::custom::PresetTags,
@@ -216,6 +219,7 @@ impl Engine {
             section_names: Vec::new(),
             tempo,
             renderer: None,
+            gate_renderer: None,
             rate: DEFAULT_RATE,
             frame: 0,
             playing: false,
@@ -229,6 +233,7 @@ impl Engine {
             audition_cache: Default::default(),
             mosaic_status: crate::track_instrument::mosaic::MosaicStatusCache::default(),
             runtime: crate::runtime::Runtime::default(),
+            #[cfg(unix)]
             hosted: Default::default(),
             custom: crate::custom::CustomState::default(),
             preset_tags: crate::custom::PresetTags::default(),
@@ -898,7 +903,11 @@ impl Engine {
             &self.warp_build,
             activity,
             &track_ids,
-            tempo_change.is_some(),
+            if tempo_change.is_some() {
+                GraphClock::Beat
+            } else {
+                GraphClock::Frame
+            },
         )?;
         self.apply_playback_tempo(tempo_change);
         self.invalidate_renderer();
@@ -1176,6 +1185,7 @@ impl Engine {
 
     pub(crate) fn invalidate_renderer(&mut self) {
         self.renderer = None;
+        self.gate_renderer = None;
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -1454,6 +1464,11 @@ impl Engine {
         let (grains, next_sample_id) =
             previous_grains.reconcile(&routing, ids, self.rate, first_sample)?;
 
+        let session_gates = ids
+            .iter()
+            .copied()
+            .eq(self.tracks.iter().map(|track| track.id))
+            && only_session_compatible_track_fields_changed(old, new);
         let sections_changed = old["sections"] != new["sections"];
         let meter_changed = old["transport"]["meterMarkers"] != new["transport"]["meterMarkers"]
             || old["transport"]["timeSigNumerator"] != new["transport"]["timeSigNumerator"]
@@ -1486,7 +1501,13 @@ impl Engine {
             &self.warp_build,
             activity,
             ids,
-            tempo_change.is_some(),
+            if tempo_change.is_some() {
+                GraphClock::Beat
+            } else if session_gates {
+                GraphClock::SessionGates
+            } else {
+                GraphClock::Frame
+            },
         )?;
         self.apply_playback_tempo(tempo_change);
         self.document = document;
@@ -1496,7 +1517,13 @@ impl Engine {
         self.next_sample_id = next_sample_id;
         self.next_cv_id = next_cv;
         self.revision = revision;
-        self.renderer = None;
+        if session_gates {
+            if let Some(renderer) = self.renderer.take() {
+                self.gate_renderer = Some(renderer);
+            }
+        } else {
+            self.invalidate_renderer();
+        }
         self.meters.clear();
         if sections_changed {
             self.section_names.clear();
@@ -1522,6 +1549,7 @@ impl Engine {
         self.runtime.set_playing(playing);
         self.playing = playing;
         if !playing {
+            self.gate_renderer = None;
             self.meters.clear();
         }
     }
@@ -1637,6 +1665,7 @@ impl Engine {
         }
         self.frame = frame;
         self.runtime.seek(beat.max(0.0));
+        self.gate_renderer = None;
         self.transport_runtime.discontinuity();
         Ok(())
     }
@@ -1654,7 +1683,7 @@ impl Engine {
             let frame = beat_frame(&self.tempo, self.position(), rate)?;
             self.rate = rate;
             self.frame = frame;
-            self.renderer = None;
+            self.invalidate_renderer();
             self.transport_runtime.discontinuity();
         }
         Ok(())
@@ -1703,6 +1732,11 @@ impl Engine {
                 .observe_stereo(None)
                 .map_err(|_| NotaResult::Unknown)?;
             renderer.observe_routing_activity(self.routing_activity_plan());
+            if let Some(mut previous) = self.gate_renderer.take()
+                && previous.position() == self.frame
+            {
+                renderer.continue_session_from(&mut previous);
+            }
             provider.commit();
             self.renderer = Some(renderer);
         }
@@ -1873,10 +1907,16 @@ impl Engine {
         crate::transport::render(self, out, cue)
     }
 
+    #[cfg(unix)]
     pub(crate) fn hosted_nodes_active(&self) -> bool {
         let tracks = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         self.hosted
             .has_current_nodes(&self.document, &self.routing_identities, &tracks)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn hosted_nodes_active(&self) -> bool {
+        false
     }
 
     pub(crate) fn render_arrangement(
@@ -1900,6 +1940,7 @@ impl Engine {
             }
             return Ok(());
         }
+        #[cfg(unix)]
         if self.hosted_nodes_active() {
             let document = self.playback_document()?;
             if self.runtime.running()
@@ -1968,6 +2009,45 @@ impl Engine {
         }
         recorded
     }
+}
+
+fn only_session_compatible_track_fields_changed(before: &Value, after: &Value) -> bool {
+    let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
+        return false;
+    };
+    if !before
+        .iter()
+        .filter(|(key, _)| *key != "tracks")
+        .eq(after.iter().filter(|(key, _)| *key != "tracks"))
+    {
+        return false;
+    }
+    let (Some(before), Some(after)) = (
+        before.get("tracks").and_then(Value::as_array),
+        after.get("tracks").and_then(Value::as_array),
+    ) else {
+        return false;
+    };
+    before != after
+        && before.len() == after.len()
+        && before.iter().zip(after).all(|(left, right)| {
+            let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
+                return false;
+            };
+            let retained = |key: &str| {
+                !matches!(
+                    key,
+                    "mute"
+                        | "solo"
+                        | "muteBeforeSolo"
+                        | "articulationMap"
+                        | "abiArticulationMapJson"
+                )
+            };
+            left.iter()
+                .filter(|(key, _)| retained(key))
+                .eq(right.iter().filter(|(key, _)| retained(key)))
+        })
 }
 
 fn beat_frame(tempo: &TempoMap, beat: f64, rate: u32) -> Result<u64, NotaResult> {
@@ -2075,5 +2155,70 @@ mod tests {
         assert_eq!(engine.revision, before + 1);
         assert_eq!(engine.track_id(0), Some(track));
         assert_eq!(engine.bpm(), 90.0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn offline_gate_edits_keep_session_slot_phase() {
+    let mut engine = Engine::new();
+    let track = engine
+        .add_track_row(json!({
+            "type":1,"instrument":{"kind":0},
+            "sessionSlots":[{"scene":0,"lengthBeats":1.0,"notes":[{"pitch":60,"length":0.5}]}]
+        }))
+        .unwrap();
+    engine
+        .edit_live_manifest(|manifest| {
+            manifest["sceneCount"] = json!(1);
+            manifest["session"] = json!({"launchQuant":0});
+            Ok(())
+        })
+        .unwrap();
+    engine.set_playing(true);
+    engine.session_renderer().unwrap().queue_slot(0, 0).unwrap();
+    engine
+        .render(&mut [[0.0; 2]; 240], None, Some(48_000))
+        .unwrap();
+    for (mute, expected) in [(true, 320), (false, 400)] {
+        engine.set_track_field(track, "mute", json!(mute)).unwrap();
+        engine
+            .render(&mut [[0.0; 2]; 80], None, Some(48_000))
+            .unwrap();
+        assert_eq!(engine.frame(), expected);
+        let (scene, phase, gain) = engine
+            .cached_renderer()
+            .unwrap()
+            .active_slot_capture(0, expected)
+            .unwrap();
+        assert_eq!((scene, gain), (0, 1.0));
+        assert!((phase - expected as f64 / 24_000.0).abs() < 1e-9);
+    }
+    for (install, expected) in [(true, 480), (false, 560)] {
+        engine
+            .edit_manifest(|manifest| {
+                let row = manifest["tracks"][0].as_object_mut().unwrap();
+                if install {
+                    row.insert("articulationMap".into(), json!({
+                        "version":1,"format":"nota-articulation-map",
+                        "articulations":[{"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":1}]}]
+                    }));
+                    row.insert("abiArticulationMapJson".into(), json!("{ }"));
+                } else {
+                    row.remove("articulationMap");
+                    row.remove("abiArticulationMapJson");
+                }
+                Ok(())
+            })
+            .unwrap();
+        engine
+            .render(&mut [[0.0; 2]; 80], None, Some(48_000))
+            .unwrap();
+        let (_, phase, _) = engine
+            .cached_renderer()
+            .unwrap()
+            .active_slot_capture(0, expected)
+            .unwrap();
+        assert!((phase - expected as f64 / 24_000.0).abs() < 1e-9);
     }
 }

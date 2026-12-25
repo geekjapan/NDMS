@@ -11,7 +11,7 @@ use std::{
 };
 
 use ndms_project::ProjectDocument;
-use ndms_remote::{Access, HostAction, HostCapabilities, RemoteEvent, RemoteHub};
+use ndms_remote::{Access, HostAction, HostCapabilities, PrivateNetwork, RemoteEvent, RemoteHub};
 use ndms_session::ProjectSession;
 use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
@@ -292,6 +292,7 @@ fn only_local_origin_and_embedded_assets_are_accepted() {
     let page = http(addr, "/");
     assert!(page.starts_with("HTTP/1.1 200"));
     assert!(page.contains("referrer-policy: no-referrer"));
+    assert!(page.contains("cache-control: no-store"));
     assert!(http(addr, "/client.js").starts_with("HTTP/1.1 200"));
     assert!(http(addr, "/tests/client.test.mjs").starts_with("HTTP/1.1 404"));
     let mut request =
@@ -303,18 +304,58 @@ fn only_local_origin_and_embedded_assets_are_accepted() {
     assert!(
         matches!(tungstenite::connect(request), Err(tungstenite::Error::Http(response)) if response.status() == 403)
     );
+    let host = raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: unrelated.invalid\r\nConnection: close\r\n\r\n",
+    );
+    assert!(host.starts_with("HTTP/1.1 403"));
+    let origin = raw_http(
+        addr,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://unrelated.invalid\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(origin.starts_with("HTTP/1.1 403"));
+    let forwarded = raw_http(
+        addr,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: unrelated.invalid\r\nX-Forwarded-Host: {addr}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(forwarded.starts_with("HTTP/1.1 403"));
+}
+
+#[test]
+fn explicit_loopback_port_can_be_reused_and_private_cannot_replace_a_live_listener() {
+    let mut hub = RemoteHub::new();
+    let address = hub.start(0).unwrap();
+    let private = PrivateNetwork::new(
+        std::net::Ipv4Addr::new(192, 168, 13, 7),
+        [std::net::Ipv4Addr::new(192, 168, 13, 8)],
+    )
+    .unwrap();
+    let rejected = hub.start_private(private, 0).unwrap_err();
+    assert_eq!(rejected.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(hub.address(), Some(address));
+    assert!(!hub.is_private());
+    hub.stop();
+    assert_eq!(hub.start(address.port()).unwrap(), address);
+    assert!(http(address, "/").starts_with("HTTP/1.1 200"));
 }
 
 fn http(addr: SocketAddr, path: &str) -> String {
+    raw_http(
+        addr,
+        &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+fn raw_http(addr: SocketAddr, request: &str) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response
@@ -489,4 +530,204 @@ fn remote_transport_edits_persist_and_undo_once_per_gesture() {
     assert_eq!(session.document().manifest()["transport"], original);
     transport.process_block(24_000, |block| assert_eq!(block.clicks().count(), 0));
     assert_eq!(transport.song_frame(), 24_001);
+}
+
+fn controls_for(session: &ProjectSession) -> Vec<ndms_remote::TrackControls> {
+    use ndms_remote::{ControlBinding, ControlDevice, ControlKnob, ControlPage, TrackControls};
+    use ndms_session::DeviceKind;
+
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let parameter = |index: usize, name: &str| {
+        let current = session.document().manifest()["tracks"][0]["devices"][0]["params"][index]
+            .as_f64()
+            .unwrap();
+        ControlKnob {
+            name: name.into(),
+            normalized: current,
+            text: format!("{:.0}%", current * 100.0),
+            automated: false,
+            binding: ControlBinding::DeviceParameter {
+                device,
+                parameter: index,
+                min: 0.0,
+                max: 1.0,
+            },
+        }
+    };
+    let pair = [parameter(0, "Frequency"), parameter(1, "Resonance")];
+    vec![TrackControls {
+        track,
+        devices: vec![ControlDevice {
+            name: "Auto Filter".into(),
+            pages: vec![
+                ControlPage {
+                    name: "Main".into(),
+                    knobs: pair.to_vec(),
+                },
+                ControlPage {
+                    name: "Second".into(),
+                    knobs: vec![pair[1].clone()],
+                },
+            ],
+        }],
+        xy: Some(("Auto Filter".into(), pair)),
+    }]
+}
+
+fn presentation_session() -> (ProjectSession, Transport) {
+    let document = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "tracks":[{"type":0,"name":"Synthetic Filter","devices":[{"builtinKind":7,"params":[0.35,0.45]}]}],
+        "transport":{"bpm":120},
+    })).unwrap();
+    let transport = Transport::from_manifest(document.manifest(), 48_000).unwrap();
+    (ProjectSession::new(document), transport)
+}
+
+fn present_controls(hub: &RemoteHub, session: &ProjectSession) {
+    hub.set_controls(session.stamp(), controls_for(session));
+}
+
+fn filter_params(session: &ProjectSession) -> &Value {
+    &session.document().manifest()["tracks"][0]["devices"][0]["params"]
+}
+
+#[test]
+fn wire_macros_and_xy_use_peer_selection_and_one_shared_undo() {
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        xy: true,
+        ..Default::default()
+    });
+    present_controls(&hub, &session);
+    hub.set_presentation(
+        session.stamp().generation,
+        &[
+            json!({"t":"theme","on":"synthetic"}),
+            json!({"t":"ses","n":1,"tr":[],"q":[0],"sel":null}),
+        ],
+    );
+    let mut first = Socket::open(addr);
+    let welcome = first.pair(&hub);
+    let first_id = welcome["id"].as_str().unwrap();
+    let mut second = Socket::open(addr);
+    let welcome = second.pair(&hub);
+    let second_id = welcome["id"].as_str().unwrap();
+    first.send(json!({"t":"sub","s":"Macros","id":track,"i":0}));
+    second.send(json!({"t":"sub","s":"XY"}));
+    first.received();
+    second.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    first.until(|p| p["t"] == "theme" && p["on"] == "synthetic");
+    first.until(|p| p["t"] == "ses" && p["q"] == json!([0]));
+    let mac = first.until(|p| p["t"] == "mac");
+    assert_eq!(mac["id"], json!(track));
+    assert_eq!(mac["pgs"], json!(["Main", "Second"]));
+    assert_eq!(mac["k"][0]["v"], 0.35);
+    assert_eq!(mac["k"].as_array().unwrap().len(), 8);
+    let xy = second.until(|p| p["t"] == "xy");
+    assert_eq!(xy["x"]["d"], "Auto Filter");
+    assert_eq!(xy["y"]["v"], 0.45);
+
+    first.send(json!({"t":"mac","id":track,"di":0,"pg":0,"i":0,"v":0.1,"ph":1}));
+    first.send(json!({"t":"mac","i":0,"v":0.2,"ph":2}));
+    first.until(|p| p["t"] == "toast");
+    first.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert!(!session.can_undo());
+
+    assert!(hub.set_access(first_id, Access::Control));
+    first.send(json!({"t":"nav","s":"pageAt","i":1}));
+    first.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    first.until(|p| p["t"] == "mac" && p["pg"] == 1 && p["k"][0]["n"] == "Resonance");
+    first.send(json!({"t":"mac","id":track,"di":0,"pg":0,"i":0,"v":0.1,"ph":1}));
+    first.send(json!({"t":"mac","i":0,"v":0.2,"ph":2}));
+    first.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert!(!session.can_undo());
+
+    first.send(json!({"t":"mac","id":track,"di":0,"pg":1,"i":0,"v":0.3,"ph":1}));
+    first.send(json!({"t":"mac","i":0,"v":0.4,"ph":0}));
+    first.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert!(!session.can_undo());
+    first.send(json!({"t":"mac","i":0,"v":0.6,"ph":2}));
+    first.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(filter_params(&session), &json!([0.35, 0.6]));
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+
+    present_controls(&hub, &session);
+    assert!(hub.set_access(second_id, Access::Control));
+    hub.tick(&mut session, &mut transport, |_| {});
+    let revision = session.stamp().revision;
+    second.until(|p| p["t"] == "proj" && p["rev"] == revision);
+    second.send(json!({"t":"xy","v":0.1,"v2":0.9,"ph":1}));
+    second.send(json!({"t":"xy","v":0.2,"v2":0.8,"ph":0}));
+    second.send(json!({"t":"xy","v":0.25,"v2":0.75,"ph":2}));
+    second.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(filter_params(&session), &json!([0.25, 0.75]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn pending_device_controls_and_scene_actions_expire_on_owner_changes() {
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        xy: true,
+        scenes: true,
+        ..Default::default()
+    });
+    present_controls(&hub, &session);
+    let mut client = Socket::open(addr);
+    let welcome = client.pair(&hub);
+    let id = welcome["id"].as_str().unwrap();
+    assert!(hub.set_access(id, Access::Control));
+    client.send(json!({"t":"sub","s":"XY"}));
+    client.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+
+    client.send(json!({"t":"xy","v":0.1,"v2":0.9,"ph":1}));
+    client.send(json!({"t":"scene","i":0}));
+    client.received();
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetVolume { track, value: 0.7 }],
+        )
+        .unwrap();
+    present_controls(&hub, &session);
+    let mut actions = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| {
+        actions.push(event.action)
+    });
+    assert!(actions.is_empty());
+    hub.suspend();
+    hub.tick(&mut session, &mut transport, |_| {});
+    client.send(json!({"t":"xy","v":0.2,"v2":0.8,"ph":2}));
+    client.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
+
+    client.send(json!({"t":"xy","v":0.1,"v2":0.9,"ph":1}));
+    client.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    client.close();
+    await_client_count(&hub, 0);
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(filter_params(&session), &json!([0.35, 0.45]));
 }

@@ -3,14 +3,26 @@
 set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ ! -d "$1" ] ||
-    { [ "$#" -eq 2 ] && [ "$2" != "--instrument" ] && [ "$2" != "--editor" ]; }; then
-    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --editor]" >&2
+    { [ "$#" -eq 2 ] && [ "$2" != "--instrument" ] && [ "$2" != "--editor" ] &&
+        [ "$2" != "--vst2-editor" ]; }; then
+    echo "usage: build-macos.sh <existing scratch directory> [--instrument | --editor | --vst2-editor]" >&2
     exit 2
 fi
 
 fixture_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 output_dir=$(CDPATH= cd -- "$1" && pwd)
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+if [ "$#" -eq 2 ] && [ "$2" = "--vst2-editor" ]; then
+    target="$output_dir/vst2-editor"
+    for feature in editor invalid-editor; do
+        cargo build --release --manifest-path "$fixture_dir/vst2/Cargo.toml" \
+            --features "$feature" --target-dir "$target"
+        artifact="$output_dir/ndms_fixture_vst2_$feature.dylib"
+        cp "$target/release/libndms_fixture_vst2.dylib" "$artifact"
+        printf '%s\n' "$artifact"
+    done
+    exit
+fi
 if [ "$#" -eq 2 ]; then
     features=instrument
     label=Note

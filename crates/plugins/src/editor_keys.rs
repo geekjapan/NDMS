@@ -91,6 +91,13 @@ impl EditorKeyRouter {
         true
     }
 
+    /// A native repeat can only belong to a press already sent to the app.
+    pub fn owns_press(&self, key_code: u16) -> bool {
+        self.held
+            .get(usize::from(key_code))
+            .is_some_and(Option::is_some)
+    }
+
     pub fn release_all(&mut self) {
         for key in &mut self.held {
             if let Some(token) = key.take() {

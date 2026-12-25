@@ -65,6 +65,10 @@ impl BinaryInspector {
         }
     }
 
+    pub(super) fn instrument(&self, id: PluginId) -> Option<bool> {
+        self.approved.get(&id).map(|(info, _)| info.instrument)
+    }
+
     pub(super) fn approved(&self, id: PluginId) -> Option<&ApprovedBinary> {
         self.approved.get(&id).map(|(_, binary)| binary)
     }
@@ -137,7 +141,29 @@ impl BinaryInspector {
             let mut found: Vec<_> = self.approved.values().collect();
             found.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
             for (plugin, _) in found {
-                if ui.button(format!("Add {}", plugin.name)).clicked() {
+                if plugin.instrument {
+                    let Some(row) = session.track_index(track) else {
+                        continue;
+                    };
+                    let source = &session.document().manifest()["tracks"][row];
+                    let available = source["type"] == 1
+                        && (source["instrument"].is_null()
+                            || source["instrument"] == serde_json::json!({"kind":-2})
+                            || super::super::pristine_instrument(&source["instrument"]));
+                    if ui
+                        .add_enabled(
+                            available,
+                            egui::Button::new(format!("Use {} as instrument", plugin.name)),
+                        )
+                        .on_disabled_hover_text("Choose an empty instrument track first.")
+                        .clicked()
+                    {
+                        commands.push(Command::InsertHostedInstrument {
+                            track,
+                            plugin_id: plugin.id,
+                        });
+                    }
+                } else if ui.button(format!("Add {}", plugin.name)).clicked() {
                     commands.push(Command::InsertHostedPlugin {
                         track,
                         index,

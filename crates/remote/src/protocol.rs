@@ -44,6 +44,8 @@ pub(crate) struct ClientSettings {
     pub(crate) follow: bool,
     #[serde(default)]
     pub(crate) screen: String,
+    #[serde(default, rename = "pg")]
+    pub(crate) macro_pages: u8,
 }
 
 fn version() -> u64 {
@@ -187,6 +189,8 @@ pub(crate) enum Action {
         ph: u8,
         #[serde(default)]
         s: String,
+        #[serde(default)]
+        i: u8,
     },
     Mac {
         i: u8,
@@ -207,6 +211,21 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    pub(crate) fn needs_current_layout(&self) -> bool {
+        matches!(
+            self,
+            Self::Scene { .. }
+                | Self::Launch { .. }
+                | Self::Cancel { .. }
+                | Self::CancelScene { .. }
+                | Self::StopAll
+                | Self::StopSlot { .. }
+                | Self::Mac { .. }
+                | Self::Xy { .. }
+                | Self::Nav { .. }
+        )
+    }
+
     pub(crate) fn needs_control(&self) -> bool {
         !matches!(
             self,

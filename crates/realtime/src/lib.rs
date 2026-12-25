@@ -79,7 +79,14 @@ pub enum PublishError {
 struct Graph {
     stamp: GraphStamp,
     renderer: Renderer,
-    preserve_beat: bool,
+    position: GraphPosition,
+}
+
+#[derive(Clone, Copy)]
+enum GraphPosition {
+    Sample,
+    Beat,
+    Session,
 }
 
 impl Graph {
@@ -385,7 +392,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let graph = Graph {
         stamp,
         renderer,
-        preserve_beat: false,
+        position: GraphPosition::Sample,
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -447,7 +454,7 @@ impl Control {
     /// Queue a prepared graph. A new generation resets the transport. Rejected graphs are
     /// dropped here, and the caller can retry the same stamp with a newly prepared renderer.
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, false)
+        self.publish_graph(stamp, renderer, GraphPosition::Sample)
     }
 
     /// Install a different tempo map at the next block without moving the musical playhead.
@@ -456,14 +463,23 @@ impl Control {
         stamp: GraphStamp,
         renderer: Renderer,
     ) -> Result<(), PublishError> {
-        self.publish_graph(stamp, renderer, true)
+        self.publish_graph(stamp, renderer, GraphPosition::Beat)
+    }
+
+    /// Mute, solo, and articulation map edits preserve the active Session phase at the graph boundary.
+    pub fn publish_session_gates(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::Session)
     }
 
     fn publish_graph(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
-        preserve_beat: bool,
+        position: GraphPosition,
     ) -> Result<(), PublishError> {
         let receipts = renderer.controller_receipts();
         let result = if !self.shared.accepting_graphs.load(Acquire) {
@@ -476,7 +492,7 @@ impl Control {
             slot.fill_from_iter([Box::new(Graph {
                 stamp,
                 renderer,
-                preserve_beat,
+                position,
             })]);
             Ok(())
         } else {
@@ -893,13 +909,17 @@ impl AudioEndpoint {
             let Ok(slot) = self.retired.write_chunk_uninit(1) else {
                 break;
             };
-            let Ok(graph) = self.pending.pop() else {
+            let Ok(mut graph) = self.pending.pop() else {
                 break;
             };
-            let current = self.active.as_ref().expect("active graph");
+            let current = self.active.as_mut().expect("active graph");
             let outgoing_position = current.renderer.position();
-            let position = if current.stamp.generation == graph.stamp.generation {
-                if graph.preserve_beat {
+            let same_generation = current.stamp.generation == graph.stamp.generation;
+            let continued_session = same_generation
+                && matches!(graph.position, GraphPosition::Session)
+                && graph.renderer.continue_session_from(&mut current.renderer);
+            let position = if same_generation {
+                if matches!(graph.position, GraphPosition::Beat) {
                     graph
                         .renderer
                         .arrangement_frame_at(current.renderer.session_beat())
@@ -918,7 +938,7 @@ impl AudioEndpoint {
                 },
             );
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
-            if !self.run_renderer(|renderer, _, _| renderer.seek(position)) {
+            if !continued_session && !self.run_renderer(|renderer, _, _| renderer.seek(position)) {
                 return;
             }
         }

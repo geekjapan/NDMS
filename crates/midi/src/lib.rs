@@ -5,7 +5,11 @@
 mod articulation;
 mod clip;
 mod manifest;
+mod pedal;
 mod player;
+
+pub use articulation::{articulation_buffer_check, articulation_pending_check};
+pub use pedal::PedalRoutes;
 
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
@@ -106,6 +110,10 @@ pub enum MidiEventKind {
         index: u16,
     },
     ArticulationAction(ArticulationAction),
+    AddressedPedal {
+        controller: u8,
+        value: u8,
+    },
     AllNotesOff,
 }
 
@@ -179,8 +187,10 @@ impl Scheduled {
                     controller: 64..=69,
                     value: 0,
                 } => 2,
+                MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
                 MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
                 MidiEventKind::ControlChange { .. }
+                | MidiEventKind::AddressedPedal { .. }
                 | MidiEventKind::ProgramChange { .. }
                 | MidiEventKind::PitchBend { .. }
                 | MidiEventKind::ChannelPressure { .. }

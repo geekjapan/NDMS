@@ -9,3 +9,27 @@ The runner builds the same Rust server source twice in a temporary crate. One bu
 The check covers the pairing forms, individual note attack and release, play-only permission, owner authorization and restriction, shared transport state, overlapping notes from two peers, release on the selected peer's disconnection, and reconnection with its prior authorization. With two held notes, the pinned client runs its existing hidden-document release handler and the embedded client uses its Release notes button. The embedded client must send a panic packet. The fixture counts Rust host actions without opening MIDI hardware or rendering audio.
 
 This is a loopback browser compatibility result. Physical Safari and Android devices, LAN and USB paths, audio output, and end-to-end latency require separate verification.
+
+## Desktop access modes
+
+Remote starts stopped. **Start on this computer** listens only on `127.0.0.1`. Leave the TCP port blank for an available port or set a fixed port for a local forward.
+
+For **Private network · unencrypted HTTP**, enter the computer's assigned RFC 1918 IPv4 address and the exact private IPv4 addresses of the allowed clients. The server compares each client's TCP source address with this list. The client should open the numeric HTTP address shown in Remote. The matching HTTP origin is required for the browser WebSocket. NDMS does not discover phones or open a wildcard listener. Private network mode requires fresh confirmation on each start, and starting or stopping it invalidates earlier pairing and control grants.
+
+Pairing codes, session tokens, project data and commands travel in plaintext in private network mode. Anyone able to monitor or interfere with the chosen network may read or alter that traffic. Use this mode only on a trusted network, stop it before changing networks, and avoid router port forwarding. The host offers a pairing code only when requested. It keeps trusted devices in memory, and the clients' existing origin-scoped storage supports reconnection.
+
+### USB loopback forwarding
+
+For a trusted, already-authorized Android device with ADB over USB, enter an unused fixed port such as `7788` and choose **Start on this computer**. Use an identical device port so the device's HTTP Host and Origin match the host listener.
+
+```sh
+adb reverse tcp:7788 tcp:7788
+```
+
+Open `http://127.0.0.1:7788/` on the device and enter the pairing code in the Remote form. Stop Remote and remove the forward when finished.
+
+```sh
+adb reverse --remove tcp:7788
+```
+
+The browser can still show Wi-Fi because the server sees TCP loopback regardless of the forwarded connection's transport. The probe exercises loopback and listener policy. [Android documentation on reverse port forwarding](https://developer.android.com/develop/ui/views/layout/webapps/access-local-server)

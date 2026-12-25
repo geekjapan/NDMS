@@ -527,6 +527,19 @@ impl MidiRender {
         valid
     }
 
+    pub(crate) fn continue_session_from(&mut self, previous: &mut Self) -> bool {
+        if !previous.uses_player()
+            || !previous
+                .player
+                .rebind_session(&previous.timeline, &self.timeline, &mut self.player)
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.player, &mut previous.player);
+        self.mode = previous.mode;
+        true
+    }
+
     pub(crate) fn update_articulation_gates(&mut self, mixer: &ndms_mixer::Mixer) {
         for (track, gate) in self.articulation_enabled.iter_mut().enumerate() {
             *gate = mixer.track_audible(track);

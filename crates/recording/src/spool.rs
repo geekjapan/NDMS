@@ -109,7 +109,9 @@ impl TryFrom<Event> for WireEvent {
                         pitch,
                         velocity,
                     } => WireKind::Off(note_id, pitch, velocity),
-                    ControlChange { controller, value } => WireKind::Cc(controller, value),
+                    ControlChange { controller, value } | AddressedPedal { controller, value } => {
+                        WireKind::Cc(controller, value)
+                    }
                     PolyPressure { pitch, value } => WireKind::PolyPressure(pitch, value),
                     ChannelPressure { value } => WireKind::Pressure(value),
                     PitchBend { value } => WireKind::Bend(value),
@@ -252,7 +254,9 @@ pub(crate) fn valid_midi(event: MidiEvent) -> bool {
             | NoteOff {
                 pitch, velocity, ..
             } => pitch < 128 && velocity < 128,
-            ControlChange { controller, value } => controller < 128 && value < 128,
+            ControlChange { controller, value } | AddressedPedal { controller, value } => {
+                controller < 128 && value < 128
+            }
             PolyPressure { pitch, value } => pitch < 128 && value < 128,
             ChannelPressure { value } => value < 128,
             PitchBend { value } => value < 16384,

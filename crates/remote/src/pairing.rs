@@ -110,6 +110,13 @@ impl Pairing {
         self.code = None;
     }
 
+    pub(crate) fn clear_grants(&mut self) {
+        self.invalidate_code();
+        self.failures = 0;
+        self.lockout = None;
+        self.trusted.clear();
+    }
+
     pub(crate) fn pair(
         &mut self,
         code: &str,
@@ -235,6 +242,28 @@ fn clean_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_trust_boundary_drops_pairing_and_control_grants() {
+        let now = Instant::now();
+        let mut pairing = Pairing::new(Duration::from_secs(120));
+        let first = pairing.code(now).unwrap();
+        let (device, token) = pairing
+            .pair(first.as_str(), "Synthetic client", now)
+            .unwrap();
+        assert!(pairing.set_access(&device.id, Access::Control));
+        let pending = pairing.code(now).unwrap();
+        pairing.clear_grants();
+        assert!(pairing.devices().is_empty());
+        assert!(pairing.authenticate(&token).is_none());
+        assert!(pairing.active_code(now).is_none());
+        let next = pairing.code(now).unwrap();
+        assert!(pending.as_str() != next.as_str());
+        let (client, _) = pairing
+            .pair(next.as_str(), "Synthetic client", now)
+            .unwrap();
+        assert_eq!(client.access, Access::PlayNotes);
+    }
 
     #[test]
     fn pairing_codes_expire_and_tokens_can_be_revoked() {

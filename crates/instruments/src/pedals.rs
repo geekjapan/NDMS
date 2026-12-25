@@ -1,37 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_midi::{MidiEvent, MidiEventKind, PedalRoutes};
 
 #[derive(Default)]
 pub(crate) struct Pedals {
-    down: [u16; 2],
+    down: [PedalRoutes; 2],
 }
 
 impl Pedals {
     pub(crate) fn clear(&mut self) {
-        self.down = [0; 2];
+        *self = Self::default();
     }
 
     /// A built-in voice engine has one switch for each pedal, shared across channels.
-    pub(crate) fn deliver(&mut self, event: MidiEvent) -> bool {
-        let MidiEventKind::ControlChange { controller, value } = event.kind else {
-            return true;
+    pub(crate) fn message(&mut self, event: MidiEvent) -> Option<MidiEvent> {
+        let (controller, value, addressed) = match event.kind {
+            MidiEventKind::ControlChange { controller, value } => (controller, value, false),
+            MidiEventKind::AddressedPedal { controller, value } => (controller, value, true),
+            _ => return Some(event),
         };
         let slot = match controller {
             64 => 0,
             66 => 1,
-            _ => return true,
+            _ => return Some(event),
         };
-        if event.channel >= 16 {
-            return false;
-        }
-        let previous = self.down[slot];
-        let channel = 1 << event.channel;
-        if value >= 64 {
-            self.down[slot] |= channel;
-        } else {
-            self.down[slot] &= !channel;
-        }
-        (previous != 0) != (self.down[slot] != 0)
+        self.down[slot]
+            .apply(event.channel, addressed, value >= 64)
+            .0
+            .then_some(MidiEvent {
+                kind: MidiEventKind::ControlChange { controller, value },
+                ..event
+            })
     }
 }

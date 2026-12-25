@@ -153,6 +153,19 @@ impl Catalog {
     fn plays(track: &Track) -> bool {
         matches!(track.kind, "inst" | "drum" | "audio")
     }
+
+    pub(crate) fn step_track(&self, track: Option<TrackId>, direction: i32) -> Option<TrackId> {
+        let tracks: Vec<_> = self
+            .tracks
+            .iter()
+            .filter(|track| Self::plays(track))
+            .collect();
+        let current = tracks.iter().position(|entry| Some(entry.id) == track)?;
+        tracks
+            .get(current.saturating_add_signed(direction.signum() as isize))
+            .map(|entry| entry.id)
+            .or(track)
+    }
 }
 
 fn mixer(id: TrackId, source: &Value) -> Value {
@@ -261,7 +274,26 @@ pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport,
         if !core.extras.iter().any(|extra| extra["t"] == "ses") {
             packets.push(ses.clone());
         }
-        packets.extend(core.extras.iter().cloned());
+        packets.extend(
+            core.extras
+                .iter()
+                .filter(|extra| {
+                    core.controls.stamp.is_none()
+                        || !matches!(extra["t"].as_str(), Some("mac" | "xy"))
+                })
+                .cloned(),
+        );
+        if core.controls.stamp == Some(stamp) {
+            match peer.selection.screen.as_str() {
+                "Macros" => packets.push(peer.control_cursor.macros(
+                    &core.controls,
+                    track,
+                    peer.selection.macro_pages != 0,
+                )),
+                "XY" => packets.push(crate::controls::xy(&core.controls, track)),
+                _ => {}
+            }
+        }
         peer.snapshot.send_if_modified(|snapshot| {
             if **snapshot == packets {
                 return false;

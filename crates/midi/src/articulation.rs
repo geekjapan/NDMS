@@ -69,6 +69,12 @@ impl State {
         self.releases.reserve(self.limit);
     }
 
+    pub fn adopt_prepared_storage(&mut self, replacement: &mut Self) {
+        if self.pending.capacity() == 0 && replacement.pending.capacity() > 0 {
+            std::mem::swap(self, replacement);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.latch.fill(None);
         self.held.clear();
@@ -545,6 +551,112 @@ fn active_key(spans: &[KeySpan], frame: u64) -> Option<MidiEvent> {
     let index = spans.partition_point(|span| span.start < frame);
     let span = spans.get(index.checked_sub(1)?)?;
     (span.end >= frame).then_some(span.off)
+}
+
+/// Exercises the specialized articulation capacity using the same bounded scheduler as playback.
+pub fn articulation_buffer_check() -> bool {
+    let frame = 0;
+    let output = |order, kind, articulation| Scheduled {
+        event: MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            channel: 0,
+            role: 0,
+            kind,
+        },
+        frame,
+        order,
+        articulation,
+    };
+    let mut events = vec![output(
+        0,
+        MidiEventKind::Articulation { index: 1 },
+        Event::Trigger { momentary: false },
+    )];
+    for (order, pitch) in [24, 35, 36].into_iter().enumerate() {
+        events.push(output(
+            order + 1,
+            MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
+                note_id: order as u64,
+                pitch,
+                velocity: 127,
+            }),
+            Event::Action { hold: 960 },
+        ));
+    }
+    let mut state = State::new(1, 4);
+    state.filter_with_capacity(&mut events, 0..1, 3).is_ok()
+        && events
+            .iter()
+            .filter(|event| matches!(event.event.kind, MidiEventKind::ArticulationAction(_)))
+            .count()
+            == 2
+        && state.pending.len() == 2
+}
+
+/// Check that accepted switches fit the pending queue and each due release survives a small outlet.
+pub fn articulation_pending_check() -> bool {
+    let mut state = State::new(1, 1024);
+    let mut entries = Vec::with_capacity(1024);
+    entries.push(Scheduled {
+        frame: 0,
+        order: 0,
+        articulation: Event::Trigger { momentary: false },
+        event: MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind: MidiEventKind::Articulation { index: 1 },
+        },
+    });
+    for index in 0..=PENDING_SWITCHES_PER_TRACK {
+        entries.push(Scheduled {
+            frame: 0,
+            order: index + 1,
+            articulation: Event::Action { hold: 960 },
+            event: MidiEvent {
+                frame_offset: 0,
+                track: 0,
+                role: 0,
+                channel: (index / 128) as u8,
+                kind: MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
+                    note_id: index as u64,
+                    pitch: (index % 128) as u8,
+                    velocity: 100,
+                }),
+            },
+        });
+    }
+    if state.filter(&mut entries, 0..1).is_err()
+        || entries.len() != PENDING_SWITCHES_PER_TRACK + 1
+        || state.pending.len() != PENDING_SWITCHES_PER_TRACK
+    {
+        return false;
+    }
+    for (range, first, count, frame) in [
+        (1..961, 0, 1, 960),
+        (961..962, 1, PENDING_SWITCHES_PER_TRACK - 1, 961),
+    ] {
+        entries.clear();
+        if state
+            .filter_with_capacity(&mut entries, range, count)
+            .is_err()
+            || entries.len() != count
+            || entries.iter().zip(first..).any(|(entry, index)| {
+                entry.frame != frame
+                    || entry.event.channel != (index / 128) as u8
+                    || entry.event.kind
+                        != MidiEventKind::ArticulationAction(ArticulationAction::KeyOff {
+                            note_id: index as u64,
+                            pitch: (index % 128) as u8,
+                        })
+            })
+        {
+            return false;
+        }
+    }
+    !state.has_holds()
 }
 
 #[cfg(test)]

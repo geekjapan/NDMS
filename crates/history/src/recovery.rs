@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, Metadata, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -69,7 +69,7 @@ struct NotaMeta {
 struct CaptureKey {
     document: ProjectDocument,
     origin: Option<PathBuf>,
-    files: BTreeMap<PathBuf, (u64, SystemTime)>,
+    files: BTreeMap<PathBuf, FileStamp>,
 }
 
 impl RecoveryStore {
@@ -144,7 +144,7 @@ impl RecoverySession {
         if !source.as_os_str().is_empty() && self.root.starts_with(source) {
             return Err(HistoryError::UnsafePath(self.root.clone()));
         }
-        let files = stamp_files(source)?;
+        let files = stamp_files(document)?;
         let unchanged = self.last_capture.as_ref().is_some_and(|key| {
             key.document.manifest() == document.manifest()
                 && key.document.root() == source
@@ -171,13 +171,15 @@ impl RecoverySession {
             .to_owned();
 
         ndms_storage::save_as(document, &staged.path().join(BUNDLE))?;
-        if stamp_files(source)? != files {
+        if stamp_files(document)? != files {
             return Err(HistoryError::Changed(source.to_owned()));
         }
         io::sync_dir(staged.path())?;
         io::sync_dir(&location)?;
         // Once the pointer is renamed, an error syncing its directory cannot justify deleting its payload.
         let _ = staged.keep();
+        #[cfg(test)]
+        tests::pause_capture("bundle-ready", &self.root);
         let state = RecoveryState {
             format: 1,
             active: true,
@@ -188,6 +190,8 @@ impl RecoverySession {
             }),
         };
         store_state(&self.root, &state)?;
+        #[cfg(test)]
+        tests::pause_capture("published", &self.root);
         self.last_capture = Some(CaptureKey {
             document: document.clone(),
             origin,
@@ -313,17 +317,61 @@ fn nota_candidate(root: &Path) -> Result<Option<StoredRecovery>, HistoryError> {
     }))
 }
 
-fn stamp_files(root: &Path) -> Result<BTreeMap<PathBuf, (u64, SystemTime)>, HistoryError> {
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    length: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path, metadata: &Metadata) -> Result<Self, HistoryError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(Self {
+            length: metadata.len(),
+            modified: metadata.modified().map_err(|e| io::io_at(path, e))?,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+}
+
+fn stamp_files(document: &ProjectDocument) -> Result<BTreeMap<PathBuf, FileStamp>, HistoryError> {
+    let root = document.root();
     let mut files = BTreeMap::new();
     if !root.as_os_str().is_empty() {
         stamp_directory(root, &mut files, 0)?;
+    }
+    for (_, path) in document.sample_files() {
+        let Some(reference) = path.to_str() else {
+            continue;
+        };
+        // Used missing or unsafe grants are rejected by Save As. An unused
+        // grant can disappear after its clip is removed.
+        if let Ok(resolved) = document.resolve_sample(reference) {
+            let file = io::required_file(
+                resolved.parent().expect("resolved sample has a parent"),
+                Path::new(resolved.file_name().expect("resolved sample has a name")),
+            )?;
+            let metadata = file.metadata().map_err(|e| io::io_at(&resolved, e))?;
+            let stamp = FileStamp::read(&resolved, &metadata)?;
+            files.insert(resolved, stamp);
+        }
     }
     Ok(files)
 }
 
 fn stamp_directory(
     directory: &Path,
-    files: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
+    files: &mut BTreeMap<PathBuf, FileStamp>,
     depth: usize,
 ) -> Result<(), HistoryError> {
     if depth == 64 {
@@ -336,11 +384,120 @@ fn stamp_directory(
         if metadata.is_dir() {
             stamp_directory(&path, files, depth + 1)?;
         } else if metadata.is_file() {
-            let modified = metadata.modified().map_err(|e| io::io_at(&path, e))?;
-            files.insert(path, (metadata.len(), modified));
+            let stamp = FileStamp::read(&path, &metadata)?;
+            files.insert(path, stamp);
         } else {
             return Err(HistoryError::UnsafePath(path));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::*;
+
+    const CASE: &str = "recovery::tests::interrupted_recovery_update_keeps_a_complete_generation";
+    const ROOT: &str = "NDMS_TEST_RECOVERY_PUBLICATION_ROOT";
+    const PHASE: &str = "NDMS_TEST_RECOVERY_PUBLICATION_PHASE";
+    const SCRIPT: &str = "scripting/efcc7b01-8a1b-42d4-9c34-fa75a968ad96.js";
+
+    pub(super) fn pause_capture(phase: &str, root: &Path) {
+        if std::env::var(PHASE).as_deref() != Ok(phase) {
+            return;
+        }
+        fs::write(root.join("ready"), phase).unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        panic!("recovery child was not killed");
+    }
+
+    fn draft(revision: &str) -> ProjectDocument {
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["unsavedEdit"] = json!(revision);
+        manifest["scripting"] = json!({"items": [{
+            "id": "efcc7b01-8a1b-42d4-9c34-fa75a968ad96",
+            "name": "Unapproved recovery probe",
+            "kind": "script",
+            "enabled": true,
+            "file": SCRIPT,
+        }]});
+        document
+            .with_manifest(manifest)
+            .unwrap()
+            .with_script_sidecar(SCRIPT, script(revision).as_bytes())
+            .unwrap()
+    }
+
+    fn script(revision: &str) -> String {
+        format!("throw new Error('synthetic {revision} script must stay inert');")
+    }
+
+    #[test]
+    fn interrupted_recovery_update_keeps_a_complete_generation() {
+        if let Some(root) = std::env::var_os(ROOT) {
+            let store = RecoveryStore::new(Path::new(&root));
+            let mut session = store.begin_session().unwrap();
+            session.autosave(&draft("new"), None).unwrap();
+            panic!("recovery child never reached checkpoint");
+        }
+
+        for (phase, expected) in [("bundle-ready", "old"), ("published", "new")] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("recovery");
+            let store = RecoveryStore::new(&root);
+            {
+                let mut session = store.begin_session().unwrap();
+                session.autosave(&draft("old"), None).unwrap();
+            }
+            let previous = store.discover().unwrap().unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CASE])
+                .env(ROOT, &root)
+                .env(PHASE, phase)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let ready = root.join("ready");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.is_file() && Instant::now() < deadline {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "child exited at {phase}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            assert!(ready.is_file(), "missing checkpoint at {phase}");
+
+            let candidate = store.discover().unwrap().unwrap();
+            assert!(candidate.original_path.is_none());
+            let result = candidate
+                .restore(&temp.path().join("restored.nota"))
+                .unwrap();
+            assert_eq!(result.manifest()["unsavedEdit"], expected, "{phase}");
+            assert_eq!(
+                fs::read_to_string(result.root().join(SCRIPT)).unwrap(),
+                script(expected)
+            );
+            assert!(
+                result
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.contains("unapproved script"))
+            );
+            assert_eq!(
+                fs::read_to_string(previous.bundle_path().join(SCRIPT)).unwrap(),
+                script("old")
+            );
+            store.begin_session().unwrap().end_clean().unwrap();
+            assert!(store.discover().unwrap().is_none());
+        }
+    }
 }

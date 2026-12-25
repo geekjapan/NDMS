@@ -818,3 +818,94 @@ fn save_as_rejects_inherited_access_before_copying_payload() {
     assert!(fs::read_dir(&shared).unwrap().next().is_none());
     assert!(private::has_extended_acl(&fs::File::open(shared).unwrap()).unwrap());
 }
+
+const SAVE_CRASH_CASE: &str =
+    "tests::interrupted_save_as_keeps_the_source_or_a_complete_new_bundle";
+const SAVE_CRASH_ROOT: &str = "NDMS_TEST_SAVE_AS_CRASH_ROOT";
+const SAVE_CRASH_PHASE: &str = "NDMS_TEST_SAVE_AS_CRASH_PHASE";
+
+pub(super) fn pause_save(phase: &str, stage: &Path) {
+    if std::env::var(SAVE_CRASH_PHASE).as_deref() != Ok(phase) {
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os(SAVE_CRASH_ROOT).unwrap());
+    fs::write(root.join("report.tmp"), stage.to_str().unwrap()).unwrap();
+    fs::rename(root.join("report.tmp"), root.join("report")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    panic!("save process was not killed");
+}
+
+#[test]
+fn interrupted_save_as_keeps_the_source_or_a_complete_new_bundle() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if let Some(root) = std::env::var_os(SAVE_CRASH_ROOT) {
+        let root = PathBuf::from(root);
+        let document = ProjectDocument::open(&root.join("source.nota")).unwrap();
+        let mut manifest = document.manifest().clone();
+        manifest["transport"]["bpm"] = 133.into();
+        let edited = document.with_manifest(manifest).unwrap();
+        save_as(&edited, &root.join("destination.nota")).unwrap();
+        panic!("save process never reached the requested phase");
+    }
+
+    for phase in [
+        "sidecar-open",
+        "before-manifest",
+        "after-manifest",
+        "published",
+    ] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("source.nota");
+        let destination = root.join("destination.nota");
+        let source_document = project(
+            &source,
+            json!({"uid": UID, "formatVersion": 39, "transport": {"bpm": 120}}),
+        );
+        let sidecar = "custom/crash-sidecar";
+        let sidecar_bytes = b"synthetic companion payload";
+        add_asset(&source, sidecar, sidecar_bytes);
+        let manifest = fs::read(source.join("project.json")).unwrap();
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", SAVE_CRASH_CASE])
+            .env(SAVE_CRASH_ROOT, root)
+            .env(SAVE_CRASH_PHASE, phase)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let report = root.join("report");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !report.is_file() && Instant::now() < deadline {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child exited at {phase}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let observed = PathBuf::from(fs::read_to_string(report).unwrap());
+        assert_eq!(fs::read(source.join("project.json")).unwrap(), manifest);
+        assert_eq!(fs::read(source.join(sidecar)).unwrap(), sidecar_bytes);
+        assert_eq!(source_document.manifest()["transport"]["bpm"], 120);
+        assert_eq!(destination.exists(), phase == "published");
+        let stage_sidecar = fs::read(observed.join(sidecar)).unwrap();
+        if phase == "sidecar-open" {
+            assert!(stage_sidecar.is_empty());
+        } else {
+            assert_eq!(stage_sidecar, sidecar_bytes);
+        }
+        if matches!(phase, "after-manifest" | "published") {
+            let new = ProjectDocument::open(&observed).unwrap();
+            assert_eq!(new.manifest()["transport"]["bpm"], 133);
+        }
+        if phase != "published" {
+            assert!(ProjectDocument::open(&destination).is_err());
+            assert!(save_as(&source_document, &destination).is_ok());
+        }
+    }
+}

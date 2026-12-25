@@ -418,6 +418,14 @@ static TOOLS: &[Tool] = &[
     tool!("set_record_input", ["mixer"], Change, "Select a track's saved recording route.", "trackId":"integer","source":"integer"),
     tool!("set_input_channels", ["mixer"], Change, "Select an audio track's saved first-pair input channels.", "trackId":"integer","channels":"integer"),
     tool!("set_track_input", ["mixer"], Change, "Select the saved one-based hardware-input channel or aligned stereo pair.", "trackId":"integer","first":"integer","width":"integer"),
+    tool!("set_instrument_sidechain", ["devices"], Change, "Set a Flux instrument's audio key to another track or part. Use sourceTrackId -1 to clear it.", "trackId":"integer","sourceTrackId":"integer","sourcePart":"integer?"),
+    tool!(
+        "list_sidechain_sources",
+        ["devices"],
+        Read,
+        "List saved whole-track and instrument-part audio keys and the remaining sidechain routes."
+    ),
+    tool!("get_instrument_sidechain", ["devices"], Read, "Read a built-in instrument's saved audio sidechain route.", "trackId":"integer"),
     tool!("get_device_sidechain", ["devices"], Read, "Read built-in device sidechain routing.", "trackId":"integer","deviceIndex":"integer"),
     tool!("set_device_sidechain", ["devices"], Change, "Select the whole-track sidechain source for a built-in device.", "trackId":"integer","deviceIndex":"integer","sourceTrackId":"integer","tapPre":"boolean?","gainDb":"number?","sourcePart":"integer?"),
     tool!("get_effect_rack", ["devices"], Read, "Read an audio effect rack and its chain layout.", "trackId":"integer", "deviceIndex":"integer"),
@@ -435,6 +443,7 @@ static TOOLS: &[Tool] = &[
     tool!("list_devices", ["devices"], Read, "List a track's audio insert effects.", "trackId":"integer"),
     tool!("add_device", ["devices"], Change, "Add a supported built-in audio effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_device", ["devices"], Destroy, "Remove an insert device.", "trackId":"integer", "deviceIndex":"integer"),
+    tool!("move_device_to_track", ["devices"], Change, "Move or copy a supported built-in audio or MIDI effect to another track. One undo step; incompatible routes are rejected.", "trackId":"integer","chain":"string","index":"integer","targetTrackId":"integer","atIndex":"integer?","copy":"boolean?"),
     tool!("move_device", ["devices"], Change, "Reorder an insert device.", "trackId":"integer", "fromIndex":"integer", "toIndex":"integer"),
     tool!("set_device_bypass", ["devices"], Change, "Bypass an insert effect. Index -1 addresses the instrument.", "trackId":"integer", "deviceIndex":"integer", "bypassed":"boolean"),
     tool!(
@@ -455,6 +464,7 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("add_instrument_track", ["instruments"], Change, "Add a track using a supported built-in instrument and return its id.", "kind":"integer"),
     tool!("set_track_instrument", ["instruments"], Change, "Replace a track's instrument with a supported native built-in.", "trackId":"integer", "kind":"integer"),
+    tool!("add_instrument_param_automation", ["arrangement"], Change, "Add automation for a built-in instrument parameter by the stable id from describe_device.", "trackId":"integer","paramId":"string"),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
     tool!("set_automation_points", ["arrangement"], Change, "Replace a supported existing automation lane's breakpoints atomically.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
@@ -518,6 +528,7 @@ static TOOLS: &[Tool] = &[
         "List return tracks with their bus indices."
     ),
     tool!("get_send", ["mixer"], Read, "Read a track's send level.", "trackId":"integer", "bus":"integer"),
+    tool!("consolidate_clips", ["arrangement"], Change, "Consolidate whole MIDI clips within the specified range on the selected tracks. The returned indices identify the consolidated clips.", "trackIds":"track_ids","startBeat":"number","endBeat":"number"),
     tool!("add_midi_clip", ["arrangement"], Change, "Add a MIDI clip and return its index.", "trackId":"integer", "startBeat":"number", "lengthBeats":"number"),
     tool!("get_clip_notes", ["arrangement"], Read, "Read the notes in a MIDI clip.", "trackId":"integer", "clipIndex":"integer"),
     tool!("move_clip", ["arrangement"], Change, "Move a clip to a new start beat.", "trackId":"integer", "clipIndex":"integer", "newStartBeat":"number"),
@@ -880,9 +891,10 @@ pub(crate) fn edit(
             apply(session, &commands)?;
             Ok(Value::Null)
         }
-        "set_automation_points" | "add_automation_lane" | "remove_automation_lane" => {
-            automation::edit(name, args, session, expected)
-        }
+        "set_automation_points"
+        | "add_automation_lane"
+        | "remove_automation_lane"
+        | "add_instrument_param_automation" => automation::edit(name, args, session, expected),
         "set_sections"
         | "set_time_signature"
         | "set_loop"
@@ -916,7 +928,8 @@ pub(crate) fn edit(
         | "set_record_input"
         | "set_input_channels"
         | "set_track_input"
-        | "ungroup" => arrangement::edit(name, args, session, expected),
+        | "ungroup"
+        | "consolidate_clips" => arrangement::edit(name, args, session, expected),
         "set_effect_rack_mode"
         | "set_effect_rack_drywet"
         | "set_effect_rack_volume"
@@ -976,6 +989,8 @@ pub(crate) fn edit(
         | "set_midi_fx_bypass"
         | "set_track_instrument"
         | "set_device_sidechain"
+        | "set_instrument_sidechain"
+        | "move_device_to_track"
         | "duplicate_effect_rack_chain"
         | "duplicate_midi_rack_chain"
         | "move_midi_rack_chain_device"

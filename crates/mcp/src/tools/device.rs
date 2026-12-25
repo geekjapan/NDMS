@@ -7,7 +7,9 @@ use ndms_instruments::REGISTRATIONS;
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackKind, RackState};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    Command, DeviceId, DeviceKind, ProjectSession, SIDECHAIN_ROUTE_CAPACITY, Stamp, TrackId,
+};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
@@ -549,6 +551,8 @@ pub(super) fn query(
             })).collect::<Vec<_>>()))
         }
         "get_device_sidechain" => sidechain_read(args, session),
+        "get_instrument_sidechain" => instrument_sidechain_read(args, session),
+        "list_sidechain_sources" => list_sidechain_sources(session),
         "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session),
         "list_device_kinds" => Ok(json!(
             definitions(&AUDIO_NAMES)
@@ -671,6 +675,12 @@ pub(super) fn edit(
     }
     if name == "set_device_sidechain" {
         return sidechain_edit(args, session, stamp);
+    }
+    if name == "set_instrument_sidechain" {
+        return instrument_sidechain_edit(args, session, stamp);
+    }
+    if name == "move_device_to_track" {
+        return transfer_device(args, session, stamp);
     }
     if name == "set_device_params" {
         if !args["values"].is_null() || !args["part"].is_null() || !args["partIndex"].is_null() {
@@ -856,43 +866,225 @@ fn sidechain_read(args: &Value, session: &ProjectSession) -> Result<Value, Strin
     if !device["pluginId"].is_null() {
         return Err("Hosted plug-in sidechain capabilities require the host".into());
     }
-    let index = device["sidechainSource"]
+    let (source, part, source_name) = sidechain_source(device, session);
+    Ok(json!({"accepts":accepts,"sourceTrackId":source,
+        "sourcePart":part,"sourceName":source_name,"tapPre":device["sidechainTapPre"] == true,
+        "gainDb":device["sidechainGain"].as_f64().unwrap_or(0.),"mix":device["sidechainMix"].as_f64().unwrap_or(1.)
+    }))
+}
+
+fn transfer_device(
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let (source, old_track) = track_at(session, args)?;
+    let kind = match args["chain"].as_str() {
+        Some("audio") => DeviceKind::Audio,
+        Some("midi") => DeviceKind::Midi,
+        Some("instrument") => return Err("Instrument track transfers are unavailable".into()),
+        _ => return Err("chain must be audio, midi, or instrument".into()),
+    };
+    let slot = index(args, "index")?;
+    let device = session
+        .device_id(source, kind, slot)
+        .ok_or("Unknown source device")?;
+    let target: TrackId = serde_json::from_value(args["targetTrackId"].clone())
+        .map_err(|_| "Invalid target track id")?;
+    let track = session.track_index(target).ok_or("Unknown target track")?;
+    let chain = chain(kind);
+    let destination = &session.document().manifest()["tracks"][track];
+    let insert = if args["atIndex"].is_null() || args["atIndex"] == -1 {
+        items(&destination[chain]).len()
+    } else {
+        index(args, "atIndex")?
+    };
+    let host = if kind == DeviceKind::Midi {
+        -1000 - slot as i64
+    } else {
+        slot as i64
+    };
+    let sidechain_cleared = old_track[chain][slot]["sidechainSource"].as_u64()
+        == Some(track as u64)
+        || items(&old_track["nestedSidechains"])
+            .iter()
+            .any(|row| row["host"] == host && row["source"].as_u64() == Some(track as u64));
+    session
+        .apply(
+            stamp,
+            &[Command::MoveDeviceToTrack {
+                device,
+                track: target,
+                index: insert,
+                copy: args["copy"] == true,
+            }],
+        )
+        .map_err(session_error)?;
+    Ok(json!({"index":insert,"sidechainCleared":sidechain_cleared,
+        "linksDropped":false,"sourceTrackRemoved":false}))
+}
+
+fn instrument_sidechain_edit(
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let (track, _) = track_at(session, args)?;
+    let device = session
+        .device_id(track, DeviceKind::Instrument, 0)
+        .ok_or("The track has no instrument")?;
+    let source = if args["sourceTrackId"] == -1 {
+        None
+    } else {
+        Some(
+            serde_json::from_value(args["sourceTrackId"].clone())
+                .map_err(|_| "Invalid source track id")?,
+        )
+    };
+    let part = if args["sourcePart"].is_null() || args["sourcePart"] == -1 {
+        None
+    } else {
+        Some(
+            args["sourcePart"]
+                .as_u64()
+                .and_then(|part| u8::try_from(part).ok())
+                .ok_or("Invalid sidechain source part")?,
+        )
+    };
+    session
+        .apply(
+            stamp,
+            &[Command::SetInstrumentSidechain {
+                device,
+                source,
+                part,
+            }],
+        )
+        .map_err(session_error)?;
+    Ok(Value::Null)
+}
+
+fn instrument_sidechain_read(args: &Value, session: &ProjectSession) -> Result<Value, String> {
+    let (_, track) = track_at(session, args)?;
+    let instrument = &track["instrument"];
+    let (source, part, source_name) = sidechain_source(instrument, session);
+    Ok(
+        json!({"accepts":instrument["kind"] == 11, "sourceTrackId":source,
+        "sourcePart":part, "sourceName":source_name}),
+    )
+}
+
+fn sidechain_source(device: &Value, session: &ProjectSession) -> (Value, i64, String) {
+    let part = device["sidechainPart"].as_i64().unwrap_or(-1);
+    let source_index = device["sidechainSource"]
         .as_u64()
         .and_then(|index| usize::try_from(index).ok());
-    let source = index.and_then(|index| session.track_id(index));
-    let part = device["sidechainPart"].as_i64().unwrap_or(-1);
-    let tracks = &session.document().manifest()["tracks"];
-    let source_name = index
-        .and_then(|index| tracks[index]["name"].as_str())
-        .unwrap_or("none");
-    let source_name = match (source, part) {
-        (Some(_), -2) => format!("{source_name} · missing"),
-        (Some(source), part @ 0..) => {
-            let rack = session
-                .device_id(source, DeviceKind::Instrument, 0)
-                .and_then(|rack| session.rack_state(rack).ok());
-            let rack_name = rack
-                .as_ref()
-                .and_then(|rack| {
-                    usize::try_from(part)
-                        .ok()
-                        .and_then(|part| rack.chains.get(part))
-                })
-                .map(|chain| chain.name.as_str())
-                .filter(|name| !name.is_empty());
-            rack_name.map_or_else(
-                || source_name.to_owned(),
-                |name| format!("{source_name} · {name}"),
-            )
-        }
-        _ => source_name.to_owned(),
+    let Some((source_index, source)) =
+        source_index.and_then(|index| session.track_id(index).map(|id| (index, id)))
+    else {
+        return (json!(-1), part, "none".into());
     };
-    Ok(
-        json!({"accepts":accepts,"sourceTrackId":source.map_or(json!(-1), |id| json!(id)),
-            "sourcePart":part,"sourceName":source_name,"tapPre":device["sidechainTapPre"] == true,
-            "gainDb":device["sidechainGain"].as_f64().unwrap_or(0.),"mix":device["sidechainMix"].as_f64().unwrap_or(1.)
-        }),
-    )
+    let track = &session.document().manifest()["tracks"][source_index];
+    let name = track["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| format!("track {}", json!(source)), str::to_owned);
+    let label = match part {
+        -2 => format!("{name} · missing"),
+        part @ 0.. => usize::try_from(part)
+            .ok()
+            .and_then(|part| source_part_name(track, source, part, session))
+            .map_or(name.clone(), |part_name| format!("{name} · {part_name}")),
+        _ => name,
+    };
+    (json!(source), part, label)
+}
+
+const RHYTHM_PART_NAMES: [&str; 8] = [
+    "1 Kick",
+    "2 Snare",
+    "3 Clap",
+    "4 Rim",
+    "5 Closed Hat",
+    "6 Open Hat",
+    "7 Tom",
+    "8 Perc",
+];
+
+fn rack_chain_name(chain: &ndms_racks::Chain) -> &str {
+    if chain.name.is_empty() {
+        name_for(DeviceKind::Instrument, chain.instrument.kind).unwrap_or_default()
+    } else {
+        &chain.name
+    }
+}
+
+fn source_part_name(
+    track: &Value,
+    source: TrackId,
+    part: usize,
+    session: &ProjectSession,
+) -> Option<String> {
+    if track["instrument"]["kind"] == 12 {
+        return RHYTHM_PART_NAMES.get(part).map(|name| (*name).to_owned());
+    }
+    let rack = session
+        .rack_state(session.device_id(source, DeviceKind::Instrument, 0)?)
+        .ok()?;
+    rack.chains
+        .get(part)
+        .map(|chain| rack_chain_name(chain).to_owned())
+}
+
+fn list_sidechain_sources(session: &ProjectSession) -> Result<Value, String> {
+    let keys = session.sidechain_routes();
+    let tracks = items(&session.document().manifest()["tracks"]);
+    let sources = tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let id = session
+                .track_id(index)
+                .ok_or("Missing stable source track id")?;
+            let name = track["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| format!("track {}", json!(id)), str::to_owned);
+            let part = |(part, name): (usize, &str)| {
+                json!({
+                    "index":part,"name":name,"routeInUse":keys.contains(&(index,part as i64))
+                })
+            };
+            let parts: Vec<_> = match track["instrument"]["kind"].as_i64() {
+                Some(12) => RHYTHM_PART_NAMES
+                    .into_iter()
+                    .enumerate()
+                    .map(part)
+                    .collect(),
+                Some(3 | 4) => {
+                    let device = session
+                        .device_id(id, DeviceKind::Instrument, 0)
+                        .ok_or("Missing source rack")?;
+                    let rack = session.rack_state(device).map_err(session_error)?;
+                    rack.chains
+                        .iter()
+                        .map(rack_chain_name)
+                        .enumerate()
+                        .map(part)
+                        .collect()
+                }
+                _ => vec![],
+            };
+            let frozen = !parts.is_empty()
+                && track["frozenState"]
+                    .as_str()
+                    .is_some_and(|reference| !reference.is_empty());
+            Ok(json!({"trackId":id,"name":name,"frozen":frozen,
+            "routeInUse":keys.contains(&(index,-1)), "parts":parts}))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(json!({"routeCapacity":SIDECHAIN_ROUTE_CAPACITY,
+        "routesFree":SIDECHAIN_ROUTE_CAPACITY.saturating_sub(keys.len()),"sources":sources}))
 }
 
 fn sidechain_edit(

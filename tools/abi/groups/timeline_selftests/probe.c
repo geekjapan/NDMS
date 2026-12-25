@@ -27,6 +27,13 @@ int main(void) {
     assert(nota_engine_timed_events_selftest(engine) == 1);
     assert(nota_transport_position_beats(engine) == beat);
     puts("call nota_engine_timed_events_selftest");
+    assert(nota_engine_articulation_selftest(NULL) == -1);
+    result = nota_engine_articulation_selftest(engine);
+    if (result != 0) fprintf(stderr, "Articulation selftest failed at check %d\n", result);
+    assert(result == 0);
+    assert(nota_transport_position_beats(engine) == beat);
+    assert(nota_transport_bpm(engine) == 133.0);
+    puts("call nota_engine_articulation_selftest");
     nota_engine_destroy(engine);
     return 0;
 }

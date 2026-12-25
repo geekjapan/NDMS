@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(unix)]
 use std::ffi::c_char;
 
+#[cfg(unix)]
 use ndms_plugins::PluginHost;
 
+#[cfg(unix)]
+use crate::change;
+#[cfg(unix)]
 use crate::plugin_host::{normalized_stock_value, stock_catalog_effect, stock_table_id};
-use crate::rack::{edit_rack, rack_string, read_rack};
+use crate::rack::read_rack;
+#[cfg(unix)]
+use crate::rack::{edit_rack, rack_string};
 use crate::state::Engine;
-use crate::{NotaEngine, NotaResult, access, change};
-use ndms_racks::{Child, Payload, RackKind};
+use crate::{NotaEngine, NotaResult, access};
+use ndms_racks::Child;
+#[cfg(unix)]
+use ndms_racks::{Payload, RackKind};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Address {
@@ -27,6 +36,7 @@ impl Address {
             .get(usize::try_from(self.slot).ok()?)
     }
 
+    #[cfg(unix)]
     fn control<R>(
         &self,
         engine: &mut Engine,
@@ -59,6 +69,12 @@ pub(super) fn restore(
     if child.kind != -1 || child.plugin_id.is_empty() {
         return None;
     }
+    #[cfg(not(unix))]
+    {
+        let _ = bytes;
+        Some(Err(NotaResult::InvalidArg))
+    }
+    #[cfg(unix)]
     Some((|| {
         let invalid = NotaResult::InvalidArg;
         if engine.runtime.running() || child.plugin_id != stock_table_id() || bytes.is_empty() {
@@ -79,6 +95,7 @@ pub(super) fn restore(
     })())
 }
 
+#[cfg(unix)]
 fn add(
     engine: &mut Engine,
     track: i32,
@@ -116,6 +133,7 @@ fn add(
     })
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_add_plugin_chain_device(
     e: *mut NotaEngine,
@@ -128,6 +146,7 @@ pub extern "C" fn nota_rack_add_plugin_chain_device(
     })
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_add_plugin_chain_device(
     e: *mut NotaEngine,
@@ -141,6 +160,7 @@ pub extern "C" fn nota_rackdev_add_plugin_chain_device(
     })
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_count(
     e: *const NotaEngine,
@@ -163,6 +183,7 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_count(
     })
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_name(
     e: *const NotaEngine,
@@ -190,6 +211,7 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_name(
     })
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_get(
     e: *const NotaEngine,
@@ -220,6 +242,7 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_get(
     })
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_chain_device_plugin_param_set(
     e: *mut NotaEngine,
@@ -270,6 +293,7 @@ pub extern "C" fn nota_rackdev_chain_device_plugin_param_set(
     })
 }
 
+#[cfg(unix)]
 fn add_instrument(
     engine: &mut Engine,
     track: i32,
@@ -309,6 +333,7 @@ fn add_instrument(
     })
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_add_plugin_instrument_chain(
     e: *mut NotaEngine,
@@ -320,6 +345,7 @@ pub extern "C" fn nota_rack_add_plugin_instrument_chain(
     })
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_add_plugin_instrument_chain(
     e: *mut NotaEngine,
@@ -339,7 +365,7 @@ pub(crate) fn read_instrument<T: Copy>(
     chain: i32,
     default: T,
     builtin: impl FnOnce(&Child) -> Option<T>,
-    hosted: impl FnOnce(&mut PluginHost) -> Option<T>,
+    #[cfg(unix)] hosted: impl FnOnce(&mut PluginHost) -> Option<T>,
 ) -> T {
     access(e, default, default, |engine| {
         let out = (|| {
@@ -348,14 +374,21 @@ pub(crate) fn read_instrument<T: Copy>(
             if child.kind != -1 || child.plugin_id.is_empty() {
                 return builtin(child);
             }
-            let plugin_id = child.plugin_id.parse().ok()?;
-            let target = engine.routing_identities.query(track, host, chain, 0, -1)?;
-            let rate = engine.sample_rate();
-            let plugin = engine
-                .hosted
-                .rack_instrument_control(target, plugin_id, child.payload.bytes()?, rate)
-                .ok()?;
-            hosted(plugin)
+            #[cfg(not(unix))]
+            {
+                None
+            }
+            #[cfg(unix)]
+            {
+                let plugin_id = child.plugin_id.parse().ok()?;
+                let target = engine.routing_identities.query(track, host, chain, 0, -1)?;
+                let rate = engine.sample_rate();
+                let plugin = engine
+                    .hosted
+                    .rack_instrument_control(target, plugin_id, child.payload.bytes()?, rate)
+                    .ok()?;
+                hosted(plugin)
+            }
         })();
         out.unwrap_or(default)
     })
@@ -366,8 +399,8 @@ fn write_instrument_state(
     track: i32,
     host: i32,
     chain: i32,
-    undoable: bool,
-    f: impl FnOnce(&mut PluginHost) -> Result<Vec<u8>, NotaResult>,
+    #[cfg(unix)] undoable: bool,
+    #[cfg(unix)] f: impl FnOnce(&mut PluginHost) -> Result<Vec<u8>, NotaResult>,
 ) -> Option<Result<(), NotaResult>> {
     let rack = read_rack(engine, track, host).ok()?;
     let index = usize::try_from(chain).ok()?;
@@ -375,6 +408,11 @@ fn write_instrument_state(
     if child.kind != -1 || child.plugin_id.is_empty() {
         return None;
     }
+    #[cfg(not(unix))]
+    {
+        Some(Err(NotaResult::InvalidArg))
+    }
+    #[cfg(unix)]
     Some((|| {
         let invalid = NotaResult::InvalidArg;
         if engine.runtime.running() {
@@ -403,21 +441,32 @@ pub(crate) fn set_instrument_parameter(
     param: i32,
     value: f32,
 ) -> Option<Result<(), NotaResult>> {
-    write_instrument_state(engine, track, host, chain, false, |plugin| {
-        let invalid = NotaResult::InvalidArg;
-        if !value.is_finite() {
-            return Err(invalid);
-        }
-        let index = usize::try_from(param).map_err(|_| invalid)?;
-        let info = plugin.info().parameters.get(index).ok_or(invalid)?;
-        let value = info.min + (info.max - info.min) * value.clamp(0.0, 1.0);
-        plugin.set_parameter(info.id, value).map_err(|_| invalid)?;
-        Ok(plugin
-            .save_state()
-            .map_err(|_| NotaResult::Unknown)?
-            .as_bytes()
-            .to_vec())
-    })
+    #[cfg(not(unix))]
+    let _ = (param, value);
+    write_instrument_state(
+        engine,
+        track,
+        host,
+        chain,
+        #[cfg(unix)]
+        false,
+        #[cfg(unix)]
+        |plugin| {
+            let invalid = NotaResult::InvalidArg;
+            if !value.is_finite() {
+                return Err(invalid);
+            }
+            let index = usize::try_from(param).map_err(|_| invalid)?;
+            let info = plugin.info().parameters.get(index).ok_or(invalid)?;
+            let value = info.min + (info.max - info.min) * value.clamp(0.0, 1.0);
+            plugin.set_parameter(info.id, value).map_err(|_| invalid)?;
+            Ok(plugin
+                .save_state()
+                .map_err(|_| NotaResult::Unknown)?
+                .as_bytes()
+                .to_vec())
+        },
+    )
 }
 
 pub(crate) fn restore_instrument_state(
@@ -427,17 +476,29 @@ pub(crate) fn restore_instrument_state(
     chain: i32,
     bytes: &[u8],
 ) -> Option<Result<(), NotaResult>> {
-    write_instrument_state(engine, track, host, chain, true, |plugin| {
-        let state =
-            ndms_plugins::PluginState::from_bytes(plugin.info().descriptor.id, bytes.to_vec())
+    #[cfg(not(unix))]
+    let _ = bytes;
+    write_instrument_state(
+        engine,
+        track,
+        host,
+        chain,
+        #[cfg(unix)]
+        true,
+        #[cfg(unix)]
+        |plugin| {
+            let state =
+                ndms_plugins::PluginState::from_bytes(plugin.info().descriptor.id, bytes.to_vec())
+                    .map_err(|_| NotaResult::InvalidArg)?;
+            plugin
+                .restore_state(&state)
                 .map_err(|_| NotaResult::InvalidArg)?;
-        plugin
-            .restore_state(&state)
-            .map_err(|_| NotaResult::InvalidArg)?;
-        Ok(bytes.to_vec())
-    })
+            Ok(bytes.to_vec())
+        },
+    )
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_open_chain_device_editor(
     e: *mut NotaEngine,
@@ -456,6 +517,7 @@ pub extern "C" fn nota_rack_open_chain_device_editor(
     );
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_open_chain_device_editor(
     e: *mut NotaEngine,
@@ -475,6 +537,7 @@ pub extern "C" fn nota_rackdev_open_chain_device_editor(
     );
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_open_chain_instrument_editor(
     e: *mut NotaEngine,
@@ -492,6 +555,7 @@ pub extern "C" fn nota_rack_open_chain_instrument_editor(
     );
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_open_chain_instrument_editor(
     e: *mut NotaEngine,

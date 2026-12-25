@@ -282,6 +282,21 @@ impl Renderer {
         self.tempo.frame_to_beat(self.position, self.sample_rate)
     }
 
+    /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
+    pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
+        let (Some(midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) else {
+            return false;
+        };
+        if !midi.continue_session_from(old_midi) {
+            return false;
+        }
+        self.position = previous.position;
+        self.loop_armed = previous.loop_armed;
+        self.arrangement_running = previous.arrangement_running;
+        std::mem::swap(&mut self.metronome, &mut previous.metronome);
+        true
+    }
+
     /// Resolve an Arrangement beat against this graph's prepared clock.
     pub fn arrangement_frame_at(&self, beat: f64) -> u64 {
         self.tempo.beat_to_frame(beat, self.sample_rate)

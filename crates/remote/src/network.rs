@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::{SocketAddr, TcpListener},
     sync::{Arc, Mutex},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -13,10 +13,10 @@ use axum::{
     Router,
     body::Body,
     extract::{
-        State, WebSocketUpgrade,
+        ConnectInfo, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get},
@@ -28,7 +28,7 @@ use tokio::{
     time::{Instant as AsyncInstant, timeout},
 };
 
-use crate::{Core, MAX_CONNECTIONS, Peer, lock};
+use crate::{Core, MAX_CONNECTIONS, Peer, listener_policy::ListenerPolicy, lock};
 
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
@@ -41,19 +41,27 @@ struct Service {
     core: Arc<Mutex<Core>>,
     name: String,
     address: SocketAddr,
+    policy: ListenerPolicy,
 }
 
 pub(crate) struct Running {
     pub(crate) address: SocketAddr,
+    pub(crate) private: bool,
     thread: JoinHandle<()>,
     shutdown: watch::Sender<bool>,
 }
 
 impl Running {
-    pub(crate) fn start(port: u16, core: Arc<Mutex<Core>>, name: String) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    pub(crate) fn start(
+        policy: ListenerPolicy,
+        port: u16,
+        core: Arc<Mutex<Core>>,
+        name: String,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind((policy.bind_address()?, port))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
+        let private = policy.is_private();
         let runtime = Builder::new_current_thread()
             .enable_io()
             .enable_time()
@@ -66,11 +74,12 @@ impl Running {
             core,
             name,
             address,
+            policy,
         };
         let app = Router::new()
             .route("/ws", any(upgrade))
             .fallback(get(asset))
-            .layer(middleware::from_fn_with_state(state.clone(), check_origin))
+            .layer(middleware::from_fn_with_state(state.clone(), check_request))
             .with_state(state);
         let (shutdown, mut exit) = watch::channel(false);
         let thread = std::thread::Builder::new()
@@ -79,12 +88,13 @@ impl Running {
                 runtime.block_on(async {
                     tokio::select! {
                         _ = exit.changed() => {}
-                        _ = axum::serve(listener, app) => {}
+                        _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => {}
                     }
                 });
             })?;
         Ok(Self {
             address,
+            private,
             thread,
             shutdown,
         })
@@ -96,25 +106,21 @@ impl Running {
     }
 }
 
-async fn check_origin(
+async fn check_request(
     State(service): State<Service>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let headers = request.headers();
-    let host = headers
-        .get(header::HOST)
-        .and_then(|host| host.to_str().ok());
-    let expected_address = service.address.to_string();
-    let localhost = format!("localhost:{}", service.address.port());
-    if !matches!(host, Some(host) if host == expected_address || host == localhost) {
+    if request.uri().authority().is_some()
+        || !service.policy.allows_request(
+            service.address,
+            peer.ip(),
+            request.uri().path() == "/ws",
+            request.headers(),
+        )
+    {
         return StatusCode::FORBIDDEN.into_response();
-    }
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let expected = format!("http://{}", host.unwrap());
-        if origin.as_bytes() != expected.as_bytes() {
-            return StatusCode::FORBIDDEN.into_response();
-        }
     }
     next.run(request).await
 }
@@ -153,7 +159,7 @@ async fn asset(uri: axum::http::Uri) -> Response {
     let mut headers = HeaderMap::new();
     for (key, value) in [
         ("content-type", content_type),
-        ("cache-control", "no-cache"),
+        ("cache-control", "no-store"),
         ("referrer-policy", "no-referrer"),
         ("x-content-type-options", "nosniff"),
         (
@@ -189,6 +195,8 @@ async fn connect(service: Service, mut socket: WebSocket) {
                 pedals: Default::default(),
                 gestures: HashMap::new(),
                 macro_gesture: None,
+                control_cursor: Default::default(),
+                control_gesture: None,
                 direct: send,
                 snapshot: state,
                 closed: close,

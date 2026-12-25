@@ -26,7 +26,7 @@ unsafe extern "C" {
 pub struct Editor {
     window: Option<Retained<NSWindow>>,
     keys: EditorKeyRouter,
-    had_focus: bool,
+    focus: WindowFocus,
     embedded: bool,
     app: Option<Retained<NSApplication>>,
 }
@@ -138,22 +138,25 @@ impl Editor {
                     unsafe { NSDefaultRunLoopMode },
                     true,
                 );
+                self.focus
+                    .observe(app.isActive() && window.isKeyWindow(), &mut self.keys);
                 let Some(event) = event else { break };
-                if !route_key(&mut self.keys, window.windowNumber(), &event, || {
-                    takes_typing(window)
-                }) {
+                if !self.focus.can_capture()
+                    || !route_key(&mut self.keys, window.windowNumber(), &event, || {
+                        takes_typing(window)
+                    })
+                {
                     app.sendEvent(&event);
                 }
             }
             app.updateWindows();
         });
-        let focused = window.isKeyWindow();
-        if self.had_focus && !focused {
-            self.keys.release_all();
-        }
-        self.had_focus = focused;
+        self.focus
+            .observe(app.isActive() && window.isKeyWindow(), &mut self.keys);
         if self.status().is_none() {
             self.close(backend);
+        } else {
+            autoreleasepool(|_| backend.idle_editor());
         }
     }
 
@@ -176,7 +179,7 @@ impl Editor {
 
     fn release_window(&mut self) {
         self.keys.release_all();
-        self.had_focus = false;
+        self.focus = WindowFocus::default();
         if let Some(window) = self.window.take() {
             if window.isVisible() {
                 window.close();
@@ -214,6 +217,31 @@ fn takes_typing(window: &NSWindow) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum WindowFocus {
+    #[default]
+    Unfocused,
+    Active,
+    Deactivated,
+}
+
+impl WindowFocus {
+    fn observe(&mut self, active: bool, keys: &mut EditorKeyRouter) {
+        if active {
+            *self = Self::Active;
+        } else if *self == Self::Active {
+            keys.release_all();
+            *self = Self::Deactivated;
+        }
+    }
+
+    fn can_capture(self) -> bool {
+        // A background viewer can receive locally posted events before its first focus.
+        // Events queued before losing focus must not establish new app-owned presses.
+        self != Self::Deactivated
+    }
+}
+
 fn route_key(
     keys: &mut EditorKeyRouter,
     window_number: isize,
@@ -227,6 +255,9 @@ fn route_key(
     };
     if event.windowNumber() != window_number {
         return false;
+    }
+    if down && event.isARepeat() {
+        return keys.owns_press(event.keyCode());
     }
     let modifiers = event.modifierFlags().intersects(
         NSEventModifierFlags::Command
@@ -267,6 +298,50 @@ mod tests {
             assert!(route_key(&mut keys, 17, &down, || false));
             keys.set_claimed(&[]);
             assert!(route_key(&mut keys, 17, &up, || true));
+            assert_eq!(
+                keys.drain(),
+                [
+                    EditorKeyEvent {
+                        token: 65,
+                        down: true
+                    },
+                    EditorKeyEvent {
+                        token: 65,
+                        down: false
+                    },
+                ],
+            );
+        });
+    }
+
+    #[test]
+    fn repeats_cannot_start_a_press_after_typing_or_deactivation() {
+        autoreleasepool(|_| {
+            let text = NSString::from_str("a");
+            let event = |kind, repeat| {
+                NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    kind, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, 17, None,
+                    &text, &text, repeat, 0,
+                ).unwrap()
+            };
+            let down = event(NSEventType::KeyDown, false);
+            let repeat = event(NSEventType::KeyDown, true);
+            let up = event(NSEventType::KeyUp, false);
+            let mut keys = EditorKeyRouter::default();
+            let mut focus = WindowFocus::default();
+            keys.set_claimed(&[65]);
+            assert!(!route_key(&mut keys, 17, &down, || true));
+            assert!(!route_key(&mut keys, 17, &repeat, || false));
+            assert!(!route_key(&mut keys, 17, &up, || false));
+            focus.observe(true, &mut keys);
+            assert!(route_key(&mut keys, 17, &down, || false));
+            assert!(route_key(&mut keys, 17, &repeat, || true));
+            focus.observe(false, &mut keys);
+            assert!(!focus.can_capture());
+            focus.observe(true, &mut keys);
+            assert!(focus.can_capture());
+            assert!(!route_key(&mut keys, 17, &repeat, || false));
+            assert!(!route_key(&mut keys, 17, &up, || false));
             assert_eq!(
                 keys.drain(),
                 [

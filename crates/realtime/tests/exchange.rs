@@ -1241,3 +1241,74 @@ fn capture_active_slots_snapshots_at_dispatch_and_rejects_stale_requests() {
         ));
     }
 }
+
+#[test]
+fn same_generation_gate_publication_keeps_session_phase_without_callback_heap_work() {
+    let prepared = |mute, length, mapped| {
+        let empty = ProjectDocument::new();
+        let mut manifest = empty.manifest().clone();
+        manifest["sceneCount"] = json!(1);
+        manifest["session"] = json!({"launchQuant":0});
+        manifest["tracks"] = json!([{
+            "type":1,"mute":mute,"instrument":{"kind":0},
+            "sessionSlots":[{"scene":0,"lengthBeats":length,"velocityAmount":1.0,
+                "notes":[{"pitch":60,"length":0.01},
+                    {"pitch":62,"start":0.016,"length":0.01,"articulation":1}]}]
+        }]);
+        if mapped {
+            manifest["tracks"][0]["articulationMap"] = json!({
+                "version":1,"format":"nota-articulation-map",
+                "articulations":[{"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":1}]}]
+            });
+        }
+        Renderer::prepare(&empty.with_manifest(manifest).unwrap(), RATE).unwrap()
+    };
+    let (mut control, mut audio) = connect(prepared(false, 1.0, false), FIRST);
+    control.play();
+    control.queue_slot_with_velocity(FIRST, 0, 0, 0.6).unwrap();
+    audio.process(&mut [[0.0; 2]; 240]);
+    while control.poll_session_receipt().is_some() {}
+    while control.poll_session_event().is_some() {}
+
+    for ((revision, frames), expected) in [((1, 80), 240), ((2, 32), 320), ((3, 80), 352)] {
+        let stamp = GraphStamp { revision, ..FIRST };
+        control
+            .publish_session_gates(stamp, prepared(revision == 1, 1.0, revision == 3))
+            .unwrap();
+        let request = control.capture_active_slots(stamp).unwrap();
+        assert_eq!(
+            memory_operations(|| audio.process(&mut [[0.0; 2]; 80][..frames])),
+            (0, 0)
+        );
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, request);
+        assert_eq!(
+            receipt.outcome,
+            SessionOutcome::ActiveSlotsCaptured { frame: expected }
+        );
+        let capture = std::iter::from_fn(|| control.poll_session_event())
+            .find_map(|event| {
+                if let SessionEventKind::Transition(change) = event.kind {
+                    assert_eq!((change.track, change.scene, change.frame), (0, 0, expected));
+                    change.capture
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!((capture.phase() - expected as f64 / 24_000.0).abs() < 1e-9);
+        assert!((capture.gain() - 0.6).abs() < 1e-6);
+    }
+
+    // A changed destination slot cannot inherit the outgoing playback state.
+    let stamp = revision(4);
+    control
+        .publish_session_gates(stamp, prepared(false, 2.0, false))
+        .unwrap();
+    control.capture_active_slots(stamp).unwrap();
+    audio.process(&mut [[0.0; 2]; 32]);
+    assert!(
+        std::iter::from_fn(|| control.poll_session_event())
+            .all(|event| !matches!(event.kind, SessionEventKind::Transition(_)))
+    );
+}

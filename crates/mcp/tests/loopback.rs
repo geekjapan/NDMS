@@ -2357,3 +2357,259 @@ fn stop_operations_and_launch_velocity_have_explicit_session_permissions() {
         ]
     );
 }
+
+#[test]
+fn stable_instrument_automation_and_flux_routing_use_typed_history() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[
+                    {"type":1,"name":"Synthetic Volt","instrument":{"kind":6}},
+                    {"type":1,"name":"Synthetic Flux","instrument":{"kind":11}},
+                    {"type":1,"name":"Synthetic Rhythm","instrument":{"kind":12}},
+                ],
+            }))
+            .unwrap(),
+    );
+    let instrument = session.track_id(0).unwrap();
+    let flux = session.track_id(1).unwrap();
+    let rhythm = session.track_id(2).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("arrangement,devices").unwrap()).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let overview = client.tool("get_overview", json!({}), None);
+        let old = recent(&overview).clone();
+        let description = call(
+            "describe_device",
+            json!({"device":{"track":instrument,"chain":"instrument"}}),
+        );
+        let parameter = &description["parameters"][0]["id"];
+        let invalid = client.tool(
+            "add_instrument_param_automation",
+            json!({"trackId":instrument,"paramId":"unknown"}),
+            None,
+        );
+        assert_eq!(invalid["result"]["isError"], true);
+        assert_eq!(recent(&invalid), &old);
+        assert_eq!(
+            call(
+                "add_instrument_param_automation",
+                json!({"trackId":instrument,"paramId":parameter})
+            ),
+            0
+        );
+        let after = client.tool("list_automation", json!({"trackId":instrument}), None);
+        let expected = result(&after);
+        assert_eq!(expected[0]["deviceIndex"], -1);
+        assert_eq!(expected[0]["paramIndex"], 0);
+        let repeat = client.tool(
+            "add_instrument_param_automation",
+            json!({"trackId":instrument,"paramId":parameter}),
+            None,
+        );
+        assert_eq!(result(&repeat), 0);
+        assert_eq!(recent(&repeat), recent(&after));
+        let stale = client.tool(
+            "set_instrument_sidechain",
+            json!({"trackId":flux,"sourceTrackId":rhythm}),
+            Some(&old),
+        );
+        assert_eq!(stale["result"]["isError"], true);
+        assert_eq!(recent(&stale), recent(&after));
+        assert_eq!(
+            call(
+                "set_instrument_sidechain",
+                json!({
+                    "trackId":flux,"sourceTrackId":rhythm,"sourcePart":2
+                })
+            ),
+            Value::Null
+        );
+        assert_eq!(
+            call("get_instrument_sidechain", json!({"trackId":flux})),
+            json!({
+                "accepts":true,"sourceTrackId":rhythm,"sourcePart":2,"sourceName":"Synthetic Rhythm · 3 Clap"
+            })
+        );
+        let routes = call("list_sidechain_sources", json!({}));
+        assert_eq!(routes["routeCapacity"], 16);
+        assert_eq!(routes["routesFree"], 15);
+        assert_eq!(
+            routes["sources"][2]["parts"][2],
+            json!({"index":2,"name":"3 Clap","routeInUse":true})
+        );
+        assert_eq!(routes["sources"][2]["routeInUse"], false);
+
+        assert_eq!(
+            client.tool(
+                "set_instrument_sidechain",
+                json!({
+                    "trackId":flux,"sourceTrackId":rhythm,"sourcePart":99
+                }),
+                None
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(
+            call("get_instrument_sidechain", json!({"trackId":flux}))["sourceTrackId"],
+            -1
+        );
+        assert_eq!(
+            call("list_automation", json!({"trackId":instrument})),
+            expected
+        );
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(
+            call("list_automation", json!({"trackId":instrument})),
+            json!([])
+        );
+    });
+    let mut limited =
+        McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
+    owner(&mut limited, &mut session, |client| {
+        for name in [
+            "get_instrument_sidechain",
+            "list_sidechain_sources",
+            "set_instrument_sidechain",
+            "add_instrument_param_automation",
+        ] {
+            assert_eq!(client.tool(name, json!({}), None)["error"]["code"], -32602);
+        }
+    });
+}
+
+#[test]
+fn device_transfer_reports_cleared_self_key_and_moves_or_copies_atomically() {
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "tracks":[
+            {"type":0,"name":"Synthetic source","devices":[{"builtinKind":1,"sidechainSource":1}],
+             "automation":[{"target":2,"deviceIndex":0,"paramIndex":0,"points":[{"beat":0,"value":-10}]}]},
+            {"type":0,"name":"Synthetic target","devices":[{"builtinKind":4}]}
+        ]
+    })).unwrap());
+    let source = session.track_id(0).unwrap();
+    let target = session.track_id(1).unwrap();
+    let device = session
+        .device_id(source, ndms_session::DeviceKind::Audio, 0)
+        .unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let args = |copy| json!({"trackId":source,"targetTrackId":target,"chain":"audio","index":0,"copy":copy});
+        let report = call("move_device_to_track", args(true));
+        assert_eq!(
+            report,
+            json!({"index":1,"sidechainCleared":true,"linksDropped":false,"sourceTrackRemoved":false})
+        );
+        assert_eq!(
+            call("list_automation", json!({"trackId":target})),
+            json!([])
+        );
+        assert_eq!(
+            call(
+                "get_device_sidechain",
+                json!({"trackId":target,"deviceIndex":1})
+            )["sourceTrackId"],
+            -1
+        );
+        assert_eq!(
+            call("list_devices", json!({"trackId":source}))
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        call("undo", json!({}));
+        let saved = client.tool("get_overview", json!({}), None);
+        let stamp = recent(&saved).clone();
+        let mut invalid = args(false);
+        invalid["atIndex"] = json!(99);
+        let error = client.tool("move_device_to_track", invalid, Some(&stamp));
+        assert_eq!(error["result"]["isError"], true);
+        assert_eq!(recent(&error), &stamp);
+        assert_eq!(call("move_device_to_track", args(false)), report);
+        assert_eq!(call("list_devices", json!({"trackId":source})), json!([]));
+        assert_eq!(
+            call("list_automation", json!({"trackId":target}))[0]["deviceIndex"],
+            1
+        );
+        assert_eq!(
+            client.tool("move_device_to_track", args(false), Some(&stamp))["result"]["isError"],
+            true
+        );
+    });
+    assert_eq!(
+        session.device_id(target, ndms_session::DeviceKind::Audio, 1),
+        Some(device)
+    );
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(
+            result(&client.tool(
+                "get_device_sidechain",
+                json!({"trackId":source,"deviceIndex":0}),
+                None
+            ))["sourceTrackId"],
+            json!(target)
+        );
+    });
+}
+
+#[test]
+fn consolidation_returns_appended_placements_and_rejects_partial_midi_ranges() {
+    let mut session=ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "tracks":[{"type":1,"name":"Synthetic MIDI","instrument":{"kind":6},"midiClips":[
+            {"startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":0.5,"velocity":0.5}]},
+            {"startBeat":1,"lengthBeats":1,"notes":[{"pitch":64,"start":0,"length":0.5,"velocity":0.5}]},
+            {"startBeat":5,"lengthBeats":1,"notes":[]}
+        ]}]
+    })).unwrap());
+    let track = session.track_id(0).unwrap();
+    let untouched = session.clip_id(track, ndms_session::ClipKind::Midi, 2);
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let args = |start, end| json!({"trackIds":[track],"startBeat":start,"endBeat":end});
+        let overview = client.tool("get_overview", json!({}), None);
+        let stamp = recent(&overview).clone();
+        let partial = client.tool("consolidate_clips", args(0.25, 2.), Some(&stamp));
+        assert_eq!(partial["result"]["isError"], true);
+        assert_eq!(recent(&partial), &stamp);
+        let missed = client.tool("consolidate_clips", args(12., 13.), Some(&stamp));
+        assert_eq!(result(&missed), json!([]));
+        assert_eq!(recent(&missed), &stamp);
+        assert_eq!(
+            result(&client.tool(
+                "consolidate_clips",
+                json!({"trackIds":[track,track],"startBeat":0.,"endBeat":2.}),
+                Some(&stamp)
+            )),
+            json!([{"trackId":track,"clipIndex":1}])
+        );
+        let notes = result(&client.tool(
+            "get_clip_notes",
+            json!({"trackId":track,"clipIndex":1}),
+            None,
+        ));
+        assert_eq!(notes[0]["pitch"], 60);
+        assert_eq!(notes[1]["pitch"], 64);
+        assert_eq!(notes[1]["start"].as_f64(), Some(1.));
+        assert_eq!(
+            client.tool("consolidate_clips", args(0., 2.), Some(&stamp))["result"]["isError"],
+            true
+        );
+    });
+    assert_eq!(
+        session.clip_id(track, ndms_session::ClipKind::Midi, 0),
+        untouched
+    );
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        let overview = result(&client.tool("get_overview", json!({}), None));
+        assert_eq!(overview["tracks"][0]["clips"].as_array().unwrap().len(), 3);
+    });
+}

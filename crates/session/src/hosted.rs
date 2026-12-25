@@ -21,6 +21,52 @@ pub(crate) fn id(node: &Value) -> Result<Option<PluginId>, SessionError> {
     }
 }
 
+pub(crate) fn insert_instrument(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    plugin: PluginId,
+) -> Result<(), SessionError> {
+    if !matches!(plugin, PluginId::Vst3(_)) {
+        return Err(SessionError::InvalidEdit("hosted instruments require VST3"));
+    }
+    let index = edit.track_index(track)?;
+    device::insert_instrument(
+        edit,
+        index,
+        json!({"kind":-1,"pluginId":plugin,"bypassed":true}),
+    )
+}
+
+fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
+    match kind {
+        DeviceKind::Audio => node["builtinKind"].as_i64() == Some(-1),
+        DeviceKind::Instrument => {
+            node["kind"].as_i64() == Some(-1) && matches!(plugin, PluginId::Vst3(_))
+        }
+        DeviceKind::Midi => false,
+    }
+}
+
+impl crate::ProjectSession {
+    /// Resolve a live hosted device. Instruments have no audio insert slot.
+    pub fn hosted_device(
+        &self,
+        track: TrackId,
+        device: DeviceId,
+        plugin: PluginId,
+    ) -> Option<(Option<usize>, &Value)> {
+        let pos = self.current.ids.device_position(device)?;
+        if self.track_index(track)? != pos.track {
+            return None;
+        }
+        let node = device::node(self.document().manifest(), pos);
+        if !supports(node, pos.kind, plugin) || id(node).ok()?? != plugin {
+            return None;
+        }
+        Some(((pos.kind == DeviceKind::Audio).then_some(pos.index), node))
+    }
+}
+
 pub(crate) fn insert(
     edit: &mut Candidate<'_>,
     track: TrackId,
@@ -56,12 +102,10 @@ pub(crate) fn set_state(
 ) -> Result<(), SessionError> {
     let position = device::position(edit, device_id)?;
     let node = device::get(edit, position);
-    if position.kind != DeviceKind::Audio || node["builtinKind"].as_i64() != Some(-1) {
-        return Err(SessionError::InvalidEdit(
-            "expected explicitly hosted audio plugin",
-        ));
-    }
     let plugin = id(node)?.ok_or(SessionError::InvalidEdit("plugin is not approved"))?;
+    if !supports(node, position.kind, plugin) {
+        return Err(SessionError::InvalidEdit("expected a hosted plugin"));
+    }
     let reference = match node.get("state").filter(|value| !value.is_null()) {
         None => None,
         Some(value) => value

@@ -177,6 +177,10 @@ impl<'a> Stage<'a> {
 
     fn copy_file(&self, mut input: File, from: &Path, to: &Path) -> Result<(), SaveError> {
         let mut output = private::create_file(to).map_err(|error| SaveError::io(to, error))?;
+        #[cfg(test)]
+        if to.ends_with("custom/crash-sidecar") {
+            crate::tests::pause_save("sidecar-open", self.path());
+        }
         copy_contents(&mut input, from, &mut output, to)?;
         // The source manifest is read for preservation checks, then replaced before publication.
         if to.parent() != Some(self.path())

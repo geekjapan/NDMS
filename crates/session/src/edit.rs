@@ -13,6 +13,8 @@ use crate::{
     routing,
 };
 
+mod consolidate;
+
 // A candidate shares stable IDs with its base until an edit changes the layout.
 pub(crate) struct CandidateIds {
     shared: Arc<Identities>,
@@ -215,6 +217,13 @@ impl<'a> Candidate<'a> {
                     "sourceOffsetFrames": 0, "gain": 1
                 }))?;
             }
+            ConsolidateMidiClips {
+                tracks,
+                start_beat,
+                end_beat,
+            } => {
+                consolidate::apply(self, tracks, *start_beat, *end_beat)?;
+            }
             MoveClip {
                 clip,
                 track,
@@ -397,10 +406,12 @@ impl<'a> Candidate<'a> {
             } => crate::studio::set_cv_depth(self, *owner, *index, *expected, *depth)?,
             InsertDevice { .. }
             | MoveDevice { .. }
+            | MoveDeviceToTrack { .. }
             | RemoveDevice { .. }
             | SetDeviceParameter { .. }
             | SetDeviceBypass { .. }
             | SetDeviceSidechain { .. }
+            | SetInstrumentSidechain { .. }
             | SetSamplerSample { .. } => crate::device::apply(self, command)?,
             SetCustomDeviceSource { .. }
             | SetCustomDeviceParameter { .. }
@@ -428,6 +439,9 @@ impl<'a> Candidate<'a> {
             | DuplicateRackChild { .. }
             | SetRackDeviceParameter { .. } => crate::rack_edit::apply(self, command)?,
             EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, edit)?,
+            InsertHostedInstrument { track, plugin_id } => {
+                crate::hosted::insert_instrument(self, *track, *plugin_id)?;
+            }
             InsertHostedPlugin {
                 track,
                 index,

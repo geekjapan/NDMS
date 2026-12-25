@@ -426,6 +426,7 @@ impl Desktop {
         };
         app.settings.current = preferences;
         app.playback.set_streaming(app.settings.current.stream_wav);
+        app.playback.set_lookahead(app.settings.current.lookahead);
         app.browser.configure(state_root.clone());
         if let Some(path) = path {
             app.perform(Transition::Open(files::bundle_from_path(path)), ctx);
@@ -1325,6 +1326,11 @@ impl Desktop {
             clock.stop();
         }
         let _ = clock.seek(self.playback.beat);
+        if !draining && self.remote.has_active_clients() {
+            let runtime = self.playback.studio_runtime(&workspace.session, false);
+            self.remote
+                .present(&workspace.session, &runtime, self.settings.current.classic);
+        }
         let events = self.remote.tick(&mut workspace.session, clock, selected);
         if workspace.session.stamp() != before {
             self.revision_changed(ctx);

@@ -166,14 +166,65 @@ fn add_lane(args: &Value, session: &mut ProjectSession, stamp: Stamp) -> Result<
         _ => return Err("Unknown automation target".into()),
     };
     let target = resolve_target(session, track, kind, device, parameter)?;
-    let index = all
-        .iter()
-        .position(|lane| lane_key(lane) == Some((kind, device, parameter)))
-        .unwrap_or(all.len());
+    let index = lane_index(all, (kind, device, parameter));
+    insert_lane(target, index, session, stamp)
+}
+
+fn lane_index(all: &[Value], address: (i64, i64, i64)) -> usize {
+    all.iter()
+        .position(|lane| lane_key(lane) == Some(address))
+        .unwrap_or(all.len())
+}
+
+fn insert_lane(
+    target: AutomationTarget,
+    index: usize,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
     session
         .apply(stamp, &[Command::AddAutomationLane { target }])
         .map_err(session_error)?;
     Ok(json!(index))
+}
+
+fn add_instrument_lane(
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let (track, node) = track_at(session, args)?;
+    let instrument = &node["instrument"];
+    let Some(kind) = instrument["kind"]
+        .as_i64()
+        .and_then(|kind| i32::try_from(kind).ok())
+    else {
+        return Err("The track has no editable built-in instrument".into());
+    };
+    if !instrument["pluginId"].is_null() {
+        return Err("Hosted instrument parameter automation requires its plugin host".into());
+    }
+    let parameter_id = args["paramId"].as_str().unwrap_or_default();
+    let param = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == kind)
+        .and_then(|entry| {
+            entry
+                .parameters
+                .iter()
+                .position(|parameter| parameter.id == parameter_id)
+        })
+        .ok_or("Unknown editable instrument parameter id; use describe_device")?;
+    let device = session
+        .device_id(track, DeviceKind::Instrument, 0)
+        .ok_or("Unknown instrument")?;
+    let index = lane_index(items(&node["automation"]), (2, -1, param as i64));
+    insert_lane(
+        AutomationTarget::Device { device, param },
+        index,
+        session,
+        stamp,
+    )
 }
 
 pub(super) fn edit(
@@ -184,6 +235,9 @@ pub(super) fn edit(
 ) -> Result<Value, String> {
     if name == "add_automation_lane" {
         return add_lane(args, session, stamp);
+    }
+    if name == "add_instrument_param_automation" {
+        return add_instrument_lane(args, session, stamp);
     }
     let (track, all) = lanes(args, session)?;
     if name == "remove_automation_lane" {
