@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::ptr;
+mod scope;
 
 use serde_json::{Value, json};
 
@@ -180,13 +181,13 @@ impl NotaModulatorSettings {
     }
 }
 
-fn modulator_rows(engine: &Engine, track: i32) -> &[Value] {
+pub(super) fn modulator_rows(engine: &Engine, track: i32) -> &[Value] {
     Owner::resolve(engine, track).map_or(&[], |owner| {
         list(&owner.view(engine.document().manifest())["modulators"])
     })
 }
 
-fn index_of(rows: &[Value], id: i32) -> Option<usize> {
+pub(super) fn index_of(rows: &[Value], id: i32) -> Option<usize> {
     rows.iter().position(|row| signed(&row["id"], -1) == id)
 }
 
@@ -322,7 +323,7 @@ pub extern "C" fn nota_track_modulator_get(
     })
 }
 
-fn set_input(
+pub(super) fn set_input(
     engine: &mut Engine,
     owner: Owner,
     track: i32,

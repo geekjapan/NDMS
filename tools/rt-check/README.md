@@ -20,6 +20,16 @@ python3 tools/rt-check/bench.py run "$work" --trace-seconds 10
 
 `--trace-seconds` を指定した場合は、4 工程の後に Rust の追加計測を行う。挿入ライブラリは追加計測の子プロセスだけに適用する。正の対照として、開始前に合成 PCM のファイル読み取りと待機を発生させ、カウンターの応答を確認する。
 
+### Mach の時間制約付きスケジューリング
+
+明示的に指定すると、元版と Rust の両方で、準備とウォームアップを終えた各子プロセスの計測スレッドだけに Mach の時間制約付きポリシーを適用する。周期は 128 フレーム分、計算時間は 1 ms、制約は 2 ms とし、プリエンプト可能として要求する。待機には通常実行と同じ `mach_wait_until` を使い、期限を丸一周期過ぎた処理の連続実行を避けるため、待機前に終了期限を過ぎていたらその工程を失敗として打ち切る。
+
+```bash
+python3 tools/rt-check/bench.py run "$work" --scheduler mach-time-constraint --seconds 2 --trace-seconds 2
+```
+
+各工程の `policy.json` に要求値、開始・終了時の読み戻し、通常の時分割スケジューリングへの復元結果を記録する。`report.json` の `policy_status` はこの確認の結果で、PCM・処理時間・期限の判定は既存の閾値を使用する。ポリシーを適用または確認できなければ、その工程を失敗として扱う。 [Apple Mach Scheduling](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/KernelProgramming/scheduler/scheduler.html)
+
 ## 結果を確認する
 
 `run-*/report.json` に各工程の判定を記録する。個別の `blocks.csv` は計測した全ブロックのデータで、`setup.json` は入力とバイナリの SHA-256 を保持する。各工程は先頭の 8,192 フレームを一度処理してから計測を始め、以降も 8,192 フレームごとに巻き戻す。巻き戻し時間はコールバックと別に集計する。

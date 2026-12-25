@@ -34,7 +34,7 @@ pub(super) fn clip_end(engine: &Engine, kind: &str, clip: &Value) -> Option<f64>
     }
     let sample = source_sample(engine, clip)?;
     let (_, length) = region(clip, sample)?;
-    let rate = source_rate(clip, f64::from(sample.audio.sample_rate));
+    let rate = source_rate(clip, f64::from(sample.sample_rate()));
     Some(engine.beat_at_seconds(engine.seconds_at_beat(start) + length / rate))
 }
 
@@ -252,7 +252,7 @@ pub(super) fn slice_clip(
         } else {
             let sample = source_sample(engine, clip).ok_or(INVALID)?;
             let (offset, length) = region(clip, sample).ok_or(INVALID)?;
-            let rate = source_rate(clip, f64::from(sample.audio.sample_rate));
+            let rate = source_rate(clip, f64::from(sample.sample_rate()));
             let seconds = engine.seconds_at_beat(original_start);
             let frame = |beat| {
                 ((engine.seconds_at_beat(beat) - seconds) * rate)
@@ -294,6 +294,9 @@ pub(super) fn slice_clip(
         ["volumeEnvelope", "panEnvelope"]
     };
     for key in properties {
+        if !clip["loop"].is_null() && (kind == AUDIO || key == "velocityEnvelope") {
+            continue;
+        }
         if let Some(points) = clip[key].as_array().filter(|points| !points.is_empty()) {
             result[key] = Value::Array(lane_slice(points, from, to));
         }
@@ -614,11 +617,11 @@ pub extern "C" fn nota_clip_trim(
             }
             let sample = source_sample(e, current).ok_or(INVALID)?;
             let (offset, span) = region(current, sample).ok_or(INVALID)?;
-            let rate = source_rate(current, f64::from(sample.audio.sample_rate));
+            let rate = source_rate(current, f64::from(sample.sample_rate()));
             let change = (e.seconds_at_beat(start) - e.seconds_at_beat(previous)) * rate;
             let frames =
                 ((e.seconds_at_beat(start + length) - e.seconds_at_beat(start)) * rate).round();
-            let total = sample.audio.frames.len() as f64;
+            let total = sample.frame_count() as f64;
             let (offset, frames) = if current["reversed"].as_bool().unwrap_or(false) {
                 let boundary = (offset + span - change).clamp(1.0, total);
                 let first = (boundary - frames).max(0.0).min(boundary - 1.0);
@@ -732,10 +735,10 @@ pub extern "C" fn nota_clip_resize_audio(
             }
             let sample = source_sample(e, original).ok_or(INVALID)?;
             let (offset, old_length) = region(original, sample).ok_or(INVALID)?;
-            let rate = source_rate(original, f64::from(sample.audio.sample_rate));
+            let rate = source_rate(original, f64::from(sample.sample_rate()));
             let head_seconds = e.seconds_at_beat(old_start);
             let change = (e.seconds_at_beat(start) - head_seconds) * rate;
-            let total = sample.audio.frames.len() as f64;
+            let total = sample.frame_count() as f64;
             let earlier = |frames: f64| e.beat_at_seconds((head_seconds - frames / rate).max(0.0));
             let frames = |start| {
                 ((e.seconds_at_beat(request_end.max(start + MIN_BEATS)) - e.seconds_at_beat(start))

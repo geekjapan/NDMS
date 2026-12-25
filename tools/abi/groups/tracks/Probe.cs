@@ -17,7 +17,8 @@ Require(identity != 0);
 Require(tracks.TryMove(group, 0) && Parent(first) == group.Id);
 Require(first.GetRoutingObjectId(-1, -1, 4, -1) == identity);
 Call("nota_engine_move_track");
-Call("nota_routing_object_id");
+
+CheckRoutingIdentity();
 
 first.ColorIndex = 3;
 Require(first.ColorIndex == 3);
@@ -90,6 +91,38 @@ Call("nota_engine_ungroup");
 
 static int Parent(Track track) => track.TryGetSnapshot(out var snapshot) ? snapshot.GroupId : int.MinValue;
 static void Call(string symbol) => Console.WriteLine("call " + symbol);
+static void CheckRoutingIdentity()
+{
+    using var engine = new Engine();
+    var tracks = engine.Tracks;
+    var first = tracks.AddAudio();
+    var rackSlot = first.Devices.AddAudioEffectIndex(5);
+    Require(rackSlot >= 0);
+    var router = first.Devices.EffectRackAt(rackSlot);
+    var chain = 0;
+    var chainIdentity = router.GetChainId(chain);
+    Require(chainIdentity > 0);
+    Require(router.AddAudioEffect(chain, 0) == 0 && router.AddAudioEffect(chain, 0) == 1);
+    var left = router.GetChainDeviceTarget(chain, 0) ?? throw new InvalidOperationException("Left EQ identity");
+    var right = router.GetChainDeviceTarget(chain, 1) ?? throw new InvalidOperationException("Right EQ identity");
+    Require(left.Identity != 0 && right.Identity != 0 && left.Identity != right.Identity);
+    Require(router.MoveChainDevice(chain, 0, 1));
+    Require(!left.IsAvailable && !right.IsAvailable);
+    Require(router.GetChainDeviceTarget(chain, 1)?.Identity == left.Identity);
+    Require(router.GetChainDeviceTarget(chain, 0)?.Identity == right.Identity);
+    Require(engine.History.Undo());
+    Require(left.IsAvailable && right.IsAvailable && router.GetChainId(chain) == chainIdentity);
+    var rackEffect = first.Devices.AudioEffectAt(rackSlot) ?? throw new InvalidOperationException("Top rack identity");
+    Require((ulong)rackEffect.Id == first.GetRoutingObjectId(-1, -1, 1, rackSlot));
+    var synthTrack = tracks.AddInstrument(InstrumentKind.Synth);
+    Require(synthTrack.Devices.InstrumentId > 0 &&
+        (ulong)synthTrack.Devices.InstrumentId == synthTrack.GetRoutingObjectId(-1, -1, 0, -1));
+    Call("nota_track_device_id");
+    Call("nota_track_instrument_id");
+    Call("nota_rackdev_chain_id");
+    Call("nota_routing_object_id");
+}
+
 static void Require(bool condition)
 {
     if (!condition) throw new InvalidOperationException("Track binding assertion failed.");

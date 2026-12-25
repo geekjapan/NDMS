@@ -16,6 +16,7 @@ pub const COMPRESSOR_SCOPE_CAPACITY: usize = HEADER + HISTORY * 3;
 
 struct Snapshot {
     revision: AtomicUsize,
+    cpu_requests: AtomicU32,
     scalar: [AtomicU32; HEADER],
     level_ring: [AtomicU32; HISTORY],
     reduction_ring: [AtomicU32; HISTORY],
@@ -39,6 +40,7 @@ impl CompressorObserver {
             return 0;
         }
         let data = &self.0;
+        data.cpu_requests.fetch_add(1, Ordering::Relaxed);
         for _ in 0..5 {
             let revision = data.revision.load(Ordering::Acquire);
             if revision & 1 != 0 {
@@ -110,7 +112,9 @@ pub(crate) struct Telemetry {
     env_end: usize,
     key_end: usize,
     peaks: [f32; 4],
-    clock: Instant,
+    clock: Option<Instant>,
+    cpu_request: u32,
+    cpu_lease: usize,
 }
 
 impl Telemetry {
@@ -121,6 +125,7 @@ impl Telemetry {
         Self {
             observer: CompressorObserver(Arc::new(Snapshot {
                 revision: AtomicUsize::new(0),
+                cpu_requests: AtomicU32::new(0),
                 scalar: scalar.map(|value| AtomicU32::new(value.to_bits())),
                 level_ring: std::array::from_fn(|_| AtomicU32::new(0)),
                 reduction_ring: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -136,7 +141,9 @@ impl Telemetry {
             env_end: 0,
             key_end: 0,
             peaks: [0.0; 4],
-            clock: Instant::now(),
+            clock: None,
+            cpu_request: 0,
+            cpu_lease: 0,
         }
     }
 
@@ -144,10 +151,17 @@ impl Telemetry {
         &self.observer
     }
 
-    pub(crate) fn begin(&mut self) {
-        self.observer.0.revision.fetch_add(1, Ordering::AcqRel);
+    pub(crate) fn begin(&mut self, frames: usize) {
+        let data = &self.observer.0;
+        data.revision.fetch_add(1, Ordering::AcqRel);
         self.peaks = [0.0; 4];
-        self.clock = Instant::now();
+        let request = data.cpu_requests.load(Ordering::Relaxed);
+        if request != self.cpu_request {
+            self.cpu_request = request;
+            self.cpu_lease = (self.rate * 3.0).clamp(4096.0, 4_800_000.0) as usize;
+        }
+        self.clock = (self.cpu_lease > 0 && frames > 0).then(Instant::now);
+        self.cpu_lease = self.cpu_lease.saturating_sub(frames);
     }
 
     pub(crate) fn sample(
@@ -176,11 +190,11 @@ impl Telemetry {
         self.level[0] = self.level[0].max(in_peak);
         self.level[1] = self.level[1].max(reduction);
         self.env_frames += 1;
-        if self.env_frames >= (self.rate * 0.001).round().max(1.0) as usize {
+        if self.env_frames >= (self.rate * 0.001).max(1.0) as usize {
             let index = self.env_end % HISTORY;
             write(
                 &data.level_ring[index],
-                20.0 * self.level[0].max(1e-9).log10(),
+                20.0 * self.level[0].max(1e-6).log10(),
             );
             write(&data.reduction_ring[index], self.level[1]);
             self.env_end = self.env_end.saturating_add(1);
@@ -201,15 +215,22 @@ impl Telemetry {
         external: bool,
     ) {
         let data = &self.observer.0;
-        let decay = (-12.0 * frames as f64 / self.rate).exp() as f32;
-        let cpu = (100.0 * self.clock.elapsed().as_secs_f64() * self.rate / frames as f64) as f32;
+        let peak = |index, value| {
+            let held = read(&data.scalar[index]);
+            if value > held { value } else { held * 0.86 }
+        };
+        let cpu = self.clock.map_or(0.0, |clock| {
+            let previous = read(&data.scalar[11]);
+            let load = (clock.elapsed().as_secs_f64() * self.rate / frames as f64) as f32;
+            previous + 0.1 * (load - previous)
+        });
         let scalar = [
-            self.peaks[0].max(read(&data.scalar[0]) * decay),
-            self.peaks[1].max(read(&data.scalar[1]) * decay),
+            peak(0, self.peaks[0]),
+            peak(1, self.peaks[1]),
             self.rms[0].sqrt() as f32,
             self.rms[1].sqrt() as f32,
             self.peaks[3],
-            self.peaks[2].max(read(&data.scalar[5]) * decay),
+            peak(5, self.peaks[2]),
             attack,
             release,
             self.rate as f32,
@@ -228,7 +249,8 @@ impl Telemetry {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.begin();
+        self.begin(0);
+        self.cpu_lease = 0;
         self.rms = [0.0; 2];
         self.level = [0.0; 2];
         self.env_frames = 0;

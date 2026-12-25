@@ -42,7 +42,7 @@ pub unsafe extern "C" fn nota_clip_set_warp_markers(
         if points.iter().any(|&(src, beat)| {
             !src.is_finite()
                 || src < 0.0
-                || src > sample.audio.frames.len() as f64
+                || src > sample.frame_count() as f64
                 || !beat.is_finite()
                 || beat < 0.0
         }) {
@@ -124,7 +124,7 @@ pub extern "C" fn nota_clip_set_warp(
             let sample = source_sample(e, clip).ok_or(INVALID)?;
             let (offset, frames) = region(clip, sample).ok_or(INVALID)?;
             let start = field(clip, "startBeat", 0.0);
-            let duration = frames / f64::from(sample.audio.sample_rate);
+            let duration = frames / f64::from(sample.sample_rate());
             let width = e.beat_at_seconds(e.seconds_at_beat(start) + duration) - start;
             (width.is_finite() && width > 0.0).then_some((offset, frames, width))
         } else {

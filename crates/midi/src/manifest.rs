@@ -14,7 +14,7 @@ use crate::clip::{
     self, Action, ActionKind, Articulation, Clip, Controller, DiscreteEvent, LoopRegion, Note,
     Point,
 };
-use crate::player::{SlotMode, SlotRules};
+use crate::player::{SessionMeter, SlotMode, SlotRules};
 use crate::{
     AudioSlot, Destination, MAX_EVENTS, MidiError, MidiEventKind, MidiTimeline, Scene, Slot,
     SlotContent, Track, TrackKind,
@@ -42,11 +42,15 @@ pub(crate) fn parse(
         let bpm = number(scene, "tempo", 0.0, 0.0, 999.0)?;
         let follow = boolean(scene, "follow", false)?;
         let beats = number(scene, "followBeats", 32.0, 0.0, MAX_BEAT)?;
+        let numerator = integer(scene, "sigNum", 0, 32)? as u8;
+        let denominator = integer(scene, "sigDen", 0, 32)? as u8;
         *scenes.get_mut(index).ok_or(MidiError::Scene(index))? = Scene {
             bpm: (bpm > 0.0).then_some(bpm.max(20.0)),
             has_audio: false,
-            has_meter_change: scene["sigNum"].as_i64().is_some_and(|num| num > 0)
-                && scene["sigDen"].as_i64().is_some_and(|den| den > 0),
+            meter: (numerator > 0 && denominator > 0).then_some(SessionMeter {
+                numerator,
+                denominator,
+            }),
             follow: (follow && beats > 0.0).then_some(beats),
         };
     }
@@ -122,6 +126,7 @@ pub(crate) fn parse(
                         _ => SlotMode::Repeat,
                     },
                     legato: boolean(slot, "legato", false)?,
+                    velocity_amount: number(slot, "velocityAmount", 0.0, 0.0, 1.0)? as f32,
                     follow_a: integer(slot, "followA", 0, 9)? as u8,
                     follow_b: integer(slot, "followB", 0, 9)? as u8,
                     weight_a: integer(slot, "chanceA", 100, 100)? as u32,

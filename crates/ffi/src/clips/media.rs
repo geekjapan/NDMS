@@ -41,7 +41,7 @@ pub(super) fn source_sample<'a>(engine: &'a Engine, clip: &Value) -> Option<&'a 
 }
 
 pub(super) fn region(clip: &Value, sample: &SampleAsset) -> Option<(f64, f64)> {
-    let total = sample.audio.frames.len() as f64;
+    let total = sample.frame_count() as f64;
     let offset = field(clip, "sourceOffsetFrames", 0.0);
     let length = clip["lengthFrames"].as_i64().unwrap_or(0);
     if offset < 0.0 || offset >= total || length < 0 {
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn nota_track_add_audio_clip_ex(
         };
         e.edit_with_sample(Path::new(path), |manifest, sample| {
             let path = sample.path.to_str().ok_or(INVALID)?;
-            let frames = sample.audio.frames.len() as f64;
+            let frames = sample.frame_count() as f64;
             if offset >= frames || (length > 0 && offset + length as f64 > frames) { return Err(INVALID) }
             let clips = array_mut(&mut manifest["tracks"][index], AUDIO)?;
             let index = i32::try_from(clips.len()).map_err(|_| INVALID)?;
@@ -165,14 +165,14 @@ pub unsafe extern "C" fn nota_sample_get_info(
         else {
             return 0;
         };
-        let Ok(frames) = i64::try_from(sample.audio.frames.len()) else {
+        let Ok(frames) = i64::try_from(sample.frame_count()) else {
             return 0;
         };
         unsafe {
             out.write(SampleInfo {
                 channels: i32::from(sample.channels),
                 frames,
-                sample_rate: f64::from(sample.audio.sample_rate),
+                sample_rate: f64::from(sample.sample_rate()),
             });
         }
         1
@@ -196,7 +196,7 @@ pub unsafe extern "C" fn nota_sample_read(
             return 0;
         };
         let width = usize::from(sample.channels);
-        let Some(total) = sample.audio.frames.len().checked_mul(width) else {
+        let Some(total) = sample.frame_count().checked_mul(width) else {
             return 0;
         };
         let Ok(total_count) = i64::try_from(total) else {
@@ -206,9 +206,25 @@ pub unsafe extern "C" fn nota_sample_read(
             && !out.is_null()
             && valid_slice(out, limit)
         {
-            for i in 0..total.min(limit) {
-                unsafe {
-                    out.add(i).write(sample.audio.frames[i / width][i % width]);
+            let mut count = total.min(limit);
+            if sample.is_streaming() {
+                count -= count % width;
+            }
+            let end = count.div_ceil(width);
+            let mut written = 0;
+            for start in (0..end).step_by(8192) {
+                let Ok(frames) = sample.pcm(start..(start + 8192).min(end)) else {
+                    return 0;
+                };
+                for &value in frames
+                    .iter()
+                    .flat_map(|frame| &frame[..width])
+                    .take(count - written)
+                {
+                    unsafe {
+                        out.add(written).write(value);
+                    }
+                    written += 1;
                 }
             }
         }
@@ -232,7 +248,7 @@ pub extern "C" fn nota_clip_set_source_region(
             return Err(INVALID);
         }
         let sample = source_sample(e, clip).ok_or(INVALID)?;
-        let total = i64::try_from(sample.audio.frames.len()).map_err(|_| INVALID)?;
+        let total = i64::try_from(sample.frame_count()).map_err(|_| INVALID)?;
         if total <= 0 {
             return Err(INVALID);
         }

@@ -63,10 +63,18 @@ pub enum SessionOutcome {
         track: usize,
         frame: u64,
     },
+    SceneStopped {
+        scene: usize,
+        frame: Option<u64>,
+    },
+    SessionStopped {
+        frame: Option<u64>,
+    },
     SlotState {
         track: usize,
         pending: Option<usize>,
         active: Option<usize>,
+        position_millibeats: Option<u64>,
         frame: u64,
     },
     Rejected(SceneError),
@@ -96,10 +104,23 @@ pub(crate) enum Command {
     QueueScene(usize),
     CancelScene,
     ReturnToArrangement,
-    QueueSlot { track: usize, scene: usize },
+    QueueSlot {
+        track: usize,
+        scene: usize,
+    },
+    QueueSlotWithVelocity {
+        track: usize,
+        scene: usize,
+        velocity: f32,
+    },
     CancelSlot(usize),
-    ReleaseSlot { track: usize, scene: usize },
+    ReleaseSlot {
+        track: usize,
+        scene: usize,
+    },
     StopSlot(usize),
+    StopScene(usize),
+    StopAllSession,
     ReadSlot(usize),
 }
 
@@ -288,6 +309,21 @@ impl SessionAudio {
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }
+            Command::QueueSlotWithVelocity {
+                track,
+                scene,
+                velocity,
+            } => {
+                match renderer.queue_slot_with_velocity(track, scene, velocity, arrangement_running)
+                {
+                    Ok(frame) => SessionOutcome::SlotQueued {
+                        track,
+                        scene,
+                        frame,
+                    },
+                    Err(error) => SessionOutcome::Rejected(error),
+                }
+            }
             Command::CancelSlot(track) if track < renderer.session_track_count() => {
                 SessionOutcome::SlotCanceled {
                     track,
@@ -306,11 +342,22 @@ impl SessionAudio {
                 Ok(frame) => SessionOutcome::SlotStopped { track, frame },
                 Err(error) => SessionOutcome::Rejected(error),
             },
+            Command::StopScene(scene) => match renderer.stop_scene(scene) {
+                Ok(frame) => SessionOutcome::SceneStopped { scene, frame },
+                Err(error) => SessionOutcome::Rejected(error),
+            },
+            Command::StopAllSession => match renderer.stop_all_session() {
+                Ok(frame) => SessionOutcome::SessionStopped { frame },
+                Err(error) => SessionOutcome::Rejected(error),
+            },
             Command::ReadSlot(track) if track < renderer.session_track_count() => {
                 SessionOutcome::SlotState {
                     track,
                     pending: renderer.pending_slot(track),
                     active: renderer.active_slot(track),
+                    position_millibeats: renderer
+                        .active_slot_position(track)
+                        .map(|beat| (beat * 1000.0).round_ties_even() as u64),
                     frame: renderer.position(),
                 }
             }

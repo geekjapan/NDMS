@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Device settings and result codes follow Nota ea4778c2.
 
+mod asio;
 mod midi;
 mod mpe;
 mod parser;
@@ -364,6 +365,14 @@ audio_getter!(
     c"".as_ptr(),
     |audio| text(&audio.output_error)
 );
+
+/// The FFI runtime does not own a negotiated input stream. The contract
+/// defines zero as unavailable, including for synthetic capture.
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_audio_input_latency_frames(_handle: *const NotaEngine) -> i32 {
+    0
+}
+
 audio_getter!(nota_audio_output_latency_frames, i32, 0, |audio| audio
     .output
     .as_ref()

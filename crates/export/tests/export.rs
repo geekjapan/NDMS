@@ -713,3 +713,52 @@ fn combined_custom_and_hosted_exports_use_isolated_grants_and_publish_atomically
     assert!(!rejected.exists());
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), files_before);
 }
+
+#[test]
+fn custom_only_export_reports_revoked_approval_and_removes_staging() {
+    use std::sync::Arc;
+
+    use ndms_custom::{Approval, Program, ProgramDigest, compiler::compile};
+    use ndms_engine::custom::{CustomPrograms, CustomTelemetry};
+
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 1, FRAMES);
+    let bytes =
+        compile(r#"export default device({ process(l, r) { return [l * 0.25, r * 0.25]; } });"#)
+            .unwrap();
+    let digest = ProgramDigest::of(&bytes);
+    let approval = Approval::for_reviewed_digest(digest);
+    let program = Program::load(&bytes, Some(approval.clone())).unwrap();
+    let mut programs = CustomPrograms::default();
+    programs
+        .register(
+            1,
+            program,
+            Default::default(),
+            Arc::new(CustomTelemetry::default()),
+        )
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([
+        {"builtinKind":28,"ndmsCustomInstance":1,"ndmsCustomProgram":digest.to_string()}
+    ]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let output = root.path().join("revoked.wav");
+    let files_before = fs::read_dir(root.path()).unwrap().count();
+    assert!(matches!(
+        export_mix_with_renderer(
+            &doc,
+            &output,
+            &ExportOptions::default(),
+            &AtomicBool::new(false),
+            |doc, rate| {
+                let renderer = Renderer::prepare_with_custom(doc, rate, &programs.for_offline())?;
+                approval.revoke();
+                Ok(renderer)
+            },
+        ),
+        Err(ExportError::Render(RenderError::CustomFault))
+    ));
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), files_before);
+}

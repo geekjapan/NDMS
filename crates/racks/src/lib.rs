@@ -8,11 +8,13 @@ mod audio;
 mod instrument;
 pub mod links;
 mod midi;
+mod observation;
 mod state;
 
 pub use audio::AudioRack;
 pub use instrument::InstrumentRack;
 pub use midi::MidiRack;
+pub use observation::RackReadback;
 
 pub use state::{Chain, Child, EmbeddedSample, MacroMapping, Payload, RackKind, RackState};
 

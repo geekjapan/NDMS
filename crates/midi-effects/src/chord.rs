@@ -22,12 +22,18 @@ struct Voice {
 struct Pending {
     at: u64,
     note: Note,
+    chord: u64,
 }
 
 pub(crate) struct Chord {
     held: Vec<Held>,
     voices: Vec<Voice>,
     pending: Vec<Pending>,
+    generation: u64,
+    sounded: u8,
+    root: i32,
+    length: usize,
+    notes: [(u8, f32); 7],
 }
 
 impl Default for Chord {
@@ -36,11 +42,31 @@ impl Default for Chord {
             held: Vec::with_capacity(MAX_HELD),
             voices: Vec::with_capacity(MAX_HELD * 7),
             pending: Vec::with_capacity(MAX_PENDING),
+            generation: 0,
+            sounded: 0,
+            root: -1,
+            length: 0,
+            notes: [(0, 0.0); 7],
         }
     }
 }
 
 impl Chord {
+    pub(crate) fn observe(&self, observer: &crate::MidiEffectObserver) {
+        let mut values = [0.0; 18];
+        values[..4].copy_from_slice(&[
+            self.root as f32,
+            self.held.len() as f32,
+            f32::from(self.sounded),
+            self.length as f32,
+        ]);
+        for (index, &(pitch, velocity)) in self.notes[..self.length].iter().enumerate() {
+            values[4 + index] = f32::from(pitch);
+            values[4 + self.length + index] = (velocity * 127.0).round();
+        }
+        observer.publish(-1, -1, &values[..4 + 2 * self.length]);
+    }
+
     pub(crate) fn reset(&mut self) {
         self.held.clear();
         self.voices.clear();
@@ -65,11 +91,14 @@ impl Chord {
         let mut index = 0;
         while index < self.pending.len() {
             if self.pending[index].at < block.end() {
-                let Pending { at, note } = self.pending.swap_remove(index);
+                let Pending { at, note, chord } = self.pending.swap_remove(index);
                 out.push(Note {
                     offset: block.frame_offset(at),
                     ..note
                 });
+                if chord == self.generation {
+                    self.sounded += 1;
+                }
             } else {
                 index += 1;
             }
@@ -132,6 +161,11 @@ impl Chord {
             }
             let pitches = &mut pitches[..n];
             pitches.sort_unstable_by_key(|&(pitch, _)| pitch);
+            self.generation = self.generation.wrapping_add(1);
+            self.sounded = 0;
+            self.root = i32::from(note.pitch);
+            self.length = pitches.len();
+            self.notes[..self.length].copy_from_slice(pitches);
             let mut held = Held {
                 note,
                 pitches: [0; 7],
@@ -156,6 +190,7 @@ impl Chord {
                     .find(|voice| chord_note.key(voice.note))
                 {
                     other.count += 1;
+                    self.sounded += 1;
                 } else {
                     let at = block
                         .clock
@@ -166,10 +201,12 @@ impl Chord {
                             offset: block.frame_offset(at),
                             ..chord_note
                         });
+                        self.sounded += 1;
                     } else if self.pending.len() < MAX_PENDING {
                         self.pending.push(Pending {
                             at,
                             note: chord_note,
+                            chord: self.generation,
                         });
                     } else {
                         *out.overflowed = true;

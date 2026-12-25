@@ -37,6 +37,8 @@ enum Material {
 use Material::*;
 
 struct Spec {
+    name: &'static str,
+    category: &'static str,
     length: f32,
     rt: [f32; 3],
     early_span: f64,
@@ -51,6 +53,8 @@ struct Spec {
 
 const SPECS: [Spec; 16] = [
     Spec {
+        name: "Concert Hall · Wide",
+        category: "HALL",
         length: 2.6,
         rt: [2.9, 2.4, 1.3],
         early_span: 90.0,
@@ -63,6 +67,8 @@ const SPECS: [Spec; 16] = [
         seed: 11,
     },
     Spec {
+        name: "Stone Vault",
+        category: "HALL",
         length: 4.4,
         rt: [4.8, 3.8, 1.5],
         early_span: 120.0,
@@ -75,6 +81,8 @@ const SPECS: [Spec; 16] = [
         seed: 23,
     },
     Spec {
+        name: "Cathedral",
+        category: "HALL",
         length: 7.5,
         rt: [7.8, 6.4, 2.6],
         early_span: 170.0,
@@ -87,6 +95,8 @@ const SPECS: [Spec; 16] = [
         seed: 37,
     },
     Spec {
+        name: "Scoring Stage",
+        category: "HALL",
         length: 2.3,
         rt: [2.1, 1.8, 1.1],
         early_span: 70.0,
@@ -99,6 +109,8 @@ const SPECS: [Spec; 16] = [
         seed: 41,
     },
     Spec {
+        name: "Wood Chamber",
+        category: "ROOM",
         length: 1.6,
         rt: [1.5, 1.2, 0.7],
         early_span: 40.0,
@@ -111,6 +123,8 @@ const SPECS: [Spec; 16] = [
         seed: 53,
     },
     Spec {
+        name: "Live Room",
+        category: "ROOM",
         length: 1.0,
         rt: [0.8, 0.7, 0.45],
         early_span: 30.0,
@@ -123,6 +137,8 @@ const SPECS: [Spec; 16] = [
         seed: 61,
     },
     Spec {
+        name: "Drum Room",
+        category: "ROOM",
         length: 0.8,
         rt: [0.6, 0.5, 0.35],
         early_span: 22.0,
@@ -135,6 +151,8 @@ const SPECS: [Spec; 16] = [
         seed: 67,
     },
     Spec {
+        name: "Tiled Bathroom",
+        category: "ROOM",
         length: 1.3,
         rt: [1.0, 1.1, 0.9],
         early_span: 12.0,
@@ -147,6 +165,8 @@ const SPECS: [Spec; 16] = [
         seed: 71,
     },
     Spec {
+        name: "Vocal Plate",
+        category: "PLATE",
         length: 2.8,
         rt: [2.2, 2.4, 1.8],
         early_span: 0.0,
@@ -159,6 +179,8 @@ const SPECS: [Spec; 16] = [
         seed: 79,
     },
     Spec {
+        name: "Bright Plate",
+        category: "PLATE",
         length: 2.0,
         rt: [1.3, 1.6, 1.5],
         early_span: 0.0,
@@ -171,6 +193,8 @@ const SPECS: [Spec; 16] = [
         seed: 83,
     },
     Spec {
+        name: "Spring Tank",
+        category: "SPRING",
         length: 2.6,
         rt: [2.0, 2.2, 1.2],
         early_span: 0.0,
@@ -183,6 +207,8 @@ const SPECS: [Spec; 16] = [
         seed: 89,
     },
     Spec {
+        name: "Car Park",
+        category: "SPACE",
         length: 3.6,
         rt: [3.2, 2.9, 1.5],
         early_span: 80.0,
@@ -195,6 +221,8 @@ const SPECS: [Spec; 16] = [
         seed: 97,
     },
     Spec {
+        name: "Stairwell",
+        category: "SPACE",
         length: 3.2,
         rt: [2.6, 2.7, 1.9],
         early_span: 60.0,
@@ -207,6 +235,8 @@ const SPECS: [Spec; 16] = [
         seed: 101,
     },
     Spec {
+        name: "Forest Clearing",
+        category: "OUTDOOR",
         length: 2.0,
         rt: [1.0, 1.2, 0.5],
         early_span: 400.0,
@@ -219,6 +249,8 @@ const SPECS: [Spec; 16] = [
         seed: 103,
     },
     Spec {
+        name: "Gated Room",
+        category: "FX",
         length: 0.7,
         rt: [0.35, 0.35, 0.3],
         early_span: 20.0,
@@ -231,6 +263,8 @@ const SPECS: [Spec; 16] = [
         seed: 107,
     },
     Spec {
+        name: "Metal Tank",
+        category: "FX",
         length: 3.4,
         rt: [2.2, 3.0, 2.0],
         early_span: 30.0,
@@ -245,8 +279,19 @@ const SPECS: [Spec; 16] = [
 ];
 
 pub(super) struct Source {
+    pub name: String,
     pub channels: Vec<Vec<f32>>,
-    rate: f64,
+    pub rate: f64,
+}
+
+impl Source {
+    pub(super) fn silent(rate: f64) -> Self {
+        Self {
+            name: String::new(),
+            channels: vec![vec![0.0; 4]],
+            rate,
+        }
+    }
 }
 
 fn invalid_state(reason: &str) -> EffectError {
@@ -278,9 +323,10 @@ pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError
         return Err(invalid_state("invalid presence flag"));
     }
     let name_len = word(&mut bytes)? as usize;
-    if bytes.split_off(..name_len).is_none() {
-        return Err(invalid_state("truncated file name"));
-    }
+    let name = bytes
+        .split_off(..name_len)
+        .ok_or_else(|| invalid_state("truncated file name"))?;
+    let name = String::from_utf8_lossy(name).into_owned();
     let rate = f64::from(f32::from_bits(word(&mut bytes)?));
     let count = word(&mut bytes)? as usize;
     let frames = word(&mut bytes)? as usize;
@@ -302,12 +348,33 @@ pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError
             channel.push(sample);
         }
     }
-    Ok(Some(Source { channels, rate }))
+    Ok(Some(Source {
+        name,
+        channels,
+        rate,
+    }))
 }
 
 pub(super) fn builtin(index: usize) -> &'static Source {
     static CACHE: [OnceLock<Source>; 16] = [const { OnceLock::new() }; 16];
     CACHE[index].get_or_init(|| synthesize(&SPECS[index]))
+}
+
+pub(super) fn info(index: usize) -> Option<(&'static str, &'static str)> {
+    SPECS.get(index).map(|spec| (spec.name, spec.category))
+}
+
+pub(super) fn catalog() -> String {
+    use std::fmt::Write;
+    let mut output = String::new();
+    for spec in SPECS {
+        let _ = writeln!(
+            output,
+            "{}\t{}\t{:.1}",
+            spec.name, spec.category, spec.length
+        );
+    }
+    output
 }
 
 fn synthesize(spec: &Spec) -> Source {
@@ -337,6 +404,7 @@ fn synthesize(spec: &Spec) -> Source {
         })
         .collect();
     Source {
+        name: spec.name.to_owned(),
         channels,
         rate: RATE,
     }

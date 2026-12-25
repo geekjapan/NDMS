@@ -80,6 +80,7 @@ pub(super) struct Ceiling {
     params: [f32; PARAMS.len()],
     envelope: f32,
     reduction: f32,
+    block_reduction: f32,
     delay: Delay,
     ramp: Ramp,
     highpass: [[f32; 2]; 4],
@@ -100,6 +101,7 @@ impl Ceiling {
             params: initial(state, &PARAMS)?,
             envelope: 1.0,
             reduction: 0.0,
+            block_reduction: 0.0,
             delay: Delay::new(capacity),
             ramp: Ramp::default(),
             highpass: [[0.0; 2]; 4],
@@ -162,6 +164,7 @@ impl Processor for Ceiling {
         self.ramp.begin(db_gain(gain), frames.len());
         let required = |peak: f32| if peak > ceiling { ceiling / peak } else { 1.0 };
 
+        self.block_reduction = 0.0;
         for (index, frame) in frames.iter_mut().enumerate() {
             if index & 15 == 0 && auto > 0.5 {
                 let depth = ((self.reduction - 1.0) / 6.0).clamp(0.0, 1.0);
@@ -212,6 +215,7 @@ impl Processor for Ceiling {
                 1.0
             };
             self.reduction = -20.0 * linked.min(safe).max(1e-6).log10();
+            self.block_reduction = self.block_reduction.max(self.reduction);
             let dry = self.delay.tick(input, delay_frames);
             *frame = std::array::from_fn(|c| {
                 let gain = if link < 0.999 {
@@ -230,9 +234,18 @@ impl Processor for Ceiling {
         }
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::GainOnly)
+    }
+
+    fn observed_gain(&self) -> f32 {
+        self.block_reduction
+    }
+
     fn reset(&mut self) {
         self.envelope = 1.0;
         self.reduction = 0.0;
+        self.block_reduction = 0.0;
         self.delay.reset();
         self.ramp = Ramp::default();
         self.highpass = [[0.0; 2]; 4];

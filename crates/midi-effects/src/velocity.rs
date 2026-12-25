@@ -79,4 +79,21 @@ impl Velocity {
             std::array::from_fn(|i| self.history[(head + i) % 12]),
         )
     }
+
+    pub(crate) fn observe(&self, observer: &crate::MidiEffectObserver) {
+        let (count, history) = self.stats();
+        let mut values = [0.0; 25];
+        for (out, (input, output)) in values.chunks_exact_mut(2).zip(history) {
+            out[0] = f32::from(input) / 127.0;
+            out[1] = f32::from(output) / 127.0;
+        }
+        values[24] = count as f32;
+        let (input, output) = if count == 0 {
+            (-1, -1)
+        } else {
+            let (input, output) = history[11];
+            (i32::from(input), i32::from(output))
+        };
+        observer.publish(input, output, &values);
+    }
 }

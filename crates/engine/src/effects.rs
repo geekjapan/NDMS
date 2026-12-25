@@ -5,6 +5,7 @@
 use std::{fs::File, io::Read};
 
 use ndms_effects::{Effect, EffectError, PrepareSpec, ProcessContext, Processor, Sidechain};
+use ndms_midi::SessionMeter;
 use ndms_mixer::{EffectId, NodeId, Parameter, ParameterBlock, Sidechain as MixerSidechain};
 use ndms_project::ProjectDocument;
 use ndms_racks::{AudioRack, RackKind};
@@ -107,6 +108,39 @@ pub(crate) struct Effects {
 }
 
 impl Effects {
+    pub(crate) fn rack_readback(
+        &self,
+        node: NodeId,
+        index: usize,
+    ) -> Option<&ndms_racks::RackReadback> {
+        let strip = match node {
+            NodeId::Track(track) => self.tracks.get(track)?,
+            NodeId::Master => &self.master,
+        };
+        let Insert::Rack(rack) = strip.get(index)?.as_ref()? else {
+            return None;
+        };
+        rack.readback()
+    }
+
+    pub(crate) fn observe_audio_racks(
+        &mut self,
+        mut register: impl FnMut(NodeId, usize, ndms_racks::RackReadback),
+    ) {
+        let strips = self
+            .tracks
+            .iter_mut()
+            .enumerate()
+            .map(|(track, strip)| (NodeId::Track(track), strip));
+        for (node, strip) in strips.chain([(NodeId::Master, &mut self.master)]) {
+            for (index, insert) in strip.iter_mut().enumerate() {
+                if let Some(Insert::Rack(rack)) = insert {
+                    register(node, index, rack.observe());
+                }
+            }
+        }
+    }
+
     pub(crate) fn prepare(
         doc: &ProjectDocument,
         tempo: &TempoMap,
@@ -306,6 +340,30 @@ impl Effects {
         }
     }
 
+    pub(crate) fn set_session_meter(
+        &mut self,
+        start: u64,
+        fallback: Option<SessionMeter>,
+        points: &[crate::instrument::ClockPoint],
+    ) {
+        if self.clock.meter_lane {
+            return;
+        }
+        self.clock.session_meters.clear();
+        let mut previous = None;
+        for point in points {
+            if point.meter != previous {
+                previous = point.meter;
+                self.clock
+                    .session_meters
+                    .push((start.saturating_add(point.offset as u64), previous));
+            }
+        }
+        if points.is_empty() && fallback.is_some() {
+            self.clock.session_meters.push((start, fallback));
+        }
+    }
+
     pub(crate) fn process(
         &mut self,
         id: EffectId,
@@ -313,6 +371,7 @@ impl Effects {
         frames: &mut [Frame],
         key: MixerSidechain<'_>,
         automation: ParameterBlock<'_>,
+        midi_cc: &[crate::midi_effects::CcRoute],
     ) -> bool {
         let Some(slot) = id.slot else { return false };
         let strip = match id.node {
@@ -330,6 +389,16 @@ impl Effects {
                 .tempo
                 .frame_to_beat(frame, self.clock.sample_rate);
             let mut span = self.clock.limit_span(frame, frames.len() - offset);
+            let next_meter = self
+                .clock
+                .session_meters
+                .partition_point(|&(at, _)| at <= frame);
+            if let Some(&(next, _)) = self.clock.session_meters.get(next_meter) {
+                span = span.min((next - frame) as usize);
+            }
+            let meter = next_meter
+                .checked_sub(1)
+                .and_then(|index| self.clock.session_meters[index].1);
             let grid = frame - frame % AUTOMATION_GRID;
             let mut grid_beat = None;
             for (parameter, lane) in automation.lanes() {
@@ -353,13 +422,22 @@ impl Effects {
                 };
                 effect.set_parameter(index as u32, lane.value_at(lane_beat));
             }
+            for route in midi_cc.iter().filter(|route| route.slot == slot) {
+                match (route.value.get(), route.child, &mut *effect) {
+                    (Some(value), None, effect) => effect.set_parameter(route.parameter, value),
+                    (Some(value), Some((chain, slot)), Insert::Rack(rack)) => {
+                        rack.set_chain_parameter(chain, slot, route.parameter, value);
+                    }
+                    _ => {}
+                }
+            }
             let end = offset + span;
             let key = key.connected.then(|| Sidechain {
                 frames: &key.frames[offset..end],
                 gain_db: key.gain_db,
                 mix: key.mix,
             });
-            let context = self.clock.context(frame, beat, span, key);
+            let context = self.clock.context(frame, beat, span, meter, key);
             effect.process(&mut frames[offset..end], context);
             offset = end;
         }
@@ -372,6 +450,8 @@ struct EffectClock {
     meter: MeterMap,
     sample_rate: u32,
     boundaries: Vec<u64>,
+    meter_lane: bool,
+    session_meters: Vec<(u64, Option<SessionMeter>)>,
 }
 
 impl EffectClock {
@@ -404,6 +484,10 @@ impl EffectClock {
             meter,
             sample_rate,
             boundaries,
+            meter_lane: manifest["transport"]["meterMarkers"]
+                .as_array()
+                .is_some_and(|markers| !markers.is_empty()),
+            session_meters: Vec::with_capacity(MIX_FRAMES),
         })
     }
 
@@ -424,6 +508,7 @@ impl EffectClock {
         start_frame: u64,
         beat: f64,
         span: usize,
+        session_meter: Option<SessionMeter>,
         sidechain: Option<Sidechain<'a>>,
     ) -> ProcessContext<'a> {
         let bpm = if self.tempo.has_tempo_lane() {
@@ -442,7 +527,10 @@ impl EffectClock {
             start_frame,
             beat,
             bpm,
-            beats_per_bar: self.meter.at_beat(beat).marker.beats_per_bar(),
+            beats_per_bar: session_meter.map_or_else(
+                || self.meter.at_beat(beat).marker.beats_per_bar(),
+                |meter| 4.0 * f64::from(meter.numerator) / f64::from(meter.denominator),
+            ),
             sidechain,
         }
     }

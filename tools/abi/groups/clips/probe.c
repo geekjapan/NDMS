@@ -59,6 +59,178 @@ static void layouts(void) {
         offsetof(NotaSampleInfo,frames), offsetof(NotaSampleInfo,sample_rate));
 }
 
+static void clipboard(NotaEngine *engine, int32_t audio_track) {
+    int32_t source = nota_engine_add_instrument_track(engine);
+    int32_t dest = nota_engine_add_instrument_track(engine);
+    assert(source > 0 && dest > 0);
+    assert(nota_clip_clipboard_kind(NULL) == -1 && nota_clip_clipboard_kind(engine) == -1);
+    assert(nota_track_add_midi_clip(engine, source, 4.0, 8.0) == 0);
+    assert(nota_track_add_midi_clip(engine, dest, 8.0, 4.0) == 0);
+    assert(nota_clip_set_name(engine, source, 0, "captured") == NOTA_OK);
+    assert(nota_clip_restore_source_id(engine, source, 0, 91) == NOTA_OK);
+    assert(nota_clip_set_arrangement_loop(engine, source, 0, 2.0, 4.0, -0.5, 8.0, 1) == NOTA_OK);
+    const int32_t lane = nota_track_add_automation_lane(engine, source, 0, -1, -1);
+    assert(lane >= 0);
+    NotaAutomationPoint points[] = {{3.0, 0.1f, 0.0f}, {5.0, 0.5f, 0.2f}, {12.0, 0.7f, 0.0f}};
+    assert(nota_track_automation_set_points(engine, source, lane, points, 3) == NOTA_OK);
+
+    assert(nota_clip_copy(engine, source, 0) == NOTA_OK);
+    assert(nota_clip_copy(engine, source, 9) == NOTA_ERR_INVALID_ARG);
+    CALL(nota_clip_copy);
+    assert(nota_clip_clipboard_kind(engine) == 1);
+    CALL(nota_clip_clipboard_kind);
+    assert(nota_clip_make_loop_occurrence_unique(engine, source, 0, 12.0) == -1);
+    assert(nota_clip_make_loop_occurrence_unique(engine, source, 0, 7.0) == 1);
+    NotaClipInfo info = {0};
+    for (int i = 0; i < 3; ++i) {
+        const double begins[] = {4.0, 6.5, 8.5};
+        const double lengths[] = {2.5, 2.0, 3.5};
+        assert(nota_track_get_clip_info(engine, source, i, &info) && info.kind == 1);
+        EQ(info.start_beat, begins[i]);
+        EQ(info.length_beats, lengths[i]);
+        assert(nota_clip_source_id(engine, source, i) == (i == 1 ? 0 : 91));
+    }
+    CALL(nota_clip_make_loop_occurrence_unique);
+    assert(nota_engine_undo(engine) == NOTA_OK);
+    assert(nota_clip_cut(engine, source, 0) == NOTA_OK);
+    assert(nota_clip_cut(engine, source, 0) == NOTA_ERR_INVALID_ARG);
+    assert(!nota_track_get_clip_info(engine, source, 0, &info));
+    assert(nota_track_automation_get_points(engine, source, lane, points, 3) == 1 && points[0].beat == 3.0);
+    CALL(nota_clip_cut);
+    assert(nota_clip_paste(engine, audio_track, 8.0) == -1);
+    assert(nota_clip_paste(engine, dest, NAN) == -1);
+    assert(nota_clip_paste(engine, dest, 8.0) == 1);
+    assert(nota_track_get_clip_info(engine, dest, 1, &info));
+    EQ(info.start_beat, 12.0);
+    EQ(info.length_beats, 8.0);
+    assert(nota_track_automation_get_points(engine, dest, 0, points, 3) == 2);
+    EQ(points[0].beat, 13.0);
+    EQ(points[1].beat, 20.0);
+    assert(points[0].value == 0.5f && points[0].curve == 0.2f);
+    char name[32];
+    assert(nota_clip_get_name(engine, dest, 1, name, sizeof name) == 8 && strcmp(name, "captured") == 0);
+    assert(nota_clip_source_id(engine, dest, 1) == 0);
+    CALL(nota_clip_paste);
+}
+
+static void verify_clip(NotaEngine *engine, int32_t track, int32_t clip, double start, double length) {
+    NotaClipInfo info = {0};
+    assert(nota_track_get_clip_info(engine, track, clip, &info) && info.kind == 1);
+    EQ(info.start_beat, start);
+    EQ(info.length_beats, length);
+}
+
+static void block_clipboard(NotaEngine *engine) {
+    int32_t a = nota_engine_add_instrument_track(engine);
+    int32_t b = nota_engine_add_instrument_track(engine);
+    assert(nota_track_add_midi_clip(engine, a, 0, 2) == 0);
+    assert(nota_track_add_midi_clip(engine, b, 1, 2) == 0);
+    int32_t tracks[] = {a, b}, indices[] = {0, 0};
+    int32_t out_track[2], out_clip[2];
+    assert(nota_clips_block_count(engine) == 0);
+    assert(nota_clips_block_copy(engine, NULL, indices, 2) == NOTA_ERR_INVALID_ARG);
+    assert(nota_clips_block_copy(engine, tracks, indices, 2) == NOTA_OK);
+    CALL(nota_clips_block_copy);
+    assert(nota_clips_block_count(engine) == 2);
+    CALL(nota_clips_block_count);
+    assert(nota_clips_block_paste(engine, 0, -1) == 2);
+    verify_clip(engine, a, 1, 2, 2);
+    verify_clip(engine, b, 1, 3, 2);
+    CALL(nota_clips_block_paste);
+    assert(nota_clips_last_placed(engine, NULL, NULL, 0) == 2);
+    assert(nota_clips_last_placed(engine, out_track, out_clip, 1) == 2);
+    assert(out_track[0] == a && out_clip[0] == 1);
+    assert(nota_clips_last_placed(engine, out_track, out_clip, 2) == 2);
+    assert(out_track[1] == b && out_clip[1] == 1);
+    assert(nota_clips_block_paste(engine, 0, INT32_MAX) == 0);
+    assert(nota_clips_last_placed(engine, NULL, NULL, 0) == 2);
+    CALL(nota_clips_last_placed);
+    assert(nota_engine_undo(engine) == NOTA_OK);
+    EQ(nota_clips_block_duplicate(engine, tracks, indices, 2), 3);
+    verify_clip(engine, a, 1, 3, 2);
+    verify_clip(engine, b, 1, 4, 2);
+    CALL(nota_clips_block_duplicate);
+    assert(nota_clips_block_cut(engine, tracks, indices, 2) == NOTA_OK);
+    verify_clip(engine, a, 0, 3, 2);
+    verify_clip(engine, b, 0, 4, 2);
+    assert(nota_engine_undo(engine) == NOTA_OK);
+    verify_clip(engine, a, 0, 0, 2);
+    CALL(nota_clips_block_cut);
+    assert(nota_clips_copy_range(engine, tracks, 1, 30, 40) == NOTA_ERR_INVALID_ARG);
+    assert(nota_clips_copy_range(engine, tracks, 1, 0.5, 1.5) == NOTA_OK);
+    assert(nota_clips_block_count(engine) == 1);
+    assert(nota_clips_block_paste(engine, 3.5, -1) == 1);
+    verify_clip(engine, a, 1, 3, 0.5);
+    verify_clip(engine, a, 2, 4.5, 0.5);
+    verify_clip(engine, a, 3, 3.5, 1);
+    CALL(nota_clips_copy_range);
+    assert(nota_clips_cut_range(engine, tracks, 1, 0.5, 1.5) == NOTA_OK);
+    verify_clip(engine, a, 0, 0, 0.5);
+    verify_clip(engine, a, 1, 1.5, 0.5);
+    CALL(nota_clips_cut_range);
+
+    double at[] = {1.0};
+    assert(nota_clips_block_copy_at(engine, tracks, indices, tracks, at, 1) == NOTA_OK);
+    assert(nota_clips_last_placed(engine, out_track, out_clip, 2) == 1);
+    verify_clip(engine, a, out_clip[0], 1.0, 0.5);
+    at[0] = 0.25;
+    assert(nota_clips_block_copy_at(engine, tracks, indices, tracks, at, 1) == NOTA_ERR_INVALID_ARG);
+    CALL(nota_clips_block_copy_at);
+    at[0] = 6.0;
+    assert(nota_clips_block_link_at(engine, tracks, indices, &b, at, 1) == NOTA_OK);
+    assert(nota_clips_last_placed(engine, out_track, out_clip, 2) == 1 && out_track[0] == b);
+    uint64_t shared = nota_clip_source_id(engine, a, 0);
+    assert(shared && nota_clip_source_id(engine, b, out_clip[0]) == shared);
+    verify_clip(engine, b, out_clip[0], 6, 0.5);
+    CALL(nota_clips_block_link_at);
+
+    at[0] = 7.0;
+    assert(nota_clips_block_move(engine, tracks, indices, tracks, at, 1) == NOTA_OK);
+    assert(nota_clips_last_placed(engine, out_track, out_clip, 2) == 1 && out_clip[0] == 0);
+    verify_clip(engine, a, 0, 7, 0.5);
+    assert(nota_clip_source_id(engine, a, 0) == shared);
+    CALL(nota_clips_block_move);
+
+    assert(nota_clips_to_session(engine, tracks, indices, 1, 8) == 8);
+    assert(nota_session_scene_count(engine) >= 9);
+    EQ(nota_session_slot_length(engine, a, 8), 0.5);
+    CALL(nota_clips_to_session);
+    assert(nota_clips_block_copy(engine, tracks, indices, 1) == NOTA_OK);
+    assert(nota_clips_block_paste_to_session(engine, b, 9) == 9);
+    EQ(nota_session_slot_length(engine, b, 9), 0.5);
+    CALL(nota_clips_block_paste_to_session);
+}
+
+static void audio_occurrence(NotaEngine *engine, const char *path) {
+    int32_t source = nota_engine_add_audio_track(engine);
+    int32_t destination = nota_engine_add_audio_track(engine);
+    assert(nota_track_add_audio_clip_ex(engine, source, path, 5.0, 0.0, 0, 0.5f) == 0);
+    assert(nota_clip_set_arrangement_loop(engine, source, 0, 0.0, 0.125, 0.03125, 1.0, 1) == NOTA_OK);
+    assert(nota_clip_make_loop_occurrence_unique(engine, source, 0, 5.2) == 1);
+    NotaClipInfo info = {0};
+    double start, end, phase;
+    assert(nota_track_get_clip_info(engine, source, 1, &info) && info.kind == 0);
+    EQ(info.start_beat, 5.09375);
+    EQ(info.length_beats, 0.125);
+    assert(nota_clip_get_arrangement_loop(engine, source, 1, &start, &end, &phase));
+    EQ(start, 0.0);
+    EQ(end, 0.125);
+    EQ(phase, 0.0);
+    int32_t fades;
+    assert(nota_clip_audio_loop_timing(engine, source, 1, &start, &end, &fades));
+    EQ(start, 0.09375);
+    EQ(end, 1.0);
+    assert(fades == 3);
+    uint64_t group = nota_clip_source_id(engine, source, 0);
+    assert(group && !nota_clip_source_id(engine, source, 1) && nota_clip_source_id(engine, source, 2) == group);
+    assert(nota_clip_copy(engine, source, 1) == NOTA_OK);
+    assert(nota_clip_clipboard_kind(engine) == 0);
+    assert(nota_clip_paste(engine, destination, 7.0) == 0);
+    NotaAudioClipInfo audio = {0};
+    assert(nota_track_get_audio_clip_info(engine, destination, 0, &audio) && audio.gain == 0.5f);
+    EQ(audio.start_beat, 7.0);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     char path[1024];
@@ -195,6 +367,9 @@ int main(int argc, char **argv) {
     assert(nota_clip_delete(engine, target, 1) == NOTA_OK);
     assert(nota_track_get_audio_clip_info(engine, target, 1, &audio) == 0);
     CALL(nota_clip_delete);
+    clipboard(engine, target);
+    block_clipboard(engine);
+    audio_occurrence(engine, path);
     nota_engine_destroy(engine);
     layouts();
     return 0;

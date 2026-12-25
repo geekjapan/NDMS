@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{SessionScenePatch, SessionSlotPatch};
+
 use crate::{
     ClipId, ClipSnapshot, CvLinkIdentity, CvOwner, DeviceId, NoteId, ScriptAsset, Section, TrackId,
 };
@@ -197,6 +199,17 @@ pub enum Command {
     SetSections {
         sections: Vec<Section>,
     },
+    /// The destination is an insertion boundary in the pre-edit section list.
+    MoveSectionWithContent {
+        index: usize,
+        to_boundary: usize,
+    },
+    DuplicateSectionWithContent {
+        index: usize,
+    },
+    DeleteSectionWithContent {
+        index: usize,
+    },
     SetTrackColor {
         track: TrackId,
         color_index: i32,
@@ -220,6 +233,12 @@ pub enum Command {
     MoveTrack {
         track: TrackId,
         index: usize,
+    },
+    CreateInstrumentTrack {
+        kind: u32,
+    },
+    GroupTracks {
+        tracks: Vec<TrackId>,
     },
     DeleteTrack {
         track: TrackId,
@@ -272,6 +291,42 @@ pub enum Command {
     ArrangementClipToSession {
         clip: ClipId,
         scene: usize,
+    },
+    SetSessionLaunchQuant {
+        beats: f64,
+    },
+    SetSessionFollowEnabled {
+        enabled: bool,
+    },
+    SetSessionRecordLength {
+        beats: f64,
+    },
+    InsertSessionScene {
+        scene: usize,
+    },
+    DeleteSessionScene {
+        scene: usize,
+    },
+    DuplicateSessionScene {
+        scene: usize,
+    },
+    MoveSessionScene {
+        from: usize,
+        to: usize,
+    },
+    SetSessionScene {
+        scene: usize,
+        settings: SessionScenePatch,
+    },
+    SetSessionSlot {
+        track: TrackId,
+        scene: usize,
+        settings: SessionSlotPatch,
+    },
+    SetSessionSlotStopButton {
+        track: TrackId,
+        scene: usize,
+        enabled: bool,
     },
     SessionSlotToArrangement {
         track: TrackId,
@@ -523,6 +578,10 @@ pub enum Command {
         slot: usize,
         index: usize,
         value: f64,
+    },
+    EditRack {
+        rack: DeviceId,
+        edit: crate::RackEdit,
     },
     InsertHostedPlugin {
         track: TrackId,

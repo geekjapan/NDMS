@@ -14,7 +14,7 @@ use crate::identity::items;
 use crate::{ClipId, ClipKind, Command, SessionError, SessionNote, TrackId, TrackKind};
 
 const DEFAULT_SCENE_COUNT: usize = 8;
-const MAX_SCENES: usize = 65_536;
+pub(crate) const MAX_SCENES: usize = 65_536;
 const MAX_BEAT: f64 = 100_000_000.;
 const MIN_AUTHORED_LENGTH: f64 = 0.25;
 const NOTES: &str = "notes";
@@ -80,31 +80,24 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Slot {
-    track: usize,
+pub(crate) struct Slot {
+    pub(crate) track: usize,
     scene: usize,
     kind: ClipKind,
 }
 
 impl Slot {
-    fn resolve(edit: &Candidate<'_>, track: TrackId, scene: usize) -> Result<Self, SessionError> {
+    pub(crate) fn resolve(
+        edit: &Candidate<'_>,
+        track: TrackId,
+        scene: usize,
+    ) -> Result<Self, SessionError> {
         let track = edit.track_index(track)?;
         Self::at_track(edit, track, scene)
     }
 
     fn at_track(edit: &Candidate<'_>, track: usize, scene: usize) -> Result<Self, SessionError> {
-        let count = match edit
-            .manifest
-            .get("sceneCount")
-            .filter(|count| !count.is_null())
-        {
-            Some(count) => count
-                .as_u64()
-                .and_then(|count| usize::try_from(count).ok())
-                .filter(|count| *count <= MAX_SCENES)
-                .ok_or(SessionError::MalformedField("sceneCount"))?,
-            None => DEFAULT_SCENE_COUNT,
-        };
+        let count = scene_count(&edit.manifest)?;
         if scene >= count {
             return Err(SessionError::InvalidEdit("session scene does not exist"));
         }
@@ -156,7 +149,7 @@ impl Slot {
         Ok(found)
     }
 
-    fn existing(self, edit: &Candidate<'_>) -> Result<usize, SessionError> {
+    pub(crate) fn existing(self, edit: &Candidate<'_>) -> Result<usize, SessionError> {
         let index = self
             .index(edit)?
             .ok_or(SessionError::InvalidEdit("session slot is empty"))?;
@@ -170,7 +163,7 @@ impl Slot {
         Ok(index)
     }
 
-    fn vacant(self, edit: &Candidate<'_>) -> Result<(), SessionError> {
+    pub(crate) fn vacant(self, edit: &Candidate<'_>) -> Result<(), SessionError> {
         if self.index(edit)?.is_some() {
             return Err(SessionError::InvalidEdit(
                 "destination session slot is occupied",
@@ -350,6 +343,17 @@ fn validate_note(
         validate_note_expression_length(previous, note.length)?;
     }
     Ok(())
+}
+
+pub(crate) fn scene_count(manifest: &Value) -> Result<usize, SessionError> {
+    match manifest.get("sceneCount").filter(|count| !count.is_null()) {
+        Some(count) => count
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| *count <= MAX_SCENES)
+            .ok_or(SessionError::MalformedField("sceneCount")),
+        None => Ok(DEFAULT_SCENE_COUNT),
+    }
 }
 
 fn validate_slot_length(length: f64) -> Result<(), SessionError> {

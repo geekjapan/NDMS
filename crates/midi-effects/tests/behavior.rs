@@ -326,9 +326,13 @@ fn processing_and_reset_do_not_touch_the_heap() {
     ]));
     let events: [MidiEvent; 16] =
         std::array::from_fn(|i| note(i as u32, true, 60 + i as u8, 70, i as u64));
+    let observers: [_; 6] = std::array::from_fn(|index| chain.observe(index).unwrap());
     REALTIME.with(|active| {
         active.set(true);
         for i in 0..256 {
+            if i == 64 {
+                observers[3].command(1);
+            }
             chain.process(i * 128, 128, if i == 0 { &events } else { &[] }, |event| {
                 std::hint::black_box(event);
             });
@@ -337,6 +341,12 @@ fn processing_and_reset_do_not_touch_the_heap() {
         active.set(false);
     });
     assert_eq!(REALTIME_HEAP_OPS.get(), 0);
+    let mut scope = [0.0; ndms_midi_effects::MIDI_SCOPE_CAPACITY];
+    assert!(
+        observers
+            .iter()
+            .all(|observer| observer.scope(&mut scope) > 0)
+    );
 }
 
 #[test]

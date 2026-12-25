@@ -4,6 +4,8 @@
 use ndms_project::ProjectDocument;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use crate::identity::{ClipIdentity, ClipPosition, Identities, TrackIdentity, items};
 use crate::{
@@ -11,35 +13,58 @@ use crate::{
     routing,
 };
 
+// A candidate shares stable IDs with its base until an edit changes the layout.
+pub(crate) struct CandidateIds {
+    shared: Arc<Identities>,
+}
+
+impl Deref for CandidateIds {
+    type Target = Identities;
+
+    fn deref(&self) -> &Identities {
+        &self.shared
+    }
+}
+
+impl DerefMut for CandidateIds {
+    fn deref_mut(&mut self) -> &mut Identities {
+        Arc::make_mut(&mut self.shared)
+    }
+}
+
 pub(crate) struct Candidate<'a> {
     pub(crate) document: Cow<'a, ProjectDocument>,
     pub(crate) generation: u64,
     pub(crate) manifest: Value,
-    pub(crate) ids: Identities,
+    pub(crate) ids: CandidateIds,
     pub(crate) validate_audio_routes: bool,
     pub(crate) validate_midi_routes: bool,
 }
 
 impl<'a> Candidate<'a> {
-    pub fn new(document: &'a ProjectDocument, ids: &Identities, generation: u64) -> Self {
+    pub fn new(document: &'a ProjectDocument, ids: &Arc<Identities>, generation: u64) -> Self {
         Self {
             document: Cow::Borrowed(document),
             generation,
             manifest: document.manifest().clone(),
-            ids: ids.clone(),
+            ids: CandidateIds {
+                shared: ids.clone(),
+            },
             validate_audio_routes: false,
             validate_midi_routes: false,
         }
     }
 
-    pub fn finish(self) -> Result<(Cow<'a, ProjectDocument>, Value, Identities), SessionError> {
+    pub fn finish(
+        self,
+    ) -> Result<(Cow<'a, ProjectDocument>, Value, Arc<Identities>), SessionError> {
         if self.validate_audio_routes {
             routing::validate_audio(&self.manifest)?;
         }
         if self.validate_midi_routes {
             routing::validate_midi(&self.manifest)?;
         }
-        Ok((self.document, self.manifest, self.ids))
+        Ok((self.document, self.manifest, self.ids.shared))
     }
 
     pub fn apply_all(&mut self, mut commands: &[Command]) -> Result<(), SessionError> {
@@ -149,11 +174,16 @@ impl<'a> Candidate<'a> {
             | SetTrackColor { .. }
             | SetPianoFold { .. }
             | SetGroupLink { .. } => crate::properties::apply(self, command)?,
+            MoveSectionWithContent { .. }
+            | DuplicateSectionWithContent { .. }
+            | DeleteSectionWithContent { .. } => crate::section_edit::apply(self, command)?,
             RenameTrack { track, name } => {
                 validate_name(name)?;
                 object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
             }
             CreateTrack { kind, name } => self.create_track(*kind, name)?,
+            CreateInstrumentTrack { kind } => crate::track_authoring::instrument(self, *kind)?,
+            GroupTracks { tracks } => crate::track_authoring::group(self, tracks)?,
             MoveTrack { track, index } => self.move_track(*track, *index)?,
             DeleteTrack { track } => self.delete_track(*track)?,
             CreateMidiClip {
@@ -198,6 +228,16 @@ impl<'a> Candidate<'a> {
             | SetSessionSlotLength { .. }
             | ArrangementClipToSession { .. }
             | SessionSlotToArrangement { .. } => crate::session_slots::apply(self, command)?,
+            SetSessionLaunchQuant { .. }
+            | SetSessionFollowEnabled { .. }
+            | SetSessionRecordLength { .. }
+            | InsertSessionScene { .. }
+            | DeleteSessionScene { .. }
+            | DuplicateSessionScene { .. }
+            | MoveSessionScene { .. }
+            | SetSessionScene { .. }
+            | SetSessionSlot { .. }
+            | SetSessionSlotStopButton { .. } => crate::session_scenes::apply(self, command)?,
             MakeClipUnique { clip } => {
                 let position = self.clip_position(*clip)?;
                 if source_id(self.clip(position))?.is_some() {
@@ -382,6 +422,7 @@ impl<'a> Candidate<'a> {
             | MoveRackChild { .. }
             | DuplicateRackChild { .. }
             | SetRackDeviceParameter { .. } => crate::rack_edit::apply(self, command)?,
+            EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, edit)?,
             InsertHostedPlugin {
                 track,
                 index,
@@ -436,7 +477,7 @@ impl<'a> Candidate<'a> {
         list(&mut self.manifest, "tracks")
     }
 
-    fn create_track(&mut self, kind: TrackKind, name: &str) -> Result<(), SessionError> {
+    pub(crate) fn create_track(&mut self, kind: TrackKind, name: &str) -> Result<(), SessionError> {
         validate_name(name)?;
         let return_index = if kind == TrackKind::Return {
             routing::next_return_slot(self.tracks())?
@@ -462,7 +503,11 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
-    fn move_track(&mut self, id: TrackId, destination: usize) -> Result<(), SessionError> {
+    pub(crate) fn move_track(
+        &mut self,
+        id: TrackId,
+        destination: usize,
+    ) -> Result<(), SessionError> {
         let source = self.track_index(id)?;
         let count = self.tracks().len();
         if destination >= count {
@@ -811,6 +856,53 @@ fn note_length(note: &Value) -> Result<f64, SessionError> {
     note["length"]
         .as_f64()
         .ok_or(SessionError::MalformedField("note.length"))
+}
+
+// Drag events can repeat the committed starts, especially while snap is enabled.
+// Only certify no-op batches on a single unlinked clip, where peer edits cannot occur.
+pub(crate) fn unchanged_note_moves(
+    manifest: &Value,
+    ids: &Identities,
+    commands: &[Command],
+) -> bool {
+    let Some(Command::MoveNote { note, .. }) = commands.first() else {
+        return false;
+    };
+    let Some((position, mut index)) = ids.note_position(*note) else {
+        return false;
+    };
+    let clip = &manifest["tracks"][position.track]["midiClips"][position.index];
+    if !matches!(source_id(clip), Ok(None)) {
+        return false;
+    }
+    let notes = items(&clip["notes"]);
+    let note_ids = &ids.clip(position).notes;
+
+    for (ordinal, command) in commands.iter().enumerate() {
+        let Command::MoveNote { note, start } = command else {
+            return false;
+        };
+        if ordinal != 0 {
+            if note_ids.get(index + 1) == Some(note) {
+                index += 1;
+            } else if note_ids.get(index) != Some(note) {
+                let Ok(found) = note_ids.binary_search(note) else {
+                    return false;
+                };
+                index = found;
+            }
+        }
+        let Some(note) = notes.get(index) else {
+            return false;
+        };
+        // An absent start defaults to zero. An explicit null is replaced by the edit.
+        if note.get("start").map_or(Some(0.), Value::as_f64) != Some(*start)
+            || validate_note_move(note, *start).is_err()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn validate_note_expression_length(

@@ -17,10 +17,13 @@ mod automation;
 mod device;
 pub(crate) mod dsp_source;
 pub(crate) mod launcher;
+pub(crate) mod mixer;
 
 pub use dsp_source::{ApprovedDeviceSource, CustomDeviceStatus};
 pub use launcher::{SessionRuntimeView, SessionSlotState, SessionSlotView};
+pub use mixer::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
 mod project_settings;
+mod rack;
 
 const GROUPS: &[&str] = &[
     "core",
@@ -87,6 +90,14 @@ pub(crate) enum Access {
     Models,
     SessionView,
     DspSource,
+    Meters,
+    AudioInputs,
+    Diagnostics,
+    CpuLoad,
+    MonitorControl,
+    HostChange,
+    HostDestroy,
+    DownloadCatalog,
     Transport,
     Change,
     Destroy,
@@ -102,6 +113,12 @@ pub(crate) struct Tool {
 
 fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
     match kind.trim_end_matches('?') {
+        "download_ids" => {
+            json!({"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":96},"uniqueItems":true})
+        }
+        "track_ids" => {
+            json!({"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{"type":"integer","minimum":1},"uniqueItems":true})
+        }
         "notes" => json!({"type": "array", "maxItems": MAX_EDITS, "items": {
             "type": "object", "properties": {"pitch": {"type": "integer", "minimum": 0, "maximum": 127},
                 "start": {"type": "number"}, "length": {"type": "number"}, "velocity": {"type": "number"},
@@ -159,8 +176,8 @@ impl Tool {
             "name": self.name, "description": self.description,
             "inputSchema": {"type": "object", "properties": fields.collect::<serde_json::Map<_, _>>(),
                 "required": required, "additionalProperties": false},
-            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource),
-                "destructiveHint": self.access == Access::Destroy}
+            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog),
+                "destructiveHint": matches!(self.access, Access::Destroy | Access::HostDestroy)}
         })
     }
 
@@ -190,7 +207,7 @@ impl Tool {
                 "string" => value.is_string(),
                 "object" | "device" => value.is_object(),
                 "array" | "raw" | "points" | "controller_points" | "sections" | "notes"
-                | "edits" => value
+                | "edits" | "track_ids" | "download_ids" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "any" => true,
@@ -242,6 +259,9 @@ static TOOLS: &[Tool] = &[
     tool!("set_master_volume", ["mixer"], Change, "Set the master linear fader gain from 0 to 1.", "volume":"number"),
     tool!("set_master_pan", ["mixer"], Change, "Set the master pan between -1 and 1.", "pan":"number"),
     tool!("set_track_color", ["arrangement"], Change, "Set a track's colour index.", "trackId":"integer","colorIndex":"integer"),
+    tool!("move_section", ["project"], Change, "Move a section and its supported Arrangement content to a section boundary.", "index":"integer","toBoundary":"integer"),
+    tool!("duplicate_section_with_content", ["project"], Change, "Duplicate a section with its supported Arrangement content.", "index":"integer"),
+    tool!("delete_section_with_content", ["project"], Destroy, "Delete a section and its supported Arrangement content and close the gap.", "index":"integer"),
     tool!("set_piano_fold", ["arrangement"], Change, "Set the saved piano-roll fold flag without adding a project undo step.", "trackId":"integer","on":"boolean"),
     tool!("set_group_link", ["arrangement"], Change, "Set a group's saved edit-link flag.", "trackId":"integer","on":"boolean"),
     tool!("add_automation_lane", ["arrangement"], Change, "Create an empty editable built-in or mixer automation lane.", "trackId":"integer","target":"string","deviceIndex":"integer?","paramIndex":"integer?","ctl":"string?"),
@@ -262,6 +282,55 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("stop", ["core"], Transport, "Stop playback."),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
+    tool!("set_effect_rack_mode", ["devices"], Change, "Select audio rack mode: parallel, series, or select.", "trackId":"integer", "deviceIndex":"integer", "mode":"integer"),
+    tool!("set_effect_rack_drywet", ["devices"], Change, "Set the rack dry/wet balance.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
+    tool!("set_effect_rack_volume", ["devices"], Change, "Set the overall rack output gain.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
+    tool!("set_effect_rack_chain_select", ["devices"], Change, "Set the normalized rack selector.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
+    tool!("add_effect_rack_chain", ["devices"], Change, "Append an empty audio rack chain.", "trackId":"integer", "deviceIndex":"integer", "instrumentKind":"integer?"),
+    tool!("remove_effect_rack_chain", ["devices"], Destroy, "Remove a chain and its rack mappings.", "trackId":"integer", "deviceIndex":"integer", "chain":"integer"),
+    tool!("set_effect_rack_chain_mix", ["devices"], Change, "Set a chain gain, pan, mute, or solo value.", "trackId":"integer", "deviceIndex":"integer", "chain":"integer", "field":"string", "value":"number"),
+    tool!("set_effect_rack_macro", ["devices"], Change, "Set the normalized macro value.", "trackId":"integer", "deviceIndex":"integer", "macro":"integer", "value":"number"),
+    tool!("add_effect_rack_mapping", ["devices"], Change, "Assign a rack macro to a supported chain target.", "trackId":"integer", "deviceIndex":"integer", "macro":"integer", "chain":"integer", "targetDevice":"integer", "paramIndex":"integer", "rangeMin":"number?", "rangeMax":"number?"),
+    tool!("remove_effect_rack_mapping", ["devices"], Destroy, "Remove the indexed rack macro mapping.", "trackId":"integer", "deviceIndex":"integer", "index":"integer"),
+    tool!("add_midi_rack_chain", ["devices"], Change, "Append an empty MIDI rack chain.", "trackId":"integer", "midiIndex":"integer", "name":"string?"),
+    tool!("remove_midi_rack_chain", ["devices"], Destroy, "Remove a MIDI rack chain and its mappings.", "trackId":"integer", "midiIndex":"integer", "chain":"integer"),
+    tool!("set_midi_rack_chain_name", ["devices"], Change, "Rename a MIDI rack chain.", "trackId":"integer", "midiIndex":"integer", "chain":"integer", "name":"string"),
+    tool!("set_midi_rack_chain_mix", ["devices"], Change, "Set MIDI chain mute, solo, transpose, or velocity scale.", "trackId":"integer", "midiIndex":"integer", "chain":"integer", "mute":"boolean?", "solo":"boolean?", "transpose":"integer?", "velScale":"number?"),
+    tool!("set_midi_rack_chain_zone", ["devices"], Change, "Edit MIDI key, velocity and selection zones.", "trackId":"integer", "midiIndex":"integer", "chain":"integer", "keyLo":"string?", "keyHi":"string?", "velLo":"integer?", "velHi":"integer?", "selLo":"integer?", "selHi":"integer?"),
+    tool!("set_midi_rack_mode", ["devices"], Change, "Set parallel or select MIDI rack mode.", "trackId":"integer", "midiIndex":"integer", "mode":"string"),
+    tool!("set_midi_rack_selector", ["devices"], Change, "Set the MIDI rack selector from 0 to 127.", "trackId":"integer", "midiIndex":"integer", "value":"integer"),
+    tool!("set_midi_rack_output", ["devices"], Change, "Set MIDI merge and through flags.", "trackId":"integer", "midiIndex":"integer", "merge":"boolean?", "thru":"boolean?"),
+    tool!("set_midi_rack_macro", ["devices"], Change, "Set a MIDI rack macro value or name.", "trackId":"integer", "midiIndex":"integer", "macro":"integer", "value":"number?", "name":"string?"),
+    tool!("add_midi_rack_mapping", ["devices"], Change, "Assign a MIDI rack macro to a supported parameter or the selector.", "trackId":"integer", "midiIndex":"integer", "macro":"integer", "chain":"integer", "device":"integer", "param":"integer", "min":"number?", "max":"number?"),
+    tool!("remove_midi_rack_mapping", ["devices"], Destroy, "Remove the indexed MIDI macro mapping.", "trackId":"integer", "midiIndex":"integer", "index":"integer"),
+    tool!("set_midi_rack_mapping", ["devices"], Change, "Edit the range or response curve of a MIDI rack mapping.", "trackId":"integer", "midiIndex":"integer", "index":"integer", "min":"number?", "max":"number?", "curve":"string?"),
+    tool!("add_rack_chain", ["instruments"], Change, "Append a chain using a supported native built-in instrument.", "trackId":"integer", "instrumentKind":"integer"),
+    tool!("remove_rack_chain", ["instruments"], Destroy, "Remove an instrument rack chain and its mappings.", "trackId":"integer", "chain":"integer"),
+    tool!("set_chain_name", ["instruments"], Change, "Rename an instrument rack chain.", "trackId":"integer", "chain":"integer", "name":"string"),
+    tool!("set_chain_instrument", ["instruments"], Change, "Replace a chain instrument with a supported built-in.", "trackId":"integer", "chain":"integer", "instrumentKind":"integer"),
+    tool!("set_chain_trigger_note", ["instruments"], Change, "Assign a drum pad to a MIDI note.", "trackId":"integer", "chain":"integer", "note":"integer"),
+    tool!("set_chain_mix", ["instruments"], Change, "Set a chain gain, pan, mute, or solo value.", "trackId":"integer", "chain":"integer", "field":"string", "value":"number"),
+    tool!("set_chain_zone", ["instruments"], Change, "Edit an instrument chain key and velocity zone.", "trackId":"integer", "chain":"integer", "keyLo":"integer", "keyHi":"integer", "velLo":"integer", "velHi":"integer"),
+    tool!("set_macro", ["instruments"], Change, "Set an instrument rack macro knob.", "trackId":"integer", "macro":"integer", "value":"number"),
+    tool!("set_macro_name", ["instruments"], Change, "Rename an instrument rack macro.", "trackId":"integer", "macro":"integer", "name":"string"),
+    tool!("set_macro_curve", ["instruments"], Change, "Set the response curve for all targets of the rack macro.", "trackId":"integer", "macro":"integer", "curve":"string", "deviceIndex":"integer?"),
+    tool!("set_mapping_range", ["instruments"], Change, "Set the range of an existing rack macro mapping.", "trackId":"integer", "index":"integer", "rangeMin":"number", "rangeMax":"number", "deviceIndex":"integer?"),
+    tool!("add_macro_mapping", ["instruments"], Change, "Assign an instrument rack macro to a supported parameter.", "trackId":"integer", "macro":"integer", "chain":"integer", "deviceIndex":"integer", "paramIndex":"integer", "rangeMin":"number?", "rangeMax":"number?"),
+    tool!("remove_macro_mapping", ["instruments"], Destroy, "Remove the indexed instrument rack mapping.", "trackId":"integer", "index":"integer"),
+    tool!("set_rack_volume", ["instruments"], Change, "Set overall instrument rack gain.", "trackId":"integer", "value":"number"),
+    tool!("add_midi_rack_chain_device", ["devices"], Change, "Append a built-in effect to a MIDI rack chain.", "trackId":"integer", "midiIndex":"integer", "chain":"integer", "kind":"integer"),
+    tool!("remove_midi_rack_chain_device", ["devices"], Destroy, "Remove a MIDI effect and its rack mappings.", "trackId":"integer", "midiIndex":"integer", "chain":"integer", "device":"integer"),
+    tool!("set_midi_rack_chain_bypass", ["devices"], Change, "Bypass or enable a MIDI rack chain effect.", "trackId":"integer", "midiIndex":"integer", "chain":"integer", "device":"integer", "bypassed":"boolean"),
+    tool!("add_rack_chain_midi_fx", ["instruments"], Change, "Append a built-in MIDI effect to an instrument rack chain.", "trackId":"integer", "chain":"integer", "kind":"integer"),
+    tool!("remove_rack_chain_midi_fx", ["instruments"], Destroy, "Remove a MIDI effect and its rack mappings.", "trackId":"integer", "chain":"integer", "index":"integer"),
+    tool!("set_rack_chain_midi_fx_bypass", ["instruments"], Change, "Bypass or enable a MIDI effect in an instrument rack chain.", "trackId":"integer", "chain":"integer", "index":"integer", "bypassed":"boolean"),
+    tool!("set_pad_choke", ["instruments"], Change, "Assign a drum pad to a choke group (0 = none).", "trackId":"integer","chain":"integer","group":"integer"),
+    tool!("set_pad_tune", ["instruments"], Change, "Transpose a drum pad by semitones.", "trackId":"integer","chain":"integer","semitones":"integer"),
+    tool!("set_pad_decay", ["instruments"], Change, "Set the normalized drum pad decay.", "trackId":"integer","chain":"integer","value":"number"),
+    tool!("set_kit_swing", ["instruments"], Change, "Set the overall drum rack swing.", "trackId":"integer","value":"number"),
+    tool!("set_kit_humanize", ["instruments"], Change, "Set the overall drum rack timing humanization.", "trackId":"integer","value":"number"),
+    tool!("set_rack_mono", ["instruments"], Change, "Toggle instrument rack monophonic note handling.", "trackId":"integer","on":"boolean"),
+    tool!("set_rack_glide", ["instruments"], Change, "Set the normalized instrument rack glide for mono performance.", "trackId":"integer","value":"number"),
     tool!("get_effect_rack_macros", ["devices"], Read, "Read the audio rack's macro knobs.", "trackId":"integer","deviceIndex":"integer"),
     tool!("list_effect_rack_mappings", ["devices"], Read, "List the audio rack's macro mappings.", "trackId":"integer","deviceIndex":"integer"),
     tool!("duplicate_effect_rack_chain", ["devices"], Change, "Copy an audio rack chain and its macro mappings.", "trackId":"integer","deviceIndex":"integer","chain":"integer"),
@@ -274,7 +343,32 @@ static TOOLS: &[Tool] = &[
     tool!("duplicate_rack_chain", ["instruments"], Change, "Copy an instrument rack chain and its macro mappings.", "trackId":"integer","chain":"integer"),
     tool!("list_rack_chain_midi_fx", ["instruments"], Read, "List ordered MIDI effects in an instrument rack chain.", "trackId":"integer","chain":"integer"),
     tool!("move_rack_chain_midi_fx", ["instruments"], Change, "Move a MIDI effect within an instrument rack chain.", "trackId":"integer","chain":"integer","from":"integer","to":"integer"),
+    tool!("set_launch_quant", ["session"], Change, "Set Session launch quantization in beats (0 = immediate).", "beats":"number"),
+    tool!("set_session_follow", ["session"], Change, "Enable or disable Session follow actions.", "on":"boolean"),
+    tool!("set_session_record_length", ["session"], Change, "Save the requested Session recording length in beats (0 = until stopped).", "beats":"number"),
+    tool!("insert_scene", ["session"], Change, "Insert a new empty scene row before the given index.", "at":"integer"),
+    tool!("duplicate_scene", ["session"], Change, "Copy a scene and its slots to a new row below it.", "scene":"integer"),
+    tool!("move_scene", ["session"], Change, "Move a scene with its clips and settings to another row.", "from":"integer","to":"integer"),
+    tool!("delete_scene", ["session"], Destroy, "Delete a scene and its clips. At least one row must remain.", "scene":"integer"),
+    tool!("set_scene", ["session"], Change, "Update a scene's supplied metadata, leaving omitted properties unchanged.", "scene":"integer","name":"string?","color":"integer?","tempo":"number?","signature":"string?","followNextAfterBeats":"number?"),
+    tool!("set_session_clip", ["session"], Change, "Update a filled Session clip's supplied launch and follow settings.", "trackId":"integer","scene":"integer","name":"string?","color":"integer?","launchMode":"string?","quantBeats":"number?","legato":"boolean?","loop":"boolean?","velocityAmount":"number?","followA":"string?","chanceA":"integer?","followB":"string?","chanceB":"integer?","followBeats":"number?","jumpScene":"integer?","followBypass":"boolean?"),
+    tool!("set_session_slot_stop_button", ["session"], Change, "Set whether an empty Session slot stops the track on scene launch.", "trackId":"integer","scene":"integer","on":"boolean"),
+    tool!("launch_scene", ["session"], HostChange, "Launch a Session scene through the approved active playback engine.", "scene":"integer"),
+    tool!("launch_slot", ["session"], HostChange, "Launch a Session slot through the approved active playback engine. Nondefault velocity is accepted only when the owner supports it.", "trackId":"integer","scene":"integer","velocity":"number?"),
+    tool!("release_slot", ["session"], HostChange, "Release a Session slot's gate or repeat trigger.", "trackId":"integer","scene":"integer"),
+    tool!("stop_scene", ["session"], HostChange, "Stop the Session clips belonging to a scene without returning to Arrangement.", "scene":"integer"),
+    tool!(
+        "stop_all_session",
+        ["session"],
+        HostChange,
+        "Stop Session playback without returning the tracks to Arrangement."
+    ),
+    tool!("stop_slot", ["session"], HostChange, "Stop the track's active Session slot.", "trackId":"integer"),
+    tool!("cancel_scene_launch", ["session"], HostChange, "Cancel the specified queued scene before launch and return whether it was cancelled.", "scene":"integer"),
+    tool!("cancel_slot_launch", ["session"], HostChange, "Cancel the specified queued slot before launch and return whether it was cancelled.", "trackId":"integer","scene":"integer"),
+    tool!("back_to_arrangement", ["session"], HostChange, "Return Session playback to Arrangement through the owner. A per-track return requires owner support.", "trackId":"integer?"),
     tool!("get_session_notes", ["session"], Read, "Read the notes in a Session MIDI slot.", "trackId":"integer","scene":"integer"),
+    tool!("group_tracks", ["arrangement"], Change, "Group the selected tracks under a new group and return its id.", "trackIds":"track_ids"),
     tool!("ungroup", ["arrangement"], Change, "Dissolve a group and reparent its children to the group's parent.", "groupId":"integer"),
     tool!("get_clip_controllers", ["arrangement"], Read, "Read channel-one controller curves in a MIDI clip.", "trackId":"integer","clipIndex":"integer"),
     tool!("set_clip_controller", ["arrangement"], Change, "Replace a channel-one controller curve in a MIDI clip atomically.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
@@ -286,6 +380,38 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("get_piano_fold", ["arrangement"], Read, "Read the piano-roll fold flag.", "trackId":"integer"),
     tool!("get_group_link", ["arrangement"], Read, "Read the group edit-link flag.", "trackId":"integer"),
+    tool!("export_master", ["export"], HostDestroy, "Request a confirmed offline stereo export. The path argument is a filename suggestion only. The owner selects the destination and returns a receipt.", "path":"string","totalBeats":"number","bitDepth":"string?","format":"string?","bitrateKbps":"integer?","startBeat":"number?"),
+    tool!("export_stems", ["export"], HostDestroy, "Request a confirmed offline stems export. The folder argument is a display-name suggestion only. The owner selects the destination and returns the count written.", "folder":"string","totalBeats":"number","bitDepth":"string?","format":"string?","bitrateKbps":"integer?","startBeat":"number?"),
+    tool!("list_downloads", ["skills","plugins","library"], DownloadCatalog, "List entries in an owner-published catalog snapshot. Refresh is available in the desktop.", "source":"string","filter":"string?","refresh":"boolean?"),
+    tool!("install_downloads", ["skills","plugins","library"], HostDestroy, "Ask the owner to approve installation of selected ids from the published catalog.", "source":"string","ids":"download_ids","update":"boolean?"),
+    tool!("remove_downloads", ["skills","plugins","library"], HostDestroy, "Ask the owner to approve removal of selected installed ids from the published catalog.", "source":"string","ids":"download_ids"),
+    tool!("get_track_meter", ["mixer"], Meters, "Read the approved live stereo peak and RMS for this track.", "trackId":"integer"),
+    tool!(
+        "get_master_meter",
+        ["mixer"],
+        Meters,
+        "Read the approved live stereo master peak and RMS."
+    ),
+    tool!(
+        "list_audio_inputs",
+        ["mixer"],
+        AudioInputs,
+        "List the approved capture device's already available inputs."
+    ),
+    tool!("get_track_input", ["mixer"], AudioInputs, "Read a track's saved hardware input and its availability.", "trackId":"integer"),
+    tool!(
+        "get_engine_info",
+        ["settings"],
+        Diagnostics,
+        "Read sample rate, dropout count and Session scene count."
+    ),
+    tool!(
+        "get_cpu_load",
+        ["settings"],
+        CpuLoad,
+        "Read measured DSP and process CPU usage."
+    ),
+    tool!("set_track_monitor", ["mixer"], MonitorControl, "Enable or disable monitoring of an audio track's previously approved record input.", "trackId":"integer","on":"boolean"),
     tool!("get_track_monitor", ["mixer"], Read, "Read the saved track input-monitor flag.", "trackId":"integer"),
     tool!("get_input_channels", ["mixer"], Read, "Read a track's legacy first-pair input channel setting.", "trackId":"integer"),
     tool!("get_record_input", ["mixer"], Read, "Read a track's input source index.", "trackId":"integer"),
@@ -327,6 +453,7 @@ static TOOLS: &[Tool] = &[
         Read,
         "List built-in instrument kinds supported by NDMS."
     ),
+    tool!("add_instrument_track", ["instruments"], Change, "Add a track using a supported built-in instrument and return its id.", "kind":"integer"),
     tool!("set_track_instrument", ["instruments"], Change, "Replace a track's instrument with a supported native built-in.", "trackId":"integer", "kind":"integer"),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
@@ -428,12 +555,12 @@ fn number(value: &Value, default: f64) -> f64 {
     value.as_f64().unwrap_or(default)
 }
 
-fn track_id(args: &Value) -> Result<TrackId, String> {
+pub(crate) fn track_id(args: &Value) -> Result<TrackId, String> {
     serde_json::from_value(args["trackId"].clone())
         .map_err(|_| "trackId must be a positive track id".into())
 }
 
-fn index(args: &Value, key: &str) -> Result<usize, String> {
+pub(crate) fn index(args: &Value, key: &str) -> Result<usize, String> {
     args[key]
         .as_u64()
         .and_then(|index| usize::try_from(index).ok())
@@ -631,6 +758,34 @@ pub(crate) fn edit(
             )?;
             Ok(json!(session.track_id(position)))
         }
+        "add_instrument_track" => {
+            let kind = args["kind"]
+                .as_u64()
+                .and_then(|kind| u32::try_from(kind).ok())
+                .filter(|kind| {
+                    i32::try_from(*kind)
+                        .ok()
+                        .and_then(|kind| device::name_for(DeviceKind::Instrument, kind))
+                        .is_some()
+                })
+                .ok_or("Unsupported built-in instrument kind")?;
+            let position = items(&session.document().manifest()["tracks"]).len();
+            apply(session, &[Command::CreateInstrumentTrack { kind }])?;
+            Ok(json!(session.track_id(position)))
+        }
+        "group_tracks" => {
+            let tracks: Vec<TrackId> = serde_json::from_value(args["trackIds"].clone())
+                .map_err(|_| "Invalid track ids")?;
+            let position = tracks
+                .iter()
+                .map(|track| session.track_index(*track).ok_or("Unknown group member"))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .min()
+                .ok_or("No group members")?;
+            apply(session, &[Command::GroupTracks { tracks }])?;
+            Ok(json!(session.track_id(position)))
+        }
         "add_midi_clip" => {
             let (track, value) = track_at(session, args)?;
             let index = items(&value["midiClips"]).len();
@@ -728,21 +883,89 @@ pub(crate) fn edit(
         "set_automation_points" | "add_automation_lane" | "remove_automation_lane" => {
             automation::edit(name, args, session, expected)
         }
-        "set_sections" | "set_time_signature" | "set_loop" | "set_metronome"
-        | "set_master_volume" | "set_master_pan" | "set_track_color" | "set_group_link"
-        | "set_piano_fold" => project_settings::edit(name, args, session, expected),
+        "set_sections"
+        | "set_time_signature"
+        | "set_loop"
+        | "set_metronome"
+        | "set_master_volume"
+        | "set_master_pan"
+        | "set_track_color"
+        | "set_group_link"
+        | "set_piano_fold"
+        | "move_section"
+        | "duplicate_section_with_content"
+        | "delete_section_with_content" => project_settings::edit(name, args, session, expected),
         "add_session_midi_clip"
         | "clear_session_slot"
         | "copy_session_slot"
         | "set_session_notes"
         | "set_session_slot_length"
         | "arrangement_clip_to_session"
-        | "session_slot_to_arrangement" => launcher::edit(name, args, session, expected),
+        | "session_slot_to_arrangement"
+        | "set_launch_quant"
+        | "set_session_follow"
+        | "set_session_record_length"
+        | "insert_scene"
+        | "duplicate_scene"
+        | "move_scene"
+        | "delete_scene"
+        | "set_scene"
+        | "set_session_clip"
+        | "set_session_slot_stop_button" => launcher::edit(name, args, session, expected),
         "set_clip_controller"
         | "set_record_input"
         | "set_input_channels"
         | "set_track_input"
         | "ungroup" => arrangement::edit(name, args, session, expected),
+        "set_effect_rack_mode"
+        | "set_effect_rack_drywet"
+        | "set_effect_rack_volume"
+        | "set_effect_rack_chain_select"
+        | "add_effect_rack_chain"
+        | "remove_effect_rack_chain"
+        | "set_effect_rack_chain_mix"
+        | "set_effect_rack_macro"
+        | "add_effect_rack_mapping"
+        | "remove_effect_rack_mapping"
+        | "add_midi_rack_chain"
+        | "remove_midi_rack_chain"
+        | "set_midi_rack_chain_name"
+        | "set_midi_rack_chain_mix"
+        | "set_midi_rack_chain_zone"
+        | "set_midi_rack_mode"
+        | "set_midi_rack_selector"
+        | "set_midi_rack_output"
+        | "set_midi_rack_macro"
+        | "add_midi_rack_mapping"
+        | "remove_midi_rack_mapping"
+        | "set_midi_rack_mapping"
+        | "add_rack_chain"
+        | "remove_rack_chain"
+        | "set_chain_name"
+        | "set_chain_instrument"
+        | "set_chain_trigger_note"
+        | "set_chain_mix"
+        | "set_chain_zone"
+        | "set_macro"
+        | "set_macro_name"
+        | "set_macro_curve"
+        | "set_mapping_range"
+        | "add_macro_mapping"
+        | "remove_macro_mapping"
+        | "set_rack_volume"
+        | "add_midi_rack_chain_device"
+        | "remove_midi_rack_chain_device"
+        | "set_midi_rack_chain_bypass"
+        | "add_rack_chain_midi_fx"
+        | "remove_rack_chain_midi_fx"
+        | "set_rack_chain_midi_fx_bypass"
+        | "set_pad_choke"
+        | "set_pad_tune"
+        | "set_pad_decay"
+        | "set_kit_swing"
+        | "set_kit_humanize"
+        | "set_rack_mono"
+        | "set_rack_glide" => rack::edit(name, args, session, expected),
         "set_device_params"
         | "add_device"
         | "remove_device"
@@ -794,6 +1017,10 @@ fn project_command(name: &str, args: &Value, session: &ProjectSession) -> Result
     }
     let track = track_id(args)?;
     match name {
+        "set_track_monitor" => Ok(Command::SetInputMonitor {
+            track: track_id(args)?,
+            value: args["on"].as_bool().ok_or("Invalid monitor flag")?,
+        }),
         "set_track_arm" => Ok(Command::SetArmed {
             track,
             value: args["armed"] == true,

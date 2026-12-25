@@ -5,6 +5,9 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
+#[path = "policy.rs"]
+mod policy;
+
 pub const RATE: u32 = 48_000;
 pub const BLOCK: usize = 128;
 pub const SAMPLES: usize = BLOCK * 2;
@@ -29,6 +32,7 @@ pub struct Args {
     pub reference: PathBuf,
     pub rows: PathBuf,
     pub seconds: u64,
+    policy_receipt: Option<PathBuf>,
 }
 
 impl Args {
@@ -44,12 +48,17 @@ impl Args {
             .expect("UTF-8 duration")
             .parse()
             .expect("integer duration");
+        let policy_receipt = args.next().map(|flag| {
+            assert_eq!(flag, "--mach-time-constraint");
+            args.next().expect("policy receipt path").into()
+        });
         assert!(seconds > 0 && seconds <= 600 && args.next().is_none());
         Self {
             input,
             reference,
             rows,
             seconds,
+            policy_receipt,
         }
     }
 }
@@ -174,12 +183,22 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
     let blocks = ((u128::from(args.seconds) * u128::from(RATE)) / BLOCK as u128) as usize;
     let mut rows = Vec::with_capacity(blocks);
     let clock = Clock::new();
-    let anchor = clock.read() + clock.ticks(250_000_000);
     let mut pcm_mismatches = 0;
     let mut max_delta: f32 = 0.0;
     let mut rewind_errors = 0;
     let mut wait_errors = 0;
     let mut impulses = 0;
+
+    let policy = args.policy_receipt.as_ref().map(|receipt| {
+        policy::Realtime::enter(&clock).unwrap_or_else(|error| {
+            let body = "{\"mode\":\"mach-time-constraint\",\"failed_stage\":\"activate\"}\n";
+            let _ = fs::write(receipt, body);
+            panic!("activate Mach time-constraint policy: {error}");
+        })
+    });
+    let anchor = clock.read() + clock.ticks(250_000_000);
+    let use_policy = policy.is_some();
+    let mut expired_slot = false;
 
     for block in 0..blocks {
         let cycle_block = block % CYCLE_BLOCKS;
@@ -193,6 +212,11 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         let slot = clock.deadline(anchor, block);
         let deadline = clock.deadline(anchor, block + 1);
         let ready = clock.read();
+        if use_policy && ready >= deadline {
+            // Avoid running several expired callbacks back-to-back at real-time priority.
+            expired_slot = true;
+            break;
+        }
         // SAFETY: The deadline is in mach_absolute_time units. Past times return promptly.
         wait_errors += usize::from(unsafe { mach_wait_until(slot) } != 0);
 
@@ -212,7 +236,8 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         };
 
         let target = &expected[cycle_block * SAMPLES..][..SAMPLES];
-        let (mismatches, delta) = verify(&output, target, block, pcm_mismatches == 0);
+        let (mismatches, delta) =
+            verify(&output, target, block, !use_policy && pcm_mismatches == 0);
         impulses += output
             .iter()
             .filter(|sample| sample.is_finite() && **sample != 0.0)
@@ -233,6 +258,12 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         });
     }
 
+    let policy_unchanged = match (policy, &args.policy_receipt) {
+        (Some(policy), Some(receipt)) => policy
+            .finish(&clock, receipt)
+            .expect("record and restore Mach time-constraint policy"),
+        _ => true,
+    };
     let mut file = BufWriter::new(File::create(&args.rows).expect("create timing CSV"));
     writeln!(
         file,
@@ -257,6 +288,15 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
         .unwrap();
     }
     file.flush().unwrap();
+    assert!(
+        policy_unchanged,
+        "Mach time-constraint policy changed during measurement"
+    );
+    assert!(
+        !expired_slot,
+        "real-time callback harness was already one full slot late after {} blocks",
+        rows.len()
+    );
     println!(
         "{{\"blocks\":{blocks},\"pcm_samples\":{},\"impulses\":{impulses},\"pcm_mismatches\":{pcm_mismatches},\"pcm_max_abs_delta\":{max_delta},\"rewind_errors\":{rewind_errors},\"scheduler_wait_errors\":{wait_errors},\"probe_enabled\":{}}}",
         blocks * SAMPLES,

@@ -991,6 +991,14 @@ fn start_poly(
 }
 
 impl VoiceEngine for Consort {
+    fn active_voices(&self) -> Option<usize> {
+        Some(self.voices.iter().filter(|voice| voice.active).count())
+    }
+
+    fn held_notes(&self, output: &mut [u8]) -> usize {
+        crate::copy_held(self.held.notes(), output)
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         match event.kind {
             MidiEventKind::NoteOn {

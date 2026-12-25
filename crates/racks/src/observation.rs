@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod instrument;
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering::Relaxed},
+};
+
+use ndms_effects::{EffectObserver, Frame};
+use ndms_instruments::{Instrument, MosaicReadback};
+use ndms_midi_effects::{MidiChain, MidiEffectObserver};
+
+use instrument::VoiceReadback;
+
+type MidiObservers = Vec<Option<MidiEffectObserver>>;
+type EffectObservers = Vec<Option<EffectObserver>>;
+
+/// Read-only handle for a prepared rack. Create it before moving the rack to audio.
+#[derive(Clone)]
+pub struct RackReadback(Arc<State>);
+
+struct State {
+    selector: AtomicU32,
+    chains: Box<[AtomicU32]>,
+    midi: Vec<MidiObservers>,
+    effects: Vec<EffectObservers>,
+    voices: Box<[VoiceReadback]>,
+}
+
+impl RackReadback {
+    pub(crate) fn new<'a>(
+        chains: usize,
+        instruments: impl IntoIterator<Item = Option<&'a Instrument>>,
+        midi: Vec<MidiObservers>,
+        effects: Vec<EffectObservers>,
+    ) -> Self {
+        Self(Arc::new(State {
+            selector: AtomicU32::new(0.5_f32.to_bits()),
+            chains: (0..chains).map(|_| AtomicU32::new(0)).collect(),
+            midi,
+            effects,
+            voices: instruments.into_iter().map(VoiceReadback::new).collect(),
+        }))
+    }
+
+    /// Peak level, or post-effect note activity for a MIDI rack chain.
+    pub fn chain_level(&self, chain: usize) -> Option<f32> {
+        Some(f32::from_bits(self.0.chains.get(chain)?.load(Relaxed)))
+    }
+
+    /// The selector value used by the most recently rendered block.
+    pub fn selector(&self) -> f32 {
+        f32::from_bits(self.0.selector.load(Relaxed))
+    }
+
+    /// Normalized sample position, or -1 when no Sampler is sounding on the chain.
+    pub fn sampler_position(&self, chain: usize) -> Option<f32> {
+        Some(self.0.voices.get(chain)?.sampler_position())
+    }
+
+    /// Readback from the addressed MIDI effect instance.
+    pub fn midi(&self, chain: usize, index: usize) -> Option<&MidiEffectObserver> {
+        self.0.midi.get(chain)?.get(index)?.as_ref()
+    }
+
+    pub fn effect(&self, chain: usize, index: usize) -> Option<&EffectObserver> {
+        self.0.effects.get(chain)?.get(index)?.as_ref()
+    }
+
+    pub fn voice_count(&self, chain: usize) -> Option<i32> {
+        Some(self.0.voices.get(chain)?.voice_count())
+    }
+
+    pub fn mosaic(&self, chain: usize) -> Option<&MosaicReadback> {
+        self.0.voices.get(chain)?.mosaic()
+    }
+
+    pub fn instrument_scope(&self, chain: usize, output: &mut [f32]) -> usize {
+        self.0
+            .voices
+            .get(chain)
+            .map_or(0, |voices| voices.scope(output))
+    }
+
+    pub fn held_notes(&self, chain: usize, output: &mut [u8]) -> usize {
+        self.0
+            .voices
+            .get(chain)
+            .map_or(0, |voices| voices.held_notes(output))
+    }
+
+    pub(crate) fn update_voices(&self, chain: usize, instrument: &Instrument, sampler: bool) {
+        self.0.voices[chain].update(instrument, sampler);
+    }
+
+    pub(crate) fn select(&self, value: f32) {
+        self.0.selector.store(value.to_bits(), Relaxed);
+    }
+
+    pub(crate) fn set(&self, chain: usize, value: f32) {
+        self.0.chains[chain].store(value.to_bits(), Relaxed);
+    }
+
+    pub(crate) fn clear(&self) {
+        for chain in &self.0.chains {
+            chain.store(0, Relaxed);
+        }
+        for voice in &self.0.voices {
+            voice.clear();
+        }
+    }
+
+    pub(crate) fn peak(&self, chain: usize, frames: &[Frame], gains: Frame) {
+        let peak = frames.iter().fold(0.0_f32, |peak, [left, right]| {
+            peak.max((left * gains[0]).abs())
+                .max((right * gains[1]).abs())
+        });
+        self.set(chain, peak);
+    }
+}
+
+pub(crate) fn observe_midi(chain: &mut MidiChain) -> MidiObservers {
+    let mut observed = Vec::new();
+    while chain.kind(observed.len()).is_some() {
+        observed.push(chain.observe(observed.len()));
+    }
+    observed
+}

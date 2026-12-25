@@ -231,6 +231,7 @@ pub(super) struct Forge {
     tone: Frame,
     env: f32,
     phase: f64,
+    observed_lfo: f32,
     clock: SongClock,
     quiet_frames: usize,
     feed_peak: f32,
@@ -253,6 +254,7 @@ impl Forge {
             tone: [0.0; 2],
             env: 0.0,
             phase: 0.0,
+            observed_lfo: 0.0,
             clock: Default::default(),
             quiet_frames: 0,
             feed_peak: 0.0,
@@ -261,6 +263,14 @@ impl Forge {
 }
 
 impl Processor for Forge {
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::GainOnly)
+    }
+
+    fn observed_gain(&self) -> f32 {
+        self.observed_lfo
+    }
+
     fn reset(&mut self) {
         *self = Self::from_params(self.params, self.rate);
     }
@@ -330,6 +340,7 @@ impl Processor for Forge {
                 phase
             };
             let lfo = (0.5 + 0.5 * (TAU * phase).sin()) as f32;
+            self.observed_lfo = lfo;
             let drive = p[7] * (lfo - 0.5) * 0.6;
             let detector = dry[0].abs().max(dry[1].abs()) * amount;
             self.env = detector

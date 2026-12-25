@@ -103,8 +103,8 @@ fn set_sample(
     root: i32,
 ) -> Result<(), NotaResult> {
     let index = matching_track(engine, track, kind)?;
-    engine.edit_with_sample_document(Path::new(path), |document, asset| {
-        if asset.audio.frames.is_empty() {
+    engine.edit_with_sample_document(Path::new(path), true, |document, asset| {
+        if asset.frame_count() == 0 {
             return Err(BAD);
         }
         let reference = asset.path.to_str().ok_or(BAD)?;
@@ -248,8 +248,8 @@ pub unsafe extern "C" fn nota_track_rhythm_set_voice_sample(
         }
         i32::from(
             engine
-                .edit_with_sample(Path::new(path), |doc, asset| {
-                    if asset.audio.frames.is_empty() {
+                .edit_with_resident_sample(Path::new(path), |doc, asset| {
+                    if asset.frame_count() == 0 {
                         return Err(BAD);
                     }
                     let reference = asset.path.to_str().ok_or(BAD)?;

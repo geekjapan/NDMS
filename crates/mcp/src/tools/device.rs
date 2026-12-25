@@ -67,13 +67,14 @@ const INSTRUMENT_NAMES: [&str; 19] = [
     "Nota Mosaic",
     "Nota Twin",
 ];
-const MIDI_NAMES: [&str; 6] = [
+const MIDI_NAMES: [&str; 7] = [
     "Nota Arp",
     "Nota Chord",
     "Nota Scale",
     "Nota Length",
     "Nota Velocity",
     "Nota Random",
+    "Nota MIDI Effect Rack",
 ];
 
 #[derive(Deserialize)]
@@ -136,6 +137,9 @@ pub(super) fn name_for(kind: DeviceKind, code: i32) -> Option<&'static str> {
     match kind {
         DeviceKind::Audio => AUDIO_NAMES.get(usize::try_from(code).ok()?).copied(),
         DeviceKind::Midi => MIDI_NAMES.get(usize::try_from(code).ok()?).copied(),
+        DeviceKind::Instrument if matches!(code, 3 | 4) => {
+            INSTRUMENT_NAMES.get(code as usize).copied()
+        }
         DeviceKind::Instrument => REGISTRATIONS
             .iter()
             .find(|registration| registration.kind == code)
@@ -390,7 +394,8 @@ fn rack_controls(name: &str, args: &Value, session: &ProjectSession) -> Result<V
         return Ok(json!(rack.mappings.iter().enumerate().map(|(index, item)| {
             let mut dto = json!({"index":index,"macro":item.macro_index,"chain":item.chain,"curve":curve_name(item.curve)});
             let fields = if midi { ["device","param","min","max"] } else { ["deviceIndex","paramIndex","rangeMin","rangeMax"] };
-            for (key, value) in fields.into_iter().zip([json!(item.device),json!(item.parameter),json!(item.min),json!(item.max)]) {
+            let device = if midi && item.device <= -1000 { -1000 - item.device } else { item.device };
+            for (key, value) in fields.into_iter().zip([json!(device),json!(item.parameter),json!(item.min),json!(item.max)]) {
                 dto[key] = value;
             }
             dto
@@ -555,16 +560,12 @@ pub(super) fn query(
         )),
         "list_midi_fx_kinds" => Ok(json!(definitions(&MIDI_NAMES))),
         "list_instrument_kinds" => Ok(json!(
-            REGISTRATIONS
-                .iter()
-                .filter(|registration| !matches!(registration.kind, 0 | 7))
-                .map(|registration| {
-                    let name = INSTRUMENT_NAMES
-                        .get(registration.kind as usize)
-                        .copied()
-                        .unwrap_or(registration.slug);
-                    json!({"kind":registration.kind,"name":name})
-                })
+            definitions(&INSTRUMENT_NAMES)
+                .into_iter()
+                .enumerate()
+                .filter(|(kind, _)| !matches!(kind, 0 | 7)
+                    && name_for(DeviceKind::Instrument, *kind as i32).is_some())
+                .map(|(_, definition)| definition)
                 .collect::<Vec<_>>()
         )),
         "list_devices" | "list_midi_fx" => {
@@ -769,14 +770,12 @@ pub(super) fn edit(
                 }
                 "add_midi_fx"
                     if usize::try_from(builtin_kind)
-                        .is_ok_and(|index| index < MidiEffectKind::ALL.len()) =>
+                        .is_ok_and(|index| index < MIDI_NAMES.len()) =>
                 {
                     DeviceKind::Midi
                 }
                 "set_track_instrument"
-                    if REGISTRATIONS
-                        .iter()
-                        .any(|registration| registration.kind == builtin_kind) =>
+                    if name_for(DeviceKind::Instrument, builtin_kind).is_some() =>
                 {
                     DeviceKind::Instrument
                 }

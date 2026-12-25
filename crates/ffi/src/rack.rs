@@ -20,7 +20,10 @@ use ndms_racks::{
 use serde_json::{Value, json};
 
 use crate::state::{Engine, MASTER_TRACK_ID};
+use crate::tracks::identity::{Edit, List, RoutingIdentities, with_edit};
 use crate::{NotaEngine, NotaResult, access, guarded};
+
+pub(crate) mod observation;
 
 const ROOT: i32 = -1;
 const NESTED_BASE: i32 = -100_000;
@@ -175,6 +178,21 @@ pub(crate) fn edit_rack_with_manifest<T>(
     })
 }
 
+pub(crate) fn edit_rack_staged(
+    engine: &mut Engine,
+    track: i32,
+    host: i32,
+    checkpoint: bool,
+    staged: &ProjectDocument,
+    edit: impl FnOnce(&mut RackState) -> Result<(), NotaResult>,
+) -> Result<(), NotaResult> {
+    let owner = owner(engine, track)?;
+    let address = Address::from_host(host)?;
+    engine.edit_document(checkpoint, |_| {
+        rack_candidate(staged, owner, address, |rack, _, _| edit(rack))
+    })
+}
+
 fn rack_candidate<T>(
     document: &ProjectDocument,
     owner: LinkOwner,
@@ -259,6 +277,22 @@ fn edit_index(
 ) -> i32 {
     access(handle, -1, -1, |engine| {
         edit_rack_with_manifest(engine, track, ROOT, true, edit).unwrap_or(-1)
+    })
+}
+
+fn edit_identity_index(
+    handle: *mut NotaEngine,
+    track: i32,
+    change: impl FnOnce(&mut RackState, &mut Value, LinkOwner) -> Result<i32, NotaResult>,
+    adjust: impl FnOnce(&mut RoutingIdentities, &i32),
+) -> i32 {
+    access(handle, -1, -1, |engine| {
+        with_edit(
+            engine,
+            |engine| edit_rack_with_manifest(engine, track, ROOT, true, change),
+            adjust,
+        )
+        .unwrap_or(-1)
     })
 }
 
@@ -347,22 +381,32 @@ pub(crate) fn removal_map(len: usize, index: usize) -> Result<Vec<Option<usize>>
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_remove_chain(handle: *mut NotaEngine, track: i32, index: i32) -> i32 {
     i32::from(
-        edit_index(handle, track, |rack, manifest, owner| {
-            let index = idx(index)?;
-            let remap = removal_map(rack.chains.len(), index)?;
-            links::remap_chains(manifest, owner, ROOT, &remap).map_err(|_| BAD)?;
-            rack.chains.remove(index);
-            rack.mappings.retain_mut(|mapping| {
-                if mapping.chain == index as i32 {
-                    return false;
-                }
-                if mapping.chain > index as i32 {
-                    mapping.chain -= 1;
-                }
-                true
-            });
-            Ok(1)
-        }) == 1,
+        edit_identity_index(
+            handle,
+            track,
+            |rack, manifest, owner| {
+                let index = idx(index)?;
+                let remap = removal_map(rack.chains.len(), index)?;
+                links::remap_chains(manifest, owner, ROOT, &remap).map_err(|_| BAD)?;
+                rack.chains.remove(index);
+                rack.mappings.retain_mut(|mapping| {
+                    if mapping.chain == index as i32 {
+                        return false;
+                    }
+                    if mapping.chain > index as i32 {
+                        mapping.chain -= 1;
+                    }
+                    true
+                });
+                Ok(1)
+            },
+            |ids, _| {
+                ids.edit(
+                    List::Chains { track, host: ROOT },
+                    Edit::Remove(index as usize),
+                );
+            },
+        ) == 1,
     )
 }
 
@@ -372,13 +416,23 @@ pub extern "C" fn nota_rack_duplicate_chain(
     track: i32,
     index: i32,
 ) -> i32 {
-    edit_index(handle, track, |rack, manifest, owner| {
-        let index = idx(index)?;
-        let count = rack.chains.len();
-        let duplicate = rack.duplicate_chain(index).map_err(|_| BAD)?;
-        links::duplicate_chain(manifest, owner, ROOT, index, count).map_err(|_| BAD)?;
-        Ok(duplicate as i32)
-    })
+    edit_identity_index(
+        handle,
+        track,
+        |rack, manifest, owner| {
+            let index = idx(index)?;
+            let count = rack.chains.len();
+            let duplicate = rack.duplicate_chain(index).map_err(|_| BAD)?;
+            links::duplicate_chain(manifest, owner, ROOT, index, count).map_err(|_| BAD)?;
+            Ok(duplicate as i32)
+        },
+        |ids, result| {
+            ids.edit(
+                List::Chains { track, host: ROOT },
+                Edit::Insert(*result as usize),
+            );
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -389,28 +443,36 @@ pub extern "C" fn nota_rack_set_chain_instrument(
     kind: i32,
 ) -> i32 {
     i32::from(
-        edit_index(handle, track, |rack, manifest, owner| {
-            if kind < 0 || (kind == 4 && rack.kind != RackKind::Instrument) {
-                return Err(BAD);
-            }
-            let chain = chain_mut(rack, index)?;
-            let was_nested = chain.instrument.kind == 4;
-            chain.instrument = child_instrument(kind)?;
-            chain.sampler = None;
-            rack.mappings
-                .retain(|mapping| mapping.chain != index || mapping.device != -1);
-            if was_nested && let LinkOwner::Track(track) = owner {
-                let bus = &mut manifest["tracks"][track];
-                for key in ["nestedSidechains", "nestedCcRoutes"] {
-                    if let Some(routes) = bus[key].as_array_mut() {
-                        routes.retain(|row| {
-                            row["host"].as_i64() != Some(i64::from(NESTED_BASE) - i64::from(index))
-                        });
+        edit_identity_index(
+            handle,
+            track,
+            |rack, manifest, owner| {
+                if kind < 0 || (kind == 4 && rack.kind != RackKind::Instrument) {
+                    return Err(BAD);
+                }
+                let chain = chain_mut(rack, index)?;
+                let was_nested = chain.instrument.kind == 4;
+                chain.instrument = child_instrument(kind)?;
+                chain.sampler = None;
+                rack.mappings
+                    .retain(|mapping| mapping.chain != index || mapping.device != -1);
+                if was_nested && let LinkOwner::Track(track) = owner {
+                    let bus = &mut manifest["tracks"][track];
+                    for key in ["nestedSidechains", "nestedCcRoutes"] {
+                        if let Some(routes) = bus[key].as_array_mut() {
+                            routes.retain(|row| {
+                                row["host"].as_i64()
+                                    != Some(i64::from(NESTED_BASE) - i64::from(index))
+                            });
+                        }
                     }
                 }
-            }
-            Ok(1)
-        }) == 1,
+                Ok(1)
+            },
+            |ids, _| {
+                ids.replace_instrument(track, Some((ROOT, index)));
+            },
+        ) == 1,
     )
 }
 
@@ -940,26 +1002,41 @@ pub extern "C" fn nota_rack_remove_chain_device(
     slot: i32,
 ) -> i32 {
     i32::from(
-        edit_index(handle, track, |rack, manifest, owner| {
-            let selected = idx(slot)?;
-            let devices = &mut chain_mut(rack, index)?.effects;
-            let remap = removal_map(devices.len(), selected)?;
-            links::remap_children(manifest, owner, ROOT, idx(index)?, false, &remap)
-                .map_err(|_| BAD)?;
-            devices.remove(selected);
-            rack.mappings.retain_mut(|mapping| {
-                if mapping.chain != index || mapping.device < 0 {
-                    return true;
-                }
-                match remap.get(mapping.device as usize) {
-                    Some(None) => return false,
-                    Some(Some(new)) => mapping.device = *new as i32,
-                    None => {}
-                }
-                true
-            });
-            Ok(1)
-        }) == 1,
+        edit_identity_index(
+            handle,
+            track,
+            |rack, manifest, owner| {
+                let selected = idx(slot)?;
+                let devices = &mut chain_mut(rack, index)?.effects;
+                let remap = removal_map(devices.len(), selected)?;
+                links::remap_children(manifest, owner, ROOT, idx(index)?, false, &remap)
+                    .map_err(|_| BAD)?;
+                devices.remove(selected);
+                rack.mappings.retain_mut(|mapping| {
+                    if mapping.chain != index || mapping.device < 0 {
+                        return true;
+                    }
+                    match remap.get(mapping.device as usize) {
+                        Some(None) => return false,
+                        Some(Some(new)) => mapping.device = *new as i32,
+                        None => {}
+                    }
+                    true
+                });
+                Ok(1)
+            },
+            |ids, _| {
+                ids.edit(
+                    List::Children {
+                        track,
+                        host: ROOT,
+                        chain: index,
+                        midi: false,
+                    },
+                    Edit::Remove(slot as usize),
+                );
+            },
+        ) == 1,
     )
 }
 
@@ -972,18 +1049,34 @@ pub extern "C" fn nota_rack_move_chain_device(
     to: i32,
 ) -> i32 {
     i32::from(
-        edit_index(handle, track, |rack, manifest, owner| {
-            let index = idx(index)?;
-            let count = rack.chains.get(index).ok_or(BAD)?.effects.len();
-            let from = idx(from)?;
-            if from >= count {
-                return Err(BAD);
-            }
-            let to = to.clamp(0, count as i32 - 1) as usize;
-            let remap = rack.move_child(index, false, from, to).map_err(|_| BAD)?;
-            links::remap_children(manifest, owner, ROOT, index, false, &remap).map_err(|_| BAD)?;
-            Ok(1)
-        }) == 1,
+        edit_identity_index(
+            handle,
+            track,
+            |rack, manifest, owner| {
+                let index = idx(index)?;
+                let count = rack.chains.get(index).ok_or(BAD)?.effects.len();
+                let from = idx(from)?;
+                if from >= count {
+                    return Err(BAD);
+                }
+                let to = to.clamp(0, count as i32 - 1) as usize;
+                let remap = rack.move_child(index, false, from, to).map_err(|_| BAD)?;
+                links::remap_children(manifest, owner, ROOT, index, false, &remap)
+                    .map_err(|_| BAD)?;
+                Ok(to as i32)
+            },
+            |ids, result| {
+                ids.edit(
+                    List::Children {
+                        track,
+                        host: ROOT,
+                        chain: index,
+                        midi: false,
+                    },
+                    Edit::Move(from as usize, *result as usize),
+                );
+            },
+        ) >= 0,
     )
 }
 

@@ -4,7 +4,9 @@
 
 use super::paths::{self, Address};
 use super::*;
+use crate::tracks::identity::{Edit, List, RoutingIdentities, structural_manifest, with_edit};
 use crate::{NotaEngine, access};
+use ndms_racks::{Child, Payload};
 
 #[derive(Clone)]
 struct Entry {
@@ -13,10 +15,167 @@ struct Entry {
     nested_keys: Vec<Value>,
     nested_cc: Vec<Value>,
     at: usize,
+    inline_state: Vec<u8>,
+    inline_preview: Vec<u8>,
 }
 
 #[derive(Default)]
 pub(crate) struct Clipboard(Vec<Entry>);
+
+pub(crate) enum RackClip {
+    Audio(Child),
+    Midi(Child, Option<Value>),
+    Instrument,
+}
+
+impl Clipboard {
+    pub(crate) fn capture_child(
+        engine: &mut Engine,
+        track: i32,
+        address: (i32, i32, i32),
+        child: &Child,
+        midi: bool,
+    ) -> bool {
+        let Some(bytes) = child.payload.bytes() else {
+            return false;
+        };
+        let family = if midi { Family::Midi } else { Family::Effect };
+        let kind_field = if midi { "kind" } else { "builtinKind" };
+        let (host, chain, slot) = address;
+        let Some(source) = owner(engine, track) else {
+            return false;
+        };
+        let node = bus(engine.document().manifest(), source);
+        let mut row = json!({(kind_field): child.kind, "params": child.params, "bypassed": child.bypassed,
+            "pluginId": child.plugin_id});
+        let route = list(
+            node,
+            if midi {
+                "nestedCcRoutes"
+            } else {
+                "nestedSidechains"
+            },
+        )
+        .iter()
+        .find(|route| {
+            read_i32(route, "host", -2) == host
+                && read_i32(route, "chain", -1) == chain
+                && read_i32(route, if midi { "index" } else { "slot" }, -1) == slot
+        });
+        if let Some(route) = route {
+            if midi {
+                paths::set_cc_address(&mut row, false, paths::cc_address(route, true));
+                row["ccDestParam"] = json!(read_i32(route, "param", -1));
+                row["ccDepth"] = json!(read_f32(route, "depth", 1.0));
+            } else {
+                row["sidechainSource"] = json!(
+                    usize::try_from(read_i32(route, "source", -1))
+                        .ok()
+                        .and_then(|index| engine.track_id(index))
+                        .unwrap_or(-1)
+                );
+                row["sidechainPart"] = json!(read_i32(route, "part", -1));
+            }
+        }
+        engine.device_clipboard.0 = vec![Entry {
+            family,
+            row,
+            nested_keys: Vec::new(),
+            nested_cc: Vec::new(),
+            at: 0,
+            inline_state: bytes.to_vec(),
+            inline_preview: child.preview.clone(),
+        }];
+        true
+    }
+
+    pub(crate) fn rack_clips(
+        &self,
+        document: &ProjectDocument,
+    ) -> Result<Vec<RackClip>, NotaResult> {
+        self.0
+            .iter()
+            .map(|entry| entry.rack_clip(document))
+            .collect()
+    }
+}
+
+pub(crate) fn place_rack_midi_route(
+    manifest: &mut Value,
+    owner: LinkOwner,
+    host: i32,
+    chain: i32,
+    slot: usize,
+    mut route: Value,
+) -> Result<(), NotaResult> {
+    route["host"] = json!(host);
+    route["chain"] = json!(chain);
+    route["index"] = json!(slot);
+    list_mut(bus_mut(manifest, owner)?, "nestedCcRoutes")?.push(route);
+    Ok(())
+}
+
+impl Entry {
+    fn rack_clip(&self, document: &ProjectDocument) -> Result<RackClip, NotaResult> {
+        let kind_field = match self.family {
+            Family::Instrument => return Ok(RackClip::Instrument),
+            Family::Midi => "kind",
+            Family::Effect => "builtinKind",
+        };
+        let bytes = if self.inline_state.is_empty() {
+            raw_state(document, &self.row)?
+        } else {
+            self.inline_state.clone()
+        };
+        let params = self.row["params"]
+            .as_array()
+            .map(|params| {
+                params
+                    .iter()
+                    .map(|value| value.as_f64().map(|value| value as f32).ok_or(INVALID))
+                    .collect()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let preview = if self.inline_preview.is_empty() {
+            raw_state(document, &json!({"state": self.row["preview"]}))?
+        } else {
+            self.inline_preview.clone()
+        };
+        let child = Child {
+            kind: read_i32(&self.row, kind_field, -1),
+            plugin_id: self.row["pluginId"].as_str().unwrap_or_default().to_owned(),
+            bypassed: self.row["bypassed"].as_bool().unwrap_or_default(),
+            params,
+            payload: Payload::Bytes(bytes),
+            preview,
+        };
+        if self.family == Family::Effect {
+            return Ok(RackClip::Audio(child));
+        }
+        let route = paths::cc_address(&self.row, false).map(|address| {
+            let mut route = json!({"param": read_i32(&self.row, "ccDestParam", -1),
+                "depth": read_f32(&self.row, "ccDepth", 1.0)});
+            paths::set_cc_address(&mut route, true, Some(address));
+            route
+        });
+        Ok(RackClip::Midi(child, route))
+    }
+
+    fn stage(&mut self, document: &mut ProjectDocument) -> Result<(), NotaResult> {
+        for (field, bytes) in [
+            ("state", &self.inline_state),
+            ("preview", &self.inline_preview),
+        ] {
+            if !bytes.is_empty() {
+                let (updated, path) = document.with_plugin_state(bytes).map_err(|_| INVALID)?;
+                *document = updated;
+                self.row[field] = json!(path);
+            }
+        }
+        Ok(())
+    }
+}
 
 fn entry(engine: &Engine, source: LinkOwner, family: Family, index: i32) -> Option<Entry> {
     let node = bus(engine.document().manifest(), source);
@@ -52,6 +211,8 @@ fn entry(engine: &Engine, source: LinkOwner, family: Family, index: i32) -> Opti
         nested_keys,
         nested_cc,
         at,
+        inline_state: Vec::new(),
+        inline_preview: Vec::new(),
     })
 }
 
@@ -282,6 +443,20 @@ fn place(
     Ok(at)
 }
 
+fn inserted_identity(ids: &mut RoutingIdentities, track: i32, family: Family, index: usize) {
+    if family == Family::Instrument {
+        ids.replace_instrument(track, None);
+    } else {
+        ids.edit(
+            List::Top {
+                track,
+                midi: family == Family::Midi,
+            },
+            Edit::Insert(index),
+        );
+    }
+}
+
 fn paste_one(engine: &mut Engine, track: i32, family: Family, index: i32) -> i32 {
     let [clip] = engine.device_clipboard.0.as_slice() else {
         return -1;
@@ -297,9 +472,23 @@ fn paste_one(engine: &mut Engine, track: i32, family: Family, index: i32) -> i32
         return if family == Family::Instrument { -2 } else { -1 };
     }
     restore_keys(&mut clip, engine, target, false);
-    engine
-        .edit_manifest(|manifest| place(manifest, target, clip, index, true))
-        .map_or(-1, |index| index as i32)
+    with_edit(
+        engine,
+        |engine| {
+            engine.edit_document(true, |document| {
+                let mut document = document.clone();
+                clip.stage(&mut document)?;
+                let mut manifest = document.manifest().clone();
+                let index = place(&mut manifest, target, clip, index, true)?;
+                Ok((
+                    document.with_manifest(manifest).map_err(|_| INVALID)?,
+                    index,
+                ))
+            })
+        },
+        |ids, index| inserted_identity(ids, track, family, *index),
+    )
+    .map_or(-1, |index| index as i32)
 }
 
 #[unsafe(no_mangle)]
@@ -335,9 +524,16 @@ fn duplicate(engine: &mut Engine, track: i32, family: Family, index: i32) -> i32
         return -1;
     };
     restore_keys(&mut clip, engine, target, false);
-    engine
-        .edit_manifest(|manifest| place(manifest, target, clip, index.saturating_add(1), true))
-        .map_or(-1, |index| index as i32)
+    with_edit(
+        engine,
+        |engine| {
+            structural_manifest(engine, |manifest| {
+                place(manifest, target, clip, index.saturating_add(1), true)
+            })
+        },
+        |ids, index| inserted_identity(ids, track, family, *index),
+    )
+    .map_or(-1, |index| index as i32)
 }
 
 #[unsafe(no_mangle)]
@@ -395,25 +591,46 @@ pub unsafe extern "C" fn nota_track_paste_devices(
         for clip in &mut clips {
             restore_keys(clip, engine, target, true);
         }
-        engine
-            .edit_manifest(|manifest| {
-                let (mut midi, mut effects) = (midi, effects);
-                for clip in clips {
-                    match clip.family {
-                        Family::Midi => {
-                            midi = place(manifest, target, clip, midi, false)? as i32 + 1
-                        }
-                        Family::Effect => {
-                            effects = place(manifest, target, clip, effects, false)? as i32 + 1
-                        }
-                        Family::Instrument => {
-                            place(manifest, target, clip, 0, false)?;
-                        }
+        with_edit(
+            engine,
+            |engine| {
+                engine.edit_document(true, |document| {
+                    let mut document = document.clone();
+                    let mut manifest = document.manifest().clone();
+                    let (mut midi, mut effects) = (midi, effects);
+                    let mut insertions = Vec::with_capacity(clips.len());
+                    for mut clip in clips {
+                        clip.stage(&mut document)?;
+                        let family = clip.family;
+                        let at = match family {
+                            Family::Midi => {
+                                let at = place(&mut manifest, target, clip, midi, false)?;
+                                midi = at as i32 + 1;
+                                at
+                            }
+                            Family::Effect => {
+                                let at = place(&mut manifest, target, clip, effects, false)?;
+                                effects = at as i32 + 1;
+                                at
+                            }
+                            Family::Instrument => place(&mut manifest, target, clip, 0, false)?,
+                        };
+                        insertions.push((family, at));
                     }
+                    Ok((
+                        document.with_manifest(manifest).map_err(|_| INVALID)?,
+                        insertions,
+                    ))
+                })
+            },
+            |ids, insertions| {
+                for &(family, position) in insertions {
+                    inserted_identity(ids, track, family, position);
                 }
-                Ok(pasted as i32)
-            })
-            .unwrap_or(-3)
+            },
+        )
+        .map(|insertions| insertions.len() as i32)
+        .unwrap_or(-3)
     })
 }
 
@@ -451,12 +668,13 @@ pub unsafe extern "C" fn nota_track_transfer_device(
             return -2;
         }
         let keep = keep_source != 0;
-        let mut result_flags = i32::from(restore_keys(&mut clip, engine, dst, true));
+        let mut initial_flags = i32::from(restore_keys(&mut clip, engine, dst, true));
         if family == Family::Midi && paths::cc_address(&clip.row, false).is_some() {
-            result_flags |= 2;
+            initial_flags |= 2;
         }
         let previous = clip.at;
         let build = |manifest: &mut Value| {
+            let mut result_flags = initial_flags;
             let lanes: Vec<_> = if keep {
                 Vec::new()
             } else {
@@ -498,20 +716,35 @@ pub unsafe extern "C" fn nota_track_transfer_device(
                     }
                 }
             }
-            Ok(at)
+            Ok((at, result_flags))
         };
-        let result = if !keep && family == Family::Instrument {
-            crate::tracks::remove_edited(engine, source, |document| {
-                let mut manifest = document.manifest().clone();
-                let at = build(&mut manifest)?;
-                Ok((manifest, at))
-            })
-            .map(|index| (index, result_flags | 4))
-        } else {
-            engine
-                .edit_manifest(build)
-                .map(|index| (index, result_flags))
-        };
+        let result = with_edit(
+            engine,
+            |engine| {
+                if !keep && family == Family::Instrument {
+                    crate::tracks::remove_edited(engine, source, |document| {
+                        let mut manifest = document.manifest().clone();
+                        let result = build(&mut manifest)?;
+                        Ok((manifest, result))
+                    })
+                    .map(|(index, flags)| (index, flags | 4))
+                } else {
+                    structural_manifest(engine, build)
+                }
+            },
+            |ids, (index, _)| {
+                if keep {
+                    inserted_identity(ids, dest, family, *index);
+                } else {
+                    let midi = match family {
+                        Family::Instrument => None,
+                        Family::Effect => Some(false),
+                        Family::Midi => Some(true),
+                    };
+                    ids.transfer_top(source, dest, midi, previous, *index);
+                }
+            },
+        );
         result.map_or(-3, |(index, value)| {
             unsafe { write_out(flags, value) };
             index as i32

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::rack::{edit_rack, edit_rack_with_manifest, read_rack};
 use crate::state::Engine;
+use crate::tracks::identity::{Edit, List, RoutingIdentities, with_edit};
 use crate::{NotaEngine, NotaResult, access, guarded};
 
 const MIDI_BASE: i32 = -1000;
@@ -98,14 +99,21 @@ fn edit_links<T: Copy>(
     host: Option<i32>,
     default: T,
     change: impl FnOnce(&mut RackState, &mut Value, links::LinkOwner, i32) -> Result<T, NotaResult>,
+    adjust: impl FnOnce(&mut RoutingIdentities, i32, &T),
 ) -> T {
     let Some(host) = host else {
         return default;
     };
     access(engine, default, default, |engine| {
-        edit_rack_with_manifest(engine, track, host, true, |rack, manifest, owner| {
-            change(rack, manifest, owner, host)
-        })
+        with_edit(
+            engine,
+            |engine| {
+                edit_rack_with_manifest(engine, track, host, true, |rack, manifest, owner| {
+                    change(rack, manifest, owner, host)
+                })
+            },
+            |ids, result| adjust(ids, host, result),
+        )
         .unwrap_or(default)
     })
 }
@@ -239,12 +247,12 @@ macro_rules! child_abi {
                 links::remap_children(manifest, owner, host, c as usize, true, &remap)
                     .map_err(|_| INVALID)?;
                 Ok(1)
-            })
+            }, |ids, host, _| { ids.edit(List::Children{track,host,chain:c,midi:true}, Edit::Remove(index as usize)); })
         }
 
         #[unsafe(no_mangle)]
         pub extern "C" fn $move(engine: *mut NotaEngine, track: i32, $($midi: i32,)? c: i32, from: i32, to: i32) -> i32 {
-            edit_links(engine, track, $resolve, 0, |rack, manifest, owner, host| {
+            i32::from(edit_links(engine, track, $resolve, -1, |rack, manifest, owner, host| {
                 let len = chain(rack, c).ok_or(INVALID)?.midi.len();
                 if from as usize >= len {
                     return Err(INVALID);
@@ -254,8 +262,8 @@ macro_rules! child_abi {
                     .map_err(|_| INVALID)?;
                 links::remap_children(manifest, owner, host, c as usize, true, &remap)
                     .map_err(|_| INVALID)?;
-                Ok(1)
-            })
+                Ok(to as i32)
+            }, |ids, host, result| { ids.edit(List::Children{track,host,chain:c,midi:true}, Edit::Move(from as usize,*result as usize)); }) >= 0)
         }
 
         #[unsafe(no_mangle)]
@@ -387,24 +395,33 @@ pub extern "C" fn nota_midirack_add_chain(e: *mut NotaEngine, t: i32, mi: i32) -
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midirack_remove_chain(e: *mut NotaEngine, t: i32, mi: i32, c: i32) -> i32 {
-    edit_links(e, t, midi_host(mi), 0, |rack, manifest, owner, host| {
-        let index = c as usize;
-        if rack.chains.len() < 2 || index >= rack.chains.len() {
-            return Err(INVALID);
-        }
-        let remap = removal_map(rack.chains.len(), index);
-        rack.chains.remove(index);
-        rack.mappings.retain_mut(|mapping| {
-            if mapping.chain > c {
-                mapping.chain -= 1;
-                true
-            } else {
-                mapping.chain != c
+    edit_links(
+        e,
+        t,
+        midi_host(mi),
+        0,
+        |rack, manifest, owner, host| {
+            let index = c as usize;
+            if rack.chains.len() < 2 || index >= rack.chains.len() {
+                return Err(INVALID);
             }
-        });
-        links::remap_chains(manifest, owner, host, &remap).map_err(|_| INVALID)?;
-        Ok(1)
-    })
+            let remap = removal_map(rack.chains.len(), index);
+            rack.chains.remove(index);
+            rack.mappings.retain_mut(|mapping| {
+                if mapping.chain > c {
+                    mapping.chain -= 1;
+                    true
+                } else {
+                    mapping.chain != c
+                }
+            });
+            links::remap_chains(manifest, owner, host, &remap).map_err(|_| INVALID)?;
+            Ok(1)
+        },
+        |ids, host, _| {
+            ids.edit(List::Chains { track: t, host }, Edit::Remove(c as usize));
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -414,13 +431,25 @@ pub extern "C" fn nota_midirack_duplicate_chain(
     mi: i32,
     c: i32,
 ) -> i32 {
-    edit_links(e, t, midi_host(mi), -1, |rack, manifest, owner, host| {
-        let old_count = rack.chains.len();
-        let destination = rack.duplicate_chain(c as usize).map_err(|_| INVALID)?;
-        links::duplicate_chain(manifest, owner, host, c as usize, old_count)
-            .map_err(|_| INVALID)?;
-        Ok(destination as i32)
-    })
+    edit_links(
+        e,
+        t,
+        midi_host(mi),
+        -1,
+        |rack, manifest, owner, host| {
+            let old_count = rack.chains.len();
+            let destination = rack.duplicate_chain(c as usize).map_err(|_| INVALID)?;
+            links::duplicate_chain(manifest, owner, host, c as usize, old_count)
+                .map_err(|_| INVALID)?;
+            Ok(destination as i32)
+        },
+        |ids, host, result| {
+            ids.edit(
+                List::Chains { track: t, host },
+                Edit::Insert(*result as usize),
+            );
+        },
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -884,5 +913,74 @@ unsafe fn output<T>(pointer: *mut T, value: T) {
     if !pointer.is_null() && pointer.is_aligned() {
         // SAFETY: The caller of this helper specified the FFI output precondition.
         unsafe { pointer.write(value) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midirack_chain_activity(
+    e: *const NotaEngine,
+    track: i32,
+    device: i32,
+    chain: i32,
+) -> f32 {
+    midi_host(device).map_or(0.0, |host| {
+        crate::rack::observation::meter(e, track, host, chain)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midirack_chain_device_last_in(
+    e: *const NotaEngine,
+    track: i32,
+    device: i32,
+    chain: i32,
+    slot: i32,
+) -> i32 {
+    midi_host(device).map_or(-1, |host| {
+        crate::rack::observation::midi_last(e, track, host, chain, slot, true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midirack_chain_device_last_out(
+    e: *const NotaEngine,
+    track: i32,
+    device: i32,
+    chain: i32,
+    slot: i32,
+) -> i32 {
+    midi_host(device).map_or(-1, |host| {
+        crate::rack::observation::midi_last(e, track, host, chain, slot, false)
+    })
+}
+
+/// # Safety
+/// A non-null output points to cap writable floats if cap is positive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_midirack_chain_device_scope(
+    e: *const NotaEngine,
+    track: i32,
+    device: i32,
+    chain: i32,
+    slot: i32,
+    out: *mut f32,
+    cap: i32,
+) -> i32 {
+    midi_host(device).map_or(0, |host| unsafe {
+        crate::rack::observation::midi_scope(e, track, host, chain, slot, out, cap)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midirack_chain_device_command(
+    e: *mut NotaEngine,
+    track: i32,
+    device: i32,
+    chain: i32,
+    slot: i32,
+    command: i32,
+) {
+    if let Some(host) = midi_host(device) {
+        crate::rack::observation::midi_command(e, track, host, chain, slot, command);
     }
 }

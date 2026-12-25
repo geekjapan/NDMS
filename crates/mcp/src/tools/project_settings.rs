@@ -5,7 +5,7 @@ use ndms_session::{Command, ProjectSession, Section, Stamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{arrangement, number, session_error, track_id};
+use super::{arrangement, index, number, session_error, track_id};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -30,6 +30,16 @@ pub(super) fn edit(
             .ok_or_else(|| format!("Invalid {key}"))
     };
     let command = match name {
+        "move_section" => Command::MoveSectionWithContent {
+            index: index(args, "index")?,
+            to_boundary: index(args, "toBoundary")?,
+        },
+        "duplicate_section_with_content" => Command::DuplicateSectionWithContent {
+            index: index(args, "index")?,
+        },
+        "delete_section_with_content" => Command::DeleteSectionWithContent {
+            index: index(args, "index")?,
+        },
         "set_sections" => {
             let sections: Vec<WireSection> = serde_json::from_value(args["sections"].clone())
                 .map_err(|_| "Each section needs startBeat, lengthBeats and name")?;
@@ -86,7 +96,10 @@ pub(super) fn edit(
     };
     session.apply(stamp, &[command]).map_err(session_error)?;
     match name {
-        "set_sections" => arrangement::query("list_sections", &json!({}), session),
+        "set_sections"
+        | "move_section"
+        | "duplicate_section_with_content"
+        | "delete_section_with_content" => arrangement::query("list_sections", &json!({}), session),
         "set_group_link" => Ok(json!(true)),
         _ => Ok(Value::Null),
     }

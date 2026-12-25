@@ -9,13 +9,13 @@ use ndms_media::Audio;
 
 use super::{NotaSampleAnalysis, mix};
 
-pub(super) fn detect_tempo(frames: &[[f32; 2]], rate: u32) -> f64 {
+fn novelty(frames: &[[f32; 2]], rate: u32) -> Option<(usize, Vec<f64>)> {
     let hop = (f64::from(rate) * 0.01).round().max(1.0) as usize;
-    if frames.len() / hop < 64 {
-        return 0.0;
+    if rate == 0 || frames.len() / hop < 64 {
+        return None;
     }
     let mut previous = 0.0;
-    let mut novelty: Vec<_> = frames
+    let values = frames
         .chunks_exact(hop)
         .enumerate()
         .map(|(index, block)| {
@@ -34,12 +34,54 @@ pub(super) fn detect_tempo(frames: &[[f32; 2]], rate: u32) -> f64 {
             entry
         })
         .collect();
+    Some((hop, values))
+}
+
+pub(crate) fn detect_tempo(frames: &[[f32; 2]], rate: u32) -> f64 {
+    detect_warp(frames, rate, false).0
+}
+
+/// Detect tempo and optionally collect the native Beats-mode onset frame offsets.
+pub(crate) fn detect_warp(frames: &[[f32; 2]], rate: u32, beats_mode: bool) -> (f64, Vec<usize>) {
+    let Some((hop, mut novelty)) = novelty(frames, rate) else {
+        return (0.0, Vec::new());
+    };
     let len = novelty.len();
     let max = novelty.iter().copied().fold(0.0f64, f64::max);
     let mean = novelty.iter().sum::<f64>() / len as f64;
     if max <= 1e-9 || max < 5.0 * (mean + 1e-12) {
-        return 0.0;
+        return (0.0, Vec::new());
     }
+    let transients = if beats_mode {
+        let variance = novelty
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / len as f64;
+        let threshold = mean + 0.8 * variance.sqrt();
+        let gap = (0.05 * f64::from(rate) / hop as f64).round().max(1.0) as usize;
+        let mut after = 0;
+        novelty
+            .windows(3)
+            .enumerate()
+            .filter_map(|(prior, values)| {
+                let index = prior + 1;
+                if index < after
+                    || threshold <= 1e-9
+                    || values[1] <= threshold
+                    || values[1] < values[0]
+                    || values[1] <= values[2]
+                {
+                    return None;
+                }
+                after = index + gap + 1;
+                Some(index * hop)
+            })
+            .take(256)
+            .collect()
+    } else {
+        Vec::new()
+    };
     for sample in &mut novelty {
         *sample -= mean;
     }
@@ -69,7 +111,7 @@ pub(super) fn detect_tempo(frames: &[[f32; 2]], rate: u32) -> f64 {
             best = (score, bpm);
         }
     }
-    best.1
+    (best.1, transients)
 }
 
 pub(super) fn analyze(

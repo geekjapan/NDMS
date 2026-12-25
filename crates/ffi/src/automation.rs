@@ -3,7 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod cv;
+mod diagnostics;
 mod modulation;
+mod nested;
+pub(crate) mod write;
 
 use std::{
     cell::RefCell,
@@ -84,12 +87,17 @@ fn signed(value: &Value, default: i32) -> i32 {
         .unwrap_or(default)
 }
 
+fn builtin_param_is_configuration(kind: u32, index: usize, parameter: &ParameterInfo) -> bool {
+    parameter.flags & ParameterInfo::CONFIG != 0
+        || (ndms_effects::builtin_id(kind) == Some("utility") && index == 15)
+}
+
 fn lane(engine: &Engine, id: i32, lane: i32) -> Option<&Value> {
     let index = usize::try_from(lane).ok()?;
     list(&Owner::resolve(engine, id)?.view(engine.document().manifest())["automation"]).get(index)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Target {
     kind: i32,
     device: i32,
@@ -117,7 +125,7 @@ impl Target {
                 let device_kind = u32::try_from(signed(&insert["builtinKind"], 0)).ok()?;
                 let info = builtin_parameters(device_kind)?.get(parameter_index)?;
                 if !ndms_effects::builtin_is_supported(device_kind)
-                    || info.flags & ParameterInfo::CONFIG != 0
+                    || builtin_param_is_configuration(device_kind, parameter_index, info)
                 {
                     return None;
                 }

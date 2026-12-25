@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
+use ndms_instruments::{MosaicReadback, SAMPLE_PLAYHEADS};
 use ndms_midi::{MidiEvent, MidiEventKind};
 pub use ndms_midi::{MidiEvent as MidiWireEvent, MidiEventKind as LiveMidiKind};
 
-use crate::{Frame, RenderError, Renderer, TrackSource};
+use crate::{Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument};
+
+mod scopes;
+use scopes::{GrainScope, OutputTap};
 
 pub const LIVE_MIDI_CAPACITY: usize = 1024;
+const MIDI_PITCHES: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LiveMidiEvent {
@@ -77,19 +82,97 @@ impl ControllerReceipts {
     }
 }
 
-/// Shared post-effect MIDI pitches published by an instrument track's renderer.
-pub struct SoundingNotes {
-    tracks: Vec<[AtomicU64; 2]>,
+/// Shared instrument telemetry published by the renderer after processing a track.
+pub struct InstrumentReadback {
+    tracks: Vec<TrackReadback>,
 }
 
-impl SoundingNotes {
-    pub fn get(&self, track: usize) -> Option<[u64; 2]> {
+struct TrackReadback {
+    sounding: [AtomicU64; 2],
+    playheads: [AtomicU32; SAMPLE_PLAYHEADS],
+    active_voices: AtomicI32,
+    held_notes: [AtomicU8; MIDI_PITCHES],
+    held_count: AtomicU8,
+    grain_scope: Option<Box<GrainScope>>,
+    output: Option<OutputTap>,
+    mosaic: Option<MosaicReadback>,
+}
+
+impl TrackReadback {
+    fn new(instrument: Option<&TrackInstrument>) -> Self {
+        Self {
+            sounding: Default::default(),
+            playheads: std::array::from_fn(|_| AtomicU32::new((-1.0_f32).to_bits())),
+            active_voices: AtomicI32::new(
+                instrument
+                    .and_then(TrackInstrument::active_voices)
+                    .map_or(-1, |count| count as i32),
+            ),
+            held_notes: std::array::from_fn(|_| AtomicU8::new(0)),
+            held_count: AtomicU8::new(0),
+            grain_scope: instrument
+                .filter(|instrument| instrument.has_grain_scope())
+                .map(|_| Box::default()),
+            output: instrument.map(|_| OutputTap::default()),
+            mosaic: instrument
+                .and_then(TrackInstrument::mosaic_readback)
+                .cloned(),
+        }
+    }
+}
+
+impl InstrumentReadback {
+    pub fn mosaic(&self, track: usize) -> Option<&MosaicReadback> {
+        self.tracks.get(track)?.mosaic.as_ref()
+    }
+
+    pub fn grain_scope(&self, track: usize, output: &mut [f32]) -> usize {
+        self.tracks
+            .get(track)
+            .and_then(|track| track.grain_scope.as_ref())
+            .map_or(0, |scope| scope.read(output))
+    }
+
+    pub fn output(&self, track: usize, output: &mut [f32]) -> usize {
+        self.tracks
+            .get(track)
+            .and_then(|track| track.output.as_ref())
+            .map_or(0, |tap| tap.read(output))
+    }
+
+    pub fn sounding_notes(&self, track: usize) -> Option<[u64; 2]> {
         Some(
             self.tracks
                 .get(track)?
+                .sounding
                 .each_ref()
                 .map(|word| word.load(Relaxed)),
         )
+    }
+
+    pub fn sample_playheads(&self, track: usize) -> Option<[f32; SAMPLE_PLAYHEADS]> {
+        Some(
+            self.tracks
+                .get(track)?
+                .playheads
+                .each_ref()
+                .map(|value| f32::from_bits(value.load(Relaxed))),
+        )
+    }
+
+    pub fn active_voices(&self, track: usize) -> Option<i32> {
+        Some(self.tracks.get(track)?.active_voices.load(Relaxed))
+    }
+
+    pub fn held_notes(&self, track: usize, output: &mut [u8]) -> usize {
+        let Some(readback) = self.tracks.get(track) else {
+            return 0;
+        };
+        let count = usize::from(readback.held_count.load(Relaxed)).min(output.len());
+        for (slot, pitch) in output[..count].iter_mut().zip(&readback.held_notes) {
+            *slot = pitch.load(Relaxed);
+        }
+        count
     }
 }
 
@@ -147,15 +230,15 @@ impl SoundingTrack {
     }
 }
 
-struct SoundingObserver {
+struct InstrumentObserver {
     state: Vec<SoundingTrack>,
-    shared: Arc<SoundingNotes>,
+    shared: Arc<InstrumentReadback>,
 }
 
 pub(crate) struct LiveMidi {
     pending: Vec<LiveMidiEvent>,
     receipts: Arc<ControllerReceipts>,
-    sounding: Option<SoundingObserver>,
+    instruments: Option<InstrumentObserver>,
     block_start: u64,
     pub(crate) preview: bool,
     preview_frame: Option<u64>,
@@ -178,7 +261,7 @@ impl LiveMidi {
         Ok(Self {
             pending,
             receipts: Arc::new(ControllerReceipts { values }),
-            sounding: None,
+            instruments: None,
             block_start: 0,
             preview: false,
             preview_frame: None,
@@ -204,11 +287,24 @@ impl LiveMidi {
         self.pending.clear();
         self.preview_frame = None;
         self.engaged = false;
-        if let Some(sounding) = &mut self.sounding {
-            for (track, bits) in sounding.state.iter_mut().zip(&sounding.shared.tracks) {
+        if let Some(observer) = &mut self.instruments {
+            for (track, readback) in observer.state.iter_mut().zip(&observer.shared.tracks) {
                 *track = SoundingTrack::default();
-                for word in bits {
+                for word in &readback.sounding {
                     word.store(0, Relaxed);
+                }
+                for playhead in &readback.playheads {
+                    playhead.store((-1.0_f32).to_bits(), Relaxed);
+                }
+                if readback.active_voices.load(Relaxed) >= 0 {
+                    readback.active_voices.store(0, Relaxed);
+                }
+                readback.held_count.store(0, Relaxed);
+                if let Some(scope) = &readback.grain_scope {
+                    scope.reset();
+                }
+                if let Some(output) = &readback.output {
+                    output.reset();
                 }
             }
         }
@@ -240,9 +336,38 @@ impl LiveMidi {
         true
     }
 
-    pub(crate) fn observe(&mut self, track: usize, events: &[MidiEvent]) {
-        if let Some(sounding) = &mut self.sounding {
-            sounding.state[track].observe(events, &sounding.shared.tracks[track]);
+    pub(crate) fn observe(
+        &mut self,
+        track: usize,
+        events: &[MidiEvent],
+        instrument: &TrackInstrument,
+        frames: &[Frame],
+    ) {
+        if let Some(observer) = &mut self.instruments {
+            let readback = &observer.shared.tracks[track];
+            observer.state[track].observe(events, &readback.sounding);
+            if let Some(positions) = instrument.sample_playheads() {
+                for (published, position) in readback.playheads.iter().zip(positions) {
+                    published.store(position.to_bits(), Relaxed);
+                }
+            }
+            if let Some(count) = instrument.active_voices() {
+                readback.active_voices.store(count as i32, Relaxed);
+            }
+            if let Some(scope) = &readback.grain_scope {
+                scope.publish(instrument);
+            }
+            if let Some(output) = &readback.output {
+                output.publish(frames);
+            }
+            if !events.is_empty() {
+                let mut pitches = [0; MIDI_PITCHES];
+                let count = instrument.held_notes(&mut pitches);
+                for (published, pitch) in readback.held_notes.iter().zip(pitches[..count].iter()) {
+                    published.store(*pitch, Relaxed);
+                }
+                readback.held_count.store(count as u8, Relaxed);
+            }
         }
         let mut pending = self.pending.iter().filter(|item| item.event.track == track);
         for event in events {
@@ -279,13 +404,13 @@ impl LiveMidi {
 }
 
 impl Renderer {
-    /// Opt into post-effect MIDI readback before moving the renderer into a callback.
-    pub fn observe_sounding_notes(&mut self) -> Result<Option<Arc<SoundingNotes>>, RenderError> {
+    /// Opt into instrument readback before moving the renderer into a callback.
+    pub fn observe_instruments(&mut self) -> Result<Option<Arc<InstrumentReadback>>, RenderError> {
         let Some(midi) = &mut self.midi else {
             return Ok(None);
         };
         let live = &mut midi.live;
-        if let Some(observer) = &live.sounding {
+        if let Some(observer) = &live.instruments {
             return Ok(Some(Arc::clone(&observer.shared)));
         }
         let tracks = live.receipts.values.len();
@@ -298,23 +423,23 @@ impl Renderer {
             .try_reserve_exact(tracks)
             .map_err(RenderError::MidiAllocation)?;
         state.resize_with(tracks, SoundingTrack::default);
-        shared.resize_with(tracks, Default::default);
-        let shared = Arc::new(SoundingNotes { tracks: shared });
-        live.sounding = Some(SoundingObserver {
+        shared.extend(self.tracks.iter().map(|track| {
+            let instrument = match track {
+                TrackSource::Instrument(source) => Some(&source.instrument),
+                _ => None,
+            };
+            TrackReadback::new(instrument)
+        }));
+        let shared = Arc::new(InstrumentReadback { tracks: shared });
+        live.instruments = Some(InstrumentObserver {
             state,
             shared: Arc::clone(&shared),
         });
         Ok(Some(shared))
     }
 
-    pub fn sounding_notes(&self, track: usize) -> Option<[u64; 2]> {
-        self.midi
-            .as_ref()?
-            .live
-            .sounding
-            .as_ref()?
-            .shared
-            .get(track)
+    pub fn instrument_readback(&self) -> Option<&InstrumentReadback> {
+        Some(&self.midi.as_ref()?.live.instruments.as_ref()?.shared)
     }
 
     /// Stage one atomic broadcast batch for the first sample of the next nonempty block.

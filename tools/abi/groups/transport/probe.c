@@ -121,6 +121,164 @@ static void clicks(NotaEngine *engine, const char *directory) {
            offsetof(NotaTransportSnapshot, looping));
 }
 
+static void tempo_mapping(NotaEngine *engine, const char *directory) {
+    nota_engine_reset(engine);
+    assert(nota_transport_loop_record_mode(engine) == 0);
+    CHECK(nota_transport_set_loop_record_mode(engine, 1));
+    assert(nota_transport_loop_record_mode(engine) == 1);
+    assert(nota_transport_set_loop_record_mode(engine, 2) == NOTA_ERR_INVALID_ARG);
+    assert(nota_transport_loop_record_mode(engine) == 1);
+    CHECK(nota_transport_set_loop_record_mode(engine, 0));
+    CHECK(nota_transport_set_metronome(engine, 0));
+    CHECK(nota_transport_set_time_signature(engine, 4, 4));
+    CHECK(nota_transport_set_bpm(engine, 120.0));
+    float silence[2];
+    CHECK(nota_engine_render_offline_at(engine, silence, 1, 48000.0));
+    assert(nota_tempo_mapping_begin(engine, 0.0) == 0);
+    assert(nota_tempo_mapping_begin(engine, NAN) == 0);
+    uint64_t mapping = nota_tempo_mapping_begin(engine, 1.0);
+    assert(mapping != 0 && nota_tempo_mapping_begin(engine, 2.0) == 0);
+    assert(nota_tempo_mapping_convert(engine, mapping, 1.0, 0) == 0.5);
+    assert(nota_tempo_mapping_points(engine, mapping, NULL, 0) == 1);
+    NotaTempoMappingPreview preview = {0};
+    CHECK(nota_tempo_mapping_preview(engine, mapping, 0.75, &preview));
+    assert(preview.seconds == 0.75 && preview.bpm_before == 80.0 && preview.bpm_after == 144.0);
+    assert(preview.minimum_seconds < preview.seconds && preview.maximum_seconds > preview.seconds);
+    assert(fabs(nota_tempo_mapping_convert(engine, mapping, 4.0, 0) - 2.0) < 1e-8);
+    assert(fabs(nota_tempo_mapping_convert(engine, mapping, 0.75, 1) - 1.0) < 1e-8);
+    assert(nota_tempo_beat_to_seconds(engine, 1.0) == 0.5);
+    NotaAutomationPoint points[5];
+    assert(nota_tempo_mapping_points(engine, mapping, NULL, 0) == 5);
+    assert(nota_tempo_mapping_points(engine, mapping, points, 2) == 2);
+    assert(nota_tempo_mapping_points(engine, mapping, points, 5) == 5);
+    assert(points[1].beat == 1.0 && points[1].value == 80.0f);
+    assert(points[2].beat == 1.0 && points[2].value == 144.0f);
+    assert(nota_tempo_mapping_points(engine, mapping, points, -1) == 0);
+    assert(nota_tempo_mapping_preview(engine, mapping, NAN, &preview) == NOTA_ERR_INVALID_ARG);
+    assert(preview.seconds == 0.75);
+    CHECK(nota_tempo_mapping_finish(engine, mapping, 0));
+    CHECK(nota_tempo_mapping_finish(engine, mapping, 0));
+    assert(isnan(nota_tempo_mapping_convert(engine, mapping, 1.0, 0)));
+    assert(!nota_engine_tempo_automated(engine) && !nota_engine_can_undo(engine));
+
+    mapping = nota_tempo_mapping_begin(engine, 1.0);
+    assert(mapping != 0);
+    CHECK(nota_transport_set_bpm(engine, 100.0));
+    assert(isnan(nota_tempo_mapping_convert(engine, mapping, 1.0, 0)));
+    assert(nota_tempo_mapping_finish(engine, mapping, 1) == NOTA_ERR_INVALID_ARG);
+    CHECK(nota_transport_set_bpm(engine, 120.0));
+
+    char path[4096];
+    int length = snprintf(path, sizeof(path), "%s/timing.wav", directory);
+    assert(length > 0 && (size_t)length < sizeof(path));
+    static const unsigned char wav[44 + 2048] = {
+        'R','I','F','F',36,8,0,0,'W','A','V','E',
+        'f','m','t',' ',16,0,0,0,1,0,1,0,0x80,0xbb,0,0,0,0x77,1,0,2,0,16,0,
+        'd','a','t','a',0,8,0,0, [44 + 512 * 2 + 1] = 0x40,
+    };
+    FILE *file = fopen(path, "wb");
+    assert(file != NULL && fwrite(wav, 1, sizeof(wav), file) == sizeof(wav));
+    assert(fclose(file) == 0);
+    int32_t track = nota_engine_add_audio_track(engine);
+    assert(track > 0 && nota_track_add_audio_clip(engine, track, path, 0.5) == 0);
+    CHECK(nota_transport_seek(engine, 0.0));
+    CHECK(nota_transport_play(engine));
+    static float original[2 * 13030], edited[2 * 13030];
+    CHECK(nota_engine_render_offline_at(engine, original, 13030, 48000));
+    assert(original[(12000 + 512) * 2] > 0.1f);
+    CHECK(nota_transport_stop(engine));
+
+    mapping = nota_tempo_mapping_begin(engine, 1.0);
+    assert(mapping != 0);
+    CHECK(nota_tempo_mapping_preview(engine, mapping, 0.75, &preview));
+    CHECK(nota_tempo_mapping_finish(engine, mapping, 1));
+    CHECK(nota_tempo_mapping_finish(engine, mapping, 1));
+    assert(nota_engine_tempo_automated(engine));
+    assert(fabs(nota_tempo_beat_to_seconds(engine, 1.0) - 0.75) < 1e-8);
+    NotaRetainedAudioTiming retained;
+    assert(nota_clip_get_retained_audio_timing(engine, track, 0, &retained, NULL, 0) == 0);
+    assert(retained.original_start_beat == 0.5 && retained.start_seconds == 0.25);
+    assert(fabs(retained.end_seconds - (0.25 + 1024.0 / 48000.0)) < 1e-8);
+    CHECK(nota_transport_seek(engine, 0.0));
+    CHECK(nota_transport_play(engine));
+    CHECK(nota_engine_render_offline_at(engine, edited, 13030, 48000));
+    assert(memcmp(edited, original, sizeof(original)) == 0);
+    CHECK(nota_transport_stop(engine));
+    CHECK(nota_engine_undo(engine));
+    assert(!nota_engine_tempo_automated(engine));
+    assert(nota_clip_get_retained_audio_timing(engine, track, 0, &retained, NULL, 0) == -1);
+    CHECK(nota_engine_redo(engine));
+    assert(nota_engine_tempo_automated(engine));
+    assert(nota_clip_get_retained_audio_timing(engine, track, 0, &retained, NULL, 0) == 0);
+
+    nota_engine_reset(engine);
+    const double fractional_bpm = 121.123456789;
+    CHECK(nota_transport_set_bpm(engine, fractional_bpm));
+    CHECK(nota_engine_render_offline_at(engine, silence, 1, 48000.0));
+    track = nota_engine_add_audio_track(engine);
+    assert(track > 0 && nota_track_add_audio_clip(engine, track, path, 0.5) == 0);
+    mapping = nota_tempo_mapping_begin(engine, 1.0);
+    assert(mapping != 0);
+    CHECK(nota_tempo_mapping_preview(engine, mapping, 0.75, &preview));
+    CHECK(nota_tempo_mapping_finish(engine, mapping, 1));
+    assert(nota_clip_get_retained_audio_timing(engine, track, 0, &retained, NULL, 0) == 0);
+    assert(retained.flat_bpm == fractional_bpm);
+    assert(fabs(retained.start_seconds - 30.0 / fractional_bpm) < 1e-14);
+
+    CALL(nota_transport_set_loop_record_mode);
+    CALL(nota_transport_loop_record_mode);
+    CALL(nota_tempo_mapping_begin);
+    CALL(nota_tempo_mapping_preview);
+    CALL(nota_tempo_mapping_finish);
+    CALL(nota_tempo_mapping_convert);
+    CALL(nota_tempo_mapping_points);
+    CALL(nota_engine_tempo_automated);
+    CALL(nota_tempo_beat_to_seconds);
+    CALL(nota_transport_set_bpm);
+    CALL(nota_engine_add_audio_track);
+    CALL(nota_track_add_audio_clip);
+    CALL(nota_clip_get_retained_audio_timing);
+    printf("layout NotaTempoMappingPreview %zu %zu seconds=%zu minimum_seconds=%zu maximum_seconds=%zu "
+           "bpm_before=%zu bpm_after=%zu\n", sizeof(NotaTempoMappingPreview), _Alignof(NotaTempoMappingPreview),
+           offsetof(NotaTempoMappingPreview, seconds), offsetof(NotaTempoMappingPreview, minimum_seconds),
+           offsetof(NotaTempoMappingPreview, maximum_seconds), offsetof(NotaTempoMappingPreview, bpm_before),
+           offsetof(NotaTempoMappingPreview, bpm_after));
+}
+
+static void loop_midi_take(NotaEngine *engine, int replace, int second_note) {
+    nota_engine_reset(engine);
+    CHECK(nota_transport_set_bpm(engine, 120.0));
+    CHECK(nota_transport_set_loop(engine, 1, 0.0, 1.0));
+    CHECK(nota_transport_set_loop_record_mode(engine, 0));
+    int32_t track = nota_engine_add_instrument_track(engine);
+    assert(track > 0);
+    CHECK(nota_track_set_armed(engine, track, 1));
+    CHECK(nota_transport_seek(engine, 0.0));
+    static float output[48000];
+    CHECK(nota_engine_render_offline_at(engine, output, 1, 48000));
+    CHECK(nota_transport_play(engine));
+    CHECK(nota_engine_render_offline_at(engine, output, 1, 48000));
+    CHECK(nota_engine_set_recording(engine, 1));
+    assert(nota_engine_is_recording(engine));
+    CHECK(nota_engine_note_on(engine, 60, 0.75f));
+    CHECK(nota_engine_render_offline_at(engine, output, 1024, 48000));
+    CHECK(nota_engine_note_off(engine, 60));
+    CHECK(nota_transport_set_loop_record_mode(engine, replace));
+    CHECK(nota_engine_render_offline_at(engine, output, 24000, 48000));
+    if (second_note) {
+        CHECK(nota_engine_note_on(engine, 62, 0.75f));
+        CHECK(nota_engine_render_offline_at(engine, output, 1024, 48000));
+        CHECK(nota_engine_note_off(engine, 62));
+    }
+    CHECK(nota_engine_render_offline_at(engine, output, 1, 48000));
+    CHECK(nota_engine_set_recording(engine, 0));
+    NotaNoteData notes[2];
+    const int count = nota_clip_get_notes(engine, track, 0, notes, 2);
+    assert(count == (!replace && second_note ? 2 : 1));
+    if (!replace || !second_note) assert(notes[0].pitch == 60);
+    if (second_note) assert(notes[count - 1].pitch == 62);
+}
+
 int main(int argc, const char *argv[]) {
     assert(argc == 2);
     NotaEngine* engine = nota_engine_create();
@@ -257,6 +415,10 @@ int main(int argc, const char *argv[]) {
            offsetof(NotaSection, length_beats), offsetof(NotaSection, name_utf8));
 
     clicks(engine, argv[1]);
+    tempo_mapping(engine, argv[1]);
+    loop_midi_take(engine, 0, 1);
+    loop_midi_take(engine, 1, 1);
+    loop_midi_take(engine, 1, 0);
     nota_engine_destroy(engine);
     assert(nota_transport_meter_marker_count(engine) == 0);
     assert(nota_transport_set_loop(engine, 1, 0.0, 1.0) == NOTA_ERR_INVALID_ARG);

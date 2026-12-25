@@ -1454,3 +1454,900 @@ fn explicitly_published_custom_source_is_bound_to_device_identity_and_revision()
         -32602
     );
 }
+
+#[test]
+fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
+    use ndms_mcp::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Synthetic input".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    let meter = MeterLevels {
+        peak_l: 0.25,
+        peak_r: 0.5,
+        rms_l: 0.125,
+        rms_r: 0.25,
+    };
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let tools = client.request("tools/list", json!({}));
+        for name in [
+            "get_track_meter",
+            "get_master_meter",
+            "list_audio_inputs",
+            "get_track_input",
+            "get_engine_info",
+            "get_cpu_load",
+            "set_track_monitor",
+        ] {
+            assert!(
+                !tools["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == name)
+            );
+        }
+    });
+    server
+        .set_meter_view(Some(MeterView {
+            stamp,
+            master: meter,
+            tracks: [(track, meter)].into(),
+        }))
+        .unwrap();
+    server
+        .set_audio_input_view(Some(AudioInputView {
+            stamp,
+            channels: vec!["Left".into(), "Right".into()],
+        }))
+        .unwrap();
+    server
+        .set_engine_diagnostics(Some(EngineDiagnosticsView {
+            stamp,
+            sample_rate: 48_000,
+            xruns: 2,
+            cpu_load: Some(CpuLoad {
+                dsp_load: 0.125,
+                process_cpu: None,
+                logical_cpus: 8,
+            }),
+        }))
+        .unwrap();
+    server.enable_monitor_control(true);
+    owner(&mut server, &mut session, |client| {
+        let master = result(&client.tool("get_master_meter", json!({}), None));
+        assert_eq!(
+            master,
+            json!({"peakL":0.25,"peakR":0.5,"rmsL":0.125,"rmsR":0.25})
+        );
+        assert_eq!(
+            result(&client.tool("get_track_meter", json!({"trackId":track}), None)),
+            master
+        );
+        let input = result(&client.tool("get_track_input", json!({"trackId":track}), None));
+        assert_eq!(input, json!({"first":1,"width":1,"available":true}));
+        let inputs = result(&client.tool("list_audio_inputs", json!({}), None));
+        assert_eq!(inputs[1], json!({"index":2,"name":"Right"}));
+        assert_eq!(
+            result(&client.tool("get_engine_info", json!({}), None)),
+            json!({"sampleRate":48000,"xruns":2,"sceneCount":8})
+        );
+        assert_eq!(
+            result(&client.tool("get_cpu_load", json!({}), None)),
+            json!({"dspLoad":0.125,"processCpu":null,"logicalCpus":8})
+        );
+        assert_eq!(
+            result(&client.tool(
+                "set_track_monitor",
+                json!({"trackId":track,"on":true}),
+                None
+            )),
+            Value::Null
+        );
+        assert_eq!(
+            result(&client.tool("get_track_monitor", json!({"trackId":track}), None)),
+            true
+        );
+        assert_eq!(
+            client.tool("get_master_meter", json!({}), None)["result"]["isError"],
+            true
+        );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(
+            result(&client.tool("get_track_monitor", json!({"trackId":track}), None)),
+            false
+        );
+    });
+    server.enable_monitor_control(false);
+    server.set_audio_input_view(None).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let tools = client.request("tools/list", json!({}));
+        assert!(
+            !tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| matches!(
+                    tool["name"].as_str(),
+                    Some("set_track_monitor" | "get_track_input")
+                ))
+        );
+    });
+}
+
+#[test]
+fn grouping_and_scene_authoring_keep_track_and_slot_identity() {
+    use ndms_mcp::SessionRuntimeView;
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    let (instrument, audio) = owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let audio = call("add_audio_track", json!({}));
+        let instrument = call("add_instrument_track", json!({"kind":6}));
+        let group = call("group_tracks", json!({"trackIds":[instrument,audio]}));
+        let project = call("get_overview", json!({}));
+        assert_eq!(project["tracks"][0]["id"], group);
+        assert_eq!(project["tracks"][1]["groupId"], group);
+        assert_eq!(project["tracks"][2]["groupId"], group);
+        assert_eq!(project["tracks"][2]["instrumentKind"], 6);
+        assert_eq!(
+            client.tool(
+                "group_tracks",
+                json!({"trackIds":[instrument,999999]}),
+                None
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(call("get_overview", json!({}))["tracks"][0]["id"], audio);
+        assert_eq!(call("insert_scene", json!({"at":0})), 0);
+        assert_eq!(
+            call(
+                "set_scene",
+                json!({"scene":0,"name":"Synthetic scene","color":3,"tempo":123,"signature":"3/4","followNextAfterBeats":8})
+            ),
+            Value::Null
+        );
+        assert_eq!(
+            call(
+                "add_session_midi_clip",
+                json!({"trackId":instrument,"scene":0,"lengthBeats":4})
+            ),
+            Value::Null
+        );
+        assert_eq!(
+            call(
+                "set_session_notes",
+                json!({"trackId":instrument,"scene":0,"notes":[{"pitch":60,"start":0,"length":1,"velocity":0.5}]})
+            ),
+            Value::Null
+        );
+        assert_eq!(
+            call(
+                "set_session_clip",
+                json!({"trackId":instrument,"scene":0,"name":"Synthetic clip","launchMode":"gate","loop":false,"followA":"jump","chanceA":75,"jumpScene":2})
+            ),
+            Value::Null
+        );
+        assert_eq!(
+            call(
+                "set_session_slot_stop_button",
+                json!({"trackId":audio,"scene":0,"on":false})
+            ),
+            Value::Null
+        );
+        assert_eq!(call("duplicate_scene", json!({"scene":0})), 1);
+        assert_eq!(call("move_scene", json!({"from":1,"to":3})), true);
+        assert_eq!(
+            call("get_session_notes", json!({"trackId":instrument,"scene":3}))[0]["pitch"],
+            60
+        );
+        assert_eq!(call("delete_scene", json!({"scene":3})), true);
+        assert!(
+            call("get_session_notes", json!({"trackId":instrument,"scene":3}))
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(call("set_launch_quant", json!({"beats":2})), Value::Null);
+        assert_eq!(call("set_session_follow", json!({"on":false})), Value::Null);
+        assert_eq!(
+            call("set_session_record_length", json!({"beats":16})),
+            Value::Null
+        );
+        (instrument, audio)
+    });
+    server
+        .set_session_runtime(Some(SessionRuntimeView {
+            stamp: session.stamp(),
+            position_beats: 0.,
+            active_slots: vec![],
+        }))
+        .unwrap();
+    owner(&mut server, &mut session, |client| {
+        let state = result(&client.tool("get_session", json!({}), None));
+        assert_eq!(state["sceneCount"], 10);
+        assert_eq!(state["launchQuantBeats"].as_f64(), Some(2.));
+        assert_eq!(state["followActions"], false);
+        assert_eq!(state["recordLengthBeats"].as_f64(), Some(16.));
+        assert_eq!(state["scenes"][0]["signature"], "3/4");
+        assert_eq!(state["scenes"][3]["name"], "Synthetic scene");
+        assert_eq!(state["filledSlots"][1]["trackId"], instrument);
+        assert_eq!(state["filledSlots"][1]["launchMode"], "gate");
+        assert_eq!(state["filledSlots"][1]["name"], "Synthetic clip");
+        assert!(
+            state["noStopButton"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row == &json!({"scene":3,"trackId":audio}))
+        );
+    });
+}
+
+#[test]
+fn section_edits_follow_the_saved_arrangement_and_undo() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        call(
+            "set_sections",
+            json!({"sections":[
+                {"startBeat":0,"lengthBeats":4,"name":"Intro"},
+                {"startBeat":4,"lengthBeats":4,"name":"Verse"},
+            ]}),
+        );
+        let track = call("add_instrument_track", json!({"kind":6}));
+        call(
+            "add_midi_clip",
+            json!({"trackId":track,"startBeat":0,"lengthBeats":4}),
+        );
+        let moved = call("move_section", json!({"index":0,"toBoundary":2}));
+        assert_eq!(moved[0]["name"], "Verse");
+        assert_eq!(moved[1]["name"], "Intro");
+        assert_eq!(
+            call("get_overview", json!({}))["tracks"][0]["clips"][0]["startBeat"].as_f64(),
+            Some(4.)
+        );
+        let doubled = call("duplicate_section_with_content", json!({"index":1}));
+        assert_eq!(doubled[2]["name"], "Intro");
+        let reduced = call("delete_section_with_content", json!({"index":1}));
+        assert_eq!(reduced.as_array().unwrap().len(), 2);
+        assert_eq!(
+            call("get_overview", json!({}))["tracks"][0]["clips"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(
+            call("get_overview", json!({}))["tracks"][0]["clips"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    });
+}
+
+#[test]
+fn rack_authoring_commits_macros_and_mixer_fields_atomically() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains = vec![Chain {
+        effects: vec![Child {
+            kind: 4,
+            params: vec![0.],
+            ..Child::default()
+        }],
+        ..Chain::default()
+    }];
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] =
+        json!([{"type":0,"name":"Synthetic rack","devices":[{"builtinKind":5,"state":state}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let id = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, extra: Value| {
+            let mut args = json!({"trackId":id,"deviceIndex":0});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            result(&client.tool(name, args, None))
+        };
+        assert_eq!(call("add_effect_rack_chain", json!({})), 1);
+        assert_eq!(call("set_effect_rack_mode", json!({"mode":2})), Value::Null);
+        assert_eq!(
+            call("set_effect_rack_chain_select", json!({"value":0.25})),
+            Value::Null
+        );
+        assert_eq!(
+            call(
+                "set_effect_rack_chain_mix",
+                json!({"chain":1,"field":"pan","value":-0.5})
+            ),
+            Value::Null
+        );
+        let after = call("get_effect_rack", json!({}));
+        assert_eq!(after["mode"], 2);
+        assert_eq!(after["chainSelect"], 0.25);
+        assert_eq!(after["chains"][1]["pan"], -0.5);
+        assert_eq!(
+            call(
+                "add_effect_rack_mapping",
+                json!({"macro":0,"chain":0,"targetDevice":-3,"paramIndex":0})
+            ),
+            0
+        );
+        assert_eq!(
+            call("set_effect_rack_macro", json!({"macro":0,"value":0.5})),
+            Value::Null
+        );
+        assert_eq!(call("get_effect_rack_macros", json!({}))[0]["value"], 0.5);
+        let stale = recent(&client.tool(
+            "get_effect_rack",
+            json!({"trackId":id,"deviceIndex":0}),
+            None,
+        ))
+        .clone();
+        assert_eq!(call("set_macro_curve", json!({"macro":0,"curve":"exp"})), 1);
+        assert_eq!(
+            call("list_effect_rack_mappings", json!({}))[0]["curve"],
+            "exp"
+        );
+        let request = client.tool(
+            "remove_effect_rack_chain",
+            json!({"trackId":id,"deviceIndex":0,"chain":1}),
+            Some(&stale),
+        );
+        assert_eq!(request["result"]["isError"], true);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(
+            call("list_effect_rack_mappings", json!({}))[0]["curve"],
+            "lin"
+        );
+        assert_eq!(call("remove_effect_rack_chain", json!({"chain":1})), true);
+        assert_eq!(
+            call("get_effect_rack", json!({}))["chains"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    });
+}
+
+#[test]
+fn midi_and_instrument_rack_edits_use_their_own_canonical_addresses() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    let mut midi = RackState::empty(RackKind::Midi);
+    midi.chains = vec![Chain {
+        midi: vec![Child {
+            kind: 0,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    }];
+    let (document, midi_state) = ProjectDocument::new()
+        .with_plugin_state(&midi.encode().unwrap())
+        .unwrap();
+    let instrument = RackState::empty(RackKind::Instrument);
+    let (document, instrument_state) = document
+        .with_plugin_state(&instrument.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"name":"Synthetic instrument rack",
+        "instrument":{"kind":3,"state":instrument_state},"midiEffects":[{"kind":6,"state":midi_state}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, extra: Value| {
+            let mut args = json!({"trackId":track});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            result(&client.tool(name, args, None))
+        };
+        assert_eq!(
+            call(
+                "add_midi_rack_chain",
+                json!({"midiIndex":0,"name":"Secondary"})
+            ),
+            1
+        );
+        call("set_midi_rack_mode", json!({"midiIndex":0,"mode":"select"}));
+        call("set_midi_rack_selector", json!({"midiIndex":0,"value":64}));
+        call(
+            "set_midi_rack_output",
+            json!({"midiIndex":0,"merge":false,"thru":true}),
+        );
+        call(
+            "set_midi_rack_chain_zone",
+            json!({"midiIndex":0,"chain":1,"keyLo":"C3","keyHi":"F#4","selHi":98}),
+        );
+        call(
+            "set_midi_rack_chain_mix",
+            json!({"midiIndex":0,"chain":1,"transpose":-12,"velScale":1.25}),
+        );
+        let view = call("get_midi_rack", json!({"midiIndex":0}));
+        assert_eq!(view["mode"], "select");
+        assert_eq!(view["selector"], 64);
+        assert_eq!(view["merge"], false);
+        assert_eq!(view["thru"], true);
+        let chain = &view["chains"][1];
+        assert_eq!(chain["name"], "Secondary");
+        assert_eq!(chain["keyLo"], 48);
+        assert_eq!(chain["keyHi"], 66);
+        assert_eq!(chain["transpose"], -12);
+        assert_eq!(chain["velScale"], 1.25);
+        assert_eq!(
+            call(
+                "add_midi_rack_mapping",
+                json!({
+                    "midiIndex":0,"macro":2,"chain":0,"device":0,"param":0
+                })
+            ),
+            0
+        );
+        let mapping = call("list_midi_rack_mappings", json!({"midiIndex":0}));
+        assert_eq!(mapping[0]["device"], 0);
+        call(
+            "set_midi_rack_mapping",
+            json!({"midiIndex":0,"index":0,"curve":"log"}),
+        );
+        assert_eq!(
+            call("list_midi_rack_mappings", json!({"midiIndex":0}))[0]["curve"],
+            "log"
+        );
+        assert_eq!(
+            call("remove_midi_rack_mapping", json!({"midiIndex":0,"index":0})),
+            true
+        );
+
+        assert_eq!(call("add_rack_chain", json!({"instrumentKind":6})), 0);
+        call("set_chain_name", json!({"chain":0,"name":"Built-in Volt"}));
+        call(
+            "set_chain_mix",
+            json!({"chain":0,"field":"gain","value":0.5}),
+        );
+        call("set_macro_name", json!({"macro":1,"name":"Chain pan"}));
+        assert_eq!(
+            call(
+                "add_macro_mapping",
+                json!({
+                    "macro":1,"chain":0,"deviceIndex":-2,"paramIndex":1,"rangeMin":-1,"rangeMax":1,
+                })
+            ),
+            0
+        );
+        let instrument_view = call("get_rack", json!({}));
+        assert_eq!(instrument_view["chains"][0]["instrumentKind"], 6);
+        assert_eq!(instrument_view["chains"][0]["name"], "Built-in Volt");
+        assert_eq!(instrument_view["chains"][0]["gain"], 0.5);
+        assert_eq!(
+            call("add_rack_chain_midi_fx", json!({"chain":0,"kind":0})),
+            0
+        );
+        call(
+            "set_rack_chain_midi_fx_bypass",
+            json!({"chain":0,"index":0,"bypassed":true}),
+        );
+        assert_eq!(
+            call("list_rack_chain_midi_fx", json!({"chain":0}))[0]["bypassed"],
+            true
+        );
+        assert_eq!(
+            call("remove_rack_chain_midi_fx", json!({"chain":0,"index":0})),
+            true
+        );
+        assert_eq!(
+            call("list_rack_chain_midi_fx", json!({"chain":0})),
+            json!([])
+        );
+        assert_eq!(call("add_midi_fx", json!({"kind":6})), 1);
+        let (rack_addr, chain_addr) = (json!({"midiIndex":1}), json!({"midiIndex":1,"chain":0}));
+        let created = call("get_midi_rack", rack_addr.clone());
+        assert_eq!(created["chains"].as_array().unwrap().len(), 1);
+        let mut child = chain_addr.as_object().unwrap().clone();
+        child.insert("kind".into(), json!(1));
+        assert_eq!(call("add_midi_rack_chain_device", json!(child)), 0);
+        call(
+            "set_midi_rack_chain_bypass",
+            json!({"midiIndex":1,"chain":0,"device":0,"bypassed":true}),
+        );
+        assert_eq!(
+            call("get_midi_rack", rack_addr.clone())["chains"][0]["devices"][0]["bypassed"],
+            true
+        );
+        assert_eq!(
+            call(
+                "remove_midi_rack_chain_device",
+                json!({"midiIndex":1,"chain":0,"device":0})
+            ),
+            true
+        );
+        assert_eq!(call("remove_midi_rack_chain", chain_addr), false);
+        assert_eq!(
+            call("get_midi_rack", rack_addr)["chains"][0]["devices"],
+            json!([])
+        );
+        let macros = call("get_macros", json!({}));
+        assert_eq!(macros[1]["name"], "Chain pan");
+        assert_eq!(macros[1]["targets"], 1);
+        call("set_rack_mono", json!({"on":true}));
+        call("set_rack_glide", json!({"value":0.25}));
+        let instrument_view = call("get_rack", json!({}));
+        assert_eq!(instrument_view["mono"], true);
+        assert_eq!(instrument_view["glide"], 0.25);
+
+        let drum = result(&client.tool("add_instrument_track", json!({"kind":4}), None));
+        let drum_call = |name, extra: Value| {
+            let mut args = json!({"trackId":drum});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            result(&client.tool(name, args, None))
+        };
+        assert_eq!(drum_call("add_rack_chain", json!({"instrumentKind":1})), 0);
+        drum_call("set_chain_trigger_note", json!({"chain":0,"note":36}));
+        drum_call("set_pad_choke", json!({"chain":0,"group":2}));
+        drum_call("set_pad_tune", json!({"chain":0,"semitones":-5}));
+        drum_call("set_pad_decay", json!({"chain":0,"value":0.5}));
+        drum_call("set_kit_swing", json!({"value":0.25}));
+        drum_call("set_kit_humanize", json!({"value":0.125}));
+        assert_eq!(
+            drum_call("get_rack", json!({}))["chains"][0]["triggerNote"],
+            36
+        );
+    });
+    let drum = session.track_id(1).unwrap();
+    let rack = session
+        .device_id(drum, ndms_session::DeviceKind::Instrument, 0)
+        .unwrap();
+    let drum = session.rack_state(rack).unwrap();
+    assert_eq!(drum.chains[0].choke_group, 2);
+    assert_eq!(drum.chains[0].tune, -5);
+    assert_eq!(drum.chains[0].decay, 0.5);
+    assert_eq!(drum.swing, 0.25);
+    assert_eq!(drum.humanize, 0.125);
+}
+
+#[test]
+fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() {
+    use ndms_mcp::{
+        DownloadCatalog, DownloadEntry, DownloadOperation, DownloadResult, DownloadSource,
+        DownloadStatus, ExportKind, HostAction, HostOutcome, HostRequestError, SessionAction,
+        SessionActionKind,
+    };
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Synthetic MIDI".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let list = client.request("tools/list", json!({}));
+        for name in [
+            "launch_scene",
+            "launch_slot",
+            "list_downloads",
+            "install_downloads",
+            "export_master",
+        ] {
+            assert!(
+                !list["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == name)
+            );
+        }
+    });
+    server.set_session_actions(&[SessionActionKind::LaunchSlot, SessionActionKind::CancelSlot]);
+    server.set_export_requests_enabled(true);
+    server.set_download_catalog(Some(
+        DownloadCatalog::new(
+            vec![DownloadEntry {
+                source: DownloadSource::Skills,
+                id: "synthetic".into(),
+                name: "Synthetic skill".into(),
+                version: "1.0.0".into(),
+                installed_version: None,
+                available: true,
+            }],
+            false,
+        )
+        .unwrap(),
+    ));
+    server.set_download_requests_enabled(true);
+    let client = Client(server.local_addr());
+    let mut actions = Vec::new();
+    thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            let launch = json!({"trackId":track,"scene":0});
+            assert!(result(&client.tool("launch_slot", launch.clone(), None)).is_null());
+            assert_eq!(
+                result(&client.tool("cancel_slot_launch", launch, None)),
+                true
+            );
+            let invalid = client.tool("launch_slot", json!({"trackId":track,"scene":99}), None);
+            assert_eq!(invalid["result"]["isError"], true);
+            let invalid = client.tool(
+                "launch_slot",
+                json!({"trackId":track,"scene":0,"velocity":0.5}),
+                None,
+            );
+            assert_eq!(invalid["result"]["isError"], true);
+            let paths = [
+                "../escape.wav",
+                "https://unsafe.invalid",
+                "/tmp/out.wav",
+                "C:\\bad.wav",
+            ];
+            for path in paths {
+                let invalid =
+                    client.tool("export_master", json!({"path":path,"totalBeats":4}), None);
+                assert_eq!(invalid["result"]["isError"], true);
+            }
+            assert_eq!(
+                result(&client.tool(
+                    "export_master",
+                    json!({"path":"Mix.wav","totalBeats":4}),
+                    None
+                )),
+                "synthetic-mix"
+            );
+            let denied = client.tool(
+                "export_stems",
+                json!({"folder":"Stems","totalBeats":4}),
+                None,
+            );
+            assert_eq!(denied["result"]["isError"], true);
+            assert!(
+                denied["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("declined")
+            );
+            let downloads =
+                result(&client.tool("list_downloads", json!({"source":"skills"}), None));
+            assert_eq!(downloads["items"][0]["id"], "synthetic");
+            let invalid = client.tool(
+                "list_downloads",
+                json!({"source":"skills","refresh":true}),
+                None,
+            );
+            assert_eq!(invalid["result"]["isError"], true);
+            for id in ["other", "https://unsafe.invalid"] {
+                let invalid = client.tool(
+                    "install_downloads",
+                    json!({"source":"skills","ids":[id]}),
+                    None,
+                );
+                assert_eq!(invalid["result"]["isError"], true);
+            }
+            let invalid = client.tool(
+                "remove_downloads",
+                json!({"source":"skills","ids":["synthetic"]}),
+                None,
+            );
+            assert_eq!(invalid["result"]["isError"], true);
+            let installed = result(&client.tool(
+                "install_downloads",
+                json!({"source":"skills","ids":["synthetic"]}),
+                None,
+            ));
+            assert_eq!(installed, json!([{"id":"synthetic","status":"skipped"}]));
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !request.is_finished() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    assert!(!request.is_cancelled());
+                    actions.push(request.action().clone());
+                    let response = match request.action() {
+                        HostAction::Session(SessionAction::LaunchSlot { .. }) => {
+                            Ok(HostOutcome::SessionDone)
+                        }
+                        HostAction::Session(SessionAction::CancelSlot { .. }) => {
+                            Ok(HostOutcome::SessionCancelled(true))
+                        }
+                        HostAction::Export(export) if export.kind == ExportKind::Master => {
+                            assert_eq!(export.suggested_name, "Mix.wav");
+                            Ok(HostOutcome::ExportedMaster {
+                                receipt: "synthetic-mix".into(),
+                            })
+                        }
+                        HostAction::Export(_) => Err(HostRequestError::Denied),
+                        HostAction::Downloads(downloads) => {
+                            assert_eq!(
+                                downloads.operation,
+                                DownloadOperation::Install { update: false }
+                            );
+                            Ok(HostOutcome::Downloads(vec![DownloadResult {
+                                id: "synthetic".into(),
+                                status: DownloadStatus::Skipped,
+                            }]))
+                        }
+                        _ => panic!("Unexpected host action {:?}", request.action()),
+                    };
+                    request.finish(response, session.stamp());
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        request.join().unwrap();
+    });
+    assert_eq!(actions.len(), 5);
+}
+
+#[test]
+fn deferred_host_request_is_invalid_after_revocation_disconnect_or_project_replacement() {
+    use ndms_mcp::{HostOutcome, HostRequest};
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    for stage in 0..3 {
+        server.set_export_requests_enabled(true);
+        server.poll(&mut session);
+        let offer = json!({"jsonrpc":"2.0","id":17,"method":"tools/call",
+            "params":{"name":"export_master","arguments":{"path":"Mix.wav","totalBeats":1}}});
+        let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let body = offer.to_string();
+        write!(stream,"POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            server.local_addr(),body.len(),body).unwrap();
+        let mut pending: Option<HostRequest> = None;
+        let deadline = Instant::now() + TIMEOUT;
+        while pending.is_none() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |_, request| pending = Some(request),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let pending = pending.unwrap();
+        assert!(!pending.is_cancelled());
+        if stage == 1 {
+            drop(stream);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !pending.is_cancelled() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(pending.is_cancelled());
+            continue;
+        }
+        if stage == 0 {
+            server.set_export_requests_enabled(false);
+        } else {
+            session.replace(ProjectDocument::new());
+            server.poll(&mut session);
+        }
+        assert!(pending.is_cancelled());
+        pending.finish(
+            Ok(HostOutcome::ExportedMaster {
+                receipt: "must-not-appear".into(),
+            }),
+            session.stamp(),
+        );
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.contains("no longer active"));
+        assert!(!response.contains("must-not-appear"));
+    }
+}
+
+#[test]
+fn stop_operations_and_launch_velocity_have_explicit_session_permissions() {
+    use ndms_mcp::{HostAction, HostOutcome, SessionAction, SessionActionKind};
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Velocity target".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    server.set_session_actions(&[SessionActionKind::LaunchSlotVelocity]);
+    owner(&mut server, &mut session, |client| {
+        let listing = client.request("tools/list", json!({}));
+        assert!(
+            !listing["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| {
+                    matches!(
+                        tool["name"].as_str(),
+                        Some("launch_slot" | "stop_scene" | "stop_all_session")
+                    )
+                })
+        );
+    });
+    server.set_session_actions(&[
+        SessionActionKind::LaunchSlot,
+        SessionActionKind::LaunchSlotVelocity,
+        SessionActionKind::StopScene,
+        SessionActionKind::StopAll,
+    ]);
+    let client = Client(server.local_addr());
+    let mut actions = Vec::new();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let call = |name, args| result(&client.tool(name, args, None));
+            call(
+                "launch_slot",
+                json!({"trackId":track,"scene":0,"velocity":0.375}),
+            );
+            call("stop_scene", json!({"scene":0}));
+            call("stop_all_session", json!({}));
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !worker.is_finished() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    actions.push(request.action().clone());
+                    request.finish(Ok(HostOutcome::SessionDone), session.stamp());
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.join().unwrap();
+    });
+    assert_eq!(
+        actions,
+        vec![
+            HostAction::Session(SessionAction::LaunchSlot {
+                track,
+                scene: 0,
+                velocity: 0.375
+            }),
+            HostAction::Session(SessionAction::StopScene { scene: 0 }),
+            HostAction::Session(SessionAction::StopAll),
+        ]
+    );
+}

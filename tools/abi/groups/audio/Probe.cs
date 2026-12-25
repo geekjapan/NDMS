@@ -4,6 +4,31 @@ using Nota.Engine;
 
 using var engine = new Engine();
 var audio = engine.Audio;
+Require(!AudioIo.IsAsioAvailable);
+Require(audio.Backend == AudioBackend.Wasapi && audio.ActiveBackend == AudioBackend.Wasapi);
+audio.SetBackend(AudioBackend.Asio);
+Require(audio.Backend == AudioBackend.Wasapi && audio.ActiveBackend == AudioBackend.Wasapi);
+Calls("nota_audio_asio_available", "nota_audio_set_system", "nota_audio_system", "nota_audio_active_system");
+audio.SetAsioDriver("fake:unavailable");
+Require(audio.AsioDriver == "");
+audio.SetAsioDriver(null);
+Require(audio.AsioDriver == "");
+Calls("nota_audio_set_asio_driver", "nota_audio_asio_driver");
+foreach (bool input in new[] { false, true })
+{
+    Require(audio.GetAsioChannels(input).Count == 0);
+    audio.SetAsioPair(input, 4);
+    Require(audio.GetAsioPair(input) == 0);
+}
+Calls("nota_audio_asio_channel_count", "nota_audio_set_asio_pair", "nota_audio_asio_pair");
+Require(!audio.TryOpenAsioControlPanel() && !audio.IsAsioControlPanelOpen);
+Calls("nota_audio_asio_open_control_panel", "nota_audio_asio_panel_open");
+Require(audio.InputLatencyFrames == 0);
+engine.Diagnostics.SetTestInputDevice(4);
+Require(audio.InputLatencyFrames == 0);
+engine.Diagnostics.SetTestInputDevice(0);
+Calls("nota_audio_input_latency_frames");
+
 audio.SetOutputDevice("確認出力");
 audio.SetInputDevice("確認入力");
 audio.SetBufferFrames(128);

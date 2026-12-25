@@ -6,6 +6,99 @@ use crate::{Block, Note, Output, Settings, u01};
 
 const MAX_HELD: usize = 128;
 const MAX_PENDING: usize = 512;
+pub(crate) const SCOPE_CAPACITY: usize = 13 + 64 * 8;
+
+struct History {
+    values: [f32; SCOPE_CAPACITY],
+    notes: u32,
+    changed: u32,
+    skipped: u32,
+    count: u32,
+    changes: u32,
+    drops: u32,
+    dirty: bool,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        let mut values = [0.0; SCOPE_CAPACITY];
+        values[4] = -1.0;
+        values[5] = -1.0;
+        Self {
+            values,
+            notes: 0,
+            changed: 0,
+            skipped: 0,
+            count: 0,
+            changes: 0,
+            drops: 0,
+            dirty: true,
+        }
+    }
+}
+
+impl History {
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        note: Note,
+        pitch: u8,
+        velocity: f32,
+        delay: u64,
+        flags: (bool, bool, bool),
+        timing: (Block, f64, f64),
+    ) {
+        self.dirty = true;
+        let (hit, skip, new_bar) = flags;
+        let (block, beat, bar) = timing;
+        if new_bar {
+            self.count = 0;
+            self.changes = 0;
+            self.drops = 0;
+        }
+        let changed = !skip
+            && (note.pitch != pitch || (velocity - note.velocity).abs() > 0.5 / 127.0 || delay > 0);
+        if self.count < 64 {
+            let offset = 13 + self.count as usize * 8;
+            self.values[offset..offset + 8].copy_from_slice(&[
+                (beat - bar * 4.0) as f32,
+                note.duration,
+                f32::from(note.pitch),
+                if skip { -1.0 } else { f32::from(pitch) },
+                note.velocity,
+                velocity,
+                (delay as f64 / block.spb) as f32,
+                f32::from(hit),
+            ]);
+        }
+        self.count = self.count.saturating_add(1);
+        self.changes = self.changes.saturating_add(u32::from(changed));
+        self.drops = self.drops.saturating_add(u32::from(skip));
+        self.notes = self.notes.wrapping_add(1);
+        self.changed = self.changed.wrapping_add(u32::from(changed));
+        self.skipped = self.skipped.wrapping_add(u32::from(skip));
+        self.values[..9].copy_from_slice(&[
+            bar as f32,
+            self.notes as f32,
+            self.changed as f32,
+            self.skipped as f32,
+            f32::from(note.pitch),
+            if skip { -1.0 } else { f32::from(pitch) },
+            note.velocity,
+            if skip { 0.0 } else { velocity },
+            if skip {
+                0.0
+            } else {
+                (delay as f64 * 1000.0 / block.sample_rate) as f32
+            },
+        ]);
+        self.values[10..13].copy_from_slice(&[
+            self.count as f32,
+            self.changes as f32,
+            self.drops as f32,
+        ]);
+    }
+}
 
 struct Held {
     original: Note,
@@ -25,6 +118,7 @@ pub(crate) struct Random {
     pass: u32,
     walk: [f32; 4],
     bar_draws: [f32; 4],
+    observation: Option<Box<History>>,
 }
 
 impl Default for Random {
@@ -37,11 +131,31 @@ impl Default for Random {
             pass: 0,
             walk: [0.0; 4],
             bar_draws: [0.0; 4],
+            observation: None,
         }
     }
 }
 
 impl Random {
+    pub(crate) fn enable_observation(&mut self) {
+        self.observation.get_or_insert_with(Box::default);
+    }
+
+    pub(crate) fn observe(&mut self, observer: &crate::MidiEffectObserver) {
+        let queued = self.queue.len() as f32;
+        if let Some(history) = &mut self.observation
+            && (history.dirty || history.values[9] != queued)
+        {
+            history.dirty = false;
+            history.values[9] = queued;
+            observer.publish(
+                history.values[4] as i32,
+                history.values[5] as i32,
+                &history.values[..13 + history.count.min(64) as usize * 8],
+            );
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         self.queue.clear();
         self.held.clear();
@@ -102,6 +216,10 @@ impl Random {
                 bar_key.wrapping_mul(104729).wrapping_add(3),
             ) ^ pass.wrapping_mul(0x85ebca6b);
             let current = (bar_key, bar as u32, pass, seed, distribution);
+            let new_bar = self
+                .previous
+                .is_none_or(|p| (p.0, p.1, p.2) != (current.0, current.1, current.2))
+                || note_beat < self.previous_beat;
             if self.previous != Some(current) || note_beat < self.previous_beat {
                 self.previous = Some(current);
                 self.walk = [0.0; 4];
@@ -131,13 +249,6 @@ impl Random {
                 *out.overflowed = true;
                 continue;
             }
-            if skip {
-                self.held.push(Held {
-                    original: note,
-                    changed: None,
-                });
-                continue;
-            }
             let (mut pitch, mut velocity, mut delay) = (i32::from(note.pitch), note.velocity, 0);
             if hit {
                 pitch += (draws[0] * range).round() as i32
@@ -154,6 +265,23 @@ impl Random {
                     .round() as u64;
             }
             let pitch = pitch.clamp(0, 127) as u8;
+            if let Some(observation) = &mut self.observation {
+                observation.record(
+                    note,
+                    pitch,
+                    velocity,
+                    delay,
+                    (hit, skip, new_bar),
+                    (block, note_beat, bar),
+                );
+            }
+            if skip {
+                self.held.push(Held {
+                    original: note,
+                    changed: None,
+                });
+                continue;
+            }
             let queued = self.delay(
                 Note {
                     pitch,

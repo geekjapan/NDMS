@@ -18,6 +18,17 @@ void Check(bool condition, string message)
 }
 void Call(string name) => Console.WriteLine($"call {name}");
 
+using (var input = new Engine())
+{
+    input.Midi.NoteOn(67, 0.8f);
+    input.Midi.NoteOn(59, 0.5f);
+    var held = new int[2];
+    Check(input.Midi.ReadLiveHeldNotes(held) == 2 && held is [59, 67], "Pressed pitches");
+    input.Midi.NoteOff(59);
+    Check(input.Midi.ReadLiveHeldNotes(held) == 1 && held[0] == 67, "Released pitch");
+}
+Call("nota_engine_live_held_notes");
+
 var mono = AudioMedia.DecodeMono(path, 0, out double sampleRate);
 Check(mono is [0.375f, 0f] && sampleRate == 48000, "Stereo average and rate");
 Call("nota_file_decode_mono");
@@ -100,3 +111,152 @@ var synth = engine.Tracks.AddInstrument(InstrumentKind.Synth);
 Check(!synth.SetInstrumentStateUndoable(Array.Empty<byte>()) && synth.SetInstrumentStateUndoable(new byte[] { 0, 0, 0, 63 }),
     "Undoable instrument state");
 Call("nota_track_instrument_set_state_undoable");
+
+var instrumentRack = engine.Tracks.AddInstrument(InstrumentKind.InstrumentRack);
+var parts = instrumentRack.Devices.PartCount;
+var partRack = instrumentRack.Devices.EffectRackAt(-1);
+Check(partRack.AddChain((int)InstrumentKind.Synth) == parts, "Instrument Rack part");
+partRack.SetChainName(parts, "高音");
+Check(instrumentRack.Devices.PartCount == parts + 1 &&
+      instrumentRack.Devices.GetPartName(parts) == "高音" &&
+      rhythm.Devices.PartCount == 8 && rhythm.Devices.GetPartName(0) == "1 Kick", "Part metadata");
+Call("nota_track_part_count");
+Call("nota_track_part_name");
+
+var external = engine.Tracks.AddInstrument(InstrumentKind.ExternalMidi);
+Check(external.Id > 0 && external.GetExternalMidi()?.Channel == 1 && external.ExternalMidiStatus == 0, "Unbound destination");
+Check(external.SetExternalMidi("synthetic:missing", 0, "舞台", "stage"), "Set external destination");
+Check(external.GetExternalMidi() is { OutputUid: "synthetic:missing", Channel: 0, OutputName: "舞台", RoleId: "stage" }
+    && external.ExternalMidiStatus == 2, "Disconnected destination");
+Check(!external.SetExternalMidi("synthetic:invalid", 17) && external.GetExternalMidi()?.Channel == 0, "Invalid channel");
+Check(engine.History.Undo() && external.ExternalMidiStatus == 0, "Undo external destination");
+Call("nota_engine_add_external_midi_track");
+Call("nota_external_midi_set");
+Call("nota_external_midi_status");
+Call("nota_external_midi_channel");
+Call("nota_external_midi_text");
+
+using (var playback = new Engine())
+{
+    playback.SetOfflineRender(true, 48000);
+    var destination = playback.Tracks.AddInstrument(InstrumentKind.ExternalMidi);
+    Check(destination.SetExternalMidi("synthetic:missing", 0), "Disconnected offline destination");
+    var scale = destination.Devices.AddMidiEffect(2);
+    destination.Devices.SetMidiEffectParameter(scale, 2, 12);
+    playback.Midi.NoteOn(destination, 60, 0.8f);
+    Check(destination.ReadSoundingNotes(out _, out _) == 0, "No delivered MIDI before render");
+    var frames = new float[256];
+    playback.RenderOffline(frames, 48000);
+    Check(Array.TrueForAll(frames, sample => sample == 0) &&
+        destination.ReadSoundingNotes(out ulong low, out ulong high) == 1 &&
+        low == 0 && high == 1UL << 8, "Post-effect pitch and silent disconnected output");
+    playback.Midi.NoteOff(destination, 60);
+    playback.RenderOffline(frames, 48000);
+    Check(destination.ReadSoundingNotes(out _, out _) == 0, "Delivered note release");
+    Call("nota_track_sounding_notes");
+
+    var audio = playback.Tracks.AddAudio();
+    var ceiling = audio.Devices.AddAudioEffect(14);
+    Check(ceiling != null && audio.Devices.LatencySamples == 144, "Default insert latency");
+    ceiling!.SetParameter(5, 5);
+    Check(audio.Devices.LatencySamples == 240 && playback.MasterTrack.Devices.LatencySamples == 0, "Own strip latency");
+    Call("nota_track_latency_samples");
+}
+
+using (var playback = new Engine())
+{
+    var samplePath = Path.Combine(args[0], "long-impulse-managed.wav");
+    byte[] header = {
+        (byte)'R', (byte)'I', (byte)'F', (byte)'F', 36, 32, 0, 0, (byte)'W', (byte)'A', (byte)'V', (byte)'E',
+        (byte)'f', (byte)'m', (byte)'t', (byte)' ', 16, 0, 0, 0, 1, 0, 1, 0, 128, 187, 0, 0, 0, 119, 1, 0, 2, 0, 16, 0,
+        (byte)'d', (byte)'a', (byte)'t', (byte)'a', 0, 32, 0, 0,
+    };
+    var impulse = new byte[44 + 8192];
+    header.CopyTo(impulse, 0);
+    for (int i = 45; i < impulse.Length; i += 2)
+        impulse[i] = 64;
+    File.WriteAllBytes(samplePath, impulse);
+    playback.SetOfflineRender(true, 48000);
+    var sampleTrack = playback.Tracks.AddInstrument(InstrumentKind.Sampler);
+    var grainTrack = playback.Tracks.AddInstrument(InstrumentKind.GrainSynth);
+    Check(sampleTrack.SetSamplerSample(samplePath) && grainTrack.SetGrainSample(samplePath), "Sample playhead fixture");
+    var positions = new float[2];
+    Check(sampleTrack.SamplerPlayPosition == -1 && grainTrack.ReadGrainPlayPositions(positions) == 0, "Idle playheads");
+    MidiNote first = new(60, 0, 1, 0.8f);
+    sampleTrack.Clips.SetNotes(sampleTrack.Clips.AddMidi(0, 2), new[] { first });
+    grainTrack.Clips.SetNotes(grainTrack.Clips.AddMidi(0, 2), new[] { first, new MidiNote(67, 0, 1, 0.8f) });
+    var tap = new float[256];
+    Check(sampleTrack.ReadInstrumentOutput(tap) == tap.Length &&
+        Array.TrueForAll(tap, value => value == 0), "Prime the instrument output tap");
+    playback.Transport.Play();
+    var output = new float[512];
+    playback.RenderOffline(output, 48000);
+    float cursor = sampleTrack.SamplerPlayPosition;
+    Check(cursor > 0 && cursor < 1 && grainTrack.ReadGrainPlayPositions(positions) == 2 &&
+        Array.TrueForAll(positions, position => position is >= 0 and <= 1), "Moving sample playheads");
+    playback.RenderOffline(output, 48000);
+    Check(sampleTrack.SamplerPlayPosition > cursor, "Sampler cursor advanced");
+    Check(sampleTrack.ReadInstrumentOutput(tap) == tap.Length &&
+        Array.Exists(tap, value => value > 0.001f), "Sampler output tap reads the rendered waveform");
+    var scope = new float[17];
+    var count = grainTrack.ReadInstrumentScope(scope);
+    Check(scope[0] == 2 && count >= 5 && count == 2 + (int)scope[1] * 3, "Grain cloud scope");
+    for (int i = 2; i < count; ++i)
+    {
+        float tolerance = (i - 2) % 3 == 2 ? 0.001f : 0;
+        Check(scope[i] >= -tolerance && scope[i] <= 1 + tolerance, "Grain cloud scope values");
+    }
+    Call("nota_track_sampler_play_position");
+    Call("nota_track_grain_play_positions");
+    Call("nota_track_instrument_scope");
+    Call("nota_track_instrument_output");
+
+    using var mosaicEngine = new Engine();
+    var loaded = mosaicEngine.Tracks.AddInstrument(InstrumentKind.Mosaic);
+    Check(loaded.TryGetMosaicStatus(out var status) && status.State == 0 &&
+        loaded.GetMosaicZoneSampleId(0) == 0, "Empty Mosaic");
+    Check(loaded.SetMosaicProgram($"mosaic 1\nfile {samplePath}\nzone f=0 root=60\nzone f=0 root=67\n"), "Load Mosaic program");
+    for (int attempt = 0; attempt < 500; ++attempt)
+    {
+        Check(loaded.TryGetMosaicStatus(out status), "Read Mosaic loading status");
+        if (status.State == 2) break;
+        System.Threading.Thread.Sleep(1);
+    }
+    Check(status is { State: 2, FilesDone: 1, FilesTotal: 1, Missing: 0, Zones: 2,
+        DiskDone: 8236, DiskTotal: 8236, RamBytes: 16384 } && status.Serial != 0, "Ready Mosaic accounting");
+    int serial = status.Serial;
+    Check(loaded.TryGetMosaicStatus(out status) && status.Serial == serial, "Cached Mosaic program");
+    long id = loaded.GetMosaicZoneSampleId(0);
+    Check(id > 0 && loaded.GetMosaicZoneSampleId(1) == id && loaded.GetMosaicZoneSampleId(2) == 0,
+        "Stable ID for both zones using the decoded sample");
+    Check(mosaicEngine.Audio.TryGetSampleInfo(id, out var info) &&
+        info is { Channels: 1, Frames: 4096, SampleRate: 48000 } &&
+        mosaicEngine.Audio.ReadSample(id) is [0.5f, 0.5f, ..], "Mosaic zone PCM");
+    Check(mosaicEngine.History.Undo() && loaded.TryGetMosaicStatus(out status) && status.State == 0,
+        "Mosaic undo restores the empty program");
+    Call("nota_track_mosaic_status");
+    Call("nota_track_mosaic_zone_sample_id");
+}
+
+using (var playback = new Engine())
+{
+    playback.SetOfflineRender(true, 48000);
+    var pentad = playback.Tracks.AddInstrument(InstrumentKind.Pentad);
+    Check(pentad.ActiveVoiceCount == 0, "Idle Pentad voice count");
+    playback.Midi.NoteOn(pentad, 67, 0.7f);
+    playback.Midi.NoteOn(pentad, 59, 0.7f);
+    playback.Midi.NoteOn(pentad, 67, 0.8f);
+    var output = new float[512];
+    playback.RenderOffline(output, 48000);
+    var pitches = new int[2];
+    Check(pentad.ActiveVoiceCount > 0 && pentad.ReadHeldNotes(pitches) == 2 &&
+        pitches is [67, 59], "Pentad voices and ordered held chord");
+    playback.Midi.NoteOff(pentad, 67);
+    playback.RenderOffline(output, 48000);
+    Check(pentad.ReadHeldNotes(pitches) == 2 && pitches is [67, 59], "Repeated pitch remains held");
+    playback.Midi.NoteOff(pentad, 67);
+    playback.RenderOffline(output, 48000);
+    Check(pentad.ReadHeldNotes(pitches) == 1 && pitches[0] == 59, "Pentad release");
+    Call("nota_track_active_voices");
+    Call("nota_track_held_notes");
+}

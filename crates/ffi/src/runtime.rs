@@ -5,11 +5,15 @@
 mod preview;
 
 use std::{
+    collections::BTreeMap,
     ffi::{CStr, c_char},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use ndms_engine::{LiveMidiEvent, Renderer};
+use ndms_engine::{
+    LiveMidiEvent, ModulatorObservers, NodeId, Renderer, ScopeObserver, StreamingObserver,
+    StreamingPolicy, StreamingStats, ValueObserver,
+};
 use ndms_io::{Output, OutputConfig, OutputProblem, OutputSettings};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
@@ -21,14 +25,47 @@ use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 pub(crate) struct Runtime {
     preview: preview::Preview,
     output: Option<Output>,
+    readback: GraphReadback,
     revision: u64,
     retired_xruns: u64,
+}
+
+#[derive(Default)]
+struct GraphReadback {
+    streaming: Option<StreamingObserver>,
+    racks: Vec<ndms_engine::RackObserver>,
+    midi_effects: Vec<ndms_engine::MidiEffectReadback>,
+    modulators: Vec<ModulatorObservers>,
+    strip_latencies: Vec<usize>,
+    master_latency: Option<usize>,
+    rhythm: Vec<ndms_engine::RhythmObserver>,
+    instruments: Option<std::sync::Arc<ndms_engine::InstrumentReadback>>,
+}
+
+impl GraphReadback {
+    fn prepare(renderer: &mut Renderer) -> Result<Self, NotaResult> {
+        Ok(Self {
+            racks: renderer.observe_racks(),
+            midi_effects: renderer.observe_midi_effects(),
+            streaming: Some(renderer.streaming_observer()),
+            modulators: renderer.modulator_observers(),
+            strip_latencies: (0..)
+                .map_while(|track| renderer.strip_latency(NodeId::Track(track)))
+                .collect(),
+            master_latency: renderer.strip_latency(NodeId::Master),
+            rhythm: renderer.enable_rhythm_observers(),
+            instruments: renderer
+                .observe_instruments()
+                .map_err(|_| NotaResult::Unknown)?,
+        })
+    }
 }
 
 impl Runtime {
     pub(crate) fn start(
         &mut self,
         document: &ProjectDocument,
+        overrides: &BTreeMap<PathBuf, StreamingPolicy>,
         settings: &OutputSettings,
         beat: f64,
         playing: bool,
@@ -41,8 +78,19 @@ impl Runtime {
         let rate = negotiation.config().sample_rate;
         let tempo =
             TempoMap::from_manifest(document.manifest()).map_err(|_| NotaResult::InvalidArg)?;
-        let mut renderer = Renderer::prepare(document, rate).map_err(|_| NotaResult::InvalidArg)?;
-        renderer.seek(tempo.beat_to_frame(beat, rate));
+        let mut renderer = Renderer::prepare_with_streaming_overrides(
+            document,
+            rate,
+            StreamingPolicy::Memory,
+            overrides,
+        )
+        .map_err(|_| NotaResult::InvalidArg)?;
+        let frame = tempo.beat_to_frame(beat, rate);
+        renderer.seek(frame);
+        renderer
+            .preload_streaming_at(frame)
+            .map_err(|_| NotaResult::Unknown)?;
+        let readback = GraphReadback::prepare(&mut renderer)?;
         let stamp = self.next_stamp()?;
         self.stop();
         let mut mixer = self.preview.attach(rate);
@@ -63,6 +111,7 @@ impl Runtime {
         }
         self.revision = stamp.revision;
         self.output = Some(output);
+        self.readback = readback;
         Ok(())
     }
 
@@ -75,6 +124,7 @@ impl Runtime {
 
     pub(crate) fn stop(&mut self) -> Option<(u64, u32)> {
         let position = self.position();
+        self.readback = GraphReadback::default();
         if let Some(output) = self.output.take() {
             self.retired_xruns = self.retired_xruns.saturating_add(output.xrun_count());
             drop(output);
@@ -85,6 +135,104 @@ impl Runtime {
 
     pub(crate) fn running(&self) -> bool {
         self.output.as_ref().is_some_and(Output::is_available)
+    }
+
+    fn graph_is_current(&self) -> bool {
+        self.output
+            .as_ref()
+            .filter(|output| output.is_available())
+            .is_some_and(|output| {
+                let snapshot = output.snapshot();
+                !snapshot.closed && !snapshot.faulted && snapshot.stamp.revision == self.revision
+            })
+    }
+
+    pub(crate) fn strip_latency(&self, node: NodeId) -> Option<usize> {
+        if !self.graph_is_current() {
+            return None;
+        }
+        match node {
+            NodeId::Master => self.readback.master_latency,
+            NodeId::Track(track) => self.readback.strip_latencies.get(track).copied(),
+        }
+    }
+
+    pub(crate) fn streaming_stats(&self) -> Option<StreamingStats> {
+        self.graph_is_current().then_some(())?;
+        self.readback
+            .streaming
+            .as_ref()
+            .map(StreamingObserver::stats)
+    }
+
+    pub(crate) fn instrument_readback(&self) -> Option<&ndms_engine::InstrumentReadback> {
+        if !self.graph_is_current() {
+            return None;
+        }
+        self.readback.instruments.as_deref()
+    }
+
+    pub(crate) fn midi_effect_observer(
+        &self,
+        track: usize,
+        slot: usize,
+    ) -> Option<&ndms_engine::MidiEffectObserver> {
+        if !self.graph_is_current() {
+            return None;
+        }
+        self.readback
+            .midi_effects
+            .iter()
+            .find(|effect| (effect.track, effect.slot) == (track, slot))
+            .map(|effect| &effect.observer)
+    }
+
+    pub(crate) fn rhythm_compressor(
+        &self,
+        track: usize,
+        voice: usize,
+        slot: usize,
+    ) -> Option<&ndms_effects::CompressorObserver> {
+        if !self.graph_is_current() {
+            return None;
+        }
+        self.readback
+            .rhythm
+            .iter()
+            .find(|observer| {
+                (observer.track, observer.voice, observer.slot) == (track, voice, slot)
+            })
+            .map(|observer| &observer.compressor)
+    }
+
+    pub(crate) fn rack_readback(
+        &self,
+        node: NodeId,
+        address: ndms_engine::RackAddress,
+    ) -> Option<&ndms_racks::RackReadback> {
+        if !self.graph_is_current() {
+            return None;
+        }
+        self.readback
+            .racks
+            .iter()
+            .find(|entry| entry.node == node && entry.address == address)
+            .map(|entry| &entry.readback)
+    }
+
+    pub(crate) fn modulator_observer(
+        &self,
+        node: NodeId,
+        id: i32,
+    ) -> Option<(&ValueObserver, Option<&ScopeObserver>)> {
+        if !self.graph_is_current() {
+            return None;
+        }
+        self.readback
+            .modulators
+            .iter()
+            .find(|observer| observer.node == node && observer.id == id)
+            .map(|observer| (&observer.value, observer.scope.as_ref()))
     }
 
     /// Preserve the distinction between offline mode and an output that became unavailable.
@@ -168,27 +316,41 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn publish(&mut self, document: &ProjectDocument) -> Result<(), NotaResult> {
+    pub(crate) fn publish(
+        &mut self,
+        document: &ProjectDocument,
+        overrides: &BTreeMap<PathBuf, StreamingPolicy>,
+    ) -> Result<(), NotaResult> {
         let stamp = self.next_stamp()?;
         let Some(output) = &mut self.output else {
             return Ok(());
         };
         output.control().reclaim();
         self.preview.reclaim();
-        let renderer = Renderer::prepare(document, output.sample_rate())
-            .map_err(|_| NotaResult::InvalidArg)?;
+        let mut renderer = Renderer::prepare_with_streaming_overrides(
+            document,
+            output.sample_rate(),
+            StreamingPolicy::Memory,
+            overrides,
+        )
+        .map_err(|_| NotaResult::InvalidArg)?;
+        renderer
+            .preload_streaming_at(output.snapshot().position)
+            .map_err(|_| NotaResult::Unknown)?;
+        let readback = GraphReadback::prepare(&mut renderer)?;
         output
             .control()
             .publish(stamp, renderer)
             .map_err(|_| NotaResult::Unknown)?;
         self.revision = stamp.revision;
+        self.readback = readback;
         Ok(())
     }
 
     pub(crate) fn reset(&mut self, document: &ProjectDocument) {
         self.preview.stop();
         self.preview.set_tone(false);
-        if self.publish(document).is_err() {
+        if self.publish(document, &BTreeMap::new()).is_err() {
             self.stop();
         }
         if let Some(output) = &mut self.output {
@@ -265,12 +427,13 @@ fn submit_live_midi(
 impl Engine {
     pub(crate) fn start_runtime(&mut self, restart: bool) -> Result<(), NotaResult> {
         let settings = self.audio.output_settings()?;
-        let document = self.document().clone();
+        let document = self.playback_document()?;
+        let overrides = self.streaming_overrides(&document, None)?;
         let beat = self.position();
         let playing = self.playing();
         if let Err(error) = self
             .runtime
-            .start(&document, &settings, beat, playing, restart)
+            .start(&document, &overrides, &settings, beat, playing, restart)
         {
             self.audio.set_output_state(
                 self.runtime.output_config(),

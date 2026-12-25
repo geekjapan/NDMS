@@ -99,6 +99,45 @@ struct State {
     glided: Option<[f64; 3]>,
     control_left: usize,
     sleep: Sleep,
+    cutoff: [f32; 2],
+    meter: Option<FilterMeter>,
+}
+
+struct FilterMeter {
+    wave: crate::observation::WaveWriter<3>,
+    peaks: [f32; 2],
+    resonance: f32,
+    lfo: f32,
+    phase: f32,
+    bpm: f32,
+    onset_count: u32,
+    holding: bool,
+    history_count: usize,
+}
+
+impl FilterMeter {
+    fn new() -> Self {
+        Self {
+            wave: crate::observation::WaveWriter::new([2048; 3]),
+            peaks: [0.0; 2],
+            resonance: 0.0,
+            lfo: 0.0,
+            phase: 0.0,
+            bpm: 0.0,
+            onset_count: 0,
+            holding: false,
+            history_count: 0,
+        }
+    }
+    fn push(&mut self, frame: [f32; 2], envelope: f32, cutoff: f32, interval: usize) {
+        self.wave.push(2, 0.5 * (frame[0] + frame[1]));
+        self.history_count += 1;
+        if self.history_count == interval {
+            self.wave.push(0, envelope);
+            self.wave.push(1, cutoff);
+            self.history_count = 0;
+        }
+    }
 }
 
 struct Control {
@@ -167,13 +206,19 @@ impl State {
         let knobs = self.glided.get_or_insert(p.knobs);
         knobs[0] = settle(knobs[0], p.knobs[0], p.step, 1e-5);
         knobs[1] = settle(knobs[1], p.knobs[1], p.step, 1e-6);
-        if !idle {
-            let res = (knobs[1] + if p.to_res { self.motion[2] } else { 0. }).clamp(0., 1.);
-            let k = 1. / (0.5 + res * 14.5);
-            let nyquist = (sr * 0.45).min(20000.);
-            for (ch, stages) in self.filters.iter_mut().enumerate() {
-                let octaves = knobs[0] + if p.to_freq { self.motion[ch] } else { 0. };
-                let hz = octaves.exp2().clamp(20_f64.min(nyquist), nyquist);
+        let res = (knobs[1] + if p.to_res { self.motion[2] } else { 0. }).clamp(0., 1.);
+        if let Some(meter) = &mut self.meter {
+            meter.resonance = res as f32;
+            meter.lfo = if p.depth > 0.0 { lfo_l as f32 } else { 0.0 };
+            meter.phase = left as f32;
+        }
+        let k = 1. / (0.5 + res * 14.5);
+        let nyquist = (sr * 0.45).min(20000.);
+        for (ch, stages) in self.filters.iter_mut().enumerate() {
+            let octaves = knobs[0] + if p.to_freq { self.motion[ch] } else { 0. };
+            let hz = octaves.exp2().clamp(20_f64.min(nyquist), nyquist);
+            self.cutoff[ch] = ((hz / 30.0).ln() / 600.0_f64.ln()).clamp(0.0, 1.0) as f32;
+            if !idle {
                 let g = (FILTER_PI * hz / sr).tan();
                 let denom = 1. + g * (g + k);
                 let coeff = [1. / denom, g / denom, g * g / denom, k];
@@ -187,6 +232,9 @@ impl State {
     fn detect_onset(&mut self, retrigger: &mut bool, enabled: bool) {
         if !self.onset_active && self.envelope >= 0.063 {
             self.onset_active = true;
+            if let Some(meter) = &mut self.meter {
+                meter.onset_count = meter.onset_count.saturating_add(1);
+            }
             *retrigger |= enabled;
         } else if self.onset_active && self.envelope < 0.0316 {
             self.onset_active = false;
@@ -229,6 +277,11 @@ impl Processor for AutoFilter {
             _,
         ] = self.params;
         let state = &mut self.state;
+        let mut input_peak: f32 = 0.0;
+        let history_interval = (self.sr * 0.001).round().max(1.0) as usize;
+        if let Some(meter) = &mut state.meter {
+            meter.wave.begin();
+        }
         let playing = ctx.beat.is_finite() && ctx.bpm > 0. && ctx.bpm.is_finite();
         let spb = if playing { self.sr * 60. / ctx.bpm } else { 0. };
         let synced = sync >= 0.5 && playing;
@@ -332,6 +385,10 @@ impl Processor for AutoFilter {
                         state.envelope = detector + release * (state.envelope - detector);
                     }
                     state.envelope = state.envelope.min(1.);
+                    if let Some(meter) = &mut state.meter {
+                        meter.push(*frame, state.envelope, state.cutoff[0], history_interval);
+                        input_peak = input_peak.max(peak(*frame));
+                    }
                     *morph_now = settle(*morph_now, f64::from(morph), morph_glide, 1e-6);
                     let morph_now = f64::from(*morph_now as f32);
                     for (sample, stages) in frame.iter_mut().zip(&mut state.filters) {
@@ -355,19 +412,96 @@ impl Processor for AutoFilter {
                     out_peak = out_peak.max(peak(*frame));
                 }
                 state.detect_onset(&mut retrigger, control.retrig);
+            } else if let Some(meter) = &mut state.meter {
+                for _ in 0..count {
+                    meter.push([0.0; 2], state.envelope, state.cutoff[0], history_interval);
+                }
             }
             if !synced {
                 state.advance(phase_inc * count as f64);
             }
             i += count;
         }
+        if let Some(meter) = &mut state.meter {
+            let decay = (-(frames.len() as f64) / (0.3 * self.sr)).exp() as f32;
+            meter.peaks[0] = input_peak.max(meter.peaks[0] * decay);
+            meter.peaks[1] = out_peak.max(meter.peaks[1] * decay);
+            if playing {
+                meter.bpm = ctx.bpm as f32;
+            }
+            meter.holding = hold && (hold_inf || state.hold_left > 0);
+            meter.wave.end();
+        }
         if !idle {
             state.sleep.update(in_silent, out_peak, 0., frames.len(), 0);
         }
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::History {
+            header: 16,
+            lengths: &[2048; 3],
+        })
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.state.meter.get_or_insert_with(FilterMeter::new);
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        Some(self.state.meter.as_ref()?.wave.readback())
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(8)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.state.meter else {
+            return;
+        };
+        let [left, right] = self.state.cutoff;
+        output.copy_from_slice(&[
+            left,
+            right,
+            meter.resonance,
+            self.state.envelope,
+            meter.lfo,
+            meter.phase,
+            meter.peaks[0],
+            meter.peaks[1],
+            0.0,
+            self.sr as f32,
+            meter.bpm,
+            meter.onset_count as f32,
+            f32::from(u8::from(meter.holding)),
+            2048.0,
+            1.0,
+            0.0,
+        ]);
+    }
+
+    fn observed_gain(&self) -> f32 {
+        self.state.cutoff[0]
+    }
+
     fn reset(&mut self) {
-        self.state = State::default();
+        let mut meter = self.state.meter.take();
+        if let Some(meter) = &mut meter {
+            meter.wave.reset();
+            meter.peaks = [0.0; 2];
+            meter.resonance = 0.0;
+            meter.lfo = 0.0;
+            meter.phase = 0.0;
+            meter.bpm = 0.0;
+            meter.onset_count = 0;
+            meter.holding = false;
+            meter.history_count = 0;
+        }
+        self.state = State {
+            meter,
+            ..State::default()
+        };
     }
 
     fn device_action(&mut self, id: u32, _: i32, _: f32) -> bool {

@@ -125,7 +125,7 @@ impl Processor for Compressor {
         let self_silent = silent(frames);
         let key_silent = key.is_none_or(|key| silent(&key.frames[..frames.len()]));
         if let Some(telemetry) = &mut self.telemetry {
-            telemetry.begin();
+            telemetry.begin(frames.len());
         }
         if self_silent && key_silent && self.quiet > 16384 {
             for _ in &mut *frames {
@@ -237,11 +237,12 @@ impl Processor for Compressor {
             if let Some(telemetry) = &mut self.telemetry {
                 let reduction = reduction[0].max(reduction[1]);
                 block_reduction = block_reduction.max(reduction);
-                let (avg, peak) = if linked {
-                    (raw[0], raw[0].abs())
+                let avg = if linked {
+                    raw[0]
                 } else {
-                    ((raw[0] + raw[1]) * 0.5, raw[0].abs().max(raw[1].abs()))
+                    (raw[0] + raw[1]) * 0.5
                 };
+                let peak = filtered[0].abs().max(filtered[1].abs());
                 telemetry.sample(input, *frame, avg, peak, reduction);
             }
         }

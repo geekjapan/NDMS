@@ -57,6 +57,10 @@ impl<const N: usize> Held<N> {
     pub fn last(&self) -> Option<Key> {
         self.count.checked_sub(1).map(|index| self.keys[index])
     }
+
+    pub fn keys(&self) -> &[Key] {
+        &self.keys[..self.count]
+    }
 }
 
 pub fn voice_slot<T>(voices: &[T], envelope: impl Fn(&T) -> Envelope) -> usize {

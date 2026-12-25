@@ -19,12 +19,16 @@ struct Held {
 struct Sound {
     note: Note,
     off: Option<f64>,
+    started: f64,
 }
 
 pub(crate) struct Length {
     held: Vec<Held>,
     sounding: Vec<Sound>,
     rng: u32,
+    last_input: (i32, f32, f32),
+    last_output: (i32, f32),
+    finished: u32,
 }
 
 impl Default for Length {
@@ -33,11 +37,40 @@ impl Default for Length {
             held: Vec::with_capacity(MAX_HELD),
             sounding: Vec::with_capacity(MAX_PENDING),
             rng: 0x9e3779b9,
+            last_input: (-1, 0.0, -1.0),
+            last_output: (-1, 0.0),
+            finished: 0,
         }
     }
 }
 
 impl Length {
+    pub(crate) fn observe(&self, observer: &crate::MidiEffectObserver) {
+        let (input, velocity, held) = self.last_input;
+        let (output, duration) = self.last_output;
+        observer.publish(
+            input,
+            output,
+            &[
+                input as f32,
+                velocity,
+                held,
+                output as f32,
+                duration,
+                self.sounding.len() as f32,
+                self.finished as f32,
+            ],
+        );
+    }
+
+    fn finished(&mut self, sound: Sound, beat: f64) {
+        self.last_output = (
+            i32::from(sound.note.pitch),
+            (beat - sound.started).max(0.0) as f32,
+        );
+        self.finished = self.finished.wrapping_add(1);
+    }
+
     pub(crate) fn reset(&mut self) {
         self.held.clear();
         self.sounding.clear();
@@ -48,6 +81,7 @@ impl Length {
             held.beat += delta;
         }
         for sounding in &mut self.sounding {
+            sounding.started += delta;
             if let Some(beat) = &mut sounding.off {
                 *beat += delta;
             }
@@ -82,6 +116,7 @@ impl Length {
             self.flush(beat, false, block, out);
             let previous = self.held.iter().position(|held| note.key(held.note));
             if note.on {
+                self.last_input = (i32::from(note.pitch), note.velocity, -1.0);
                 let held = Held { note, beat };
                 if let Some(i) = previous {
                     self.held[i] = held;
@@ -101,11 +136,24 @@ impl Length {
                 } else {
                     None
                 };
-                self.start(Sound { note, off }, beat, legato, block, out);
+                self.start(
+                    Sound {
+                        note,
+                        off,
+                        started: beat,
+                    },
+                    beat,
+                    legato,
+                    block,
+                    out,
+                );
             } else {
                 let held = previous.map(|i| self.held.swap_remove(i));
                 let start = held.map_or(beat, |held| held.beat);
                 let held_length = (beat - start).max(0.0);
+                if held.is_some() {
+                    self.last_input.2 = held_length as f32;
+                }
                 if on_release {
                     let saved = held.map_or(
                         Note {
@@ -128,6 +176,7 @@ impl Length {
                         Sound {
                             note: on,
                             off: Some(off),
+                            started: beat,
                         },
                         beat,
                         legato,
@@ -163,6 +212,7 @@ impl Length {
             {
                 let sound = self.sounding.swap_remove(index);
                 out.push(sound.note.off(block.offset(off), 0.0));
+                self.finished(sound, off.max(block.beat));
             } else {
                 index += 1;
             }
@@ -176,6 +226,7 @@ impl Length {
             if old.off.is_some() && (legato || old.note.key(sound.note)) {
                 self.sounding.swap_remove(index);
                 out.push(old.note.off(block.offset(beat), 0.0));
+                self.finished(old, beat);
             } else {
                 index += 1;
             }

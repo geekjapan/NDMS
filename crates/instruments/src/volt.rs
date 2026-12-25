@@ -632,6 +632,15 @@ impl Volt {
 }
 
 impl VoiceEngine for Volt {
+    fn active_voices(&self) -> Option<usize> {
+        Some(
+            self.voices
+                .iter()
+                .filter(|voice| voice.amp.stage != Stage::Off)
+                .count(),
+        )
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };

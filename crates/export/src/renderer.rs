@@ -42,11 +42,7 @@ impl ExportRenderer for Renderer {
     }
 
     fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
-        self.process(output);
-        if self.faulted() {
-            return Err(RenderError::MidiCapacity);
-        }
-        Ok(())
+        self.process_offline(output)
     }
 }
 

@@ -9,7 +9,7 @@ use ndms_project::ProjectDocument;
 use super::{INVALID, copy_output, instrument_at, put_state, state, text};
 use crate::{NotaEngine, NotaResult, access};
 
-fn read(bytes: &[u8]) -> Result<(&[u8], &str), NotaResult> {
+pub(crate) fn read(bytes: &[u8]) -> Result<(&[u8], &str), NotaResult> {
     if bytes.is_empty() {
         return Ok((&[], ""));
     }
@@ -40,14 +40,24 @@ fn read(bytes: &[u8]) -> Result<(&[u8], &str), NotaResult> {
     ))
 }
 
-pub(crate) fn program_text(document: &ProjectDocument, track: usize) -> Result<String, NotaResult> {
+pub(crate) fn resolved_program(
+    document: &ProjectDocument,
+    track: usize,
+) -> Result<Option<String>, NotaResult> {
     let instrument = instrument_at(document, track, 17)?;
     let bytes = state(document, instrument)?;
-    let program = read(&bytes)?.1;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(read(&bytes)?.1.to_owned()))
+}
+
+pub(crate) fn program_text(document: &ProjectDocument, track: usize) -> Result<String, NotaResult> {
+    let instrument = instrument_at(document, track, 17)?;
+    let program = resolved_program(document, track)?.unwrap_or_default();
     Ok(instrument["mosaicProgramText"]
         .as_str()
-        .unwrap_or(program)
-        .to_owned())
+        .map_or(program, str::to_owned))
 }
 
 fn rewrite_assets(
@@ -121,6 +131,35 @@ fn unescape(reference: &str) -> Result<String, NotaResult> {
     String::from_utf8(output).map_err(|_| INVALID)
 }
 
+pub(crate) fn prepare_program(
+    document: &ProjectDocument,
+    old: &[u8],
+    program: &str,
+) -> Result<(ProjectDocument, String, Vec<u8>), NotaResult> {
+    if program.len() > 8 * 1024 * 1024 {
+        return Err(INVALID);
+    }
+    let (params, _) = read(old)?;
+    let parameters = REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == 17)
+        .ok_or(INVALID)?
+        .parameters;
+    if params.len() / 4 > parameters.len() {
+        return Err(INVALID);
+    }
+    let mut bytes = b"MOSC\x01\x00\x00\x00".to_vec();
+    bytes.extend((parameters.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(params);
+    for param in &parameters[params.len() / 4..] {
+        bytes.extend(param.default.to_le_bytes());
+    }
+    let (existing, resolved) = rewrite_assets(document, program)?;
+    bytes.extend((resolved.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(resolved.as_bytes());
+    Ok((existing, resolved, bytes))
+}
+
 /// # Safety
 /// Program points to a readable NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
@@ -144,49 +183,34 @@ pub unsafe extern "C" fn nota_track_mosaic_set_program(
             return 0;
         };
         let rate = engine.sample_rate();
-        i32::from(
-            engine
-                .edit_document(checkpoint != 0, |existing| {
-                    let instrument = instrument_at(existing, index, 17)?;
-                    let old = state(existing, instrument)?;
-                    let (params, _) = read(&old)?;
-                    let parameters = REGISTRATIONS
-                        .iter()
-                        .find(|r| r.kind == 17)
-                        .ok_or(INVALID)?
-                        .parameters;
-                    if params.len() / 4 > parameters.len() {
-                        return Err(INVALID);
-                    }
-                    let mut bytes = b"MOSC\x01\x00\x00\x00".to_vec();
-                    bytes.extend((parameters.len() as u32).to_le_bytes());
-                    bytes.extend_from_slice(params);
-                    for param in &parameters[params.len() / 4..] {
-                        bytes.extend(param.default.to_le_bytes());
-                    }
-                    let (existing, resolved) = rewrite_assets(existing, program)?;
-                    bytes.extend((resolved.len() as u32).to_le_bytes());
-                    bytes.extend_from_slice(resolved.as_bytes());
-                    let instrument = instrument_at(&existing, index, 17)?;
-                    Instrument::prepare_with_state(&existing, instrument, Some(&bytes), rate)
-                        .map_err(|_| INVALID)?;
-                    Ok((
-                        put_state(&existing, index, &bytes, |instrument| {
-                            if resolved == program {
-                                instrument
-                                    .as_object_mut()
-                                    .expect("Mosaic object")
-                                    .remove("mosaicProgramText");
-                            } else {
-                                instrument["mosaicProgramText"] =
-                                    serde_json::Value::String(program.to_owned());
-                            }
-                        })?,
-                        (),
-                    ))
-                })
-                .is_ok(),
-        )
+        let committed = engine
+            .edit_document(checkpoint != 0, |existing| {
+                let instrument = instrument_at(existing, index, 17)?;
+                let old = state(existing, instrument)?;
+                let (existing, resolved, bytes) = prepare_program(existing, &old, program)?;
+                let instrument = instrument_at(&existing, index, 17)?;
+                Instrument::prepare_with_state(&existing, instrument, Some(&bytes), rate)
+                    .map_err(|_| INVALID)?;
+                Ok((
+                    put_state(&existing, index, &bytes, |instrument| {
+                        if resolved == program {
+                            instrument
+                                .as_object_mut()
+                                .expect("Mosaic object")
+                                .remove("mosaicProgramText");
+                        } else {
+                            instrument["mosaicProgramText"] =
+                                serde_json::Value::String(program.to_owned());
+                        }
+                    })?,
+                    (),
+                ))
+            })
+            .is_ok();
+        if committed && let Some(owner) = engine.routing_identities.query(id, -1, -1, 0, -1) {
+            engine.mosaic_status.invalidate(owner);
+        }
+        i32::from(committed)
     })
 }
 

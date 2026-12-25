@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_clip::Clip;
-use ndms_midi::{MidiEvent, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource};
+use ndms_midi::{
+    MidiEvent, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource, SessionMeter,
+};
 use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_transport::TempoMap;
 
@@ -25,6 +27,7 @@ pub(crate) struct ClockPoint {
     pub offset: usize,
     pub beat: f64,
     pub bpm: f64,
+    pub meter: Option<SessionMeter>,
 }
 
 pub(crate) struct PlayedInstrument {
@@ -95,7 +98,7 @@ pub(crate) struct MidiRender {
     ordered: Vec<(usize, MidiEvent)>,
     clocks: Vec<ClockPoint>,
     transitions: Vec<SessionTransition>,
-    audio: Vec<SessionAudioSegment>,
+    audio: Vec<(SessionAudioSegment, f32)>,
     input: Vec<MidiEvent>,
     output: Vec<MidiEvent>,
     intermediate: Vec<MidiEvent>,
@@ -179,10 +182,11 @@ impl MidiRender {
         scene: usize,
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
+        let clock_running = arrangement_running || self.mode == Schedule::Session;
         self.ensure_clock(frame, arrangement_running);
         let scheduled = self
             .player
-            .queue_scene(&self.timeline, scene)
+            .queue_scene_with_clock_running(&self.timeline, scene, clock_running)
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
         Ok(scheduled)
@@ -193,12 +197,13 @@ impl MidiRender {
         frame: u64,
         track: usize,
         scene: usize,
+        velocity: f32,
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
         self.ensure_clock(frame, arrangement_running);
         let scheduled = self
             .player
-            .queue_slot(&self.timeline, track, scene)
+            .queue_slot_with_velocity(&self.timeline, track, scene, velocity)
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
         Ok(scheduled)
@@ -221,6 +226,18 @@ impl MidiRender {
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
         Ok(scheduled)
+    }
+
+    pub fn stop_scene(&mut self, scene: usize) -> Result<Option<u64>, SceneError> {
+        self.player
+            .stop_scene(&self.timeline, scene)
+            .map_err(scene_error)
+    }
+
+    pub fn stop_all_session(&mut self) -> Result<Option<u64>, SceneError> {
+        self.player
+            .stop_all_session(&self.timeline)
+            .map_err(scene_error)
     }
 
     fn ensure_clock(&mut self, frame: u64, arrangement_running: bool) {
@@ -308,7 +325,7 @@ impl MidiRender {
         let mut overflow = false;
         let mut transition_overflow = false;
         let mut audio_overflow = false;
-        let result = player.process_with_audio_segments(
+        let result = player.process_session(
             timeline,
             frames,
             |event| {
@@ -327,19 +344,20 @@ impl MidiRender {
                     );
                 }
             },
-            |offset, beat, bpm| {
+            |clock| {
                 // There is at most one clock point per frame in a renderer block.
                 clocks.push(ClockPoint {
-                    offset: offset as usize,
-                    beat,
-                    bpm,
+                    offset: clock.frame_offset as usize,
+                    beat: clock.beat,
+                    bpm: clock.bpm,
+                    meter: clock.meter,
                 });
             },
-            |segment| audio_overflow |= !push_bounded(audio, segment),
+            |segment, gain| audio_overflow |= !push_bounded(audio, (segment, gain)),
         );
         *dispatched_stops = false;
         ordered.sort_unstable_by_key(|(order, event)| (event.track, *order));
-        audio.sort_unstable_by_key(|segment| (segment.track, segment.frame_offset));
+        audio.sort_unstable_by_key(|(segment, _)| (segment.track, segment.frame_offset));
         let valid = result.is_ok() && !overflow && !transition_overflow && !audio_overflow;
         if valid {
             transitions.iter().copied().for_each(&mut emit);
@@ -358,8 +376,10 @@ impl MidiRender {
         clips: &[Clip],
         slots: &[SessionClip],
     ) {
-        let first = self.audio.partition_point(|segment| segment.track < track);
-        for segment in &self.audio[first..] {
+        let first = self
+            .audio
+            .partition_point(|(segment, _)| segment.track < track);
+        for &(segment, gain) in &self.audio[first..] {
             if segment.track != track {
                 break;
             }
@@ -379,7 +399,17 @@ impl MidiRender {
                 } => {
                     if let Ok(index) = slots.binary_search_by_key(&scene, |slot| slot.scene) {
                         let end = local_frame.saturating_add(u64::from(segment.frames));
-                        slots[index].clip.mix(output, local_frame..end);
+                        let clip = &slots[index].clip;
+                        if gain == 1.0 {
+                            clip.mix(output, local_frame..end);
+                        } else if gain > 0.0 {
+                            let mut session = [[0.0; 2]; MIX_FRAMES];
+                            clip.mix(&mut session[..output.len()], local_frame..end);
+                            for (frame, [left, right]) in output.iter_mut().zip(session) {
+                                frame[0] += left * gain;
+                                frame[1] += right * gain;
+                            }
+                        }
                     }
                 }
             }
@@ -446,7 +476,8 @@ impl MidiRender {
                 instrument.render(tempo, rate, start, frames, events);
             }
             if !instrument.custom_faulted() {
-                self.live.observe(track, events);
+                self.live
+                    .observe(track, events, &instrument.instrument, frames);
             }
         }
         (!overflow).then_some(events.as_slice())

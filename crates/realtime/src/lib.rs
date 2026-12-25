@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+pub use ndms_engine::SessionMeter;
 use ndms_engine::{Renderer, SceneError};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
@@ -53,6 +54,7 @@ pub struct Snapshot {
     pub scene_readiness: Result<(), SceneError>,
     pub session_beat: f64,
     pub session_bpm: f64,
+    pub session_meter: Option<SessionMeter>,
     pub session_event_loss: u64,
     pub hosted_insert_count: u64,
     pub hosted_unavailable: u64,
@@ -139,6 +141,11 @@ impl Graph {
             } else {
                 0.0
             },
+            session_meter: if session_valid {
+                renderer.session_meter()
+            } else {
+                None
+            },
             session_event_loss: 0,
             hosted_insert_count,
             hosted_unavailable,
@@ -171,6 +178,9 @@ impl Graph {
 
 impl Snapshot {
     fn words(self) -> [u64; 16] {
+        let packed_meter = self.session_meter.map_or(0, |meter| {
+            (u64::from(meter.numerator) << 16) | (u64::from(meter.denominator) << 24)
+        });
         let flags = u64::from(self.playing)
             | (u64::from(self.faulted) << 1)
             | (u64::from(self.pending_scene.is_some()) << 2)
@@ -181,7 +191,8 @@ impl Snapshot {
             | (u64::from(self.hosted_callback_exceeds_pipeline) << 7)
             | (u64::from(self.session_available) << 8)
             | (u64::from(self.scene_readiness.is_ok()) << 9)
-            | (u64::from(self.scene_readiness == Err(SceneError::IncompatibleClock)) << 10);
+            | (u64::from(self.scene_readiness == Err(SceneError::IncompatibleClock)) << 10)
+            | packed_meter;
         [
             self.stamp.generation,
             self.stamp.revision,
@@ -245,6 +256,12 @@ impl Snapshot {
         self.pending_scene_frame = (flags & 16 != 0).then_some(deadline);
         self.session_beat = f64::from_bits(beat);
         self.session_bpm = f64::from_bits(bpm);
+        let numerator = (flags >> 16) as u8;
+        let denominator = (flags >> 24) as u8;
+        self.session_meter = (denominator != 0).then_some(SessionMeter {
+            numerator,
+            denominator,
+        });
         self.hosted_insert_count = hosted_insert_count;
         self.hosted_unavailable = hosted_unavailable;
         self.hosted_underruns = hosted_underruns;
@@ -517,6 +534,23 @@ impl Control {
         self.submit_session(stamp, SessionCommand::QueueSlot { track, scene })
     }
 
+    pub fn queue_slot_with_velocity(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+        scene: usize,
+        velocity: f32,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(
+            stamp,
+            SessionCommand::QueueSlotWithVelocity {
+                track,
+                scene,
+                velocity,
+            },
+        )
+    }
+
     pub fn cancel_slot(
         &mut self,
         stamp: GraphStamp,
@@ -540,6 +574,21 @@ impl Control {
         track: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         self.submit_session(stamp, SessionCommand::StopSlot(track))
+    }
+
+    pub fn stop_scene(
+        &mut self,
+        stamp: GraphStamp,
+        scene: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::StopScene(scene))
+    }
+
+    pub fn stop_all_session(
+        &mut self,
+        stamp: GraphStamp,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::StopAllSession)
     }
 
     /// Request one track's slot state at the callback boundary.
@@ -607,6 +656,7 @@ impl Control {
             snapshot.scene_readiness = Err(SceneError::Unavailable);
             snapshot.session_beat = 0.0;
             snapshot.session_bpm = 0.0;
+            snapshot.session_meter = None;
             snapshot.hosted_unavailable = snapshot.hosted_insert_count;
             snapshot.hosted_callback_exceeds_pipeline = false;
         }

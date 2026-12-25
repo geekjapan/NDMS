@@ -104,6 +104,15 @@ impl Control {
         .map(|rt| rt * (1.0 + 0.028 * rt.min(20.0)))
     }
 
+    pub(super) fn preview_seconds(&self) -> f64 {
+        let decay = if self.freeze {
+            3.0
+        } else {
+            f64::from(self.decay * self.low_decay.max(self.high_decay).max(1.0))
+        };
+        (decay * 1.15 + 0.1).clamp(0.4, 12.0)
+    }
+
     pub fn tail_seconds(&self) -> f64 {
         let rt60 = self.decay_bands().into_iter().fold(0.0_f32, f32::max);
         f64::from(rt60) * 2.0 + 0.6

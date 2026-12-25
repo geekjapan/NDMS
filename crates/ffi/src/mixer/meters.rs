@@ -58,6 +58,7 @@ impl Meters {
         cue: Option<&mut [[f32; 2]]>,
         track_count: usize,
         emit_session: impl FnMut(SessionTransition),
+        mut tap: impl FnMut(NodeId, &[[f32; 2]]),
     ) -> Result<(), NotaResult> {
         self.tracks
             .try_reserve(track_count.saturating_sub(self.tracks.len()))
@@ -78,7 +79,7 @@ impl Meters {
         self.master = Samples::default();
         self.cue = Samples::default();
         if renderer
-            .process_with_meters_and_session_changes(
+            .process_offline_with_meters_and_session_changes(
                 main,
                 cue,
                 |node, _, block| {
@@ -86,6 +87,7 @@ impl Meters {
                         && let Some(meter) = self.tracks.get_mut(index)
                     {
                         meter.add(block);
+                        tap(node, block);
                     }
                 },
                 emit_session,
@@ -95,6 +97,7 @@ impl Meters {
             self.tracks.fill(Samples::default());
             return Err(NotaResult::Unknown);
         }
+        tap(NodeId::Master, main);
         clamp_output(main);
         clamp_output(cue);
         self.master.add(main);

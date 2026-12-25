@@ -12,7 +12,8 @@ use crate::{Engine, NotaEngine, NotaResult, access, change};
 mod media;
 mod metadata;
 mod notes;
-mod playback;
+pub(crate) mod playback;
+mod recording;
 
 type Result<T = ()> = std::result::Result<T, NotaResult>;
 const INVALID: NotaResult = NotaResult::InvalidArg;

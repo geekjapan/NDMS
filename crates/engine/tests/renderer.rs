@@ -945,3 +945,78 @@ fn session_slot_position_includes_legato_carry() {
     assert_eq!(renderer.active_slot(0), Some(1));
     assert!((renderer.active_slot_position(0).unwrap() - 74.0 / 24_000.0).abs() < 1e-12);
 }
+
+#[test]
+fn persisted_launch_velocity_scales_only_the_audio_slot_and_quantizes_scene_stop() {
+    let doc = variant(|manifest| {
+        manifest["session"]["launchQuant"] = json!(0.03125);
+        let track = &mut manifest["tracks"][0];
+        track["sessionSlots"] = json!([{"scene":0,"loop":true,"lengthBeats":0.03125,
+            "velocityAmount":0.5,"audio":track["audioClips"][0].clone()}]);
+    });
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(
+        renderer.queue_slot_with_velocity(0, 0, 0.0, false).unwrap(),
+        0
+    );
+    let mut actual = [[0.0; 2]; 270];
+    renderer.process(&mut actual);
+    let expected: Vec<_> = golden()[..270]
+        .iter()
+        .map(|frame| frame.map(|sample| sample * 0.5))
+        .collect();
+    assert_pcm(&actual, &expected);
+    assert!(!renderer.arrangement_active());
+    assert_eq!(renderer.stop_scene(0).unwrap(), Some(750));
+    let mut changes = Vec::new();
+    let mut tail = [[0.0; 2]; 650];
+    renderer.process_with_session_changes(&mut tail, |change| changes.push(change));
+    assert_eq!(
+        changes,
+        [ndms_engine::SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 750,
+            started: false
+        }]
+    );
+    assert!(tail[480..].iter().all(|frame| *frame == [0.0; 2]));
+    assert!(!renderer.arrangement_active());
+}
+
+#[test]
+fn scene_signature_runs_the_click_clock_and_keeps_authored_meter_lane_precedence() {
+    let prepare = |lane: bool| {
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["metronomeOn"] = json!(true);
+        if lane {
+            manifest["transport"]["meterMarkers"] =
+                json!([{"bar":0,"numerator":4,"denominator":4}]);
+        }
+        manifest["session"] = json!({"launchQuant":0,"scenes":[{"index":0,"sigNum":7,"sigDen":8}]});
+        Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap()
+    };
+    let mut reference = prepare(false);
+    let mut with_scene = prepare(false);
+    let mut with_lane = prepare(true);
+    assert!(with_scene.scene_readiness().is_ok());
+    for renderer in [&mut with_scene, &mut with_lane] {
+        renderer.queue_scene_with_arrangement(0, false).unwrap();
+        assert_eq!(
+            renderer.session_meter(),
+            Some(ndms_engine::SessionMeter {
+                numerator: 7,
+                denominator: 8
+            })
+        );
+    }
+    let baseline = reference.render(26_000, 113).unwrap();
+    let overridden = with_scene.render(26_000, 131).unwrap();
+    let lane = with_lane.render(26_000, 373).unwrap();
+    assert_eq!(baseline.frames, lane.frames);
+    assert_eq!(baseline.frames[12_001], [0.0; 2]);
+    assert!((overridden.frames[12_001][0] - 0.065_217_77).abs() < 1e-7);
+    with_scene.return_to_arrangement();
+    assert_eq!(with_scene.session_meter().unwrap().numerator, 7);
+}

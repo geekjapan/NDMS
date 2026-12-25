@@ -7,8 +7,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ndms_engine::Renderer;
-use ndms_export::{ExportFormat, ExportOptions, export_mix, export_stems};
+use ndms_engine::{Renderer, StreamingPolicy};
+use ndms_export::{
+    ExportFormat, ExportOptions, export_mix_with_renderer, export_stems_with_renderer,
+};
 use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::{Value, json};
@@ -112,6 +114,9 @@ enum Operation {
         block_size: u32,
         #[arg(long, value_enum, default_value_t = Format::Wav)]
         format: Format,
+        /// Stream WAV sources from disk. Fail if a source cannot be streamed.
+        #[arg(long)]
+        stream_wav: bool,
         /// Write separate stems to a new directory
         #[arg(long)]
         stems: bool,
@@ -261,12 +266,22 @@ fn main() -> Result<()> {
             frames,
             block_size,
             format,
+            stream_wav,
             stems,
             normalize,
             one_bar_tail,
             dither,
         } => {
             let doc = input.open()?;
+            let policy = if stream_wav {
+                StreamingPolicy::Disk
+            } else {
+                StreamingPolicy::Memory
+            };
+            let prepare = |doc: &ProjectDocument, rate| {
+                Renderer::prepare_with_streaming(doc, rate, policy)
+                    .map_err(ndms_export::ExportError::from)
+            };
             let range = match frames {
                 Some(count) => {
                     ensure!(count > 0, "empty render range");
@@ -278,7 +293,7 @@ fn main() -> Result<()> {
                     )
                 }
                 None if start_frame == 0 => None,
-                None => Some(start_frame..Renderer::prepare(&doc, rate)?.duration_frames()),
+                None => Some(start_frame..prepare(&doc, rate)?.duration_frames()),
             };
             let format = match format {
                 Format::Wav => ExportFormat::WavF32,
@@ -303,8 +318,12 @@ fn main() -> Result<()> {
                 block_size: block_size as usize,
                 ..Default::default()
             };
-            let export = if stems { export_stems } else { export_mix };
-            let report = export(&doc, &output, &options, &AtomicBool::new(false))
+            let export = if stems {
+                export_stems_with_renderer
+            } else {
+                export_mix_with_renderer
+            };
+            let report = export(&doc, &output, &options, &AtomicBool::new(false), prepare)
                 .with_context(|| format!("could not create {}", output.display()))?;
             json!({
                 "frames":report.frames, "start_frame":start_frame, "sample_rate":rate,

@@ -449,6 +449,7 @@ impl Part {
 pub(crate) struct Twin {
     parts: [Part; 2],
     voices: [Voice; VOICES],
+    held_pitches: u128,
     sustain: Sustain,
     sequence: Option<Sequence>,
     layout: usize,
@@ -501,6 +502,7 @@ impl Twin {
         Ok(Self {
             parts,
             voices,
+            held_pitches: 0,
             sustain: Sustain::default(),
             sequence,
             layout,
@@ -576,6 +578,7 @@ impl Twin {
         {
             return;
         }
+        self.held_pitches |= 1u128 << key.pitch;
         let parts = match self.layout {
             1 => 0..2,
             2 if key.pitch >= self.split => 1..2,
@@ -716,6 +719,9 @@ impl Twin {
     }
 
     fn note_off(&mut self, key: Key, velocity: f32) {
+        if key.pitch > 127 {
+            return;
+        }
         if self
             .sequence
             .as_mut()
@@ -723,6 +729,7 @@ impl Twin {
         {
             return;
         }
+        self.held_pitches &= !(1u128 << key.pitch);
         for part in 0..2 {
             let slice = self.slice(part);
             let held = self.parts[part].held.remove(key);
@@ -918,6 +925,24 @@ impl Twin {
 }
 
 impl VoiceEngine for Twin {
+    fn active_voices(&self) -> Option<usize> {
+        Some(self.voices.iter().filter(|voice| voice.active).count())
+    }
+
+    fn held_notes(&self, output: &mut [u8]) -> usize {
+        let mut bits = self.held_pitches;
+        let mut count = 0;
+        for slot in output {
+            if bits == 0 {
+                break;
+            }
+            *slot = bits.trailing_zeros() as u8;
+            bits &= bits - 1;
+            count += 1;
+        }
+        count
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         let key = |id, pitch| Key {
             id,
@@ -1079,6 +1104,7 @@ impl VoiceEngine for Twin {
 
     fn reset(&mut self) {
         let cap = self.share;
+        self.held_pitches = 0;
         let split = self.layout != 0;
         self.voices = std::array::from_fn(|i| {
             Voice::new(i, self.parts[usize::from(split && i >= cap)].controls)

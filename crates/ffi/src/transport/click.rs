@@ -19,7 +19,7 @@ use ndms_transport::{ClickAccent, MeterMap, MeterMarker};
 
 use crate::{NotaEngine, NotaResult, access, change, guarded, state::Engine};
 
-use super::presentation::Publisher;
+use super::{mapping::MappingState, presentation::Publisher};
 
 const CLICK_LENGTH_SECONDS: f64 = 0.03;
 
@@ -43,6 +43,8 @@ pub(crate) struct Runtime {
     last_pulse: Option<(u32, u64)>,
     voice: Voice,
     snapshot: Option<Publisher>,
+    pub(super) mapping: MappingState,
+    pub(super) loop_record_replace: bool,
 }
 
 struct CountIn {
@@ -87,11 +89,17 @@ impl Default for Runtime {
             last_pulse: None,
             voice: Voice::Silent,
             snapshot: None,
+            mapping: MappingState::default(),
+            loop_record_replace: false,
         }
     }
 }
 
 impl Runtime {
+    pub(crate) fn loop_record_replace(&self) -> bool {
+        self.loop_record_replace
+    }
+
     pub(crate) fn bind_snapshot(&mut self, handle: usize) -> bool {
         self.snapshot = Publisher::bind(handle);
         self.snapshot.is_some()
@@ -254,6 +262,14 @@ impl Runtime {
         let mut cue = cue.map(|cue| &mut cue[leading..]);
         if !output.is_empty() {
             engine.render_arrangement(output, cue.as_deref_mut())?;
+            if engine.playing() {
+                crate::recording::advance_arrangement(
+                    engine,
+                    song_start,
+                    output.len(),
+                    self.loop_record_replace,
+                );
+            }
         }
         if engine.playing() {
             self.preview = None;

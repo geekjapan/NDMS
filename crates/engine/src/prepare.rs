@@ -5,7 +5,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
-    path::PathBuf,
     sync::Arc,
 };
 
@@ -26,6 +25,7 @@ use crate::{
     metronome::Metronome,
     modulation::{Modulation, without_cv_links},
     rack::{TrackInstrument, TrackMidi},
+    streaming::{AudioLoader, AudioStorage, StreamConfig},
 };
 
 pub(crate) fn renderer(
@@ -34,14 +34,21 @@ pub(crate) fn renderer(
     mut frozen: BTreeMap<usize, (Arc<Audio>, usize)>,
     hosted: HostedInserts,
     custom: &CustomPrograms,
+    streaming: StreamConfig<'_>,
 ) -> Result<Renderer, RenderError> {
     if sample_rate == 0 {
         return Err(RenderError::InvalidSampleRate);
     }
     let manifest = doc.manifest();
     let transport = &manifest["transport"];
+    let meter_lane = transport["meterMarkers"]
+        .as_array()
+        .is_some_and(|markers| !markers.is_empty());
     let metronome = setting(transport, "metronomeOn", false)?
-        .then(|| MeterMap::from_manifest(manifest).map(|meter| Metronome::new(meter, sample_rate)))
+        .then(|| {
+            MeterMap::from_manifest(manifest)
+                .map(|meter| Metronome::new(meter, sample_rate, meter_lane))
+        })
         .transpose()?;
     let tempo = TempoMap::from_manifest(manifest)?;
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
@@ -50,7 +57,7 @@ pub(crate) fn renderer(
         .then(|| without_frozen_inserts(doc, &frozen))
         .transpose()?;
 
-    let mut audio_by_path = HashMap::new();
+    let mut audio_by_path = AudioLoader::new(streaming);
     let mut clip_tempo = None;
     let mut prepared = Vec::with_capacity(tracks.len());
     let mut duration = 0;
@@ -86,7 +93,7 @@ pub(crate) fn renderer(
                     "internal MIDI routing",
                 ),
                 (
-                    !list(track, "nestedCcRoutes")?.is_empty(),
+                    !list(track, "nestedCcRoutes")?.is_empty() && track_type != 1,
                     "nested MIDI CC routing",
                 ),
             ],
@@ -96,20 +103,6 @@ pub(crate) fn renderer(
                 return Err(unsupported(
                     &location,
                     "arrangement audio on an instrument track",
-                ));
-            }
-            if list(track, "midiEffects")?.iter().any(|effect| {
-                effect["bypassed"].as_bool() != Some(true)
-                    && effect["ccDestDevice"]
-                        .as_i64()
-                        .is_some_and(|device| device >= 0)
-                    && effect["ccDestParam"]
-                        .as_i64()
-                        .is_some_and(|param| param >= 0)
-            }) {
-                return Err(unsupported(
-                    &location,
-                    "MIDI effect audio parameter routing",
                 ));
             }
             let instrument =
@@ -158,7 +151,7 @@ pub(crate) fn renderer(
                 sample_rate,
                 clip_tempo.as_ref().expect("audio clip clock was prepared"),
                 &location,
-                active,
+                (active, true),
                 &mut audio_by_path,
             )?;
             duration = duration.max(prepared.end_frame());
@@ -192,6 +185,7 @@ pub(crate) fn renderer(
     }
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
     let effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
+    let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects)?;
     let modulation = Modulation::prepare(routed_doc, &effects, &prepared)?;
     let mixer_input = modulation
         .as_ref()
@@ -231,16 +225,15 @@ pub(crate) fn renderer(
         scene["sigNum"].as_i64().is_some_and(|value| value > 0)
             && scene["sigDen"].as_i64().is_some_and(|value| value > 0)
     });
-    let session_clock_conflict = scene_meter
-        || scene_tempo
-            && (audio_clock
-                || mix_clock
-                || has_midi_effects
-                || has_audio_slots
-                || modulation.is_some()
-                || !effects.is_empty());
+    let session_clock_conflict = scene_tempo
+        && (audio_clock
+            || mix_clock
+            || has_midi_effects
+            || has_audio_slots
+            || modulation.is_some()
+            || !effects.is_empty());
     let mut session_audio = None;
-    let midi = if has_instruments || allow_audio_session {
+    let midi = if has_instruments || allow_audio_session || scene_meter {
         let timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
         if allow_audio_session {
             let clock = ClipTempo::prepare(&tempo).map_err(|error| clip_error("Session", error))?;
@@ -262,7 +255,7 @@ pub(crate) fn renderer(
                     sample_rate,
                     &clock,
                     &location,
-                    active,
+                    (active, false),
                     &mut audio_by_path,
                 )?;
                 by_track[slot.track].push(SessionClip {
@@ -332,13 +325,15 @@ pub(crate) fn renderer(
                 RenderError::InvalidSetting("insert tail exceeds the timeline".into())
             })?;
     }
-    Ok(Renderer {
+    let (streams, streaming_observer) = audio_by_path.start()?;
+    let renderer = Renderer {
         sample_rate,
         position: 0,
         duration,
         tracks: prepared,
         mixer,
         effects,
+        midi_cc,
         modulation,
         metronome,
         tempo,
@@ -351,7 +346,11 @@ pub(crate) fn renderer(
         session_audio,
         blocked_audio_session: has_audio_slots && !allow_audio_session,
         session_clock_conflict,
-    })
+        streams,
+        streaming_observer,
+    };
+    renderer.prime_streaming()?;
+    Ok(renderer)
 }
 
 fn loop_window(
@@ -517,8 +516,8 @@ fn prepare_clip(
     sample_rate: u32,
     tempo: &ClipTempo,
     location: &str,
-    active: bool,
-    cache: &mut HashMap<PathBuf, (Arc<Audio>, u16)>,
+    (active, arrangement): (bool, bool),
+    loader: &mut AudioLoader<'_>,
 ) -> Result<Clip, RenderError> {
     let reference = clip["sample"]
         .as_str()
@@ -532,20 +531,15 @@ fn prepare_clip(
             reference: reference.into(),
             source,
         })?;
-    let (audio, channels) = if let Some((audio, channels)) = cache.get(&path) {
-        (Arc::clone(audio), *channels)
-    } else {
-        let (audio, channels) =
-            Audio::read_with_channels(&path).map_err(|source| RenderError::SampleDecode {
-                reference: reference.into(),
-                source,
-            })?;
-        let audio = Arc::new(audio);
-        cache.insert(path, (Arc::clone(&audio), channels));
-        (audio, channels)
-    };
-    Clip::prepare_with_source(clip, audio, channels, sample_rate, tempo, active)
-        .map_err(|error| clip_error(location, error))
+    match loader.load(path, reference, location, arrangement)? {
+        AudioStorage::Memory(audio, channels) => {
+            Clip::prepare_with_source(clip, audio, channels, sample_rate, tempo, active)
+        }
+        AudioStorage::Disk(pages, channels) => {
+            Clip::prepare_streamed(clip, pages, channels, sample_rate, tempo, active)
+        }
+    }
+    .map_err(|error| clip_error(location, error))
 }
 
 fn clip_error(location: &str, error: ClipError) -> RenderError {

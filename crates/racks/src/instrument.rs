@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::audio::AudioChild;
 use crate::midi::prepare_chain;
-use crate::{Chain, Child, MacroMapping, RackError, RackKind, RackState};
+use crate::{Chain, Child, MacroMapping, RackError, RackKind, RackReadback, RackState};
 
 const MAX_BLOCK: usize = 16_384;
 const EVENT_CAPACITY: usize = MAX_BLOCK_NOTES * 4 + 1;
@@ -41,6 +41,7 @@ struct Part {
 }
 
 struct Branch {
+    sampler: bool,
     source: Option<Source>,
     effects: Vec<AudioChild>,
     midi: Option<MidiChain>,
@@ -122,6 +123,7 @@ pub struct InstrumentRack {
     part_frames: usize,
     latent: usize,
     tail: u64,
+    readback: Option<RackReadback>,
 }
 
 struct DrumTime {
@@ -138,6 +140,42 @@ struct Mono {
 }
 
 impl InstrumentRack {
+    pub fn child_cc_value(&self, chain: usize, slot: usize) -> Option<f32> {
+        self.branches.get(chain)?.midi.as_ref()?.cc_value(slot)
+    }
+
+    pub fn readback(&self) -> Option<&RackReadback> {
+        self.readback.as_ref()
+    }
+
+    /// Enables meter/activity observation on the control thread.
+    pub fn observe(&mut self) -> RackReadback {
+        self.readback
+            .get_or_insert_with(|| {
+                let midi = self
+                    .branches
+                    .iter_mut()
+                    .map(|branch| {
+                        branch
+                            .midi
+                            .as_mut()
+                            .map_or_else(Vec::new, crate::observation::observe_midi)
+                    })
+                    .collect();
+                let effects = self
+                    .branches
+                    .iter_mut()
+                    .map(|branch| branch.effects.iter_mut().map(AudioChild::observe).collect())
+                    .collect();
+                let instruments = self.branches.iter().map(|branch| match &branch.source {
+                    Some(Source::Instrument(instrument)) => Some(instrument),
+                    _ => None,
+                });
+                RackReadback::new(self.branches.len(), instruments, midi, effects)
+            })
+            .clone()
+    }
+
     pub fn prepare(
         doc: &ProjectDocument,
         state: &RackState,
@@ -240,6 +278,7 @@ impl InstrumentRack {
             }));
             tail = tail.max(insert_tail);
             branches.push(Branch {
+                sampler: chain.instrument.kind == 1,
                 source,
                 effects,
                 midi,
@@ -287,11 +326,15 @@ impl InstrumentRack {
             played: Vec::with_capacity(EVENT_CAPACITY),
             part_frames: 0,
             latent,
+            readback: None,
             tail,
         })
     }
 
     pub fn reset(&mut self) {
+        if let Some(readback) = &self.readback {
+            readback.clear();
+        }
         if let Some(mono) = &mut self.mono {
             mono.pressed.clear();
             mono.remaining = 0;
@@ -336,6 +379,14 @@ impl InstrumentRack {
 
     pub fn latency_frames(&self) -> usize {
         self.latent
+    }
+
+    pub fn observe_nested_drums(&mut self, mut register: impl FnMut(usize, RackReadback)) {
+        for (index, branch) in self.branches.iter_mut().enumerate() {
+            if let Some(Source::Drum(nested)) = &mut branch.source {
+                register(index, nested.observe());
+            }
+        }
     }
 
     pub fn nested_drum(&self, outer: usize) -> Option<&InstrumentRack> {
@@ -536,6 +587,9 @@ impl InstrumentRack {
                 .map_or(0, |pad| pad.group)
         });
         for (index, branch) in self.branches.iter_mut().enumerate() {
+            if let Some(readback) = &self.readback {
+                readback.set(index, 0.0);
+            }
             let Some(source) = &mut branch.source else {
                 continue;
             };
@@ -580,6 +634,9 @@ impl InstrumentRack {
                 Source::Instrument(leaf) => {
                     leaf.set_transport(context.beat, spb, true);
                     leaf.process(scratch, events);
+                    if let Some(readback) = &self.readback {
+                        readback.update_voices(index, leaf, branch.sampler);
+                    }
                 }
                 Source::Drum(nested) => nested.process(scratch, events, context),
             }
@@ -607,6 +664,9 @@ impl InstrumentRack {
                 }
             }
             if branch.active {
+                if let Some(readback) = &self.readback {
+                    readback.peak(index, scratch, [branch.gain; 2]);
+                }
                 let gains = branch.gains.map(|gain| gain * self.volume);
                 for (out, input) in output.iter_mut().zip(scratch.iter()) {
                     out[0] += input[0] * gains[0];

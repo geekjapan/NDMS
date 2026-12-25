@@ -7,6 +7,7 @@ use std::{ffi::c_char, ptr, slice};
 use ndms_racks::{Chain, Child, MacroMapping, Payload, RackKind, RackState, links};
 use serde_json::json;
 
+use crate::tracks::identity::{Edit, List, with_edit};
 use crate::{
     NotaEngine, NotaResult, access,
     rack::{
@@ -17,6 +18,8 @@ use crate::{
 
 mod device;
 mod instrument;
+mod mosaic;
+mod transfer;
 type Result<T> = std::result::Result<T, NotaResult>;
 const INVALID: NotaResult = NotaResult::InvalidArg;
 
@@ -106,25 +109,36 @@ pub extern "C" fn nota_rackdev_remove_chain(
     chain: i32,
 ) -> i32 {
     access(e, 0, 0, |engine| {
-        edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
-            let count = rack.chains.len();
-            let pos = index(chain)?;
-            if pos >= count {
-                return Err(INVALID);
-            }
-            links::remap_chains(manifest, owner, host, &removal_map(count, pos)?)
-                .map_err(|_| INVALID)?;
-            rack.chains.remove(pos);
-            rack.mappings.retain_mut(|mapping| {
-                if mapping.chain > chain {
-                    mapping.chain -= 1;
-                    true
-                } else {
-                    mapping.chain != chain
-                }
-            });
-            Ok(1)
-        })
+        with_edit(
+            engine,
+            |engine| {
+                edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
+                    let count = rack.chains.len();
+                    let pos = index(chain)?;
+                    if pos >= count {
+                        return Err(INVALID);
+                    }
+                    links::remap_chains(manifest, owner, host, &removal_map(count, pos)?)
+                        .map_err(|_| INVALID)?;
+                    rack.chains.remove(pos);
+                    rack.mappings.retain_mut(|mapping| {
+                        if mapping.chain > chain {
+                            mapping.chain -= 1;
+                            true
+                        } else {
+                            mapping.chain != chain
+                        }
+                    });
+                    Ok(1)
+                })
+            },
+            |ids, _| {
+                ids.edit(
+                    List::Chains { track: t, host },
+                    Edit::Remove(chain as usize),
+                );
+            },
+        )
         .unwrap_or(0)
     })
 }
@@ -137,13 +151,25 @@ pub extern "C" fn nota_rackdev_duplicate_chain(
     chain: i32,
 ) -> i32 {
     access(e, -1, -1, |engine| {
-        edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
-            let pos = index(chain)?;
-            let count = rack.chains.len();
-            let copy = rack.duplicate_chain(pos).map_err(|_| INVALID)?;
-            links::duplicate_chain(manifest, owner, host, pos, count).map_err(|_| INVALID)?;
-            Ok(copy as i32)
-        })
+        with_edit(
+            engine,
+            |engine| {
+                edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
+                    let pos = index(chain)?;
+                    let count = rack.chains.len();
+                    let copy = rack.duplicate_chain(pos).map_err(|_| INVALID)?;
+                    links::duplicate_chain(manifest, owner, host, pos, count)
+                        .map_err(|_| INVALID)?;
+                    Ok(copy as i32)
+                })
+            },
+            |ids, result| {
+                ids.edit(
+                    List::Chains { track: t, host },
+                    Edit::Insert(*result as usize),
+                );
+            },
+        )
         .unwrap_or(-1)
     })
 }

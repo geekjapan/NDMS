@@ -250,16 +250,19 @@ pub(super) fn place(
         }
         for (track, lane) in midi_targets {
             let clips = array(&mut manifest["tracks"][track]["midiClips"])?;
+            let first = lane
+                .notes
+                .iter()
+                .map(|note| note.on.start_beat)
+                .fold(take.start, f64::min);
             let existing = clips.iter().position(|clip| {
                 let start = clip["startBeat"].as_f64().unwrap_or(0.0);
                 let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
-                start <= take.start && take.start < end
+                start <= first && first < end
             });
             let index = existing.unwrap_or(clips.len());
             if index == clips.len() {
-                clips.push(
-                    json!({"startBeat":take.start,"lengthBeats":4.0,"active":true,"notes":[]}),
-                );
+                clips.push(json!({"startBeat":first,"lengthBeats":4.0,"active":true,"notes":[]}));
             }
             let clip = &mut clips[index];
             let begin = clip["startBeat"].as_f64().unwrap_or(take.start);
@@ -328,14 +331,12 @@ fn make_carve(
         let sample = original["sample"]
             .as_str()
             .and_then(|p| engine.sample_by_path(Path::new(p)));
-        let source_rate = sample.map_or(take.rate, |asset| asset.audio.sample_rate);
+        let source_rate = sample.map_or(take.rate, |asset| asset.sample_rate());
         let source_offset = original["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
         let frames = original["lengthFrames"]
             .as_f64()
             .filter(|len| *len > 0.0)
-            .or_else(|| {
-                sample.map(|asset| (asset.audio.frames.len() as f64 - source_offset).max(0.0))
-            });
+            .or_else(|| sample.map(|asset| (asset.frame_count() as f64 - source_offset).max(0.0)));
         let Some(frames) = frames else {
             return Err(NotaResult::InvalidArg);
         };

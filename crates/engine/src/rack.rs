@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_effects::{ProcessContext, Processor};
-use ndms_instruments::Instrument;
+use ndms_instruments::{Instrument, MosaicReadback, SAMPLE_PLAYHEADS};
 use ndms_midi::{MidiEvent, MidiTimeline};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
 use ndms_project::ProjectDocument;
@@ -117,6 +117,45 @@ impl TrackInstrument {
         matches!(self, Self::Custom(custom) if custom.faulted())
     }
 
+    pub(crate) fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
+        match self {
+            Self::Leaf(instrument) => instrument.sample_playheads(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mosaic_readback(&self) -> Option<&MosaicReadback> {
+        match self {
+            Self::Leaf(instrument) => instrument.mosaic_readback(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_grain_scope(&self) -> bool {
+        matches!(self, Self::Leaf(instrument) if instrument.has_grain_scope())
+    }
+
+    pub(crate) fn grain_scope(&self, output: &mut [f32]) -> usize {
+        match self {
+            Self::Leaf(instrument) => instrument.grain_scope(output),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn active_voices(&self) -> Option<usize> {
+        match self {
+            Self::Leaf(instrument) => instrument.active_voices(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn held_notes(&self, output: &mut [u8]) -> usize {
+        match self {
+            Self::Leaf(instrument) => instrument.held_notes(output),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn latency_frames(&self) -> usize {
         match self {
             Self::Leaf(_) | Self::ExternalMidi => 0,
@@ -215,6 +254,66 @@ pub(crate) struct TrackMidi {
 }
 
 impl TrackMidi {
+    pub(crate) fn child_cc_value(&self, rack: usize, chain: usize, slot: usize) -> Option<f32> {
+        self.stages.iter().find_map(|stage| match stage {
+            MidiStage::Rack(index, stage) if *index == rack => stage.child_cc_value(chain, slot),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn cc_value(&self, source: usize) -> Option<f32> {
+        self.stages.iter().find_map(|stage| match stage {
+            MidiStage::Leaf(first, chain) => chain.cc_value(source.checked_sub(*first)?),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn observe_leaves(
+        &mut self,
+        mut register: impl FnMut(usize, ndms_midi_effects::MidiEffectObserver),
+    ) {
+        for stage in &mut self.stages {
+            if let MidiStage::Leaf(first, chain) = stage {
+                for index in 0.. {
+                    if chain.kind(index).is_none() {
+                        break;
+                    }
+                    if let Some(observer) = chain.observe(index) {
+                        register(*first + index, observer);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn midi_effect_observer(
+        &self,
+        index: usize,
+    ) -> Option<&ndms_midi_effects::MidiEffectObserver> {
+        self.stages.iter().find_map(|stage| match stage {
+            MidiStage::Leaf(first, chain) => chain.observer(index.checked_sub(*first)?),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn rack_readback(&self, target: usize) -> Option<&ndms_racks::RackReadback> {
+        self.stages.iter().find_map(|stage| match stage {
+            MidiStage::Rack(index, rack) if *index == target => rack.readback(),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn observe_racks(
+        &mut self,
+        mut register: impl FnMut(usize, ndms_racks::RackReadback),
+    ) {
+        for stage in &mut self.stages {
+            if let MidiStage::Rack(index, rack) = stage {
+                register(*index, rack.observe());
+            }
+        }
+    }
+
     pub(crate) fn prepare(
         doc: &ProjectDocument,
         track: &Value,

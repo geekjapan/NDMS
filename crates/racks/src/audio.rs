@@ -5,7 +5,7 @@
 use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidechain};
 use serde_json::json;
 
-use crate::{Child, MacroMapping, RackError, RackKind, RackState};
+use crate::{Child, MacroMapping, RackError, RackKind, RackReadback, RackState};
 
 const MAX_BLOCK: usize = 16_384;
 const MAX_COMPENSATION: usize = 65_535;
@@ -33,6 +33,7 @@ pub struct AudioRack {
     latency: usize,
     tail: u64,
     sample_rate: f64,
+    readback: Option<RackReadback>,
 }
 
 struct PreparedChain {
@@ -105,6 +106,24 @@ impl Compensation {
 }
 
 impl AudioRack {
+    pub fn readback(&self) -> Option<&RackReadback> {
+        self.readback.as_ref()
+    }
+
+    /// Enables meter/activity observation on the control thread.
+    pub fn observe(&mut self) -> RackReadback {
+        self.readback
+            .get_or_insert_with(|| {
+                let effects = self
+                    .chains
+                    .iter_mut()
+                    .map(|chain| chain.devices.iter_mut().map(AudioChild::observe).collect())
+                    .collect();
+                RackReadback::new(self.chains.len(), std::iter::empty(), Vec::new(), effects)
+            })
+            .clone()
+    }
+
     pub fn prepare(state: &RackState, spec: PrepareSpec) -> Result<Self, RackError> {
         if state.mappings.is_empty() {
             return Self::prepare_applied(state, spec);
@@ -209,6 +228,7 @@ impl AudioRack {
             dry_delay: Compensation::new(latency),
             latency,
             tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
+            readback: None,
             sample_rate: f64::from(spec.sample_rate),
         })
     }
@@ -269,6 +289,14 @@ impl AudioRack {
             &mut scratch[..count],
         );
         input.copy_from_slice(frames);
+        let selector = if self.mode == Mode::Select && self.selector_follow {
+            level_selector(input)
+        } else {
+            self.selector
+        };
+        if let Some(readback) = &self.readback {
+            readback.select(selector);
+        }
         if self.mode == Mode::Series {
             sum.copy_from_slice(input);
             for (index, chain) in self.chains.iter_mut().enumerate() {
@@ -278,13 +306,15 @@ impl AudioRack {
                         *sample *= chain.gain;
                     }
                 }
+                if let Some(readback) = &self.readback {
+                    if chain.active {
+                        readback.peak(index, sum, [1.0; 2]);
+                    } else {
+                        readback.set(index, 0.0);
+                    }
+                }
             }
         } else {
-            let selector = if self.mode == Mode::Select && self.selector_follow {
-                level_selector(input)
-            } else {
-                self.selector
-            };
             sum.fill([0.; 2]);
             for (index, chain) in self.chains.iter_mut().enumerate() {
                 if !chain.active
@@ -292,6 +322,9 @@ impl AudioRack {
                         && (selector < chain.zone[0] || selector > chain.zone[1]))
                 {
                     chain.delay.invalidate();
+                    if let Some(readback) = &self.readback {
+                        readback.set(index, 0.0);
+                    }
                     continue;
                 }
                 scratch.copy_from_slice(input);
@@ -302,6 +335,9 @@ impl AudioRack {
                 for (sum, source) in sum.iter_mut().zip(scratch.iter()) {
                     sum[0] += source[0] * left;
                     sum[1] += source[1] * right;
+                }
+                if let Some(readback) = &self.readback {
+                    readback.peak(index, scratch, [left, right]);
                 }
             }
         }
@@ -339,6 +375,13 @@ impl PreparedChain {
 }
 
 impl AudioChild {
+    pub(crate) fn observe(&mut self) -> Option<ndms_effects::EffectObserver> {
+        match self {
+            Self::Effect(effect) => effect.enable_observation(),
+            Self::Bypassed => None,
+        }
+    }
+
     pub(crate) fn prepare(child: &Child, spec: PrepareSpec) -> Result<Self, RackError> {
         if child.kind == 5 || child.payload.rack().is_some() {
             return Err(RackError::Unsupported("rack in an effect chain"));
@@ -462,6 +505,9 @@ impl Processor for AudioRack {
     }
 
     fn reset(&mut self) {
+        if let Some(readback) = &self.readback {
+            readback.clear();
+        }
         self.dry_delay.invalidate();
         for chain in &mut self.chains {
             chain.delay.invalidate();

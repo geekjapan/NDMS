@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Node, empty_text, node_index, row_list, text};
 use crate::state::Engine;
+use crate::tracks::identity::{Edit, List, structural_manifest, with_edit};
 use crate::{NotaEngine, NotaResult, access, change};
 
 fn kind(row: &Value) -> Option<i32> {
@@ -151,17 +152,30 @@ pub extern "C" fn nota_track_move_midi_effect(
 ) -> NotaResult {
     change(handle, |engine| {
         let node = node(engine, track).ok_or(NotaResult::Unknown)?;
-        engine.edit_manifest(|manifest| {
-            let rows = row_list(node.get_mut(manifest), "midiEffects")?;
-            let from = from as usize;
-            if from >= rows.len() {
-                return Err(NotaResult::Unknown);
-            }
-            let to = (to.max(0) as usize).min(rows.len() - 1);
-            let row = rows.remove(from);
-            rows.insert(to, row);
-            Ok(())
-        })
+
+        let count = node.read(engine.document().manifest())["midiEffects"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let from = usize::try_from(from).map_err(|_| NotaResult::Unknown)?;
+        if from >= count {
+            return Err(NotaResult::Unknown);
+        }
+        let to = (to.max(0) as usize).min(count - 1);
+        if from == to {
+            return Ok(());
+        }
+        with_edit(
+            engine,
+            |engine| {
+                structural_manifest(engine, |manifest| {
+                    let rows = row_list(node.get_mut(manifest), "midiEffects")?;
+                    let row = rows.remove(from);
+                    rows.insert(to, row);
+                    Ok(())
+                })
+            },
+            |ids, _| ids.edit(List::Top { track, midi: true }, Edit::Move(from, to)),
+        )
     })
 }
 
@@ -173,14 +187,25 @@ pub extern "C" fn nota_track_remove_midi_effect(
 ) -> NotaResult {
     change(handle, |engine| {
         let node = node(engine, track).ok_or(NotaResult::Unknown)?;
-        engine.edit_manifest(|manifest| {
-            let rows = row_list(node.get_mut(manifest), "midiEffects")?;
-            if index as usize >= rows.len() {
-                return Err(NotaResult::Unknown);
-            }
-            rows.remove(index as usize);
-            Ok(())
-        })
+        with_edit(
+            engine,
+            |engine| {
+                engine.edit_manifest(|manifest| {
+                    let rows = row_list(node.get_mut(manifest), "midiEffects")?;
+                    if index as usize >= rows.len() {
+                        return Err(NotaResult::Unknown);
+                    }
+                    rows.remove(index as usize);
+                    Ok(())
+                })
+            },
+            |ids, _| {
+                ids.edit(
+                    List::Top { track, midi: true },
+                    Edit::Remove(index as usize),
+                )
+            },
+        )
     })
 }
 
@@ -350,3 +375,221 @@ midi_flag!(
     nota_midi_effect_set_folded,
     "folded"
 );
+
+fn cc_index(row: &Value, key: &str, fallback: i32) -> i32 {
+    row[key]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(fallback)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_last_in(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> i32 {
+    access(handle, -1, -1, |engine| {
+        engine
+            .midi_effect_observer(track, index)
+            .map_or(-1, |effect| effect.last_in())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_last_out(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> i32 {
+    access(handle, -1, -1, |engine| {
+        engine
+            .midi_effect_observer(track, index)
+            .map_or(-1, |effect| effect.last_out())
+    })
+}
+
+/// # Safety
+/// For positive `max_samples`, `output` must be writable and aligned for that many floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_midi_effect_scope(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+    output: *mut f32,
+    max_samples: i32,
+) -> i32 {
+    if output.is_null() || !output.is_aligned() || max_samples <= 0 {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        engine
+            .midi_effect_observer(track, index)
+            .map_or(0, |effect| {
+                let mut scratch = [0.0; ndms_engine::MIDI_SCOPE_CAPACITY];
+                let capacity = (max_samples as usize).min(scratch.len());
+                let count = effect.scope(&mut scratch[..capacity]);
+                unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr(), output, count) };
+                count as i32
+            })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_command(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    command: i32,
+) {
+    if command == 1 {
+        access(handle, (), (), |engine| {
+            if let Some(effect) = engine.midi_effect_observer(track, index) {
+                effect.command(command);
+            }
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_cc_dest_device(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> i32 {
+    read(handle, track, index, -2, |row, code| {
+        if code == 0 {
+            cc_index(row, "ccDestDevice", -2)
+        } else {
+            -2
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_cc_dest_param(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> i32 {
+    read(handle, track, index, -1, |row, code| {
+        if code == 0 {
+            cc_index(row, "ccDestParam", -1)
+        } else {
+            -1
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_cc_depth(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+) -> f32 {
+    read(handle, track, index, 0.0, |row, code| {
+        if code == 0 {
+            row["ccDepth"].as_f64().unwrap_or(1.0) as f32
+        } else {
+            0.0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_set_cc_dest(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    device: i32,
+    parameter: i32,
+) {
+    access(handle, (), (), |engine| {
+        if row(engine, track, index).and_then(kind) == Some(0) {
+            let _ = edit_row(engine, track, index, |row| {
+                row["ccDestDevice"] = json!(device);
+                row["ccDestParam"] = json!(parameter);
+                row["ccDestChain"] = Value::Null;
+                row["ccDestSlot"] = Value::Null;
+                Ok(())
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_set_cc_depth(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    depth: f32,
+) {
+    if depth.is_finite() {
+        access(handle, (), (), |engine| {
+            if row(engine, track, index).and_then(kind) == Some(0) {
+                let _ = edit_row(engine, track, index, |row| {
+                    row["ccDepth"] = json!(depth.clamp(0.0, 1.0));
+                    Ok(())
+                });
+            }
+        });
+    }
+}
+
+/// # Safety
+/// Non-null outputs must point to one writable, aligned C integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_midi_effect_cc_dest_path(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+    chain: *mut i32,
+    slot: *mut i32,
+) -> i32 {
+    if (!chain.is_null() && !chain.is_aligned()) || (!slot.is_null() && !slot.is_aligned()) {
+        return -1;
+    }
+    read(handle, track, index, -1, |row, code| {
+        for (out, key) in [(chain, "ccDestChain"), (slot, "ccDestSlot")] {
+            if !out.is_null() {
+                let value = if code == 0 {
+                    cc_index(row, key, -1)
+                } else {
+                    -1
+                };
+                unsafe { out.write(value) };
+            }
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_midi_effect_set_cc_dest_path(
+    handle: *mut NotaEngine,
+    track: i32,
+    index: i32,
+    chain: i32,
+    slot: i32,
+) -> i32 {
+    access(handle, -1, -1, |engine| {
+        let Some(row) = row(engine, track, index).filter(|row| kind(row) == Some(0)) else {
+            return -1;
+        };
+        let host = cc_index(row, "ccDestDevice", -2);
+        let Ok(chain_index) = usize::try_from(chain) else {
+            return -1;
+        };
+        if !crate::rack::read_rack(engine, track, host)
+            .is_ok_and(|rack| chain_index < rack.chains.len())
+        {
+            return -1;
+        }
+        edit_row(engine, track, index, |row| {
+            row["ccDestChain"] = json!(chain);
+            row["ccDestSlot"] = json!(slot);
+            Ok(())
+        })
+        .map_or(-1, |()| 0)
+    })
+}

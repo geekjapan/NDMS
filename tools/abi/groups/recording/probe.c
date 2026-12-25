@@ -24,9 +24,58 @@ static int clips(NotaEngine *engine, int index) {
     return info.clip_count;
 }
 
+static void midi_capture(void) {
+    NotaEngine *engine = nota_engine_create();
+    assert(engine);
+    assert(nota_engine_set_offline_render(engine, 1, 48000) == NOTA_OK);
+    const int track = nota_engine_add_instrument_track(engine);
+    assert(track > 0 && nota_track_set_armed(engine, track, 1) == NOTA_OK);
+    float output[2048];
+    assert(nota_transport_play(engine) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, output, 1, 48000) == NOTA_OK);
+    assert(nota_engine_set_recording(engine, 1) == NOTA_OK);
+    assert(nota_engine_note_on(engine, 60, 0.75f) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, output, 1024, 48000) == NOTA_OK);
+    int32_t active = 0, scene = -2;
+    double now = 0.0;
+    NotaRecordHeldNote note;
+    assert(nota_engine_record_held_notes(engine, &note, 1, &active, &scene, &now) == 1);
+    assert(active == track && scene == -1 && note.pitch == 60 && note.source == 0);
+    assert(fabs(note.velocity - 0.75f) < 0.01f && now >= note.start_beat);
+    assert(nota_engine_note_off(engine, 60) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, output, 1, 48000) == NOTA_OK);
+    assert(nota_engine_record_held_notes(engine, NULL, 0, NULL, NULL, NULL) == 0);
+    CALL(nota_engine_record_held_notes);
+    assert(nota_engine_set_recording(engine, 0) == NOTA_OK);
+    assert(nota_track_set_armed(engine, track, 0) == NOTA_OK);
+
+    assert(nota_session_set_launch_quant(engine, 0) == NOTA_OK);
+    assert(nota_session_add_midi_clip(engine, track, 0, 4) == NOTA_OK);
+    NotaNoteData fixture = {.pitch = 64, .length_beats = 0.25, .velocity = 0.5f};
+    assert(nota_session_set_notes(engine, track, 0, &fixture, 1) == NOTA_OK);
+    assert(nota_session_launch_slot(engine, track, 0) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, output, 1024, 48000) == NOTA_OK);
+    assert(nota_engine_set_recording(engine, 1) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, output, 1024, 48000) == NOTA_OK);
+    assert(nota_engine_poll(engine) == NOTA_OK);
+    NotaPassSpan span;
+    assert(nota_engine_session_pass_spans(engine, &span, 1) == 1);
+    assert(span.trackId == track && span.slot == 0 && span.open);
+    assert(span.endBeat > span.startBeat && span.slotPos > 0.0);
+    assert(nota_session_track_back_to_arrangement(engine, track) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, output, 1, 48000) == NOTA_OK);
+    assert(nota_engine_poll(engine) == NOTA_OK);
+    assert(nota_engine_session_pass_spans(engine, &span, 1) == 1 && !span.open);
+    assert(span.endBeat > span.startBeat);
+    CALL(nota_engine_session_pass_spans);
+    assert(nota_engine_set_recording(engine, 0) == NOTA_OK);
+    nota_engine_destroy(engine);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     assert(nota_set_data_dir(argv[1]) == NOTA_OK);
+    midi_capture();
     assert(nota_engine_is_recording(NULL) == 0);
     assert(nota_engine_set_recording(NULL, 1) == NOTA_ERR_INVALID_ARG);
     assert(nota_engine_retry_take(NULL) == 0);
@@ -92,6 +141,7 @@ int main(int argc, char **argv) {
     assert(nota_engine_audio_record_length_beats(engine) == 0.0);
     assert(nota_engine_poll(engine) == NOTA_OK);
     NEAR(nota_engine_audio_record_length_beats(engine), 4.0 / 24000.0);
+    CALL(nota_engine_poll);
     NEAR(nota_engine_audio_record_length_beats_of(engine, mono), 4.0 / 24000.0);
     assert(nota_engine_audio_record_length_beats_of(engine, off) == 0.0);
     CALL(nota_engine_input_block_test);

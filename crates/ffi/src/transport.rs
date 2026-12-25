@@ -3,6 +3,7 @@
 // Legacy transport ABI and meter layout follow Nota ea4778c2.
 
 mod click;
+mod mapping;
 mod presentation;
 mod sections;
 
@@ -255,6 +256,27 @@ fn loop_beat(handle: *const NotaEngine, field: &str) -> f64 {
         engine.document().manifest()["transport"][field]
             .as_f64()
             .unwrap_or(0.0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_set_loop_record_mode(
+    handle: *mut NotaEngine,
+    mode: i32,
+) -> NotaResult {
+    if !(0..=1).contains(&mode) {
+        return NotaResult::InvalidArg;
+    }
+    change(handle, |engine| {
+        engine.transport_runtime.loop_record_replace = mode == 1;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_transport_loop_record_mode(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| {
+        i32::from(engine.transport_runtime.loop_record_replace())
     })
 }
 

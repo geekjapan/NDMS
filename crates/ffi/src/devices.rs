@@ -2,9 +2,11 @@
 // ABI behavior adapted from Nota's nota_engine_device.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod lfo_preview;
 mod midi;
 mod mono_clip;
 mod sidechain;
+mod spectrum;
 mod state_io;
 
 use std::cell::RefCell;
@@ -13,6 +15,7 @@ use std::ffi::{CString, c_char};
 use serde_json::{Value, json};
 
 use crate::state::{Engine, MASTER_TRACK_ID};
+use crate::tracks::identity::{Edit, List, structural_manifest, with_edit};
 use crate::{NotaEngine, NotaResult, access, change};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,18 +224,24 @@ pub(crate) fn remove_audio_effect(
 ) -> Result<(), NotaResult> {
     let index = usize::try_from(index).map_err(|_| NotaResult::InvalidArg)?;
     let node = node_index(engine, track).ok_or(NotaResult::InvalidArg)?;
-    engine.edit_manifest(|manifest| {
-        let track = node.get_mut(manifest);
-        let rows = row_list(track, "devices")?;
-        if index >= rows.len() {
-            return Err(NotaResult::InvalidArg);
-        }
-        rows.remove(index);
-        remap_audio(track, |old| {
-            (old != index).then(|| old - usize::from(old > index))
-        });
-        Ok(())
-    })
+    with_edit(
+        engine,
+        |engine| {
+            engine.edit_manifest(|manifest| {
+                let track = node.get_mut(manifest);
+                let rows = row_list(track, "devices")?;
+                if index >= rows.len() {
+                    return Err(NotaResult::InvalidArg);
+                }
+                rows.remove(index);
+                remap_audio(track, |old| {
+                    (old != index).then(|| old - usize::from(old > index))
+                });
+                Ok(())
+            })
+        },
+        |ids, _| ids.edit(List::Top { track, midi: false }, Edit::Remove(index)),
+    )
 }
 
 pub(crate) fn audio_parameter(
@@ -279,29 +288,39 @@ pub extern "C" fn nota_track_move_device(
 ) -> NotaResult {
     change(handle, |engine| {
         let node = node_index(engine, track).ok_or(NotaResult::InvalidArg)?;
+
+        let count = node.read(engine.document().manifest())["devices"]
+            .as_array()
+            .map_or(0, Vec::len);
         let from = usize::try_from(from).map_err(|_| NotaResult::InvalidArg)?;
-        engine.edit_manifest(|manifest| {
-            let track = node.get_mut(manifest);
-            let rows = row_list(track, "devices")?;
-            if from >= rows.len() {
-                return Err(NotaResult::InvalidArg);
-            }
-            let to = (to.max(0) as usize).min(rows.len() - 1);
-            if from == to {
-                return Ok(());
-            }
-            let value = rows.remove(from);
-            rows.insert(to, value);
-            remap_audio(track, |old| {
-                Some(match old {
-                    value if value == from => to,
-                    value if from < value && value <= to => value - 1,
-                    value if to <= value && value < from => value + 1,
-                    value => value,
+        if from >= count {
+            return Err(NotaResult::InvalidArg);
+        }
+        let to = (to.max(0) as usize).min(count - 1);
+        if from == to {
+            return Ok(());
+        }
+        with_edit(
+            engine,
+            |engine| {
+                structural_manifest(engine, |manifest| {
+                    let track = node.get_mut(manifest);
+                    let rows = row_list(track, "devices")?;
+                    let value = rows.remove(from);
+                    rows.insert(to, value);
+                    remap_audio(track, |old| {
+                        Some(match old {
+                            value if value == from => to,
+                            value if from < value && value <= to => value - 1,
+                            value if to <= value && value < from => value + 1,
+                            value => value,
+                        })
+                    });
+                    Ok(())
                 })
-            });
-            Ok(())
-        })
+            },
+            |ids, _| ids.edit(List::Top { track, midi: false }, Edit::Move(from, to)),
+        )
     })
 }
 
@@ -576,6 +595,14 @@ const INSTRUMENT_NAMES: [&str; 21] = [
 ];
 
 fn instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), NotaResult> {
+    with_edit(
+        engine,
+        |engine| set_instrument(engine, track, kind),
+        |ids, _| ids.replace_instrument(track, None),
+    )
+}
+
+fn set_instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), NotaResult> {
     let node = node_index(engine, track).ok_or(NotaResult::Unknown)?;
     if node.read(engine.document().manifest())["type"].as_i64() != Some(1) {
         return Err(NotaResult::Unknown);
@@ -609,7 +636,7 @@ fn instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), NotaResu
     {
         return Err(NotaResult::Unknown);
     }
-    engine.edit_manifest(|manifest| {
+    structural_manifest(engine, |manifest| {
         let node = node.get_mut(manifest);
         let instrument = match kind {
             1 => json!({"kind":1,"sampler":{"sample":"","rootNote":60,"loop":false,"params":[]}}),

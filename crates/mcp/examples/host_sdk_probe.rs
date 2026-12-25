@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use ndms_engine::Renderer;
+use ndms_export::{ExportOptions, export_mix, export_stems};
+use ndms_mcp::{
+    DownloadCatalog, DownloadEntry, DownloadSource, ExportDepth, ExportFormat, ExportKind,
+    ExportRequest, HostAction, HostOutcome, HostRequestError, McpServer, SessionAction,
+    SessionActionKind, SessionRuntimeView, SessionSlotState, SessionSlotView, TransportView,
+};
+use ndms_project::ProjectDocument;
+use ndms_session::ProjectSession;
+use ndms_transport::TempoMap;
+use serde_json::json;
+
+const RATE: u32 = 48_000;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let document = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "transport":{"bpm":120},
+        "sceneCount":2,
+        "session":{"launchQuant":1,"follow":false},
+        "tracks":[{"type":1,"name":"Synthetic probe", "instrument":{"kind":0},
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                {"pitch":60,"start":0,"length":0.125,"velocity":0.75}
+            ]}],
+            "sessionSlots":[{"scene":0,"lengthBeats":1,"loop":true,"notes":[
+                {"pitch":64,"start":0,"length":0.125,"velocity":0.5}
+            ]}]
+        }]
+    }))?;
+    let mut renderer = Renderer::prepare(&document, RATE)?;
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).ok_or("Missing fixture track")?;
+    let mut server = McpServer::start(0)?;
+    server.set_session_actions(&[
+        SessionActionKind::LaunchScene,
+        SessionActionKind::LaunchSlot,
+        SessionActionKind::LaunchSlotVelocity,
+        SessionActionKind::ReleaseSlot,
+        SessionActionKind::StopSlot,
+        SessionActionKind::StopScene,
+        SessionActionKind::StopAll,
+        SessionActionKind::CancelScene,
+        SessionActionKind::CancelSlot,
+        SessionActionKind::BackToArrangement,
+    ]);
+    server.set_export_requests_enabled(true);
+    server.set_download_catalog(Some(DownloadCatalog::new(
+        vec![DownloadEntry {
+            source: DownloadSource::Skills,
+            id: "synthetic-package".into(),
+            name: "Synthetic package".into(),
+            version: "1.2.3".into(),
+            installed_version: Some("1.2.2".into()),
+            available: true,
+        }],
+        false,
+    )?));
+    server.set_download_requests_enabled(true);
+    let output = tempfile::tempdir()?;
+    let mut block = [[0.0; 2]; 128];
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+    std::thread::spawn(|| {
+        let _ = io::stdin().read(&mut [0]);
+        STOP.store(true, Ordering::Release);
+    });
+    server.poll(&mut session);
+    println!("{}", server.local_addr());
+    while !STOP.load(Ordering::Acquire) {
+        renderer.process_offline(&mut block)?;
+        let mut active_slots = Vec::new();
+        if let Some(scene) = renderer.active_slot(0) {
+            active_slots.push(SessionSlotView {
+                track,
+                scene,
+                state: SessionSlotState::Playing,
+                position_beats: renderer.active_slot_position(0).unwrap_or_default(),
+            });
+        }
+        if let Some(scene) = renderer.pending_slot(0)
+            && !active_slots.iter().any(|slot| slot.scene == scene)
+        {
+            active_slots.push(SessionSlotView {
+                track,
+                scene,
+                state: SessionSlotState::Queued,
+                position_beats: 0.,
+            });
+        }
+        server.set_session_runtime(Some(SessionRuntimeView {
+            stamp: session.stamp(),
+            position_beats: renderer.session_beat(),
+            active_slots,
+        }))?;
+        server.poll_with_host_requests(
+            &mut session,
+            TransportView {
+                playing: true,
+                position_beats: renderer.session_beat(),
+            },
+            |_, _| Err("No system audio output in the fixture".into()),
+            |session, invocation| {
+                invocation.finish(Err("No approved script".into()), session.stamp())
+            },
+            |session, request| {
+                let outcome = match request.action() {
+                    HostAction::Session(action) => playback(&mut renderer, *action, session),
+                    HostAction::Export(request) => export(session, request, output.path()),
+                    HostAction::Downloads(_) => Err(HostRequestError::Denied),
+                };
+                request.finish(outcome, session.stamp());
+            },
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+fn playback(
+    renderer: &mut Renderer,
+    action: SessionAction,
+    session: &ProjectSession,
+) -> Result<HostOutcome, HostRequestError> {
+    let index = |track| {
+        session
+            .track_index(track)
+            .ok_or(HostRequestError::Unavailable)
+    };
+    let failed = |_| HostRequestError::Failed;
+    match action {
+        SessionAction::LaunchScene { scene } => {
+            renderer.queue_scene(scene).map_err(failed)?;
+        }
+        SessionAction::LaunchSlot {
+            track,
+            scene,
+            velocity,
+        } => {
+            renderer
+                .queue_slot_with_velocity(index(track)?, scene, velocity, true)
+                .map_err(failed)?;
+        }
+        SessionAction::ReleaseSlot { track, scene } => {
+            renderer
+                .release_slot(index(track)?, scene)
+                .map_err(failed)?;
+        }
+        SessionAction::StopSlot { track } => {
+            renderer.stop_slot(index(track)?).map_err(failed)?;
+        }
+        SessionAction::CancelScene { scene } => {
+            return Ok(HostOutcome::SessionCancelled(
+                renderer.pending_scene() == Some(scene) && renderer.cancel_scene(),
+            ));
+        }
+        SessionAction::CancelSlot { track, scene } => {
+            let track = index(track)?;
+            return Ok(HostOutcome::SessionCancelled(
+                renderer.pending_slot(track) == Some(scene) && renderer.cancel_slot(track),
+            ));
+        }
+        SessionAction::BackToArrangement { track: Some(track) } => {
+            renderer
+                .return_track_to_arrangement(index(track)?)
+                .map_err(failed)?;
+        }
+        SessionAction::BackToArrangement { track: None } => renderer.return_to_arrangement(),
+        SessionAction::StopScene { scene } => {
+            renderer.stop_scene(scene).map_err(failed)?;
+        }
+        SessionAction::StopAll => {
+            renderer.stop_all_session().map_err(failed)?;
+        }
+    }
+    Ok(HostOutcome::SessionDone)
+}
+
+fn export(
+    session: &ProjectSession,
+    request: &ExportRequest,
+    root: &Path,
+) -> Result<HostOutcome, HostRequestError> {
+    if !matches!(
+        request.suggested_name.as_str(),
+        "Approved mix.wav" | "Approved stems"
+    ) {
+        return Err(HostRequestError::Denied);
+    }
+    use ndms_export::ExportFormat as Format;
+    let format = match (request.format, request.depth) {
+        (ExportFormat::Wav, ExportDepth::Pcm16) => Format::Wav16,
+        (ExportFormat::Wav, ExportDepth::Pcm24) => Format::Wav24,
+        (ExportFormat::Wav, ExportDepth::Float32) => Format::WavF32,
+        (ExportFormat::Flac, ExportDepth::Pcm16) => Format::Flac16,
+        (ExportFormat::Flac, _) => Format::Flac24,
+        (ExportFormat::Mp3, _) => Format::Mp3,
+    };
+    let document = session.document();
+    let tempo =
+        TempoMap::from_manifest(document.manifest()).map_err(|_| HostRequestError::Failed)?;
+    let start = tempo.beat_to_frame(request.start_beat, RATE);
+    let end = tempo.beat_to_frame(request.start_beat + request.total_beats, RATE);
+    let options = ExportOptions {
+        format,
+        sample_rate: RATE,
+        range: Some(start..end),
+        mp3_bitrate_kbps: request.bitrate_kbps,
+        ..ExportOptions::default()
+    };
+    let cancel = AtomicBool::new(false);
+    match request.kind {
+        ExportKind::Master => {
+            let destination = root.join(format!("mix.{}", format.extension()));
+            let report = export_mix(document, &destination, &options, &cancel)
+                .map_err(|_| HostRequestError::Failed)?;
+            let file = std::fs::read(&destination).map_err(|_| HostRequestError::Failed)?;
+            if report.frames != end - start || !file.starts_with(b"RIFF") || file.len() <= 44 {
+                return Err(HostRequestError::Failed);
+            }
+            Ok(HostOutcome::ExportedMaster {
+                receipt: "synthetic-mix".into(),
+            })
+        }
+        ExportKind::Stems => {
+            let report = export_stems(document, &root.join("stems"), &options, &cancel)
+                .map_err(|_| HostRequestError::Failed)?;
+            Ok(HostOutcome::ExportedStems {
+                count: report.files.len() as u32,
+            })
+        }
+    }
+}

@@ -133,6 +133,12 @@ static void restore_cv(NotaEngine *engine, int track, int master) {
     FIELD(NotaCvRoute, mode);
     putchar('\n');
 
+    printf("layout NotaCvRouteInfo %zu %zu", sizeof(NotaCvRouteInfo), _Alignof(NotaCvRouteInfo));
+    FIELD(NotaCvRouteInfo, identity);
+    FIELD(NotaCvRouteInfo, route);
+    FIELD(NotaCvRouteInfo, base);
+    putchar('\n');
+
     int effect = nota_track_add_builtin_device(engine, master, 4);
     assert(effect == 0);
     NotaCvRoute route = {.source_kind = 0, .source_mod = 1, .source_device = -1,
@@ -193,6 +199,296 @@ static void restore_cv(NotaEngine *engine, int track, int master) {
     assert(nota_engine_edit_count(engine) == edits);
     VERIFIED(nota_track_set_cv_link_base);
     VERIFIED(nota_track_cv_link_base);
+
+    const uint64_t identity = nota_routing_cv_id(engine, track, 0);
+    assert(identity != 0 && nota_routing_cv_id(engine, track, 1) == 0);
+    NotaCvRouteInfo info;
+    assert(nota_routing_cv_info(engine, track, 0, &info) == 1 && info.identity == identity &&
+        info.route.target_track == master && info.base == 0.625f);
+    assert(nota_routing_cv_info(engine, track, 1, &info) == 0);
+    float depth = 0.25f;
+    int32_t mode = 12;
+    assert(nota_routing_set_cv_live_settings(engine, track, identity, &depth, &mode) == 0);
+    assert(nota_track_cv_link_depth(engine, track, 0) == -1.0f);
+    mode = 2;
+    assert(nota_routing_set_cv_live_settings(engine, track, identity, &depth, &mode) == 1);
+    assert(nota_routing_cv_info(engine, track, 0, &info) == 1 && info.identity == identity &&
+        info.route.depth == depth && info.route.mode == mode &&
+        nota_engine_edit_count(engine) == edits);
+    VERIFIED(nota_routing_set_cv_live_settings);
+    VERIFIED(nota_routing_cv_info);
+    VERIFIED(nota_routing_cv_id);
+
+    int rack = nota_track_add_builtin_device(engine, master, 5);
+    assert(rack == 1);
+    int chain = nota_rackdev_add_chain(engine, master, rack, -1);
+    assert(chain >= 0);
+    int child = nota_rackdev_add_chain_device(engine, master, rack, chain, 4);
+    assert(child == 0);
+    route.target_device = rack;
+    route.target_chain = chain;
+    route.target_slot = child;
+    assert(nota_routing_restore_cv(engine, track, &route, 0.75f) == 1);
+    assert(nota_routing_cv_info(engine, track, 1, &info) == 1 &&
+        info.identity != 0 && info.identity != identity && info.route.target_track == master &&
+        info.route.target_device == rack && info.route.target_chain == chain &&
+        info.route.target_slot == child && info.base == 0.75f);
+    assert(nota_track_cv_link_path(engine, track, 1, &source_chain, &source_slot, &target_chain, &target_slot) == 0);
+    assert(source_chain == -1 && source_slot == -1 && target_chain == chain && target_slot == child);
+}
+
+#define TOPOLOGY_HEADER(record) printf("layout " #record " %zu %zu", sizeof(record), _Alignof(record))
+static void topology_layouts(void) {
+    TOPOLOGY_HEADER(NotaCvEndpointIdentity);
+    FIELD(NotaCvEndpointIdentity, track); FIELD(NotaCvEndpointIdentity, object);
+    putchar('\n');
+    TOPOLOGY_HEADER(NotaCvPortAddress);
+    FIELD(NotaCvPortAddress, identity); FIELD(NotaCvPortAddress, track); FIELD(NotaCvPortAddress, rack);
+    FIELD(NotaCvPortAddress, chain); FIELD(NotaCvPortAddress, slot); FIELD(NotaCvPortAddress, parameter);
+    FIELD(NotaCvPortAddress, kind);
+    putchar('\n');
+    TOPOLOGY_HEADER(NotaCvTopologyLink);
+    FIELD(NotaCvTopologyLink, source); FIELD(NotaCvTopologyLink, target); FIELD(NotaCvTopologyLink, identity);
+    FIELD(NotaCvTopologyLink, index);
+    putchar('\n');
+    TOPOLOGY_HEADER(NotaModulatorEndpoint);
+    FIELD(NotaModulatorEndpoint, identity); FIELD(NotaModulatorEndpoint, track_identity);
+    FIELD(NotaModulatorEndpoint, track); FIELD(NotaModulatorEndpoint, id);
+    putchar('\n');
+    TOPOLOGY_HEADER(NotaCvTopologyModulator);
+    FIELD(NotaCvTopologyModulator, endpoint); FIELD(NotaCvTopologyModulator, input_a);
+    FIELD(NotaCvTopologyModulator, input_b); FIELD(NotaCvTopologyModulator, kind); FIELD(NotaCvTopologyModulator, inputs);
+    putchar('\n');
+    TOPOLOGY_HEADER(NotaCvTopologySize);
+    FIELD(NotaCvTopologySize, links); FIELD(NotaCvTopologySize, modulators);
+    putchar('\n');
+    TOPOLOGY_HEADER(NotaModulatorInputEdit);
+    FIELD(NotaModulatorInputEdit, target); FIELD(NotaModulatorInputEdit, expected);
+    FIELD(NotaModulatorInputEdit, source); FIELD(NotaModulatorInputEdit, field);
+    putchar('\n');
+}
+
+static void cv_topology(NotaEngine *engine, int source, int master, int idx) {
+    topology_layouts();
+    NotaCvTopologySize required;
+    NotaCvTopologyLink links[16] = {0};
+    NotaCvTopologyModulator modulators[16] = {0};
+    nota_routing_cv_topology(engine, links, 0, modulators, 16, &required);
+    assert(required.links > 1 && required.links <= 16 &&
+        required.modulators > 1 && required.modulators <= 16 && modulators[0].endpoint.identity == 0);
+    nota_routing_cv_topology(engine, links, 16, modulators, 16, &required);
+    uint64_t identity = nota_routing_cv_id(engine, source, idx);
+    const NotaCvTopologyLink *routed = NULL;
+    for (int i = 0; i < required.links; ++i)
+        if (links[i].identity == identity) routed = &links[i];
+    assert(routed && routed->index == idx && routed->source.track == source && routed->source.kind == 5 &&
+        routed->target.track == master && routed->target.kind == 1 && routed->target.parameter == 1);
+    VERIFIED(nota_routing_cv_topology);
+    uint8_t ports[32] = {0};
+    int count = nota_routing_cv_parameter_ports(engine, &routed->target, 0, NULL, 0);
+    assert(count > 15 && count <= 32 && nota_routing_cv_parameter_ports(engine, &routed->target, 0, ports, 32) == count);
+    assert(ports[0] == 3 && ports[15] == 0);
+    NotaCvPortAddress stale = routed->target;
+    stale.identity.object = 0;
+    assert(nota_routing_cv_parameter_ports(engine, &stale, 0, ports, 32) == 0);
+    VERIFIED(nota_routing_cv_parameter_ports);
+    NotaCvRouteInfo info;
+    assert(nota_routing_cv_info(engine, source, idx, &info) == 1);
+    NotaCvRoute route = info.route;
+    route.depth = 0.375f;
+    assert(nota_routing_edit_cv(engine, source, identity, &route, &routed->source.identity,
+        &stale.identity, &info.route) == NOTA_CV_STALE);
+    assert(nota_routing_edit_cv(engine, source, identity, &route, &routed->source.identity,
+        &routed->target.identity, &info.route) == NOTA_CV_CHANGED);
+    assert(nota_routing_edit_cv(engine, source, identity, &route, &routed->source.identity,
+        &routed->target.identity, &route) == NOTA_CV_UNCHANGED);
+    assert(nota_routing_cv_info(engine, source, idx, &info) == 1 && info.identity == identity &&
+        info.route.depth == 0.375f);
+    VERIFIED(nota_routing_edit_cv);
+
+    NotaModulatorEndpoint input;
+    nota_routing_mod_input(engine, source, 2, 10, &input);
+    assert(input.track == source && input.id == 1 && input.identity != 0 && input.track_identity != 0);
+    VERIFIED(nota_routing_mod_input);
+    NotaModulatorInputEdit edit = {.expected=input,.field=10,.source={0,0,-1,-1}};
+    for (int i = 0; i < required.modulators; ++i)
+        if (modulators[i].endpoint.track == source && modulators[i].endpoint.id == 2)
+            edit.target = modulators[i].endpoint;
+    assert(edit.target.identity != 0 && nota_routing_edit_mod_input(engine, source, &edit) == NOTA_MOD_INPUT_CHANGED);
+    assert(nota_routing_edit_mod_input(engine, source, &edit) == NOTA_MOD_INPUT_STALE);
+    nota_routing_mod_input(engine, source, 2, 10, &input);
+    assert(input.identity == 0 && input.track == -1 && input.id == -1);
+    VERIFIED(nota_routing_edit_mod_input);
+}
+
+static void edit_cv_routes(NotaEngine *engine, int source, int master) {
+    const int fx = nota_track_add_builtin_device(engine, source, 4);
+    assert(fx == 0);
+    int idx = nota_track_add_cv_link(engine, source, 1, fx, 0);
+    assert(idx >= 0);
+    VERIFIED(nota_track_add_cv_link);
+    assert(nota_track_add_cv_link_to(engine, source, 1, master, 0, 0) == -1);
+    assert(nota_track_add_cv_link_to(engine, source, 2, master, 0, 0) >= 0);
+    VERIFIED(nota_track_add_cv_link_to);
+    int second = nota_track_add_cv_link_to_target(engine, source, 4, 0, master, 0, 0);
+    assert(second >= 0);
+    VERIFIED(nota_track_add_cv_link_to_target);
+    assert(nota_track_add_cv_link_from_param(engine, source, fx, 0, master, 0, 0) >= 0);
+    VERIFIED(nota_track_add_cv_link_from_param);
+    assert(nota_track_add_cv_link_from_param_target(engine, source, fx, 1, 0, master, 0, 0) >= 0);
+    VERIFIED(nota_track_add_cv_link_from_param_target);
+    assert(nota_track_add_nested_cv_link(engine, source, 0, 1, -1, -1, -1, -1, 0, master, 1, nota_rackdev_chain_count(engine, master, 1) - 1, 0, 0) >= 0);
+    VERIFIED(nota_track_add_nested_cv_link);
+
+    NotaCvRouteInfo prior, current;
+    assert(nota_routing_cv_info(engine, source, idx, &prior) == 1);
+    assert(nota_routing_cv_info(engine, source, second, &current) == 1);
+    assert(nota_routing_set_cv(engine, source, prior.identity, &current.route) == -2);
+    NotaCvRoute route = prior.route;
+    route.target_track = master;
+    route.target_device = 0;
+    route.target_param = 1;
+    route.mode = 2;
+    route.depth = -0.5f;
+    assert(nota_track_set_cv_link_base(engine, source, idx, -6.0f) == NOTA_OK);
+    assert(nota_routing_set_cv(engine, source, prior.identity, &route) == idx);
+    assert(nota_routing_cv_info(engine, source, idx, &current) == 1 &&
+        current.identity == prior.identity && current.route.target_track == master &&
+        current.route.target_param == 1 && current.route.depth == -0.5f);
+    assert(fabsf(nota_device_get_param(engine, source, fx, 0) + 6.0f) < 1e-6f);
+    assert(nota_routing_set_cv(engine, source, 0, &route) == idx);
+    VERIFIED(nota_routing_set_cv);
+    cv_topology(engine, source, master, idx);
+    int chain = nota_rackdev_chain_count(engine, master, 1) - 1;
+    int lane = nota_track_add_nested_automation_lane(engine, master, 2, 1, chain, 0, 0, NULL);
+    assert(lane >= 0 && nota_track_add_nested_automation_lane(engine, master, 2, 1, chain, 0, 0, NULL) == lane);
+    int observed_chain = -1, observed_slot = -1;
+    assert(nota_track_automation_lane_path(engine, master, lane, &observed_chain, &observed_slot) == NOTA_OK &&
+        observed_chain == chain && observed_slot == 0);
+    assert(nota_track_add_nested_automation_lane(engine, master, 0, 1, chain, 0, 0, NULL) == -1);
+    VERIFIED(nota_track_add_nested_automation_lane);
+    assert(nota_routing_remove_cv(engine, source, prior.identity) == 1);
+    assert(nota_routing_remove_cv(engine, source, prior.identity) == 0);
+    VERIFIED(nota_routing_remove_cv);
+    assert(nota_track_remove_cv_link(engine, source, 0) == NOTA_OK);
+    assert(nota_track_remove_cv_link(engine, source, -1) == NOTA_ERR_INVALID_ARG);
+    VERIFIED(nota_track_remove_cv_link);
+}
+
+static void write_automation(const char *path) {
+    NotaEngine *engine = nota_engine_create();
+    assert(engine);
+    const int track = nota_engine_add_audio_track(engine);
+    assert(nota_track_add_audio_clip(engine, track, path, 0) == 0);
+    const int lane = nota_track_add_automation_lane(engine, track, 0, -1, -1);
+    assert(lane == 0);
+    const NotaAutomationPoint initial = {0, 0.5f, 0};
+    assert(nota_track_automation_set_points(engine, track, lane, &initial, 1) == NOTA_OK);
+    assert(nota_transport_play(engine) == NOTA_OK);
+    float automated[1024], touched[1024], resumed[1024];
+    assert(nota_engine_render_offline_at(engine, automated, 512, 48000) == NOTA_OK);
+    assert(nota_transport_seek(engine, 0) == NOTA_OK);
+    nota_track_begin_automation_write(engine, track, 0, -1, -1, "", 0);
+    nota_track_end_automation_write(engine, track, 0, -1, -1, "");
+    assert(nota_engine_automation_overridden(engine) == 1);
+    VERIFIED(nota_engine_automation_overridden);
+    assert(nota_engine_automation_override_count(engine) == 1);
+    VERIFIED(nota_engine_automation_override_count);
+    int actual_track = -1, actual_lane = -1;
+    assert(nota_engine_automation_override_at(engine, 0, &actual_track, &actual_lane) == 1);
+    assert(actual_track == track && actual_lane == lane);
+    assert(nota_engine_automation_override_at(engine, 1, NULL, NULL) == 0);
+    VERIFIED(nota_engine_automation_override_at);
+    assert(nota_track_set_volume(engine, track, 1.0f) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, touched, 512, 48000) == NOTA_OK);
+    assert(touched[700] > 0.1f && fabsf(0.5f * touched[700] - automated[700]) < 1e-6f);
+    assert(nota_track_reenable_automation_lane(engine, track, lane) == 1);
+    assert(nota_track_reenable_automation_lane(engine, track, lane) == 0);
+    VERIFIED(nota_track_reenable_automation_lane);
+    assert(nota_transport_seek(engine, 0) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, resumed, 512, 48000) == NOTA_OK);
+    assert(fabsf(resumed[700] - automated[700]) < 1e-6f);
+    nota_track_begin_automation_write(engine, track, 0, -1, -1, NULL, 0);
+    nota_engine_reenable_automation(engine);
+    assert(nota_engine_automation_override_count(engine) == 0);
+    VERIFIED(nota_engine_reenable_automation);
+
+    nota_engine_set_automation_record(engine, 1);
+    assert(nota_engine_automation_record(engine) == 1);
+    VERIFIED(nota_engine_set_automation_record);
+    assert(nota_transport_seek(engine, 0.02) == NOTA_OK);
+    const double click_beat = nota_transport_position_beats(engine);
+    nota_track_begin_automation_write(engine, track, 0, -1, -1, "", 0);
+    assert(nota_track_set_volume(engine, track, 0.75f) == NOTA_OK);
+    nota_track_end_automation_write(engine, track, 0, -1, -1, "");
+    NotaAutomationPoint points[8];
+    int count = nota_track_automation_get_points(engine, track, lane, points, 8);
+    assert(count == 3 && fabs(points[1].beat - click_beat) < 0.0001 &&
+        points[1].beat == points[2].beat && points[1].value == 0.5f && points[2].value == 0.75f);
+    VERIFIED(nota_track_begin_automation_write);
+    VERIFIED(nota_track_end_automation_write);
+
+    nota_track_begin_automation_write(engine, track, 1, -1, -1, "", 1);
+    assert(nota_track_set_pan(engine, track, 0.33f) == NOTA_OK);
+    nota_track_end_automation_write(engine, track, 1, -1, -1, "");
+    assert(nota_transport_seek(engine, 0.03) == NOTA_OK);
+    assert(nota_engine_poll(engine) == NOTA_OK);
+    assert(nota_track_automation_get_points(engine, track, 1, points, 8) == 1);
+    assert(fabsf(points[0].value - 0.33f) < 1e-6f);
+    assert(nota_transport_stop(engine) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, resumed, 512, 48000) == NOTA_OK);
+    assert(nota_engine_poll(engine) == NOTA_OK);
+    assert(nota_track_automation_get_points(engine, track, 1, points, 8) == 1);
+    nota_engine_set_automation_record(engine, 0);
+    assert(nota_engine_automation_record(engine) == 0);
+    VERIFIED(nota_engine_automation_record);
+    nota_engine_destroy(engine);
+}
+
+static void read_scope(void) {
+    printf("layout NotaScopeTraceInfo %zu %zu", sizeof(NotaScopeTraceInfo), _Alignof(NotaScopeTraceInfo));
+    FIELD(NotaScopeTraceInfo, window_seconds);
+    FIELD(NotaScopeTraceInfo, count);
+    FIELD(NotaScopeTraceInfo, zoom);
+    FIELD(NotaScopeTraceInfo, triggered);
+    putchar('\n');
+    NotaEngine* engine = nota_engine_create();
+    assert(engine);
+    assert(nota_scope_history_capacity() == 8192);
+    VERIFIED(nota_scope_history_capacity);
+    int track = nota_engine_add_audio_track(engine);
+    int macro = nota_track_add_modulator(engine, track, 4);
+    int scope = nota_track_add_modulator(engine, track, 6);
+    assert(macro > 0 && scope > 0);
+    assert(nota_track_modulator_set(engine, track, macro, 4, 0.75f) == NOTA_OK);
+    assert(nota_routing_set_mod_input(engine, track, scope, 10, macro) == 1);
+    assert(nota_track_modulator_value(engine, track, macro) == 0.75f);
+    assert(nota_track_modulator_value(engine, track, scope) == 0.0f);
+    assert(nota_track_modulator_set(engine, track, scope, 13, 250.0f) == NOTA_OK);
+    assert(nota_track_modulator_set(engine, track, scope, 17, 1.0f) == NOTA_OK);
+    float values[8], dts[8], stereo[1024];
+    assert(nota_track_modulator_scope(engine, track, scope, values, 8) == 0);
+    assert(nota_transport_play(engine) == NOTA_OK);
+    assert(nota_engine_render_offline_at(engine, stereo, 512, 48000) == NOTA_OK);
+    assert(nota_track_modulator_value(engine, track, scope) == 0.75f);
+    VERIFIED(nota_track_modulator_value);
+    int count = nota_track_modulator_scope(engine, track, scope, values, 8);
+    assert(count > 0 && values[count - 1] == 0.75f);
+    VERIFIED(nota_track_modulator_scope);
+    int timed = nota_track_modulator_scope_timed(engine, track, scope, values, dts, 8);
+    assert(timed == count && values[timed - 1] == 0.75f && dts[timed - 1] > 0.0f);
+    VERIFIED(nota_track_modulator_scope_timed);
+    const float held[] = {-1.0f, 0.5f, 1.0f, -0.5f, 0.5f, -1.0f, 1.0f};
+    const float held_dts[] = {0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f};
+    double x[8];
+    NotaScopeTraceInfo info;
+    nota_track_modulator_scope_trace(engine, track, scope, x, values, 8, held, held_dts, 7, &info);
+    assert(info.window_seconds == 0.25 && info.count == 4 && info.zoom == 1 && info.triggered);
+    assert(x[0] == -0.25 && x[3] == 1.25 && values[0] == -0.5f && values[3] == 1.0f);
+    nota_track_modulator_scope_trace(engine, track, scope, NULL, NULL, 0, NULL, NULL, -1, &info);
+    assert(info.window_seconds == 0.25 && info.count == 0 && info.zoom == 1 && !info.triggered);
+    VERIFIED(nota_track_modulator_scope_trace);
+    nota_engine_destroy(engine);
 }
 
 int main(int argc, char **argv) {
@@ -294,5 +590,23 @@ int main(int argc, char **argv) {
     assert(nota_tempo_bpm_at(engine, 0.0) == nota_tempo_bpm_at(engine, 1.0));
     restore_modulators(engine, track, master);
     restore_cv(engine, track, master);
+    edit_cv_routes(engine, track, master);
     nota_engine_destroy(engine);
+    write_automation(path);
+    read_scope();
+    NotaEngine *diagnostics = nota_engine_create();
+    assert(diagnostics);
+    assert(nota_engine_automation_selftest(diagnostics) == 1);
+    VERIFIED(nota_engine_automation_selftest);
+    assert(nota_engine_automation_curve_selftest(diagnostics) == 1);
+    VERIFIED(nota_engine_automation_curve_selftest);
+    assert(nota_engine_automation_device_remap_selftest(diagnostics) == 1);
+    VERIFIED(nota_engine_automation_device_remap_selftest);
+    assert(nota_engine_automation_write_selftest(diagnostics) == 1);
+    VERIFIED(nota_engine_automation_write_selftest);
+    assert(nota_engine_modulation_selftest(diagnostics) == 1);
+    VERIFIED(nota_engine_modulation_selftest);
+    assert(nota_engine_rack_selftest(diagnostics) == 1);
+    VERIFIED(nota_engine_rack_selftest);
+    nota_engine_destroy(diagnostics);
 }

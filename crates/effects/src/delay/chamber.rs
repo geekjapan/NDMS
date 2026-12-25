@@ -6,6 +6,8 @@ mod algo;
 mod ir;
 mod kernel;
 
+use std::sync::Arc;
+
 use super::{Ring, Sleep, exp_map, finite, index, normalized, silent, tanh_precise};
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
 
@@ -131,13 +133,13 @@ pub(super) fn prepare(
     let rate = f64::from(spec.sample_rate);
     let user_ir = ir::decode(state.bytes)?;
     let choice = (params[6] * 16.0).round() as usize;
-    let impulse = if choice < 16 {
-        ir::builtin(choice)
+    let show = if choice < 16 {
+        Some(ir::builtin(choice))
     } else {
-        user_ir
-            .as_ref()
-            .ok_or_else(|| EffectError::Invalid("Chamber user IR is missing".into()))?
+        user_ir.as_ref()
     };
+    let absent = ir::Source::silent(rate);
+    let impulse = show.unwrap_or(&absent);
     let true_stereo = params[14] >= 0.5;
     use kernel::Path;
     let mono = true_stereo && impulse.channels.len() == 2;
@@ -241,9 +243,31 @@ pub(super) fn prepare(
     } else {
         4096
     };
-    let response = ir::shape(impulse, &channels, &shape, rate);
+    let response = if show.is_some() {
+        ir::shape(impulse, &channels, &shape, rate)
+    } else {
+        Vec::new()
+    };
+    let result_wave = if response.is_empty() {
+        None
+    } else {
+        let right = if response.len() == 4 {
+            3
+        } else {
+            response.len() - 1
+        };
+        Some(channel_envelope(&[&response[0], &response[right]]))
+    };
+    let kernel = kernel::Kernel::new(&response, paths, mono, params[44] >= 0.5, big);
     Ok(Box::new(Chamber {
         params,
+        shown: Arc::new(ChamberWaves {
+            choice,
+            user_ir,
+            result_wave,
+        }),
+        preview_generation: 1,
+        meter: None,
         binary_state: state
             .bytes
             .filter(|bytes| !bytes.is_empty())
@@ -251,7 +275,7 @@ pub(super) fn prepare(
             .to_vec(),
         rate,
         spb: rate * 0.5,
-        kernel: kernel::Kernel::new(&response, paths, mono, params[44] >= 0.5, big),
+        kernel,
         algo: algo::Algo::new(rate),
         predelay: std::array::from_fn(|_| Predelay::new(rate)),
         eq: std::array::from_fn(|_| Biquad::default()),
@@ -468,6 +492,9 @@ impl Default for Mix {
 struct Chamber {
     params: [f32; 46],
     binary_state: Vec<u8>,
+    shown: Arc<ChamberWaves>,
+    preview_generation: u32,
+    meter: Option<[f32; 4]>,
     rate: f64,
     spb: f64,
     kernel: kernel::Kernel,
@@ -512,6 +539,80 @@ fn equalize(filters: &mut [Biquad; 4], mut sample: Frame) -> Frame {
     sample
 }
 
+struct ChamberWaves {
+    choice: usize,
+    user_ir: Option<ir::Source>,
+    result_wave: Option<[f32; 512]>,
+}
+
+impl ChamberWaves {
+    fn source(&self) -> Option<&ir::Source> {
+        if self.choice < 16 {
+            Some(ir::builtin(self.choice))
+        } else {
+            self.user_ir.as_ref()
+        }
+    }
+
+    fn read(&self, layer: i32, output: &mut [f32]) -> usize {
+        if layer == 2 {
+            let Some(wave) = &self.result_wave else {
+                return 0;
+            };
+            envelope(output, wave.len(), |frame| wave[frame], 1.0);
+        } else {
+            let Some(source) = self.source() else {
+                return 0;
+            };
+            let count = source.channels.len();
+            let channel = if layer <= 0 {
+                0
+            } else if count >= 4 {
+                3
+            } else if count >= 2 {
+                1
+            } else {
+                0
+            };
+            let samples = &source.channels[channel];
+            let peak = samples.iter().map(|s| s.abs()).fold(1e-9, f32::max);
+            envelope(
+                output,
+                samples.len(),
+                |frame| samples[frame].abs(),
+                peak.recip(),
+            );
+        }
+        output.len()
+    }
+}
+
+fn envelope(output: &mut [f32], frames: usize, sample: impl Fn(usize) -> f32, scale: f32) {
+    let count = output.len();
+    for (index, sample_out) in output.iter_mut().enumerate() {
+        let a = (frames as u64 * index as u64 / count as u64) as usize;
+        let z = (frames as u64 * (index + 1) as u64 / count as u64) as usize;
+        *sample_out = (a..z.max(a + 1)).map(&sample).fold(0.0, f32::max) * scale;
+    }
+}
+
+fn channel_envelope(channels: &[&[f32]]) -> [f32; 512] {
+    let mut output = [0.0; 512];
+    envelope(
+        &mut output,
+        channels[0].len(),
+        |frame| {
+            channels
+                .iter()
+                .map(|channel| channel[frame].abs())
+                .fold(0.0, f32::max)
+        },
+        1.0,
+    );
+    let peak = output.iter().copied().fold(1e-12, f32::max);
+    output.map(|value| value / peak)
+}
+
 impl Processor for Chamber {
     fn parameter_count(&self) -> u32 {
         DEFAULTS.len() as u32
@@ -528,8 +629,128 @@ impl Processor for Chamber {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         if self.supports_parameter(index) && value.is_finite() {
-            self.params[index as usize] = value.clamp(0.0, 1.0);
+            let value = value.clamp(0.0, 1.0);
+            if matches!(index, 15..=19 | 22..=24 | 26..=31) && self.params[index as usize] != value
+            {
+                self.preview_generation = (self.preview_generation + 1) % 1_000_000;
+            }
+            self.params[index as usize] = value;
             self.sleep = Sleep::default();
+        }
+    }
+
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Fixed(22))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert([0.0; 4]);
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        let shown = Arc::clone(&self.shown);
+        Some(crate::LayerWaves::from_static(move |layer, output| {
+            if layer == 3 {
+                0
+            } else {
+                shown.read(layer, output)
+            }
+        }))
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(5)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let [wet, left, right, input] = self.meter.unwrap_or([0.0; 4]);
+        let (seconds, rate, channels) = self.shown.source().map_or((0.0, 0.0, 0.0), |source| {
+            (
+                source.channels[0].len() as f64 / source.rate,
+                source.rate,
+                source.channels.len() as f64,
+            )
+        });
+        let kernel_seconds = self.kernel.length as f64 / self.rate;
+        let block = if self.rate <= 50_000.0 {
+            1024.0
+        } else if self.rate <= 100_000.0 {
+            2048.0
+        } else {
+            4096.0
+        };
+        output.copy_from_slice(&[
+            wet,
+            wet,
+            left,
+            right,
+            -20.0 * self.mix.duck_gain.max(1e-6).log10(),
+            0.0,
+            self.kernel.latency as f32,
+            self.rate as f32,
+            0.0,
+            seconds as f32,
+            rate as f32,
+            channels as f32,
+            kernel_seconds as f32,
+            (self.rate * 60.0 / self.spb) as f32,
+            f32::from(u8::from(self.params[24] >= 0.5)),
+            block,
+            f32::from(u8::from(self.shown.user_ir.is_some())),
+            input,
+            f32::from(u8::from(self.kernel.length > 0)),
+            kernel_seconds as f32,
+            algo::Control::new(&self.params).preview_seconds() as f32,
+            self.preview_generation as f32,
+        ]);
+    }
+
+    fn read_layer_wave(&self, layer: i32, output: &mut [f32]) -> usize {
+        match layer {
+            3 => {
+                if output.is_empty() {
+                    return 0;
+                }
+                let rate = 16_000.0;
+                let control = algo::Control::new(&self.params);
+                let frames = (control.preview_seconds() * rate) as usize;
+                let mut preview = algo::Algo::new(rate);
+                preview.reset(true);
+                let mut pcm = vec![[0.0; 2]; frames];
+                pcm[0] = [1.0; 2];
+                for chunk in pcm.chunks_mut(256) {
+                    preview.process(chunk, &control);
+                }
+                let mut wave = [0.0; 512];
+                envelope(
+                    &mut wave,
+                    frames,
+                    |index| pcm[index][0].abs().max(pcm[index][1].abs()),
+                    1.0,
+                );
+                let peak = wave.iter().copied().fold(1e-12, f32::max);
+                envelope(output, wave.len(), |frame| wave[frame], peak.recip());
+            }
+            _ => return self.shown.read(layer, output),
+        }
+        output.len()
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        let choice = (self.params[6] * 16.0).round() as usize;
+        let user = self.shown.user_ir.as_ref().map(|ir| ir.name.as_str());
+        let item = ir::info(choice);
+        match id {
+            0 => Some(
+                item.map(|(name, _)| name)
+                    .or(user)
+                    .unwrap_or("User IR — none loaded")
+                    .into(),
+            ),
+            1 => Some(item.map_or("USER", |(_, category)| category).into()),
+            2 => Some(user.unwrap_or_default().into()),
+            10 => Some(ir::catalog()),
+            _ => None,
         }
     }
 
@@ -538,6 +759,9 @@ impl Processor for Chamber {
     }
 
     fn reset(&mut self) {
+        if let Some(meter) = &mut self.meter {
+            *meter = [0.0; 4];
+        }
         self.spb = self.rate * 0.5;
         self.kernel.reset();
         self.algo.reset(true);
@@ -639,6 +863,8 @@ impl Processor for Chamber {
             self.algo.reset(false);
         }
         let mut output_peak = 0.0_f32;
+        let mut meter = [0.0_f32; 4];
+        let decay = (-(frames.len() as f64) / (0.3 * rate)).exp() as f32;
         let mut feed_peak = 0.0_f32;
         let feed_target: f32 = if freeze && p[25] < 0.5 { 0.0 } else { 1.0 };
         for frames in frames.chunks_mut(CHUNK) {
@@ -649,6 +875,9 @@ impl Processor for Chamber {
             for (i, frame) in frames.iter_mut().enumerate() {
                 *frame = frame.map(finite);
                 let peak = frame[0].abs().max(frame[1].abs());
+                if self.meter.is_some() {
+                    meter[3] = meter[3].max(peak);
+                }
                 let detector_coeff = if peak > mix.duck_env {
                     duck_attack
                 } else {
@@ -725,6 +954,9 @@ impl Processor for Chamber {
                 let mut result = [mid + side, mid - side];
                 for (sample, dry) in result.iter_mut().zip(*frame) {
                     let wet = soft_clip(*sample * mix.duck_gain) * mix.wet;
+                    if self.meter.is_some() {
+                        meter[0] = meter[0].max(wet.abs());
+                    }
                     *sample = dry.mul_add(mix.dry, wet);
                 }
                 if eq_position == 2 {
@@ -732,9 +964,18 @@ impl Processor for Chamber {
                 }
                 *frame = result.map(|sample| finite(sample * mix.output));
                 output_peak = output_peak.max(frame[0].abs()).max(frame[1].abs());
+                if self.meter.is_some() {
+                    meter[1] = meter[1].max(frame[0].abs());
+                    meter[2] = meter[2].max(frame[1].abs());
+                }
             }
         }
 
+        if let Some(held) = &mut self.meter {
+            for (held, peak) in held.iter_mut().zip(meter) {
+                *held = peak.max(*held * decay);
+            }
+        }
         if !conv_on && mix.conv_active && mix.conv < 1.0e-4 {
             mix.conv_active = false;
             mix.conv = 0.0;

@@ -9,6 +9,62 @@
 
 #define CALL(name) puts("call " #name)
 
+static void asio_capability(NotaEngine* engine) {
+    assert(nota_audio_asio_available() == 0);
+    CALL(nota_audio_asio_available);
+    assert(nota_audio_system(engine) == 0 && nota_audio_active_system(engine) == 0);
+    assert(nota_audio_system(NULL) == 0 && nota_audio_active_system(NULL) == 0);
+    assert(nota_audio_set_system(NULL, 1) == NOTA_ERR_INVALID_ARG);
+    assert(nota_audio_set_system(engine, 1) == NOTA_OK);
+    assert(nota_audio_system(engine) == 0 && nota_audio_active_system(engine) == 0);
+    assert(nota_audio_set_system(engine, -1) == NOTA_OK && nota_audio_system(engine) == 0);
+    CALL(nota_audio_set_system);
+    CALL(nota_audio_system);
+    CALL(nota_audio_active_system);
+
+    assert(nota_audio_asio_driver_count() == 0);
+    assert(nota_audio_asio_driver_id(-1) == NULL && nota_audio_asio_driver_id(0) == NULL);
+    assert(nota_audio_asio_driver_name(-1) == NULL && nota_audio_asio_driver_name(0) == NULL);
+    CALL(nota_audio_asio_driver_count);
+    CALL(nota_audio_asio_driver_id);
+    CALL(nota_audio_asio_driver_name);
+    assert(nota_audio_set_asio_driver(NULL, "") == NOTA_ERR_INVALID_ARG);
+    assert(nota_audio_set_asio_driver(engine, "fake:unavailable") == NOTA_OK);
+    assert(strcmp(nota_audio_asio_driver(engine), "") == 0);
+    assert(nota_audio_set_asio_driver(engine, NULL) == NOTA_OK);
+    assert(strcmp(nota_audio_asio_driver(NULL), "") == 0);
+    CALL(nota_audio_set_asio_driver);
+    CALL(nota_audio_asio_driver);
+
+    assert(nota_audio_asio_channel_count(NULL, 1) == 0);
+    assert(nota_audio_set_asio_pair(NULL, 1, 0) == NOTA_ERR_INVALID_ARG);
+    for (int input = 0; input < 2; input++) {
+        assert(nota_audio_asio_channel_count(engine, input) == 0);
+        assert(nota_audio_asio_channel_name(engine, input, 0) == NULL);
+        assert(nota_audio_asio_channel_name(engine, input, -1) == NULL);
+        assert(nota_audio_set_asio_pair(engine, input, -1) == NOTA_ERR_INVALID_ARG);
+        assert(nota_audio_set_asio_pair(engine, input, 4) == NOTA_OK);
+        assert(nota_audio_asio_pair(engine, input) == 0 && nota_audio_asio_pair(NULL, input) == 0);
+    }
+    CALL(nota_audio_asio_channel_count);
+    CALL(nota_audio_asio_channel_name);
+    CALL(nota_audio_set_asio_pair);
+    CALL(nota_audio_asio_pair);
+
+    assert(nota_audio_asio_open_control_panel(NULL) == NOTA_ERR_INVALID_ARG);
+    assert(nota_audio_asio_open_control_panel(engine) == NOTA_ERR_AUDIO_DEVICE);
+    assert(!nota_audio_asio_panel_open(engine) && !nota_audio_asio_panel_open(NULL));
+    CALL(nota_audio_asio_open_control_panel);
+    CALL(nota_audio_asio_panel_open);
+
+    assert(nota_audio_input_latency_frames(NULL) == 0);
+    assert(nota_audio_input_latency_frames(engine) == 0);
+    nota_engine_set_test_input_device(engine, 4);
+    assert(nota_audio_input_latency_frames(engine) == 0);
+    nota_engine_set_test_input_device(engine, 0);
+    CALL(nota_audio_input_latency_frames);
+}
+
 static void device_settings(NotaEngine* engine) {
     assert(nota_audio_output_device_count() == 0);
     CALL(nota_audio_output_device_count);
@@ -215,6 +271,7 @@ static void surface(NotaEngine* engine) {
 int main(void) {
     NotaEngine* engine = nota_engine_create();
     assert(engine);
+    asio_capability(engine);
     device_settings(engine);
     midi_settings(engine);
     surface(engine);

@@ -9,20 +9,30 @@ mod hosted;
 mod instrument;
 mod live_midi;
 pub use live_midi::{
-    ControllerReceipts, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent, LiveMidiKind,
-    MidiWireEvent, SoundingNotes,
+    ControllerReceipts, InstrumentReadback, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent,
+    LiveMidiKind, MidiWireEvent,
 };
+mod midi_effects;
+pub use midi_effects::MidiEffectReadback;
+pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod metronome;
 mod modulation;
 pub use metronome::ClickDestination;
 mod prepare;
 mod rack;
+mod rack_observation;
+pub use rack_observation::{RackAddress, RackObserver};
 mod session_playback;
+mod streaming;
+pub use streaming::{
+    MAX_STREAMED_CLIPS, StreamingCancellation, StreamingObserver, StreamingPolicy, StreamingStats,
+};
 
 use std::{
     collections::{BTreeMap, TryReserveError},
     fmt,
     ops::Range,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -53,9 +63,10 @@ use ndms_midi::MidiError;
 use ndms_midi_effects::MidiEffectError;
 use ndms_project::{ProjectDocument, ProjectError};
 use ndms_transport::TimeError;
+use streaming::StreamConfig;
 use thiserror::Error;
 
-pub use session_playback::{SceneError, SessionTransition};
+pub use session_playback::{SceneError, SessionMeter, SessionTransition};
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -81,6 +92,10 @@ pub enum RenderError {
         #[source]
         source: MediaError,
     },
+    #[error("cannot start WAV streaming worker: {0}")]
+    StreamWorker(#[source] std::io::Error),
+    #[error("{0}")]
+    Streaming(&'static str),
     #[error(transparent)]
     Tempo(#[from] TimeError),
     #[error(transparent)]
@@ -151,6 +166,7 @@ pub struct Renderer {
     tracks: Vec<TrackSource>,
     mixer: Mixer,
     effects: Effects,
+    midi_cc: Vec<Vec<midi_effects::CcRoute>>,
     modulation: Option<Modulation>,
     metronome: Option<metronome::Metronome>,
     tempo: ndms_transport::TempoMap,
@@ -163,6 +179,8 @@ pub struct Renderer {
     session_audio: Option<Vec<Vec<SessionClip>>>,
     blocked_audio_session: bool,
     session_clock_conflict: bool,
+    streams: Option<streaming::Streams>,
+    streaming_observer: StreamingObserver,
 }
 
 impl fmt::Debug for Renderer {
@@ -195,6 +213,75 @@ impl Renderer {
             BTreeMap::new(),
             HostedInserts::default(),
             custom,
+            StreamConfig::default(),
+        )
+    }
+
+    /// Prepare an arrangement graph with an explicit sample storage policy.
+    pub fn prepare_with_streaming(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        policy: StreamingPolicy,
+    ) -> Result<Self, RenderError> {
+        prepare::renderer(
+            doc,
+            sample_rate,
+            BTreeMap::new(),
+            HostedInserts::default(),
+            &CustomPrograms::default(),
+            StreamConfig {
+                default: policy,
+                overrides: None,
+            },
+        )
+    }
+
+    /// Resolve individual storage choices before applying the fallback policy.
+    /// Keys are paths returned by `ProjectDocument::resolve_sample`.
+    pub fn prepare_with_streaming_overrides(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        fallback: StreamingPolicy,
+        overrides: &BTreeMap<PathBuf, StreamingPolicy>,
+    ) -> Result<Self, RenderError> {
+        Self::prepare_with_sources(
+            doc,
+            sample_rate,
+            [],
+            &CustomPrograms::default(),
+            fallback,
+            overrides,
+        )
+    }
+
+    /// Compose per-path storage, frozen PCM and independently authorized custom programs.
+    /// Frozen captures are anchored at zero with cumulative latency in render-rate frames.
+    pub fn prepare_with_sources(
+        doc: &ProjectDocument,
+        sample_rate: u32,
+        frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
+        custom: &CustomPrograms,
+        fallback: StreamingPolicy,
+        overrides: &BTreeMap<PathBuf, StreamingPolicy>,
+    ) -> Result<Self, RenderError> {
+        let mut tracks = BTreeMap::new();
+        for (track, audio, latency) in frozen {
+            if tracks.insert(track, (audio, latency)).is_some() {
+                return Err(RenderError::InvalidSetting(format!(
+                    "duplicate frozen track index {track}"
+                )));
+            }
+        }
+        prepare::renderer(
+            doc,
+            sample_rate,
+            tracks,
+            HostedInserts::default(),
+            custom,
+            StreamConfig {
+                default: fallback,
+                overrides: Some(overrides),
+            },
         )
     }
 
@@ -227,7 +314,14 @@ impl Renderer {
         hosted: HostedInserts,
         custom: &CustomPrograms,
     ) -> Result<Self, RenderError> {
-        prepare::renderer(doc, rate, BTreeMap::new(), hosted, custom)
+        prepare::renderer(
+            doc,
+            rate,
+            BTreeMap::new(),
+            hosted,
+            custom,
+            StreamConfig::default(),
+        )
     }
 
     #[cfg(unix)]
@@ -270,20 +364,13 @@ impl Renderer {
         sample_rate: u32,
         frozen: impl IntoIterator<Item = (usize, Arc<Audio>, usize)>,
     ) -> Result<Self, RenderError> {
-        let mut tracks = BTreeMap::new();
-        for (track, audio, latency) in frozen {
-            if tracks.insert(track, (audio, latency)).is_some() {
-                return Err(RenderError::InvalidSetting(format!(
-                    "duplicate frozen track index {track}"
-                )));
-            }
-        }
-        prepare::renderer(
+        Self::prepare_with_sources(
             doc,
             sample_rate,
-            tracks,
-            HostedInserts::default(),
+            frozen,
             &CustomPrograms::default(),
+            StreamingPolicy::Memory,
+            &BTreeMap::new(),
         )
     }
 
@@ -457,7 +544,7 @@ impl Renderer {
                     modulation.chase();
                 }
                 if let Some(metronome) = &mut self.metronome {
-                    metronome.reset_pulse(self.tempo.frame_to_beat(start, self.sample_rate));
+                    metronome.reset_pulse(self.tempo.frame_to_beat(start, self.sample_rate), None);
                 }
                 self.position = start;
             }
@@ -490,6 +577,7 @@ impl Renderer {
             let Self {
                 mixer,
                 effects,
+                midi_cc,
                 modulation,
                 metronome,
                 tracks,
@@ -507,12 +595,18 @@ impl Renderer {
                 modulation.as_mut().map_or((None, None), |modulation| {
                     (Some(&mut modulation.level), Some(&mut modulation.midi))
                 });
+            let clocks = if preview {
+                &[][..]
+            } else {
+                midi.as_ref().map_or(&[][..], MidiRender::clocks)
+            };
+            let session_meter = midi.as_ref().and_then(|midi| midi.player.scene_meter());
+            effects.set_session_meter(start, session_meter, clocks);
             let click = (!preview)
                 .then_some(metronome.as_mut())
                 .flatten()
                 .map(|metronome| {
-                    let clocks = midi.as_ref().map_or(&[][..], MidiRender::clocks);
-                    metronome.render(start, output.len(), tempo, clocks)
+                    metronome.render(start, output.len(), tempo, clocks, session_meter)
                 });
             mixer.process_inserts_with_aux(
                 start,
@@ -521,10 +615,12 @@ impl Renderer {
                 |index, start, frames| match &mut tracks[index] {
                     TrackSource::Instrument(instrument) => {
                         if let Some(midi) = midi.as_mut() {
+                            midi_effects::update_cc(&midi_cc[index], instrument, true);
                             let events =
                                 midi.process(instrument, tempo, *sample_rate, index, start, frames);
                             *faulted |= events.is_none();
                             *custom_fault |= instrument.custom_faulted();
+                            midi_effects::update_cc(&midi_cc[index], instrument, false);
                             if let Some(events) = events
                                 && let Some(signals) = midi_signals.as_deref_mut()
                                 && let Some(signal) = signals[index].as_mut()
@@ -550,7 +646,11 @@ impl Renderer {
                     _ => {}
                 },
                 |id, start, frames, key, params| {
-                    insert_fault |= effects.process(id, start, frames, key, params);
+                    let routes = match id.node {
+                        NodeId::Track(track) => midi_cc[track].as_slice(),
+                        NodeId::Master => &[],
+                    };
+                    insert_fault |= effects.process(id, start, frames, key, params, routes);
                 },
                 (tap, |node, start, frames| {
                     if let NodeId::Track(index) = node
@@ -727,7 +827,12 @@ impl Renderer {
             modulation.reset();
         }
         if let Some(metronome) = &mut self.metronome {
-            metronome.seek(self.tempo.frame_to_beat(frame, self.sample_rate));
+            metronome.seek(
+                self.tempo.frame_to_beat(frame, self.sample_rate),
+                self.midi
+                    .as_ref()
+                    .and_then(|midi| midi.player.scene_meter()),
+            );
         }
         self.loop_armed = self
             .loop_window
@@ -737,6 +842,15 @@ impl Renderer {
         self.custom_fault = false;
         self.arrangement_running = true;
         self.position = frame;
+        if self.streams.is_some() {
+            for clip in self.arrangement_audio_clips() {
+                if let Some((pages, window)) =
+                    clip.stream_window(frame..frame.saturating_add(MIX_FRAMES as u64))
+                {
+                    pages.request(window, false);
+                }
+            }
+        }
     }
 
     fn reset_instruments(&mut self, frame: u64) {
@@ -781,8 +895,73 @@ impl Renderer {
         self.duration
     }
 
-    /// Render a fixed number of frames from the current playhead position.
-    pub fn render(&mut self, frames: usize, block_size: usize) -> Result<Audio, RenderError> {
+    fn arrangement_audio_clips(&self) -> impl Iterator<Item = &Clip> {
+        self.tracks
+            .iter()
+            .filter_map(|track| {
+                if let TrackSource::Clips(clips) = track {
+                    Some(clips)
+                } else {
+                    None
+                }
+            })
+            .flatten()
+    }
+
+    fn prime_streaming(&self) -> Result<(), RenderError> {
+        if let Some(streams) = &self.streams {
+            for clip in self.arrangement_audio_clips() {
+                let frame = clip.start_frame();
+                if let Some((pages, window)) =
+                    clip.stream_window(frame..frame.saturating_add(MIX_FRAMES as u64))
+                {
+                    streams.wait(pages, pages.preroll_window(window))?;
+                    pages.request(window, false);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Block on the control thread until the next internal block's exact pages
+    /// are resident. For a guaranteed warm seek call this before starting playback.
+    pub fn preload_streaming_at(&self, frame: u64) -> Result<(), RenderError> {
+        self.preload_streaming(frame, MIX_FRAMES)
+    }
+
+    fn preload_streaming(&self, frame: u64, frames: usize) -> Result<(), RenderError> {
+        if let Some(streams) = &self.streams {
+            streams.check_status()?;
+            for clip in self.arrangement_audio_clips() {
+                if let Some((pages, window)) =
+                    clip.stream_window(frame..frame.saturating_add(frames as u64))
+                {
+                    streams.wait(pages, window)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Independent cancellation handle for the graph's WAV worker.
+    pub fn stream_cancellation(&self) -> Option<StreamingCancellation> {
+        self.streams.as_ref().map(streaming::Streams::cancellation)
+    }
+
+    pub fn is_sample_streaming(&self, resolved_path: &Path) -> bool {
+        self.streaming_observer.contains(resolved_path)
+    }
+
+    pub fn streaming_stats(&self) -> StreamingStats {
+        self.streaming_observer.stats()
+    }
+
+    /// Clone readback before moving the renderer to the audio thread.
+    pub fn streaming_observer(&self) -> StreamingObserver {
+        self.streaming_observer.clone()
+    }
+
+    fn check_offline_hosting(&self) -> Result<(), RenderError> {
         #[cfg(unix)]
         if self.effects.has_realtime_hosted() {
             return Err(RenderError::Unsupported {
@@ -790,6 +969,115 @@ impl Renderer {
                 feature: "a live hosted insert; prepare an isolated offline instance".into(),
             });
         }
+        Ok(())
+    }
+
+    /// Render synchronously with checked processor faults and WAV preloading.
+    /// This control-thread method can wait for disk. Use `process` in realtime.
+    pub fn process_offline(&mut self, output: &mut [Frame]) -> Result<(), RenderError> {
+        self.process_offline_outputs(output, None, (|_, _, _| {}, |_, _, _| {}), |_| {})
+    }
+
+    pub fn process_offline_track_tap(
+        &mut self,
+        output: &mut [Frame],
+        track: usize,
+        tap: &mut [Frame],
+    ) -> Result<(), RenderError> {
+        if track >= self.tracks.len() || output.len() != tap.len() {
+            return Err(RenderError::InvalidSetting(
+                "invalid track or tap buffer length".into(),
+            ));
+        }
+        let mut written = 0;
+        let result = self.process_offline_outputs(
+            output,
+            None,
+            (
+                |node, _, block: &[Frame]| {
+                    if node == NodeId::Track(track) {
+                        tap[written..][..block.len()].copy_from_slice(block);
+                        written += block.len();
+                    }
+                },
+                |_, _, _| {},
+            ),
+            |_| {},
+        );
+        if result.is_err() {
+            tap.fill([0.0; 2]);
+        }
+        result
+    }
+
+    /// Report the same meters and transitions as realtime processing while
+    /// synchronously ensuring the exact WAV pages are ready for every span.
+    pub fn process_offline_with_meters_and_session_changes(
+        &mut self,
+        output: &mut [Frame],
+        cue: &mut [Frame],
+        emit_meter: impl FnMut(NodeId, u64, &[Frame]),
+        emit_session: impl FnMut(SessionTransition),
+    ) -> Result<(), RenderError> {
+        if output.len() != cue.len() {
+            return Err(RenderError::InvalidSetting(
+                "Main and Cue lengths must match".into(),
+            ));
+        }
+        self.process_offline_outputs(output, Some(cue), (|_, _, _| {}, emit_meter), emit_session)
+    }
+
+    fn process_offline_outputs(
+        &mut self,
+        mut output: &mut [Frame],
+        mut cue: Option<&mut [Frame]>,
+        (mut tap, mut emit_meter): (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+        ),
+        mut emit_session: impl FnMut(SessionTransition),
+    ) -> Result<(), RenderError> {
+        self.check_offline_hosting()?;
+        if self.streams.is_none() {
+            self.process_outputs(output, cue, (tap, emit_meter), emit_session);
+            return self.check_fault();
+        }
+        let underruns = self.streaming_stats().rt_underruns;
+        while !output.is_empty() {
+            let mut frames = output.len().min(MIX_FRAMES);
+            if self.loop_armed
+                && let Some(window) = &self.loop_window
+            {
+                frames = frames.min((window.end - self.position) as usize);
+            }
+            self.preload_streaming(self.position, frames)?;
+            let (block, rest) = output.split_at_mut(frames);
+            let (block_cue, rest_cue) = match cue {
+                Some(cue) => {
+                    let (block, rest) = cue.split_at_mut(frames);
+                    (Some(block), Some(rest))
+                }
+                None => (None, None),
+            };
+            self.process_outputs(
+                block,
+                block_cue,
+                (&mut tap, &mut emit_meter),
+                &mut emit_session,
+            );
+            self.check_fault()?;
+            if self.streaming_stats().rt_underruns != underruns {
+                return Err(RenderError::Streaming("offline WAV page unavailable"));
+            }
+            output = rest;
+            cue = rest_cue;
+        }
+        Ok(())
+    }
+
+    /// Render a fixed number of frames from the current playhead position.
+    pub fn render(&mut self, frames: usize, block_size: usize) -> Result<Audio, RenderError> {
+        self.check_offline_hosting()?;
         if block_size == 0 {
             return Err(RenderError::InvalidBlockSize);
         }
@@ -799,8 +1087,7 @@ impl Renderer {
             .map_err(RenderError::OutputAllocation)?;
         output.resize(frames, [0.0; 2]);
         for block in output.chunks_mut(block_size) {
-            self.process(block);
-            self.check_fault()?;
+            self.process_offline(block)?;
         }
         Ok(Audio {
             sample_rate: self.sample_rate,

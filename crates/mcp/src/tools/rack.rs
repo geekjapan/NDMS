@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Rack tool wire formats adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_session::{
+    Command, DeviceKind, ProjectSession, RackEdit, RackMappingCurve, RackMappingTarget,
+    RackMixParameter, Stamp,
+};
+use serde_json::{Value, json};
+
+use super::{index, session_error, track_at};
+
+fn integer(args: &Value, key: &str) -> Result<i32, String> {
+    args[key]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| format!("Invalid {key}"))
+}
+
+fn optional_integer(args: &Value, key: &str) -> Result<Option<i32>, String> {
+    (!args[key].is_null())
+        .then(|| integer(args, key))
+        .transpose()
+}
+
+fn note_number(note: &str) -> Option<u8> {
+    let text = note.trim().to_ascii_uppercase();
+    if let Ok(number) = text.parse::<u8>() {
+        return (number <= 127).then_some(number);
+    }
+    let (letter, rest) = text.split_at_checked(1)?;
+    let base = match letter {
+        "C" => 0_i16,
+        "D" => 2,
+        "E" => 4,
+        "F" => 5,
+        "G" => 7,
+        "A" => 9,
+        "B" => 11,
+        _ => return None,
+    };
+    let (accidental, octave) = if let Some(octave) = rest.strip_prefix('#') {
+        (1, octave)
+    } else if let Some(octave) = rest.strip_prefix('B') {
+        (-1, octave)
+    } else {
+        (0, rest)
+    };
+    let octave = octave.parse::<i16>().ok()?.checked_add(1)?;
+    let number = octave.checked_mul(12)?.checked_add(base + accidental)?;
+    u8::try_from(number).ok().filter(|number| *number <= 127)
+}
+
+fn zone_endpoint(args: &Value, field: &str) -> Result<Option<u8>, String> {
+    let Some(value) = optional_integer(args, field)? else {
+        return Ok(None);
+    };
+    if !(0..=127).contains(&value) {
+        return Err(format!("{field} must be between 0 and 127"));
+    }
+    Ok(Some(value as u8))
+}
+
+fn mapping_curve(curve: &str) -> Result<RackMappingCurve, String> {
+    match curve.trim().to_lowercase().as_str() {
+        "lin" => Ok(RackMappingCurve::Linear),
+        "exp" => Ok(RackMappingCurve::Exponential),
+        "log" => Ok(RackMappingCurve::Logarithmic),
+        "s" => Ok(RackMappingCurve::Smooth),
+        _ => Err("Curve must be lin, exp, log, or s".into()),
+    }
+}
+
+fn mapping_target(
+    chain: i32,
+    device: i32,
+    parameter: i32,
+    kind: DeviceKind,
+) -> Result<RackMappingTarget, String> {
+    if device == -3 && parameter == 0 && kind != DeviceKind::Instrument {
+        return Ok(RackMappingTarget::Selector);
+    }
+    let chain = usize::try_from(chain).map_err(|_| "Invalid chain index")?;
+    let parameter = usize::try_from(parameter).map_err(|_| "Invalid parameter index")?;
+    match (kind, device) {
+        (DeviceKind::Instrument, -2) => {
+            let parameter = [
+                RackMixParameter::Gain,
+                RackMixParameter::Pan,
+                RackMixParameter::Tune,
+                RackMixParameter::Decay,
+            ]
+            .get(parameter)
+            .copied()
+            .ok_or("Unknown chain mix parameter")?;
+            Ok(RackMappingTarget::ChainMix { chain, parameter })
+        }
+        (DeviceKind::Instrument, -1) => Ok(RackMappingTarget::Instrument { chain, parameter }),
+        (DeviceKind::Instrument, ..=-1000) => {
+            let slot = usize::try_from(-1000_i64 - i64::from(device))
+                .map_err(|_| "Invalid rack MIDI slot")?;
+            Ok(RackMappingTarget::Midi {
+                chain,
+                slot,
+                parameter,
+            })
+        }
+        (DeviceKind::Midi, 0..) => Ok(RackMappingTarget::Midi {
+            chain,
+            slot: device as usize,
+            parameter,
+        }),
+        (DeviceKind::Audio | DeviceKind::Instrument, 0..) => Ok(RackMappingTarget::Audio {
+            chain,
+            slot: device as usize,
+            parameter,
+        }),
+        _ => Err("Unsupported rack macro target".into()),
+    }
+}
+
+pub(super) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let (track, _) = track_at(session, args)?;
+    let (kind, slot) = if name.contains("midi_rack") {
+        (DeviceKind::Midi, index(args, "midiIndex")?)
+    } else if name.contains("effect_rack") {
+        (DeviceKind::Audio, index(args, "deviceIndex")?)
+    } else if matches!(name, "set_macro_curve" | "set_mapping_range") {
+        match optional_integer(args, "deviceIndex")? {
+            None | Some(-1) => (DeviceKind::Instrument, 0),
+            Some(slot) if slot >= 0 => (DeviceKind::Audio, slot as usize),
+            _ => return Err("Unknown rack device index".into()),
+        }
+    } else {
+        (DeviceKind::Instrument, 0)
+    };
+    let rack = session.device_id(track, kind, slot).ok_or("Unknown rack")?;
+    let before = session.rack_state(rack).map_err(session_error)?;
+    let wrap = |edit| Command::EditRack { rack, edit };
+
+    if name == "set_macro_curve" {
+        let macro_index = integer(args, "macro")?;
+        if !(0..=7).contains(&macro_index) {
+            return Err("Invalid macro index".into());
+        }
+        let curve = mapping_curve(args["curve"].as_str().unwrap_or_default())?;
+        let commands: Vec<_> = before
+            .mappings
+            .iter()
+            .enumerate()
+            .filter(|(_, mapping)| mapping.macro_index == macro_index)
+            .map(|(index, _)| {
+                wrap(RackEdit::SetMapping {
+                    index,
+                    min: None,
+                    max: None,
+                    curve: Some(curve),
+                })
+            })
+            .collect();
+        session.apply(stamp, &commands).map_err(session_error)?;
+        return Ok(json!(commands.len()));
+    }
+
+    let number = |key: &str| args[key].as_f64();
+    let unit = |key| number(key).map(|value| value.clamp(0., 1.));
+    let value = || unit("value").ok_or("Missing rack value");
+    let text = |key: &str| args[key].as_str().map(str::to_owned);
+    let flag = |key: &str| args[key].as_bool();
+    let chain = || index(args, "chain");
+    let mapping_index = || index(args, "index");
+    let mut commands = Vec::with_capacity(2);
+    let mut result = Value::Null;
+    let edit = match name {
+        "set_macro" | "set_macro_name" | "set_effect_rack_macro" | "set_midi_rack_macro" => {
+            RackEdit::SetMacro {
+                index: index(args, "macro")?,
+                value: unit("value"),
+                name: text("name"),
+            }
+        }
+        "set_rack_volume" | "set_effect_rack_volume" => RackEdit::SetRackGain { volume: value()? },
+        "set_effect_rack_drywet" => RackEdit::SetDryWet { value: value()? },
+        "set_effect_rack_chain_select" => RackEdit::SetSelector { selector: value()? },
+        "set_midi_rack_selector" => RackEdit::SetSelector {
+            selector: f64::from(integer(args, "value")?.clamp(0, 127)) / 127.,
+        },
+        "set_effect_rack_mode" => RackEdit::SetRackMode {
+            mode: integer(args, "mode")?.clamp(0, 2) as u8,
+        },
+        "set_midi_rack_mode" => RackEdit::SetRackMode {
+            mode: match text("mode")
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase()
+                .as_str()
+            {
+                "parallel" => 0,
+                "select" => 2,
+                _ => return Err("Mode must be parallel or select".into()),
+            },
+        },
+        "set_midi_rack_output" => RackEdit::SetMidiOutput {
+            merge: flag("merge"),
+            thru: flag("thru"),
+        },
+        "set_chain_name" | "set_midi_rack_chain_name" => {
+            if name == "set_chain_name" {
+                result = json!(true);
+            }
+            RackEdit::SetChainName {
+                chain: chain()?,
+                name: text("name").unwrap_or_default(),
+            }
+        }
+        "set_kit_swing" | "set_kit_humanize" => RackEdit::SetKitTiming {
+            swing: if name == "set_kit_swing" {
+                unit("value")
+            } else {
+                None
+            },
+            humanize: if name == "set_kit_humanize" {
+                unit("value")
+            } else {
+                None
+            },
+        },
+        "set_rack_mono" | "set_rack_glide" => RackEdit::SetInstrumentBehavior {
+            mono: flag("on"),
+            glide: unit("value"),
+        },
+        "set_pad_tune" | "set_pad_choke" | "set_pad_decay" => RackEdit::SetChainPad {
+            chain: chain()?,
+            choke: optional_integer(args, "group")?
+                .map(u8::try_from)
+                .transpose()
+                .map_err(|_| "Invalid choke group")?,
+            tune: optional_integer(args, "semitones")?
+                .map(i16::try_from)
+                .transpose()
+                .map_err(|_| "Invalid pad tuning")?,
+            decay: unit("value"),
+        },
+        "set_chain_trigger_note" => RackEdit::SetChainTrigger {
+            chain: chain()?,
+            note: zone_endpoint(args, "note")?.ok_or("Missing note")?,
+        },
+        "set_chain_zone" | "set_midi_rack_chain_zone" => {
+            let key = |field: &str| {
+                if kind != DeviceKind::Midi {
+                    return zone_endpoint(args, field);
+                }
+                args[field]
+                    .as_str()
+                    .map(|note| note_number(note).ok_or("Invalid MIDI note".into()))
+                    .transpose()
+            };
+            RackEdit::SetChainZone {
+                chain: chain()?,
+                key: [key("keyLo")?, key("keyHi")?],
+                velocity: [zone_endpoint(args, "velLo")?, zone_endpoint(args, "velHi")?],
+                select: [zone_endpoint(args, "selLo")?, zone_endpoint(args, "selHi")?],
+            }
+        }
+        "set_chain_mix" | "set_effect_rack_chain_mix" => {
+            let raw = number("value").ok_or("Missing chain mixer value")?;
+            let (mut volume, mut pan, mut mute, mut solo) = (None, None, None, None);
+            match text("field")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "gain" => volume = Some(raw),
+                "pan" => pan = Some(raw.clamp(-1., 1.)),
+                "mute" => mute = Some(raw != 0.),
+                "solo" => solo = Some(raw != 0.),
+                _ => return Err("Chain mix field must be gain, pan, mute, or solo".into()),
+            }
+            RackEdit::SetChainMix {
+                chain: chain()?,
+                volume,
+                pan,
+                mute,
+                solo,
+                transpose: None,
+            }
+        }
+        "set_midi_rack_chain_mix" => RackEdit::SetChainMix {
+            chain: chain()?,
+            volume: number("velScale"),
+            pan: None,
+            mute: flag("mute"),
+            solo: flag("solo"),
+            transpose: optional_integer(args, "transpose")?
+                .map(|transpose| transpose.clamp(-48, 48) as i16),
+        },
+        "add_rack_chain" | "add_effect_rack_chain" | "add_midi_rack_chain" => {
+            result = json!(before.chains.len());
+            let add = RackEdit::AddChain {
+                instrument_kind: if kind == DeviceKind::Instrument {
+                    Some(integer(args, "instrumentKind")?)
+                } else {
+                    None
+                },
+            };
+            if let Some(name) = text("name").filter(|name| !name.is_empty()) {
+                commands.push(wrap(add));
+                RackEdit::SetChainName {
+                    chain: before.chains.len(),
+                    name,
+                }
+            } else {
+                add
+            }
+        }
+        "remove_midi_rack_chain" if before.chains.len() <= 1 => return Ok(json!(false)),
+        "remove_rack_chain" | "remove_effect_rack_chain" | "remove_midi_rack_chain" => {
+            result = json!(true);
+            RackEdit::RemoveChain { chain: chain()? }
+        }
+        "add_midi_rack_chain_device" | "add_rack_chain_midi_fx" => {
+            let chain = chain()?;
+            let state = before.chains.get(chain).ok_or("Unknown rack chain")?;
+            result = json!(state.midi.len());
+            RackEdit::AddChild {
+                chain,
+                kind: DeviceKind::Midi,
+                builtin_kind: integer(args, "kind")?,
+            }
+        }
+        "remove_midi_rack_chain_device" | "remove_rack_chain_midi_fx" => {
+            result = json!(true);
+            RackEdit::RemoveChild {
+                chain: chain()?,
+                kind: DeviceKind::Midi,
+                slot: index(
+                    args,
+                    if kind == DeviceKind::Midi {
+                        "device"
+                    } else {
+                        "index"
+                    },
+                )?,
+            }
+        }
+        "set_midi_rack_chain_bypass" | "set_rack_chain_midi_fx_bypass" => {
+            RackEdit::SetChildBypass {
+                chain: chain()?,
+                kind: DeviceKind::Midi,
+                bypassed: args["bypassed"] == true,
+                slot: index(
+                    args,
+                    if kind == DeviceKind::Midi {
+                        "device"
+                    } else {
+                        "index"
+                    },
+                )?,
+            }
+        }
+        "set_chain_instrument" => {
+            result = json!(true);
+            RackEdit::SetChainInstrument {
+                chain: chain()?,
+                instrument_kind: integer(args, "instrumentKind")?,
+            }
+        }
+        "remove_macro_mapping" | "remove_effect_rack_mapping" | "remove_midi_rack_mapping" => {
+            result = json!(true);
+            RackEdit::RemoveMapping {
+                index: mapping_index()?,
+            }
+        }
+        "set_mapping_range" => {
+            result = json!(true);
+            RackEdit::SetMapping {
+                index: mapping_index()?,
+                min: number("rangeMin"),
+                max: number("rangeMax"),
+                curve: None,
+            }
+        }
+        "set_midi_rack_mapping" => RackEdit::SetMapping {
+            index: mapping_index()?,
+            min: number("min"),
+            max: number("max"),
+            curve: args["curve"].as_str().map(mapping_curve).transpose()?,
+        },
+        "add_macro_mapping" | "add_effect_rack_mapping" | "add_midi_rack_mapping" => {
+            let (device, parameter, min, max) = match kind {
+                DeviceKind::Instrument => ("deviceIndex", "paramIndex", "rangeMin", "rangeMax"),
+                DeviceKind::Audio => ("targetDevice", "paramIndex", "rangeMin", "rangeMax"),
+                DeviceKind::Midi => ("device", "param", "min", "max"),
+            };
+            let (chain, device, parameter) = (
+                integer(args, "chain")?,
+                integer(args, device)?,
+                integer(args, parameter)?,
+            );
+            let target = mapping_target(chain, device, parameter, kind)?;
+            let command = wrap(RackEdit::AddMapping {
+                macro_index: index(args, "macro")?,
+                target,
+                min: number(min).unwrap_or(0.),
+                max: number(max).unwrap_or(1.),
+            });
+            let preview = session.preview(stamp, &[command]).map_err(session_error)?;
+            let after = preview.rack_state(rack).map_err(session_error)?;
+            let stored_device = if kind == DeviceKind::Midi && device >= 0 {
+                (-1000_i32)
+                    .checked_sub(device)
+                    .ok_or("Invalid MIDI rack slot")?
+            } else {
+                device
+            };
+            let mapping_index = after
+                .mappings
+                .iter()
+                .position(|mapping| {
+                    mapping.device == stored_device
+                        && mapping.parameter == parameter
+                        && (device == -3 || mapping.chain == chain)
+                })
+                .ok_or("Rack mapping was not inserted")?;
+            session.commit_preview(preview).map_err(session_error)?;
+            return Ok(json!(mapping_index));
+        }
+        _ => return Err("Unknown rack edit".into()),
+    };
+    commands.push(wrap(edit));
+    session.apply(stamp, &commands).map_err(session_error)?;
+    Ok(result)
+}

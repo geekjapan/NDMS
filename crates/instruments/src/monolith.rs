@@ -335,6 +335,14 @@ impl Monolith {
 }
 
 impl VoiceEngine for Monolith {
+    fn active_voices(&self) -> Option<usize> {
+        Some(usize::from(self.voice.amp.stage != Stage::Off))
+    }
+
+    fn held_notes(&self, output: &mut [u8]) -> usize {
+        crate::copy_held(&self.voice.held[..self.voice.held_count], output)
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         match event.kind {
             MidiEventKind::NoteOn {

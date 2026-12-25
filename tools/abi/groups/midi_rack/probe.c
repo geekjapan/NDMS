@@ -170,6 +170,8 @@ int main(int argc, char** argv) {
     CHECK(nota_rack_chain_midi_remove, nota_rack_chain_midi_remove(e, instrument_rack, c, 1) == 1 &&
         nota_rack_chain_midi_count(e, instrument_rack, c) == 1);
 
+    CHECK(nota_midirack_chain_activity, nota_midirack_chain_activity(e, track, mi, 0) == 0.0f &&
+        nota_midirack_chain_activity(e, track, mi, -1) == 0.0f);
     nota_engine_destroy(e);
     assert(nota_midirack_chain_count(e, track, mi) == 0);
     return 0;

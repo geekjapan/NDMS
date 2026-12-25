@@ -70,6 +70,7 @@ pub(super) fn prepare(
         delay,
         write: 0,
         quiet: 0,
+        reduction: 0.0,
         gate: Gate::default(),
         filter_state: [[0.0; 2]; 2],
         pattern: Pattern::default(),
@@ -82,6 +83,7 @@ struct Shutter {
     delay: Vec<Frame>,
     write: usize,
     quiet: usize,
+    reduction: f32,
     gate: Gate,
     filter_state: [[f32; 2]; 2],
     pattern: Pattern,
@@ -155,6 +157,7 @@ impl Shutter {
 
 impl Processor for Shutter {
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        self.reduction = 0.0;
         let p = &self.params;
         let threshold_db = -70.0 + p[0] * 70.0;
         let threshold = db_gain(threshold_db);
@@ -340,6 +343,9 @@ impl Processor for Shutter {
                 };
             }
 
+            if gain < 0.999 {
+                self.reduction = self.reduction.max(-20.0 * gain.max(1e-5).log10());
+            }
             self.delay[self.write] = *frame;
             let read = (self.write + self.delay.len() - lookahead) % self.delay.len();
             self.write = (self.write + 1) % self.delay.len();
@@ -362,7 +368,16 @@ impl Processor for Shutter {
         }
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::GainOnly)
+    }
+
+    fn observed_gain(&self) -> f32 {
+        self.reduction
+    }
+
     fn reset(&mut self) {
+        self.reduction = 0.0;
         self.delay.fill([0.0; 2]);
         self.write = 0;
         self.quiet = 0;

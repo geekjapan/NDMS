@@ -249,7 +249,7 @@ struct Occurrence {
 #[derive(Clone, Copy)]
 pub(crate) enum Placement {
     Arrangement,
-    Session { start: f64 },
+    Session { start: f64, gain: f32 },
 }
 
 impl Clip {
@@ -300,9 +300,9 @@ impl Clip {
         seed: u64,
         sink: &mut Sink<'_>,
     ) -> Result<(), MidiError> {
-        let (start, session) = match placement {
-            Placement::Arrangement => (self.start, false),
-            Placement::Session { start } => (start, true),
+        let (start, session, launch_gain) = match placement {
+            Placement::Arrangement => (self.start, false, 1.0),
+            Placement::Session { start, gain } => (start, true, gain),
         };
         if !self.active
             || self.length <= 0.0
@@ -388,12 +388,12 @@ impl Clip {
                     .max(on.saturating_add(1));
                 let chased = chase && on < sink.window.start && off > sink.window.start;
                 let on_event = if chased { sink.window.start } else { on };
-                let scale = if self.velocity_points.is_empty() {
+                let scale = if session || self.velocity_points.is_empty() {
                     1.0
                 } else {
                     value_at(&self.velocity_points, note.start, false)
                 };
-                let note_vel = velocity(note.velocity * scale);
+                let note_vel = velocity(note.velocity * scale * launch_gain);
                 if note_vel == 0 {
                     continue;
                 }

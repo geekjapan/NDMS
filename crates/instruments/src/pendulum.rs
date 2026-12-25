@@ -373,6 +373,19 @@ impl Pendulum {
 }
 
 impl VoiceEngine for Pendulum {
+    fn active_voices(&self) -> Option<usize> {
+        Some(
+            self.voices
+                .iter()
+                .filter(|voice| voice.stage != Stage::Off)
+                .count(),
+        )
+    }
+
+    fn held_notes(&self, output: &mut [u8]) -> usize {
+        crate::copy_held(&self.held[..self.held_count], output)
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };

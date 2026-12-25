@@ -7,10 +7,9 @@ use serde_json::{Value, json};
 
 use crate::{NotaEngine, NotaResult, access, change};
 
-use super::{BAD, optional_text, text};
+use super::{BAD, external_midi::EXTERNAL_KIND, optional_text, text};
 
 const ROLE_FIELDS: [&str; 4] = ["id", "name", "outputUid", "outputName"];
-const EXTERNAL_KIND: i64 = 19;
 
 unsafe fn read_column<'a>(
     data: *const *const c_char,
@@ -31,7 +30,7 @@ unsafe fn read_column<'a>(
     Ok(Some(unsafe { slice::from_raw_parts(data, length) }))
 }
 
-unsafe fn copy_text(text: &str, output: *mut c_char, capacity: i32) -> i32 {
+pub(super) unsafe fn copy_text(text: &str, output: *mut c_char, capacity: i32) -> i32 {
     let Ok(length) = i32::try_from(text.len()) else {
         return -1;
     };
@@ -162,7 +161,7 @@ pub unsafe extern "C" fn nota_midi_role_rebind(
             role["outputName"] = json!(name);
             for track in manifest["tracks"].as_array_mut().ok_or(BAD)? {
                 let instrument = &mut track["instrument"];
-                if instrument["kind"].as_i64() == Some(EXTERNAL_KIND)
+                if instrument["kind"].as_i64() == Some(i64::from(EXTERNAL_KIND))
                     && instrument["externalMidi"]["roleId"].as_str() == Some(id)
                 {
                     instrument["externalMidi"]["outputUid"] = json!(uid);

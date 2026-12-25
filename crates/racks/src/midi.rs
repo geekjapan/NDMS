@@ -7,7 +7,7 @@ use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain, MidiEffectKind};
 use ndms_transport::TempoMap;
 use serde_json::json;
 
-use crate::{Chain, MacroMapping, RackError, RackKind, RackState};
+use crate::{Chain, MacroMapping, RackError, RackKind, RackReadback, RackState};
 
 const MAX_CHAINS: usize = 16;
 const MAX_PITCH: usize = 128;
@@ -111,6 +111,7 @@ pub struct MidiRack {
     macros: Vec<MacroBinding>,
     mode: i32,
     selector: f32,
+    readback: Option<RackReadback>,
     thru: bool,
     merge: bool,
     bypassed: bool,
@@ -125,6 +126,28 @@ pub struct MidiRack {
 }
 
 impl MidiRack {
+    pub fn child_cc_value(&self, chain: usize, slot: usize) -> Option<f32> {
+        self.branches.get(chain)?.effects.cc_value(slot)
+    }
+
+    pub fn readback(&self) -> Option<&RackReadback> {
+        self.readback.as_ref()
+    }
+
+    /// Enables meter/activity observation on the control thread.
+    pub fn observe(&mut self) -> RackReadback {
+        self.readback
+            .get_or_insert_with(|| {
+                let midi = self
+                    .branches
+                    .iter_mut()
+                    .map(|branch| crate::observation::observe_midi(&mut branch.effects))
+                    .collect();
+                RackReadback::new(self.branches.len(), std::iter::empty(), midi, Vec::new())
+            })
+            .clone()
+    }
+
     pub fn prepare(
         state: &RackState,
         sample_rate: u32,
@@ -199,6 +222,7 @@ impl MidiRack {
             branches,
             macros,
             mode: state.mode,
+            readback: None,
             selector: state.selector.clamp(0.0, 1.0),
             thru: state.thru,
             merge: state.merge,
@@ -215,6 +239,9 @@ impl MidiRack {
     }
 
     pub fn reset(&mut self) {
+        if let Some(readback) = &self.readback {
+            readback.clear();
+        }
         self.clear_routes();
         self.sounding.clear();
         self.rendered_bypass = self.bypassed;
@@ -481,6 +508,7 @@ impl MidiRack {
             let last = &mut branch.output;
             let transpose = branch.transpose;
             let velocity_scale = branch.velocity_scale;
+            let mut active = false;
             let fits = branch.effects.process_limited_checked(
                 start_frame.saturating_add(u64::from(window.start)),
                 window.end - window.start,
@@ -494,6 +522,7 @@ impl MidiRack {
                     };
                     let pitch = usize::from(note);
                     if on && velocity_scale > 0.0 {
+                        active = true;
                         let pitch_out = (i32::from(note) + transpose).clamp(0, 127) as u8;
                         if let Some(previous) = last[pitch] {
                             push(
@@ -521,6 +550,14 @@ impl MidiRack {
                     }
                 },
             );
+            if let Some(readback) = &self.readback {
+                let activity = if active {
+                    1.0
+                } else {
+                    readback.chain_level(index).unwrap_or(0.0) * 0.85
+                };
+                readback.set(index, activity);
+            }
             if !fits {
                 let source = self
                     .branch_input

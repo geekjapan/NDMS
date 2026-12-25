@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod aurora;
-mod rhythm;
+pub(crate) mod rhythm;
 
 pub(crate) mod mosaic;
 

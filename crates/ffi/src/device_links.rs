@@ -6,7 +6,7 @@ mod grouping;
 mod nested;
 mod paths;
 
-pub(crate) use clipboard::Clipboard;
+pub(crate) use clipboard::{Clipboard, RackClip, place_rack_midi_route};
 
 use std::collections::BTreeSet;
 

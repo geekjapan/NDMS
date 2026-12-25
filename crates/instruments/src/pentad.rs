@@ -11,7 +11,7 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{Key, Sustain, exp_map, steps, velocity, wheel};
+use crate::dsp::{Held, Key, Sustain, exp_map, steps, velocity, wheel};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 use dsp::{Decimator, MID, Rng, STEEP, Shape, hash32};
@@ -140,7 +140,8 @@ pub(crate) struct Pentad {
     stacks: usize,
     oldest: bool,
     voices: [Voice; 16],
-    held: [bool; 128],
+    held: Held<128>,
+    presses: [u16; 128],
     pedal: Sustain,
     order: u64,
     round_robin: usize,
@@ -266,7 +267,8 @@ impl Pentad {
             stacks: [1, 2, 5][steps(p(Unison), 2.0)].min(polyphony),
             oldest: p(Alloc) >= 0.5,
             voices: array::from_fn(|index| Voice::new(index, default_seed, seed, &control)),
-            held: [false; 128],
+            held: Held::default(),
+            presses: [0; 128],
             pedal: Sustain::default(),
             order: 0,
             round_robin: 0,
@@ -295,10 +297,7 @@ impl Pentad {
     }
 
     fn lowest(&self) -> Option<u8> {
-        self.held
-            .iter()
-            .position(|held| *held)
-            .map(|pitch| pitch as u8)
+        self.held.keys().iter().map(|key| key.pitch).min()
     }
 
     fn allocate(&mut self) -> (usize, bool) {
@@ -321,7 +320,13 @@ impl Pentad {
     fn note_on(&mut self, pitch: u8, velocity: f32) {
         while self.pedal.take_for_pitch(pitch).is_some() {}
         let others = self.lowest().is_some();
-        self.held[usize::from(pitch)] = true;
+        let key = Key {
+            pitch,
+            ..Key::default()
+        };
+        if !self.held.contains(key) {
+            self.held.push(key, false);
+        }
         let glide = self.control.glide < 1.0;
         if self.mode == 0 {
             let glide = glide && (self.glide_mode == 1 || (self.glide_mode == 2 && others));
@@ -376,7 +381,10 @@ impl Pentad {
     }
 
     fn note_off(&mut self, pitch: u8) {
-        self.held[usize::from(pitch)] = false;
+        self.held.remove(Key {
+            pitch,
+            ..Key::default()
+        });
         if self.mode == 0 {
             for voice in &mut self.voices {
                 if voice.gate && voice.note.pitch == pitch {
@@ -586,7 +594,8 @@ impl Pentad {
     fn reset_all(&mut self) {
         let seed = seed_of(self.parameter(Param::Seed));
         self.voices = array::from_fn(|index| Voice::new(index, seed, seed, &self.control));
-        self.held.fill(false);
+        self.held = Held::default();
+        self.presses.fill(0);
         self.pedal = Sustain::default();
         self.order = 0;
         self.round_robin = 0;
@@ -626,6 +635,18 @@ fn seed_of(value: f32) -> u32 {
 }
 
 impl VoiceEngine for Pentad {
+    fn held_notes(&self, output: &mut [u8]) -> usize {
+        let count = output.len().min(self.held.keys().len());
+        for (slot, key) in output.iter_mut().zip(self.held.keys()) {
+            *slot = key.pitch;
+        }
+        count
+    }
+
+    fn active_voices(&self) -> Option<usize> {
+        Some(self.voices.iter().filter(|voice| voice.active).count())
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         let key = |id, pitch| Key {
             id,
@@ -641,7 +662,9 @@ impl VoiceEngine for Pentad {
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let pitch = midi_pitch(pitch);
-                if !self.pedal.defer(key(note_id, pitch)) {
+                let count = &mut self.presses[usize::from(pitch)];
+                *count = count.saturating_sub(1);
+                if *count == 0 && !self.pedal.defer(key(note_id, pitch)) {
                     self.note_off(pitch);
                 }
             }
@@ -650,7 +673,10 @@ impl VoiceEngine for Pentad {
                 velocity: attack_velocity,
                 ..
             } => {
-                self.note_on(midi_pitch(pitch), velocity(attack_velocity));
+                let pitch = midi_pitch(pitch);
+                let count = &mut self.presses[usize::from(pitch)];
+                *count = count.saturating_add(1);
+                self.note_on(pitch, velocity(attack_velocity));
             }
             MidiEventKind::ControlChange {
                 controller: 1,

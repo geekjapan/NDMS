@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_media::Audio;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{fs, path::PathBuf, process::Command};
 
 fn fixture() -> PathBuf {
@@ -323,6 +323,119 @@ fn export_tail_and_raw_range_preserve_position_and_unsupported_options_publish_n
         );
         assert!(!missing.exists());
     }
+}
+
+#[test]
+fn streamed_wav_matches_memory_for_mix_range_and_normalized_stems() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("stream.nota");
+    let samples = bundle.join("samples");
+    fs::create_dir_all(&samples).unwrap();
+    Audio {
+        sample_rate: 48_000,
+        frames: (0..28_901)
+            .map(|i| [(i % 23 - 11) as f32 / 37.0, (i % 29 - 14) as f32 / 46.0])
+            .collect(),
+    }
+    .write_wav(&samples.join("fixture.wav"))
+    .unwrap();
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(fixture().join("project.json")).unwrap()).unwrap();
+    manifest["tracks"][0]["audioClips"][0]["sample"] = json!("samples/fixture.wav");
+    let mut other = manifest["tracks"][0].clone();
+    other["volume"] = json!(0.25);
+    other["audioClips"][0]["startBeat"] = json!(0.125);
+    manifest["tracks"].as_array_mut().unwrap().push(other);
+    fs::write(
+        bundle.join("project.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    for (case, args, frame_count) in [
+        ("mix", &["--normalize"][..], 31_901),
+        (
+            "range",
+            &[
+                "--format",
+                "f32le",
+                "--start-frame",
+                "8117",
+                "--frames",
+                "10093",
+                "--one-bar-tail",
+            ],
+            106_093,
+        ),
+        (
+            "stems",
+            &[
+                "--stems",
+                "--normalize",
+                "--format",
+                "f32le",
+                "--start-frame",
+                "8117",
+            ],
+            23_784,
+        ),
+    ] {
+        let memory = dir.path().join(format!("{case}-memory"));
+        let disk = dir.path().join(format!("{case}-disk"));
+        let report = success(
+            cli("render")
+                .arg(&bundle)
+                .arg(&memory)
+                .args(["--block-size", "769"])
+                .args(args),
+        );
+        let streamed = success(
+            cli("render")
+                .arg(&bundle)
+                .arg(&disk)
+                .args(["--block-size", "769", "--stream-wav"])
+                .args(args),
+        );
+        assert_eq!(report["frames"], frame_count);
+        assert_eq!(report["frames"], streamed["frames"], "{case}");
+        assert_eq!(report["gain"], streamed["gain"], "{case}");
+        let memory = report["files"].as_array().unwrap();
+        let disk = streamed["files"].as_array().unwrap();
+        assert_eq!(memory.len(), if case == "stems" { 2 } else { 1 });
+        assert_eq!(memory.len(), disk.len());
+        for (memory, disk) in memory.iter().zip(disk) {
+            assert!(
+                fs::read(memory.as_str().unwrap()).unwrap()
+                    == fs::read(disk.as_str().unwrap()).unwrap(),
+                "{case} output differs"
+            );
+        }
+    }
+
+    let warped = &mut manifest["tracks"][0]["audioClips"][0];
+    warped["warpEnabled"] = json!(1);
+    warped["warpMode"] = json!(5);
+    warped["warpBeats"] = json!(1.0);
+    fs::write(
+        bundle.join("project.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    success(
+        cli("render")
+            .arg(&bundle)
+            .arg(dir.path().join("warped-memory")),
+    );
+    let missing = dir.path().join("warped-disk");
+    let result = cli("render")
+        .arg(&bundle)
+        .arg(&missing)
+        .arg("--stream-wav")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("streaming with clip warp"));
+    assert!(!missing.exists());
 }
 
 #[test]

@@ -2,8 +2,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 // C ABI and instrument track semantics follow Nota ea4778c2.
 
+mod external_midi;
 mod midi_roles;
+pub(crate) mod mosaic;
+mod parts;
 mod sampler_state;
+mod sounding;
 mod sources;
 
 use std::{
@@ -104,7 +108,7 @@ pub unsafe extern "C" fn nota_engine_add_sampler_track(
         }
         engine
             .add_track_with_sample(Path::new(path), |sample| {
-                if sample.audio.frames.is_empty() {
+                if sample.frame_count() == 0 {
                     return Err(BAD);
                 }
                 let reference = sample.path.to_str().ok_or(BAD)?;

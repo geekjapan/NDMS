@@ -10,6 +10,16 @@ use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 #[derive(Default)]
 pub(crate) struct LiveMidi {
     audition: Option<i32>,
+    held: [u64; 2],
+}
+
+impl LiveMidi {
+    pub(crate) fn project_reset(&self) -> Self {
+        Self {
+            audition: None,
+            held: self.held,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,7 +77,8 @@ fn submit(
         }
         let route = match target {
             Target::Broadcast => {
-                (info.armed != 0 && takes_keyboard_input(track))
+                ((info.armed != 0 || crate::recording::receives_session_midi(engine, info.id))
+                    && takes_keyboard_input(track))
                     || engine.live_midi.audition == Some(info.id)
             }
             Target::Track(id) => info.id == id,
@@ -121,16 +132,22 @@ fn submit(
             LiveMidiEvent::new(wire)
         });
     }
-    if events.is_empty() {
-        return Ok(());
+    if !events.is_empty() {
+        engine.route_live_midi(&events)?;
     }
-    engine.route_live_midi(&events)?;
     if let Event::Note {
         pitch,
         velocity,
         down,
     } = event
     {
+        let word = &mut engine.live_midi.held[usize::from(pitch / 64)];
+        let mask = 1u64 << u32::from(pitch % 64);
+        if down {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
         for id in selected {
             crate::recording::record_midi(engine, id, pitch, velocity, down && velocity != 0, -1);
         }
@@ -386,4 +403,30 @@ pub extern "C" fn nota_engine_set_audition_track(handle: *mut NotaEngine, track:
     access(handle, (), (), |engine| {
         engine.live_midi.audition = (track >= 0).then_some(track);
     });
+}
+
+/// # Safety
+/// If output is non-null and capacity is positive, it has that many writable pitches.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_live_held_notes(
+    handle: *const NotaEngine,
+    output: *mut i32,
+    capacity: i32,
+) -> i32 {
+    if output.is_null() || !output.is_aligned() || capacity <= 0 {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        let mut written = 0;
+        for (offset, mut mask) in engine.live_midi.held.into_iter().enumerate() {
+            while mask != 0 && written < capacity {
+                let pitch = offset as i32 * 64 + mask.trailing_zeros() as i32;
+                // SAFETY: The output is aligned and written is strictly below capacity.
+                unsafe { output.add(written as usize).write(pitch) };
+                written += 1;
+                mask &= mask - 1;
+            }
+        }
+        written
+    })
 }

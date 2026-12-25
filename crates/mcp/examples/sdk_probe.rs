@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ndms_mcp::{
-    ApprovedDeviceSource, ApprovedSample, ApprovedSampleCatalog, CustomDeviceStatus, McpServer,
-    SampleKind, SessionRuntimeView, TempoSource, Timbre, TransportCommand, TransportView,
+    ApprovedDeviceSource, ApprovedSample, ApprovedSampleCatalog, AudioInputView, CpuLoad,
+    CustomDeviceStatus, EngineDiagnosticsView, McpServer, MeterLevels, MeterView, SampleKind,
+    SessionRuntimeView, TempoSource, Timbre, Toolsets, TransportCommand, TransportView,
 };
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, RackKind, RackState};
@@ -17,11 +18,20 @@ use serde_json::json;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut transport_requested = false;
     let mut approved_data = false;
-    for argument in std::env::args().skip(1) {
+    let mut toolsets = Toolsets::default();
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--playback" if !transport_requested => transport_requested = true,
             "--approved-data" if !approved_data => approved_data = true,
-            _ => return Err("usage: sdk_probe [--playback] [--approved-data]".into()),
+            "--toolsets" => {
+                toolsets = Toolsets::parse(&arguments.next().ok_or("Missing toolset")?)?
+            }
+            _ => {
+                return Err(
+                    "usage: sdk_probe [--playback] [--approved-data] [--toolsets TOOLSETS]".into(),
+                );
+            }
         }
     }
     let mut rack = RackState::empty(RackKind::Audio);
@@ -52,8 +62,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracks.push(json!({"type":0,"name":"Synthetic DSP","devices":[{"builtinKind":28}]}));
     }
     let mut session = ProjectSession::new(document.with_manifest(manifest)?);
-    let mut server = McpServer::start(0)?;
+    let mut server = McpServer::start_with_toolsets(0, toolsets)?;
     server.enable_transport_commands(transport_requested);
+    server.enable_monitor_control(approved_data);
     if approved_data {
         let track = session.track_id(2).expect("DSP track id");
         let device = session
@@ -99,6 +110,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     while !STOP.load(Ordering::Acquire) {
         if approved_data {
+            let stamp = session.stamp();
+            let master = MeterLevels {
+                peak_l: 0.25,
+                peak_r: 0.5,
+                rms_l: 0.125,
+                rms_r: 0.25,
+            };
+            server.set_meter_view(Some(MeterView {
+                stamp,
+                master,
+                tracks: [(session.track_id(0).unwrap(), master)].into(),
+            }))?;
+            server.set_audio_input_view(Some(AudioInputView {
+                stamp,
+                channels: vec!["Synthetic L".into(), "Synthetic R".into()],
+            }))?;
+            server.set_engine_diagnostics(Some(EngineDiagnosticsView {
+                stamp,
+                sample_rate: 48_000,
+                xruns: 2,
+                cpu_load: Some(CpuLoad {
+                    dsp_load: 0.125,
+                    process_cpu: None,
+                    logical_cpus: 8,
+                }),
+            }))?;
             server.set_session_runtime(Some(SessionRuntimeView {
                 stamp: session.stamp(),
                 position_beats: transport.position_beats(),

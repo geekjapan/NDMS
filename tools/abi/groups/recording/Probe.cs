@@ -16,6 +16,7 @@ static int ClipCount(Track track)
     return snapshot.ClipCount;
 }
 
+CheckMidiCapture();
 using var engine = new Engine();
 engine.Diagnostics.SetTestInputDevice(4);
 engine.Transport.SetBpm(120);
@@ -84,5 +85,49 @@ foreach (string symbol in new[] {
     "nota_engine_audio_record_peaks_range", "nota_engine_audio_record_channels",
     "nota_engine_audio_record_peaks_range_ch", "nota_engine_record_skipped",
     "nota_take_record_test_armed", "nota_take_record_test_armed_disarm", "nota_engine_input_block_test",
+    "nota_engine_poll",
 })
     Receipt(symbol);
+
+static void CheckMidiCapture()
+{
+    using var engine = new Engine();
+    engine.SetOfflineRender(true, 48_000);
+    var track = engine.Tracks.AddInstrument();
+    track.SetArmed(true);
+    var output = new float[2048];
+    engine.Transport.Play();
+    engine.RenderOffline(output, 1, 48_000);
+    engine.Recorder.Start();
+    engine.Midi.NoteOn(60, 0.75f);
+    engine.RenderOffline(output, 48_000);
+    var notes = new RecordHeldNote[1];
+    Check(engine.Recorder.ReadHeldNotes(notes, out var id, out var scene, out var now) == 1);
+    Check(id == track.Id && scene == -1 && notes[0].Pitch == 60 && notes[0].Source == 0);
+    Check(Math.Abs(notes[0].Velocity - 0.75f) < 0.01f && now >= notes[0].StartBeat);
+    engine.Midi.NoteOff(60);
+    engine.RenderOffline(output, 1, 48_000);
+    Check(engine.Recorder.ReadHeldNotes(notes, out _, out _, out _) == 0);
+    Receipt("nota_engine_record_held_notes");
+    engine.Recorder.Stop();
+    track.SetArmed(false);
+
+    engine.Session.SetLaunchQuantization(0);
+    engine.Session.AddMidiClip(track, 0, 4);
+    engine.Session.SetNotes(track, 0, [new MidiNote(64, 0, 0.25, 0.5f)]);
+    engine.Session.LaunchSlot(track, 0);
+    engine.RenderOffline(output, 48_000);
+    engine.Recorder.Start();
+    engine.RenderOffline(output, 48_000);
+    engine.Poll();
+    var spans = new SessionPassSpan[1];
+    Check(engine.Session.ReadPassSpans(spans) == 1);
+    Check(spans[0].TrackId == track.Id && spans[0].Slot == 0 && spans[0].IsOpen);
+    Check(spans[0].EndBeat > spans[0].StartBeat);
+    engine.Session.ReturnTrackToArrangement(track);
+    engine.RenderOffline(output, 1, 48_000);
+    engine.Poll();
+    Check(engine.Session.ReadPassSpans(spans) == 1 && !spans[0].IsOpen);
+    Receipt("nota_engine_session_pass_spans");
+    engine.Recorder.Stop();
+}

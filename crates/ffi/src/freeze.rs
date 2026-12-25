@@ -55,41 +55,58 @@ impl FreezeState {
             let count = frames.len().min(capture.pcm.len() - capture.cursor);
             if count > 0 {
                 let (capture_output, remaining) = frames.split_at_mut(count);
-                renderer.process_track_tap(
+                renderer.process_offline_track_tap(
                     capture_output,
                     track_index,
                     &mut capture.pcm[capture.cursor..capture.cursor + count],
                 )?;
                 capture.cursor += count;
                 if !remaining.is_empty() {
-                    renderer.process(remaining);
+                    renderer.process_offline(remaining)?;
                 }
                 return Ok(());
             }
         }
-        renderer.process(frames);
-        Ok(())
+        renderer.process_offline(frames)
     }
 
     pub(crate) fn prepare_renderer(
         &self,
         doc: &ProjectDocument,
         rate: u32,
-        mut track_index: impl FnMut(i32) -> Option<usize>,
+        track_index: impl FnMut(i32) -> Option<usize>,
     ) -> Result<Renderer, RenderError> {
         if self.frozen.is_empty() {
             return Renderer::prepare(doc, rate);
         }
+        Renderer::prepare_frozen_tracks_with_latency(
+            doc,
+            rate,
+            self.playback_sources(doc, rate, track_index)?,
+        )
+    }
+
+    pub(crate) fn playback_sources(
+        &self,
+        doc: &ProjectDocument,
+        rate: u32,
+        mut track_index: impl FnMut(i32) -> Option<usize>,
+    ) -> Result<Vec<(usize, Arc<Audio>, usize)>, RenderError> {
+        if self.frozen.is_empty() {
+            return Ok(Vec::new());
+        }
         let tempo = ndms_transport::TempoMap::from_manifest(doc.manifest())?;
-        let sources = self.frozen.iter().filter_map(|(&id, frozen)| {
-            let index = track_index(id)?;
-            Some(
-                frozen
-                    .for_playback(&tempo, rate)
-                    .map(|audio| (index, audio)),
-            )
-        });
-        Renderer::prepare_frozen_tracks(doc, rate, sources.collect::<Result<Vec<_>, _>>()?)
+        self.frozen
+            .iter()
+            .filter_map(|(&id, frozen)| {
+                let index = track_index(id)?;
+                Some(
+                    frozen
+                        .for_playback(&tempo, rate)
+                        .map(|audio| (index, audio, 0)),
+                )
+            })
+            .collect()
     }
 }
 

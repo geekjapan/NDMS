@@ -3,10 +3,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod commit;
+pub(crate) mod session;
 
 use std::{collections::VecDeque, slice};
 
-use ndms_engine::SessionTransition;
+use ndms_engine::{NodeId, SessionTransition};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
@@ -24,6 +25,7 @@ pub(crate) struct RecordingState {
     skipped: Vec<(i32, i32)>,
     start_status: i32,
     last_audio_start: f64,
+    pub(crate) pending_scene_tempo: Option<i32>,
 }
 
 struct Block {
@@ -37,6 +39,7 @@ struct AudioLane {
     width: usize,
     captured: Vec<[f32; 2]>,
     active: bool,
+    bus: Option<NodeId>,
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +58,7 @@ struct MidiLane {
 struct TimedNote {
     on: NotaRecordHeldNote,
     end: f64,
+    pass: usize,
 }
 
 struct Take {
@@ -69,6 +73,10 @@ struct Take {
     spans: Vec<NotaPassSpan>,
     blocks: VecDeque<Block>,
     pending_frames: usize,
+    slots: Vec<session::SlotTake>,
+    pass: usize,
+    pass_replace: bool,
+    replace_triggered: bool,
 }
 
 impl Take {
@@ -190,6 +198,10 @@ fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
         spans: Vec::new(),
         blocks: VecDeque::new(),
         pending_frames: 0,
+        slots: Vec::new(),
+        pass: 0,
+        pass_replace: engine.transport_runtime.loop_record_replace(),
+        replace_triggered: false,
     })
 }
 
@@ -200,6 +212,7 @@ fn lane(track: i32, first: usize, width: usize) -> AudioLane {
         width,
         captured: Vec::new(),
         active: true,
+        bus: None,
     }
 }
 
@@ -211,6 +224,7 @@ fn select_lanes(
     include_midi: bool,
 ) -> bool {
     let mut armed_audio = false;
+    let mut internal = false;
     let manifest = engine.document().manifest();
     let Some(tracks) = manifest["tracks"].as_array() else {
         return false;
@@ -237,16 +251,28 @@ fn select_lanes(
         if metadata["type"].as_i64().unwrap_or(0) != 0 {
             continue;
         }
+        let first_armed = !armed_audio;
         armed_audio = true;
-        if channels == 0 {
-            continue;
-        }
         if take.audio.len() == MAX_LANES {
             skipped.push((track, 2));
             continue;
         }
-        if metadata["recordInput"].as_i64().unwrap_or(0) != 0 {
-            skipped.push((track, 4));
+        let source = metadata["recordInput"].as_i64().unwrap_or(0);
+        if internal || source != 0 {
+            if first_armed
+                && include_midi
+                && let Some(bus) = record_bus(engine, track, source)
+            {
+                let mut lane = lane(track, 0, 2);
+                lane.bus = Some(bus);
+                take.audio.push(lane);
+                internal = true;
+            } else {
+                skipped.push((track, 4));
+            }
+            continue;
+        }
+        if channels == 0 {
             continue;
         }
         let Some((first, width)) = track_io::input_pick(engine, track) else {
@@ -301,7 +327,18 @@ fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
             let Some(track) = engine.track_id(index) else {
                 continue;
             };
-            add_span(&mut take, track, scene as i32, start, false);
+            let local_beat = engine
+                .cached_renderer()
+                .and_then(|renderer| renderer.active_slot_position(index))
+                .unwrap_or(0.0);
+            add_span(
+                &mut take,
+                track,
+                scene as i32,
+                start,
+                local_beat,
+                slot_warped(engine, index, scene),
+            );
         }
         engine.recording.take = Some(take);
     }
@@ -313,7 +350,15 @@ fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
 }
 
 fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
-    drain_input(engine)?;
+    if engine
+        .recording
+        .take
+        .as_ref()
+        .is_some_and(|take| !take.slots.is_empty())
+    {
+        return session::stop(engine, None, true);
+    }
+    drain_queued(engine)?;
     let Some(mut take) = engine.recording.take.take() else {
         return Ok(());
     };
@@ -321,7 +366,11 @@ fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
     for midi in &mut take.midi {
         for on in midi.held.drain(..) {
             if end > on.start_beat {
-                midi.notes.push(TimedNote { on, end });
+                midi.notes.push(TimedNote {
+                    on,
+                    end,
+                    pass: take.pass,
+                });
             }
         }
     }
@@ -351,7 +400,11 @@ pub(crate) fn queue_input(
     let Some(take) = &mut engine.recording.take else {
         return Ok(());
     };
-    if !take.audio.iter().any(|lane| lane.active) {
+    if !take
+        .audio
+        .iter()
+        .any(|lane| lane.active && lane.bus.is_none())
+    {
         return Ok(());
     }
     if channels == 0 || !input.len().is_multiple_of(channels) {
@@ -375,6 +428,11 @@ pub(crate) fn queue_input(
 }
 
 pub(crate) fn drain_input(engine: &mut Engine) -> Result<(), NotaResult> {
+    drain_queued(engine)?;
+    session::poll(engine)
+}
+
+fn drain_queued(engine: &mut Engine) -> Result<(), NotaResult> {
     let Some(take) = &mut engine.recording.take else {
         return Ok(());
     };
@@ -389,11 +447,12 @@ pub(crate) fn drain_input(engine: &mut Engine) -> Result<(), NotaResult> {
 fn append(lanes: &mut [AudioLane], input: &[f32], channels: usize) -> Result<(), NotaResult> {
     let frames = input.len() / channels;
     let captured = lanes.iter().map(|lane| lane.captured.len()).sum::<usize>();
-    let active = lanes.iter().filter(|lane| lane.active).count();
+    let hardware = |lane: &AudioLane| lane.active && lane.bus.is_none();
+    let active = lanes.iter().filter(|lane| hardware(lane)).count();
     if captured.saturating_add(frames.saturating_mul(active)) > MAX_CAPTURED_TOTAL_FRAMES {
         return Err(NotaResult::Unknown);
     }
-    for lane in lanes.iter_mut().filter(|lane| lane.active) {
+    for lane in lanes.iter_mut().filter(|lane| hardware(lane)) {
         if lane.captured.len().saturating_add(frames) > MAX_TAKE_FRAMES {
             return Err(NotaResult::Unknown);
         }
@@ -401,7 +460,7 @@ fn append(lanes: &mut [AudioLane], input: &[f32], channels: usize) -> Result<(),
             .try_reserve(frames)
             .map_err(|_| NotaResult::Unknown)?;
     }
-    for lane in lanes.iter_mut().filter(|lane| lane.active) {
+    for lane in lanes.iter_mut().filter(|lane| hardware(lane)) {
         lane.captured
             .extend(input.chunks_exact(channels).map(|frame| {
                 let sample = |channel: usize| {
@@ -425,8 +484,50 @@ fn append(lanes: &mut [AudioLane], input: &[f32], channels: usize) -> Result<(),
     Ok(())
 }
 
+fn record_bus(engine: &Engine, destination: i32, source: i64) -> Option<NodeId> {
+    match source {
+        -1 => Some(NodeId::Master),
+        value if value >= 2 => {
+            let index = usize::try_from(value - 2).ok()?;
+            engine
+                .track_id(index)
+                .filter(|track| *track != destination)?;
+            Some(NodeId::Track(index))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn append_bus(
+    state: &mut RecordingState,
+    source: NodeId,
+    samples: &[[f32; 2]],
+) -> Result<(), NotaResult> {
+    let Some(take) = &mut state.take else {
+        return Ok(());
+    };
+    let Some(lane) = take
+        .audio
+        .iter_mut()
+        .find(|lane| lane.active && lane.bus == Some(source))
+    else {
+        return Ok(());
+    };
+    if lane.captured.len().saturating_add(samples.len()) > MAX_TAKE_FRAMES {
+        return Err(NotaResult::Unknown);
+    }
+    lane.captured
+        .try_reserve(samples.len())
+        .map_err(|_| NotaResult::Unknown)?;
+    lane.captured.extend_from_slice(samples);
+    Ok(())
+}
+
 pub(crate) fn disarm_track(engine: &mut Engine, track: i32) -> Result<(), NotaResult> {
-    drain_input(engine)?;
+    if session::slot_recording(engine, track).is_some() {
+        return session::stop(engine, Some(track), true);
+    }
+    drain_queued(engine)?;
     let Some(mut take) = engine.recording.take.take() else {
         return Ok(());
     };
@@ -443,6 +544,13 @@ pub(crate) fn disarm_track(engine: &mut Engine, track: i32) -> Result<(), NotaRe
     Ok(())
 }
 
+pub(crate) fn receives_session_midi(engine: &Engine, track: i32) -> bool {
+    engine.recording.take.as_ref().is_some_and(|take| {
+        take.slots.iter().any(|slot| slot.track == track)
+            && take.midi.iter().any(|lane| lane.track == track)
+    })
+}
+
 pub(crate) fn record_midi(
     engine: &mut Engine,
     track: i32,
@@ -452,14 +560,33 @@ pub(crate) fn record_midi(
     source: i32,
 ) {
     let beat = engine.position();
-    let Some(lane) = engine
-        .recording
-        .take
-        .as_mut()
-        .and_then(|take| take.midi.iter_mut().find(|lane| lane.track == track))
-    else {
+    let frame = engine.frame();
+    let Some(take) = &mut engine.recording.take else {
         return;
     };
+    let Some(index) = take.midi.iter().position(|lane| lane.track == track) else {
+        return;
+    };
+    if take
+        .slots
+        .iter()
+        .any(|slot| slot.track == track && frame < slot.start_frame)
+    {
+        return;
+    }
+    if down
+        && velocity > 0
+        && take.slots.is_empty()
+        && take.pass_replace
+        && take.pass > 0
+        && !take.replace_triggered
+    {
+        for lane in &mut take.midi {
+            lane.notes.retain(|note| note.pass >= take.pass);
+        }
+        take.replace_triggered = true;
+    }
+    let lane = &mut take.midi[index];
     if let Some(index) = lane
         .held
         .iter()
@@ -467,7 +594,11 @@ pub(crate) fn record_midi(
     {
         let on = lane.held.remove(index);
         if beat > on.start_beat {
-            lane.notes.push(TimedNote { on, end: beat });
+            lane.notes.push(TimedNote {
+                on,
+                end: beat,
+                pass: take.pass,
+            });
         }
     }
     if down && velocity > 0 {
@@ -480,11 +611,61 @@ pub(crate) fn record_midi(
     }
 }
 
-fn add_span(take: &mut Take, track: i32, slot: i32, beat: f64, warped: bool) {
-    if take
-        .audio
-        .iter()
-        .any(|lane| lane.active && lane.track == track)
+pub(crate) fn advance_arrangement(
+    engine: &mut Engine,
+    first_frame: u64,
+    frames: usize,
+    replace: bool,
+) {
+    let Some(take) = engine
+        .recording
+        .take
+        .as_mut()
+        .filter(|take| take.slots.is_empty() && !take.midi.is_empty())
+    else {
+        return;
+    };
+    let Some(window) = take.loop_window else {
+        return;
+    };
+    let begin = take.tempo.beat_to_frame(window.beat, take.rate);
+    let end = begin.saturating_add(window.frames as u64);
+    let first = if first_frame >= end {
+        begin
+    } else {
+        first_frame
+    };
+    let elapsed = first.saturating_add(frames as u64);
+    if elapsed < end {
+        return;
+    }
+    let wraps = 1 + (elapsed - end) / window.frames as u64;
+    let loop_end = take.beat_after_frames(window.beat, window.frames);
+    for _ in 0..wraps {
+        for lane in &mut take.midi {
+            for note in &mut lane.held {
+                if loop_end - note.start_beat >= 1.0 / 64.0 {
+                    lane.notes.push(TimedNote {
+                        on: *note,
+                        end: loop_end,
+                        pass: take.pass,
+                    });
+                }
+                note.start_beat = window.beat;
+            }
+        }
+        take.pass += 1;
+        take.pass_replace = replace;
+        take.replace_triggered = false;
+    }
+}
+
+fn add_span(take: &mut Take, track: i32, slot: i32, beat: f64, position: f64, warped: bool) {
+    if !take.slots.is_empty()
+        || take
+            .audio
+            .iter()
+            .any(|lane| lane.active && lane.track == track)
     {
         return;
     }
@@ -493,30 +674,34 @@ fn add_span(take: &mut Take, track: i32, slot: i32, beat: f64, warped: bool) {
         slot,
         start_beat: beat,
         end_beat: beat,
-        slot_pos: 0.0,
+        slot_pos: position,
         open: 1,
         warped: i32::from(warped),
     });
+}
+
+fn slot_warped(engine: &Engine, index: usize, scene: usize) -> bool {
+    engine.document().manifest()["tracks"][index]["sessionSlots"]
+        .as_array()
+        .and_then(|slots| {
+            slots
+                .iter()
+                .find(|slot| slot["scene"].as_u64() == Some(scene as u64))
+        })
+        .is_some_and(|slot| slot["audio"]["warpEnabled"].as_i64().unwrap_or(0) != 0)
 }
 
 pub(crate) fn session_transition(engine: &mut Engine, event: &SessionTransition) {
     let Some(track) = engine.track_id(event.track) else {
         return;
     };
-    let warped = engine.document().manifest()["tracks"][event.track]["sessionSlots"]
-        .as_array()
-        .and_then(|slots| {
-            slots
-                .iter()
-                .find(|slot| slot["scene"].as_u64() == Some(event.scene as u64))
-        })
-        .is_some_and(|slot| slot["audio"]["warpEnabled"].as_i64().unwrap_or(0) != 0);
+    let warped = slot_warped(engine, event.track, event.scene);
     let Some(take) = &mut engine.recording.take else {
         return;
     };
     let beat = take.tempo.frame_to_beat(event.frame, take.rate);
     if event.started {
-        add_span(take, track, event.scene as i32, beat, warped);
+        add_span(take, track, event.scene as i32, beat, 0.0, warped);
     } else if let Some(span) =
         take.spans.iter_mut().rev().find(|span| {
             span.track_id == track && span.open != 0 && span.slot == event.scene as i32
@@ -665,15 +850,21 @@ pub extern "C" fn nota_engine_retry_take(engine: *mut NotaEngine) -> i32 {
         let Some(old) = engine.recording.take.take() else {
             return 0;
         };
+        if !old.slots.is_empty() {
+            engine.recording.take = Some(old);
+            return -1;
+        }
         let restart = old.return_to;
         if engine
             .seek(restart)
             .and_then(|()| start_take(engine))
             .is_err()
         {
+            engine.recording.take = Some(old);
             return -1;
         }
         let Some(retried) = &mut engine.recording.take else {
+            engine.recording.take = Some(old);
             return -1;
         };
         retried.started_transport = old.started_transport;
@@ -977,26 +1168,35 @@ pub unsafe extern "C" fn nota_engine_record_held_notes(
     now_beat: *mut f64,
 ) -> i32 {
     let mut track = 0;
+    let mut scene = -1;
     let mut now = 0.0;
     let count = access(engine, 0, 0, |engine| {
-        let Some(lane) = engine
-            .recording
-            .take
-            .as_ref()
-            .and_then(|take| take.midi.first())
-        else {
+        let Some(take) = &engine.recording.take else {
+            return 0;
+        };
+        let Some(lane) = take.midi.first() else {
             return 0;
         };
         track = lane.track;
-        now = engine.position();
+        let origin = take
+            .slots
+            .iter()
+            .find(|slot| slot.track == track)
+            .map_or(0.0, |slot| {
+                scene = slot.scene;
+                slot.start_beat
+            });
+        now = (engine.position() - origin).max(0.0);
         if !out.is_null() && out.is_aligned() {
-            for (index, note) in lane
+            for (index, mut note) in lane
                 .held
                 .iter()
                 .copied()
                 .take(cap.max(0) as usize)
                 .enumerate()
             {
+                note.start_beat -= origin;
+                note.source = i32::from(note.source >= 0);
                 unsafe { out.add(index).write(note) };
             }
         }
@@ -1006,7 +1206,7 @@ pub unsafe extern "C" fn nota_engine_record_held_notes(
         unsafe { track_id.write(track) };
     }
     if !session_scene.is_null() && session_scene.is_aligned() {
-        unsafe { session_scene.write(-1) };
+        unsafe { session_scene.write(scene) };
     }
     if !now_beat.is_null() && now_beat.is_aligned() {
         unsafe { now_beat.write(now) };

@@ -532,6 +532,15 @@ impl Keys {
 }
 
 impl VoiceEngine for Keys {
+    fn active_voices(&self) -> Option<usize> {
+        Some(
+            self.voices
+                .iter()
+                .filter(|voice| voice.stage != Stage::Silent)
+                .count(),
+        )
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         match event.kind {
             MidiEventKind::NoteOn {

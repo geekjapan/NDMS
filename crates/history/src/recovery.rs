@@ -11,7 +11,6 @@ use std::time::SystemTime;
 use chrono::{SecondsFormat, Utc};
 use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{HistoryError, fs as io};
 
@@ -66,10 +65,9 @@ struct NotaMeta {
     saved_at: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 struct CaptureKey {
-    manifest: Value,
-    document_root: PathBuf,
+    document: ProjectDocument,
     origin: Option<PathBuf>,
     files: BTreeMap<PathBuf, (u64, SystemTime)>,
 }
@@ -148,8 +146,9 @@ impl RecoverySession {
         }
         let files = stamp_files(source)?;
         let unchanged = self.last_capture.as_ref().is_some_and(|key| {
-            &key.manifest == document.manifest()
-                && key.document_root == source
+            key.document.manifest() == document.manifest()
+                && key.document.root() == source
+                && key.document.same_script_edits(document)
                 && key.origin == origin
                 && key.files == files
         });
@@ -189,8 +188,7 @@ impl RecoverySession {
         };
         store_state(&self.root, &state)?;
         self.last_capture = Some(CaptureKey {
-            manifest: document.manifest().clone(),
-            document_root: document.root().to_owned(),
+            document: document.clone(),
             origin,
             files,
         });

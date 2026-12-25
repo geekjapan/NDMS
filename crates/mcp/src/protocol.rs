@@ -3,6 +3,7 @@
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::{Value, json};
 
+use crate::host_request::{self, HostAction};
 use crate::local_catalog::LocalCatalogs;
 use crate::tools::{self, Access, Tool};
 use crate::user_tool::Publications;
@@ -38,7 +39,15 @@ pub(crate) struct Call {
 
 pub(crate) enum Target {
     Builtin(&'static Tool),
-    User { name: String, version: u64 },
+    Host {
+        tool: &'static Tool,
+        action: HostAction,
+        version: u64,
+    },
+    User {
+        name: String,
+        version: u64,
+    },
 }
 
 pub(crate) fn supported_version(version: &str) -> bool {
@@ -90,6 +99,16 @@ pub(crate) fn dispatch(
             Access::Models => catalogs.models_visible(),
             Access::SessionView => catalogs.session.is_some(),
             Access::DspSource => !catalogs.dsp_sources.is_empty(),
+            Access::Meters => catalogs.meters.is_some(),
+            Access::AudioInputs => catalogs.audio_inputs.is_some(),
+            Access::Diagnostics => catalogs.diagnostics.is_some(),
+            Access::CpuLoad => catalogs
+                .diagnostics
+                .is_some_and(|view| view.cpu_load.is_some()),
+            Access::MonitorControl => catalogs.monitor_control,
+            Access::HostChange | Access::HostDestroy | Access::DownloadCatalog => {
+                catalogs.host.enabled(tool.name)
+            }
             _ => true,
         })
     };
@@ -177,6 +196,31 @@ pub(crate) fn dispatch(
             if let Err(message) = tool.validate(&arguments) {
                 return Dispatch::Reply(success(id, tool_result(Err(message), None)));
             }
+            if tool.access == Access::DownloadCatalog {
+                let result = catalogs
+                    .host
+                    .catalog
+                    .as_ref()
+                    .ok_or("No approved download catalog".to_owned())
+                    .and_then(|catalog| catalog.query(&arguments, toolsets));
+                return Dispatch::Reply(tool_response(id, result, None));
+            }
+            if matches!(tool.access, Access::HostChange | Access::HostDestroy) {
+                return match host_request::parse(tool.name, &arguments, toolsets, &catalogs.host) {
+                    Ok(action) => Dispatch::Project(Call {
+                        id,
+                        target: Target::Host {
+                            tool,
+                            action,
+                            version: catalogs.host.version,
+                        },
+                        arguments,
+                        expected,
+                        toolsets: *toolsets,
+                    }),
+                    Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
+                };
+            }
             if matches!(tool.access, Access::Samples | Access::Models) {
                 return Dispatch::LocalCatalog {
                     id,
@@ -218,20 +262,28 @@ impl Call {
         };
         let result = match tool.access {
             Access::Read => tools::query(tool.name, &self.arguments, session, *transport),
-            Access::Change | Access::Destroy => match self.expected.or(observed) {
-                Some(stamp) if stamp == session.stamp() => tools::edit(
-                    tool.name,
-                    &self.arguments,
-                    session,
-                    stamp,
-                    self.toolsets,
-                    *transport,
-                ),
-                Some(_) => {
-                    Err("Stale project generation or revision. Read get_overview and retry.".into())
+            Access::MonitorControl if !published.monitor_control => {
+                Err("Input monitoring control is disabled".into())
+            }
+            Access::Change | Access::Destroy | Access::MonitorControl => {
+                match self.expected.or(observed) {
+                    Some(stamp) if stamp == session.stamp() => tools::edit(
+                        tool.name,
+                        &self.arguments,
+                        session,
+                        stamp,
+                        self.toolsets,
+                        *transport,
+                    ),
+                    Some(_) => Err(
+                        "Stale project generation or revision. Read get_overview and retry.".into(),
+                    ),
+                    None => Err("Project owner has not published a revision yet.".into()),
                 }
-                None => Err("Project owner has not published a revision yet.".into()),
-            },
+            }
+            Access::Meters | Access::AudioInputs | Access::Diagnostics | Access::CpuLoad => {
+                tools::mixer::query(tool.name, &self.arguments, session, published)
+            }
             Access::DspSource => {
                 tools::dsp_source::read(&self.arguments, session, &published.dsp_sources)
             }
@@ -250,7 +302,12 @@ impl Call {
                     })
                 }
             }
-            Access::Reference | Access::Samples | Access::Models => {
+            Access::HostChange
+            | Access::HostDestroy
+            | Access::DownloadCatalog
+            | Access::Reference
+            | Access::Samples
+            | Access::Models => {
                 unreachable!("read-only catalogs dispatch without a project")
             }
         };

@@ -30,7 +30,7 @@ pub(crate) fn read(
     )
 }
 
-fn read_at(
+pub(super) fn read_at(
     document: &ProjectDocument,
     node: &Value,
     position: DevicePosition,
@@ -71,16 +71,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
     let position = device::position(edit, rack_id)?;
     let mut state = read_at(&edit.document, device::get(edit, position), position)?;
     let owner = LinkOwner::Track(position.track);
-    let host = match position.kind {
-        DeviceKind::Audio => i32::try_from(position.index).ok(),
-        DeviceKind::Instrument => Some(-1),
-        DeviceKind::Midi => i32::try_from(position.index)
-            .ok()
-            .and_then(|index| (-1000_i32).checked_sub(index)),
-    }
-    .ok_or(SessionError::InvalidEdit(
-        "rack host index exceeds storage range",
-    ))?;
+    let host = host(position)?;
 
     match command {
         MoveRackChain { chain, index, .. } => {
@@ -168,6 +159,27 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         _ => unreachable!(),
     }
 
+    stage(edit, position, &state)
+}
+
+pub(super) fn host(position: DevicePosition) -> Result<i32, SessionError> {
+    match position.kind {
+        DeviceKind::Audio => i32::try_from(position.index).ok(),
+        DeviceKind::Instrument => Some(-1),
+        DeviceKind::Midi => i32::try_from(position.index)
+            .ok()
+            .and_then(|index| (-1000_i32).checked_sub(index)),
+    }
+    .ok_or(SessionError::InvalidEdit(
+        "rack host index exceeds storage range",
+    ))
+}
+
+pub(super) fn stage(
+    edit: &mut Candidate<'_>,
+    position: DevicePosition,
+    state: &RackState,
+) -> Result<(), SessionError> {
     let encoded = state.encode()?;
     let (document, reference) = edit.document.with_plugin_state(&encoded)?;
     edit.document = Cow::Owned(document);

@@ -21,6 +21,7 @@ BLOCK = 128
 CYCLE_BLOCKS = 8192 // BLOCK
 BUDGET_NS = 2_130_000
 ORDER = ("original", "rust", "rust", "original")
+MACH_POLICY = "mach-time-constraint"
 
 
 def digest(path):
@@ -107,7 +108,7 @@ def prepare(capture, work):
     )
     rust_project = work / "rust-build"
     rust_project.mkdir()
-    for source in ("native.rs", "paced.rs"):
+    for source in ("native.rs", "paced.rs", "policy.rs"):
         shutil.copyfile(HERE / source, rust_project / source)
     dependencies = "\n".join(
         f"ndms-{name} = {{ path = {json.dumps(str(REPO / 'crates' / name))} }}"
@@ -250,7 +251,31 @@ def summarize(rows, summary, seconds, traced):
     return stats
 
 
-def phase(work, dest, side, seconds, trace=None):
+def validate_policy(receipt):
+    numerator = receipt["timebase_numerator"]
+    denominator = receipt["timebase_denominator"]
+    if type(numerator) is not int or type(denominator) is not int or min(numerator, denominator) <= 0:
+        raise ValueError("invalid Mach timebase receipt")
+    period = BLOCK * 1_000_000_000 // RATE
+    computation, constraint = 1_000_000, 2_000_000
+    requested = {
+        "period_ticks": BLOCK * 1_000_000_000 * denominator // (RATE * numerator),
+        "computation_ticks": computation * denominator // numerator,
+        "constraint_ticks": constraint * denominator // numerator,
+        "preemptible": True,
+    }
+    if not (
+        receipt["mode"] == MACH_POLICY
+        and receipt["initial_timeshare"] is True
+        and receipt["restored_timeshare"] is True
+        and (receipt["period_ns"], receipt["computation_ns"], receipt["constraint_ns"])
+        == (period, computation, constraint)
+        and receipt["requested"] == receipt["active_before"] == receipt["active_after"] == requested
+    ):
+        raise ValueError("Mach time-constraint readback or restoration differs")
+
+
+def phase(work, dest, side, seconds, trace=None, scheduler=None):
     dest.mkdir()
     rows_path = dest / "blocks.csv"
     stdout = dest / "stdout.log"
@@ -263,16 +288,21 @@ def phase(work, dest, side, seconds, trace=None):
     if trace is not None:
         env.update(DYLD_INSERT_LIBRARIES=str(trace), NDMS_RT_PROBE="1")
     source = work / ("source.nota" if side == "rust" else "impulse.wav")
+    command = [work / side, source, work / "reference.pcm", rows_path, str(seconds)]
     result = {
         "side": side, "seconds": seconds, "path": dest.name,
         "traced": trace is not None, "status": "FAIL",
         "start_utc": datetime.now(timezone.utc).isoformat(),
         "host_load_before": os.getloadavg(),
     }
+    if scheduler == MACH_POLICY:
+        policy_path = dest / "policy.json"
+        command.extend(["--mach-time-constraint", policy_path])
+        result.update(scheduler_profile=scheduler, policy_receipt=policy_path.name)
     try:
         with stdout.open("xb") as out, stderr.open("xb") as err:
             completed = subprocess.run(
-                [work / side, source, work / "reference.pcm", rows_path, str(seconds)],
+                command,
                 cwd=dest, env=env, stdout=out, stderr=err, timeout=seconds + 45,
             )
         result["returncode"] = completed.returncode
@@ -290,14 +320,27 @@ def phase(work, dest, side, seconds, trace=None):
                 errors="replace"
             )
             result["trace_status"] = "FAIL" if probe_started else "BLOCKED"
+    if scheduler == MACH_POLICY:
+        try:
+            policy = read_json(policy_path)
+            if not isinstance(policy, dict):
+                raise ValueError("invalid Mach policy receipt")
+            if policy.get("failed_stage"):
+                raise ValueError(f"child could not {policy['failed_stage']} the policy")
+            validate_policy(policy)
+            result["policy_status"] = "PASS"
+        except (OSError, TypeError, ValueError, KeyError) as error:
+            result.update(policy_status="FAIL", policy_error=str(error), status="FAIL")
     result["end_utc"] = datetime.now(timezone.utc).isoformat()
     result["host_load_after"] = os.getloadavg()
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return result
 
 
-def run(work, seconds, trace_seconds):
+def run(work, seconds, trace_seconds, scheduler=None):
     setup = read_json(work / "setup.json")
+    if scheduler == MACH_POLICY and "tools/rt-check/policy.rs" not in setup["ndms_sources"]:
+        raise ValueError("prepare new child binaries for the Mach time-constraint profile")
     inputs = {
         **{work / name: expected for name, expected in setup["artifacts"].items()},
         **{Path(path): expected for path, expected in setup["original_modules"].items()},
@@ -319,10 +362,12 @@ def run(work, seconds, trace_seconds):
         "phases": [],
         "trace": {"status": "NOT RUN"},
     }
+    if scheduler is not None:
+        report["scheduler_profile"] = scheduler
     write_json(report_file, report)
     print(f"report {report_file}", flush=True)
     for index, side in enumerate(ORDER, 1):
-        report["phases"].append(phase(work, dest / f"{index:02}-{side}", side, seconds))
+        report["phases"].append(phase(work, dest / f"{index:02}-{side}", side, seconds, scheduler=scheduler))
         write_json(report_file, report)
     if trace_seconds:
         trace = dest / "probe.dylib"
@@ -332,7 +377,9 @@ def run(work, seconds, trace_seconds):
                  work / "probe.c", "-o", trace],
                 dest / "probe-build.log",
             )
-            report["trace"] = phase(work, dest / "05-rust-probe", "rust", trace_seconds, trace)
+            report["trace"] = phase(
+                work, dest / "05-rust-probe", "rust", trace_seconds, trace=trace, scheduler=scheduler
+            )
         except (OSError, subprocess.SubprocessError) as error:
             report["trace"] = {"status": "BLOCKED", "error": str(error)}
     report["status"] = "PASS" if (
@@ -363,11 +410,12 @@ def main():
     compare.add_argument("work", type=Path)
     compare.add_argument("--seconds", type=seconds, default=600, help="seconds per phase (default 600)")
     compare.add_argument("--trace-seconds", type=seconds, help="additional Rust-only interposer run")
+    compare.add_argument("--scheduler", choices=(MACH_POLICY,), help="opt in to per-thread Mach scheduling")
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.capture, args.work.absolute())
         return 0
-    return 0 if run(args.work.resolve(), args.seconds, args.trace_seconds) else 1
+    return 0 if run(args.work.resolve(), args.seconds, args.trace_seconds, args.scheduler) else 1
 
 
 if __name__ == "__main__":

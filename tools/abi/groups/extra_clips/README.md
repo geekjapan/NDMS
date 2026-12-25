@@ -1,0 +1,7 @@
+# Clip editing and take ABI probes
+
+The C client uses the pinned Nota header. The .NET client calls the public APIs of the supplied, unchanged Nota.Engine assembly. Both generate the same stereo PCM16 fixtures from integer impulses and a constant signal. Each `call` line records a successful behavioral check. Waveform checks cover source offsets, clipped ranges, warp mapping, level selection and invalid clip indices. Editing checks cover audio and MIDI timing, sorted MIDI controller numbers, empty selections, mixed-track duplication and split fades. Take checks cover adjacent versus separated joins, selection outside the captured span, rendered audio comping, flattening and empty input. Each client writes its flattened 48 kHz stereo render to `flatten.f32le` inside its work directory.
+
+Range duplication returns the selected duration in beats. The probe selects both `0–1` and `0.25–0.75`, verifies MIDI placement and audio source offsets, and checks that an empty selected track receives no clip. The empty range returns `-1` through C and `0` through the managed wrapper.
+
+The record test explicitly configures 48 kHz offline mode. A quarter-beat loop at 120 BPM then splits 12,000 input frames into two 6,000-frame takes. Before offline configuration, the pinned Nota engine defaults to 44.1 kHz and NDMS defaults to 48 kHz. With the same 12,000 raw frames, those defaults produced take lengths of 5,513, 5,513 and 974 frames in Nota and two 6,000-frame takes in NDMS.

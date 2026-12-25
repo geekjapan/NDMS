@@ -259,6 +259,7 @@ struct Band {
     below_threshold: f32,
     below_slope: f32,
     gain: f32,
+    level: f32,
 }
 
 fn envelope(value: f32, prior: f32, attack: f32, release: f32) -> f32 {
@@ -279,7 +280,13 @@ fn gain(db: f32) -> f32 {
 }
 
 impl Band {
-    fn update(&mut self, key: Frame, rms: Option<f32>, config: &BandConfig, smooth: f32) -> f32 {
+    fn update(
+        &mut self,
+        key: Frame,
+        rms: Option<f32>,
+        config: &BandConfig,
+        smooth: f32,
+    ) -> (f32, f32) {
         let [left, right] = key;
         let rectified = if let Some(coef) = rms {
             self.mean_square =
@@ -322,13 +329,14 @@ impl Band {
                 .max(self.slow_envelope)
                 .max(1.0e-6)
                 .log10();
+        self.level = level;
         let mut dynamic_gain = -self.above_slope * knee(level - self.above_threshold, config.knee);
         if config.below_on || self.below_slope.abs() > 1.0e-5 {
             let level = 20.0 * self.below_envelope.max(1.0e-6).log10();
             let below = -self.below_slope * knee(self.below_threshold - level, config.knee);
             dynamic_gain += below.clamp(-config.floor, config.floor);
         }
-        gain(dynamic_gain + self.gain)
+        (gain(dynamic_gain + self.gain), dynamic_gain)
     }
 }
 
@@ -348,6 +356,32 @@ struct Prism {
     mix: f32,
     output: f32,
     quiet: usize,
+    reduction: [f32; 3],
+    meter: Option<PrismMeter>,
+}
+
+struct PrismMeter {
+    peaks: [f32; 3],
+    boost: [f32; 3],
+    clip: f32,
+    sc: bool,
+    trace: [f32; 3],
+    trace_count: usize,
+    wave: crate::observation::WaveWriter<8>,
+}
+
+impl PrismMeter {
+    fn new() -> Self {
+        Self {
+            peaks: [0.0; 3],
+            boost: [0.0; 3],
+            clip: 0.0,
+            sc: false,
+            trace: [0.0; 3],
+            trace_count: 0,
+            wave: crate::observation::WaveWriter::new([2048, 2048, 256, 256, 256, 256, 256, 256]),
+        }
+    }
 }
 
 pub(super) fn prepare(
@@ -370,6 +404,8 @@ pub(super) fn prepare(
         mix: 1.0,
         output: 1.0,
         quiet: 0,
+        reduction: [0.0; 3],
+        meter: None,
     };
     result.reset();
     Ok(Box::new(result))
@@ -395,6 +431,7 @@ impl Prism {
 
 impl Processor for Prism {
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        self.reduction = [0.0; 3];
         let p = self.params;
         let count = 3 - (p[2] * 2.0).round() as usize;
         let active = [count >= 2, true, count >= 3];
@@ -422,6 +459,14 @@ impl Processor for Prism {
             return;
         }
 
+        if let Some(meter) = &mut self.meter {
+            meter.boost = [0.0; 3];
+            meter.clip = 0.0;
+            meter.sc = sc.is_some();
+            meter.wave.begin();
+        }
+        let mut peaks = [0.0_f32; 3];
+        let trace_divisor = (self.rate * 0.006).round().max(1.0) as usize;
         let config = self.band_configs(p[7] >= 0.5);
         let smooth = (1.0 - (-1.0 / (0.015 * self.rate)).exp()) as f32;
         let x_smooth = (1.0 - (-16.0 / (0.020 * self.rate)).exp()) as f32;
@@ -445,6 +490,7 @@ impl Processor for Prism {
                 c = self.coefficients();
             }
             self.control -= 1;
+            let input_frame = *frame;
             let l = self.splitters[0].run(frame[0], count, c);
             let r = self.splitters[1].run(frame[1], count, c);
             let key = sc.map(|key| {
@@ -461,7 +507,12 @@ impl Processor for Prism {
                 }
                 let input = [l[band], r[band]];
                 let key = key.map_or(input, |key| [key[band]; 2]);
-                let gain = self.bands[band].update(key, rms, &config[band], smooth);
+                let (gain, dynamic) = self.bands[band].update(key, rms, &config[band], smooth);
+                self.reduction[band] = self.reduction[band].max(-dynamic);
+                if let Some(meter) = &mut self.meter {
+                    meter.boost[band] = meter.boost[band].max(dynamic);
+                    meter.trace[band] = meter.trace[band].max(input[0].abs()).max(input[1].abs());
+                }
                 self.delay[self.write][band] = input;
                 let delayed = self.delay[read][band];
                 if solo.is_none_or(|selected| selected == band) {
@@ -494,10 +545,54 @@ impl Processor for Prism {
                     value
                 };
                 out_silent &= frame[channel].abs() <= 1.0e-5;
+                if let Some(meter) = &mut self.meter {
+                    peaks[channel] = peaks[channel].max(frame[channel].abs());
+                    if value.abs() > frame[channel].abs() {
+                        meter.clip = meter
+                            .clip
+                            .max(20.0 * (value.abs() / frame[channel].abs()).log10());
+                    }
+                }
             }
+            if let Some(meter) = &mut self.meter {
+                peaks[2] = peaks[2].max(input_frame[0].abs()).max(input_frame[1].abs());
+                meter.wave.push(0, (input_frame[0] + input_frame[1]) * 0.5);
+                meter.wave.push(1, (frame[0] + frame[1]) * 0.5);
+                meter.trace_count += 1;
+                if meter.trace_count == trace_divisor {
+                    meter.trace_count = 0;
+                    for (index, band) in self.bands.iter().enumerate() {
+                        meter.wave.push(
+                            2 + index * 2,
+                            if active[index] {
+                                meter.trace[index]
+                            } else {
+                                0.0
+                            },
+                        );
+                        meter.wave.push(
+                            3 + index * 2,
+                            if active[index] {
+                                band.above_envelope.max(band.slow_envelope)
+                            } else {
+                                0.0
+                            },
+                        );
+                    }
+                    meter.trace = [0.0; 3];
+                }
+            }
+        }
+        if let Some(meter) = &mut self.meter {
+            let decay = (-(frames.len() as f64) / (0.3 * self.rate)).exp() as f32;
+            for (held, peak) in meter.peaks.iter_mut().zip(peaks) {
+                *held = peak.max(*held * decay);
+            }
+            meter.wave.end();
         }
         for (band, active) in self.bands.iter_mut().zip(active) {
             if !active {
+                band.level = -120.0;
                 band.above_envelope = 0.0;
                 band.slow_envelope = 0.0;
                 band.below_envelope = 0.0;
@@ -511,13 +606,61 @@ impl Processor for Prism {
         };
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Fixed(20))
+    }
+
+    fn enable_scope_sampling(&mut self) {
+        self.meter.get_or_insert_with(PrismMeter::new);
+    }
+
+    fn observed_layers(&self) -> Option<crate::LayerWaves> {
+        Some(self.meter.as_ref()?.wave.readback())
+    }
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        Some(12)
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let Some(meter) = &self.meter else { return };
+        output[..3].copy_from_slice(&self.reduction);
+        output[3..6].copy_from_slice(&meter.boost);
+        output[6..9].copy_from_slice(&self.bands.each_ref().map(|band| band.level));
+        output[9..12].copy_from_slice(&meter.peaks);
+        output[13..].copy_from_slice(&[
+            self.rate as f32,
+            self.latency_frames() as f32,
+            f32::from(u8::from(meter.sc)),
+            meter.clip,
+            3.0 - (self.params[2] * 2.0).round(),
+            self.xovers[0].exp(),
+            self.xovers[1].exp(),
+        ]);
+    }
+
+    fn observed_gain(&self) -> f32 {
+        self.reduction.into_iter().fold(0.0, f32::max)
+    }
+
     fn reset(&mut self) {
+        self.reduction = [0.0; 3];
+        if let Some(meter) = &mut self.meter {
+            meter.peaks = [0.0; 3];
+            meter.boost = [0.0; 3];
+            meter.clip = 0.0;
+            meter.sc = false;
+            meter.trace = [0.0; 3];
+            meter.trace_count = 0;
+            meter.wave.reset();
+        }
         self.splitters = Default::default();
         let config = self.band_configs(false);
         self.bands = std::array::from_fn(|i| Band {
             above_threshold: config[i].above.threshold,
             below_threshold: config[i].below.threshold,
             gain: config[i].gain,
+            level: -120.0,
             ..Band::default()
         });
         self.delay.fill([[0.0; 2]; 3]);

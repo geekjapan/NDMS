@@ -53,6 +53,7 @@ pub(super) fn prepare(
         ring,
         write: 0,
         interval: None,
+        meter_phase: 0.0,
         burst: None,
         manual: false,
         rng: SEED,
@@ -68,6 +69,7 @@ struct BeatRepeat {
     ring: Vec<Frame>,
     write: usize,
     interval: Option<f64>,
+    meter_phase: f32,
     burst: Option<Burst>,
     manual: bool,
     rng: u32,
@@ -198,7 +200,11 @@ impl Processor for BeatRepeat {
         for (i, frame) in frames.iter_mut().enumerate() {
             self.ring[self.write] = *frame;
             let beat = context.beat + i as f64 / spb;
-            let index = ((beat - offset) / interval).floor();
+            let relative = (beat - offset) / interval;
+            let index = relative.floor();
+            if relative.is_finite() {
+                self.meter_phase = (relative - index) as f32;
+            }
             if self.interval.is_some_and(|previous| index > previous)
                 && !hold
                 && chance > 0.0
@@ -280,10 +286,19 @@ impl Processor for BeatRepeat {
         }
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::GainOnly)
+    }
+
+    fn observed_gain(&self) -> f32 {
+        self.meter_phase
+    }
+
     fn reset(&mut self) {
         self.ring.fill([0.0; 2]);
         self.write = 0;
         self.interval = None;
+        self.meter_phase = 0.0;
         self.burst = None;
         self.manual = false;
         self.rng = SEED;

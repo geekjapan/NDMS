@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::{borrow::Cow, ops::Range};
+
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::{NotaEngine, access};
+use crate::{NotaEngine, NotaResult, access, state::SampleAsset};
 
 use super::media::{region, source_sample};
 use super::{ClipAddress, field, items, valid_slice};
@@ -24,24 +26,63 @@ fn source_at(markers: &[Value], beat: f64) -> f64 {
     source + (field(right, "src", 0.0) - source) * (beat - a) / (b - a)
 }
 
-pub(super) fn range_levels(frames: &[[f32; 2]], channel: i32) -> (f32, f32, f32) {
-    if frames.is_empty() {
-        return (0.0, 0.0, 0.0);
+/// Reuse a contiguous source window across neighboring bins without decoding the whole sample.
+pub(super) struct PeakReader<'a> {
+    sample: &'a SampleAsset,
+    offset: usize,
+    window: Cow<'a, [[f32; 2]]>,
+}
+
+impl<'a> PeakReader<'a> {
+    pub(super) fn new(sample: &'a SampleAsset) -> Self {
+        Self {
+            sample,
+            offset: 0,
+            window: Cow::Borrowed(&[]),
+        }
     }
-    let (low, high, square) = frames.iter().fold(
-        (1.0_f32, -1.0_f32, 0.0_f64),
-        |(lo, hi, total), [left, right]| {
-            let v = if channel & 0x200 != 0 {
-                *left
-            } else if channel & 0x400 != 0 {
-                *right
-            } else {
-                (left + right) * 0.5
-            };
-            (lo.min(v), hi.max(v), total + f64::from(v).powi(2))
-        },
-    );
-    (low, high, (square / frames.len() as f64).sqrt() as f32)
+
+    pub(super) fn levels(
+        &mut self,
+        frames: Range<usize>,
+        channel: i32,
+    ) -> Result<(f32, f32, f32), NotaResult> {
+        let frame_count = self.sample.frame_count();
+        if frames.end > frame_count {
+            return Err(NotaResult::InvalidArg);
+        }
+        if frames.is_empty() {
+            return Ok((0.0, 0.0, 0.0));
+        }
+        let mut min = 1.0_f32;
+        let mut max = -1.0_f32;
+        let mut energy = 0.0_f64;
+        let mut start = frames.start;
+        while start < frames.end {
+            if start < self.offset || start >= self.offset + self.window.len() {
+                const WINDOW: usize = 8192;
+                let offset = start / WINDOW * WINDOW;
+                let end = offset.saturating_add(WINDOW).min(frame_count);
+                self.window = self.sample.pcm(offset..end)?;
+                self.offset = offset;
+            }
+            let end = frames.end.min(self.offset + self.window.len());
+            for [left, right] in &self.window[start - self.offset..end - self.offset] {
+                let value = if channel & 0x200 != 0 {
+                    *left
+                } else if channel & 0x400 != 0 {
+                    *right
+                } else {
+                    (left + right) * 0.5
+                };
+                min = min.min(value);
+                max = max.max(value);
+                energy += f64::from(value).powi(2);
+            }
+            start = end;
+        }
+        Ok((min, max, (energy / frames.len() as f64).sqrt() as f32))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -88,8 +129,8 @@ fn read(
         let Some(sample) = source_sample(e, clip) else {
             return 0;
         };
-        let samples = &sample.audio.frames;
-        let total = samples.len() as f64;
+        let frame_count = sample.frame_count();
+        let total = frame_count as f64;
         let markers = items(&clip["warpMarkers"]);
         let length = field(clip, "warpBeats", 0.0);
         let warped =
@@ -175,6 +216,7 @@ fn read(
                 played_start + local
             }
         };
+        let mut peaks = PeakReader::new(sample);
         for i in 0..bins as usize {
             let (a, b) = (begin + stride * i as f64, begin + stride * (i + 1) as f64);
             let (low, high) = if mapped {
@@ -185,9 +227,11 @@ fn read(
                 let first = a as usize;
                 (first, (b as usize).max(first + 1))
             };
-            let low = low.min(samples.len());
-            let high = high.min(samples.len());
-            let (min, max, energy) = range_levels(&samples[low..high], view);
+            let low = low.min(frame_count);
+            let high = high.min(frame_count);
+            let Ok((min, max, energy)) = peaks.levels(low..high, view) else {
+                return 0;
+            };
             let index = if mirror { bins as usize - 1 - i } else { i };
             unsafe {
                 out.add(2 * index).write(min);

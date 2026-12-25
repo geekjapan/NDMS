@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Automation write behavior adapted from Nota's EngineAutomationWrite.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::ffi::{CStr, c_char};
+
+use ndms_project::ProjectDocument;
+use serde_json::{Value, json};
+
+use super::{Owner, Target, aligned_or_null, list, list_mut};
+use crate::{
+    NotaEngine, NotaResult, access,
+    state::{Engine, MASTER_TRACK_ID},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Lane {
+    track: i32,
+    target: Target,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Write {
+    lane: Lane,
+    last_beat: f64,
+    before: f32,
+    sampled: bool,
+    latch: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WriteState {
+    recording: bool,
+    active: Vec<Write>,
+    overrides: Vec<Lane>,
+}
+
+impl WriteState {
+    pub(crate) fn projected(
+        &self,
+        document: &ProjectDocument,
+        track_ids: &[i32],
+    ) -> Result<Option<ProjectDocument>, NotaResult> {
+        if self.active.is_empty() && self.overrides.is_empty() {
+            return Ok(None);
+        }
+        let mut manifest = document.manifest().clone();
+        let mut changed = false;
+        for lane in self
+            .overrides
+            .iter()
+            .copied()
+            .chain(self.active.iter().map(|entry| entry.lane))
+        {
+            let Some((owner, index)) =
+                lane.find(&manifest, track_ids.iter().position(|id| *id == lane.track))
+            else {
+                continue;
+            };
+            let row = &mut owner.edit(&mut manifest)["automation"][index];
+            if !list(&row["points"]).is_empty() {
+                row["points"] = json!([]);
+                changed = true;
+            }
+        }
+        changed
+            .then(|| {
+                document
+                    .with_manifest(manifest)
+                    .map_err(|_| NotaResult::InvalidArg)
+            })
+            .transpose()
+    }
+}
+
+impl Lane {
+    fn find(self, manifest: &Value, index: Option<usize>) -> Option<(Owner, usize)> {
+        let owner = if self.track == MASTER_TRACK_ID {
+            Owner::Master
+        } else {
+            Owner::Track(index?)
+        };
+        let index = list(&owner.view(manifest)["automation"])
+            .iter()
+            .position(|row| self.target.matches(row))?;
+        Some((owner, index))
+    }
+
+    fn resolve(self, engine: &Engine) -> Option<(Owner, usize)> {
+        self.find(engine.document().manifest(), engine.track_index(self.track))
+    }
+
+    fn current(self, engine: &Engine) -> Option<f32> {
+        let owner = Owner::resolve(engine, self.track)?;
+        let row = owner.view(engine.document().manifest());
+        match self.target.kind {
+            0 => Some(row["volume"].as_f64().unwrap_or(1.0) as f32),
+            1 => Some(row["pan"].as_f64().unwrap_or(0.0) as f32),
+            2 => crate::devices::audio_parameter(
+                engine,
+                self.track,
+                self.target.device,
+                self.target.parameter,
+            ),
+            _ => None,
+        }
+    }
+
+    fn decode(engine: &Engine, track: i32, kind: i32, device: i32, param: i32) -> Option<Self> {
+        let owner = Owner::resolve(engine, track)?;
+        let target = Target::resolve(
+            owner,
+            owner.view(engine.document().manifest()),
+            kind,
+            device,
+            param,
+        )?;
+        let lane = Self { track, target };
+        lane.current(engine)?;
+        Some(lane)
+    }
+}
+
+fn change_view(engine: &mut Engine, edit: impl FnOnce(&mut WriteState)) -> Result<(), NotaResult> {
+    let previous = engine.automation_write.clone();
+    edit(&mut engine.automation_write);
+    if let Err(err) = engine.refresh_automation_view() {
+        engine.automation_write = previous;
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult> {
+    if engine
+        .automation_write
+        .active
+        .iter()
+        .any(|entry| entry.lane == lane)
+    {
+        return Ok(());
+    }
+    if !engine.automation_write.recording {
+        let Some((owner, index)) = lane.resolve(engine) else {
+            return Ok(());
+        };
+        if list(&owner.view(engine.document().manifest())["automation"][index]["points"]).is_empty()
+            || engine.automation_write.overrides.contains(&lane)
+        {
+            return Ok(());
+        }
+        return change_view(engine, |state| state.overrides.push(lane));
+    }
+    let Some(before) = lane.current(engine) else {
+        return Err(NotaResult::InvalidArg);
+    };
+    let owner = Owner::resolve(engine, lane.track).ok_or(NotaResult::InvalidArg)?;
+    let existing = lane.resolve(engine).is_some();
+    let record = engine.automation_write.active.is_empty();
+    if !existing {
+        engine.edit_manifest(|manifest| {
+            list_mut(&mut owner.edit(manifest)["automation"])?.push(lane.target.manifest_row());
+            Ok(())
+        })?;
+    }
+    let last_beat = engine.position();
+    change_view(engine, |state| {
+        state.overrides.retain(|&other| other != lane);
+        state.active.push(Write {
+            lane,
+            last_beat,
+            before,
+            sampled: false,
+            latch,
+        });
+    })?;
+    engine.checkpoint_automation_write(lane.track, record)
+}
+
+fn point(beat: f64, value: f32, curve: f64) -> Value {
+    json!({"beat":beat, "value":value, "curve":curve})
+}
+
+fn beat_of(point: &Value) -> f64 {
+    point["beat"].as_f64().unwrap_or_default()
+}
+
+fn value_of(point: &Value) -> f32 {
+    point["value"].as_f64().unwrap_or_default() as f32
+}
+
+fn sort(points: &mut [Value]) {
+    points.sort_by(|a, b| beat_of(a).total_cmp(&beat_of(b)));
+}
+
+fn render_value(points: &mut [Value], beat: f64, before: f32) -> (f32, f64) {
+    let next = points.partition_point(|point| beat_of(point) <= beat);
+    if next == 0 {
+        return (points.first().map_or(before, value_of), 0.0);
+    }
+    if next == points.len() {
+        return (value_of(&points[next - 1]), 0.0);
+    }
+    let left = &points[next - 1];
+    let right = &points[next];
+    let fraction = (beat - beat_of(left)) / (beat_of(right) - beat_of(left));
+    let curve = left["curve"].as_f64().unwrap_or(0.0);
+    let rate = -8.0 * curve;
+    let shaped = if rate.abs() < 1e-6 {
+        fraction
+    } else {
+        (rate * fraction).exp_m1() / rate.exp_m1()
+    };
+    let value = f64::from(value_of(left))
+        + (f64::from(value_of(right)) - f64::from(value_of(left))) * shaped;
+    points[next - 1]["curve"] = json!(curve * fraction);
+    (value as f32, curve * (1.0 - fraction))
+}
+
+fn end(engine: &mut Engine, lane: Lane) -> Result<(), NotaResult> {
+    let Some(index) = engine
+        .automation_write
+        .active
+        .iter()
+        .position(|entry| entry.lane == lane)
+    else {
+        return Ok(());
+    };
+    let write = engine.automation_write.active[index];
+    if write.latch {
+        return Ok(());
+    }
+    if !write.sampled
+        && engine.automation_write.recording
+        && engine.playing()
+        && let Some((owner, index)) = lane.resolve(engine)
+        && let Some(value) = lane.current(engine)
+    {
+        let beat = engine.position();
+        engine.edit_automation_samples(|manifest| {
+            let pts = list_mut(&mut owner.edit(manifest)["automation"][index]["points"])?;
+            let (previous, after) = render_value(pts, beat, write.before);
+            pts.push(point(beat, previous, 0.0));
+            pts.push(point(beat, value, after));
+            sort(pts);
+            Ok(())
+        })?;
+    }
+    change_view(engine, |state| {
+        state.active.remove(index);
+    })
+}
+
+pub(crate) fn finish(engine: &mut Engine) -> Result<(), NotaResult> {
+    if engine.automation_write.active.is_empty() {
+        return Ok(());
+    }
+    change_view(engine, |state| state.active.clear())
+}
+
+pub(crate) fn sample(engine: &mut Engine) -> Result<(), NotaResult> {
+    if !engine.playing() || engine.automation_write.active.is_empty() {
+        return Ok(());
+    }
+    let beat = engine.position();
+    let updates = engine
+        .automation_write
+        .active
+        .iter()
+        .filter_map(|write| {
+            let (owner, index) = write.lane.resolve(engine)?;
+            let value = write.lane.current(engine)?;
+            Some((owner, index, value, write.last_beat))
+        })
+        .collect::<Vec<_>>();
+    engine.edit_automation_samples(|manifest| {
+        for (owner, index, value, last) in updates {
+            let pts = list_mut(&mut owner.edit(manifest)["automation"][index]["points"])?;
+            let (min, max) = (beat.min(last), beat.max(last));
+            pts.retain(|point| !(beat_of(point) > min && beat_of(point) <= max));
+            pts.push(point(beat, value, 0.0));
+            sort(pts);
+        }
+        Ok(())
+    })?;
+    for write in &mut engine.automation_write.active {
+        write.last_beat = beat;
+        write.sampled = true;
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_set_automation_record(handle: *mut NotaEngine, record: i32) {
+    access(handle, (), (), |engine| {
+        if record == 0 && finish(engine).is_err() {
+            return;
+        }
+        engine.automation_write.recording = record != 0;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_automation_record(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| {
+        i32::from(engine.automation_write.recording)
+    })
+}
+
+fn valid_id(id: *const c_char) -> bool {
+    id.is_null() || unsafe { CStr::from_ptr(id) }.to_str().is_ok()
+}
+
+/// # Safety
+/// A non-null parameter ID must point to a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_track_begin_automation_write(
+    handle: *mut NotaEngine,
+    track: i32,
+    kind: i32,
+    device: i32,
+    param: i32,
+    parameter_id: *const c_char,
+    latch: i32,
+) {
+    if !valid_id(parameter_id) {
+        return;
+    }
+    access(handle, (), (), |engine| {
+        if let Some(lane) = Lane::decode(engine, track, kind, device, param) {
+            let _ = begin(engine, lane, latch != 0);
+        }
+    });
+}
+
+/// # Safety
+/// A non-null parameter ID must point to a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_track_end_automation_write(
+    handle: *mut NotaEngine,
+    track: i32,
+    kind: i32,
+    device: i32,
+    param: i32,
+    parameter_id: *const c_char,
+) {
+    if !valid_id(parameter_id) {
+        return;
+    }
+    access(handle, (), (), |engine| {
+        if let Some(lane) = Lane::decode(engine, track, kind, device, param) {
+            let _ = end(engine, lane);
+        }
+    });
+}
+
+fn overrides(engine: &Engine) -> impl Iterator<Item = (i32, usize)> + '_ {
+    engine
+        .automation_write
+        .overrides
+        .iter()
+        .filter_map(|lane| lane.resolve(engine).map(|(_, index)| (lane.track, index)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_reenable_automation(handle: *mut NotaEngine) {
+    access(handle, (), (), |engine| {
+        if !engine.automation_write.overrides.is_empty() {
+            let _ = change_view(engine, |state| state.overrides.clear());
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_automation_overridden(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| {
+        i32::from(overrides(engine).next().is_some())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_engine_automation_override_count(handle: *const NotaEngine) -> i32 {
+    access(handle, 0, 0, |engine| overrides(engine).count() as i32)
+}
+
+/// # Safety
+/// Each non-null output must point to one writable, aligned C integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_engine_automation_override_at(
+    handle: *const NotaEngine,
+    index: i32,
+    track: *mut i32,
+    lane: *mut i32,
+) -> i32 {
+    if !aligned_or_null(track) || !aligned_or_null(lane) || index < 0 {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        let Some((track_id, lane_index)) = overrides(engine).nth(index as usize) else {
+            return 0;
+        };
+        if !track.is_null() {
+            unsafe { track.write(track_id) };
+        }
+        if !lane.is_null() {
+            unsafe { lane.write(lane_index as i32) };
+        }
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_reenable_automation_lane(
+    handle: *mut NotaEngine,
+    track: i32,
+    lane: i32,
+) -> i32 {
+    access(handle, 0, 0, |engine| {
+        let wanted = engine.automation_write.overrides.iter().position(|entry| {
+            entry.track == track
+                && entry
+                    .resolve(engine)
+                    .is_some_and(|(_, index)| index == lane as usize)
+        });
+        let Some(index) = wanted else {
+            return 0;
+        };
+        i32::from(
+            change_view(engine, |state| {
+                state.overrides.remove(index);
+            })
+            .is_ok(),
+        )
+    })
+}

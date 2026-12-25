@@ -18,6 +18,10 @@ from mcp.client.streamable_http import streamable_http_client
 SAMPLES = 40
 WARMUP = 5
 NOTA_HEAD = "ea4778c2d0b1048340542d955fdaec28642636e7"
+TOOLSETS = (
+    "core", "project", "arrangement", "session", "mixer", "devices", "instruments",
+    "library", "plugins", "skills", "controllers", "export", "ai", "settings", "scripting",
+)
 
 
 def tool_result(result):
@@ -56,7 +60,10 @@ async def run(endpoint, playback, approved_data):
                 assert tool_result(await client.call_tool("stop")) is None
                 assert not tool_result(await client.call_tool("get_transport"))["playing"]
             data_tools = {"get_session", "search_samples", "get_sample_info", "find_similar_samples", "read_custom_device"}
-            assert (data_tools <= names) if approved_data else not (data_tools & names)
+            mixer_tools = {"get_master_meter", "get_track_meter", "list_audio_inputs",
+                           "get_track_input", "get_engine_info", "get_cpu_load", "set_track_monitor"}
+            gated = data_tools | mixer_tools
+            assert (gated <= names) if approved_data else not (gated & names)
             if approved_data:
                 published = tool_result(await client.call_tool("search_samples", {"text": "reference"}))
                 reference = published["samples"][0]["path"]
@@ -69,9 +76,23 @@ async def run(endpoint, playback, approved_data):
                 session_view = tool_result(await client.call_tool("get_session"))
                 assert session_view["filledSlots"][0]["scene"] == 0
                 project = tool_result(await client.call_tool("get_overview"))
+                audio_track = project["tracks"][0]["id"]
+                track_args = {"trackId": audio_track}
+                master = tool_result(await client.call_tool("get_master_meter"))
+                assert master["peakR"] == 0.5 and master["rmsL"] == 0.125
+                assert tool_result(await client.call_tool("get_track_meter", track_args)) == master
+                assert tool_result(await client.call_tool("get_track_input", track_args))["available"]
+                assert tool_result(await client.call_tool("get_engine_info"))["xruns"] == 2
+                assert tool_result(await client.call_tool("get_cpu_load"))["dspLoad"] == 0.125
                 dsp_track = project["tracks"][2]["id"]
                 dsp = tool_result(await client.call_tool("read_custom_device", {"trackId": dsp_track, "deviceIndex": 0}))
                 assert dsp["state"] == "untrusted" and dsp["source"].startswith("export default device")
+                assert tool_result(await client.call_tool(
+                    "set_track_monitor", {**track_args, "on": True},
+                )) is None
+                assert tool_result(await client.call_tool("get_track_monitor", track_args)) is True
+                assert tool_result(await client.call_tool("undo")) is True
+                assert tool_result(await client.call_tool("get_track_monitor", track_args)) is False
             assert len((await client.list_resource_templates()).resourceTemplates) == 2
             resource = await client.read_resource("nota://skills/gain-staging")
             assert "Reference material" in resource.contents[0].text
@@ -129,6 +150,52 @@ async def run(endpoint, playback, approved_data):
             reverted = tool_result(await client.call_tool("get_device_state", {"device": device, "raw": True}))
             assert reverted["parameters"][index]["value"] != value
 
+            async def call(name, args=None):
+                return tool_result(await client.call_tool(name, args or {}))
+
+            instrument = await call("add_instrument_track", {"kind": 6})
+            group = await call("group_tracks", {"trackIds": [instrument, track]})
+            assert (await call("get_overview"))["tracks"][0]["id"] == group
+            assert await call("undo") is True
+            assert await call("insert_scene", {"at": 0}) == 0
+            await call("set_scene", {"scene": 0, "name": "SDK Test", "tempo": 123})
+            await call("add_session_midi_clip", {"trackId": instrument, "scene": 0})
+            await call("set_session_notes", {"trackId": instrument, "scene": 0, "notes": [
+                {"pitch": 60, "start": 0, "length": 1, "velocity": 0.5},
+            ]})
+            await call("set_session_clip", {"trackId": instrument, "scene": 0, "launchMode": "gate"})
+            assert await call("duplicate_scene", {"scene": 0}) == 1
+            assert await call("move_scene", {"from": 1, "to": 2}) is True
+            assert (await call("get_session_notes", {"trackId": instrument, "scene": 2}))[0]["pitch"] == 60
+            assert await call("delete_scene", {"scene": 2}) is True
+            assert await call("undo") is True
+
+            rack_args = {"trackId": track, "deviceIndex": 0}
+            assert await call("add_effect_rack_chain", rack_args) == 2
+            assert await call("add_effect_rack_mapping", {
+                **rack_args, "macro": 0, "chain": 0, "targetDevice": -3, "paramIndex": 0,
+            }) == 0
+            await call("set_effect_rack_macro", {**rack_args, "macro": 0, "value": 0.625})
+            assert (await call("get_effect_rack_macros", rack_args))[0]["value"] == 0.625
+            midi_rack = await call("add_midi_fx", {"trackId": instrument, "kind": 6})
+            chain_args = {"trackId": instrument, "midiIndex": midi_rack, "chain": 0}
+            assert await call("add_midi_rack_chain_device", {**chain_args, "kind": 0}) == 0
+            await call("set_midi_rack_chain_bypass", {**chain_args, "device": 0, "bypassed": True})
+            midi_state = await call("get_midi_rack", {"trackId": instrument, "midiIndex": midi_rack})
+            assert midi_state["chains"][0]["devices"][0]["bypassed"]
+            assert await call("remove_midi_rack_chain_device", {**chain_args, "device": 0}) is True
+            assert await call("undo") is True
+
+            await call("set_sections", {"sections": [
+                {"startBeat": 0, "lengthBeats": 4, "name": "SDK Intro"},
+                {"startBeat": 4, "lengthBeats": 4, "name": "SDK Verse"},
+            ]})
+            await call("add_midi_clip", {"trackId": instrument, "startBeat": 0, "lengthBeats": 4})
+            assert (await call("move_section", {"index": 0, "toBoundary": 2}))[1]["name"] == "SDK Intro"
+            assert len(await call("duplicate_section_with_content", {"index": 1})) == 3
+            assert len(await call("delete_section_with_content", {"index": 1})) == 2
+            assert await call("undo") is True
+
             return {
                 "mcp_sdk": version("mcp"),
                 "protocol": protocol,
@@ -144,7 +211,7 @@ async def run(endpoint, playback, approved_data):
                 },
                 "tools_list": stats(list_samples),
                 "set_device_params": stats(edit_samples),
-                "validation": "all measured calls succeeded, invalid batch unchanged, rack sibling isolated, undo confirmed",
+                "validation": "all measured calls succeeded, invalid batch unchanged, rack sibling isolated, grouping, scene and section edits, rack mapping, undo confirmed",
             }
 
 
@@ -187,23 +254,99 @@ def compare_catalog(reference, names, annotations):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary")
-    parser.add_argument("nota", nargs="?")
-    parser.add_argument("--playback", action="store_true")
-    parser.add_argument("--approved-data", action="store_true")
-    args = parser.parse_args()
-    command = [args.binary]
-    if args.playback:
-        command.append("--playback")
-    if args.approved_data:
-        command.append("--approved-data")
+async def run_host_requests(endpoint):
+    async with streamable_http_client(f"http://{endpoint}/") as (read, write, _):
+        async with ClientSession(read, write) as client:
+            protocol = (await client.initialize()).protocolVersion
+            tools = (await client.list_tools()).tools
+            names = {tool.name for tool in tools}
+            required = {
+                "launch_scene", "cancel_scene_launch", "launch_slot", "cancel_slot_launch",
+                "stop_slot", "stop_scene", "stop_all_session", "release_slot", "back_to_arrangement", "export_master",
+                "export_stems", "list_downloads", "install_downloads", "remove_downloads",
+            }
+            assert required <= names
+
+            async def call(name, args=None):
+                return tool_result(await client.call_tool(name, args or {}))
+
+            project = await call("get_overview")
+            track = project["tracks"][0]["id"]
+            slot = {"trackId": track, "scene": 0}
+            assert await call("launch_scene", {"scene": 0}) is None
+            assert await call("cancel_scene_launch", {"scene": 1}) is False
+            assert await call("cancel_scene_launch", {"scene": 0}) is True
+            assert await call("launch_slot", {**slot, "velocity": 0.5}) is None
+            assert await call("cancel_slot_launch", {"trackId": track, "scene": 1}) is False
+            assert await call("cancel_slot_launch", slot) is True
+            assert await call("launch_slot", slot) is None
+            async def wait_for_slot(should_play):
+                for _ in range(180):
+                    view = await call("get_session")
+                    if bool(view["playing"]) == should_play:
+                        if should_play:
+                            assert view["playing"][0]["playingScene"] == 0
+                        return
+                    await asyncio.sleep(0.01)
+                raise AssertionError(f"Real renderer never showed playing={should_play}")
+
+            await wait_for_slot(True)
+            assert await call("stop_scene", {"scene": 0}) is None
+            await wait_for_slot(False)
+            assert await call("launch_slot", {**slot, "velocity": 0.25}) is None
+            await wait_for_slot(True)
+            assert await call("stop_all_session") is None
+            await wait_for_slot(False)
+            assert await call("launch_slot", slot) is None
+            await wait_for_slot(True)
+            assert await call("release_slot", slot) is None
+            assert await call("back_to_arrangement", {"trackId": track}) is None
+            await wait_for_slot(False)
+
+            for path in ("../absolute.wav", "/private/unapproved.wav", "https://unsafe.invalid/x"):
+                assert (await client.call_tool("export_master", {"path": path, "totalBeats": 0.25})).isError
+            assert await call("export_master", {"path": "Approved mix.wav", "totalBeats": 0.25}) == "synthetic-mix"
+            assert await call("export_stems", {"folder": "Approved stems", "totalBeats": 0.25}) == 1
+            rejected = await client.call_tool("export_master", {"path": "Denied.wav", "totalBeats": 0.25})
+            assert rejected.isError and "declined" in rejected.content[0].text
+
+            catalog = await call("list_downloads", {"source": "skills", "filter": "synthetic"})
+            assert catalog["items"][0]["installedVersion"] == "1.2.2"
+            assert (await client.call_tool("list_downloads", {"source": "skills", "refresh": True})).isError
+            assert (await client.call_tool("install_downloads", {"source": "skills", "ids": ["unknown"]})).isError
+            download = {"source": "skills", "ids": ["synthetic-package"]}
+            for name in ("install_downloads", "remove_downloads"):
+                denied = await client.call_tool(name, download)
+                assert denied.isError and "declined" in denied.content[0].text
+            return {
+                "mcp_sdk": version("mcp"),
+                "protocol": protocol,
+                "tools": sorted(names),
+                "host_tools": sorted(required),
+                "published_annotations": {
+                    tool.name: {
+                        "readOnlyHint": tool.annotations.readOnlyHint,
+                        "destructiveHint": tool.annotations.destructiveHint,
+                    }
+                    for tool in tools if tool.annotations
+                },
+                "validation": "real Session launch with velocity, cancel, stop scene/all, return to Arrangement; real WAV mix and stems; no download installed; invalid path/unknown ids denied",
+            }
+
+
+async def discover(endpoint):
+    async with streamable_http_client(f"http://{endpoint}/") as (read, write, _):
+        async with ClientSession(read, write) as client:
+            await client.initialize()
+            return {tool.name for tool in (await client.list_tools()).tools}
+
+
+def run_server(command, callback):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
         endpoint = server.stdout.readline().strip()
         assert endpoint.startswith("127.0.0.1:")
         try:
-            outcome = asyncio.run(asyncio.wait_for(run(endpoint, args.playback, args.approved_data), timeout=30))
+            outcome = asyncio.run(asyncio.wait_for(callback(endpoint), timeout=30))
         finally:
             server.stdin.write("q")
             server.stdin.flush()
@@ -212,9 +355,52 @@ def main():
     with socket.socket() as connection:
         connection.settimeout(2)
         assert connection.connect_ex((host, int(port))) != 0
+    return outcome
+
+
+def toolset_matrix(binary, playback, all_names, pinned):
+    base = [binary, "--playback"] if playback else [binary]
+    core = run_server(base + ["--toolsets", "core"], discover)
+    known = set(pinned)
+    matrix = {}
+    for group in TOOLSETS:
+        observed = core if group == "core" else run_server(base + ["--toolsets", group], discover)
+        assert core <= observed <= all_names
+        exclusive = observed if group == "core" else observed - core
+        matrix[group] = {
+            "selected_count": len(observed),
+            "tools_excluding_implicit_core": sorted(exclusive),
+            "matching_nota_names": sorted(exclusive & known),
+        }
+    return matrix
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("nota", nargs="?")
+    parser.add_argument("--playback", action="store_true")
+    parser.add_argument("--approved-data", action="store_true")
+    parser.add_argument("--catalog-matrix", action="store_true")
+    parser.add_argument("--host-requests", action="store_true")
+    args = parser.parse_args()
+    command = [args.binary]
+    if args.playback:
+        command.append("--playback")
+    if args.approved_data:
+        command.append("--approved-data")
+    if args.host_requests and (args.playback or args.approved_data or args.catalog_matrix):
+        parser.error("--host-requests uses the separate host_sdk_probe example without other switches")
+    callback = run_host_requests if args.host_requests else lambda endpoint: run(endpoint, args.playback, args.approved_data)
+    outcome = run_server(command, callback)
     outcome["listener_closed"] = True
     if args.nota:
         outcome["catalog"] = compare_catalog(args.nota, outcome["tools"], outcome["published_annotations"])
+    if args.catalog_matrix:
+        matches = outcome.get("catalog", {}).get("matching_names", [])
+        outcome["toolsets_without_data_publication"] = toolset_matrix(
+            args.binary, args.playback, set(outcome["tools"]), matches,
+        )
     print(json.dumps(outcome, indent=2))
 
 

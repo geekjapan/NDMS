@@ -9,6 +9,11 @@ pub(crate) struct Scale {
     history: [f32; 12],
     learn_was: bool,
     learn_fresh: bool,
+    last_in: i32,
+    last_out: i32,
+    count: u32,
+    in_hits: [u32; 12],
+    out_hits: [u32; 12],
 }
 
 impl Default for Scale {
@@ -18,11 +23,42 @@ impl Default for Scale {
             history: [0.0; 12],
             learn_was: false,
             learn_fresh: false,
+            last_in: -1,
+            last_out: -1,
+            count: 0,
+            in_hits: [0; 12],
+            out_hits: [0; 12],
         }
     }
 }
 
 impl Scale {
+    pub(crate) fn observe(&self, settings: &Settings, observer: &crate::MidiEffectObserver) {
+        let p = &settings.params;
+        let mut values = [0.0; 32];
+        let distinct = self
+            .down
+            .iter()
+            .fold(0_u128, |bits, (_, pitch)| bits | (1 << pitch));
+        values[..8].copy_from_slice(&[
+            self.last_in as f32,
+            self.last_out as f32,
+            root(p) as f32,
+            f32::from(mask(p)),
+            self.down.len() as f32,
+            distinct.count_ones() as f32,
+            f32::from(p[19] >= 0.5),
+            (self.count & 0xff_ffff) as f32,
+        ]);
+        for (out, &hits) in values[8..]
+            .iter_mut()
+            .zip(self.in_hits.iter().chain(&self.out_hits))
+        {
+            *out = (hits & 0xff_ffff) as f32;
+        }
+        observer.publish(self.last_in, self.last_out, &values);
+    }
+
     pub(crate) fn reset(&mut self) {
         self.down.clear();
         self.history = [0.0; 12];
@@ -95,6 +131,13 @@ impl Scale {
                 continue;
             }
             if self.down.len() < 128 {
+                self.last_in = i32::from(note.pitch);
+                self.last_out = pitch;
+                self.count = self.count.wrapping_add(1);
+                let input = &mut self.in_hits[usize::from(note.pitch % 12)];
+                *input = input.wrapping_add(1);
+                let output = &mut self.out_hits[(pitch as usize) % 12];
+                *output = output.wrapping_add(1);
                 self.down.push((note, pitch as u8));
                 out.push(Note {
                     pitch: pitch as u8,

@@ -12,10 +12,14 @@ mod identity;
 mod program_authoring;
 mod properties;
 mod rack_edit;
+mod rack_transactions;
 mod recording;
 mod routing;
+mod section_edit;
+mod session_scenes;
 mod session_slots;
 mod studio;
+mod track_authoring;
 
 pub use clipboard::ClipSnapshot;
 pub use command::{
@@ -25,6 +29,8 @@ pub use command::{
 pub use identity::{ClipId, DeviceId, NoteId, TrackId};
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
+pub use rack_transactions::{RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
+pub use session_scenes::{SessionScenePatch, SessionSlotPatch, SessionTimeSignature};
 pub use studio::{CvLinkIdentity, CvOwner};
 
 use std::collections::{HashMap, VecDeque};
@@ -95,7 +101,7 @@ pub enum SessionError {
 pub struct ProjectSession {
     current: Snapshot,
     stamp: Stamp,
-    saved: Arc<ProjectDocument>,
+    saved: Option<Arc<ProjectDocument>>,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
     piano_folds: HashMap<TrackId, bool>,
@@ -137,7 +143,7 @@ impl ProjectSession {
             document: Arc::new(document),
         };
         Self {
-            saved: current.document.clone(),
+            saved: Some(current.document.clone()),
             current,
             stamp: Stamp {
                 generation: next_id(),
@@ -201,13 +207,20 @@ impl ProjectSession {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !Arc::ptr_eq(&self.current.document, &self.saved)
-            && (self.document().manifest() != self.saved.manifest()
-                || !self.document().same_script_edits(&self.saved))
+        self.saved.as_ref().is_none_or(|saved| {
+            !Arc::ptr_eq(&self.current.document, saved)
+                && (self.document().manifest() != saved.manifest()
+                    || !self.document().same_script_edits(saved))
+        })
+    }
+
+    /// A recovery copy backs the assets but is not a user-confirmed save point.
+    pub fn mark_recovered(&mut self) {
+        self.saved = None;
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved = self.current.document.clone();
+        self.saved = Some(self.current.document.clone());
     }
 
     /// Rebase retained revisions after a successful Save As of the current project.
@@ -283,7 +296,12 @@ impl ProjectSession {
         let mut preview = self.build_preview(
             expected,
             |candidate| candidate.apply_all(commands),
-            commands.is_empty(),
+            commands.is_empty()
+                || edit::unchanged_note_moves(
+                    self.document().manifest(),
+                    &self.current.ids,
+                    commands,
+                ),
         )?;
         preview
             .piano_folds
@@ -314,14 +332,14 @@ impl ProjectSession {
             change(&mut candidate)?;
             let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document().manifest()
-                && ids == *self.current.ids
+                && (Arc::ptr_eq(&ids, &self.current.ids) || ids == self.current.ids)
                 && self.document().same_script_edits(&base)
             {
                 self.current.clone()
             } else {
                 Snapshot {
                     document: Arc::new(base.with_manifest(manifest)?),
-                    ids: Arc::new(ids),
+                    ids,
                 }
             }
         };

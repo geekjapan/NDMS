@@ -245,7 +245,8 @@ pub unsafe extern "C" fn nota_clips_duplicate_range(
         return -1.0;
     }
     access(engine, -1.0, -1.0, |e| {
-        let Ok(next_end) = super::finite(end + (end - start)) else {
+        let duration = end - start;
+        let Ok(next_end) = super::finite(end + duration) else {
             return -1.0;
         };
         let result = (|| {
@@ -264,7 +265,7 @@ pub unsafe extern "C" fn nota_clips_duplicate_range(
                         continue;
                     }
                     let mut piece = slice_clip(e, kind, clip, from, to)?;
-                    let destination = from + (end - start);
+                    let destination = from + duration;
                     piece["startBeat"] = json!(destination);
                     piece.as_object_mut().ok_or(INVALID)?.remove("clipSourceId");
                     let destination_end = clip_end(e, kind, &piece).ok_or(INVALID)?;
@@ -287,7 +288,7 @@ pub unsafe extern "C" fn nota_clips_duplicate_range(
                 for (track, from, to, start, end) in automation {
                     move_automation(m, track, track, from, to, start, end, true)?;
                 }
-                Ok(next_end)
+                Ok(duration)
             })
         })();
         result.unwrap_or(-1.0)

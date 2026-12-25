@@ -217,8 +217,14 @@ pub fn checkout_version(
     {
         let bytes = read_object(&prepared, hash, budget.min(MAX_OBJECT))?;
         budget -= bytes.len() as u64;
+        #[cfg(test)]
+        if name == MANIFEST {
+            tests::pause_checkout("before-manifest", &prepared);
+        }
         io::write_new(&prepared.join(name), &bytes)?;
         if name == MANIFEST {
+            #[cfg(test)]
+            tests::pause_checkout("after-manifest", &prepared);
             let manifest = parse_manifest(&bytes)?;
             if project_format(&manifest)? != version.project_format {
                 return Err(HistoryError::InvalidIndex(format!(
@@ -244,6 +250,8 @@ pub fn checkout_version(
     io::sync_staged_dir(&prepared.join(".history"))?;
     io::sync_dir(&prepared)?;
     io::publish_bundle(&prepared, &destination)?;
+    #[cfg(test)]
+    tests::pause_checkout("after-publication", &destination);
     Ok(ProjectDocument::open(&destination)?)
 }
 
@@ -587,6 +595,108 @@ fn store_object(root: &Path, hash: &str, bytes: &[u8]) -> Result<u64, HistoryErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CRASH_CASE: &str = "versions::tests::checkout_process_stops_at_manifest_and_publication";
+    const CRASH_ROOT: &str = "NDMS_HISTORY_TEST_CHECKOUT_ROOT";
+    const CRASH_PHASE: &str = "NDMS_HISTORY_TEST_CHECKOUT_PHASE";
+
+    pub(super) fn pause_checkout(phase: &str, visible: &Path) {
+        if std::env::var(CRASH_PHASE).as_deref() != Ok(phase) {
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(CRASH_ROOT).unwrap());
+        fs::write(root.join("checkpoint.tmp"), visible.to_str().unwrap()).unwrap();
+        fs::rename(root.join("checkpoint.tmp"), root.join("checkpoint")).unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        panic!("checkout child was not terminated");
+    }
+
+    #[test]
+    fn checkout_process_stops_at_manifest_and_publication() {
+        if let Some(root) = std::env::var_os(CRASH_ROOT) {
+            let root = PathBuf::from(root);
+            let source = root.join("source.nota");
+            let id = &read_history(&source).unwrap().versions[0].id;
+            checkout_version(&source, id, &root.join("restored.nota")).unwrap();
+            panic!("checkout did not reach the selected checkpoint");
+        }
+
+        for phase in ["before-manifest", "after-manifest", "after-publication"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let source = root.join("source.nota");
+            let visible = root.join("restored.nota");
+            fs::create_dir(&source).unwrap();
+            let mut history = Vec::new();
+            for (tempo, sidecar) in [(100, "old-sidecar"), (120, "new-sidecar")] {
+                fs::write(
+                    source.join(MANIFEST),
+                    json!({"formatVersion": 39, "transport":{"bpm":tempo}}).to_string(),
+                )
+                .unwrap();
+                fs::write(source.join("layout.json"), sidecar).unwrap();
+                history.push(commit_version(&source, None).unwrap().unwrap().id);
+            }
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CRASH_CASE])
+                .env(CRASH_ROOT, root)
+                .env(CRASH_PHASE, phase)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let checkpoint = root.join("checkpoint");
+            let started = Instant::now();
+            while !checkpoint.is_file() && started.elapsed() < Duration::from_secs(10) {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "child exited at {phase}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            let stage = PathBuf::from(fs::read_to_string(checkpoint).unwrap());
+            assert_eq!(
+                fs::read_to_string(stage.join("layout.json")).unwrap(),
+                "old-sidecar"
+            );
+
+            let after_publication = phase == "after-publication";
+            assert_eq!(visible.exists(), after_publication, "{phase}");
+            assert_eq!(
+                stage.join(MANIFEST).is_file(),
+                phase != "before-manifest",
+                "{phase}"
+            );
+            assert_eq!(stage.join(INDEX).is_file(), after_publication, "{phase}");
+            if after_publication {
+                assert_eq!(
+                    ProjectDocument::open(&visible).unwrap().manifest()["transport"]["bpm"],
+                    100
+                );
+                assert_eq!(
+                    read_history(&visible).unwrap().head.as_ref(),
+                    Some(&history[0])
+                );
+            }
+            assert_eq!(
+                ProjectDocument::open(&source).unwrap().manifest()["transport"]["bpm"],
+                120
+            );
+            assert_eq!(
+                read_history(&source).unwrap().head.as_ref(),
+                Some(&history[1])
+            );
+            assert_eq!(
+                fs::read_to_string(source.join("layout.json")).unwrap(),
+                "new-sidecar"
+            );
+        }
+    }
 
     #[test]
     fn rejects_objects_exceeding_the_remaining_expansion_budget() {

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::rack::{effect_name, effect_parameters, instrument_param_count, set_effect_param};
+use crate::tracks::identity::{Edit, List, with_edit};
 use ndms_effects::{Effect, ParameterInfo};
 
 fn child(rack: &RackState, chain: i32, slot: i32) -> Option<&Child> {
@@ -80,31 +81,47 @@ pub extern "C" fn nota_rackdev_remove_chain_device(
     slot: i32,
 ) -> i32 {
     access(e, 0, 0, |engine| {
-        edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
-            let chain_i = index(chain)?;
-            let pos = index(slot)?;
-            let devices = &mut at_mut(&mut rack.chains, chain)?.effects;
-            if pos >= devices.len() {
-                return Err(INVALID);
-            }
-            let map = removal_map(devices.len(), pos)?;
-            links::remap_children(manifest, owner, host, chain_i, false, &map)
-                .map_err(|_| INVALID)?;
-            devices.remove(pos);
-            rack.mappings.retain_mut(|m| {
-                if m.chain != chain || m.device < 0 {
-                    return true;
-                }
-                if m.device == slot {
-                    return false;
-                }
-                if m.device > slot {
-                    m.device -= 1
-                }
-                true
-            });
-            Ok(1)
-        })
+        with_edit(
+            engine,
+            |engine| {
+                edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
+                    let chain_i = index(chain)?;
+                    let pos = index(slot)?;
+                    let devices = &mut at_mut(&mut rack.chains, chain)?.effects;
+                    if pos >= devices.len() {
+                        return Err(INVALID);
+                    }
+                    let map = removal_map(devices.len(), pos)?;
+                    links::remap_children(manifest, owner, host, chain_i, false, &map)
+                        .map_err(|_| INVALID)?;
+                    devices.remove(pos);
+                    rack.mappings.retain_mut(|m| {
+                        if m.chain != chain || m.device < 0 {
+                            return true;
+                        }
+                        if m.device == slot {
+                            return false;
+                        }
+                        if m.device > slot {
+                            m.device -= 1
+                        }
+                        true
+                    });
+                    Ok(1)
+                })
+            },
+            |ids, _| {
+                ids.edit(
+                    List::Children {
+                        track: t,
+                        host,
+                        chain,
+                        midi: false,
+                    },
+                    Edit::Remove(slot as usize),
+                );
+            },
+        )
         .unwrap_or(0)
     })
 }
@@ -119,33 +136,65 @@ pub extern "C" fn nota_rackdev_move_chain_device(
     to: i32,
 ) -> i32 {
     access(e, 0, 0, |engine| {
-        edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
-            let chain = index(chain)?;
-            let map = rack
-                .move_child(chain, false, index(from)?, index(to)?)
-                .map_err(|_| INVALID)?;
-            links::remap_children(manifest, owner, host, chain, false, &map)
-                .map_err(|_| INVALID)?;
-            Ok(1)
-        })
-        .unwrap_or(0)
+        with_edit(
+            engine,
+            |engine| {
+                edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
+                    let chain = index(chain)?;
+                    let map = rack
+                        .move_child(chain, false, index(from)?, index(to)?)
+                        .map_err(|_| INVALID)?;
+                    links::remap_children(manifest, owner, host, chain, false, &map)
+                        .map_err(|_| INVALID)?;
+                    Ok(to as usize)
+                })
+            },
+            |ids, result| {
+                ids.edit(
+                    List::Children {
+                        track: t,
+                        host,
+                        chain,
+                        midi: false,
+                    },
+                    Edit::Move(from as usize, *result),
+                );
+            },
+        )
+        .map_or(0, |_| 1)
     })
 }
 
 fn duplicate(e: *mut NotaEngine, t: i32, host: i32, chain: i32, slot: i32, midi: bool) -> i32 {
     access(e, -1, -1, |engine| {
-        edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
-            let chain_i = index(chain)?;
-            let from = index(slot)?;
-            let to = from.checked_add(1).ok_or(INVALID)?;
-            let c = at(&rack.chains, chain).ok_or(INVALID)?;
-            let count = if midi { c.midi.len() } else { c.effects.len() };
-            rack.duplicate_child(chain_i, midi, from, to)
-                .map_err(|_| INVALID)?;
-            links::duplicate_child(manifest, owner, host, chain_i, midi, from, to, count)
-                .map_err(|_| INVALID)?;
-            Ok(to as i32)
-        })
+        with_edit(
+            engine,
+            |engine| {
+                edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
+                    let chain_i = index(chain)?;
+                    let from = index(slot)?;
+                    let to = from.checked_add(1).ok_or(INVALID)?;
+                    let c = at(&rack.chains, chain).ok_or(INVALID)?;
+                    let count = if midi { c.midi.len() } else { c.effects.len() };
+                    rack.duplicate_child(chain_i, midi, from, to)
+                        .map_err(|_| INVALID)?;
+                    links::duplicate_child(manifest, owner, host, chain_i, midi, from, to, count)
+                        .map_err(|_| INVALID)?;
+                    Ok(to as i32)
+                })
+            },
+            |ids, result| {
+                ids.edit(
+                    List::Children {
+                        track: t,
+                        host,
+                        chain,
+                        midi,
+                    },
+                    Edit::Insert(*result as usize),
+                );
+            },
+        )
         .unwrap_or(-1)
     })
 }
@@ -362,5 +411,122 @@ pub unsafe extern "C" fn nota_rackdev_chain_device_set_state(
             .map_err(|_| NotaResult::Unknown)?;
         child.payload = Payload::Bytes(bytes.to_vec());
         Ok(NotaResult::Ok)
+    })
+}
+
+/// # Safety
+/// A non-null path points to a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rackdev_chain_device_load_file(
+    e: *mut NotaEngine,
+    t: i32,
+    host: i32,
+    chain: i32,
+    slot: i32,
+    path: *const c_char,
+) -> NotaResult {
+    if e.is_null() || path.is_null() {
+        return NotaResult::InvalidArg;
+    }
+    let Ok(path) = (unsafe { text_or_empty(path) }) else {
+        return NotaResult::InvalidArg;
+    };
+    access(e, NotaResult::InvalidArg, NotaResult::Unknown, |engine| {
+        let rate = engine.sample_rate();
+        edit_rack(engine, t, host, false, |rack| {
+            let child = child_mut(rack, chain, slot)?;
+            if child.kind != 20 {
+                return Err(INVALID);
+            }
+            let bytes = crate::instruments::rhythm::source_chamber_ir(std::path::Path::new(path))?;
+            set_effect_param(child, 6, 1.0)?;
+            let dto = json!({"builtinKind": child.kind, "params": child.params});
+            Effect::prepare_with_state(&dto, Some(&bytes), rate, 128).map_err(|_| INVALID)?;
+            child.payload = Payload::Bytes(bytes);
+            Ok(NotaResult::Ok)
+        })
+        .unwrap_or(NotaResult::Unknown)
+    })
+}
+
+fn inspect_device(
+    engine: &crate::state::Engine,
+    t: i32,
+    host: i32,
+    chain: i32,
+    slot: i32,
+) -> Option<Effect> {
+    let rack = read_rack(engine, t, host).ok()?;
+    let child = child(&rack, chain, slot)?;
+    let dto = json!({"builtinKind": child.kind, "params": child.params});
+    let bytes = child.payload.bytes()?;
+    let bytes = (!bytes.is_empty()).then_some(bytes);
+    Effect::prepare_with_state(&dto, bytes, engine.sample_rate(), 128).ok()
+}
+
+/// # Safety
+/// A non-null output points to cap aligned writable floats when cap is positive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rackdev_chain_device_layer_wave(
+    e: *const NotaEngine,
+    t: i32,
+    host: i32,
+    chain: i32,
+    slot: i32,
+    layer: i32,
+    out: *mut f32,
+    cap: i32,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() || !(1..=1_048_576).contains(&cap) {
+        return 0;
+    }
+    let (Ok(chain_index), Ok(slot_index)) = (index(chain), index(slot)) else {
+        return 0;
+    };
+    access(e, 0, 0, |engine| {
+        let mut output = Vec::new();
+        if output.try_reserve_exact(cap as usize).is_err() {
+            return 0;
+        }
+        output.resize(cap as usize, 0.0);
+        let live = crate::rack::observation::readback(engine, t, host)
+            .and_then(|rack| rack.effect(chain_index, slot_index))
+            .map_or(0, |effect| effect.read_layer_wave(layer, &mut output));
+        let count = if live == 0 {
+            inspect_device(engine, t, host, chain, slot)
+                .map_or(0, |effect| effect.read_layer_wave(layer, &mut output))
+        } else {
+            live
+        };
+        unsafe { ptr::copy_nonoverlapping(output.as_ptr(), out, count) };
+        count as i32
+    })
+}
+
+/// # Safety
+/// A non-null output points to cap writable bytes when cap is positive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rackdev_chain_device_text(
+    e: *const NotaEngine,
+    t: i32,
+    host: i32,
+    chain: i32,
+    slot: i32,
+    id: i32,
+    out: *mut c_char,
+    cap: i32,
+) -> i32 {
+    access(e, 0, 0, |engine| {
+        let text = inspect_device(engine, t, host, chain, slot)
+            .and_then(|effect| effect.device_text(id))
+            .unwrap_or_default();
+        if !out.is_null() && cap > 0 {
+            let count = text.len().min(cap as usize - 1);
+            unsafe {
+                ptr::copy_nonoverlapping(text.as_ptr(), out.cast(), count);
+                out.add(count).write(0);
+            }
+        }
+        i32::try_from(text.len()).unwrap_or(0)
     })
 }

@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     ffi::{CString, c_char},
+    path::Path,
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -12,7 +14,7 @@ use ndms_effects::{Effect, ParameterInfo, builtin_parameters};
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
-use super::{INVALID, instrument_at, put_state, state, text};
+use super::{INVALID, copy_output, instrument_at, put_state, state, text};
 use crate::{NotaEngine, NotaResult, access};
 
 const VOICES: usize = 8;
@@ -21,6 +23,8 @@ const STEP_BYTES: usize = 4 * VOICES * 16 * 3;
 const MACRO: usize = 85;
 const BANK: usize = 93;
 const COUNT: usize = 95;
+const MAX_DEVICE_STATE: usize = 64 * 1024 * 1024;
+const DEVICE_STATE_TAG: &[u8; 4] = b"RDS1";
 
 const NAMES: [&str; 31] = [
     "Nota EQ-8",
@@ -61,9 +65,40 @@ struct Device {
     kind: u32,
     bypassed: bool,
     values: Vec<f32>,
+    state: Vec<u8>,
 }
 
 impl Device {
+    fn prepare(&self, state: &[u8], rate: u32) -> Result<Effect, NotaResult> {
+        let effect = Effect::prepare_with_state(
+            &json!({"builtinKind": self.kind, "params": self.values}),
+            Some(state),
+            rate,
+            128,
+        )
+        .map_err(|_| NotaResult::Unknown)?;
+        if effect.latency_frames() != 0 {
+            return Err(NotaResult::Unknown);
+        }
+        Ok(effect)
+    }
+
+    fn save_state(&self, rate: u32) -> Cow<'_, [u8]> {
+        if !self.state.is_empty() {
+            return Cow::Borrowed(&self.state);
+        }
+        match self.kind {
+            15 => Cow::Owned(
+                [1, rate, 0, 1, 0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+            ),
+            20 => Cow::Borrowed(b"CHMB\x01\x00\x00\x00\x00\x00\x00\x00"),
+            _ => Cow::Borrowed(&[]),
+        }
+    }
+
     fn metadata(&self) -> &[ParameterInfo] {
         builtin_parameters(self.kind).unwrap_or_default()
     }
@@ -221,6 +256,7 @@ impl RhythmState {
                         kind,
                         bypassed,
                         values,
+                        state: Vec::new(),
                     });
                 }
             }
@@ -245,6 +281,16 @@ impl RhythmState {
             }
             for name in &mut result.names {
                 *name = input.string(32)?;
+            }
+        }
+        if input.0.starts_with(DEVICE_STATE_TAG) {
+            input.bytes(4)?;
+            for device in result.devices.iter_mut().flatten() {
+                let size = input.word()? as usize;
+                if size > MAX_DEVICE_STATE {
+                    return Err(INVALID);
+                }
+                device.state = input.bytes(size)?.to_vec();
             }
         }
         if !input.0.is_empty() {
@@ -286,6 +332,18 @@ impl RhythmState {
         }
         for name in &self.names {
             push_text(&mut bytes, name);
+        }
+        if self
+            .devices
+            .iter()
+            .flatten()
+            .any(|device| !device.state.is_empty())
+        {
+            bytes.extend(DEVICE_STATE_TAG);
+            for device in self.devices.iter().flatten() {
+                bytes.extend((device.state.len() as u32).to_le_bytes());
+                bytes.extend(&device.state);
+            }
         }
         bytes
     }
@@ -349,6 +407,18 @@ fn read_device<T: Copy>(
             .and_then(|chain| chain.get(offset as usize))
             .map_or(fallback, read)
     })
+}
+
+pub(crate) fn effect_preview(
+    engine: &crate::state::Engine,
+    track: i32,
+    voice: i32,
+    slot: i32,
+) -> Option<(i32, Vec<f32>)> {
+    let index = engine.track_index(track)?;
+    let state = RhythmState::read(engine.document(), index, track).ok()?;
+    let effect = state.devices.get(voice as usize)?.get(slot as usize)?;
+    Some((effect.kind as i32, effect.values.clone()))
 }
 
 fn mutate<T: Copy>(
@@ -432,6 +502,7 @@ pub extern "C" fn nota_rhythm_add_voice_device(
             kind,
             bypassed: false,
             values: params.iter().map(|p| p.default).collect(),
+            state: Vec::new(),
         });
         Ok(index)
     })
@@ -592,15 +663,7 @@ pub extern "C" fn nota_rhythm_voice_device_param_set(
             .ok_or(INVALID)?;
         effect.set(param, value)?;
         if !effect.bypassed {
-            let audio = Effect::prepare(
-                &json!({"builtinKind":effect.kind, "params":effect.values}),
-                rate,
-                128,
-            )
-            .map_err(|_| INVALID)?;
-            if audio.latency_frames() != 0 {
-                return Err(INVALID);
-            }
+            effect.prepare(&effect.state, rate)?;
         }
         Ok(())
     });
@@ -633,15 +696,7 @@ pub extern "C" fn nota_rhythm_set_voice_device_bypassed(
             .and_then(|chain| chain.get_mut(device as usize))
             .ok_or(INVALID)?;
         if bypassed == 0 {
-            let audio = Effect::prepare(
-                &json!({"builtinKind": effect.kind, "params": effect.values}),
-                rate,
-                128,
-            )
-            .map_err(|_| INVALID)?;
-            if audio.latency_frames() != 0 {
-                return Err(INVALID);
-            }
+            effect.prepare(&effect.state, rate)?;
         }
         effect.bypassed = bypassed != 0;
         Ok(())
@@ -909,4 +964,453 @@ pub extern "C" fn nota_rhythm_clear_macros(handle: *mut NotaEngine, id: i32) {
         state.names.fill(String::new());
         Ok(())
     });
+}
+
+/// # Safety
+/// An output with positive capacity must be writable for that many bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_voice_device_get_state(
+    handle: *const NotaEngine,
+    track: i32,
+    voice: i32,
+    device: i32,
+    output: *mut u8,
+    capacity: i32,
+) -> i32 {
+    access(handle, 0, 0, |engine| {
+        let Some(index) = engine.track_index(track) else {
+            return 0;
+        };
+        let Ok(state) = RhythmState::read(engine.document(), index, track) else {
+            return 0;
+        };
+        let Some(device) = state
+            .devices
+            .get(voice as usize)
+            .and_then(|chain| chain.get(device as usize))
+        else {
+            return 0;
+        };
+        let bytes = device.save_state(engine.sample_rate());
+        unsafe { copy_output(&bytes, output, capacity.max(0) as usize) };
+        bytes.len() as i32
+    })
+}
+
+/// # Safety
+/// A positive size requires data to be readable for that many bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_voice_device_set_state(
+    handle: *mut NotaEngine,
+    track: i32,
+    voice: i32,
+    device: i32,
+    data: *const u8,
+    size: i32,
+) -> NotaResult {
+    if handle.is_null()
+        || size < 0
+        || size as usize > MAX_DEVICE_STATE
+        || (size > 0 && data.is_null())
+    {
+        return INVALID;
+    }
+    let bytes = if size == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, size as usize) }
+    };
+    mutate(handle, track, false, NotaResult::Unknown, |state, rate| {
+        let effect = state
+            .devices
+            .get_mut(voice as usize)
+            .and_then(|chain| chain.get_mut(device as usize))
+            .ok_or(INVALID)?;
+        if !bytes.is_empty() || matches!(effect.kind, 0 | 13) {
+            effect.prepare(bytes, rate)?;
+            effect.state = bytes.to_vec();
+        }
+        Ok(NotaResult::Ok)
+    })
+}
+
+const CHAMBER_IRS: [(&str, &str, f32); 16] = [
+    ("Concert Hall · Wide", "HALL", 2.6),
+    ("Stone Vault", "HALL", 4.4),
+    ("Cathedral", "HALL", 7.5),
+    ("Scoring Stage", "HALL", 2.3),
+    ("Wood Chamber", "ROOM", 1.6),
+    ("Live Room", "ROOM", 1.0),
+    ("Drum Room", "ROOM", 0.8),
+    ("Tiled Bathroom", "ROOM", 1.3),
+    ("Vocal Plate", "PLATE", 2.8),
+    ("Bright Plate", "PLATE", 2.0),
+    ("Spring Tank", "SPRING", 2.6),
+    ("Car Park", "SPACE", 3.6),
+    ("Stairwell", "SPACE", 3.2),
+    ("Forest Clearing", "OUTDOOR", 2.0),
+    ("Gated Room", "FX", 0.7),
+    ("Metal Tank", "FX", 3.4),
+];
+
+struct ChamberIr<'a> {
+    name: &'a str,
+    channels: usize,
+    frames: usize,
+    pcm: &'a [u8],
+}
+
+impl<'a> ChamberIr<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self, NotaResult> {
+        let mut input = Reader(bytes);
+        if input.bytes(4)? != b"CHMB" || input.word()? != 1 || input.word()? != 1 {
+            return Err(INVALID);
+        }
+        let name = input.word()? as usize;
+        let name = std::str::from_utf8(input.bytes(name)?).map_err(|_| INVALID)?;
+        let rate = f32::from_bits(input.word()?);
+        let channels = input.word()? as usize;
+        let frames = input.word()? as usize;
+        if !rate.is_finite()
+            || rate <= 0.0
+            || !(1..=4).contains(&channels)
+            || frames == 0
+            || frames.checked_mul(channels).and_then(|n| n.checked_mul(4)) != Some(input.0.len())
+        {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            name,
+            channels,
+            frames,
+            pcm: input.0,
+        })
+    }
+}
+
+pub(crate) fn source_chamber_ir(path: &Path) -> Result<Vec<u8>, NotaResult> {
+    let file = std::fs::File::open(path).map_err(|_| INVALID)?;
+    if file.metadata().map_err(|_| INVALID)?.len() > MAX_DEVICE_STATE as u64 {
+        return Err(INVALID);
+    }
+    let (audio, channels) = ndms_media::Audio::read_wav_file(&file).map_err(|_| INVALID)?;
+    let channel_count = usize::from(channels);
+    let peak = audio
+        .frames
+        .iter()
+        .flatten()
+        .map(|sample| sample.abs())
+        .fold(0.0, f32::max);
+    if peak <= 1e-9 {
+        return Err(INVALID);
+    }
+    let start = audio
+        .frames
+        .iter()
+        .position(|frame| frame.iter().any(|sample| sample.abs() > peak * 1e-3))
+        .ok_or(INVALID)?
+        .saturating_sub(8);
+    let name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or(INVALID)?;
+    let frames = &audio.frames[start..];
+    let frames = &frames[..frames
+        .len()
+        .min((u64::from(audio.sample_rate) * 20) as usize)];
+    if frames.len() < 8 {
+        return Err(INVALID);
+    }
+    let mut bytes = b"CHMB\x01\x00\x00\x00\x01\x00\x00\x00".to_vec();
+    push_text(&mut bytes, name);
+    bytes.extend((audio.sample_rate as f32).to_le_bytes());
+    bytes.extend(u32::from(channels).to_le_bytes());
+    bytes.extend((frames.len() as u32).to_le_bytes());
+    bytes.extend(
+        frames
+            .iter()
+            .flat_map(|frame| &frame[..channel_count])
+            .flat_map(|sample| sample.to_le_bytes()),
+    );
+    if bytes.len() > MAX_DEVICE_STATE {
+        return Err(INVALID);
+    }
+    Ok(bytes)
+}
+
+/// # Safety
+/// A non-null path must be a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_voice_device_load_file(
+    handle: *mut NotaEngine,
+    track: i32,
+    voice: i32,
+    device: i32,
+    path: *const c_char,
+) -> NotaResult {
+    if path.is_null() || handle.is_null() {
+        return INVALID;
+    }
+    let Ok(path) = (unsafe { text(path) }) else {
+        return INVALID;
+    };
+    mutate(handle, track, false, NotaResult::Unknown, |state, rate| {
+        let effect = state
+            .devices
+            .get_mut(voice as usize)
+            .and_then(|chain| chain.get_mut(device as usize))
+            .filter(|effect| effect.kind == 20)
+            .ok_or(INVALID)?;
+        let bytes = source_chamber_ir(Path::new(path))?;
+        effect.set(6, 1.0)?;
+        effect.prepare(&bytes, rate)?;
+        effect.state = bytes;
+        Ok(NotaResult::Ok)
+    })
+}
+
+/// # Safety
+/// An output with positive capacity must be writable for that many bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_voice_device_text(
+    handle: *const NotaEngine,
+    track: i32,
+    voice: i32,
+    device: i32,
+    id: i32,
+    output: *mut c_char,
+    capacity: i32,
+) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    if capacity > 0 && !output.is_null() {
+        unsafe { output.write(0) };
+    }
+    read_device(handle, track, voice, device, 0, |effect| {
+        if effect.kind != 20 {
+            return 0;
+        }
+        let choice = effect
+            .parameter(6)
+            .map_or(0, |(_, value)| (16.0 * value).round() as usize);
+        let ir = ChamberIr::read(&effect.state).ok();
+        let list;
+        let label = match id {
+            0 => CHAMBER_IRS.get(choice).map_or_else(
+                || ir.as_ref().map_or("User IR — none loaded", |ir| ir.name),
+                |record| record.0,
+            ),
+            1 => CHAMBER_IRS.get(choice).map_or("USER", |record| record.1),
+            2 => ir.as_ref().map_or("", |ir| ir.name),
+            10 => {
+                use std::fmt::Write;
+                let mut catalog = String::new();
+                for (name, category, seconds) in CHAMBER_IRS {
+                    let _ = writeln!(catalog, "{name}\t{category}\t{seconds:.1}");
+                }
+                list = catalog;
+                &list
+            }
+            _ => "",
+        };
+        if !output.is_null() && capacity > 0 {
+            let copied =
+                unsafe { copy_output(label.as_bytes(), output.cast(), capacity as usize - 1) };
+            unsafe { output.add(copied).write(0) };
+        }
+        label.len() as i32
+    })
+}
+
+struct StrataLayers<'a> {
+    frames: usize,
+    count: usize,
+    pcm: &'a [u8],
+}
+
+impl<'a> StrataLayers<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self, NotaResult> {
+        let mut input = Reader(bytes);
+        if input.word()? != 1 {
+            return Err(INVALID);
+        }
+        input.word()?;
+        let frames = input.word()? as usize;
+        input.word()?;
+        let count = input.word()? as usize;
+        if count > 8 {
+            return Err(INVALID);
+        }
+        input.bytes(count * 12)?;
+        if count.checked_mul(frames).and_then(|n| n.checked_mul(8)) != Some(input.0.len()) {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            frames,
+            count,
+            pcm: input.0,
+        })
+    }
+}
+
+fn write_peaks(
+    count: usize,
+    frames: usize,
+    sample: impl Fn(usize) -> f32,
+    scale: f32,
+    mut write: impl FnMut(usize, f32),
+) {
+    for bin in 0..count {
+        let start = (frames as u64 * bin as u64 / count as u64) as usize;
+        let end = (frames as u64 * (bin + 1) as u64 / count as u64) as usize;
+        let peak = (start..end.max(start + 1)).map(&sample).fold(0.0, f32::max);
+        write(bin, peak * scale);
+    }
+}
+
+fn pcm_float(pcm: &[u8], index: usize) -> f32 {
+    f32::from_le_bytes(pcm[index * 4..][..4].try_into().unwrap())
+}
+
+/// # Safety
+/// An aligned output with positive capacity must be writable for that many floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_voice_device_layer_wave(
+    handle: *const NotaEngine,
+    track: i32,
+    voice: i32,
+    device: i32,
+    layer: i32,
+    output: *mut f32,
+    capacity: i32,
+) -> i32 {
+    if capacity <= 0 || output.is_null() || !output.is_aligned() {
+        return 0;
+    }
+    read_device(handle, track, voice, device, 0, |effect| {
+        match effect.kind {
+            20 if matches!(layer, 0 | 1)
+                && effect
+                    .parameter(6)
+                    .is_some_and(|(_, value)| value * 16.0 >= 15.5) =>
+            {
+                let Ok(ir) = ChamberIr::read(&effect.state) else {
+                    return 0;
+                };
+                let channel = if layer == 0 || ir.channels == 1 {
+                    0
+                } else if ir.channels == 4 {
+                    3
+                } else {
+                    1
+                };
+                let sample = |frame| pcm_float(ir.pcm, frame * ir.channels + channel).abs();
+                let peak = (0..ir.frames).map(sample).fold(1e-9, f32::max);
+                write_peaks(
+                    capacity as usize,
+                    ir.frames,
+                    sample,
+                    peak.recip(),
+                    |index, peak| unsafe { output.add(index).write(peak) },
+                );
+            }
+            15 => {
+                let Ok(strata) = StrataLayers::read(&effect.state) else {
+                    return 0;
+                };
+                let index = layer as usize;
+                if index >= strata.count || strata.frames == 0 {
+                    return 0;
+                }
+                let pcm = &strata.pcm[index * strata.frames * 8..];
+                let sample =
+                    |frame| pcm_float(pcm, frame * 2).abs() + pcm_float(pcm, frame * 2 + 1).abs();
+                write_peaks(
+                    capacity as usize,
+                    strata.frames,
+                    sample,
+                    0.5,
+                    |index, peak| unsafe { output.add(index).write(peak) },
+                );
+            }
+            _ => return 0,
+        }
+        capacity
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_action(
+    handle: *mut NotaEngine,
+    track: i32,
+    voice: i32,
+    device: i32,
+    id: i32,
+    index: i32,
+    value: f32,
+) {
+    if !matches!(id, 6 | 7) || !value.is_finite() {
+        return;
+    }
+    mutate(handle, track, false, (), |state, _| {
+        let effect = state
+            .devices
+            .get_mut(voice as usize)
+            .and_then(|chain| chain.get_mut(device as usize))
+            .filter(|effect| effect.kind == 15)
+            .ok_or(INVALID)?;
+        let layers = StrataLayers::read(&effect.state)?;
+        let index = index as usize;
+        if index >= layers.count {
+            return Err(INVALID);
+        }
+        let offset = 20 + index * 12;
+        if id == 6 {
+            effect.state[offset + 4..offset + 8]
+                .copy_from_slice(&u32::from(value > 0.5).to_le_bytes());
+        } else {
+            effect.state[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rhythm_voice_device_gain_reduction(
+    handle: *const NotaEngine,
+    track: i32,
+    voice: i32,
+    device: i32,
+) -> f32 {
+    access(handle, 0.0, 0.0, |engine| {
+        engine
+            .rhythm_compressor(track, voice, device)
+            .map_or(0.0, ndms_effects::CompressorObserver::gain_reduction_db)
+    })
+}
+
+/// # Safety
+/// An aligned output with positive capacity must be writable for that many floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_rhythm_voice_device_scope(
+    handle: *const NotaEngine,
+    track: i32,
+    voice: i32,
+    device: i32,
+    output: *mut f32,
+    capacity: i32,
+) -> i32 {
+    if capacity <= 0 || output.is_null() || !output.is_aligned() {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        let Some(observer) = engine.rhythm_compressor(track, voice, device) else {
+            return 0;
+        };
+        let mut samples = [0.0; ndms_effects::COMPRESSOR_SCOPE_CAPACITY];
+        let count = observer
+            .read(&mut samples[..(capacity as usize).min(ndms_effects::COMPRESSOR_SCOPE_CAPACITY)]);
+        unsafe { copy_output(&samples[..count], output, count) as i32 }
+    })
 }

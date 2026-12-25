@@ -214,7 +214,7 @@ fn insert(
         if pristine && builtin_kind == 0 {
             return Ok(());
         }
-        if builtin_kind != 20
+        if !matches!(builtin_kind, 3 | 4 | 20)
             && !ndms_instruments::REGISTRATIONS
                 .iter()
                 .any(|entry| entry.kind == builtin_kind)
@@ -257,10 +257,18 @@ fn insert(
     edit.ids.0[track]
         .device_chain_mut(kind)
         .insert(index, DeviceId::new());
+    if kind == DeviceKind::Midi && builtin_kind == 6 {
+        let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Midi);
+        rack.chains.push(ndms_racks::Chain::default());
+        crate::rack_edit::stage(edit, DevicePosition { track, kind, index }, &rack)?;
+    }
     Ok(())
 }
 
 fn defaults(kind: DeviceKind, code: i32) -> Option<Vec<f32>> {
+    if matches!((kind, code), (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6)) {
+        return Some(vec![0.; 8]);
+    }
     if matches!(
         (kind, code),
         (DeviceKind::Audio, 28) | (DeviceKind::Midi, 7)

@@ -530,6 +530,18 @@ impl Processor for DynamicEq {
         };
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::GainOnly)
+    }
+
+    fn observed_gain(&self) -> f32 {
+        self.bands
+            .iter()
+            .filter(|band| band.config.active)
+            .map(|band| band.reduction as f32)
+            .fold(0.0, f32::min)
+    }
+
     fn reset(&mut self) {
         self.natural_on = self.params[134].round() >= 1.0;
         self.natural = Natural::default();

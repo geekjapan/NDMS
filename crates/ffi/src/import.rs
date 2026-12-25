@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota audio import and analysis, Copyright (c) 2026 Nota DAW Team and contributors.
 
-mod analysis;
+pub(crate) mod analysis;
 mod sf2;
 
 use std::collections::HashMap;

@@ -204,3 +204,25 @@ fn check_p99(label: &str, times: &mut [Duration]) {
     assert!(p99 <= Duration::from_micros(2_130));
     assert!(max <= Duration::from_micros(2_666));
 }
+
+#[test]
+fn streamed_callback_and_seek_do_not_allocate() {
+    use ndms_engine::StreamingPolicy;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota");
+    let document = ProjectDocument::open(&fixture).unwrap();
+    let mut memory = Renderer::prepare(&document, 48_000).unwrap();
+    let mut disk =
+        Renderer::prepare_with_streaming(&document, 48_000, StreamingPolicy::Disk).unwrap();
+    let mut expected = [[0.0; 2]; 512];
+    let mut actual = expected;
+    memory.seek(180);
+    memory.process(&mut expected);
+
+    COUNTS.set((0, 0));
+    disk.seek(180);
+    disk.process(&mut actual);
+    assert_eq!(COUNTS.get(), (0, 0));
+    assert_eq!(actual, expected);
+    assert_eq!(disk.streaming_stats().rt_underruns, 0);
+}

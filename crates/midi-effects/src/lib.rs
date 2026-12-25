@@ -5,11 +5,13 @@
 mod arp;
 mod chord;
 mod length;
+mod observation;
 mod random;
 mod scale;
 mod settings;
 mod velocity;
 
+pub use observation::MidiEffectObserver;
 pub use settings::{MidiEffectKind, Parameter};
 
 use ndms_midi::{MidiEvent, MidiEventKind};
@@ -18,6 +20,7 @@ use serde_json::Value;
 use settings::Settings;
 
 pub const MAX_BLOCK_NOTES: usize = 1024;
+pub const MIDI_SCOPE_CAPACITY: usize = random::SCOPE_CAPACITY;
 
 /// Resolves project parameters with the playback defaults and legacy migrations.
 pub fn parameter_values(value: &Value) -> Result<Vec<f32>, MidiEffectError> {
@@ -242,6 +245,7 @@ impl Effect {
 struct Device {
     settings: Settings,
     effect: Effect,
+    observer: Option<MidiEffectObserver>,
 }
 
 impl Device {
@@ -249,7 +253,34 @@ impl Device {
         Self {
             effect: Effect::new(settings.kind),
             settings,
+            observer: None,
         }
+    }
+
+    fn publish(&mut self) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        match &mut self.effect {
+            Effect::Arp(effect) => effect.observe(observer),
+            Effect::Chord(effect) => effect.observe(observer),
+            Effect::Scale(effect) => effect.observe(&self.settings, observer),
+            Effect::Length(effect) => effect.observe(observer),
+            Effect::Velocity(effect) => effect.observe(observer),
+            Effect::Random(effect) => effect.observe(observer),
+        }
+    }
+
+    fn process(&mut self, block: Block, input: impl Iterator<Item = Note>, out: &mut Output<'_>) {
+        if let Effect::Arp(arp) = &mut self.effect
+            && let Some(observer) = &self.observer
+            && !self.settings.bypassed
+            && observer.take_restart()
+        {
+            arp.restart(block.beat);
+        }
+        self.effect.process(&mut self.settings, block, input, out);
+        self.publish();
     }
 }
 
@@ -398,6 +429,32 @@ impl MidiChain {
         self.devices.get(index).map(|device| device.settings.kind)
     }
 
+    /// Attaches a reader during graph preparation. Render-thread writes are lock-free.
+    pub fn observe(&mut self, index: usize) -> Option<MidiEffectObserver> {
+        let device = self.devices.get_mut(index)?;
+        let capacity = match device.settings.kind {
+            MidiEffectKind::Arpeggiator => 36,
+            MidiEffectKind::Chord => 18,
+            MidiEffectKind::Scale => 32,
+            MidiEffectKind::NoteLength => 7,
+            MidiEffectKind::Velocity => 25,
+            MidiEffectKind::Random => random::SCOPE_CAPACITY,
+        };
+        if let Effect::Random(effect) = &mut device.effect {
+            effect.enable_observation();
+        }
+        let observer = device
+            .observer
+            .get_or_insert_with(|| MidiEffectObserver::new(device.settings.kind, capacity))
+            .clone();
+        device.publish();
+        Some(observer)
+    }
+
+    pub fn observer(&self, index: usize) -> Option<&MidiEffectObserver> {
+        self.devices.get(index)?.observer.as_ref()
+    }
+
     /// Updates a live device parameter without resetting held notes or pending events.
     pub fn set_parameter(&mut self, device: usize, param: usize, value: f32) -> bool {
         self.devices
@@ -441,6 +498,7 @@ impl MidiChain {
     pub fn reset(&mut self) {
         for device in &mut self.devices {
             device.effect.reset();
+            device.publish();
         }
     }
 
@@ -588,8 +646,7 @@ impl MidiChain {
             .filter_map(|e| Note::input(e, note_duration, origin));
         let (first, rest) = self.devices.split_first_mut().unwrap();
         self.a.clear();
-        first.effect.process(
-            &mut first.settings,
+        first.process(
             block,
             notes,
             &mut Output {
@@ -600,8 +657,7 @@ impl MidiChain {
         );
         for device in rest {
             self.b.clear();
-            device.effect.process(
-                &mut device.settings,
+            device.process(
                 block,
                 self.a.iter().copied(),
                 &mut Output {

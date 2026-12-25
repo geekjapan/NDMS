@@ -211,6 +211,7 @@ fn recovery_restores_migrated_work_and_tracks_save_as_origin() {
     fs::write(source.join(SCRIPT), updated_script).unwrap();
     assert!(session.autosave(&edited, Some(&source)).unwrap());
     let saved = ndms_storage::save_as(&edited, &new_origin).unwrap();
+    assert_eq!(saved.manifest(), edited.manifest());
     assert!(session.autosave(&saved, Some(&new_origin)).unwrap());
     assert!(recovery.discover().unwrap().is_none());
     assert!(matches!(
@@ -248,6 +249,9 @@ fn recovery_restores_migrated_work_and_tracks_save_as_origin() {
         fs::read(restored.root().join(STATE)).unwrap(),
         [0x4e, 0x44, 0x4d, 0x53]
     );
+    let sample = restored.resolve_sample(SAMPLE_A).unwrap();
+    assert!(sample.starts_with(restored.root()));
+    assert_eq!(Audio::read(&sample).unwrap().frames[0], [0.25, -0.25]);
     assert_eq!(
         ProjectDocument::open(&source).unwrap().manifest()["tracks"][0]["name"],
         "A"
@@ -262,6 +266,49 @@ fn recovery_restores_migrated_work_and_tracks_save_as_origin() {
     session.autosave(&edited, Some(&new_origin)).unwrap();
     session.end_clean().unwrap();
     assert!(recovery.discover().unwrap().is_none());
+}
+
+#[test]
+fn autosave_captures_changed_staged_script_bytes_with_the_same_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let document = fixture(&source, 39);
+    let lf = format!("{SCRIPT_TEXT}\n");
+    let crlf = format!("{SCRIPT_TEXT}\r\n");
+    let mut manifest = document.manifest().clone();
+    manifest["scripting"]["items"][0]["fingerprint"] = json!(format!("{:x}", Sha256::digest(&lf)));
+    let document = document.with_manifest(manifest).unwrap();
+    let first = document.with_script_sidecar(SCRIPT, lf.as_bytes()).unwrap();
+    let second = first.with_script_sidecar(SCRIPT, crlf.as_bytes()).unwrap();
+    assert_eq!(first.manifest(), second.manifest());
+
+    let recovery = RecoveryStore::new(&temp.path().join("recovery"));
+    let mut session = recovery.begin_session().unwrap();
+    assert!(session.autosave(&first, Some(&source)).unwrap());
+    assert!(!session.autosave(&first, Some(&source)).unwrap());
+    assert!(session.autosave(&second, Some(&source)).unwrap());
+    drop(session);
+
+    let restored = recovery
+        .discover()
+        .unwrap()
+        .unwrap()
+        .restore(&temp.path().join("restored.nota"))
+        .unwrap();
+    assert_eq!(
+        fs::read(restored.root().join(SCRIPT)).unwrap(),
+        crlf.as_bytes()
+    );
+    assert_eq!(
+        fs::read(source.join(SCRIPT)).unwrap(),
+        SCRIPT_TEXT.as_bytes()
+    );
+    assert!(
+        restored
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("unapproved script"))
+    );
 }
 
 #[cfg(unix)]
@@ -289,6 +336,42 @@ fn a_sidecar_failure_keeps_the_last_recoverable_bundle() {
     assert_eq!(doc.manifest()["tracks"][0]["name"], "A");
     assert_eq!(fs::read_to_string(&target).unwrap(), "unchanged");
     assert_eq!(read_history(&safe_bundle).unwrap().versions.len(), 1);
+}
+
+#[test]
+fn checkout_sidecar_write_conflict_keeps_the_last_complete_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    fixture(&source, 39);
+    let first = commit_version(&source, None).unwrap().unwrap();
+    let sidecar = source.join("window-layout.json");
+    fs::remove_file(&sidecar).unwrap();
+    fs::create_dir(&sidecar).unwrap();
+    fs::write(sidecar.join("opaque"), b"current companion data").unwrap();
+    let last = commit_version(&source, None).unwrap().unwrap();
+    let index = fs::read(source.join(".history/versions.json")).unwrap();
+
+    let destination = temp.path().join("checkout.nota");
+    assert!(matches!(
+        checkout_version(&source, &first.id, &destination),
+        Err(HistoryError::Io { path, .. }) if path.ends_with("window-layout.json")
+    ));
+    assert!(!destination.exists());
+    assert_eq!(
+        fs::read(sidecar.join("opaque")).unwrap(),
+        b"current companion data"
+    );
+    assert_eq!(
+        fs::read(source.join(".history/versions.json")).unwrap(),
+        index
+    );
+    assert_eq!(read_history(&source).unwrap().head.as_ref(), Some(&last.id));
+    assert!(
+        ProjectDocument::open(&source)
+            .unwrap()
+            .resolve_sample(SAMPLE_A)
+            .is_ok()
+    );
 }
 
 #[test]

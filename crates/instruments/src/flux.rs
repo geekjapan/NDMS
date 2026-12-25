@@ -341,6 +341,15 @@ fn morph(phase: f64, increment: f64, mix: f64) -> f64 {
 }
 
 impl VoiceEngine for Flux {
+    fn active_voices(&self) -> Option<usize> {
+        Some(
+            self.voices
+                .iter()
+                .filter(|voice| voice.env.stage != Stage::Off)
+                .count(),
+        )
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         let key = |id, pitch| Key {
             id,

@@ -166,13 +166,13 @@ impl Clip {
                 .sample_by_path(Path::new(source))
                 .ok_or(NotaResult::InvalidArg)?;
             let offset = field(clip, "sourceOffsetFrames", 0.0);
-            let remaining = (asset.audio.frames.len() as f64 - offset).max(0.0);
+            let remaining = (asset.frame_count() as f64 - offset).max(0.0);
             let frames = clip["lengthFrames"]
                 .as_i64()
                 .filter(|length| *length > 0)
                 .map_or(remaining, |length| remaining.min(length as f64));
             let pitch = field(clip, "pitchSemitones", 0.0);
-            let per_second = f64::from(asset.audio.sample_rate) * (pitch / 12.0).exp2();
+            let per_second = f64::from(asset.sample_rate()) * (pitch / 12.0).exp2();
             if !per_second.is_finite() || per_second <= 0.0 {
                 return Err(NotaResult::InvalidArg);
             }

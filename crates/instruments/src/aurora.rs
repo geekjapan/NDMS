@@ -675,6 +675,15 @@ impl Patch {
 }
 
 impl VoiceEngine for Aurora {
+    fn active_voices(&self) -> Option<usize> {
+        Some(
+            self.voices
+                .iter()
+                .filter(|voice| voice.envelope[0].stage != Stage::Off)
+                .count(),
+        )
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         let key = |id, pitch| Key {
             id,

@@ -236,7 +236,14 @@ fn group(
     let fx = fx.to_vec();
     let midi = midi.to_vec();
     let instrument = instrument.cloned();
-    engine.edit_document(true, |document| {
+    let mut identities = (*engine.routing_identities).clone();
+    identities.group(
+        track,
+        host,
+        fx_run.first..fx_run.end(),
+        midi_run.first..midi_run.end(),
+    );
+    let result = engine.edit_document(true, |document| {
         let mut manifest = document.manifest().clone();
         let mut chain = Chain {
             effects: fx.iter().map(|row| child(document,row,Family::Effect)).collect::<Result<_,_>>()?,
@@ -295,7 +302,11 @@ fn group(
             list_mut(node,field)?.splice(run.first..run.end(),[row]);
         }
         Ok((document.with_manifest(manifest).map_err(|_|INVALID)?,host))
-    }).unwrap_or(-5)
+    });
+    if result.is_ok() {
+        identities.install(engine);
+    }
+    result.unwrap_or(-5)
 }
 
 fn flat_row(
@@ -456,7 +467,9 @@ fn ungroup(engine: &mut Engine, track: i32, family: Family, index: i32) -> Resul
         && (chain.velocity_scale - 1.0).abs() < 1e-6
         && chain.select == [0, 127];
     let dropped = i32::from(!rack.mappings.is_empty()) | (i32::from(!mix_default) << 1);
-    engine
+    let mut identities = (*engine.routing_identities).clone();
+    identities.ungroup(track, host, at);
+    let result = engine
         .edit_document(true, |original| {
             let mut document = original.clone();
             let mut manifest = document.manifest().clone();
@@ -566,7 +579,11 @@ fn ungroup(engine: &mut Engine, track: i32, family: Family, index: i32) -> Resul
                 (restored as i32, dropped),
             ))
         })
-        .map_err(|_| -5)
+        .map_err(|_| -5);
+    if result.is_ok() {
+        identities.install(engine);
+    }
+    result
 }
 
 #[unsafe(no_mangle)]

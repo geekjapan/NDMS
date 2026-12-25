@@ -3046,6 +3046,7 @@ dependencies = [
 name = "ndms-ffi"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "ndms-analysis",
  "ndms-custom",
  "ndms-effects",
@@ -3062,6 +3063,8 @@ dependencies = [
  "ndms-racks",
  "ndms-realtime",
  "ndms-transport",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "roxmltree",
  "rtrb",
  "serde_json",
@@ -3149,6 +3152,8 @@ dependencies = [
  "ndms-assistant",
  "ndms-custom",
  "ndms-effects",
+ "ndms-engine",
+ "ndms-export",
  "ndms-instruments",
  "ndms-midi-effects",
  "ndms-project",
@@ -3157,6 +3162,7 @@ dependencies = [
  "ndms-transport",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

@@ -504,6 +504,33 @@ impl Sampler {
 }
 
 impl crate::VoiceEngine for Sampler {
+    fn active_voices(&self) -> Option<usize> {
+        Some(
+            self.voices
+                .iter()
+                .filter(|voice| voice.envelope.stage != Stage::Off)
+                .count(),
+        )
+    }
+
+    fn sample_playheads(&self) -> Option<[f32; crate::SAMPLE_PLAYHEADS]> {
+        let mut positions = [-1.0; crate::SAMPLE_PLAYHEADS];
+        if let Some(sample) = &self.sample {
+            let mut strongest: Option<&Voice> = None;
+            for voice in &self.voices {
+                if voice.envelope.stage != Stage::Off
+                    && strongest.is_none_or(|best| voice.envelope.level > best.envelope.level)
+                {
+                    strongest = Some(voice);
+                }
+            }
+            if let Some(voice) = strongest {
+                positions[0] = (voice.position / sample.frames.len() as f64) as f32;
+            }
+        }
+        Some(positions)
+    }
+
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
         self.samples_per_beat = if samples_per_beat.is_finite() && samples_per_beat > 0.0 {
             samples_per_beat

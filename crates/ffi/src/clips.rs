@@ -3,12 +3,15 @@
 // ABI and clip persistence behavior follow Nota ea4778c2.
 
 mod arrangement;
+mod clipboard;
 mod levels;
 mod media;
+mod occurrence;
 mod ranges;
 mod takes;
 mod warp;
 
+pub(crate) use clipboard::Clipboard;
 pub(crate) use levels::nota_clip_get_peaks;
 
 use std::ffi::{CStr, c_char};
@@ -18,7 +21,7 @@ use std::ptr;
 use serde_json::{Value, json};
 
 use crate::state::Engine;
-use crate::{NotaEngine, NotaResult, access, change};
+use crate::{NotaClipInfo, NotaEngine, NotaResult, access, change};
 
 const INVALID: NotaResult = NotaResult::InvalidArg;
 const AUDIO: &str = "audioClips";
@@ -162,6 +165,20 @@ impl ClipAddress {
             engine.edit_live_manifest(edit)
         }
     }
+}
+
+pub(crate) fn arrangement_info(engine: &Engine, track: i32, clip: usize) -> Option<NotaClipInfo> {
+    let address = ClipAddress::arrangement(engine, track, i32::try_from(clip).ok()?).ok()?;
+    let clip = address.get(engine);
+    let start_beat = field(clip, "startBeat", 0.);
+    let length_beats =
+        arrangement::clip_end(engine, address.kind, clip).map_or(0., |end| end - start_beat);
+    Some(NotaClipInfo {
+        start_beat,
+        length_beats,
+        kind: i32::from(address.kind == MIDI),
+        active: i32::from(clip["active"].as_bool().unwrap_or(true)),
+    })
 }
 
 fn valid_output<T>(out: *mut T) -> bool {

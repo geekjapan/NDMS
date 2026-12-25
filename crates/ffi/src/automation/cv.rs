@@ -2,11 +2,14 @@
 // Project CV routing adapted from Nota's EngineModulation.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_effects::{ParameterInfo, builtin_parameters};
+mod edits;
+mod topology;
+
+use ndms_effects::builtin_parameters;
 use ndms_midi_effects::MidiEffectKind;
 use serde_json::{Value, json};
 
-use super::{Owner, aligned_or_null, list, list_mut, signed};
+use super::{Owner, aligned_or_null, builtin_param_is_configuration, list, list_mut, signed};
 use crate::{
     NotaEngine, NotaResult, access, change,
     state::{Engine, MASTER_TRACK_ID},
@@ -15,7 +18,7 @@ use crate::{
 const MIDI_SLOT_BASE: i32 = -1000;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct NotaCvRoute {
     source_kind: i32,
     source_mod: i32,
@@ -52,7 +55,7 @@ const _: () = {
     assert!(offset_of!(NotaCvRoute, mode) == 52);
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Address {
     track: i32,
     kind: i32,
@@ -122,11 +125,12 @@ impl Address {
 }
 
 fn audio_param(kind: i32, param: usize) -> bool {
-    u32::try_from(kind)
-        .ok()
-        .and_then(builtin_parameters)
+    let Ok(kind) = u32::try_from(kind) else {
+        return false;
+    };
+    builtin_parameters(kind)
         .and_then(|parameters| parameters.get(param))
-        .is_some_and(|parameter| parameter.flags & ParameterInfo::CONFIG == 0)
+        .is_some_and(|parameter| !builtin_param_is_configuration(kind, param, parameter))
 }
 
 fn midi_param(kind: i32, param: usize) -> bool {
@@ -211,12 +215,19 @@ impl NotaCvRoute {
 
     fn same_endpoints(self, other: Self) -> bool {
         self.source_kind == other.source_kind
-            && self.source_mod == other.source_mod
-            && self.source_device == other.source_device
-            && self.source_chain == other.source_chain
-            && self.source_slot == other.source_slot
-            && self.source_param == other.source_param
-            && self.target_kind == other.target_kind
+            && (if self.source_kind == 0 {
+                self.source_mod == other.source_mod
+            } else {
+                self.source_device == other.source_device
+                    && self.source_chain == other.source_chain
+                    && self.source_slot == other.source_slot
+                    && self.source_param == other.source_param
+            })
+            && self.same_target(other)
+    }
+
+    fn same_target(self, other: Self) -> bool {
+        self.target_kind == other.target_kind
             && self.target_track == other.target_track
             && self.target_device == other.target_device
             && self.target_chain == other.target_chain
@@ -225,30 +236,55 @@ impl NotaCvRoute {
     }
 
     fn row(self, destination: i32, base: f32) -> Value {
-        let path = |chain, slot| (chain >= 0).then_some(slot);
-        json!({
+        let mut row = json!({
             "sourceKind": self.source_kind, "source": self.source_mod,
             "sourceDevice": self.source_device, "sourceParam": self.source_param,
-            "sourceChain": path(self.source_chain, self.source_chain),
-            "sourceSlot": path(self.source_chain, self.source_slot),
             "targetKind": self.target_kind, "targetTrack": destination,
             "device": self.target_device, "param": self.target_param,
-            "targetChain": path(self.target_chain, self.target_chain),
-            "targetSlot": path(self.target_chain, self.target_slot),
             "depth": self.depth.clamp(-1.0, 1.0), "mode": self.mode, "base": base
-        })
+        });
+        if self.source_chain >= 0 {
+            row["sourceChain"] = json!(self.source_chain);
+            row["sourceSlot"] = json!(self.source_slot);
+        }
+        if self.target_chain >= 0 {
+            row["targetChain"] = json!(self.target_chain);
+            row["targetSlot"] = json!(self.target_slot);
+        }
+        row
     }
 }
 
 fn restore(
     engine: &mut Engine,
     track: i32,
-    mut route: NotaCvRoute,
+    route: NotaCvRoute,
     base: f32,
 ) -> Result<(), NotaResult> {
-    let owner = Owner::resolve(engine, track).ok_or(NotaResult::InvalidArg)?;
+    let (owner, route, destination) = resolve_route(engine, track, route)?;
+    let row = owner.view(engine.document().manifest());
     if !base.is_finite()
-        || !route.depth.is_finite()
+        || route.source_chain < 0
+            && route.target_chain < 0
+            && list(&row["cvLinks"])
+                .iter()
+                .any(|row| route.same_endpoints(NotaCvRoute::from_row(engine, row)))
+    {
+        return Err(NotaResult::InvalidArg);
+    }
+    engine.edit_manifest(|manifest| {
+        list_mut(&mut owner.edit(manifest)["cvLinks"])?.push(route.row(destination, base));
+        Ok(())
+    })
+}
+
+fn resolve_route(
+    engine: &Engine,
+    track: i32,
+    mut route: NotaCvRoute,
+) -> Result<(Owner, NotaCvRoute, i32), NotaResult> {
+    let owner = Owner::resolve(engine, track).ok_or(NotaResult::InvalidArg)?;
+    if !route.depth.is_finite()
         || !(0..=1).contains(&route.source_kind)
         || route.source_chain < -1
         || route.target_chain < -1
@@ -290,18 +326,7 @@ fn restore(
     if route.target_chain < 0 {
         route.target_slot = -1;
     }
-    if route.source_chain < 0
-        && route.target_chain < 0
-        && list(&row["cvLinks"])
-            .iter()
-            .any(|row| route.same_endpoints(NotaCvRoute::from_row(engine, row)))
-    {
-        return Err(NotaResult::InvalidArg);
-    }
-    engine.edit_manifest(|manifest| {
-        list_mut(&mut owner.edit(manifest)["cvLinks"])?.push(route.row(destination, base));
-        Ok(())
-    })
+    Ok((owner, route, destination))
 }
 
 /// # Safety
@@ -508,4 +533,102 @@ pub extern "C" fn nota_track_device_param_modulated(
     param: i32,
 ) -> i32 {
     nota_track_param_modulated(handle, 0, track, device, param)
+}
+
+#[repr(C)]
+pub struct NotaCvRouteInfo {
+    identity: u64,
+    route: NotaCvRoute,
+    base: f32,
+}
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NotaCvRouteInfo>() == 72 && align_of::<NotaCvRouteInfo>() == 8);
+    assert!(offset_of!(NotaCvRouteInfo, identity) == 0);
+    assert!(offset_of!(NotaCvRouteInfo, route) == 8);
+    assert!(offset_of!(NotaCvRouteInfo, base) == 64);
+};
+
+/// # Safety
+/// A non-null output must point to writable aligned C route information.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_routing_cv_info(
+    handle: *const NotaEngine,
+    track: i32,
+    index: i32,
+    output: *mut NotaCvRouteInfo,
+) -> i32 {
+    if output.is_null() || !output.is_aligned() {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        let Some(row) = link(engine, track, index) else {
+            return 0;
+        };
+        let Some(identity) = engine.cv_route_id(track, index as usize) else {
+            return 0;
+        };
+        let info = NotaCvRouteInfo {
+            identity,
+            route: NotaCvRoute::from_row(engine, row),
+            base: row["base"].as_f64().unwrap_or(0.0) as f32,
+        };
+        unsafe { output.write(info) };
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_routing_cv_id(handle: *const NotaEngine, track: i32, index: i32) -> u64 {
+    access(handle, 0, 0, |engine| {
+        engine.cv_route_id(track, index as usize).unwrap_or(0)
+    })
+}
+
+/// # Safety
+/// Non-null depth and mode pointers must point to readable aligned C scalars.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nota_routing_set_cv_live_settings(
+    handle: *mut NotaEngine,
+    track: i32,
+    identity: u64,
+    depth: *const f32,
+    mode: *const i32,
+) -> i32 {
+    if identity == 0
+        || (depth.is_null() && mode.is_null())
+        || !aligned_or_null(depth)
+        || !aligned_or_null(mode)
+    {
+        return 0;
+    }
+    let depth = (!depth.is_null()).then(|| unsafe { depth.read() });
+    let mode = (!mode.is_null()).then(|| unsafe { mode.read() });
+    if depth.is_some_and(|value| !value.is_finite())
+        || mode.is_some_and(|value| !(0..=2).contains(&value))
+    {
+        return 0;
+    }
+    access(handle, 0, 0, |engine| {
+        let Some(owner) = Owner::resolve(engine, track) else {
+            return 0;
+        };
+        let count = list(&owner.view(engine.document().manifest())["cvLinks"]).len();
+        let index = (0..count).find(|&index| engine.cv_route_id(track, index) == Some(identity));
+        let Some(index) = index else {
+            return 0;
+        };
+        let result = engine.edit_live_manifest(|manifest| {
+            let row = &mut owner.edit(manifest)["cvLinks"][index];
+            if let Some(value) = depth {
+                row["depth"] = json!(value.clamp(-1.0, 1.0));
+            }
+            if let Some(value) = mode {
+                row["mode"] = json!(value);
+            }
+            Ok(())
+        });
+        i32::from(result.is_ok())
+    })
 }

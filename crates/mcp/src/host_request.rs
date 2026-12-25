@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeSet;
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use ndms_session::{Stamp, TrackId};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use crate::local_catalog::LocalCatalogs;
+use crate::protocol;
+
+const MAX_DOWNLOAD_BATCH: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum SessionActionKind {
+    LaunchScene,
+    LaunchSlot,
+    ReleaseSlot,
+    StopSlot,
+    StopScene,
+    StopAll,
+    LaunchSlotVelocity,
+    CancelScene,
+    CancelSlot,
+    BackToArrangement,
+}
+
+impl SessionActionKind {
+    pub(crate) fn from_tool(name: &str) -> Option<Self> {
+        Some(match name {
+            "launch_scene" => Self::LaunchScene,
+            "launch_slot" => Self::LaunchSlot,
+            "release_slot" => Self::ReleaseSlot,
+            "stop_slot" => Self::StopSlot,
+            "stop_scene" => Self::StopScene,
+            "stop_all_session" => Self::StopAll,
+            "cancel_scene_launch" => Self::CancelScene,
+            "cancel_slot_launch" => Self::CancelSlot,
+            "back_to_arrangement" => Self::BackToArrangement,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SessionAction {
+    LaunchScene {
+        scene: usize,
+    },
+    LaunchSlot {
+        track: TrackId,
+        scene: usize,
+        velocity: f32,
+    },
+    ReleaseSlot {
+        track: TrackId,
+        scene: usize,
+    },
+    StopSlot {
+        track: TrackId,
+    },
+    StopScene {
+        scene: usize,
+    },
+    StopAll,
+    CancelScene {
+        scene: usize,
+    },
+    CancelSlot {
+        track: TrackId,
+        scene: usize,
+    },
+    BackToArrangement {
+        track: Option<TrackId>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportKind {
+    Master,
+    Stems,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportFormat {
+    Wav,
+    Flac,
+    Mp3,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportDepth {
+    Pcm16,
+    Pcm24,
+    Float32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportRequest {
+    pub kind: ExportKind,
+    /// Display-only suggestion. The owner must independently select the output destination.
+    pub suggested_name: String,
+    pub start_beat: f64,
+    pub total_beats: f64,
+    pub format: ExportFormat,
+    pub depth: ExportDepth,
+    pub bitrate_kbps: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadSource {
+    Skills,
+    Plugins,
+    Packs,
+}
+
+impl DownloadSource {
+    fn parse(args: &Value) -> Result<Self, String> {
+        match args["source"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "skills" => Ok(Self::Skills),
+            "plugins" => Ok(Self::Plugins),
+            "packs" => Ok(Self::Packs),
+            _ => Err("Use skills, plugins, or packs".into()),
+        }
+    }
+
+    fn group(self) -> &'static str {
+        match self {
+            Self::Skills => "skills",
+            Self::Plugins => "plugins",
+            Self::Packs => "library",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadEntry {
+    pub source: DownloadSource,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub installed_version: Option<String>,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadCatalog {
+    entries: Vec<DownloadEntry>,
+    stale: bool,
+}
+
+impl DownloadCatalog {
+    pub fn new(entries: Vec<DownloadEntry>, stale: bool) -> io::Result<Self> {
+        let mut keys = BTreeSet::new();
+        if entries.len() > 4096
+            || !entries.iter().all(|entry| {
+                opaque_token(&entry.id)
+                    && display_name(&entry.name, 160)
+                    && opaque_token(&entry.version)
+                    && entry.installed_version.as_deref().is_none_or(opaque_token)
+                    && keys.insert((entry.source, entry.id.as_str()))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid approved download catalog",
+            ));
+        }
+        Ok(Self { entries, stale })
+    }
+
+    pub(crate) fn query(&self, args: &Value, toolsets: &crate::Toolsets) -> Result<Value, String> {
+        let source = DownloadSource::parse(args)?;
+        if !toolsets.includes(source.group()) {
+            return Err("The download source is disabled by the selected toolsets".into());
+        }
+        if args["refresh"] == true {
+            return Err("Refresh the catalog in the desktop to publish updated entries".into());
+        }
+        let filter = args["filter"].as_str().unwrap_or_default();
+        if filter.len() > 128 {
+            return Err("Catalog filter exceeds 128 bytes".into());
+        }
+        let filter = filter.to_lowercase();
+        let matching: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.source == source
+                    && (entry.id.to_lowercase().contains(&filter)
+                        || entry.name.to_lowercase().contains(&filter))
+            })
+            .collect();
+        let more: Vec<_> = matching
+            .iter()
+            .skip(8)
+            .take(24)
+            .map(|entry| &entry.id)
+            .collect();
+        let hint = (matching.len() > 8).then_some("Use a name or id filter for a shorter listing");
+        Ok(
+            json!({"total":matching.len(),"stale":self.stale,"items":&matching[..matching.len().min(8)],
+            "more":(!more.is_empty()).then_some(more),"hint":hint}),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownloadOperation {
+    Install { update: bool },
+    Remove,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadRequest {
+    pub source: DownloadSource,
+    pub ids: Vec<String>,
+    pub operation: DownloadOperation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadStatus {
+    Installed,
+    Removed,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DownloadResult {
+    pub id: String,
+    pub status: DownloadStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostAction {
+    Session(SessionAction),
+    Export(ExportRequest),
+    Downloads(DownloadRequest),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostOutcome {
+    SessionDone,
+    SessionCancelled(bool),
+    ExportedMaster { receipt: String },
+    ExportedStems { count: u32 },
+    Downloads(Vec<DownloadResult>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostRequestError {
+    Denied,
+    Disconnected,
+    Unavailable,
+    Failed,
+}
+
+impl HostRequestError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Denied => "The project owner declined the request",
+            Self::Disconnected => "The request is no longer active",
+            Self::Unavailable => "The requested operation is unavailable in the project owner",
+            Self::Failed => "The project owner could not complete the request",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HostPublications {
+    pub version: u64,
+    pub session: BTreeSet<SessionActionKind>,
+    pub export: bool,
+    pub downloads: bool,
+    pub catalog: Option<Arc<DownloadCatalog>>,
+}
+
+impl HostPublications {
+    pub(crate) fn enabled(&self, name: &str) -> bool {
+        if let Some(kind) = SessionActionKind::from_tool(name) {
+            return self.session.contains(&kind);
+        }
+        match name {
+            "export_master" | "export_stems" => self.export,
+            "install_downloads" | "remove_downloads" => self.downloads && self.catalog.is_some(),
+            "list_downloads" => self.catalog.is_some(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn update(&mut self, update: impl FnOnce(&mut Self) -> bool) {
+        if update(self) {
+            self.version = self
+                .version
+                .checked_add(1)
+                .expect("MCP publication version exhausted");
+        }
+    }
+}
+
+pub struct HostRequest {
+    pub(crate) rpc_id: Value,
+    pub(crate) tool: &'static str,
+    pub(crate) action: HostAction,
+    pub(crate) stamp: Stamp,
+    pub(crate) version: u64,
+    pub(crate) publications: Arc<Mutex<LocalCatalogs>>,
+    pub(crate) owner_stamp: Arc<Mutex<Option<Stamp>>>,
+    pub(crate) reply: oneshot::Sender<Value>,
+}
+
+impl HostRequest {
+    pub fn action(&self) -> &HostAction {
+        &self.action
+    }
+
+    pub fn expected_stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    /// Check before queuing playback, opening an approval prompt and finalizing approved work.
+    pub fn is_cancelled(&self) -> bool {
+        if self.reply.is_closed() {
+            return true;
+        }
+        let published = self.publications.lock().expect("MCP catalog lock");
+        published.host.version != self.version
+            || !published.host.enabled(self.tool)
+            || *self.owner_stamp.lock().expect("MCP stamp lock") != Some(self.stamp)
+    }
+
+    pub fn finish(self, outcome: Result<HostOutcome, HostRequestError>, stamp: Stamp) {
+        let result = if stamp != self.stamp || self.is_cancelled() {
+            Err(HostRequestError::Disconnected.message().into())
+        } else {
+            outcome
+                .map_err(|error| error.message().to_owned())
+                .and_then(|outcome| encode_outcome(&self.action, outcome))
+        };
+        let _ = self
+            .reply
+            .send(protocol::tool_response(self.rpc_id, result, Some(stamp)));
+    }
+}
+
+fn opaque_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn display_name(value: &str, max: usize) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= max
+        && !value.starts_with('.')
+        && !value.contains(|ch: char| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+}
+
+pub(crate) fn parse(
+    name: &str,
+    args: &Value,
+    toolsets: &crate::Toolsets,
+    published: &HostPublications,
+) -> Result<HostAction, String> {
+    if let Some(kind) = SessionActionKind::from_tool(name) {
+        return session_action(
+            kind,
+            args,
+            published
+                .session
+                .contains(&SessionActionKind::LaunchSlotVelocity),
+        )
+        .map(HostAction::Session);
+    }
+    if matches!(name, "export_master" | "export_stems") {
+        return export_action(name, args).map(HostAction::Export);
+    }
+    let source = DownloadSource::parse(args)?;
+    if !toolsets.includes(source.group()) {
+        return Err("The download source is disabled by the selected toolsets".into());
+    }
+    let catalog = published
+        .catalog
+        .as_ref()
+        .ok_or("No approved download catalog")?;
+    let ids: Vec<String> =
+        serde_json::from_value(args["ids"].clone()).map_err(|_| "Download ids must be strings")?;
+    let operation = if name == "install_downloads" {
+        DownloadOperation::Install {
+            update: args["update"] == true,
+        }
+    } else {
+        DownloadOperation::Remove
+    };
+    let mut keys = BTreeSet::new();
+    if ids.is_empty()
+        || ids.len() > MAX_DOWNLOAD_BATCH
+        || !ids.iter().all(|id| {
+            opaque_token(id)
+                && keys.insert(id)
+                && catalog.entries.iter().any(|entry| {
+                    entry.source == source
+                        && entry.id == *id
+                        && match operation {
+                            DownloadOperation::Install { .. } => entry.available,
+                            DownloadOperation::Remove => entry.installed_version.is_some(),
+                        }
+                })
+        })
+    {
+        return Err("Choose distinct applicable ids from the approved download catalog".into());
+    }
+    Ok(HostAction::Downloads(DownloadRequest {
+        source,
+        ids,
+        operation,
+    }))
+}
+
+fn session_action(
+    kind: SessionActionKind,
+    args: &Value,
+    velocity_allowed: bool,
+) -> Result<SessionAction, String> {
+    let scene = || crate::tools::index(args, "scene");
+    let track = || crate::tools::track_id(args);
+    Ok(match kind {
+        SessionActionKind::LaunchScene => SessionAction::LaunchScene { scene: scene()? },
+        SessionActionKind::LaunchSlot => {
+            let velocity = args["velocity"].as_f64().unwrap_or(1.);
+            if !velocity_allowed && velocity != 1. {
+                return Err(
+                    "The active Session engine accepts the default launch velocity only".into(),
+                );
+            }
+            SessionAction::LaunchSlot {
+                track: track()?,
+                scene: scene()?,
+                velocity: velocity.clamp(0., 1.) as f32,
+            }
+        }
+        SessionActionKind::ReleaseSlot => SessionAction::ReleaseSlot {
+            track: track()?,
+            scene: scene()?,
+        },
+        SessionActionKind::StopSlot => SessionAction::StopSlot { track: track()? },
+        SessionActionKind::StopScene => SessionAction::StopScene { scene: scene()? },
+        SessionActionKind::StopAll => SessionAction::StopAll,
+        SessionActionKind::LaunchSlotVelocity => {
+            return Err("Launch velocity is a Session capability, not an operation".into());
+        }
+        SessionActionKind::CancelScene => SessionAction::CancelScene { scene: scene()? },
+        SessionActionKind::CancelSlot => SessionAction::CancelSlot {
+            track: track()?,
+            scene: scene()?,
+        },
+        SessionActionKind::BackToArrangement => SessionAction::BackToArrangement {
+            track: (!args["trackId"].is_null()).then(track).transpose()?,
+        },
+    })
+}
+
+fn export_action(name: &str, args: &Value) -> Result<ExportRequest, String> {
+    let (kind, display_field) = if name == "export_master" {
+        (ExportKind::Master, "path")
+    } else {
+        (ExportKind::Stems, "folder")
+    };
+    let suggested_name = args[display_field].as_str().filter(|name| display_name(name, 128))
+        .ok_or("Provide a display name without a directory. The project owner selects the destination.")?;
+    let format = match args["format"]
+        .as_str()
+        .unwrap_or("wav")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "wav" => ExportFormat::Wav,
+        "flac" => ExportFormat::Flac,
+        "mp3" => ExportFormat::Mp3,
+        _ => return Err("Export format must be wav, flac or mp3".into()),
+    };
+    let depth = match args["bitDepth"]
+        .as_str()
+        .unwrap_or("float32")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pcm16" | "16" => ExportDepth::Pcm16,
+        "pcm24" | "24" => ExportDepth::Pcm24,
+        "float32" if format == ExportFormat::Flac => ExportDepth::Pcm24,
+        "float32" => ExportDepth::Float32,
+        _ => return Err("Export depth must be pcm16, pcm24 or float32".into()),
+    };
+    let (start_beat, total_beats) = (
+        args["startBeat"].as_f64().unwrap_or(0.),
+        args["totalBeats"].as_f64().unwrap_or(0.),
+    );
+    if !(0.0..=1e6).contains(&start_beat) || !(0.25..=4096.0).contains(&total_beats) {
+        return Err(
+            "Export needs startBeat from 0 to 1000000 and totalBeats from 0.25 to 4096".into(),
+        );
+    }
+    let bitrate_kbps = if args["bitrateKbps"].is_null() {
+        320
+    } else {
+        match args["bitrateKbps"].as_u64() {
+            Some(rate @ (128 | 192 | 256 | 320)) => rate as u16,
+            _ => return Err("Export bitrate must be 128, 192, 256 or 320".into()),
+        }
+    };
+    Ok(ExportRequest {
+        kind,
+        suggested_name: suggested_name.into(),
+        start_beat,
+        total_beats,
+        format,
+        depth,
+        bitrate_kbps,
+    })
+}
+
+fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, String> {
+    match (action, outcome) {
+        (
+            HostAction::Session(
+                SessionAction::CancelScene { .. } | SessionAction::CancelSlot { .. },
+            ),
+            HostOutcome::SessionCancelled(cancelled),
+        ) => Ok(json!(cancelled)),
+        (
+            HostAction::Session(
+                SessionAction::CancelScene { .. } | SessionAction::CancelSlot { .. },
+            ),
+            HostOutcome::SessionDone,
+        ) => Err("The owner did not return a cancellation receipt".into()),
+        (HostAction::Session(_), HostOutcome::SessionDone) => Ok(Value::Null),
+        (
+            HostAction::Export(ExportRequest {
+                kind: ExportKind::Master,
+                ..
+            }),
+            HostOutcome::ExportedMaster { receipt },
+        ) if opaque_token(&receipt) => Ok(json!(receipt)),
+        (
+            HostAction::Export(ExportRequest {
+                kind: ExportKind::Stems,
+                ..
+            }),
+            HostOutcome::ExportedStems { count },
+        ) => Ok(json!(count)),
+        (HostAction::Downloads(request), HostOutcome::Downloads(results))
+            if results.len() == request.ids.len()
+                && request
+                    .ids
+                    .iter()
+                    .all(|id| results.iter().filter(|result| &result.id == id).count() == 1)
+                && results.iter().all(|result| {
+                    !matches!(
+                        (request.operation, result.status),
+                        (DownloadOperation::Install { .. }, DownloadStatus::Removed)
+                            | (DownloadOperation::Remove, DownloadStatus::Installed)
+                    )
+                }) =>
+        {
+            Ok(json!(results))
+        }
+        _ => Err("The project owner returned an invalid operation receipt".into()),
+    }
+}

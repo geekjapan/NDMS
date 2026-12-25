@@ -12,6 +12,7 @@ mod eq;
 mod eq3;
 mod metadata;
 mod modulation;
+mod observation;
 mod rhythmic;
 mod spectral;
 mod utility;
@@ -21,6 +22,7 @@ use thiserror::Error;
 
 pub use compressor_observer::{COMPRESSOR_SCOPE_CAPACITY, CompressorObserver};
 pub use metadata::{ParameterInfo, builtin_accepts_sidechain, builtin_parameters};
+pub use observation::{EFFECT_SCOPE_CAPACITY, EffectObserver, LayerWaves, ScopeLayout};
 
 pub type Frame = [f32; 2];
 
@@ -117,6 +119,34 @@ pub trait Processor: Send {
         None
     }
 
+    fn scope_layout(&self) -> Option<ScopeLayout> {
+        None
+    }
+
+    fn enable_scope_sampling(&mut self) {}
+
+    fn scope_cpu_index(&self) -> Option<usize> {
+        None
+    }
+
+    fn read_layer_wave(&self, _layer: i32, _output: &mut [f32]) -> usize {
+        0
+    }
+
+    fn device_text(&self, _id: i32) -> Option<String> {
+        None
+    }
+
+    fn observed_layers(&self) -> Option<LayerWaves> {
+        None
+    }
+
+    fn observed_gain(&self) -> f32 {
+        0.0
+    }
+
+    fn observed_scope(&self, _output: &mut [f32]) {}
+
     /// Capture device binary state off the audio thread.
     fn save_state(&self) -> Option<Vec<u8>> {
         None
@@ -195,6 +225,8 @@ fn factory(id: &str) -> Option<Factory> {
 pub struct Effect {
     id: Option<&'static str>,
     processor: Option<Box<dyn Processor>>,
+    sample_rate: u32,
+    observation: Option<observation::Observation>,
 }
 
 impl std::fmt::Debug for Effect {
@@ -243,6 +275,8 @@ impl Effect {
             return Ok(Self {
                 id,
                 processor: None,
+                sample_rate,
+                observation: None,
             });
         }
         let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
@@ -262,6 +296,8 @@ impl Effect {
         Ok(Self {
             id: Some(id),
             processor: Some(processor),
+            sample_rate,
+            observation: None,
         })
     }
 
@@ -352,7 +388,13 @@ impl Effect {
 
     pub fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if let Some(processor) = self.processor.as_deref_mut() {
+            if let Some(observation) = &mut self.observation {
+                observation.begin(frames.len());
+            }
             processor.process(frames, context);
+            if let Some(observation) = &mut self.observation {
+                observation.update(processor);
+            }
         }
     }
 
@@ -362,6 +404,21 @@ impl Effect {
                 .processor
                 .as_deref_mut()
                 .is_some_and(|processor| processor.device_action(id, index, value))
+    }
+
+    /// Attach an observer on the control thread before this effect runs.
+    pub fn enable_observation(&mut self) -> Option<EffectObserver> {
+        if self.observation.is_none() {
+            self.observation =
+                observation::Observation::attach(self.processor.as_deref_mut()?, self.sample_rate);
+        }
+        self.observer().cloned()
+    }
+
+    pub fn observer(&self) -> Option<&EffectObserver> {
+        self.observation
+            .as_ref()
+            .map(observation::Observation::readback)
     }
 
     /// Enable compressor meter collection on the control thread.
@@ -375,6 +432,18 @@ impl Effect {
         self.processor.as_deref()?.compressor_observer()
     }
 
+    /// Read device-controlled waveform data off the audio thread.
+    pub fn read_layer_wave(&self, layer: i32, output: &mut [f32]) -> usize {
+        self.processor
+            .as_deref()
+            .map_or(0, |processor| processor.read_layer_wave(layer, output))
+    }
+
+    /// Format a device-specific label or status on the control thread.
+    pub fn device_text(&self, id: i32) -> Option<String> {
+        self.processor.as_deref()?.device_text(id)
+    }
+
     pub fn save_state(&self) -> Option<Vec<u8>> {
         self.processor.as_deref()?.save_state()
     }
@@ -382,6 +451,10 @@ impl Effect {
     pub fn reset(&mut self) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.reset();
+            if let Some(observation) = &mut self.observation {
+                observation.reset();
+                observation.update(processor);
+            }
         }
     }
 }

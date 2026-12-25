@@ -217,6 +217,12 @@ int main(int argc, char **argv) {
     printf("layout NotaSamplerInfo %zu %zu sample_id=%zu root_note=%zu loop=%zu\n",
         sizeof(NotaSamplerInfo), _Alignof(NotaSamplerInfo), offsetof(NotaSamplerInfo, sample_id),
         offsetof(NotaSamplerInfo, root_note), offsetof(NotaSamplerInfo, loop));
+    assert(nota_rack_chain_meter(engine, track, 0) == 0.0f);
+    assert(nota_rack_chain_meter(engine, track, -1) == 0.0f);
+    CALL(nota_rack_chain_meter);
+    assert(nota_rack_chain_sampler_play_position(engine, track, 0) == -1.0f);
+    assert(nota_rack_chain_sampler_play_position(engine, track, -1) == -1.0f);
+    CALL(nota_rack_chain_sampler_play_position);
     nota_engine_destroy(engine);
     assert(nota_rack_chain_count(engine, track) == 0);
     return 0;

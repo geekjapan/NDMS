@@ -4,6 +4,8 @@
 
 use serde_json::{Value, json};
 
+pub(crate) mod identity;
+
 use crate::{
     NotaEngine, NotaResult, access, change,
     state::{Engine, MASTER_TRACK_ID},
@@ -594,18 +596,38 @@ unsafe fn write_ids(out: *mut i32, cap: i32, ids: &[i32]) -> i32 {
 pub extern "C" fn nota_routing_object_id(
     handle: *const NotaEngine,
     id: i32,
-    _rack: i32,
+    rack: i32,
     chain: i32,
     kind: i32,
     slot: i32,
 ) -> u64 {
     access(handle, 0, 0, |engine| {
-        if chain != -1 || kind != 4 || slot < -1 || engine.track_index(id).is_none() {
-            return 0;
-        };
-        let Ok(instance) = u32::try_from(handle.addr()) else {
-            return 0;
-        };
-        (u64::from(instance) << 32) | u64::from(id as u32)
+        engine
+            .routing_identities
+            .query(id, rack, chain, kind, slot)
+            .unwrap_or(0)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_instrument_id(handle: *const NotaEngine, id: i32) -> i64 {
+    nota_routing_object_id(handle, id, -1, -1, 0, -1) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_track_device_id(handle: *const NotaEngine, id: i32, slot: i32) -> i64 {
+    nota_routing_object_id(handle, id, -1, -1, 1, slot) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_rackdev_chain_id(
+    handle: *const NotaEngine,
+    id: i32,
+    rack: i32,
+    chain: i32,
+) -> i64 {
+    if chain < 0 {
+        return 0;
+    }
+    nota_routing_object_id(handle, id, rack, chain, 3, -1) as i64
 }

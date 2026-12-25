@@ -23,7 +23,76 @@ static int alive(const NotaEngine *e, int32_t id) {
     return 0;
 }
 
+static void device_identity(void) {
+    NotaEngine *e = nota_engine_create();
+    assert(e);
+    int32_t track = nota_engine_add_audio_track(e);
+    int32_t rack = nota_track_add_builtin_device(e, track, 5);
+    assert(rack == 0);
+    int64_t rack_id = nota_track_device_id(e, track, rack);
+    assert(rack_id > 0 && (uint64_t)rack_id == nota_routing_object_id(e, track, -1, -1, 1, rack));
+    assert(nota_track_device_id(e, track, 1) == 0);
+
+    int64_t chain = nota_rackdev_chain_id(e, track, rack, 0);
+    assert(chain > 0 && (uint64_t)chain == nota_routing_object_id(e, track, rack, 0, 3, -1));
+    assert(nota_rackdev_chain_id(e, track, rack, 1) == 0);
+    assert(nota_rackdev_add_chain_device(e, track, rack, 0, 0) == 0);
+    assert(nota_rackdev_add_chain_device(e, track, rack, 0, 0) == 1);
+    uint64_t a = nota_routing_object_id(e, track, rack, 0, 1, 0);
+    uint64_t b = nota_routing_object_id(e, track, rack, 0, 1, 1);
+    assert(a > 0 && b > 0 && a != b);
+    assert(nota_rackdev_move_chain_device(e, track, rack, 0, 0, 1) == 1);
+    assert(nota_routing_object_id(e, track, rack, 0, 1, 0) == b);
+    assert(nota_routing_object_id(e, track, rack, 0, 1, 1) == a);
+    assert(nota_engine_undo(e) == NOTA_OK);
+    assert(nota_routing_object_id(e, track, rack, 0, 1, 0) == a);
+    assert(nota_routing_object_id(e, track, rack, 0, 1, 1) == b);
+    assert(nota_rackdev_remove_chain_device(e, track, rack, 0, 0) == 1);
+    assert(nota_routing_object_id(e, track, rack, 0, 1, 0) == b);
+    assert(nota_routing_object_id(e, track, rack, 0, 1, 1) == 0);
+    assert(nota_rackdev_add_chain_device(e, track, rack, 0, 0) == 1);
+    assert(nota_routing_object_id(e, track, rack, 0, 1, 1) != a);
+    assert(nota_rackdev_chain_id(e, track, rack, 0) == chain);
+
+    int32_t peer = nota_engine_add_audio_track(e);
+    assert(peer > 0);
+    assert(nota_track_add_builtin_device(e, track, 0) == 1);
+    assert(nota_track_add_builtin_device(e, track, 0) == 2);
+    int64_t first_eq = nota_track_device_id(e, track, 1);
+    int64_t second_eq = nota_track_device_id(e, track, 2);
+    assert(first_eq > 0 && second_eq > 0 && first_eq != second_eq);
+    const uint64_t before_noop = nota_engine_edit_count(e);
+    assert(nota_track_move_device(e, track, 1, 1) == NOTA_OK);
+    assert(nota_engine_edit_count(e) == before_noop);
+    assert(nota_track_duplicate_device(e, track, 1) == 2);
+    int64_t copied_eq = nota_track_device_id(e, track, 2);
+    assert(copied_eq > 0 && copied_eq != first_eq && copied_eq != second_eq);
+    assert(nota_track_device_id(e, track, 3) == second_eq);
+    assert(nota_track_transfer_device(e, track, 0, 2, peer, 0, 0, NULL) == 0);
+    assert(nota_track_device_id(e, peer, 0) == copied_eq);
+    assert(nota_track_device_id(e, track, 2) == second_eq);
+    assert(nota_engine_undo(e) == NOTA_OK);
+    assert(nota_track_device_id(e, peer, 0) == 0);
+    assert(nota_track_device_id(e, track, 2) == copied_eq);
+    assert(nota_track_wrap_device_in_rack(e, track, 2) == 2);
+    int64_t enclosing = nota_track_device_id(e, track, 2);
+    assert(enclosing > 0 && enclosing != copied_eq);
+    assert(nota_routing_object_id(e, track, 2, 0, 1, 0) == (uint64_t)copied_eq);
+    assert(nota_track_unwrap_rack(e, track, 2) == 1);
+    assert(nota_track_device_id(e, track, 2) == copied_eq);
+
+    int32_t synth = nota_engine_add_instrument_track(e);
+    int64_t instrument = nota_track_instrument_id(e, synth);
+    assert(instrument > 0 && (uint64_t)instrument == nota_routing_object_id(e, synth, -1, -1, 0, -1));
+    assert(nota_track_instrument_id(e, track) == 0);
+    CALL(nota_track_instrument_id);
+    CALL(nota_track_device_id);
+    CALL(nota_rackdev_chain_id);
+    nota_engine_destroy(e);
+}
+
 int main(void) {
+    device_identity();
     NotaEngine *e = nota_engine_create();
     assert(e);
     int32_t first = nota_engine_add_audio_track(e);

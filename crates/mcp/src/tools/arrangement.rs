@@ -53,7 +53,7 @@ fn controller_curves(clip: &Value) -> impl Iterator<Item = &Value> {
         .filter(|curve| curve["channel"].as_u64().unwrap_or(1) == 1)
 }
 
-fn hardware_pick(node: &Value) -> (u16, u8) {
+pub(super) fn hardware_pick(node: &Value) -> (u16, u8) {
     let legacy = match node["inputChannels"].as_u64() {
         Some(1) => (1, 1),
         Some(2) => (2, 1),

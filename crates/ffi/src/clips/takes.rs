@@ -10,6 +10,7 @@ use crate::state::Engine;
 use crate::{NotaEngine, NotaResult, access, change};
 
 use super::arrangement::{clip_end, overwrite};
+use super::levels::PeakReader;
 use super::media::source_sample;
 use super::{
     AUDIO, ClipAddress, INVALID, array_mut, field, items, kind, valid_output, valid_slice,
@@ -72,7 +73,7 @@ pub unsafe extern "C" fn nota_track_restore_take(
             let id = e.allocate_take_id()?;
             e.edit_with_sample(Path::new(path), |manifest, sample| {
                 let source = sample.path.to_str().ok_or(INVALID)?;
-                let total = i64::try_from(sample.audio.frames.len()).map_err(|_| INVALID)?;
+                let total = i64::try_from(sample.frame_count()).map_err(|_| INVALID)?;
                 if total <= 0 {
                     return Err(INVALID);
                 }
@@ -121,7 +122,7 @@ pub unsafe extern "C" fn nota_track_take_info(
         let origin = field(take, "originBeat", 0.0);
         let offset = field(take, "sourceOffsetFrames", 0.0);
         let length = take["lengthFrames"].as_i64().unwrap_or(0);
-        let rate = f64::from(sample.audio.sample_rate);
+        let rate = f64::from(sample.sample_rate());
         let start = take_beat(e, origin, offset, rate);
         unsafe {
             out.write(TakeInfo {
@@ -165,18 +166,18 @@ pub unsafe extern "C" fn nota_track_take_peaks(
         let length = take["lengthFrames"]
             .as_u64()
             .unwrap_or(0)
-            .min(sample.audio.frames.len().saturating_sub(offset) as u64)
-            as usize;
+            .min(sample.frame_count().saturating_sub(offset) as u64) as usize;
         let bins = length.min(cap as usize);
         if bins == 0 {
             return 0;
         }
         let stride = length / bins;
-        for (i, frames) in sample.audio.frames[offset..offset + stride * bins]
-            .chunks_exact(stride)
-            .enumerate()
-        {
-            let (low, high, _) = super::levels::range_levels(frames, 0);
+        let mut peaks = PeakReader::new(sample);
+        for i in 0..bins {
+            let start = offset + i * stride;
+            let Ok((low, high, _)) = peaks.levels(start..start + stride, 0) else {
+                return 0;
+            };
             unsafe {
                 out.add(i * 2).write(low);
                 out.add(i * 2 + 1).write(high);
@@ -212,8 +213,8 @@ pub extern "C" fn nota_clip_set_take_id(
             .zip(take)
             .filter(|(clip, take)| {
                 clip.channels == take.channels
-                    && clip.audio.frames.len() == take.audio.frames.len()
-                    && clip.audio.sample_rate == take.audio.sample_rate
+                    && clip.frame_count() == take.frame_count()
+                    && clip.sample_rate() == take.sample_rate()
             })
             .and_then(|(_, take)| take.path.to_str())
             .map(str::to_owned);
@@ -274,7 +275,7 @@ pub extern "C" fn nota_track_take_comp(
         let origin = field(take, "originBeat", 0.0);
         let offset = field(take, "sourceOffsetFrames", 0.0);
         let length = take["lengthFrames"].as_i64().unwrap_or(0) as f64;
-        let rate = f64::from(sample.audio.sample_rate);
+        let rate = f64::from(sample.sample_rate());
         let frame = |beat| {
             (((e.seconds_at_beat(beat) - e.seconds_at_beat(origin)) * rate).round())
                 .clamp(offset, offset + length)
@@ -426,8 +427,8 @@ fn plain_section<'a>(
         || clip["warpEnabled"].as_i64().unwrap_or(0) != 0
         || clip["reversed"].as_bool().unwrap_or(false)
         || field(clip, "pitchSemitones", 0.0) != 0.0
-        || asset.audio.sample_rate != reference.audio.sample_rate
-        || asset.audio.frames.len() != reference.audio.frames.len()
+        || asset.sample_rate() != reference.sample_rate()
+        || asset.frame_count() != reference.frame_count()
         || asset.channels != reference.channels
         || ["volumeEnvelope", "panEnvelope"]
             .iter()
@@ -444,9 +445,9 @@ fn plain_section<'a>(
     }
     let offset = offset.round() as usize;
     let length = length as usize;
-    let start = take_beat(e, origin, offset as f64, f64::from(asset.audio.sample_rate));
+    let start = take_beat(e, origin, offset as f64, f64::from(asset.sample_rate()));
     if length == 0
-        || offset.checked_add(length)? > asset.audio.frames.len()
+        || offset.checked_add(length)? > asset.frame_count()
         || (field(clip, "startBeat", 0.0) - start).abs() >= 1e-6
     {
         return None;
@@ -503,8 +504,8 @@ pub extern "C" fn nota_track_takes_flatten(engine: *mut NotaEngine, track: i32) 
                 .map(|s| s.offset + s.length)
                 .max()
                 .ok_or(INVALID)?;
-            let mut frames = vec![[0.0_f32; 2]; reference.audio.frames.len()];
-            let rate = f64::from(reference.audio.sample_rate);
+            let mut frames = vec![[0.0_f32; 2]; reference.frame_count()];
+            let rate = f64::from(reference.sample_rate());
             let device_factor = f64::from(e.sample_rate()) / rate;
             for section in &sections {
                 remove.insert(section.index);
@@ -521,31 +522,35 @@ pub extern "C" fn nota_track_takes_flatten(engine: *mut NotaEngine, track: i32) 
                     && !sections.iter().any(|other| other.offset == end);
                 let fade = (0.003 * rate).min(section.length as f64 / 2.0);
                 let gain = field(section.clip, "gain", 1.0) as f32;
-                for (i, (destination, source)) in frames[offset..end]
-                    .iter_mut()
-                    .zip(&section.asset.audio.frames[offset..end])
-                    .enumerate()
-                {
-                    let local = i as f64;
-                    let edge = if fade * device_factor <= 1.0 {
-                        1.0
-                    } else {
-                        let head = if fade_head { local / fade } else { 1.0 };
-                        let tail = if fade_tail {
-                            (section.length as f64 - local) / fade
-                        } else {
+                const BLOCK: usize = 8192;
+                for (block, destination) in frames[offset..end].chunks_mut(BLOCK).enumerate() {
+                    let elapsed = block * BLOCK;
+                    let start = offset + elapsed;
+                    let source = section.asset.pcm(start..start + destination.len())?;
+                    for (i, (destination, source)) in
+                        destination.iter_mut().zip(source.iter()).enumerate()
+                    {
+                        let local = (elapsed + i) as f64;
+                        let edge = if fade * device_factor <= 1.0 {
                             1.0
+                        } else {
+                            let head = if fade_head { local / fade } else { 1.0 };
+                            let tail = if fade_tail {
+                                (section.length as f64 - local) / fade
+                            } else {
+                                1.0
+                            };
+                            head.min(tail).clamp(0.0, 1.0)
                         };
-                        head.min(tail).clamp(0.0, 1.0)
-                    };
-                    for channel in 0..2 {
-                        destination[channel] += source[channel] * gain * edge as f32;
+                        for channel in 0..2 {
+                            destination[channel] += source[channel] * gain * edge as f32;
+                        }
                     }
                 }
             }
             packed.push((
                 ndms_media::Audio {
-                    sample_rate: reference.audio.sample_rate,
+                    sample_rate: reference.sample_rate(),
                     frames,
                 },
                 reference.channels,

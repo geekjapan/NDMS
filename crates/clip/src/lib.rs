@@ -6,6 +6,7 @@
 
 mod envelope;
 mod looping;
+mod pages;
 mod retained;
 mod stretch;
 mod tempo;
@@ -22,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use warp::WarpPlayback;
 
+pub use pages::{ClipPages, PAGE_FRAMES, PageObserver, PageRequest, PageStats, PageWindow};
 pub use tempo::ClipTempo;
 
 #[derive(Debug, thiserror::Error)]
@@ -34,12 +36,41 @@ pub enum ClipError {
 
 #[derive(Debug)]
 pub struct Clip {
-    audio: Arc<Audio>,
+    audio: ClipAudio,
     range: Range<u64>,
     gain: f32,
     playback: Playback,
     shape: Option<Shape>,
     active: bool,
+}
+
+#[derive(Debug)]
+enum ClipAudio {
+    Memory(Arc<Audio>),
+    Pages(Arc<ClipPages>),
+}
+
+impl ClipAudio {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Memory(audio) => audio.sample_rate,
+            Self::Pages(audio) => audio.sample_rate(),
+        }
+    }
+
+    fn frames(&self) -> usize {
+        match self {
+            Self::Memory(audio) => audio.frames.len(),
+            Self::Pages(audio) => audio.frames(),
+        }
+    }
+
+    fn memory(&self) -> &Audio {
+        match self {
+            Self::Memory(audio) => audio,
+            Self::Pages(_) => unreachable!("transformed clips need decoded PCM"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -108,7 +139,51 @@ impl Clip {
         tempo: &ClipTempo,
         active: bool,
     ) -> Result<Self, ClipError> {
-        if !clip.is_object() || sample_rate == 0 || audio.sample_rate == 0 {
+        Self::prepare_inner(
+            clip,
+            ClipAudio::Memory(audio),
+            channels,
+            sample_rate,
+            tempo,
+            active,
+        )
+    }
+
+    /// Prepare the same varispeed signal against a bounded on-disk PCM cache.
+    /// Source transforms which require a decoded buffer remain memory-only.
+    pub fn prepare_streamed(
+        clip: &Value,
+        audio: Arc<ClipPages>,
+        channels: u16,
+        sample_rate: u32,
+        tempo: &ClipTempo,
+        active: bool,
+    ) -> Result<Self, ClipError> {
+        if setting(clip, "warpEnabled", 0_i32)? != 0 {
+            return Err(ClipError::Unsupported("streaming with clip warp"));
+        }
+        if !clip["loop"].is_null() {
+            return Err(ClipError::Unsupported("streaming with a clip loop"));
+        }
+        Self::prepare_inner(
+            clip,
+            ClipAudio::Pages(audio),
+            channels,
+            sample_rate,
+            tempo,
+            active,
+        )
+    }
+
+    fn prepare_inner(
+        clip: &Value,
+        audio: ClipAudio,
+        channels: u16,
+        sample_rate: u32,
+        tempo: &ClipTempo,
+        active: bool,
+    ) -> Result<Self, ClipError> {
+        if !clip.is_object() || sample_rate == 0 || audio.sample_rate() == 0 {
             return Err(invalid("expected a clip object and positive sample rates"));
         }
         if !matches!(channels, 1 | 2) {
@@ -118,7 +193,7 @@ impl Clip {
         if source_offset < 0.0 {
             return Err(invalid("has an invalid source offset"));
         }
-        let available = audio.frames.len().saturating_sub(source_offset as usize);
+        let available = audio.frames().saturating_sub(source_offset as usize);
         let length_frames = setting::<i64>(clip, "lengthFrames", 0)?;
         let source_length = if length_frames > 0 {
             available.min(usize::try_from(length_frames).unwrap_or(usize::MAX))
@@ -175,7 +250,7 @@ impl Clip {
                 }),
                 sample_rate,
                 source_offset..source_offset + source_length as f64,
-                (&audio, channels),
+                (audio.memory(), channels),
                 reversed,
             )?;
             if looped {
@@ -198,9 +273,14 @@ impl Clip {
             } else {
                 0.0
             };
-            let ratio = f64::from(audio.sample_rate) / rate * (f64::from(pitch) / 12.0).exp2();
+            let ratio = f64::from(audio.sample_rate()) / rate * (f64::from(pitch) / 12.0).exp2();
             if !ratio.is_finite() || ratio <= 0.0 {
                 return Err(invalid("pitch exceeds the supported playback rate"));
+            }
+            if matches!(audio, ClipAudio::Pages(_)) && ratio > 128.0 {
+                return Err(ClipError::Unsupported(
+                    "streaming beyond 128 source frames per output frame",
+                ));
             }
             let length = source_length as f64 / ratio;
             let end = start + length;
@@ -298,6 +378,49 @@ impl Clip {
         }
     }
 
+    /// Source pages needed for a timeline range, including the interpolation successor.
+    pub fn stream_window(&self, block: Range<u64>) -> Option<(&ClipPages, PageWindow)> {
+        let ClipAudio::Pages(pages) = &self.audio else {
+            return None;
+        };
+        let Playback::Varispeed {
+            start,
+            source_offset,
+            ratio,
+            reverse_from,
+            ..
+        } = self.playback
+        else {
+            return None;
+        };
+        let begin = self.range.start.max(block.start);
+        let end = self.range.end.min(block.end);
+        if !self.active || end <= begin || pages.frames() == 0 {
+            return None;
+        }
+        let reverse = reverse_from.is_some();
+        let coordinate =
+            |frame| source_coordinate(frame, start, ratio, source_offset, reverse_from);
+        let left = coordinate(begin);
+        let right = coordinate(end - 1);
+        let first =
+            (left.min(right) as usize / PAGE_FRAMES).min((pages.frames() - 1) / PAGE_FRAMES);
+        let last = ((left.max(right) as usize).saturating_add(1) / PAGE_FRAMES)
+            .min((pages.frames() - 1) / PAGE_FRAMES);
+        Some((
+            pages,
+            PageWindow {
+                first,
+                last,
+                reverse,
+            },
+        ))
+    }
+
+    pub fn start_frame(&self) -> u64 {
+        self.range.start
+    }
+
     /// Add this clip to an existing block. The output slice starts at
     /// `block.start` and mixing stops at its length or `block.end`, whichever comes first.
     pub fn mix(&self, output: &mut [[f32; 2]], block: Range<u64>) {
@@ -313,34 +436,20 @@ impl Clip {
         let begin = (start - block.start) as usize;
         let output = &mut output[begin..begin + (end - start) as usize];
         match &self.playback {
-            &Playback::Varispeed {
-                start: clip_start,
-                length,
-                edge,
-                source_offset,
-                ratio,
-                reverse_from,
-                joined_edges,
-                ..
-            } => {
-                for (i, output) in output.iter_mut().enumerate() {
-                    let frame = start + i as u64;
-                    let elapsed = frame as f64 - clip_start;
-                    let source = match reverse_from {
-                        Some(head) => (head - elapsed * ratio).max(source_offset),
-                        None => source_offset + elapsed * ratio,
-                    };
-                    let fade = edge_gain(elapsed, length, edge, joined_edges);
-                    let sample = interpolate(&self.audio, source);
-                    let scaled = sample.map(|v| v * self.gain * fade);
-                    let shaped = self.apply_shape(scaled, frame);
-                    output[0] += shaped[0];
-                    output[1] += shaped[1];
+            Playback::Varispeed { .. } => match &self.audio {
+                ClipAudio::Memory(audio) => {
+                    self.mix_varispeed(output, start, |source| interpolate(audio, source))
                 }
-            }
+                ClipAudio::Pages(pages) => {
+                    if let Some((_, window)) = self.stream_window(start..end) {
+                        pages.request(window, false);
+                    }
+                    self.mix_varispeed(output, start, |source| pages.interpolate(source));
+                }
+            },
             Playback::Loop(looped) => {
                 looped.mix(
-                    &self.audio,
+                    self.audio.memory(),
                     output,
                     start,
                     self.gain,
@@ -350,12 +459,44 @@ impl Clip {
             Playback::Warp(warp) => {
                 for (i, output) in output.iter_mut().enumerate() {
                     let frame = start + i as u64;
-                    let sample = warp.sample(&self.audio, frame);
+                    let sample = warp.sample(self.audio.memory(), frame);
                     let shaped = self.apply_shape(sample, frame);
                     output[0] += shaped[0] * self.gain;
                     output[1] += shaped[1] * self.gain;
                 }
             }
+        }
+    }
+
+    fn mix_varispeed(
+        &self,
+        output: &mut [[f32; 2]],
+        first: u64,
+        interpolate: impl Fn(f64) -> [f32; 2],
+    ) {
+        let Playback::Varispeed {
+            start,
+            length,
+            edge,
+            source_offset,
+            ratio,
+            reverse_from,
+            joined_edges,
+            ..
+        } = self.playback
+        else {
+            unreachable!("prepared varispeed clip")
+        };
+        for (i, output) in output.iter_mut().enumerate() {
+            let frame = first + i as u64;
+            let elapsed = frame as f64 - start;
+            let source = source_coordinate(frame, start, ratio, source_offset, reverse_from);
+            let fade = edge_gain(elapsed, length, edge, joined_edges);
+            let sample = interpolate(source);
+            let scaled = sample.map(|v| v * self.gain * fade);
+            let shaped = self.apply_shape(scaled, frame);
+            output[0] += shaped[0];
+            output[1] += shaped[1];
         }
     }
 
@@ -369,6 +510,20 @@ impl Clip {
             shape.envelopes.apply(&mut sample, beat, shape.length_beats);
         }
         sample
+    }
+}
+
+fn source_coordinate(
+    frame: u64,
+    start: f64,
+    ratio: f64,
+    source_offset: f64,
+    reverse_from: Option<f64>,
+) -> f64 {
+    let elapsed = frame as f64 - start;
+    match reverse_from {
+        Some(head) => (head - elapsed * ratio).max(source_offset),
+        None => source_offset + elapsed * ratio,
     }
 }
 

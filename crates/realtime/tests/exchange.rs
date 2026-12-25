@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use ndms_engine::{Renderer, SceneError, SessionTransition};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{
-    GraphStamp, PublishError, SessionEventKind, SessionOutcome, SessionSubmitError, connect,
+    GraphStamp, PublishError, SessionEventKind, SessionMeter, SessionOutcome, SessionSubmitError,
+    connect,
 };
 use serde_json::json;
 
@@ -52,6 +53,206 @@ fn session_renderer() -> Renderer {
         }))
         .unwrap();
     Renderer::prepare(&document, RATE).unwrap()
+}
+
+#[test]
+fn velocity_is_forwarded_and_active_slot_position_rounds_ties_to_even() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    let track = &mut manifest["tracks"][0];
+    track["sessionSlots"] = json!([{
+        "scene":0, "lengthBeats":0.03125, "loop":true, "velocityAmount":1.0,
+        "audio":track["audioClips"][0].clone()
+    }]);
+    let document = source.with_manifest(manifest).unwrap();
+    let mut expected = Renderer::prepare(&document, RATE).unwrap();
+    expected
+        .queue_slot_with_velocity(0, 0, 0.25, false)
+        .unwrap();
+    let mut softer = [[0.0; 2]; 300];
+    expected.process(&mut softer);
+    let mut unity = Renderer::prepare(&document, RATE).unwrap();
+    unity.queue_slot_with_velocity(0, 0, 1.0, false).unwrap();
+    let mut louder = [[0.0; 2]; 300];
+    unity.process(&mut louder);
+    assert_ne!(softer, louder);
+
+    let (mut control, mut audio) = connect(Renderer::prepare(&document, RATE).unwrap(), FIRST);
+    control.play();
+    let invalid = control
+        .queue_slot_with_velocity(FIRST, 0, 0, f32::NAN)
+        .unwrap();
+    let launch = control.queue_slot_with_velocity(FIRST, 0, 0, 0.25).unwrap();
+    let mut pcm = [[0.0; 2]; 300];
+    assert_eq!(memory_operations(|| audio.process(&mut pcm[..12])), (0, 0));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, invalid);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::Rejected(SceneError::InvalidVelocity)
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, launch);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 0,
+            frame: 0
+        }
+    );
+
+    for (frame, position_millibeats) in [(12, 0), (36, 2)] {
+        if frame == 36 {
+            assert_eq!(
+                memory_operations(|| audio.process(&mut pcm[12..36])),
+                (0, 0)
+            );
+        }
+        let read = control.read_slot(FIRST, 0).unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, read);
+        assert_eq!(
+            receipt.outcome,
+            SessionOutcome::SlotState {
+                track: 0,
+                pending: None,
+                active: Some(0),
+                position_millibeats: Some(position_millibeats),
+                frame,
+            }
+        );
+    }
+    assert_eq!(memory_operations(|| audio.process(&mut pcm[36..])), (0, 0));
+    assert_eq!(pcm, softer);
+}
+
+#[test]
+fn scene_meter_and_stop_receipts_follow_the_callback_boundary() {
+    let slot = |scene| json!({"scene":scene,"lengthBeats":1,"notes":[{"pitch":60,"length":0.5}]});
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "sceneCount":2,
+            "transport":{"bpm":120},
+            "session":{"launchQuant":0.01,"scenes":[{"index":0,"sigNum":7,"sigDen":8}]},
+            "tracks":[
+                {"type":1,"instrument":{"kind":0},"sessionSlots":[slot(0)]},
+                {"type":1,"instrument":{"kind":0},"sessionSlots":[slot(1)]}
+            ]
+        }))
+        .unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    assert_eq!(control.snapshot().session_meter, None);
+    control.play();
+    audio.process(&mut [[0.0; 2]; 1]);
+    control.queue_scene(FIRST, 0).unwrap();
+    audio.process(&mut [[0.0; 2]; 239]);
+    assert_eq!(control.snapshot().session_meter, None);
+    let queued = control.poll_session_receipt().unwrap();
+    assert_eq!(
+        queued.outcome,
+        SessionOutcome::Queued {
+            scene: 0,
+            frame: 240
+        }
+    );
+    audio.process(&mut [[0.0; 2]; 1]);
+    let meter = Some(SessionMeter {
+        numerator: 7,
+        denominator: 8,
+    });
+    assert_eq!(control.snapshot().session_meter, meter);
+    let event = control.poll_session_event().unwrap();
+    assert_eq!(
+        event.kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 240,
+            started: true,
+        })
+    );
+
+    control.queue_slot(FIRST, 1, 1).unwrap();
+    audio.process(&mut [[0.0; 2]; 240]);
+    assert_eq!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotQueued {
+            track: 1,
+            scene: 1,
+            frame: 480
+        }
+    );
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 1,
+            scene: 1,
+            frame: 480,
+            started: true
+        })
+    );
+
+    let stop = control.stop_scene(FIRST, 0).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 240])),
+        (0, 0)
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, stop);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SceneStopped {
+            scene: 0,
+            frame: Some(720)
+        }
+    );
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 0,
+            scene: 0,
+            frame: 720,
+            started: false
+        })
+    );
+    assert_eq!(control.snapshot().session_meter, meter);
+
+    let absent = control.stop_scene(FIRST, 0).unwrap();
+    let stop_all = control.stop_all_session(FIRST).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 240])),
+        (0, 0)
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, absent);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SceneStopped {
+            scene: 0,
+            frame: None
+        }
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, stop_all);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SessionStopped { frame: Some(960) }
+    );
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::Transition(SessionTransition {
+            track: 1,
+            scene: 1,
+            frame: 960,
+            started: false
+        })
+    );
+    assert_eq!(control.snapshot().session_meter, meter);
+    drop(audio);
+    assert_eq!(control.snapshot().session_meter, None);
 }
 
 #[test]
@@ -106,6 +307,7 @@ fn session_receipts_and_transitions_report_actual_callback_state() {
             track: 0,
             pending: Some(1),
             active: None,
+            position_millibeats: None,
             frame: 65,
         }
     );

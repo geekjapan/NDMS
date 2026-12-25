@@ -3,7 +3,9 @@
 // Adapted from MosaicProgram.cpp and MosaicProgram.h at ea4778c2d0b1048340542d955fdaec28642636e7.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
@@ -64,9 +66,52 @@ impl Zone {
 
 #[derive(Default)]
 pub(super) struct Program {
-    pub samples: Vec<Arc<Audio>>,
+    pub readback: MosaicReadback,
     pub groups: Vec<Group>,
     pub zones: Vec<Zone>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MosaicSourceKey {
+    pub canonical_path: PathBuf,
+    pub font_sample: i32,
+    pub pre_frames: u64,
+    pub post_frames: u64,
+    pub disk_bytes: u64,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MosaicZoneAsset {
+    pub key: MosaicSourceKey,
+    pub audio: Arc<Audio>,
+    pub channels: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MosaicReadback {
+    files: Arc<[MosaicZoneAsset]>,
+    zones: Arc<[usize]>,
+    pub disk_bytes: u64,
+    pub pcm_bytes: u64,
+}
+
+impl MosaicReadback {
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn zone_count(&self) -> usize {
+        self.zones.len()
+    }
+
+    pub fn zone(&self, index: usize) -> Option<&MosaicZoneAsset> {
+        self.files.get(*self.zones.get(index)?)
+    }
+
+    pub(super) fn sample(&self, file: usize) -> &Arc<Audio> {
+        &self.files[file].audio
+    }
 }
 
 impl Program {
@@ -201,36 +246,71 @@ impl Program {
                 return Err(InstrumentError::Invalid("Mosaic zone gain or tuning"));
             }
         }
-        let mut sources = BTreeMap::new();
+        let mut sources = BTreeMap::<MosaicSourceKey, (Arc<Audio>, u16)>::new();
         let mut fonts = BTreeMap::new();
+        let mut files = Vec::with_capacity(references.len());
+        let mut shares = BTreeMap::new();
         for (reference, index, pre, post) in references {
             let path =
                 doc.resolve_sample(reference.strip_prefix("samples:").unwrap_or(&reference))?;
-            let key = (path.clone(), index, pre, post);
-            let sample = match sources.get(&key) {
-                Some(sample) => Arc::clone(sample),
-                None => {
-                    let sample = if index < 0 {
-                        Audio::read(&path)?
+            let metadata = std::fs::metadata(&path)?;
+            let key = MosaicSourceKey {
+                canonical_path: path.clone(),
+                font_sample: index,
+                pre_frames: pre,
+                post_frames: post,
+                disk_bytes: metadata.len(),
+                modified: metadata.modified().ok(),
+            };
+            if index >= 0 {
+                *shares.entry(path.clone()).or_insert(0_u64) += 1;
+            }
+            let (audio, channels) = match sources.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(existing) => existing.get().clone(),
+                std::collections::btree_map::Entry::Vacant(empty) => {
+                    let (sample, channels) = if index < 0 {
+                        Audio::read_with_channels(&path)?
                     } else {
                         if !fonts.contains_key(&path) {
                             fonts.insert(path.clone(), SoundFont::open(&path)?);
                         }
-                        fonts
-                            .get_mut(&path)
-                            .unwrap()
-                            .sample(index as u64, pre, post)?
+                        (
+                            fonts
+                                .get_mut(&path)
+                                .unwrap()
+                                .sample(index as u64, pre, post)?,
+                            1,
+                        )
                     };
                     if sample.frames.is_empty() {
                         return Err(InstrumentError::Invalid("Mosaic sample is empty"));
                     }
-                    let sample = Arc::new(sample);
-                    sources.insert(key, Arc::clone(&sample));
-                    sample
+                    empty.insert((Arc::new(sample), channels)).clone()
                 }
             };
-            program.samples.push(sample);
+            files.push(MosaicZoneAsset {
+                key,
+                audio,
+                channels,
+            });
         }
+        let disk_bytes = files.iter().fold(0_u64, |total, file| {
+            let file_bytes = if file.key.font_sample < 0 {
+                file.key.disk_bytes
+            } else {
+                file.key.disk_bytes / shares[&file.key.canonical_path]
+            };
+            total.saturating_add(file_bytes)
+        });
+        let pcm_bytes = files.iter().fold(0_u64, |total, file| {
+            total.saturating_add(file.audio.frames.len() as u64 * u64::from(file.channels) * 4)
+        });
+        program.readback = MosaicReadback {
+            files: files.into(),
+            zones: program.zones.iter().map(|zone| zone.file).collect(),
+            disk_bytes,
+            pcm_bytes,
+        };
         Ok(program)
     }
 }

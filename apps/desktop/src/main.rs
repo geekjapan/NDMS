@@ -597,7 +597,14 @@ impl Desktop {
                 match offer.restore(&destination) {
                     Ok(document) => {
                         self.replace(document, ctx);
-                        self.status(format!("Recovered as {}", files::title(&destination)));
+                        let workspace = self.workspace.as_mut().expect("replaced workspace");
+                        workspace.session.mark_recovered();
+                        self.autosave_at = Some(Instant::now() + RECOVERY_INTERVAL);
+                        ctx.request_repaint_after(RECOVERY_INTERVAL);
+                        self.status(format!(
+                            "Recovered {}. Save to keep your edits.",
+                            files::title(&destination)
+                        ));
                         self.dismiss_offer();
                     }
                     Err(error) => {
@@ -1852,6 +1859,23 @@ mod tests {
             &ctx,
         );
         assert!(reopened.recovery_offer.is_none());
+        assert!(reopened.dirty());
+        assert!(reopened.autosave_at.is_some());
+        assert!(!reopened.workspace.as_ref().unwrap().session.can_undo());
+        let track = reopened
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .track_id(0)
+            .unwrap();
+        reopened.dispatch(
+            Action::Commands(vec![Command::SetVolume { track, value: 0.75 }]),
+            &ctx,
+        );
+        reopened.dispatch(Action::Undo, &ctx);
+        assert!(reopened.dirty());
+        assert!(reopened.save_to(&ctx, &fixture.path().join("Accepted.nota"), false));
         assert!(!reopened.dirty());
         assert_eq!(
             reopened.workspace.as_ref().unwrap().song.tracks[0].volume,

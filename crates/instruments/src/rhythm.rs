@@ -753,6 +753,10 @@ impl Rhythm {
 }
 
 impl VoiceEngine for Rhythm {
+    fn active_voices(&self) -> Option<usize> {
+        Some(self.pads.iter().filter(|pad| pad.voice.active).count())
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         match event.kind {
             MidiEventKind::NoteOn {

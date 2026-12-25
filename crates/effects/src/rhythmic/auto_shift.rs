@@ -659,6 +659,17 @@ impl Processor for AutoShift {
         }
     }
 
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::GainOnly)
+    }
+
+    fn observed_gain(&self) -> f32 {
+        self.detector
+            .pitch
+            .as_ref()
+            .map_or(0.0, |pitch| (pitch.smoothed / 127.0) as f32)
+    }
+
     fn reset(&mut self) {
         self.ring.fill([0.0; 2]);
         self.accumulation.fill([0.0; 2]);

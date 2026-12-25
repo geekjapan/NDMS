@@ -3,7 +3,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use ndms_session::{Command, ProjectSession, SessionNote, Stamp, TrackId};
+use ndms_session::{
+    Command, ProjectSession, SessionNote, SessionScenePatch, SessionSlotPatch,
+    SessionTimeSignature, Stamp, TrackId,
+};
 use ndms_transport::MeterMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,7 +68,11 @@ impl SessionRuntimeView {
     }
 }
 
-fn scene_count(manifest: &Value) -> Result<usize, String> {
+pub(crate) fn scene_exists(manifest: &Value, scene: usize) -> bool {
+    scene_count(manifest).is_ok_and(|count| scene < count)
+}
+
+pub(super) fn scene_count(manifest: &Value) -> Result<usize, String> {
     let count = manifest["sceneCount"].as_u64().unwrap_or(8);
     usize::try_from(count)
         .ok()
@@ -243,6 +250,56 @@ struct Note {
     articulation: u32,
 }
 
+fn signature(wire: &str) -> Result<SessionTimeSignature, String> {
+    if wire.trim().is_empty() {
+        return Ok(SessionTimeSignature::Inherit);
+    }
+    let (numerator, denominator) = wire
+        .split_once('/')
+        .ok_or("Expected a signature like 3/4")?;
+    Ok(SessionTimeSignature::Custom {
+        numerator: numerator
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid signature numerator")?,
+        denominator: denominator
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid signature denominator")?,
+    })
+}
+
+fn named_option(value: &Value, names: &[&str]) -> Result<Option<u8>, String> {
+    value
+        .as_str()
+        .map(|name| {
+            names
+                .iter()
+                .position(|choice| choice.eq_ignore_ascii_case(name.trim()))
+                .map(|index| index as u8)
+                .ok_or_else(|| format!("Expected one of: {}", names.join(", ")))
+        })
+        .transpose()
+}
+
+fn color(args: &Value) -> Result<Option<i32>, String> {
+    if args["color"].is_null() {
+        return Ok(None);
+    }
+    args["color"]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .map(Some)
+        .ok_or_else(|| "Invalid palette color".into())
+}
+
+fn chance(value: &Value) -> Option<u8> {
+    value
+        .as_i64()
+        .map(|chance| chance.clamp(0, 100) as u8)
+        .or_else(|| value.as_u64().map(|_| 100))
+}
+
 pub(super) fn edit(
     name: &str,
     args: &Value,
@@ -250,6 +307,59 @@ pub(super) fn edit(
     stamp: Stamp,
 ) -> Result<Value, String> {
     let (command, result) = match name {
+        "set_launch_quant" => (
+            Command::SetSessionLaunchQuant {
+                beats: number(&args["beats"], 0.).max(0.),
+            },
+            Value::Null,
+        ),
+        "set_session_follow" => (
+            Command::SetSessionFollowEnabled {
+                enabled: args["on"] == true,
+            },
+            Value::Null,
+        ),
+        "set_session_record_length" => (
+            Command::SetSessionRecordLength {
+                beats: number(&args["beats"], 0.).max(0.),
+            },
+            Value::Null,
+        ),
+        "insert_scene" => {
+            let scene = index(args, "at")?;
+            (Command::InsertSessionScene { scene }, json!(scene))
+        }
+        "duplicate_scene" => {
+            let scene = index(args, "scene")?;
+            let below = scene.checked_add(1).ok_or("Invalid scene index")?;
+            (Command::DuplicateSessionScene { scene }, json!(below))
+        }
+        "move_scene" => (
+            Command::MoveSessionScene {
+                from: index(args, "from")?,
+                to: index(args, "to")?,
+            },
+            json!(true),
+        ),
+        "delete_scene" => (
+            Command::DeleteSessionScene {
+                scene: index(args, "scene")?,
+            },
+            json!(true),
+        ),
+        "set_scene" => (
+            Command::SetSessionScene {
+                scene: index(args, "scene")?,
+                settings: SessionScenePatch {
+                    name: args["name"].as_str().map(str::to_owned),
+                    color: color(args)?,
+                    tempo: args["tempo"].as_f64().map(|tempo| tempo.max(0.)),
+                    signature: args["signature"].as_str().map(signature).transpose()?,
+                    follow_next_after_beats: args["followNextAfterBeats"].as_f64(),
+                },
+            },
+            Value::Null,
+        ),
         "copy_session_slot" => (
             Command::CopySessionSlot {
                 source_track: serde_json::from_value(args["srcTrackId"].clone())
@@ -266,6 +376,49 @@ pub(super) fn edit(
             let (track, node) = track_at(session, args)?;
             let scene = index(args, "scene")?;
             match name {
+                "set_session_slot_stop_button" => (
+                    Command::SetSessionSlotStopButton {
+                        track,
+                        scene,
+                        enabled: args["on"] == true,
+                    },
+                    Value::Null,
+                ),
+                "set_session_clip" => (
+                    Command::SetSessionSlot {
+                        track,
+                        scene,
+                        settings: SessionSlotPatch {
+                            name: args["name"].as_str().map(str::to_owned),
+                            color: color(args)?,
+                            launch_mode: named_option(&args["launchMode"], &MODES)?,
+                            quant_beats: args["quantBeats"]
+                                .as_f64()
+                                .map(|quant| if quant < 0. { -1. } else { quant }),
+                            legato: args["legato"].as_bool(),
+                            loop_enabled: args["loop"].as_bool(),
+                            velocity_amount: args["velocityAmount"]
+                                .as_f64()
+                                .map(|value| value.clamp(0., 1.)),
+                            follow_a: named_option(&args["followA"], &FOLLOW)?,
+                            follow_b: named_option(&args["followB"], &FOLLOW)?,
+                            chance_a: chance(&args["chanceA"]),
+                            chance_b: chance(&args["chanceB"]),
+                            follow_beats: args["followBeats"].as_f64().map(|beats| beats.max(0.)),
+                            jump_scene: (!args["jumpScene"].is_null())
+                                .then(|| {
+                                    if args["jumpScene"].as_i64().is_some_and(|scene| scene < 0) {
+                                        Ok(0)
+                                    } else {
+                                        index(args, "jumpScene")
+                                    }
+                                })
+                                .transpose()?,
+                            follow_bypass: args["followBypass"].as_bool(),
+                        },
+                    },
+                    Value::Null,
+                ),
                 "add_session_midi_clip" => (
                     Command::CreateSessionMidiClip {
                         track,

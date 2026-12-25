@@ -4,8 +4,9 @@
 
 use std::f64::consts::TAU;
 
+use ndms_midi::SessionMeter;
 use ndms_mixer::AuxInput;
-use ndms_transport::{ClickAccent, MeterMap, TempoMap};
+use ndms_transport::{ClickAccent, MeterMap, MeterMarker, TempoMap};
 
 use crate::{Frame, MIX_FRAMES, instrument::ClockPoint};
 
@@ -19,6 +20,7 @@ pub enum ClickDestination {
 
 pub(crate) struct Metronome {
     meter: MeterMap,
+    meter_lane: bool,
     destination: ClickDestination,
     gain: f32,
     rate: u32,
@@ -31,9 +33,10 @@ pub(crate) struct Metronome {
 }
 
 impl Metronome {
-    pub(crate) fn new(meter: MeterMap, rate: u32) -> Self {
+    pub(crate) fn new(meter: MeterMap, rate: u32, meter_lane: bool) -> Self {
         Self {
             meter,
+            meter_lane,
             destination: ClickDestination::Main,
             gain: 1.0,
             rate,
@@ -51,20 +54,28 @@ impl Metronome {
         self.gain = gain.clamp(0.0, 2.0);
     }
 
-    pub(crate) fn seek(&mut self, beat: f64) {
+    pub(crate) fn seek(&mut self, beat: f64, session_meter: Option<SessionMeter>) {
         self.remaining = 0;
-        self.reset_pulse(beat);
+        self.reset_pulse(beat, session_meter);
     }
 
-    pub(crate) fn reset_pulse(&mut self, beat: f64) {
-        let (bar, local, _) = self.pulse(beat);
+    pub(crate) fn reset_pulse(&mut self, beat: f64, session_meter: Option<SessionMeter>) {
+        let (bar, local, _) = self.pulse(beat, session_meter);
         self.last = (local - local.floor() >= 1e-8).then_some((bar, local as u64));
     }
 
-    fn pulse(&self, beat: f64) -> (u32, f64, ClickAccent) {
-        let region = self.meter.at_beat(beat);
-        let marker = region.marker;
-        let local = (beat - region.start_beat).max(0.0) * f64::from(marker.pulses_per_bar())
+    fn pulse(&self, beat: f64, session_meter: Option<SessionMeter>) -> (u32, f64, ClickAccent) {
+        let (marker, start_beat) = match session_meter {
+            Some(meter) if !self.meter_lane => (
+                MeterMarker::new(0, meter.numerator.into(), meter.denominator.into()),
+                0.0,
+            ),
+            _ => {
+                let region = self.meter.at_beat(beat);
+                (region.marker, region.start_beat)
+            }
+        };
+        let local = (beat - start_beat).max(0.0) * f64::from(marker.pulses_per_bar())
             / marker.beats_per_bar();
         (
             marker.bar,
@@ -79,23 +90,25 @@ impl Metronome {
         len: usize,
         tempo: &TempoMap,
         clocks: &[ClockPoint],
+        session_meter: Option<SessionMeter>,
     ) -> AuxInput<'_> {
         let mut clock = 0;
         for offset in 0..len {
-            let beat = if clocks.is_empty() || tempo.has_tempo_lane() {
-                tempo.frame_to_beat(frame.saturating_add(offset as u64), self.rate)
-            } else {
-                while clocks
-                    .get(clock + 1)
-                    .is_some_and(|next| next.offset <= offset)
-                {
-                    clock += 1;
-                }
-                let point = &clocks[clock];
+            while clocks
+                .get(clock + 1)
+                .is_some_and(|next| next.offset <= offset)
+            {
+                clock += 1;
+            }
+            let point = clocks.get(clock);
+            let beat = if let Some(point) = point.filter(|_| !tempo.has_tempo_lane()) {
                 point.beat
                     + (offset - point.offset) as f64 * point.bpm / (60.0 * f64::from(self.rate))
+            } else {
+                tempo.frame_to_beat(frame.saturating_add(offset as u64), self.rate)
             };
-            let (bar, local, accent) = self.pulse(beat);
+            let meter = point.map_or(session_meter, |point| point.meter);
+            let (bar, local, accent) = self.pulse(beat, meter);
             let key = (bar, (local + 1e-10) as u64);
             if self.last != Some(key) {
                 self.last = Some(key);

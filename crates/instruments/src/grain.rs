@@ -143,6 +143,8 @@ const PARAMETERS: [Parameter; 23] = [
 ];
 
 const SEED: u32 = 0x1234567;
+const CLOUD_GRAINS: usize = 12;
+pub const GRAIN_SCOPE_VALUES: usize = 2 + crate::SAMPLE_PLAYHEADS * CLOUD_GRAINS * 3;
 
 #[derive(Clone, Copy, Default)]
 struct CloudGrain {
@@ -151,6 +153,7 @@ struct CloudGrain {
     age: f64,
     rate: f64,
     pan: [f32; 2],
+    pan_position: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -166,7 +169,7 @@ struct Voice {
     dry_rate: f64,
     clock: f64,
     filter: [FilterState; 2],
-    grains: [CloudGrain; 12],
+    grains: [CloudGrain; CLOUD_GRAINS],
 }
 
 pub(crate) struct Grain {
@@ -354,6 +357,61 @@ impl Grain {
 }
 
 impl VoiceEngine for Grain {
+    fn has_grain_scope(&self) -> bool {
+        true
+    }
+
+    fn grain_scope(&self, output: &mut [f32]) -> usize {
+        if output.len() < 2 {
+            return 0;
+        }
+        let length = self.audio.frames.len() as f64;
+        let mut count = 0;
+        let mut records = output[2..].chunks_exact_mut(3);
+        let mut voices = 0;
+        for voice in self
+            .voices
+            .iter()
+            .filter(|voice| voice.env.stage != Stage::Off)
+        {
+            voices += 1;
+            for grain in voice.grains.iter().filter(|grain| grain.active) {
+                let Some(record) = records.next() else {
+                    break;
+                };
+                record[0] = ((grain.position + grain.age * grain.rate) / length) as f32;
+                record[1] = grain.pan_position;
+                record[2] =
+                    grain_window(self.grain_shape, grain.age / self.duration) * voice.env.level;
+                count += 1;
+            }
+        }
+        output[0] = voices as f32;
+        output[1] = count as f32;
+        2 + count * 3
+    }
+
+    fn active_voices(&self) -> Option<usize> {
+        Some(
+            self.voices
+                .iter()
+                .filter(|voice| voice.env.stage != Stage::Off)
+                .count(),
+        )
+    }
+
+    fn sample_playheads(&self) -> Option<[f32; crate::SAMPLE_PLAYHEADS]> {
+        let length = self.audio.frames.len() as f64;
+        Some(std::array::from_fn(|index| {
+            let voice = &self.voices[index];
+            if voice.env.stage == Stage::Off || length == 0.0 {
+                -1.0
+            } else {
+                ((voice.base + voice.scan_offset).rem_euclid(length) / length) as f32
+            }
+        }))
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         match event.kind {
             MidiEventKind::NoteOn {
@@ -448,16 +506,17 @@ impl VoiceEngine for Grain {
                         let semitones = voice.semitones
                             + self.random_pitch
                                 * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0);
-                        let pan = (0.5
+                        let pan_position = (0.5
                             + self.random_pan * (2.0 * f64::from(xorshift32(&mut self.rng)) - 1.0))
-                            .clamp(0.0, 1.0)
-                            * FRAC_PI_2;
+                            .clamp(0.0, 1.0);
+                        let pan = pan_position * FRAC_PI_2;
                         *grain = CloudGrain {
                             active: true,
                             position: position.clamp(0.0, (length - 2.0).max(0.0)),
                             age: 0.0,
                             rate: pitch_ratio(semitones) * self.source_ratio,
                             pan: [pan.cos() as f32, pan.sin() as f32],
+                            pan_position: pan_position as f32,
                         };
                     }
                 }

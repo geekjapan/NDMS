@@ -283,10 +283,15 @@ pub struct ApprovedModelInventory {
 
 #[derive(Clone, Default)]
 pub(crate) struct LocalCatalogs {
+    pub host: crate::host_request::HostPublications,
     pub samples: Option<Arc<ApprovedSampleCatalog>>,
     pub models: Option<ApprovedModelInventory>,
     pub session: Option<Arc<crate::SessionRuntimeView>>,
     pub dsp_sources: Arc<[crate::ApprovedDeviceSource]>,
+    pub meters: Option<Arc<crate::MeterView>>,
+    pub audio_inputs: Option<Arc<crate::AudioInputView>>,
+    pub diagnostics: Option<crate::EngineDiagnosticsView>,
+    pub monitor_control: bool,
 }
 
 impl LocalCatalogs {

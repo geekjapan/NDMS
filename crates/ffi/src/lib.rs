@@ -7,10 +7,12 @@ mod audition;
 mod automation;
 mod clips;
 mod custom;
+mod cv_identity;
 mod device_links;
 mod devices;
 mod encoding;
 mod freeze;
+mod gamepad;
 mod gestures;
 mod history;
 mod import;
@@ -23,6 +25,7 @@ mod rack;
 mod rack_dev;
 mod recording;
 mod runtime;
+mod sample_loading;
 mod session;
 mod state;
 mod track_clip;
@@ -30,6 +33,7 @@ mod track_instrument;
 mod track_io;
 mod tracks;
 mod transport;
+mod warp_auto;
 
 pub use custom::NotaCustomError;
 pub use encoding::*;
@@ -48,6 +52,7 @@ use std::{
     },
 };
 
+pub use sample_loading::NotaStreamingStats;
 use serde_json::json;
 use state::{Engine, MASTER_TRACK_ID};
 
@@ -202,7 +207,10 @@ pub extern "C" fn nota_engine_reset(handle: *mut NotaEngine) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_poll(handle: *mut NotaEngine) -> NotaResult {
-    change(handle, recording::drain_input)
+    change(handle, |engine| {
+        recording::drain_input(engine)?;
+        automation::write::sample(engine)
+    })
 }
 
 /// # Safety
@@ -460,8 +468,9 @@ pub extern "C" fn nota_transport_play(handle: *mut NotaEngine) -> NotaResult {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_transport_stop(handle: *mut NotaEngine) -> NotaResult {
     change(handle, |engine| {
+        let write_result = automation::write::finish(engine);
         engine.set_playing(false);
-        Ok(())
+        write_result
     })
 }
 

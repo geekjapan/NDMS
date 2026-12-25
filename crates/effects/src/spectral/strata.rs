@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota Strata. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use super::parameter_index;
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
 
@@ -26,6 +28,7 @@ const RANGES: [(f32, f32); 8] = [
     (0.0, 1.0),
 ];
 const LAYERS: usize = 8;
+static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -86,6 +89,9 @@ struct Strata {
     position: f64,
     recorded: usize,
     count_left: f64,
+    last_bpm: f64,
+    last_beats: f64,
+    instance: u32,
 }
 
 pub(super) fn prepare(
@@ -194,6 +200,9 @@ pub(super) fn prepare(
         position: 0.0,
         recorded: 0,
         count_left: 0.0,
+        last_bpm: 120.0,
+        last_beats: 4.0,
+        instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
     };
     for (index, value) in params.into_iter().enumerate() {
         result.set_parameter(index as u32, value);
@@ -343,6 +352,8 @@ impl Processor for Strata {
         let step = f64::from(self.params[2]) * if self.params[6] > 0.5 { -1.0 } else { 1.0 };
         let quantize = self.params[3].round() as u32;
         let beats = context.beats_per_bar.max(1.0);
+        self.last_bpm = context.bpm;
+        self.last_beats = beats;
         let bar = if context.bpm > 1.0 {
             (60.0 / context.bpm) * self.rate * beats
         } else {
@@ -432,6 +443,111 @@ impl Processor for Strata {
         } else {
             0
         }
+    }
+
+    fn scope_layout(&self) -> Option<crate::ScopeLayout> {
+        Some(crate::ScopeLayout::Sections(&[
+            6, 9, 12, 15, 18, 21, 24, 27, 30, 34, 35,
+        ]))
+    }
+
+    fn observed_scope(&self, output: &mut [f32]) {
+        let mode = match self.mode {
+            Mode::Empty => 0.0,
+            Mode::Recording => 1.0,
+            Mode::Playing => 2.0,
+            Mode::Overdub => 3.0,
+            Mode::Stopped => 4.0,
+        };
+        let length = self.length as f64;
+        let phase = if length > 0.0 {
+            self.position / length
+        } else {
+            0.0
+        };
+        let rec_progress = if length > 0.0 {
+            (self.recorded as f64 / length).min(1.0)
+        } else {
+            0.0
+        };
+        let rec_layer = if self.recording() {
+            self.layer_count as f32 - 1.0
+        } else {
+            -1.0
+        };
+        output[..6].copy_from_slice(&[
+            mode,
+            self.loop_bars as f32,
+            phase as f32,
+            self.layer_count as f32,
+            rec_layer,
+            rec_progress as f32,
+        ]);
+        for (index, (layer, data)) in self
+            .layers
+            .iter()
+            .zip(output[6..30].chunks_exact_mut(3))
+            .enumerate()
+        {
+            let recording = self.recording() && index + 1 == self.layer_count;
+            data.copy_from_slice(&[
+                if recording { 2.0 } else { layer.status as f32 },
+                layer.gain,
+                f32::from(u8::from(layer.muted)),
+            ]);
+        }
+        let count = if self.count_left > 0.0 && self.last_bpm > 1.0 {
+            (self.count_left * self.last_bpm / (60.0 * self.rate)).ceil()
+        } else {
+            0.0
+        };
+        let tempo = if length > 0.0 {
+            60.0 * self.last_beats * self.loop_bars * self.rate / length
+        } else {
+            0.0
+        };
+        let pending = match self.command {
+            None => -1.0,
+            Some(Command::Record) => 0.0,
+            Some(Command::Overdub) => 1.0,
+            Some(Command::Play) => 2.0,
+            Some(Command::Stop) => 3.0,
+            Some(Command::Undo) => 4.0,
+            Some(Command::Clear) => 5.0,
+        };
+        output[30..].copy_from_slice(&[
+            count as f32,
+            tempo as f32,
+            self.last_beats as f32,
+            pending,
+            self.instance as f32,
+        ]);
+    }
+
+    fn read_layer_wave(&self, layer: i32, output: &mut [f32]) -> usize {
+        let Some(layer) = self.layers[..self.layer_count].get(layer as usize) else {
+            return 0;
+        };
+        let length = if self.first_pass() {
+            self.recorded
+        } else {
+            self.length
+        };
+        if length == 0 {
+            return 0;
+        }
+        let count = output.len() as u64;
+        for (i, peak) in output.iter_mut().enumerate() {
+            let a = (length as u64 * i as u64 / count) as usize;
+            let z = (length as u64 * (i + 1) as u64 / count) as usize;
+            *peak = (a..z.max(a + 1))
+                .map(|sample| {
+                    let [left, right] = layer.sample(sample, length);
+                    0.5 * (left.abs() + right.abs())
+                })
+                .fold(0.0, f32::max);
+        }
+        output.len()
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {

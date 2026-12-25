@@ -2,7 +2,7 @@
 // Clip sample-region behavior adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{path::Path, ptr};
+use std::{borrow::Cow, path::Path, ptr};
 
 use crate::{NotaEngine, access};
 
@@ -38,15 +38,15 @@ pub unsafe extern "C" fn nota_clip_audio_mono(
         else {
             return 0;
         };
-        if sample.audio.frames.is_empty() || !matches!(sample.channels, 1 | 2) {
+        if sample.frame_count() == 0 || !matches!(sample.channels, 1 | 2) {
             return 0;
         }
         if !output_rate.is_null() {
-            unsafe { ptr::write(output_rate, f64::from(sample.audio.sample_rate)) };
+            unsafe { ptr::write(output_rate, f64::from(sample.sample_rate())) };
         }
 
         let offset = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0) as i64;
-        let available = (sample.audio.frames.len() as i64).saturating_sub(offset);
+        let available = (sample.frame_count() as i64).saturating_sub(offset);
         let length = clip["lengthFrames"]
             .as_i64()
             .filter(|&length| length > 0)
@@ -55,16 +55,23 @@ pub unsafe extern "C" fn nota_clip_audio_mono(
         if output.is_null() {
             return length;
         }
-        let written = length.min(max_frames.max(0));
-        for index in 0..written {
-            let frame = offset.saturating_add(i64::from(index)) as usize;
-            let value = sample
-                .audio
-                .frames
-                .get(frame)
-                .map_or(0.0, |samples| (samples[0] + samples[1]) * 0.5);
-            unsafe { ptr::write(output.add(index as usize), value) };
+        let written = length.min(max_frames.max(0)) as usize;
+        let silent = offset.saturating_neg().clamp(0, written as i64) as usize;
+        let frames = if written > silent {
+            let start = offset.max(0) as usize;
+            let Ok(frames) = sample.pcm(start..start + (written - silent)) else {
+                return 0;
+            };
+            frames
+        } else {
+            Cow::Borrowed(&[][..])
+        };
+        for index in 0..silent {
+            unsafe { ptr::write(output.add(index), 0.0) };
         }
-        written
+        for (index, [left, right]) in frames.iter().enumerate() {
+            unsafe { ptr::write(output.add(silent + index), (left + right) * 0.5) };
+        }
+        written as i32
     })
 }

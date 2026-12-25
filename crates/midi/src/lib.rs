@@ -9,7 +9,9 @@ mod player;
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
-pub use player::{MidiPlayer, SessionAudioSegment, SessionAudioSource, SlotChange};
+pub use player::{
+    MidiPlayer, SessionAudioSegment, SessionAudioSource, SessionClock, SessionMeter, SlotChange,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpressionDimension {
@@ -224,7 +226,7 @@ impl Track {
 struct Scene {
     bpm: Option<f64>,
     has_audio: bool,
-    has_meter_change: bool,
+    meter: Option<SessionMeter>,
     follow: Option<f64>,
 }
 

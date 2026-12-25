@@ -21,6 +21,9 @@ mod twin;
 
 mod volt;
 
+pub use grain::GRAIN_SCOPE_VALUES;
+pub use mosaic::{MosaicReadback, MosaicSourceKey, MosaicZoneAsset, read_mosaic_program};
+
 use std::fs::File;
 use std::io::{self, Read};
 
@@ -68,6 +71,24 @@ pub(crate) trait VoiceEngine: Send {
     fn render(&mut self, output: &mut [[f32; 2]]);
     fn reset(&mut self);
     fn tail_frames(&self) -> u64;
+    fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
+        None
+    }
+    fn mosaic_readback(&self) -> Option<&MosaicReadback> {
+        None
+    }
+    fn has_grain_scope(&self) -> bool {
+        false
+    }
+    fn grain_scope(&self, _: &mut [f32]) -> usize {
+        0
+    }
+    fn active_voices(&self) -> Option<usize> {
+        None
+    }
+    fn held_notes(&self, _: &mut [u8]) -> usize {
+        0
+    }
     fn enable_rhythm_observation(&mut self, _: &mut dyn FnMut(usize, usize, CompressorObserver)) {}
     fn rhythm_compressor(&self, _: usize, _: usize) -> Option<&CompressorObserver> {
         None
@@ -79,6 +100,14 @@ pub(crate) trait VoiceEngine: Send {
     fn set_transport(&mut self, _: f64, samples_per_beat: f64, _: bool) {
         self.set_samples_per_beat(samples_per_beat);
     }
+}
+
+pub const SAMPLE_PLAYHEADS: usize = 8;
+
+pub(crate) fn copy_held(notes: &[u8], output: &mut [u8]) -> usize {
+    let count = notes.len().min(output.len());
+    output[..count].copy_from_slice(&notes[..count]);
+    count
 }
 
 type PrepareInstrument = fn(
@@ -258,6 +287,37 @@ impl Instrument {
         if let Some(device) = &mut self.device {
             device.reset();
         }
+    }
+
+    /// Normalized source cursors, with negative values for inactive voices.
+    pub fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
+        self.device.as_ref()?.sample_playheads()
+    }
+
+    pub fn mosaic_readback(&self) -> Option<&MosaicReadback> {
+        self.device.as_ref()?.mosaic_readback()
+    }
+
+    pub fn has_grain_scope(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.has_grain_scope())
+    }
+
+    pub fn grain_scope(&self, output: &mut [f32]) -> usize {
+        self.device
+            .as_ref()
+            .map_or(0, |device| device.grain_scope(output))
+    }
+
+    pub fn active_voices(&self) -> Option<usize> {
+        self.device.as_ref()?.active_voices()
+    }
+
+    pub fn held_notes(&self, output: &mut [u8]) -> usize {
+        self.device
+            .as_ref()
+            .map_or(0, |device| device.held_notes(output))
     }
 
     /// Opt in to meter collection for Rhythm voice compressors before processing.

@@ -46,17 +46,16 @@ fn add_audio(
     }
     let bpm = engine.bpm();
     engine.edit_with_sample(Path::new(path), |doc, sample| {
-        if sample.audio.frames.is_empty() {
+        if sample.frame_count() == 0 {
             return Err(INVALID);
         }
         let slice = slice.unwrap_or_else(|| AudioSlice {
-            beats: sample.audio.frames.len() as f64 / f64::from(sample.audio.sample_rate) * bpm
-                / 60.0,
+            beats: sample.frame_count() as f64 / f64::from(sample.sample_rate()) * bpm / 60.0,
             offset: 0.0,
-            frames: sample.audio.frames.len() as i64,
+            frames: sample.frame_count() as i64,
             gain: 1.0,
         });
-        if slice.offset >= sample.audio.frames.len() as f64 {
+        if slice.offset >= sample.frame_count() as f64 {
             return Err(INVALID);
         }
         let path = sample.path.to_str().ok_or(INVALID)?;
@@ -243,15 +242,14 @@ fn from_arrangement(engine: &mut Engine, track: i32, clip: i32, scene: i32, kind
                 number(original, "warpBeats", 0.0)
             }) - begin
         } else {
-            let available = (asset.audio.frames.len() as f64
-                - number(original, "sourceOffsetFrames", 0.0))
-            .max(0.0);
+            let available =
+                (asset.frame_count() as f64 - number(original, "sourceOffsetFrames", 0.0)).max(0.0);
             let frames = original["lengthFrames"]
                 .as_f64()
                 .filter(|&len| len > 0.0)
                 .map_or(available, |len| len.min(available));
             let pitch_ratio = 2.0_f64.powf(number(original, "pitchSemitones", 0.0) / 12.0);
-            frames / f64::from(asset.audio.sample_rate) / pitch_ratio * engine.bpm() / 60.0
+            frames / f64::from(asset.sample_rate()) / pitch_ratio * engine.bpm() / 60.0
         }
     };
     let length = if length > 0.0 { length } else { 4.0 };

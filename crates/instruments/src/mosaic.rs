@@ -18,6 +18,14 @@ use crate::dsp::{
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 use self::program::{LoopMode, Program};
+pub use self::program::{MosaicReadback, MosaicSourceKey, MosaicZoneAsset};
+
+pub fn read_mosaic_program(
+    document: &ProjectDocument,
+    text: &str,
+) -> Result<MosaicReadback, InstrumentError> {
+    Ok(Program::read(document, text)?.readback)
+}
 
 pub(crate) const REGISTRATION: Registration = Registration {
     category: "instrument",
@@ -419,7 +427,7 @@ impl Mosaic {
         };
         if settings.release_enabled {
             for zone in program.zones.iter().filter(|zone| zone.release) {
-                let sample = &program.samples[zone.file];
+                let sample = program.readback.sample(zone.file);
                 let group = program.groups[zone.group];
                 let slowest = f64::from(i32::from(zone.keys[0]) - zone.root) * settings.pitch_track
                     + settings.pitch_shift
@@ -707,7 +715,7 @@ impl Mosaic {
                     }
                 }
             }
-            let sample = &self.program.samples[zone.file];
+            let sample = self.program.readback.sample(zone.file);
             let length = sample.frames.len() as f64;
             let start = zone.start.clamp(0.0, length - 1.0);
             let end = if zone.end > 0.0 {
@@ -806,6 +814,14 @@ impl Mosaic {
 }
 
 impl VoiceEngine for Mosaic {
+    fn active_voices(&self) -> Option<usize> {
+        Some(self.voices.iter().filter(|voice| voice.active).count())
+    }
+
+    fn mosaic_readback(&self) -> Option<&MosaicReadback> {
+        Some(&self.program.readback)
+    }
+
     fn event(&mut self, event: &MidiEvent) {
         match event.kind {
             MidiEventKind::NoteOn {
@@ -857,7 +873,10 @@ impl VoiceEngine for Mosaic {
         let sr = config.sample_rate;
         let expression_coefficient = expression_coeff(sr);
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
-            let audio = &self.program.samples[self.program.zones[voice.zone].file];
+            let audio = self
+                .program
+                .readback
+                .sample(self.program.zones[voice.zone].file);
             let source_ratio = f64::from(audio.sample_rate) / sr;
             let loop_length = voice.loop_end - voice.loop_start;
             let mut increment = 0.0;

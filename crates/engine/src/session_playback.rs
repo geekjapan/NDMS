@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_midi::MidiError;
+pub use ndms_midi::SessionMeter;
 use thiserror::Error;
 
 use crate::{Renderer, TrackSource};
@@ -15,6 +16,8 @@ pub enum SceneError {
     InvalidTrack(usize),
     #[error("Session launch is incompatible with the current routing or transport clock")]
     IncompatibleClock,
+    #[error("Session launch velocity must be finite")]
+    InvalidVelocity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,12 +181,25 @@ impl Renderer {
         scene: usize,
         arrangement_running: bool,
     ) -> Result<u64, SceneError> {
+        self.queue_slot_with_velocity(track, scene, 1.0, arrangement_running)
+    }
+
+    pub fn queue_slot_with_velocity(
+        &mut self,
+        track: usize,
+        scene: usize,
+        velocity: f32,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        if !velocity.is_finite() {
+            return Err(SceneError::InvalidVelocity);
+        }
         self.validate_slot_track(track)?;
         let scheduled = self
             .midi
             .as_mut()
             .ok_or(SceneError::Unavailable)?
-            .queue_slot(self.position, track, scene, arrangement_running)?;
+            .queue_slot(self.position, track, scene, velocity, arrangement_running)?;
         self.arrangement_running &= arrangement_running;
         Ok(scheduled)
     }
@@ -202,6 +218,22 @@ impl Renderer {
             .as_mut()
             .ok_or(SceneError::Unavailable)?
             .stop_slot(self.position, track)
+    }
+
+    /// Stop only slots of this scene on the persisted global launch grid.
+    pub fn stop_scene(&mut self, scene: usize) -> Result<Option<u64>, SceneError> {
+        self.midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .stop_scene(scene)
+    }
+
+    /// Quantize all active stops and cancel future launches and scene follow.
+    pub fn stop_all_session(&mut self) -> Result<Option<u64>, SceneError> {
+        self.midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .stop_all_session()
     }
 
     fn validate_slot_track(&self, track: usize) -> Result<(), SceneError> {
@@ -241,6 +273,11 @@ impl Renderer {
             return midi.player.beat();
         }
         self.tempo.frame_to_beat(self.position, self.sample_rate)
+    }
+
+    /// The latest applied scene signature, if any. An authored meter lane leads DSP.
+    pub fn session_meter(&self) -> Option<SessionMeter> {
+        self.midi.as_ref()?.player.scene_meter()
     }
 
     pub fn session_bpm(&self) -> f64 {

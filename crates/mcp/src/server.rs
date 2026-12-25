@@ -26,12 +26,16 @@ use crate::protocol::{self, Call, Target};
 use crate::tools;
 use crate::user_tool::{Publications, SharedPublications};
 use crate::{
-    ApprovedDeviceSource, ApprovedModelInventory, ApprovedSampleCatalog, SessionRuntimeView,
-    Toolsets, TransportCommand, TransportView, UserTool, UserToolInvocation,
+    ApprovedDeviceSource, ApprovedModelInventory, ApprovedSampleCatalog, AudioInputView,
+    DownloadCatalog, EngineDiagnosticsView, HostAction, HostRequest, HostRequestError, MeterView,
+    SessionAction, SessionActionKind, SessionRuntimeView, Toolsets, TransportCommand,
+    TransportView, UserTool, UserToolInvocation,
 };
 
 const DEADLINE: Duration = Duration::from_secs(3);
-const CONNECTION_DEADLINE: Duration = Duration::from_secs(10);
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(120);
+const STANDARD_FINISH_DEADLINE: Duration = Duration::from_secs(7);
+const APPROVAL_DEADLINE: Duration = Duration::from_secs(90);
 const MAX_BODY: usize = 256 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const QUEUE_CAPACITY: usize = 8;
@@ -66,6 +70,7 @@ struct HttpState {
     stamp: Arc<Mutex<Option<Stamp>>>,
     toolsets: Toolsets,
     transport_allowed: Arc<AtomicBool>,
+    approvals: Arc<Semaphore>,
 }
 
 impl McpServer {
@@ -97,6 +102,7 @@ impl McpServer {
             catalogs: catalogs.clone(),
             transport_allowed: transport_allowed.clone(),
             queue: send,
+            approvals: Arc::new(Semaphore::new(2)),
             stamp: stamp.clone(),
             toolsets,
         };
@@ -118,6 +124,10 @@ impl McpServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn has_toolset(&self, name: &str) -> bool {
+        self.toolsets.includes(name)
     }
 
     /// Publish descriptors only after the project owner explicitly approved external use.
@@ -200,6 +210,95 @@ impl McpServer {
         Ok(())
     }
 
+    /// Publish meters the owner already reads from the active engine.
+    pub fn set_meter_view(&mut self, view: Option<MeterView>) -> io::Result<()> {
+        if let Some(view) = &view {
+            view.validate()?;
+        }
+        self.catalogs.lock().expect("MCP catalog lock").meters = view.map(Arc::new);
+        Ok(())
+    }
+
+    /// Publish an approved capture device's known channels without opening or probing it.
+    pub fn set_audio_input_view(&mut self, view: Option<AudioInputView>) -> io::Result<()> {
+        if let Some(view) = &view {
+            view.validate()?;
+        }
+        self.catalogs.lock().expect("MCP catalog lock").audio_inputs = view.map(Arc::new);
+        Ok(())
+    }
+
+    /// Publish diagnostics already measured by the engine or host.
+    pub fn set_engine_diagnostics(
+        &mut self,
+        view: Option<EngineDiagnosticsView>,
+    ) -> io::Result<()> {
+        if let Some(view) = view {
+            view.validate()?;
+        }
+        self.catalogs.lock().expect("MCP catalog lock").diagnostics = view;
+        Ok(())
+    }
+
+    /// Separately authorize control of monitoring previously approved record input.
+    pub fn enable_monitor_control(&mut self, enabled: bool) {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .monitor_control = enabled;
+    }
+
+    /// Publish only the Session operations the owner can execute through its current engine.
+    pub fn set_session_actions(&mut self, actions: &[SessionActionKind]) {
+        let allowed = self.toolsets.includes("session");
+        let actions = actions.iter().copied().filter(|_| allowed).collect();
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|gates| {
+                if gates.session == actions {
+                    return false;
+                }
+                gates.session = actions;
+                true
+            });
+    }
+
+    /// Enable requests that require the owner to confirm and choose an export destination.
+    pub fn set_export_requests_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && self.toolsets.includes("export");
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|gates| std::mem::replace(&mut gates.export, enabled) != enabled);
+    }
+
+    /// Publish catalog metadata the owner already loaded. Wire clients cannot refresh sources.
+    pub fn set_download_catalog(&mut self, catalog: Option<DownloadCatalog>) {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|gates| {
+                if gates.catalog.as_deref() == catalog.as_ref() {
+                    return false;
+                }
+                gates.catalog = catalog.map(Arc::new);
+                true
+            });
+    }
+
+    /// Permit requests for explicit per-operation installation or removal approval.
+    pub fn set_download_requests_enabled(&mut self, enabled: bool) {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|gates| std::mem::replace(&mut gates.downloads, enabled) != enabled);
+    }
+
     /// Publish playback controls after the owner has installed a working transport callback.
     pub fn enable_transport_commands(&mut self, enabled: bool) {
         self.transport_allowed.store(enabled, Ordering::Release);
@@ -242,9 +341,23 @@ impl McpServer {
     pub fn poll_with_handlers(
         &mut self,
         session: &mut ProjectSession,
+        transport: TransportView,
+        playback: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
+        invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
+    ) -> bool {
+        self.poll_with_host_requests(session, transport, playback, invoke, |session, request| {
+            request.finish(Err(HostRequestError::Unavailable), session.stamp());
+        })
+    }
+
+    /// Dispatch owner-mediated requests without blocking the owner while awaiting a receipt.
+    pub fn poll_with_host_requests(
+        &mut self,
+        session: &mut ProjectSession,
         mut transport: TransportView,
         mut playback: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
         mut invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
+        mut host: impl FnMut(&mut ProjectSession, HostRequest),
     ) -> bool {
         let before = session.stamp();
         *self.stamp.lock().expect("MCP stamp lock") = Some(before);
@@ -271,6 +384,47 @@ impl McpServer {
                         );
                         *self.stamp.lock().expect("MCP stamp lock") = Some(session.stamp());
                         let _ = pending.reply.send(response);
+                    }
+                    Target::Host {
+                        tool,
+                        action,
+                        version,
+                    } => {
+                        let stamp = session.stamp();
+                        let verified = pending.call.expected.or(pending.observed) == Some(stamp);
+                        let valid = match &action {
+                            HostAction::Session(action) => valid_session_action(session, *action),
+                            _ => true,
+                        };
+                        if !verified || !valid {
+                            let message = if verified {
+                                "Unknown Session track or scene"
+                            } else {
+                                "Stale project generation or revision. Read get_overview and retry."
+                            };
+                            let _ = pending.reply.send(protocol::tool_response(
+                                pending.call.id,
+                                Err(message.into()),
+                                Some(stamp),
+                            ));
+                            continue;
+                        }
+                        let request = HostRequest {
+                            rpc_id: pending.call.id,
+                            tool: tool.name,
+                            action,
+                            stamp,
+                            version,
+                            publications: self.catalogs.clone(),
+                            owner_stamp: self.stamp.clone(),
+                            reply: pending.reply,
+                        };
+                        if request.is_cancelled() {
+                            request.finish(Err(HostRequestError::Disconnected), stamp);
+                        } else {
+                            host(session, request);
+                            *self.stamp.lock().expect("MCP stamp lock") = Some(session.stamp());
+                        }
                     }
                     Target::User { name, version } => {
                         let stamp = session.stamp();
@@ -303,8 +457,33 @@ impl McpServer {
     }
 }
 
+fn valid_session_action(session: &ProjectSession, action: SessionAction) -> bool {
+    let (track, scene) = match action {
+        SessionAction::LaunchScene { scene }
+        | SessionAction::CancelScene { scene }
+        | SessionAction::StopScene { scene } => (None, Some(scene)),
+        SessionAction::LaunchSlot { track, scene, .. }
+        | SessionAction::ReleaseSlot { track, scene }
+        | SessionAction::CancelSlot { track, scene } => (Some(track), Some(scene)),
+        SessionAction::StopSlot { track } => (Some(track), None),
+        SessionAction::BackToArrangement { track } => (track, None),
+        SessionAction::StopAll => (None, None),
+    };
+    let manifest = session.document().manifest();
+    let track_ok = track.is_none_or(|track| {
+        session.track_index(track).is_some_and(|index| {
+            matches!(
+                manifest["tracks"][index]["type"].as_u64().unwrap_or(0),
+                0 | 1
+            )
+        })
+    });
+    track_ok && scene.is_none_or(|scene| tools::launcher::scene_exists(manifest, scene))
+}
+
 impl Drop for McpServer {
     fn drop(&mut self) {
+        *self.stamp.lock().expect("MCP stamp lock") = None;
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -469,6 +648,31 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
 
 async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Value {
     let id = call.id.clone();
+    let host = match &call.target {
+        Target::Host {
+            tool,
+            action,
+            version,
+        } => Some((
+            tool.name,
+            *version,
+            matches!(action, HostAction::Export(_) | HostAction::Downloads(_)),
+        )),
+        _ => None,
+    };
+    let _permit = if host.is_some_and(|(_, _, approval)| approval) {
+        let Ok(permit) = state.approvals.try_acquire() else {
+            return protocol::error(
+                id,
+                -32000,
+                "The project owner is already reviewing requests",
+            );
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    let expected = call.expected.or(observed);
     let (reply, mut response) = oneshot::channel();
     let claimed = Arc::new(AtomicBool::new(false));
     if state
@@ -487,11 +691,47 @@ async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Va
         return value.unwrap_or_else(|_| protocol::error(id, -32000, "Project owner stopped"));
     }
     if claimed.swap(true, Ordering::AcqRel) {
-        return response
+        if let Some((tool, version, approval)) = host {
+            return wait_for_host(&state, id, response, tool, version, expected, approval).await;
+        }
+        return timeout(STANDARD_FINISH_DEADLINE, response)
             .await
-            .unwrap_or_else(|_| protocol::error(id, -32000, "Project owner stopped"));
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| protocol::error(id, -32000, "Project owner stopped"));
     }
     protocol::error(id, -32000, "Project owner timed out before dispatch")
+}
+
+async fn wait_for_host(
+    state: &HttpState,
+    id: Value,
+    mut response: oneshot::Receiver<Value>,
+    tool: &'static str,
+    version: u64,
+    observed: Option<Stamp>,
+    approval: bool,
+) -> Value {
+    let deadline = tokio::time::sleep(if approval {
+        APPROVAL_DEADLINE
+    } else {
+        DEADLINE
+    });
+    tokio::pin!(deadline);
+    let mut check = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            result = &mut response => return result.unwrap_or_else(|_| protocol::error(id,-32000,"The project owner stopped")),
+            _ = &mut deadline => return protocol::error(id,-32000,"The project owner did not complete the request in time"),
+            _ = check.tick() => {
+                let current = *state.stamp.lock().expect("MCP stamp lock");
+                let catalogs = state.catalogs.lock().expect("MCP catalog lock");
+                if catalogs.host.version != version || !catalogs.host.enabled(tool) || current != observed {
+                    return protocol::tool_response(id, Err("The request is no longer active".into()),current);
+                }
+            }
+        }
+    }
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {

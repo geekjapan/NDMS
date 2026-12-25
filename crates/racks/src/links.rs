@@ -588,7 +588,7 @@ pub fn remap_children(
 ) -> Result<(), RackError> {
     validate_child_edit(manifest, owner, host, chain, is_midi, map)?;
     let mut next = manifest.clone();
-    remap_children_in_place(&mut next, owner, host, chain, is_midi, map)?;
+    remap_children_in_place(&mut next, owner, host, chain, is_midi, map, None)?;
     *manifest = next;
     Ok(())
 }
@@ -644,7 +644,7 @@ pub fn duplicate_child(
         .collect();
     validate_child_edit(manifest, owner, host, chain, is_midi, &positions)?;
     let mut next = manifest.clone();
-    remap_children_in_place(&mut next, owner, host, chain, is_midi, &positions)?;
+    remap_children_in_place(&mut next, owner, host, chain, is_midi, &positions, None)?;
     let original = source + usize::from(source >= index);
     let field = if is_midi {
         "nestedCcRoutes"
@@ -674,6 +674,45 @@ pub fn duplicate_child(
     Ok(())
 }
 
+/// Transfers a child to the end of a sibling chain, preserving references to it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "routes use both chain and child coordinates"
+)]
+pub fn transfer_child(
+    manifest: &mut Value,
+    owner: LinkOwner,
+    host: i32,
+    chain: usize,
+    is_midi: bool,
+    source: usize,
+    count: usize,
+    destination: (usize, usize),
+) -> Result<(), RackError> {
+    if chain == destination.0 || source >= count || destination.1 >= MAX_CHILDREN {
+        return Err(RackError::Invalid("rack child transfer"));
+    }
+    let map: Vec<_> = (0..count)
+        .map(|i| (i != source).then_some(i - usize::from(i > source)))
+        .collect();
+    validate_child_edit(manifest, owner, host, chain, is_midi, &map)?;
+    validate_child_edit(manifest, owner, host, destination.0, is_midi, &[])?;
+    let mut next = manifest.clone();
+    remap_children_in_place(
+        &mut next,
+        owner,
+        host,
+        chain,
+        is_midi,
+        &map,
+        Some((source, destination)),
+    )?;
+    *manifest = next;
+    Ok(())
+}
+
+type Transfer = Option<(usize, (usize, usize))>;
+
 fn remap_children_in_place(
     manifest: &mut Value,
     edited: LinkOwner,
@@ -681,6 +720,7 @@ fn remap_children_in_place(
     chain: usize,
     is_midi: bool,
     map: &[Option<usize>],
+    transfer: Transfer,
 ) -> Result<(), RackError> {
     let track_count = list(manifest, "tracks")?.len();
     for owner in (0..track_count)
@@ -699,7 +739,9 @@ fn remap_children_in_place(
                         && int(item, "deviceIndex", -1)? == host
                     {
                         let slot = int(item, "slot", 0)?;
-                        return remap_slot(item, "slot", slot, is_midi, map);
+                        return remap_child_slot(
+                            item, "chain", "slot", slot, is_midi, map, transfer,
+                        );
                     }
                     Ok(true)
                 })?;
@@ -708,7 +750,9 @@ fn remap_children_in_place(
                 keep_links(bus, "nestedSidechains", |item| {
                     let route = sidechain(item)?;
                     if route.host == host && route.chain == chain {
-                        return remap_slot(item, "slot", route.slot, false, map);
+                        return remap_child_slot(
+                            item, "chain", "slot", route.slot, false, map, transfer,
+                        );
                     }
                     Ok(true)
                 })?;
@@ -716,10 +760,25 @@ fn remap_children_in_place(
             keep_links(bus, "nestedCcRoutes", |item| {
                 let route = cc_route(item)?;
                 if is_midi && route.host == host && route.chain == chain {
+                    if let Some((source, (to_chain, to_slot))) = transfer
+                        && route.index == source
+                    {
+                        item["chain"] = json!(to_chain);
+                        item["index"] = json!(to_slot);
+                        return Ok(true);
+                    }
                     return change_index(item, "index", route.index, map);
                 }
                 if !is_midi && route.dest_device == host && route.dest_chain == Some(chain) {
-                    return remap_slot(item, "destSlot", route.dest_slot, false, map);
+                    return remap_child_slot(
+                        item,
+                        "destChain",
+                        "destSlot",
+                        route.dest_slot,
+                        false,
+                        map,
+                        transfer,
+                    );
                 }
                 Ok(true)
             })?;
@@ -730,7 +789,15 @@ fn remap_children_in_place(
                             && int(effect, "ccDestDevice", -2)? == host
                         {
                             let slot = int(effect, "ccDestSlot", 0)?;
-                            if !remap_slot(effect, "ccDestSlot", slot, false, map)? {
+                            if !remap_child_slot(
+                                effect,
+                                "ccDestChain",
+                                "ccDestSlot",
+                                slot,
+                                false,
+                                map,
+                                transfer,
+                            )? {
                                 clear_cc_target(effect);
                             }
                         }
@@ -744,7 +811,15 @@ fn remap_children_in_place(
             if owner == edited
                 && link.source.device == host
                 && link.source.chain == Some(chain)
-                && !remap_slot(item, "sourceSlot", link.source.slot, is_midi, map)?
+                && !remap_child_slot(
+                    item,
+                    "sourceChain",
+                    "sourceSlot",
+                    link.source.slot,
+                    is_midi,
+                    map,
+                    transfer,
+                )?
             {
                 return Ok(false);
             }
@@ -752,12 +827,46 @@ fn remap_children_in_place(
                 && link.target.device == host
                 && link.target.chain == Some(chain)
             {
-                return remap_slot(item, "targetSlot", link.target.slot, is_midi, map);
+                return remap_child_slot(
+                    item,
+                    "targetChain",
+                    "targetSlot",
+                    link.target.slot,
+                    is_midi,
+                    map,
+                    transfer,
+                );
             }
             Ok(true)
         })?;
     }
     Ok(())
+}
+
+fn remap_child_slot(
+    item: &mut Value,
+    chain_field: &'static str,
+    slot_field: &'static str,
+    slot: i32,
+    is_midi: bool,
+    map: &[Option<usize>],
+    transfer: Transfer,
+) -> Result<bool, RackError> {
+    if let Some((source, (to_chain, to_slot))) = transfer {
+        let encode = |index: usize| {
+            if is_midi {
+                MIDI_BASE - index as i32
+            } else {
+                index as i32
+            }
+        };
+        if slot == encode(source) {
+            item[chain_field] = json!(to_chain);
+            item[slot_field] = json!(encode(to_slot));
+            return Ok(true);
+        }
+    }
+    remap_slot(item, slot_field, slot, is_midi, map)
 }
 
 fn remap_slot(

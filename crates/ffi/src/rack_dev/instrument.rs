@@ -5,6 +5,7 @@ use crate::rack::{
     instrument_name, instrument_param_count, instrument_param_default, instrument_param_id,
     instrument_param_name, instrument_param_value, set_instrument_param,
 };
+use crate::tracks::identity::with_edit;
 
 fn child(rack: &RackState, chain: i32) -> Option<&Child> {
     Some(&at(&rack.chains, chain)?.instrument)
@@ -141,31 +142,37 @@ pub extern "C" fn nota_rackdev_set_chain_instrument(
     kind: i32,
 ) -> i32 {
     access(e, 0, 0, |engine| {
-        edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
-            if kind < 0 {
-                return Err(INVALID);
-            }
-            let instrument = chain_instrument(rack, host, kind)?;
-            let c = at_mut(&mut rack.chains, chain)?;
-            if c.instrument.payload.rack().is_some() {
-                return Err(INVALID);
-            }
-            let bus = match owner {
-                links::LinkOwner::Track(index) => &mut manifest["tracks"][index],
-                links::LinkOwner::Master => &mut manifest["master"],
-            };
-            if let Some(routes) = bus["nestedSidechains"].as_array_mut() {
-                routes.retain(|route| {
-                    !(route["host"].as_i64() == Some(i64::from(host))
-                        && route["chain"].as_i64() == Some(i64::from(chain))
-                        && route["slot"].as_i64() == Some(-1))
-                });
-            }
-            c.instrument = instrument;
-            c.sampler = None;
-            rack.mappings.retain(|m| (m.chain, m.device) != (chain, -1));
-            Ok(1)
-        })
+        with_edit(
+            engine,
+            |engine| {
+                edit_rack_with_manifest(engine, t, host, true, |rack, manifest, owner| {
+                    if kind < 0 {
+                        return Err(INVALID);
+                    }
+                    let instrument = chain_instrument(rack, host, kind)?;
+                    let c = at_mut(&mut rack.chains, chain)?;
+                    if c.instrument.payload.rack().is_some() {
+                        return Err(INVALID);
+                    }
+                    let bus = match owner {
+                        links::LinkOwner::Track(index) => &mut manifest["tracks"][index],
+                        links::LinkOwner::Master => &mut manifest["master"],
+                    };
+                    if let Some(routes) = bus["nestedSidechains"].as_array_mut() {
+                        routes.retain(|route| {
+                            !(route["host"].as_i64() == Some(i64::from(host))
+                                && route["chain"].as_i64() == Some(i64::from(chain))
+                                && route["slot"].as_i64() == Some(-1))
+                        });
+                    }
+                    c.instrument = instrument;
+                    c.sampler = None;
+                    rack.mappings.retain(|m| (m.chain, m.device) != (chain, -1));
+                    Ok(1)
+                })
+            },
+            |ids, _| ids.replace_instrument(t, Some((host, chain))),
+        )
         .unwrap_or(0)
     })
 }

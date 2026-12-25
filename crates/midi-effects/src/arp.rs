@@ -31,6 +31,10 @@ pub(crate) struct Arp {
     releases: Vec<Release>,
     phase: f64,
     cc_value: f32,
+    step: i32,
+    pattern: i32,
+    chord: [u8; MAX_HELD],
+    chord_count: usize,
 }
 
 impl Default for Arp {
@@ -42,6 +46,10 @@ impl Default for Arp {
             releases: Vec::with_capacity(MAX_RELEASES),
             phase: 0.0,
             cc_value: 0.0,
+            step: -1,
+            pattern: -1,
+            chord: [0; MAX_HELD],
+            chord_count: 0,
         }
     }
 }
@@ -51,12 +59,33 @@ impl Arp {
         self.cc_value
     }
 
+    pub(crate) fn restart(&mut self, beat: f64) {
+        self.phase = beat;
+        self.repeats.clear();
+    }
+
+    pub(crate) fn observe(&self, observer: &crate::MidiEffectObserver) {
+        let mut values = [0.0; 4 + MAX_HELD];
+        values[..4].copy_from_slice(&[
+            self.step as f32,
+            self.pattern as f32,
+            self.held.len() as f32,
+            self.chord_count as f32,
+        ]);
+        for (out, pitch) in values[4..].iter_mut().zip(self.chord) {
+            *out = f32::from(pitch);
+        }
+        observer.publish(-1, -1, &values[..4 + self.chord_count]);
+    }
+
     pub(crate) fn reset(&mut self) {
         self.held.clear();
         self.physical = 0;
         self.repeats.clear();
         self.releases.clear();
         self.phase = 0.0;
+        self.step = -1;
+        self.pattern = -1;
     }
 
     pub(crate) fn time_jump(&mut self, delta: f64) {
@@ -115,6 +144,12 @@ impl Arp {
                 }
             }
         }
+        if !self.held.is_empty() {
+            self.chord_count = self.held.len();
+            for (pitch, note) in self.chord.iter_mut().zip(&self.held) {
+                *pitch = note.pitch;
+            }
+        }
         self.render_until(p, block, cursor, block.frames, retrigger, out);
     }
 
@@ -160,6 +195,8 @@ impl Arp {
                 self.fire_pending(slice, start, beat, true, out);
                 self.emit_step(p, slice, start, k, pattern, beat, step, out);
             }
+        } else if self.held.is_empty() && self.repeats.is_empty() && self.releases.is_empty() {
+            self.step = -1;
         }
         self.fire_pending(slice, start, until, false, out);
     }
@@ -244,6 +281,8 @@ impl Arp {
         out: &mut Output<'_>,
     ) {
         let lane = loop_slot(pattern, p);
+        self.step = lane as i32;
+        self.pattern = pattern.min(1 << 30) as i32;
         let value = |number: usize| p[13 + number * 16 + lane];
         self.cc_value = value(6) / 127.0;
         if value(5) < 0.5 || rnd(absolute, 11) >= f64::from(value(2).clamp(0.0, 1.0)) {

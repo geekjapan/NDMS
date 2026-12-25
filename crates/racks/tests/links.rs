@@ -314,3 +314,49 @@ fn midi_child_edits_keep_encoded_slots_and_copy_the_arp_target() {
     assert!(duplicate_child(&mut manifest, owner, -1000, 0, false, 1, 1, 2).is_err());
     assert_eq!(manifest, before);
 }
+
+#[test]
+fn cross_chain_transfer_keeps_audio_and_midi_routes_attached() {
+    let mut manifest = json!({"tracks": [
+        {
+            "type":1, "instrument":{"kind":3},
+            "nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":1}],
+            "nestedCcRoutes":[{"host":-1,"chain":0,"index":0,"destDevice":-1,"destChain":0,
+                "destSlot":0,"param":2}],
+            "midiEffects":[{"kind":0,"ccDestDevice":-1,"ccDestChain":0,"ccDestSlot":0,"ccDestParam":1}],
+            "automation":[{"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":3},
+                {"target":4,"deviceIndex":-1,"chain":0,"slot":-1001,"paramIndex":2}],
+            "cvLinks":[{"sourceKind":1,"sourceDevice":-1,"sourceChain":0,"sourceSlot":0,
+                "sourceParam":1,"device":-1,"targetChain":0,"targetSlot":1,"param":5}]
+        },
+        {"type":0,"modulators":[{"id":8}],"cvLinks":[{"source":8,"targetTrack":0,"device":-1,
+            "targetChain":0,"targetSlot":0,"param":3}]}
+    ]});
+    let owner = LinkOwner::Track(0);
+    ndms_racks::links::transfer_child(&mut manifest, owner, -1, 0, false, 0, 2, (1, 2)).unwrap();
+    ndms_racks::links::transfer_child(&mut manifest, owner, -1, 0, true, 0, 2, (1, 1)).unwrap();
+    let track = &manifest["tracks"][0];
+    assert_eq!(track["nestedSidechains"][0]["chain"], 1);
+    assert_eq!(track["nestedSidechains"][0]["slot"], 2);
+    assert_eq!(track["nestedCcRoutes"][0]["chain"], 1);
+    assert_eq!(track["nestedCcRoutes"][0]["index"], 1);
+    assert_eq!(track["nestedCcRoutes"][0]["destChain"], 1);
+    assert_eq!(track["nestedCcRoutes"][0]["destSlot"], 2);
+    assert_eq!(track["midiEffects"][0]["ccDestChain"], 1);
+    assert_eq!(track["midiEffects"][0]["ccDestSlot"], 2);
+    assert_eq!(track["automation"][0]["chain"], 1);
+    assert_eq!(track["automation"][0]["slot"], 2);
+    assert_eq!(track["automation"][1]["chain"], 0);
+    assert_eq!(track["automation"][1]["slot"], -1000);
+    assert_eq!(track["cvLinks"][0]["sourceChain"], 1);
+    assert_eq!(track["cvLinks"][0]["sourceSlot"], 2);
+    assert_eq!(track["cvLinks"][0]["targetSlot"], 0);
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["targetChain"], 1);
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["targetSlot"], 2);
+    let before = manifest.clone();
+    assert!(
+        ndms_racks::links::transfer_child(&mut manifest, owner, -1, 0, false, 0, 1, (0, 1))
+            .is_err()
+    );
+    assert_eq!(manifest, before);
+}
