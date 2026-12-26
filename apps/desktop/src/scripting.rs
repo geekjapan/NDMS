@@ -6,8 +6,9 @@ use std::sync::{Arc, mpsc};
 use eframe::egui::{self, Context, ScrollArea, Ui};
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
-    BundleScript, BundleScriptKind, Cancellation, RunResult, ScriptError, ScriptHost,
-    ScriptInspection, StagedRun, ToolAccess, ToolDeclaration, review_session_script,
+    BundleScript, BundleScriptKind, Cancellation, ListenerSession, RunResult, ScriptError,
+    ScriptHost, ScriptInspection, ScriptRun, StagedRun, ToolAccess, ToolDeclaration,
+    review_session_script,
 };
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::Value;
@@ -15,6 +16,7 @@ use serde_json::Value;
 use crate::theme;
 
 mod authoring;
+mod event_watch;
 
 const PAGE_BYTES: usize = 4096;
 const OUTPUT_LIMIT: usize = 8192;
@@ -24,6 +26,7 @@ pub(crate) struct ScriptPanel {
     scope: Option<(u64, PathBuf)>,
     review: Option<Review>,
     pending: Option<Pending>,
+    watch: Option<event_watch::EventWatch>,
     feedback: Option<Result<Completion, String>>,
     draft: Option<authoring::Draft>,
     mcp_draft: Option<authoring::McpDraft>,
@@ -53,6 +56,8 @@ enum Intent {
     ToggleSourceShare,
     Run,
     Cancel,
+    StartWatch,
+    StopWatch,
 }
 
 struct Review {
@@ -84,16 +89,54 @@ struct Completion {
     edited: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Inspect,
+    Run,
+    Event,
+}
+
 struct Pending {
     stamp: Stamp,
     cancel: Cancellation,
-    inspect: bool,
+    purpose: Purpose,
     result: mpsc::Receiver<Result<StagedRun, ScriptError>>,
+}
+
+impl Pending {
+    fn spawn(
+        session: &ProjectSession,
+        ctx: &Context,
+        host: ScriptHost,
+        run: ScriptRun,
+        cancel: Cancellation,
+        purpose: Purpose,
+    ) -> Result<Self, String> {
+        let worker_cancel = cancel.clone();
+        let (sender, result) = mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::Builder::new()
+            .name("ndms-script-control".into())
+            .spawn(move || {
+                let _ = sender.send(host.execute(run, &worker_cancel));
+                wake.request_repaint();
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            stamp: session.stamp(),
+            cancel,
+            purpose,
+            result,
+        })
+    }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        // A watch owns one cancellation token across all its events.
+        if self.purpose != Purpose::Event {
+            self.cancel.cancel();
+        }
     }
 }
 
@@ -281,6 +324,7 @@ impl ScriptPanel {
     }
 
     pub(crate) fn revoke_review(&mut self) {
+        self.stop_event_watch();
         if let Some(review) = &mut self.review {
             review.revoke();
         }
@@ -307,14 +351,12 @@ impl ScriptPanel {
             });
         }
         let mut intent = None;
+        let busy = self.busy();
         let scripts = entries(session.document());
         self.show_mcp_draft(ui, session, &mut intent);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(
-                    self.pending.is_none(),
-                    theme::quiet_button("New script or tool"),
-                )
+                .add_enabled(!busy, theme::quiet_button("New script or tool"))
                 .clicked()
             {
                 intent = Some(Intent::New);
@@ -346,7 +388,7 @@ impl ScriptPanel {
                                         .is_some_and(|review| review.bundle.index() == index);
                                     if ui
                                         .add_enabled(
-                                            self.pending.is_none() && supported.is_ok(),
+                                            !busy && supported.is_ok(),
                                             theme::quiet_button(if selected {
                                                 "Reload"
                                             } else {
@@ -361,7 +403,7 @@ impl ScriptPanel {
                                     if authoring::has_editable_id(entry.0)
                                         && ui
                                             .add_enabled(
-                                                self.pending.is_none() && supported.is_ok(),
+                                                !busy && supported.is_ok(),
                                                 theme::quiet_button("Edit"),
                                             )
                                             .on_hover_text(format!("Edit {}", entry.label()))
@@ -454,33 +496,29 @@ impl ScriptPanel {
                         intent = Some(Intent::Revoke);
                     }
                     if ui
-                        .add_enabled(
-                            enabled && self.pending.is_none(),
-                            theme::quiet_button("Inspect tool"),
-                        )
+                        .add_enabled(enabled && !busy, theme::quiet_button("Inspect tool"))
                         .clicked()
                     {
                         intent = Some(Intent::Inspect);
                     }
                     if ui
-                        .add_enabled(
-                            enabled && self.pending.is_none(),
-                            theme::primary_button("Run script"),
-                        )
+                        .add_enabled(enabled && !busy, theme::primary_button("Run script"))
                         .clicked()
                     {
                         intent = Some(Intent::Run);
                     }
                 } else if ui
                     .add_enabled(
-                        enabled && self.pending.is_none(),
+                        enabled && !busy,
                         theme::primary_button("Approve these bytes"),
                     )
                     .clicked()
                 {
                     intent = Some(Intent::Approve);
                 }
-                if let Some(pending) = &self.pending {
+                if let Some(pending) = &self.pending
+                    && pending.purpose != Purpose::Event
+                {
                     let cancelled = pending.cancel.is_cancelled();
                     if ui
                         .add_enabled(!cancelled, theme::quiet_button("Cancel run"))
@@ -491,11 +529,14 @@ impl ScriptPanel {
                     ui.spinner();
                     ui.label(if cancelled {
                         "Stopping…"
-                    } else if pending.inspect {
+                    } else if pending.purpose == Purpose::Inspect {
                         "Inspecting in sandbox…"
                     } else {
                         "Running in sandbox…"
                     });
+                } else if self.pending.is_some() && self.watch.is_none() {
+                    ui.spinner();
+                    ui.label("Stopping event watch…");
                 }
             });
             if let Some(inspection) = review
@@ -520,11 +561,34 @@ impl ScriptPanel {
                     }
                     if !inspection.listeners.is_empty() {
                         ui.label(theme::secondary(format!(
-                            "{} listener declarations · inactive",
+                            "{} listener declarations",
                             inspection.listeners.len(),
                         )));
                     }
                 });
+            }
+            if let Some(watch) = &self.watch {
+                if let Some(action) = watch.show(ui, session, self.pending.is_some()) {
+                    intent = Some(action);
+                }
+            } else if let Some(inspection) = review
+                .inspection
+                .as_ref()
+                .filter(|inspection| inspection.stamp == session.stamp())
+                && !inspection.listeners.is_empty()
+            {
+                if ui
+                    .add_enabled(
+                        enabled && !busy && event_watch::has_transport_listener(inspection),
+                        theme::quiet_button("Start event watch"),
+                    )
+                    .clicked()
+                {
+                    intent = Some(Intent::StartWatch);
+                }
+                ui.label(theme::secondary(
+                    "Watches playback start and stop while this panel is open. Restore previews appear here. Keep listeners create undoable edits.",
+                ));
             }
             if review.shareable_declaration().is_some()
                 && scripts
@@ -584,7 +648,7 @@ impl ScriptPanel {
                 ui.label(theme::secondary(
                     "JSON object. Omitted values use the script’s defaults.",
                 ));
-                ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
                     crate::theme::text_edit(
                         ui,
                         egui::TextEdit::multiline(&mut review.arguments)
@@ -609,6 +673,12 @@ impl ScriptPanel {
                     theme::GREEN,
                     if completion.edited {
                         "Edits applied. Undo reverts the entire run."
+                    } else if self
+                        .watch
+                        .as_ref()
+                        .is_some_and(|watch| watch.listener.preview(session).is_some())
+                    {
+                        "Temporary preview updated."
                     } else {
                         "Script completed without edits."
                     },
@@ -643,7 +713,7 @@ impl ScriptPanel {
             || (action.stamp != session.stamp()
                 && !matches!(
                     action.intent,
-                    Intent::Cancel | Intent::Revoke | Intent::Unpublish
+                    Intent::Cancel | Intent::Revoke | Intent::Unpublish | Intent::StopWatch
                 ))
         {
             self.feedback = Some(Err("The project changed. Try the action again.".into()));
@@ -675,8 +745,10 @@ impl ScriptPanel {
                 self.author(intent, session)?;
             }
             Intent::Review(index) => {
-                if self.pending.is_some() {
-                    return Err("Stop the current run before reviewing a script.".into());
+                if self.busy() {
+                    return Err(
+                        "Stop the current run or event watch before reviewing a script.".into(),
+                    );
                 }
                 if let Some(mut review) = self.review.take() {
                     review.revoke();
@@ -684,6 +756,8 @@ impl ScriptPanel {
                 self.review = Some(Review::load(session, index)?);
             }
             Intent::Revoke => self.revoke_review(),
+            Intent::StartWatch => self.start_event_watch(session)?,
+            Intent::StopWatch => self.stop_event_watch(),
             Intent::Cancel => {
                 if let Some(pending) = &self.pending {
                     pending.cancel.cancel();
@@ -716,8 +790,8 @@ impl ScriptPanel {
                 }));
             }
             Intent::Approve | Intent::Inspect | Intent::Run => {
-                if self.pending.is_some() {
-                    return Err("A script is already running.".into());
+                if self.busy() {
+                    return Err("A script or event watch is already running.".into());
                 }
                 let review = self.verified_review(session)?;
                 if matches!(intent, Intent::Approve) {
@@ -739,27 +813,26 @@ impl ScriptPanel {
                         host.prepare_bundle(session, &review.bundle, arguments)
                     }
                     .map_err(|error| error.to_string())?;
-                    let cancel = Cancellation::default();
-                    let worker_cancel = cancel.clone();
-                    let (sender, result) = mpsc::channel();
-                    let wake = ctx.clone();
-                    std::thread::Builder::new()
-                        .name("ndms-script-control".into())
-                        .spawn(move || {
-                            let _ = sender.send(host.execute(run, &worker_cancel));
-                            wake.request_repaint();
-                        })
-                        .map_err(|error| error.to_string())?;
-                    self.pending = Some(Pending {
-                        stamp: session.stamp(),
-                        cancel,
-                        inspect,
-                        result,
-                    });
+                    self.pending = Some(Pending::spawn(
+                        session,
+                        ctx,
+                        host,
+                        run,
+                        Cancellation::default(),
+                        if inspect {
+                            Purpose::Inspect
+                        } else {
+                            Purpose::Run
+                        },
+                    )?);
                 }
             }
         }
         Ok(())
+    }
+
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.watch.is_some()
     }
 
     fn verified_review(&mut self, session: &ProjectSession) -> Result<&mut Review, String> {
@@ -774,24 +847,30 @@ impl ScriptPanel {
     pub(crate) fn poll(&mut self, session: &mut ProjectSession, ctx: &Context) -> bool {
         self.sync_project(session);
         let stamp = session.stamp();
+        if self
+            .watch
+            .as_ref()
+            .is_some_and(|watch| watch.stamp != stamp)
+        {
+            self.stop_event_watch();
+        }
         if self.last_polled.replace(stamp) != Some(stamp)
             && let Some(review) = &mut self.review
             && review.approval.is_some()
             && let Err(error) = review.verify(session)
         {
-            review.revoke();
-            self.pending = None;
+            self.revoke_review();
             self.feedback = Some(Err(format!("{error} Review the source again.")));
             ctx.request_repaint();
         }
         let Some(pending) = &self.pending else {
             return false;
         };
-        if pending.stamp != stamp {
-            self.pending = None;
-            self.feedback = Some(Err("Run discarded because the project changed.".into()));
-            ctx.request_repaint();
-            return false;
+        let stale = pending.stamp != stamp;
+        if stale {
+            pending.cancel.cancel();
+            self.feedback
+                .get_or_insert_with(|| Err("Run discarded because the project changed.".into()));
         }
         let result = match pending.result.try_recv() {
             Ok(result) => result.map_err(|error| error.to_string()),
@@ -801,6 +880,15 @@ impl ScriptPanel {
             }
         };
         let pending = self.pending.take().expect("run is pending");
+        if stale {
+            ctx.request_repaint();
+            return false;
+        }
+        if pending.purpose == Purpose::Event {
+            let edited = self.finish_event(session, result);
+            ctx.request_repaint();
+            return edited;
+        }
         let outcome = result.and_then(|staged| {
             if pending.cancel.is_cancelled() {
                 return Err("Script run cancelled.".into());
@@ -810,7 +898,7 @@ impl ScriptPanel {
                 .approval
                 .as_ref()
                 .ok_or("Script approval was revoked.")?;
-            if pending.inspect {
+            if pending.purpose == Purpose::Inspect {
                 review.inspection = Some(
                     host.finish_inspection(staged, &pending.cancel)
                         .map_err(|error| error.to_string())?,

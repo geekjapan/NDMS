@@ -43,10 +43,12 @@ impl Desktop {
                 actions.push(Action::Studio(action));
             }
             self.floating_clip_editor(ctx, actions);
+            self.floating_device_editor(ctx, actions);
             if self.show_mixer && self.detached {
                 self.mixer_window(ctx, actions);
             }
         } else {
+            self.device_editor.close_window();
             self.welcome(ctx, actions);
         }
         if self.modal.is_none()
@@ -822,7 +824,7 @@ impl Desktop {
                     let group = group.trim();
                     group.eq_ignore_ascii_case("all") || group.eq_ignore_ascii_case("scripting")
                 });
-            egui::Window::new("Scripts")
+            let window = egui::Window::new("Scripts")
                 .open(&mut self.scripts_visible)
                 .default_size([660.0, 466.0])
                 .vscroll(true)
@@ -834,6 +836,9 @@ impl Desktop {
                         actions.push(Action::Script(action));
                     }
                 });
+            if window.is_none_or(|window| window.inner.is_none()) {
+                self.scripts.stop_event_watch();
+            }
         }
     }
 
@@ -957,7 +962,38 @@ impl Desktop {
         }
     }
 
+    fn device_editing_blocked(&self) -> bool {
+        self.modal.is_some()
+            || self.settings.is_open()
+            || self.recording.capturing()
+            || self.after_export.is_some()
+            || self.exit_approved
+    }
+
+    fn floating_device_editor(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if self.exit_approved {
+            self.device_editor.close_window();
+            return;
+        }
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let blocked = self.device_editing_blocked();
+        let mut commands = Vec::new();
+        self.device_editor.show_window(
+            ctx,
+            &workspace.session,
+            self.settings.preview().language,
+            blocked,
+            &mut commands,
+        );
+        if !commands.is_empty() {
+            actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
+        }
+    }
+
     fn inspect(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let blocked = self.device_editing_blocked();
         let language = self.settings.preview().language;
         let tr = |s: &'static str| language.text(s);
         let workspace = self
@@ -992,12 +1028,15 @@ impl Desktop {
                 ui.separator();
                 if self.inspector == Inspector::Devices {
                     let mut commands = Vec::new();
-                    self.device_editor.show(
-                        ui,
-                        &workspace.session,
-                        workspace.selected_track(),
-                        &mut commands,
-                    );
+                    ui.add_enabled_ui(!blocked, |ui| {
+                        self.device_editor.show_dock(
+                            ui,
+                            &workspace.session,
+                            workspace.selected_track(),
+                            language,
+                            &mut commands,
+                        );
+                    });
                     if !commands.is_empty() {
                         actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
                     }

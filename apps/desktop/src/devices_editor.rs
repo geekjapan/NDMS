@@ -21,6 +21,7 @@ mod parameters;
 ))]
 mod plugins;
 mod racks;
+mod window;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
 use parameters::{AutomationEditor, parameter_groups, parameters};
@@ -55,6 +56,7 @@ pub(crate) struct BinarySelection {
 #[derive(Default)]
 pub(crate) struct DeviceEditor {
     selected: Option<DeviceId>,
+    location: window::EditorLocation,
     compare: Compare,
     instrument_values: Option<InstrumentValues>,
     automation_support: Option<AutomationSupport>,
@@ -151,6 +153,12 @@ impl DeviceEditorEdit {
 impl DeviceEditor {
     pub(crate) fn clear_compare(&mut self) {
         self.compare = Compare::default();
+    }
+
+    pub(crate) fn reset_project(&mut self) {
+        self.clear_compare();
+        self.selected = None;
+        self.close_window();
     }
 
     pub(crate) fn prune_compare(&mut self, session: &ProjectSession) {
@@ -299,6 +307,15 @@ impl DeviceEditor {
     }
 
     pub(crate) fn refresh(&mut self, session: &ProjectSession, track: Option<TrackId>) {
+        self.refresh_device(session, track, self.selected);
+    }
+
+    fn refresh_device(
+        &mut self,
+        session: &ProjectSession,
+        track: Option<TrackId>,
+        selected: Option<DeviceId>,
+    ) {
         let stamp = session.stamp();
         let node = track
             .and_then(|track| session.track_index(track))
@@ -324,23 +341,8 @@ impl DeviceEditor {
 
         let selected = track
             .zip(node)
-            .zip(self.selected)
-            .and_then(|((track, node), id)| {
-                [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
-                    .into_iter()
-                    .find_map(|stage| {
-                        stage_values(node, stage)
-                            .iter()
-                            .enumerate()
-                            .find(|(slot, _)| session.device_id(track, stage, *slot) == Some(id))
-                            .map(|(slot, value)| Card {
-                                id,
-                                stage,
-                                slot,
-                                value,
-                            })
-                    })
-            });
+            .zip(selected)
+            .and_then(|((track, node), id)| find_card(session, track, node, id));
         self.racks.refresh(session.document(), stamp, selected);
         if let Some(card) =
             selected.filter(|card| card.stage == DeviceKind::Audio && rack_kind(*card).is_none())
@@ -363,6 +365,17 @@ impl DeviceEditor {
         session: &ProjectSession,
         selected_track: Option<TrackId>,
         commands: &mut Vec<Command>,
+    ) {
+        self.show_chain(ui, session, selected_track, commands, None);
+    }
+
+    fn show_chain(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        selected_track: Option<TrackId>,
+        commands: &mut Vec<Command>,
+        dock: Option<window::DockControls>,
     ) {
         let Some((track, index)) =
             selected_track.and_then(|track| session.track_index(track).map(|index| (track, index)))
@@ -441,20 +454,44 @@ impl DeviceEditor {
                                     node,
                                     len: values.len(),
                                 };
-                                ui.push_id(id, |ui| self.card(ui, card, chain, commands));
+                                self.card(ui, card, chain, commands, dock);
                             }
                         }
                     });
                     ui.add_space(5.0);
                 }
             });
-        self.racks
-            .show_confirmation(ui.ctx(), session, track, commands);
+        if ui.is_enabled() {
+            self.racks
+                .show_confirmation(ui.ctx(), session, track, commands);
+        }
     }
 
-    fn card(&mut self, ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
+    fn card(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        commands: &mut Vec<Command>,
+        dock: Option<window::DockControls>,
+    ) {
+        ui.scope_builder(
+            egui::UiBuilder::new().id(("device-card", chain.session.stamp().generation, card.id)),
+            |ui| self.card_contents(ui, card, chain, commands, dock),
+        );
+    }
+
+    fn card_contents(
+        &mut self,
+        ui: &mut Ui,
+        card: Card<'_>,
+        chain: Chain<'_>,
+        commands: &mut Vec<Command>,
+        dock: Option<window::DockControls>,
+    ) {
         let name = card_name(card);
-        let open = self.selected == Some(card.id);
+        let in_window = self.location.is_detached() && dock.is_none();
+        let open = self.selected == Some(card.id) || in_window;
         let bypassed = card.value["bypassed"].as_bool().unwrap_or(false);
         theme::panel(if open { SELECTED } else { PANEL }, 8, 6)
             .corner_radius(4.0)
@@ -470,6 +507,12 @@ impl DeviceEditor {
                         .truncate()
                         .min_size(egui::vec2(ui.available_width(), 22.0)),
                 );
+                ui.push_id("pop-out-control", |ui| {
+                    if let Some(dock) = dock {
+                        self.pop_out_control(ui, card, chain, dock);
+                    }
+                });
+
                 let plugin = kind(card) == Some(-1) || card.value["pluginId"].is_string();
                 let instrument = self
                     .instrument_values
@@ -488,7 +531,7 @@ impl DeviceEditor {
                             .menu(ui, card, chain.session.stamp(), instrument);
                     });
                 }
-                if title.on_hover_text(&name).clicked() {
+                if title.on_hover_text(&name).clicked() && !in_window {
                     self.selected = if open { None } else { Some(card.id) };
                     ui.ctx().request_repaint();
                 }
@@ -664,6 +707,28 @@ struct Chain<'a> {
     tracks: &'a [Value],
     node: &'a Value,
     len: usize,
+}
+
+fn find_card<'a>(
+    session: &ProjectSession,
+    track: TrackId,
+    node: &'a Value,
+    id: DeviceId,
+) -> Option<Card<'a>> {
+    [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
+        .into_iter()
+        .find_map(|stage| {
+            stage_values(node, stage)
+                .iter()
+                .enumerate()
+                .find(|(slot, _)| session.device_id(track, stage, *slot) == Some(id))
+                .map(|(slot, value)| Card {
+                    id,
+                    stage,
+                    slot,
+                    value,
+                })
+        })
 }
 
 fn stage_label(stage: DeviceKind) -> &'static str {

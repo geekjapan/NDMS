@@ -221,9 +221,13 @@ impl ListenerSession {
         }
     }
 
+    pub fn clear_preview(&mut self) {
+        self.preview = None;
+    }
+
     pub fn stop(&mut self) {
         self.cancel.cancel();
-        self.preview = None;
+        self.clear_preview();
     }
 }
 

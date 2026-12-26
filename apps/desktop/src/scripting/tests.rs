@@ -122,3 +122,265 @@ fn patch_review_keeps_original_json_and_shows_validation_errors() {
     assert!(invalid.validation_error.is_some());
     assert!(invalid.approval.is_none());
 }
+
+#[cfg(target_os = "macos")]
+mod cancellation;
+
+#[test]
+fn project_edit_requests_cancellation_and_waits_for_worker_completion() {
+    let (_directory, _, mut session) = fixture(b"// synthetic");
+    let mut panel = ScriptPanel::default();
+    let ctx = Context::default();
+    panel.sync_project(&session);
+    let cancel = Cancellation::default();
+    let (sender, result) = mpsc::channel();
+    panel.pending = Some(Pending {
+        stamp: session.stamp(),
+        cancel: cancel.clone(),
+        purpose: Purpose::Run,
+        result,
+    });
+
+    let edited = session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 140.0 }])
+        .unwrap();
+    assert!(!panel.poll(&mut session, &ctx));
+    assert!(cancel.is_cancelled());
+    assert!(
+        panel.pending.is_some(),
+        "the worker has not finished stopping"
+    );
+    assert!(panel.handle(Intent::Run, &mut session, &ctx).is_err());
+
+    sender.send(Err(ScriptError::Cancelled)).unwrap();
+    assert!(!panel.poll(&mut session, &ctx));
+    assert!(panel.pending.is_none());
+    assert_eq!(session.stamp(), edited);
+    assert!(
+        panel
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .err()
+            .unwrap()
+            .contains("project changed")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
+    use std::time::{Duration, Instant};
+
+    let (_directory, _, mut session) = fixture(
+        br#"
+        on('transportStart', ({beat}) => {
+            nota.set_tempo({bpm: 150 + beat});
+            log('start');
+        });
+        on('transportStop', () => {
+            nota.set_tempo({bpm: 200});
+            log('stop');
+        });
+        "#,
+    );
+    let mut panel = ScriptPanel::default();
+    let ctx = Context::default();
+    let dispatch = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent| {
+        panel.dispatch(
+            ScriptAction {
+                stamp: session.stamp(),
+                intent,
+            },
+            session,
+            &ctx,
+        );
+    };
+    let wait = |panel: &mut ScriptPanel, session: &mut ProjectSession, playing| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while panel.pending.is_some() {
+            assert!(Instant::now() < deadline, "event worker did not stop");
+            panel.poll_with_transport(session, &ctx, playing, 0.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let preview = |panel: &ScriptPanel, session: &ProjectSession| {
+        panel.watch.as_ref().and_then(|watch| {
+            watch.listener.preview(session)?.manifest()["transport"]["bpm"].as_f64()
+        })
+    };
+    let stamp = session.stamp();
+    let manifest = session.document().manifest().clone();
+
+    dispatch(&mut panel, &mut session, Intent::Review(0));
+    dispatch(&mut panel, &mut session, Intent::StartWatch);
+    assert!(panel.watch.is_none());
+    dispatch(&mut panel, &mut session, Intent::Approve);
+    dispatch(&mut panel, &mut session, Intent::Inspect);
+    wait(&mut panel, &mut session, false);
+    dispatch(&mut panel, &mut session, Intent::StartWatch);
+    assert!(panel.watch.is_some());
+    panel.poll_with_transport(&mut session, &ctx, false, 0.0);
+    assert!(panel.pending.is_none());
+
+    panel.poll_with_transport(&mut session, &ctx, true, 2.0);
+    assert!(panel.pending.is_some());
+    wait(&mut panel, &mut session, true);
+    assert_eq!(preview(&panel, &session), Some(152.0));
+    assert_eq!(session.document().manifest(), &manifest);
+
+    panel.poll_with_transport(&mut session, &ctx, false, 4.0);
+    assert!(preview(&panel, &session).is_none());
+    wait(&mut panel, &mut session, false);
+    assert!(matches!(panel.feedback.as_ref(), Some(Ok(result)) if result.outcome.log == ["stop"]));
+    assert!(preview(&panel, &session).is_none());
+
+    panel.poll_with_transport(&mut session, &ctx, true, 1.0);
+    wait(&mut panel, &mut session, true);
+    assert_eq!(preview(&panel, &session), Some(151.0));
+    dispatch(&mut panel, &mut session, Intent::StopWatch);
+    assert!(panel.watch.is_none());
+    panel.poll_with_transport(&mut session, &ctx, false, 0.0);
+    assert!(panel.pending.is_none());
+
+    dispatch(&mut panel, &mut session, Intent::StartWatch);
+    panel.poll_with_transport(&mut session, &ctx, false, 0.0);
+    panel.poll_with_transport(&mut session, &ctx, true, 0.0);
+    assert!(panel.pending.is_some());
+    // Same call as closing the Scripts panel in the Desktop.
+    panel.stop_event_watch();
+    wait(&mut panel, &mut session, true);
+    assert!(panel.watch.is_none());
+    assert!(panel.feedback.is_none());
+
+    dispatch(&mut panel, &mut session, Intent::StartWatch);
+    panel.poll_with_transport(&mut session, &ctx, false, 0.0);
+    panel.poll_with_transport(&mut session, &ctx, true, 7.0);
+    assert!(panel.pending.is_some());
+    panel.poll_with_transport(&mut session, &ctx, false, 8.0);
+    panel.poll_with_transport(&mut session, &ctx, true, 9.0);
+    wait(&mut panel, &mut session, true);
+    assert_eq!(preview(&panel, &session), Some(159.0));
+
+    panel.poll_with_transport(&mut session, &ctx, false, 10.0);
+    assert!(panel.pending.is_some());
+    dispatch(&mut panel, &mut session, Intent::Revoke);
+    wait(&mut panel, &mut session, false);
+    assert!(panel.watch.is_none());
+    assert!(panel.review.as_ref().unwrap().approval.is_none());
+    dispatch(&mut panel, &mut session, Intent::StartWatch);
+    assert!(panel.watch.is_none());
+
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert!(!session.can_undo());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+fn collapsing_scripts_window_stops_watch_and_reopening_leaves_it_stopped() {
+    use std::time::{Duration, Instant};
+
+    use crate::{Action, Desktop, Workspace};
+    use egui::accesskit::{Action as AccessAction, ActionRequest, NodeId};
+
+    let (_directory, _, session) = fixture(b"on('transportStart', () => log('started'));");
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.workspace = Some(Workspace::new(session.document().clone(), &ctx, false));
+    desktop.scripts_visible = true;
+
+    let frame = |desktop: &mut Desktop, click: Option<NodeId>| {
+        let mut actions = Vec::new();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                events: click
+                    .map(|target| {
+                        egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: AccessAction::Click,
+                            target,
+                            data: None,
+                        })
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            |ctx| desktop.draw(ctx, &mut actions),
+        );
+        for action in actions {
+            if let Action::Script(_) = action {
+                desktop.dispatch(action, &ctx);
+            }
+        }
+        output.platform_output.accesskit_update.unwrap().nodes
+    };
+    let collapse: NodeId = egui::Id::new("Scripts").with("collapsing").value().into();
+    let initial = frame(&mut desktop, None);
+    assert!(
+        initial
+            .iter()
+            .any(|(id, node)| *id == collapse && node.label() == Some("Hide"))
+    );
+
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    for intent in [Intent::Review(0), Intent::Approve, Intent::Inspect] {
+        desktop.scripts.dispatch(
+            ScriptAction {
+                stamp: session.stamp(),
+                intent,
+            },
+            session,
+            &ctx,
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while desktop.scripts.pending.is_some() {
+        assert!(Instant::now() < deadline);
+        desktop.scripts.poll(session, &ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    desktop.scripts.dispatch(
+        ScriptAction {
+            stamp: session.stamp(),
+            intent: Intent::StartWatch,
+        },
+        session,
+        &ctx,
+    );
+    assert!(desktop.scripts.watch.is_some());
+
+    frame(&mut desktop, None);
+    frame(&mut desktop, Some(collapse));
+    let collapsed = frame(&mut desktop, None);
+    assert!(
+        collapsed
+            .iter()
+            .any(|(id, node)| *id == collapse && node.label() == Some("Show"))
+    );
+    assert!(desktop.scripts_visible);
+    assert!(desktop.scripts.watch.is_none());
+    frame(&mut desktop, Some(collapse));
+    let reopened = frame(&mut desktop, None);
+    assert!(
+        reopened
+            .iter()
+            .any(|(id, node)| *id == collapse && node.label() == Some("Hide"))
+    );
+    assert!(
+        reopened
+            .iter()
+            .any(|(_, node)| node.label() == Some("Start event watch"))
+    );
+    assert!(desktop.scripts.watch.is_none());
+}

@@ -357,7 +357,7 @@ impl ScriptPanel {
                     super::display_source(&draft.request)
                 ));
                 if ui
-                    .add_enabled(self.pending.is_none(), theme::quiet_button(label))
+                    .add_enabled(!self.busy(), theme::quiet_button(label))
                     .clicked()
                 {
                     *intent = Some(Intent::ReviewMcpDraft);
@@ -374,8 +374,8 @@ impl ScriptPanel {
         intent: Intent,
         session: &mut ProjectSession,
     ) -> Result<(), String> {
-        if self.pending.is_some() {
-            return Err("Stop the current run before editing a script.".into());
+        if self.busy() {
+            return Err("Stop the current run or event watch before editing a script.".into());
         }
         match intent {
             Intent::New | Intent::Edit(_) => {

@@ -549,7 +549,7 @@ impl Desktop {
         }
         self.playback.replace_project();
         self.browser.cancel_or_reset();
-        self.device_editor.clear_compare();
+        self.device_editor.reset_project();
         self.reset_connections();
         self.editor_visible = false;
         self.view = View::Arrangement;
@@ -1529,6 +1529,14 @@ impl Desktop {
     }
 
     fn poll_panels(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        if !self.scripts_visible
+            || self.modal.is_some()
+            || self.exit_approved
+            || self.recording.capturing()
+        {
+            self.scripts.stop_event_watch();
+        }
         if self.modal.is_some() || self.exit_approved || self.recording.capturing() {
             return;
         }
@@ -1541,7 +1549,12 @@ impl Desktop {
             .browser
             .pump(ctx, &mut workspace.session, track, self.playback.beat);
         #[cfg(target_os = "macos")]
-        self.scripts.poll(&mut workspace.session, ctx);
+        self.scripts.poll_with_transport(
+            &mut workspace.session,
+            ctx,
+            self.playback.playing,
+            self.playback.beat,
+        );
         if workspace.session.stamp() != previous {
             self.revision_changed(ctx);
         }
@@ -1860,13 +1873,6 @@ impl eframe::App for Desktop {
             if let Some(approval) = self.device_editor.poll_runtime_approval() {
                 deferred.push(Action::HostedApproval(approval));
             }
-        }
-        if self.inspector == Inspector::Devices
-            && self.show_inspector
-            && let Some(workspace) = &self.workspace
-        {
-            self.device_editor
-                .refresh(&workspace.session, workspace.selected_track());
         }
         let title = self.workspace.as_ref().map_or_else(
             || "NDMS".to_owned(),

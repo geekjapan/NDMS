@@ -512,3 +512,101 @@ fn track_creation_patch_can_feed_its_id_to_a_following_edit() {
     patch["blocks"][0]["type"] = json!("event.bar");
     assert!(ndms_scripts::validate_tool_patch(&patch.to_string()).is_err());
 }
+
+#[test]
+fn stopping_event_watch_preserves_full_history_and_rejects_late_events() {
+    use std::time::{Duration, Instant};
+
+    let (_scratch, _bundle, mut session) =
+        bundle("script", r#"on("beat", () => nota.set_tempo({bpm: 200}));"#);
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let mut samples = Vec::new();
+    for full_history in [false, true] {
+        if full_history {
+            for entry in 1..=128 {
+                session
+                    .apply(
+                        session.stamp(),
+                        &[Command::SetTempo {
+                            bpm: 120.0 + f64::from(entry) / 2.0,
+                        }],
+                    )
+                    .unwrap();
+            }
+            session.mark_saved();
+            for _ in 0..32 {
+                session.undo(session.stamp()).unwrap();
+            }
+        }
+        let inspection = inspect(&host, &session, &review);
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        let dirty = session.is_dirty();
+        samples.clear();
+        for _ in 0..20 {
+            let mut watch = host
+                .start_listeners(&session, &review, &inspection)
+                .unwrap();
+            let run = watch
+                .prepare_event(&host, &session, "beat", json!({"beat":2}))
+                .unwrap()
+                .unwrap();
+            let staged = host.execute(run, watch.cancellation()).unwrap();
+            watch.apply_event(&host, &mut session, staged).unwrap();
+            assert_eq!(
+                watch.preview(&session).unwrap().manifest()["transport"]["bpm"],
+                200.0
+            );
+            let next = watch
+                .prepare_event(&host, &session, "beat", json!({"beat":3}))
+                .unwrap()
+                .unwrap();
+            let late = host.execute(next, watch.cancellation()).unwrap();
+
+            let start = Instant::now();
+            watch.stop();
+            assert!(watch.preview(&session).is_none());
+            assert!(matches!(
+                watch.prepare_event(&host, &session, "beat", json!({"beat":4})),
+                Err(ScriptError::Cancelled)
+            ));
+            assert!(matches!(
+                watch.apply_event(&host, &mut session, late),
+                Err(ScriptError::Cancelled)
+            ));
+            assert_eq!(session.stamp(), stamp);
+            assert_eq!(session.document().manifest(), &before);
+            assert_eq!(session.is_dirty(), dirty);
+            let elapsed = start.elapsed();
+            samples.push(elapsed);
+            println!(
+                "watch_stop full_history={full_history} elapsed_ms={:.3}",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        samples.sort_unstable();
+        let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+        let max = *samples.last().unwrap();
+        println!(
+            "watch_stop full_history={full_history} n={} p95_ms={:.3} max_ms={:.3}",
+            samples.len(),
+            p95.as_secs_f64() * 1000.0,
+            max.as_secs_f64() * 1000.0
+        );
+        assert!(max <= Duration::from_millis(500));
+    }
+
+    for entry in (0..96).rev() {
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(tempo(&session), 120.0 + f64::from(entry) / 2.0);
+    }
+    assert!(!session.can_undo());
+    for entry in 1..=128 {
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(tempo(&session), 120.0 + f64::from(entry) / 2.0);
+    }
+    assert!(!session.can_redo());
+    assert!(!session.is_dirty());
+}
