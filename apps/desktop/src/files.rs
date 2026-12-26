@@ -227,7 +227,7 @@ impl ExportJob {
                         )
                     }
                     Some(plan) if plan.is_active() => {
-                        #[cfg(unix)]
+                        #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
                         {
                             mode.write_with(
                                 &document,
@@ -237,7 +237,7 @@ impl ExportJob {
                                 |doc, rate| plan.prepare_offline(doc, rate, &worker_cancel),
                             )
                         }
-                        #[cfg(not(unix))]
+                        #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
                         {
                             Err(ExportError::Invalid(
                                 "Hosted plug-in export is unavailable on this platform.",
