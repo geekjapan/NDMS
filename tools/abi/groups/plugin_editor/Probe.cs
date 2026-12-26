@@ -18,7 +18,8 @@ Check(PluginHost.DrainEditorKeys(keys, down) == 0);
 Call("nota_editor_keys_set_claimed");
 Call("nota_editor_keys_push");
 Call("nota_editor_keys_drain");
-if (OperatingSystem.IsMacOS())
+if (OperatingSystem.IsMacOS() &&
+    Environment.GetEnvironmentVariable("NDMS_ABI_NO_EDITOR_WINDOWS") is null)
 {
     PluginHost.OpenTestWindow();
     PluginHost.OpenTestWindow();

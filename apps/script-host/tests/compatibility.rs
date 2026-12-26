@@ -446,3 +446,69 @@ fn controller_patch_reads_its_staged_curve_through_the_allowlist() {
     session.undo(outcome.stamp).unwrap();
     assert_eq!(session.document().manifest(), &before);
 }
+
+#[test]
+fn listeners_cannot_stage_track_creation_even_with_keep() {
+    let (_scratch, _bundle, session) = bundle(
+        "script",
+        r#"on("bar", () => { try { nota.add_audio_track(); } catch (_) {} }, {onStop:"keep"});"#,
+    );
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let declaration = inspect(&host, &session, &review);
+    let listener = host
+        .start_listeners(&session, &review, &declaration)
+        .unwrap();
+    let run = listener
+        .prepare_event(&host, &session, "bar", json!({"beat": 4, "bar": 1}))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        host.execute(run, listener.cancellation()),
+        Err(ScriptError::Rejected(_))
+    ));
+    assert!(listener.preview(&session).is_none());
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn track_creation_patch_can_feed_its_id_to_a_following_edit() {
+    let mut patch = json!({
+        "format":"nota.patch", "formatVersion":1, "kind":"tool",
+        "meta":{"name":"Synthetic track"},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"add","type":"op.add_audio_track"},
+            {"id":"rename","type":"op.rename_track","params":{"name":"Renamed"}}
+        ],
+        "wires":[
+            {"from":"start.fired","to":"add.run"},
+            {"from":"add.done","to":"rename.run"},
+            {"from":"add.result","to":"rename.trackId"}
+        ]
+    });
+    let (_scratch, _bundle, mut session) = bundle("toolPatch", &patch.to_string());
+    let before = session.document().manifest().clone();
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let cancel = Cancellation::default();
+    let declaration = inspect(&host, &session, &review).tool.unwrap();
+    assert_eq!(declaration.can, ToolAccess::Change);
+    let run = host
+        .prepare_published_tool(&session, &review, &declaration, json!({}))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Renamed"
+    );
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    patch["blocks"][0]["type"] = json!("event.bar");
+    assert!(ndms_scripts::validate_tool_patch(&patch.to_string()).is_err());
+}

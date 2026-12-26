@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
-use crate::{ClipId, ClipKind, ClipLoop, ClipWarp, Command, SessionError};
+use crate::{ClipAdsr, ClipId, ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command, SessionError};
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     use Command::*;
@@ -81,6 +81,18 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             set_length(clip, *length_frames)?;
         }
         SplitAudioClip { clip, split_frame } => split(edit, *clip, *split_frame)?,
+        SetAudioClipAdsr { clip, adsr } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            set_adsr(edit.clip_mut(pos)?, *adsr)?;
+        }
+        SetAudioClipWarpMode { clip, mode } => {
+            let pos = position(edit, *clip, ClipKind::Audio)?;
+            let clip = edit.clip_mut(pos)?;
+            ensure_simple(clip, WARP_TIMING_FIELDS)?;
+            if ClipWarpMode::from_clip(clip).ok() != Some(*mode) {
+                object(clip, "audio clip")?.insert("warpMode".into(), json!(*mode as u8));
+            }
+        }
         SetAudioClipWarp { clip, warp } => {
             let pos = position(edit, *clip, ClipKind::Audio)?;
             let geometry = warp
@@ -372,18 +384,114 @@ fn split(edit: &mut Candidate<'_>, id: ClipId, split_frame: u64) -> Result<(), S
     edit.insert_clip(pos.track, ClipKind::Audio, right)
 }
 
+fn set_adsr(clip: &mut Value, adsr: ClipAdsr) -> Result<(), SessionError> {
+    validate_number(
+        adsr.sustain,
+        0.0,
+        1.0,
+        "ADSR sustain must be between 0 and 1",
+    )?;
+    let stages = [
+        ("attack", "attackCurve", adsr.attack, adsr.attack_curve),
+        ("decay", "decayCurve", adsr.decay, adsr.decay_curve),
+        ("release", "releaseCurve", adsr.release, adsr.release_curve),
+    ];
+    for (_, _, length, curve) in stages {
+        validate_number(
+            length,
+            0.0,
+            f64::MAX,
+            "ADSR stage lengths must be finite and nonnegative",
+        )?;
+        validate_number(curve, -1.0, 1.0, "ADSR curves must be between -1 and 1")?;
+    }
+    validate_number(
+        adsr.attack + adsr.decay,
+        0.0,
+        f64::MAX,
+        "ADSR attack and decay must fit a finite span",
+    )?;
+
+    let mut updated = clip["adsr"].clone();
+    if updated.is_null() {
+        updated = json!({});
+    }
+    set_number(&mut updated, "sustain", adsr.sustain, 1.0)?;
+    for (time_key, curve_key, length, curve) in stages {
+        set_number(&mut updated, time_key, length, 0.0)?;
+        set_number(
+            &mut updated,
+            curve_key,
+            if length == 0.0 { 0.0 } else { curve },
+            0.0,
+        )?;
+    }
+    let identity =
+        adsr.attack == 0.0 && adsr.decay == 0.0 && adsr.release == 0.0 && adsr.sustain == 1.0;
+    let data = object(clip, "audio clip")?;
+    if identity
+        && object(&mut updated, "adsr")?.keys().all(|key| {
+            key == "sustain"
+                || stages
+                    .iter()
+                    .any(|(time, curve, _, _)| key == time || key == curve)
+        })
+    {
+        data.remove("adsr");
+    } else if data.get("adsr") != Some(&updated) {
+        data.insert("adsr".into(), updated);
+    }
+    Ok(())
+}
+
+const WARP_TIMING_FIELDS: &[&str] = &[
+    "loop",
+    "loopTiming",
+    "retainedTiming",
+    "takeId",
+    "warpSourceWindow",
+];
+
+pub fn audio_warp_editable(clip: &Value) -> bool {
+    WARP_TIMING_FIELDS
+        .iter()
+        .all(|field| clip[*field].is_null())
+}
+
+impl ClipWarpMode {
+    pub fn from_clip(clip: &Value) -> Result<Self, SessionError> {
+        if clip["warpMode"].is_null() {
+            // Legacy enabled clips play in Beats. New Rust warp edits default to Re-Pitch.
+            return Ok(if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+                Self::Beats
+            } else {
+                Self::RePitch
+            });
+        }
+        clip["warpMode"]
+            .as_u64()
+            .and_then(|code| usize::try_from(code).ok())
+            .and_then(|code| Self::ALL.get(code).copied())
+            .ok_or(SessionError::MalformedField("warpMode"))
+    }
+}
+
 fn set_warp(
     clip: &mut Value,
     warp: Option<&ClipWarp>,
     source_frames: Option<u64>,
 ) -> Result<(), SessionError> {
+    ensure_simple(clip, WARP_TIMING_FIELDS)?;
+    let enabled = clip["warpEnabled"].as_i64().unwrap_or(0) != 0;
+    let mode = ClipWarpMode::from_clip(clip)? as u8;
     let Some(warp) = warp else {
-        if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
-            object(clip, "audio clip")?.insert("warpEnabled".into(), json!(0));
+        if enabled {
+            let data = object(clip, "audio clip")?;
+            data.insert("warpEnabled".into(), json!(0));
+            data.insert("warpMode".into(), json!(mode));
         }
         return Ok(());
     };
-    ensure_simple(clip, &["loop", "loopTiming", "retainedTiming", "takeId"])?;
     validate_span(0., warp.beats)?;
     let maximum = source_frames.expect("enabled warp validates the sample") as f64;
     let valid_pair = |pair: &[crate::WarpMarker]| {
@@ -391,7 +499,10 @@ fn set_warp(
     };
     if !warp.markers.is_empty()
         && (warp.markers.len() < 2
-            || warp.markers.first().is_none_or(|marker| marker.beat != 0.)
+            || warp
+                .markers
+                .first()
+                .is_none_or(|marker| !marker.beat.is_finite() || marker.beat < 0.)
             || warp
                 .markers
                 .last()
@@ -404,7 +515,7 @@ fn set_warp(
             }))
     {
         return Err(SessionError::InvalidEdit(
-            "warp markers must strictly increase from beat zero within the sample",
+            "warp markers must strictly increase within the clip and sample",
         ));
     }
     let old_markers = items(&clip["warpMarkers"]);
@@ -421,7 +532,7 @@ fn set_warp(
     }
     let data = object(clip, "audio clip")?;
     data.insert("warpEnabled".into(), json!(1));
-    data.insert("warpMode".into(), json!(5));
+    data.insert("warpMode".into(), json!(mode));
     data.insert("warpBeats".into(), json!(warp.beats));
     if !warp.markers.is_empty() || data.contains_key("warpMarkers") {
         data.insert(

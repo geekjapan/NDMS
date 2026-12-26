@@ -4,7 +4,8 @@
 use std::io;
 
 use ndms_session::{
-    ClipKind, Command, DeviceKind, ProjectSession, SessionError, Stamp, TrackId, TrackKind,
+    ClipKind, Command, DeviceKind, ProjectSession, SessionError, SessionNote, Stamp, TrackId,
+    TrackKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -177,8 +178,13 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         "download_ids" => {
             json!({"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":96},"uniqueItems":true})
         }
-        "track_ids" => {
-            json!({"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{"type":"integer","minimum":1},"uniqueItems":true})
+        "track_ids" | "group_track_ids" => {
+            let mut schema =
+                json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"integer","minimum":1}});
+            if kind == "group_track_ids" {
+                schema["minItems"] = json!(1);
+            }
+            schema
         }
         "notes" => json!({"type": "array", "maxItems": MAX_EDITS, "items": {
             "type": "object", "properties": {"pitch": {"type": "integer", "minimum": 0, "maximum": 127},
@@ -186,12 +192,23 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
                 "articulation": {"type": "integer", "minimum": 0,"default":0}},
             "required": ["pitch", "start", "length", "velocity"], "additionalProperties": false
         }}),
-        "device" => json!({"type":"object","properties":{
-            "track":{"type":"integer"},"chain":{"type":"string","enum":["audio","midi","instrument"]},
-            "index":{"type":"integer","default":0},"rack":{"type":["object","null"],"default":null,"properties":{
-                "chain":{"type":"integer"},"kind":{"type":"string","enum":["audio","midi","instrument"]},"slot":{"type":"integer","default":0}
-            },"required":["chain","kind"],"additionalProperties":false}
-        },"required":["track","chain"],"additionalProperties":false}),
+        "device" => {
+            let whitespace =
+                r"[\t-\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*";
+            let family = json!({
+                "type":"string",
+                "pattern":format!(
+                    "^{whitespace}(?:[aA][uU][dD][iI][oO]|[mM][iI][dD][iI]|[iI][nN][sS][tT][rR][uU][mM][eE][nN][tT]){whitespace}$"
+                ),
+                "examples":["audio","midi","instrument"],
+            });
+            json!({"type":"object","properties":{
+                "track":{"type":"integer"},"chain":family,
+                "index":{"type":"integer","default":0},"rack":{"type":["object","null"],"default":null,"properties":{
+                    "chain":{"type":"integer"},"kind":family,"slot":{"type":"integer","default":0}
+                },"required":["chain","kind"],"additionalProperties":false}
+            },"required":["track","chain"],"additionalProperties":false})
+        }
         "text_indices" => json!({"type":"array","items":{"type":"integer"}}),
         "raw" => json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
             "index":{"type":["integer","null"],"default":null},"id":{"type":["string","null"],"default":null},"value":{"type":"number","default":0}
@@ -214,7 +231,7 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         "any" => json!({}),
         "preview_surfaces" => {
             json!({"type":"array","maxItems":crate::theme_preview::MAX_SURFACE_NAMES,
-            "items":{"type":"string","maxLength":64}})
+            "items":{"type":["string","null"],"maxLength":crate::theme_preview::MAX_NAME_BYTES}})
         }
         "nullable_string" => json!({"type":["string","null"]}),
         "edits" => json!({"type": "array", "minItems": 1, "maxItems": MAX_EDITS, "items": {
@@ -284,12 +301,12 @@ impl Tool {
                     value.as_array().is_some_and(|steps| steps.len() <= 16)
                 }
                 "array" | "raw" | "points" | "controller_points" | "sections" | "notes"
-                | "edits" | "track_ids" | "download_ids" => value
+                | "edits" | "track_ids" | "group_track_ids" | "download_ids" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "preview_surfaces" => value.as_array().is_some_and(|names| {
                     names.len() <= crate::theme_preview::MAX_SURFACE_NAMES
-                        && names.iter().all(Value::is_string)
+                        && names.iter().all(|name| name.is_string() || name.is_null())
                 }),
                 "text_indices" => value.as_array().is_some_and(|items| {
                     items.len() <= MAX_EDITS && items.iter().all(|n| n.is_i64() || n.is_u64())
@@ -580,7 +597,7 @@ static TOOLS: &[Tool] = &[
     tool!("cancel_slot_launch", ["session"], HostChange, "Cancel the specified queued slot before launch and return whether it was cancelled.", "trackId":"integer","scene":"integer"),
     tool!("back_to_arrangement", ["session"], HostChange, "Return Session playback to Arrangement through the owner. A per-track return requires owner support.", "trackId":"integer?"),
     tool!("get_session_notes", ["session"], Read, "Read the notes in a Session MIDI slot.", "trackId":"integer","scene":"integer"),
-    tool!("group_tracks", ["arrangement"], Change, "Group the selected tracks under a new group and return its id.", "trackIds":"track_ids"),
+    tool!("group_tracks", ["arrangement"], Change, "Group the selected tracks under a new group and return its id.", "trackIds":"group_track_ids"),
     tool!("ungroup", ["arrangement"], Change, "Dissolve a group and reparent its children to the group's parent.", "groupId":"integer"),
     tool!("get_clip_controllers", ["arrangement"], Read, "Read channel-one controller curves in a MIDI clip.", "trackId":"integer","clipIndex":"integer"),
     tool!("set_clip_controller", ["arrangement"], Change, "Replace a channel-one controller curve in a MIDI clip atomically.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
@@ -1285,20 +1302,17 @@ pub(crate) fn edit(
                     commands.push(Command::DeleteNote { note });
                 }
             }
-            for note in items(&args["notes"]) {
-                let note: NoteInput = serde_json::from_value(note.clone()).map_err(
+            if name != "clear_notes" {
+                let notes = parse_notes(&args["notes"]).map_err(
                     |_| "Invalid note fields (pitch, start, length, velocity, articulation)",
                 )?;
-                if note.articulation != 0 {
-                    return Err("Writing note articulation is unavailable".into());
+                if !notes.is_empty() {
+                    commands.push(Command::AppendMidiNotes {
+                        track,
+                        index,
+                        notes,
+                    });
                 }
-                commands.push(Command::CreateNote {
-                    clip,
-                    pitch: note.pitch,
-                    start: note.start,
-                    length: note.length,
-                    velocity: note.velocity,
-                });
             }
             apply(session, &commands)?;
             Ok(Value::Null)
@@ -1531,6 +1545,20 @@ struct NoteInput {
     velocity: f64,
     #[serde(default)]
     articulation: u32,
+}
+
+fn parse_notes(value: &Value) -> serde_json::Result<Vec<SessionNote>> {
+    let notes: Vec<NoteInput> = serde_json::from_value(value.clone())?;
+    Ok(notes
+        .into_iter()
+        .map(|note| SessionNote {
+            pitch: note.pitch,
+            start: note.start,
+            length: note.length,
+            velocity: note.velocity,
+            articulation: note.articulation,
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]

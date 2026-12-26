@@ -159,7 +159,7 @@ fn scene_and_slot_controls_use_acknowledged_state() {
 
 #[test]
 fn switching_views_releases_the_original_held_slot() {
-    let session = session();
+    let mut session = session();
     let track = session.track_id(0).unwrap();
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
@@ -199,6 +199,17 @@ fn switching_views_releases_the_original_held_slot() {
         press.playback,
         Some(StudioPlayback::LaunchSlot { track, scene: 2 })
     );
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetSend {
+                track,
+                bus: 0,
+                value: 0.5,
+            }],
+        )
+        .unwrap();
+    panel.keep_held_slot_after_routing(session.stamp());
     assert_eq!(
         panel.release_hidden_session(&session),
         Some(StudioPlayback::ReleaseSlot { track, scene: 2 })
@@ -328,6 +339,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
     for pass in 0..ITERATIONS {
         let value = if pass % 2 == 0 { 0.25 } else { -0.25 };
         let started = Instant::now();
+        let before_routing = crate::playback::RoutingEdit::before(&session);
         let (edit, _) = frame(
             &ctx,
             vec![egui::Event::AccessKitActionRequest(
@@ -343,6 +355,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
             matches!(edit.commands.as_slice(), [Command::SetCvDepth { depth, .. }] if *depth == value)
         );
         session.apply(session.stamp(), &edit.commands).unwrap();
+        assert!(before_routing.matches(&session));
         let (_, updated) = frame(&ctx, vec![], |ui| {
             panel.show_modular(ui, &session, Some(track), None, Language::English)
         });

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
-use ndms_media::{Audio, MediaError};
+use ndms_media::Audio;
 use sha2::{Digest, Sha256};
 
-use crate::{
-    AudioMetadata, ImportError, PEAK_BLOCK_FRAMES, Peak, Preview, Waveform, decode_with_metadata,
-};
+use crate::codec::{AudioBlocks, open_file};
+use crate::waveform::WaveformBuilder;
+use crate::{AudioMetadata, ImportError, InputFormat, PEAK_BLOCK_FRAMES, Peak, Preview, Waveform};
 
 #[derive(Debug)]
 pub struct StagedImport {
@@ -19,6 +20,8 @@ pub struct StagedImport {
     pub source: AudioMetadata,
     pub waveform: Waveform,
     pub waveform_cache_hit: bool,
+    /// Tempo inferred from the decoded source, absent for silence or a weak pulse.
+    pub tempo_bpm: Option<f64>,
 }
 
 impl StagedImport {
@@ -54,45 +57,96 @@ impl ImportJob {
 /// Stage audio synchronously. Reuses a verified canonical file for identical decoded content.
 pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, ImportError> {
     let root = staging_directory(staging_root)?;
-    let decoded = decode_with_metadata(source)?;
-    let channels = decoded.metadata.channels;
-    let digest = content_digest(&decoded.audio, channels);
-    let name = format!("ndms-v1-{digest:x}");
+    let blocks = AudioBlocks::open(open_file(source)?)?;
+    let mut source = blocks.metadata();
+    let channels = source.channels;
+    if let Some(frames) = source.frames {
+        wav_data_size(frames, channels)?;
+    }
+
+    let temp = tempfile::NamedTempFile::new_in(&root)?;
+    let mut digest = content_digest(source.sample_rate, channels);
+    let mut analysis = WaveformBuilder::default();
+    let mut tempo = crate::tempo::TempoDetector::new(source.sample_rate);
+    let frames = {
+        let mut file = BufWriter::with_capacity(64 * 1024, temp.as_file());
+        Audio {
+            sample_rate: source.sample_rate,
+            frames: Vec::new(),
+        }
+        .write_wav_to(&mut file, channels)?;
+        let mut written = 0;
+        let frames = blocks.read(|block| {
+            written += block.frames.len() as u64;
+            wav_data_size(written, channels)?;
+            for_pcm_bytes(block, channels, |bytes| {
+                digest.update(bytes);
+                file.write_all(bytes)
+            })?;
+            tempo.push(&block.frames);
+            analysis.push(&block.frames)
+        })?;
+        // The canonical RIFF header can only be finalized after a lengthless MP3 reaches EOF.
+        let data_size = wav_data_size(frames, channels)?;
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&(data_size + 36).to_le_bytes())?;
+        file.seek(SeekFrom::Start(40))?;
+        file.write_all(&data_size.to_le_bytes())?;
+        file.flush()?;
+        frames
+    };
+    source.frames = Some(frames);
+    let digest = digest.finalize();
+    let mut name = String::from("ndms-v1-");
+    for byte in digest {
+        write!(name, "{byte:02x}").expect("writing to a String cannot fail");
+    }
     let wav_path = root.join(format!("{name}.wav"));
     let cache_path = root.join(format!("{name}.peaks"));
-    let frames = decoded.audio.frames.len() as u64;
+    publish_staged(temp, &wav_path, channels, &digest)?;
     let cached = read_cache(&cache_path, &digest, frames).ok();
     let waveform_cache_hit = cached.is_some();
     let waveform = match cached {
         Some(waveform) => waveform,
-        None => Waveform::analyze(&decoded.audio)?,
+        None => {
+            let waveform = analysis.finish();
+            // Cache failures leave the validated WAV and calculated analysis usable.
+            let _ = write_cache(&cache_path, &digest, &waveform);
+            waveform
+        }
     };
-    ensure_staged(&wav_path, &decoded.audio, channels, &digest)?;
-    if !waveform_cache_hit {
-        // Cache failures leave the validated WAV and calculated analysis usable.
-        let _ = write_cache(&cache_path, &digest, &waveform);
-    }
+    let bpm = tempo.finish(false).0;
     Ok(StagedImport {
+        tempo_bpm: (bpm > 0.0).then_some(bpm),
         wav_path,
-        source: decoded.metadata,
+        source,
         waveform,
         waveform_cache_hit,
     })
 }
 
-fn ensure_staged(
+fn wav_data_size(frames: u64, channels: u16) -> Result<u32, ImportError> {
+    frames
+        .checked_mul(u64::from(channels) * 4)
+        .filter(|size| *size <= u64::from(u32::MAX - 36))
+        .map(|size| size as u32)
+        .ok_or(ImportError::TooLarge)
+}
+
+fn publish_staged(
+    temp: tempfile::NamedTempFile,
     path: &Path,
-    audio: &Audio,
     channels: u16,
-    digest: &[u8],
+    expected: &[u8],
 ) -> Result<(), ImportError> {
     match fs::symlink_metadata(path) {
         Ok(_) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match audio.write_wav_with_channels(path, channels) {
-                Ok(()) => return Ok(()),
-                Err(MediaError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(error) => return Err(error.into()),
+            temp.as_file().sync_all()?;
+            match temp.persist_noclobber(path) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error.error.into()),
             }
         }
         Err(error) => return Err(error.into()),
@@ -102,9 +156,20 @@ fn ensure_staged(
             "staged WAV is not a regular file",
         ));
     }
-    let (actual, actual_channels) = Audio::read_with_channels(path)?;
-    if actual_channels != channels || content_digest(&actual, actual_channels).as_slice() != digest
-    {
+    let blocks = AudioBlocks::open(fs::File::open(path)?)?;
+    let metadata = blocks.metadata();
+    if metadata.format != InputFormat::Wav || metadata.channels != channels {
+        return Err(ImportError::InvalidAudio("staged WAV has unexpected audio"));
+    }
+    let mut digest = content_digest(metadata.sample_rate, channels);
+    blocks.read(|block| {
+        for_pcm_bytes(block, channels, |bytes| {
+            digest.update(bytes);
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    if digest.finalize().as_slice() != expected {
         return Err(ImportError::InvalidAudio("staged WAV has unexpected audio"));
     }
     Ok(())
@@ -121,21 +186,33 @@ fn staging_directory(root: &Path) -> io::Result<PathBuf> {
     Ok(root)
 }
 
-fn content_digest(audio: &Audio, channels: u16) -> sha2::digest::Output<Sha256> {
+fn content_digest(sample_rate: u32, channels: u16) -> Sha256 {
     let mut digest = Sha256::new();
-    digest.update(audio.sample_rate.to_le_bytes());
+    digest.update(sample_rate.to_le_bytes());
     digest.update(channels.to_le_bytes());
-    for block in audio.frames.chunks(1024) {
-        let mut bytes = [0; 8192];
-        let samples = block
-            .iter()
-            .flat_map(|frame| &frame[..usize::from(channels)]);
+    digest
+}
+
+fn for_pcm_bytes(
+    audio: &Audio,
+    channels: u16,
+    mut emit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(target_endian = "little")]
+    if channels == 2 {
+        return emit(audio.stereo_pcm_le());
+    }
+
+    let channels = usize::from(channels);
+    let mut bytes = [0; 8192];
+    for block in audio.frames.chunks(bytes.len() / (channels * 4)) {
+        let samples = block.iter().flat_map(|frame| &frame[..channels]);
         for (dest, sample) in bytes.chunks_exact_mut(4).zip(samples) {
             dest.copy_from_slice(&sample.to_le_bytes());
         }
-        digest.update(&bytes[..block.len() * usize::from(channels) * 4]);
+        emit(&bytes[..block.len() * channels * 4])?;
     }
-    digest.finalize()
+    Ok(())
 }
 
 const CACHE_MAGIC: &[u8] = b"NDMSPK01";

@@ -2,6 +2,7 @@
 
 mod fold;
 mod lanes;
+mod warp;
 
 use fold::{FoldPads, PitchRows, black_key};
 
@@ -9,7 +10,7 @@ use eframe::egui::{
     self, Align2, Context, DragValue, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
 };
-use ndms_session::{ClipId, ClipLoop, Command, NoteId, ProjectSession, Stamp};
+use ndms_session::{ClipAdsr, ClipId, ClipLoop, Command, NoteId, ProjectSession, Stamp};
 use serde_json::Value;
 
 use crate::arrangement::{
@@ -50,6 +51,7 @@ pub(crate) struct Editor {
     page: Page,
     lanes: lanes::Lanes,
     fold_pads: FoldPads,
+    warp_drag: Option<warp::MarkerDrag>,
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +169,7 @@ impl Editor {
             self.target = Some(id);
             self.note = None;
             self.drag = None;
+            self.warp_drag = None;
             self.first = 0.0;
             self.anchor = 0.0;
             self.pattern_pitch = None;
@@ -923,6 +926,7 @@ impl Editor {
             }
             take_control(ui, target, out);
         });
+        adsr_control(ui, target, out);
         let wave = match assets.waveforms.get(reference) {
             Some(Ok(wave)) => wave,
             Some(Err(_)) => {
@@ -945,6 +949,20 @@ impl Editor {
             ui.colored_label(DANGER, "No audio frames in the selected source range.");
             return;
         }
+        let source = offset..(offset + length as f64).min(wave.frames as f64);
+        if let Some(mapping) = warp::controls(ui, target, source, out) {
+            warp::waveform(
+                ui,
+                target,
+                wave,
+                mapping,
+                position,
+                &mut self.warp_drag,
+                out,
+            );
+            return;
+        }
+
         let unsupported = !audio_trim_supported(target.data);
         let tempo = &target.song.tempo;
         let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
@@ -1027,24 +1045,10 @@ impl Editor {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 4.0, WELL);
         painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
-        let tone = track_color(target.track.color);
-        let steps = (rect.width() / 2.0).ceil().max(1.0) as u64;
-        let level = *gain as f32;
-        for i in 0..steps {
-            let source_frame = |slot: u64| -> usize {
-                let progress = slot as f64 / steps as f64;
-                let progress = if *reverse { 1.0 - progress } else { progress };
-                (offset + progress * length as f64) as usize
-            };
-            let a = source_frame(i);
-            let b = source_frame(i + 1);
-            let [low, high] = wave.peaks(a.min(b), a.max(b).saturating_add(1));
-            let x = rect.left() + rect.width() * (i as f32 / steps as f32);
-            let y = |amplitude: f32| {
-                rect.center().y - (level * amplitude).clamp(-1.0, 1.0) * rect.height() * 0.45
-            };
-            painter.line_segment([pos2(x, y(low)), pos2(x, y(high))], Stroke::new(1.0, tone));
-        }
+        paint_waveform(&painter, rect, target, wave, |progress| {
+            let progress = if *reverse { 1.0 - progress } else { progress };
+            (offset + progress * length as f64) as usize
+        });
         if (1..length).contains(&split_frame) {
             let x = rect.left() + rect.width() * (split_frame as f32 / length as f32);
             painter.vline(x, rect.y_range(), Stroke::new(1.0, AMBER));
@@ -1060,6 +1064,105 @@ impl Editor {
             painter.rect_stroke(rect, 4.0, Stroke::new(1.0, SUBTLE), StrokeKind::Inside);
         }
     }
+}
+
+fn paint_waveform(
+    painter: &egui::Painter,
+    rect: Rect,
+    target: SelectedClip<'_>,
+    wave: &crate::song::Waveform,
+    source_frame: impl Fn(f64) -> usize,
+) {
+    let tone = track_color(target.track.color);
+    let ClipContent::Audio { gain, .. } = target.clip.content else {
+        return;
+    };
+    let level = gain as f32;
+    let steps = (rect.width() / 2.0).ceil().max(1.0) as u64;
+    for i in 0..steps {
+        let a = source_frame(i as f64 / steps as f64);
+        let b = source_frame((i + 1) as f64 / steps as f64);
+        let [low, high] = wave.peaks(a.min(b), a.max(b).saturating_add(1));
+        let x = rect.left() + rect.width() * (i as f32 / steps as f32);
+        let y = |amplitude: f32| {
+            rect.center().y - (level * amplitude).clamp(-1.0, 1.0) * rect.height() * 0.45
+        };
+        painter.line_segment([pos2(x, y(low)), pos2(x, y(high))], Stroke::new(1.0, tone));
+    }
+}
+
+fn adsr_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+    let data = &target.data["adsr"];
+    let current = ClipAdsr {
+        attack: number(&data["attack"], 0.0),
+        decay: number(&data["decay"], 0.0),
+        sustain: number(&data["sustain"], 1.0),
+        release: number(&data["release"], 0.0),
+        attack_curve: number(&data["attackCurve"], 0.0),
+        decay_curve: number(&data["decayCurve"], 0.0),
+        release_curve: number(&data["releaseCurve"], 0.0),
+    };
+    let displayed_length = target.clip.end - target.clip.start;
+    let length = target.data["loop"]["duration"]
+        .as_f64()
+        .unwrap_or(displayed_length);
+    let length = if length.is_finite() && length > 0.0 {
+        length
+    } else {
+        f64::MAX
+    };
+    egui::CollapsingHeader::new("ADSR").show(ui, |ui| {
+        let stamp = target.session.stamp();
+        let mut adsr = current;
+        ui.push_id((stamp.generation, stamp.revision), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let times = [
+                    (
+                        "Attack (beats)",
+                        &mut adsr.attack,
+                        (length - current.decay.max(0.0)).max(0.0),
+                    ),
+                    (
+                        "Decay (beats)",
+                        &mut adsr.decay,
+                        (length - current.attack.max(0.0)).max(0.0),
+                    ),
+                    ("Release (beats)", &mut adsr.release, length),
+                ];
+                for (label, value, limit) in times {
+                    if let Some(next) = numeric_edit(ui, label, *value, 0.0..=limit, 0.01) {
+                        *value = next;
+                    }
+                }
+                if let Some(next) = numeric_edit(ui, "Sustain", adsr.sustain, 0.0..=1.0, 0.01) {
+                    adsr.sustain = next;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let curves = [
+                    ("Attack curve", &mut adsr.attack_curve, adsr.attack),
+                    ("Decay curve", &mut adsr.decay_curve, adsr.decay),
+                    ("Release curve", &mut adsr.release_curve, adsr.release),
+                ];
+                for (label, value, length) in curves {
+                    ui.add_enabled_ui(length > 0.0, |ui| {
+                        if let Some(next) = numeric_edit(ui, label, *value, -1.0..=1.0, 0.01) {
+                            *value = next;
+                        }
+                    });
+                }
+                if ui.button("Reset ADSR").clicked() {
+                    adsr = ClipAdsr::default();
+                }
+            });
+        });
+        if adsr != current {
+            out.push(Command::SetAudioClipAdsr {
+                clip: target.id,
+                adsr,
+            });
+        }
+    });
 }
 
 fn take_control(ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
@@ -1956,6 +2059,183 @@ mod tests {
         let pcm = render(&session);
         assert_eq!(pcm[400], [0.0; 2]);
         assert_eq!(pcm[800], [0.5, 0.0]);
+    }
+
+    #[test]
+    fn audio_adsr_edits_round_trip_as_the_same_rendered_curves() {
+        use egui::accesskit::{Action, ActionData, ActionRequest};
+        use ndms_session::SessionError;
+
+        const SAMPLE: &str = "samples/tone.wav";
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("edit.nota");
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        let input = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, 0.0]; 48_000],
+        };
+        input.write_wav(&bundle.join(SAMPLE)).unwrap();
+        let source_bytes = std::fs::read(bundle.join(SAMPLE)).unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"pan":-1,"audioClips":[
+            {"sample":SAMPLE,"startBeat":0,"lengthFrames":48000}
+        ]}]);
+        std::fs::write(
+            bundle.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        let selection = Selection {
+            track,
+            clip: Some(0),
+        };
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let mut assets = Assets::empty(false);
+        assets.waveforms.insert(
+            SAMPLE.into(),
+            Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+                input,
+            ))),
+        );
+        let mut editor = Editor::default();
+        let mut frame = |session: &ProjectSession, events| {
+            let song = Song::read(session, &assets);
+            let mut edits = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 340.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        edits = editor.show(ui, session, &song, &assets, Some(selection), 0.0);
+                    });
+                },
+            );
+            (output.platform_output.accesskit_update.unwrap(), edits)
+        };
+        let (tree, _) = frame(&session, vec![]);
+        let header = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("ADSR"))
+            .unwrap()
+            .0;
+        let request = |target, action, data| {
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                target,
+                action,
+                data,
+            })]
+        };
+        let (_, edits) = frame(&session, request(header, Action::Click, None));
+        assert!(edits.is_empty());
+
+        let render = |document: &ProjectDocument| {
+            ndms_engine::Renderer::prepare(document, 48_000)
+                .unwrap()
+                .render(48_000, 256)
+                .unwrap()
+                .frames
+        };
+        for (name, value) in [
+            ("Attack (beats)", 0.5),
+            ("Decay (beats)", 0.5),
+            ("Sustain", 0.5),
+            ("Release (beats)", 0.5),
+            ("Attack curve", 0.5),
+            ("Decay curve", -0.5),
+            ("Release curve", 0.5),
+        ] {
+            let (tree, _) = frame(&session, vec![]);
+            let label = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Label && node.value() == Some(name)
+                })
+                .unwrap()
+                .0;
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.labelled_by().contains(&label) && node.supports_action(Action::SetValue)
+                })
+                .unwrap()
+                .0;
+            let (_, edits) = frame(
+                &session,
+                request(
+                    target,
+                    Action::SetValue,
+                    Some(ActionData::NumericValue(value)),
+                ),
+            );
+            assert!(
+                matches!(edits.as_slice(), [Command::SetAudioClipAdsr { clip: target, .. }] if *target == clip)
+            );
+            session.apply(session.stamp(), &edits).unwrap();
+        }
+        let pcm = render(session.document());
+        for (frame, level) in [
+            (6_000, 0.4403985),
+            (18_000, 0.4701993),
+            (30_000, 0.25),
+            (42_000, 0.0298007),
+        ] {
+            assert!(
+                (pcm[frame][0] - level).abs() < 1e-5,
+                "frame {frame}: {:?}",
+                pcm[frame]
+            );
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(render(session.document())[42_000][0], 0.125);
+        assert_eq!(render(session.document())[6_000], pcm[6_000]);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(render(session.document()), pcm);
+        let stale = session.stamp();
+        let destination = temp.path().join("saved.nota");
+        let saved = ndms_storage::save_as(session.document(), &destination).unwrap();
+        session.mark_saved_as(saved).unwrap();
+        let reopened = ProjectDocument::open(&destination).unwrap();
+        assert_eq!(render(&reopened), pcm);
+        assert_eq!(std::fs::read(bundle.join(SAMPLE)).unwrap(), source_bytes);
+        let command = Command::SetAudioClipAdsr {
+            clip,
+            adsr: ClipAdsr::default(),
+        };
+        assert!(matches!(
+            session.apply(
+                session.stamp(),
+                &[Command::SetAudioClipAdsr {
+                    clip,
+                    adsr: ClipAdsr {
+                        release_curve: f64::NAN,
+                        ..ClipAdsr::default()
+                    },
+                }]
+            ),
+            Err(SessionError::InvalidEdit(_))
+        ));
+        session
+            .apply(session.stamp(), &[Command::DeleteClip { clip }])
+            .unwrap();
+        assert!(matches!(
+            session.apply(stale, std::slice::from_ref(&command)),
+            Err(SessionError::Stale { .. })
+        ));
+        assert!(
+            matches!(session.apply(session.stamp(), &[command]), Err(SessionError::UnknownClip(id)) if id == clip)
+        );
     }
 
     #[test]

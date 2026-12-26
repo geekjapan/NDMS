@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_project::ProjectDocument;
+use ndms_session::{ProjectSession, TrackId};
+use serde_json::Value;
+
+pub(crate) struct RoutingEdit {
+    generation: u64,
+    document: ProjectDocument,
+    tracks: Vec<TrackId>,
+}
+
+impl RoutingEdit {
+    pub(crate) fn before(session: &ProjectSession) -> Self {
+        let document = session.document().clone();
+        let tracks = (0..rows(&document.manifest()["tracks"]).len())
+            .map(|index| session.track_id(index).expect("project track identity"))
+            .collect();
+        Self {
+            generation: session.stamp().generation,
+            document,
+            tracks,
+        }
+    }
+
+    pub(crate) fn matches(&self, session: &ProjectSession) -> bool {
+        let before = self.document.manifest();
+        let after = session.document().manifest();
+        self.generation == session.stamp().generation
+            && self.tracks.len() == rows(&after["tracks"]).len()
+            && self
+                .tracks
+                .iter()
+                .enumerate()
+                .all(|(index, &id)| session.track_id(index) == Some(id))
+            && before != after
+            && same_except(before, after, &["tracks", "transport", "master", "mixer"])
+            && same_except(&before["transport"], &after["transport"], &["masterVolume"])
+            && same_except(&before["mixer"], &after["mixer"], &["cueVolume"])
+            && same_except(&before["master"], &after["master"], &["pan", "cvLinks"])
+            && same_cv_links(&before["master"]["cvLinks"], &after["master"]["cvLinks"])
+            && same_rows(&before["tracks"], &after["tracks"], |old, next| {
+                same_except(
+                    old,
+                    next,
+                    &[
+                        "volume",
+                        "pan",
+                        "mute",
+                        "solo",
+                        "mainOutput",
+                        "sends",
+                        "sendPre",
+                        "cue",
+                        "devices",
+                        "cvLinks",
+                    ],
+                ) && same_rows(&old["devices"], &next["devices"], |old, next| {
+                    same_except(old, next, &["sidechainSource", "sidechainPart"])
+                }) && same_cv_links(&old["cvLinks"], &next["cvLinks"])
+            })
+    }
+}
+
+fn same_cv_links(before: &Value, after: &Value) -> bool {
+    same_rows(before, after, |old, next| {
+        same_except(old, next, &["depth"])
+    })
+}
+
+fn same_except(before: &Value, after: &Value, ignored: &[&str]) -> bool {
+    if before == after {
+        return true;
+    }
+    if !(before.is_object() || before.is_null()) || !(after.is_object() || after.is_null()) {
+        return false;
+    }
+    [(before, after), (after, before)]
+        .into_iter()
+        .all(|(left, right)| {
+            left.as_object().into_iter().flatten().all(|(key, value)| {
+                ignored.contains(&key.as_str()) || right.get(key) == Some(value)
+            })
+        })
+}
+
+fn same_rows(before: &Value, after: &Value, equal: impl Fn(&Value, &Value) -> bool) -> bool {
+    before == after
+        || (before.is_array()
+            && after.is_array()
+            && rows(before).len() == rows(after).len()
+            && rows(before)
+                .iter()
+                .zip(rows(after))
+                .all(|(old, next)| equal(old, next)))
+}
+
+fn rows(value: &Value) -> &[Value] {
+    crate::song::array(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_session::{Command, DeviceKind};
+
+    #[test]
+    fn live_routing_undo_keeps_the_slot_only_for_compatible_graphs() {
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "sceneCount": 1,
+                "tracks": [
+                    {"type": 1, "instrument": {"kind": 0},
+                     "sessionSlots": [{"scene": 0, "lengthBeats": 1.0}],
+                     "devices": [{"builtinKind": 16}]},
+                    {"type": 0},
+                    {"type": 2, "returnIndex": 0}
+                ]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        let before = RoutingEdit::before(&session);
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::SetSend {
+                        track,
+                        bus: 0,
+                        value: 0.75,
+                    },
+                    Command::SetSendPre {
+                        track,
+                        bus: 0,
+                        value: true,
+                    },
+                    Command::SetMute { track, value: true },
+                ],
+            )
+            .unwrap();
+        assert!(before.matches(&session));
+        let routed = RoutingEdit::before(&session);
+        session.undo(session.stamp()).unwrap();
+        assert!(routed.matches(&session));
+        session.redo(session.stamp()).unwrap();
+        assert!(before.matches(&session));
+
+        let routed = RoutingEdit::before(&session);
+        session
+            .apply(session.stamp(), &[Command::MoveTrack { track, index: 1 }])
+            .unwrap();
+        assert!(!routed.matches(&session));
+        let moved = RoutingEdit::before(&session);
+        session.undo(session.stamp()).unwrap();
+        assert!(!moved.matches(&session));
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceBypass {
+                    device,
+                    bypassed: true,
+                }],
+            )
+            .unwrap();
+        assert!(!routed.matches(&session));
+        session.undo(session.stamp()).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetSessionSlotLength {
+                    track,
+                    scene: 0,
+                    length_beats: 2.0,
+                }],
+            )
+            .unwrap();
+        assert!(!routed.matches(&session));
+        session.undo(session.stamp()).unwrap();
+        session
+            .apply(session.stamp(), &[Command::DeleteTrack { track }])
+            .unwrap();
+        assert!(!routed.matches(&session));
+    }
+}

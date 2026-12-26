@@ -85,6 +85,14 @@ impl HeldSlot {
         self.stamp == stamp
     }
 
+    pub(super) fn keep_after_routing(&mut self, stamp: Stamp) {
+        if self.stamp.generation == stamp.generation
+            && self.stamp.revision.checked_add(1) == Some(stamp.revision)
+        {
+            self.stamp = stamp;
+        }
+    }
+
     pub(super) fn release(self, stamp: Stamp) -> Option<StudioPlayback> {
         self.matches(stamp).then_some(StudioPlayback::ReleaseSlot {
             track: self.track,

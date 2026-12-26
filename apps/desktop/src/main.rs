@@ -37,7 +37,7 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, TrackId, TrackKind};
 
 use arrangement::Arrangement;
-use playback::{Devices, Playback};
+use playback::{Devices, GraphChange, Playback, RoutingEdit};
 use song::{Assets, Song};
 
 const APP_ID: &str = "ndms.desktop";
@@ -96,20 +96,6 @@ impl Workspace {
     fn refresh(&mut self) {
         self.song = Song::read(&self.session, &self.assets);
         self.arrangement.sync_selection(&self.session, &self.song);
-        if self
-            .arrangement
-            .selection
-            .is_some_and(|selection| self.song.track(selection.track).is_none())
-        {
-            self.arrangement.selection =
-                self.song
-                    .tracks
-                    .first()
-                    .map(|track| arrangement::Selection {
-                        track: track.id,
-                        clip: None,
-                    });
-        }
     }
 
     fn path(&self) -> Option<&Path> {
@@ -233,6 +219,7 @@ enum Action {
     Redo,
     AddTrack,
     Commands(Vec<Command>),
+    PanelCommands(ndms_session::Stamp, Vec<Command>),
     ReenableAutomation,
     DeviceEditorEdit(devices_editor::DeviceEditorEdit),
     SelectTrack(TrackId),
@@ -790,25 +777,41 @@ impl Desktop {
             return;
         };
         let previous = workspace.session.stamp();
+        let routing = self
+            .playback
+            .playing
+            .then(|| RoutingEdit::before(&workspace.session));
         match edit(&mut workspace.session) {
-            Ok(stamp) if stamp != previous => self.revision_changed(ctx),
+            Ok(stamp) if stamp != previous => {
+                let change = if routing.is_some_and(|before| before.matches(&workspace.session)) {
+                    GraphChange::Routing
+                } else {
+                    GraphChange::Replace
+                };
+                self.revision_changed_for_graph(ctx, change);
+            }
             Ok(_) => {}
             Err(error) => self.error("Could not edit project", error),
         }
     }
 
     fn revision_changed(&mut self, ctx: &Context) {
-        self.revision_changed_with_session(ctx, false);
+        self.revision_changed_for_graph(ctx, GraphChange::Replace);
     }
 
-    fn revision_changed_with_session(&mut self, ctx: &Context, keep_session: bool) {
+    fn revision_changed_for_graph(&mut self, ctx: &Context, change: GraphChange) {
         let Some(workspace) = &mut self.workspace else {
             return;
         };
         workspace.assets.refresh(workspace.session.document(), ctx);
         workspace.refresh();
-        self.playback
-            .update_graph_with_session(ctx, &workspace.session, keep_session);
+        if self
+            .playback
+            .update_graph_for_change(ctx, &workspace.session, change)
+        {
+            self.studio
+                .keep_held_slot_after_routing(workspace.session.stamp());
+        }
         self.notice = None;
         if workspace.session.is_dirty() {
             self.autosave_at
@@ -1136,6 +1139,7 @@ impl Desktop {
             && matches!(
                 action,
                 Action::Commands(_)
+                    | Action::PanelCommands(..)
                     | Action::ReenableAutomation
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
@@ -1387,6 +1391,11 @@ impl Desktop {
                     });
                 }
             }
+            Action::PanelCommands(stamp, commands) => {
+                if !commands.is_empty() {
+                    self.edit(ctx, |session| session.apply_manual(stamp, &commands));
+                }
+            }
             Action::DeviceEditorEdit(edit) => self.edit(ctx, |session| edit.apply(session)),
             Action::ReenableAutomation => {
                 self.edit(ctx, |session| {
@@ -1394,7 +1403,9 @@ impl Desktop {
                 });
             }
             Action::SelectTrack(track) => {
-                if let Some(workspace) = &mut self.workspace {
+                if let Some(workspace) = &mut self.workspace
+                    && workspace.session.track_index(track).is_some()
+                {
                     workspace.arrangement.select(track);
                 }
             }
@@ -1893,6 +1904,91 @@ mod tests {
             r#"{"formatVersion":39,"tracks":[{"type":0,"name":"Original","volume":0.5}],"transport":{"bpm":120}}"#,
         )?;
         Ok(path)
+    }
+
+    #[test]
+    fn deleting_a_return_blocks_its_late_send_edit_and_undo_restores_focus() {
+        let ctx = Context::default();
+        let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39,
+                "tracks": [
+                    {"type": 0, "name": "Source", "sends": [0.75, 0, 0, 0]},
+                    {"type": 2, "name": "Room", "returnIndex": 0, "devices": [{"builtinKind": 0}, {"builtinKind": 3}]},
+                    {"type": 2, "name": "Echo", "returnIndex": 1}
+                ]
+            }))
+            .unwrap();
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.stamp();
+        let source = session.track_id(0).unwrap();
+        let room = session.track_id(1).unwrap();
+        let echo = session.track_id(2).unwrap();
+        app.dispatch(Action::SelectTrack(room), &ctx);
+        let workspace = app.workspace.as_ref().unwrap();
+        let focused = app.device_editor.controller_focus(
+            &workspace.session,
+            workspace.selected_track(),
+            Some(1),
+        );
+        assert_eq!(focused["index"], 1);
+        app.dispatch(
+            Action::Commands(vec![Command::DeleteTrack { track: room }]),
+            &ctx,
+        );
+        let workspace = app.workspace.as_ref().unwrap();
+        assert_eq!(workspace.selected_track(), None);
+        assert!(
+            app.device_editor
+                .controller_focus(&workspace.session, workspace.selected_track(), None)
+                .is_null()
+        );
+        assert_eq!(workspace.session.track_id(1), Some(echo));
+        assert_eq!(
+            workspace.session.document().manifest()["tracks"][1]["returnIndex"],
+            0
+        );
+        let after_delete = workspace.session.stamp();
+        app.dispatch(
+            Action::PanelCommands(
+                before,
+                vec![Command::SetSend {
+                    track: source,
+                    bus: 0,
+                    value: 0.9,
+                }],
+            ),
+            &ctx,
+        );
+        let workspace = app.workspace.as_ref().unwrap();
+        assert_eq!(workspace.session.stamp(), after_delete);
+        assert_eq!(
+            workspace.session.document().manifest()["tracks"][0]["sends"][0],
+            0.0
+        );
+
+        app.dispatch(Action::Undo, &ctx);
+        let workspace = app.workspace.as_ref().unwrap();
+        assert_eq!(workspace.selected_track(), Some(room));
+        assert_eq!(
+            app.device_editor.controller_focus(
+                &workspace.session,
+                workspace.selected_track(),
+                None
+            ),
+            focused
+        );
+        assert_eq!(
+            workspace.session.document().manifest()["tracks"][0]["sends"][0],
+            0.75
+        );
+
+        app.dispatch(Action::Redo, &ctx);
+        app.dispatch(Action::SelectTrack(echo), &ctx);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(app.workspace.as_ref().unwrap().selected_track(), Some(echo));
     }
 
     #[test]

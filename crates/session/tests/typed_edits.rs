@@ -570,3 +570,92 @@ fn left_trim_of_looped_clip_preserves_source_and_adjusts_phase() {
     assert_eq!(edited["loop"]["extension"], "keep");
     assert_eq!(edited["notes"][0]["start"].as_f64(), Some(0.5));
 }
+
+#[test]
+fn a_bad_tail_cannot_publish_an_import_or_a_history_entry() {
+    let root = Scratch::new();
+    let selected = root.0.join("tail.wav");
+    wav(&selected);
+    let mut bytes = fs::read(&selected).unwrap();
+    let end = bytes.len();
+    bytes[end - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+    fs::write(&selected, bytes).unwrap();
+    let mut session = session(json!([{"type":0}]));
+    let track = session.track_id(0).unwrap();
+    let before = session.stamp();
+    assert!(
+        session
+            .import_audio(before, track, 0.0, &root.0, &selected)
+            .is_err()
+    );
+    assert_eq!(session.stamp(), before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn relink_uses_pcm_identity_only_on_missing_sample_fields_and_undoes_as_one_edit() {
+    let root = Scratch::new();
+    let source = root.0.join("別の場所.wav");
+    wav(&source);
+    let (audio, channels) = Audio::read_with_channels(&source).unwrap();
+    let info = ndms_project::PreparedAudioInfo::from_pcm(&audio, channels).unwrap();
+    let reference = ndms_project::sample_reference(&info.digest);
+    let other = "samples/00000000000000000000000000000000.wav";
+    let mut session = session(json!([{"type":0,"audioClips":[
+        {"sample":reference, "name":"One", "extra":{"sample":reference}},
+        {"sample":other, "name":"Two"},
+        {"sample":reference, "name":"Three"}
+    ]}]));
+    let before = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let wrong = root.0.join("wrong.wav");
+    audio.write_wav(&wrong).unwrap();
+    let open = |path: &Path| fs::File::open(path).unwrap();
+    assert!(
+        session.prepare_sample_relink()(open(&wrong)).is_err(),
+        "same PCM but different channel count"
+    );
+    assert_eq!(session.stamp(), before);
+    let stale = session.prepare_sample_relink();
+    let (edit, count) = session.prepare_sample_relink()(open(&source)).unwrap();
+    assert_eq!(count, 2);
+    session.commit_preview(edit).unwrap();
+    let current = session.document();
+    let clips = &current.manifest()["tracks"][0]["audioClips"];
+    assert_eq!(clips[0]["sample"], clips[2]["sample"]);
+    assert_eq!(clips[0]["extra"]["sample"], reference);
+    assert_eq!(clips[1]["sample"], other);
+    let path = current
+        .resolve_sample(clips[0]["sample"].as_str().unwrap())
+        .unwrap();
+    assert_ne!(path, source);
+    assert!(current.resolve_sample(wrong.to_str().unwrap()).is_err());
+    assert_eq!(Audio::read(&path).unwrap().frames, audio.frames);
+    assert!(session.prepare_sample_relink()(open(&source)).is_err());
+    assert!(matches!(
+        session.commit_preview(stale(open(&source)).unwrap().0),
+        Err(SessionError::Stale { .. })
+    ));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.clip_id(track, ClipKind::Audio, 0), Some(clip));
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["sample"],
+        reference
+    );
+    assert!(
+        session
+            .document()
+            .resolve_sample(path.to_str().unwrap())
+            .is_err()
+    );
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session
+            .document()
+            .resolve_sample(path.to_str().unwrap())
+            .unwrap(),
+        path
+    );
+}

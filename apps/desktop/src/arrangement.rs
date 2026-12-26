@@ -38,6 +38,7 @@ pub struct Arrangement {
     pub pixels_per_beat: f64,
     pub follow: bool,
     pub selection: Option<Selection>,
+    removed_track_selection: Option<TrackId>,
     initial_view: bool,
     selected_clip: Option<ClipId>,
     drag: Option<ClipDrag>,
@@ -60,6 +61,7 @@ impl Default for Arrangement {
             pixels_per_beat: 28.0,
             follow: false,
             selection: None,
+            removed_track_selection: None,
             initial_view: true,
             selected_clip: None,
             drag: None,
@@ -110,6 +112,7 @@ pub struct ArrangementInput {
 impl Arrangement {
     pub fn select(&mut self, track: TrackId) {
         self.selection = Some(Selection { track, clip: None });
+        self.removed_track_selection = None;
         self.selected_clip = None;
         self.picked_alone = false;
         self.additional.clear();
@@ -356,6 +359,18 @@ impl Arrangement {
                     clip: Some(index),
                 });
             }
+        }
+        if let Some(selection) = self.selection {
+            self.removed_track_selection = None;
+            if song.track(selection.track).is_none() {
+                self.select(selection.track);
+                self.selection = None;
+                self.removed_track_selection = Some(selection.track);
+            }
+        } else if let Some(track) = self.removed_track_selection
+            && song.track(track).is_some()
+        {
+            self.select(track);
         }
         let Some(id) = self.selected_clip else {
             return;

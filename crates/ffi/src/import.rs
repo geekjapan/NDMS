@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota audio import and analysis, Copyright (c) 2026 Nota DAW Team and contributors.
 
-pub(crate) mod analysis;
+mod analysis;
 mod sf2;
 
 use std::borrow::Cow;
@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use ndms_import::{AudioMetadata, Preview};
+use ndms_import::{AudioMetadata, Preview, detect_tempo};
 use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, StreamedAudio};
 use serde_json::json;
@@ -29,7 +29,7 @@ use crate::{
     },
     state::Engine,
 };
-use analysis::{analyze, detect_tempo};
+use analysis::analyze;
 
 const MAX_FRAMES: usize = 32 * 1024 * 1024;
 const EMPTY: [f32; 2] = [1.0, -1.0];

@@ -77,15 +77,15 @@ pub(crate) fn evaluate(
 }
 
 pub(crate) fn probe_sandbox(executable: &Path) -> Result<(), ScriptError> {
-    use crate::wire::{RunMode, Transport};
+    use crate::wire::RunMode;
 
     let request = Request {
         mode: RunMode::Inspect,
         source: "void 0;".into(),
         arguments: serde_json::json!({}),
-        tracks: Vec::new(),
+        project: Default::default(),
         arrangement: Default::default(),
-        transport: Transport::new(&serde_json::Value::Null),
+        new_track_ids: None,
     };
     match evaluate(executable, &request, || Ok(())) {
         Ok(Ok(output))

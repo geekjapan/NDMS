@@ -5,9 +5,10 @@
 use std::path::Path;
 pub(crate) mod build;
 
+use ndms_import::detect_warp;
 use serde_json::json;
 
-use crate::{NotaEngine, access, clips::ClipAddress, import::analysis::detect_warp, state::Engine};
+use crate::{NotaEngine, access, clips::ClipAddress, state::Engine};
 
 fn warp(engine: &mut Engine, track: i32, clip: i32, beats_mode: bool) -> Option<f64> {
     let address = ClipAddress::resolve(engine, track, clip)

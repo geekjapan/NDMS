@@ -1,118 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Adapted from Nota TempoDetect.cpp and SampleAnalysis.cpp, Copyright (c) 2026 Nota DAW Team and contributors.
+// Adapted from Nota SampleAnalysis.cpp, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::f64::consts::TAU;
 
 use ndms_analysis::{Cancellation, Job, timbre};
-use ndms_import::AudioMetadata;
+use ndms_import::{AudioMetadata, detect_tempo};
 use ndms_media::Audio;
 
 use super::{NotaSampleAnalysis, mix};
-
-fn novelty(frames: &[[f32; 2]], rate: u32) -> Option<(usize, Vec<f64>)> {
-    let hop = (f64::from(rate) * 0.01).round().max(1.0) as usize;
-    if rate == 0 || frames.len() / hop < 64 {
-        return None;
-    }
-    let mut previous = 0.0;
-    let values = frames
-        .chunks_exact(hop)
-        .enumerate()
-        .map(|(index, block)| {
-            let energy = (block
-                .iter()
-                .map(|&[l, r]| ((f64::from(l) + f64::from(r)) * 0.5).powi(2))
-                .sum::<f64>()
-                / hop as f64)
-                .ln_1p();
-            let entry = if index == 0 {
-                0.0
-            } else {
-                (energy - previous).max(0.0)
-            };
-            previous = energy;
-            entry
-        })
-        .collect();
-    Some((hop, values))
-}
-
-pub(crate) fn detect_tempo(frames: &[[f32; 2]], rate: u32) -> f64 {
-    detect_warp(frames, rate, false).0
-}
-
-/// Detect tempo and optionally collect the native Beats-mode onset frame offsets.
-pub(crate) fn detect_warp(frames: &[[f32; 2]], rate: u32, beats_mode: bool) -> (f64, Vec<usize>) {
-    let Some((hop, mut novelty)) = novelty(frames, rate) else {
-        return (0.0, Vec::new());
-    };
-    let len = novelty.len();
-    let max = novelty.iter().copied().fold(0.0f64, f64::max);
-    let mean = novelty.iter().sum::<f64>() / len as f64;
-    if max <= 1e-9 || max < 5.0 * (mean + 1e-12) {
-        return (0.0, Vec::new());
-    }
-    let transients = if beats_mode {
-        let variance = novelty
-            .iter()
-            .map(|value| (value - mean).powi(2))
-            .sum::<f64>()
-            / len as f64;
-        let threshold = mean + 0.8 * variance.sqrt();
-        let gap = (0.05 * f64::from(rate) / hop as f64).round().max(1.0) as usize;
-        let mut after = 0;
-        novelty
-            .windows(3)
-            .enumerate()
-            .filter_map(|(prior, values)| {
-                let index = prior + 1;
-                if index < after
-                    || threshold <= 1e-9
-                    || values[1] <= threshold
-                    || values[1] < values[0]
-                    || values[1] <= values[2]
-                {
-                    return None;
-                }
-                after = index + gap + 1;
-                Some(index * hop)
-            })
-            .take(256)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    for sample in &mut novelty {
-        *sample -= mean;
-    }
-    let correlation = |lag: usize| {
-        if lag == 0 || lag >= len {
-            return 0.0;
-        }
-        novelty[lag..]
-            .iter()
-            .zip(&novelty)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / (len - lag) as f64
-    };
-    let mut best = (0.0, 0.0);
-    for half_bpm in 140..=360 {
-        let bpm = f64::from(half_bpm) * 0.5;
-        let lag = 60.0 / bpm / (hop as f64 / f64::from(rate));
-        if lag < 2.0 || lag >= len as f64 {
-            continue;
-        }
-        let frac = lag.fract();
-        let lag = lag as usize;
-        let score = (correlation(lag) * (1.0 - frac) + correlation(lag + 1) * frac)
-            * (-0.5 * ((bpm / 120.0).log2() / 0.9).powi(2)).exp();
-        if score > best.0 {
-            best = (score, bpm);
-        }
-    }
-    (best.1, transients)
-}
 
 pub(super) fn analyze(
     frames: &[[f32; 2]],

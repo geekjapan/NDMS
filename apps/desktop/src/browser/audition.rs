@@ -8,18 +8,16 @@ use eframe::egui::Context;
 use ndms_import::Preview;
 use ndms_io::Output;
 use ndms_media::Audio;
-use ndms_project::ProjectDocument;
+use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_realtime::GraphStamp;
-use ndms_session::{ClipKind, Command, ProjectSession, TrackKind};
-
-use super::presets::Preset;
+use ndms_session::preset::{PresetPatch, PresetTarget};
+use ndms_session::{ClipKind, Command, DeviceKind, ProjectSession, TrackKind};
 
 const PREVIEW_SECONDS: u32 = 6;
 
 struct Excerpt {
     document: ProjectDocument,
     duration: Duration,
-    _files: Option<tempfile::TempDir>,
 }
 
 pub(super) struct Audition {
@@ -41,8 +39,8 @@ impl Audition {
         Self::spawn(ctx, move || excerpt(source))
     }
 
-    pub(super) fn preset(ctx: &Context, preset: Preset) -> Result<Self, String> {
-        Self::spawn(ctx, move || preset_excerpt(preset))
+    pub(super) fn preset(ctx: &Context, patch: PresetPatch) -> Result<Self, String> {
+        Self::spawn(ctx, move || preset_excerpt(patch))
     }
 
     fn spawn(
@@ -128,13 +126,14 @@ fn excerpt(source: PathBuf) -> Result<Excerpt, String> {
         let max_frames = usize::try_from(meta.sample_rate.saturating_mul(PREVIEW_SECONDS))?;
         let samples = preview.read_frames(0, max_frames)?;
         let duration = Duration::from_secs_f64(samples.len() as f64 / f64::from(meta.sample_rate));
-        let files = tempfile::tempdir()?;
-        let path = files.path().join("audition.wav");
-        Audio {
-            sample_rate: meta.sample_rate,
-            frames: samples,
-        }
-        .write_wav_with_channels(&path, meta.channels)?;
+        let asset = PreparedAudio::stage(
+            Audio {
+                sample_rate: meta.sample_rate,
+                frames: samples,
+            }
+            .into(),
+            meta.channels,
+        )?;
         let mut session = ProjectSession::new(ProjectDocument::new());
         session.apply(
             session.stamp(),
@@ -143,22 +142,14 @@ fn excerpt(source: PathBuf) -> Result<Excerpt, String> {
                 name: "Sample audition".into(),
             }],
         )?;
-        let track = session.track_id(0).expect("audition track");
-        session.import_audio(session.stamp(), track, 0.0, files.path(), &path)?;
-        Ok(Excerpt {
-            document: session.document().clone(),
-            duration,
-            _files: Some(files),
-        })
+        let (document, _) = session.document().with_prepared_audio_clip(0, asset, 0.0)?;
+        Ok(Excerpt { document, duration })
     };
     result().map_err(|error| error.to_string())
 }
 
-fn preset_excerpt(preset: Preset) -> Result<Excerpt, String> {
+fn preset_excerpt(patch: PresetPatch) -> Result<Excerpt, String> {
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
-        let (kind, builtin_kind) = preset
-            .audition_kind()
-            .ok_or("This preset needs a source track to audition")?;
         let mut session = ProjectSession::new(ProjectDocument::new());
         session.apply(
             session.stamp(),
@@ -168,14 +159,27 @@ fn preset_excerpt(preset: Preset) -> Result<Excerpt, String> {
             }],
         )?;
         let track = session.track_id(0).expect("audition track");
+        let (builtin_kind, target) = if patch.kind == DeviceKind::Instrument {
+            (
+                patch.builtin_kind,
+                PresetTarget::InPlace { track, index: 0 },
+            )
+        } else {
+            (0, PresetTarget::Append(track))
+        };
         session.apply(
             session.stamp(),
             &[
                 Command::InsertDevice {
                     track,
-                    kind,
+                    kind: DeviceKind::Instrument,
                     builtin_kind,
                     index: 0,
+                },
+                Command::ApplyDevicePreset {
+                    target,
+                    patch,
+                    tag: None,
                 },
                 Command::SetVolume { track, value: 0.4 },
                 Command::CreateMidiClip {
@@ -185,25 +189,22 @@ fn preset_excerpt(preset: Preset) -> Result<Excerpt, String> {
                 },
             ],
         )?;
-        let device = session
-            .device_id(track, kind, 0)
-            .ok_or("Preset device unavailable")?;
         let clip = session
             .clip_id(track, ClipKind::Midi, 0)
             .expect("audition clip");
-        let mut commands = preset.parameter_commands(device);
-        commands.push(Command::CreateNote {
-            clip,
-            pitch: 60,
-            start: 0.0,
-            length: 1.0,
-            velocity: 0.7,
-        });
-        session.apply(session.stamp(), &commands)?;
+        session.apply(
+            session.stamp(),
+            &[Command::CreateNote {
+                clip,
+                pitch: 60,
+                start: 0.0,
+                length: 1.0,
+                velocity: 0.7,
+            }],
+        )?;
         Ok(Excerpt {
             document: session.document().clone(),
             duration: Duration::from_secs(2),
-            _files: None,
         })
     };
     result().map_err(|error| error.to_string())
@@ -211,16 +212,17 @@ fn preset_excerpt(preset: Preset) -> Result<Excerpt, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::presets::Preset;
     use super::*;
 
     #[test]
     fn instrument_preset_audition_builds_one_isolated_note() {
         let params = ndms_instruments::parameter_values(0, None).unwrap();
-        let preset = serde_json::from_value(serde_json::json!({
+        let preset: Preset = serde_json::from_value(serde_json::json!({
             "name": "Preview", "family": "Instrument", "kind": 0, "params": params
         }))
         .unwrap();
-        let excerpt = preset_excerpt(preset).unwrap();
+        let excerpt = preset_excerpt(preset.audition_patch().unwrap()).unwrap();
         let tracks = excerpt.document.manifest()["tracks"].as_array().unwrap();
         assert_eq!(tracks.len(), 1);
         let clips = tracks[0]["midiClips"].as_array().unwrap();
@@ -230,6 +232,84 @@ mod tests {
         let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
         let rendered = renderer.render(2_048, 128).unwrap();
         assert!(rendered.frames.iter().any(|frame| frame[0].abs() > 0.001));
+    }
+
+    #[test]
+    fn midi_effect_preset_audition_plays_through_an_instrument() {
+        let params = ndms_midi_effects::parameter_values(&serde_json::json!({"kind": 2})).unwrap();
+        let preset: Preset = serde_json::from_value(serde_json::json!({
+            "name": "MIDI preview", "family": "Midi", "kind": 2, "params": params
+        }))
+        .unwrap();
+        let excerpt = preset_excerpt(preset.audition_patch().unwrap()).unwrap();
+        let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
+        let rendered = renderer.render(12_000, 128).unwrap();
+        assert!(rendered.frames.iter().any(|frame| frame[0].abs() > 0.001));
+    }
+
+    #[test]
+    fn audio_effect_preset_audition_processes_its_isolated_source() {
+        let params: Vec<_> = ndms_effects::builtin_parameters(4)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect();
+        let peak = |params| {
+            let preset: Preset = serde_json::from_value(serde_json::json!({
+                "name": "Utility preview", "family": "Audio", "kind": 4, "params": params
+            }))
+            .unwrap();
+            let excerpt = preset_excerpt(preset.audition_patch().unwrap()).unwrap();
+            let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
+            renderer
+                .render(2_048, 128)
+                .unwrap()
+                .frames
+                .iter()
+                .map(|frame| frame[0].abs())
+                .fold(0.0_f32, f32::max)
+        };
+
+        assert!(peak(&params) > 0.001);
+        let mut muted = params.clone();
+        muted[6] = 1.0;
+        assert!(peak(&muted) < 1e-6);
+    }
+
+    #[test]
+    #[ignore = "measure selection to the first computed block in release mode, excluding the output device"]
+    fn audition_first_block_latency() {
+        let ctx = Context::default();
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("試聴.wav");
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, -0.25]; 48_000 * PREVIEW_SECONDS as usize],
+        }
+        .write_wav(&path)
+        .unwrap();
+        let mut trials = Vec::new();
+        for _ in 0..20 {
+            let start = Instant::now();
+            let State::Preparing(worker) = Audition::start(&ctx, path.clone()).unwrap().state
+            else {
+                panic!("audition should start on the worker");
+            };
+            let excerpt = worker
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let mut renderer = ndms_engine::Renderer::prepare(&excerpt.document, 48_000).unwrap();
+            let block = renderer.render(128, 128).unwrap();
+            trials.push(start.elapsed());
+            assert!(block.frames.iter().any(|[l, r]| *l > 0.001 && *r < -0.001));
+        }
+        trials.sort_unstable();
+        eprintln!(
+            "audition selection to PCM p95 {:?}, max {:?}",
+            trials[18], trials[19]
+        );
+        assert!(trials[19] < Duration::from_millis(300));
     }
 
     #[test]
@@ -255,7 +335,7 @@ mod tests {
             .document
             .resolve_sample(clip["sample"].as_str().unwrap())
             .unwrap();
-        let audio = Audio::read(&wav).unwrap();
+        let audio = excerpt.document.prepared_audio(&wav).unwrap().audio();
         assert_eq!(audio.frames.len(), (sample_rate * PREVIEW_SECONDS) as usize);
         assert_eq!(audio.frames[10], [0.5; 2]);
     }

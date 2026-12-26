@@ -37,6 +37,7 @@ enum Intent {
 
 enum Request {
     ChooseFile,
+    Relink,
     ChooseFolder,
     Refresh,
     StopAudition,
@@ -56,6 +57,8 @@ struct Pending {
 }
 
 type ScanResult = Result<(Vec<Entry>, usize), String>;
+type RelinkJob =
+    std::thread::JoinHandle<Result<(ndms_session::EditPreview, usize), ndms_session::SessionError>>;
 
 #[derive(Default, PartialEq)]
 enum Tab {
@@ -82,6 +85,7 @@ pub(crate) struct BrowserState {
     tag_input: String,
     requests: Vec<Request>,
     pending: Option<Pending>,
+    relink: Option<RelinkJob>,
     preview: Option<(PathBuf, StagedImport)>,
     notice: Option<Result<String, String>>,
     presets: PresetState,
@@ -223,9 +227,14 @@ impl BrowserState {
     }
 
     pub(crate) fn cancel_or_reset(&mut self) {
-        self.requests
-            .retain(|request| !matches!(request, Request::ChooseFile | Request::Prepare { .. }));
+        self.requests.retain(|request| {
+            !matches!(
+                request,
+                Request::ChooseFile | Request::Relink | Request::Prepare { .. }
+            )
+        });
         self.pending = None;
+        self.relink = None;
         self.audition = None;
         self.preview = None;
         self.notice = None;
@@ -335,6 +344,16 @@ impl BrowserState {
             if ui.add(theme::quiet_button("Add folder…")).clicked() {
                 self.requests.push(Request::ChooseFolder);
             }
+            if !session.document().warnings().is_empty()
+                && ui
+                    .add_enabled(self.relink.is_none(), theme::quiet_button("Relink WAV…"))
+                    .on_hover_text(
+                        "Restore missing samples matching the audio content of a selected WAV.",
+                    )
+                    .clicked()
+            {
+                self.requests.push(Request::Relink);
+            }
         });
         crate::theme::text_edit(
             ui,
@@ -350,33 +369,7 @@ impl BrowserState {
             self.dirty = true;
         }
 
-        let query = normalize(&self.query);
-        let terms = query.split_whitespace().collect::<Vec<_>>();
-        let matches = |entry: &&Entry| {
-            entry.matches(
-                &terms,
-                self.preferences
-                    .tags
-                    .get(&entry.path)
-                    .map_or(&[], Vec::as_slice),
-            )
-        };
-        let entries: Vec<_> = if self.preferences.favorites_only {
-            self.preferences
-                .favorites
-                .iter()
-                .filter_map(|path| {
-                    let index = self
-                        .library
-                        .binary_search_by(|entry| entry.path.cmp(path))
-                        .ok()?;
-                    self.library.get(index)
-                })
-                .filter(matches)
-                .collect()
-        } else {
-            self.library.iter().filter(matches).collect()
-        };
+        let entries = self.matching_samples();
         ui.label(theme::secondary(if self.scans.is_empty() {
             format!("{} audio files", entries.len())
         } else {
@@ -440,6 +433,36 @@ impl BrowserState {
                 .show(ui, |ui| {
                     self.show_sample_details(ui, session, selected_track, start_beat, path)
                 });
+        }
+    }
+
+    fn matching_samples(&self) -> Vec<&Entry> {
+        let query = normalize(&self.query);
+        let terms = query.split_whitespace().collect::<Vec<_>>();
+        let matches = |entry: &&Entry| {
+            entry.matches(
+                &terms,
+                self.preferences
+                    .tags
+                    .get(&entry.path)
+                    .map_or(&[], Vec::as_slice),
+            )
+        };
+        if self.preferences.favorites_only {
+            self.preferences
+                .favorites
+                .iter()
+                .filter_map(|path| {
+                    let index = self
+                        .library
+                        .binary_search_by(|entry| entry.path.cmp(path))
+                        .ok()?;
+                    self.library.get(index)
+                })
+                .filter(matches)
+                .collect()
+        } else {
+            self.library.iter().filter(matches).collect()
         }
     }
 
@@ -519,16 +542,20 @@ impl BrowserState {
             }
         });
         if path.to_str().is_some() {
-            let tags = self.preferences.tags.entry(path.clone()).or_default();
             ui.horizontal_wrapped(|ui| {
-                tags.retain(|tag| {
-                    let remove = ui
-                        .small_button(format!("{tag} ×"))
-                        .on_hover_text("Remove tag")
-                        .clicked();
-                    self.dirty |= remove;
-                    !remove
-                });
+                if let Some(tags) = self.preferences.tags.get_mut(&path) {
+                    tags.retain(|tag| {
+                        let remove = ui
+                            .small_button(format!("{tag} ×"))
+                            .on_hover_text("Remove tag")
+                            .clicked();
+                        self.dirty |= remove;
+                        !remove
+                    });
+                    if tags.is_empty() {
+                        self.preferences.tags.remove(&path);
+                    }
+                }
                 let response = crate::theme::text_edit(
                     ui,
                     egui::TextEdit::singleline(&mut self.tag_input)
@@ -540,11 +567,13 @@ impl BrowserState {
                     response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if ui.small_button("Add tag").clicked() || enter {
                     let tag = self.tag_input.trim();
-                    if !tag.is_empty()
-                        && !tags.iter().any(|saved| normalize(saved) == normalize(tag))
-                    {
-                        tags.push(tag.to_owned());
-                        self.dirty = true;
+                    if !tag.is_empty() {
+                        let tags = self.preferences.tags.entry(path.clone()).or_default();
+                        let query = normalize(tag);
+                        if !tags.iter().any(|saved| normalize(saved) == query) {
+                            tags.push(tag.to_owned());
+                            self.dirty = true;
+                        }
                     }
                     self.tag_input.clear();
                 }
@@ -555,8 +584,12 @@ impl BrowserState {
                 self.preview.as_ref().filter(|(source, _)| source == &path)
         {
             show_waveform(ui, preview);
+            let tempo = preview
+                .tempo_bpm
+                .map(|bpm| format!("   ·   {bpm:.1} BPM"))
+                .unwrap_or_default();
             ui.label(theme::secondary(format!(
-                "{:.2} s   ·   {} Hz   ·   {} ch",
+                "{:.2} s   ·   {} Hz   ·   {} ch{tempo}",
                 preview.waveform.frame_count as f64 / f64::from(preview.source.sample_rate),
                 preview.source.sample_rate,
                 preview.source.channels,
@@ -680,8 +713,8 @@ impl BrowserState {
         let (mut changed, preset_saved) =
             self.presets.pump(session, &mut self.preferences.presets)?;
         self.dirty |= preset_saved;
-        if let Some(preset) = self.presets.audition.take() {
-            self.audition = Some(Audition::preset(ctx, preset)?);
+        if let Some(patch) = self.presets.audition.take() {
+            self.audition = Some(Audition::preset(ctx, patch)?);
             self.notice = Some(Ok("Preset audition".into()));
         }
         for request in std::mem::take(&mut self.requests) {
@@ -699,6 +732,13 @@ impl BrowserState {
                     } else {
                         Err("Select an audio track to import a sample.".to_owned())
                     }
+                }
+                Request::Relink => {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("Relink missing sample")
+                        .add_filter("WAV", &["wav"])
+                        .pick_file();
+                    picked.map_or(Ok(()), |path| self.start_relink(session, path))
                 }
                 Request::ChooseFolder => {
                     let folder = rfd::FileDialog::new()
@@ -824,7 +864,27 @@ impl BrowserState {
                 }
             }
         }
-        if self.pending.is_some() {
+        if self.relink.as_ref().is_some_and(|job| job.is_finished()) {
+            let result = self
+                .relink
+                .take()
+                .expect("completed relink")
+                .join()
+                .map_err(|_| "Sample relink stopped.".to_owned())
+                .and_then(|outcome| outcome.map_err(|e| e.to_string()))
+                .and_then(|(preview, count)| {
+                    session.commit_preview(preview).map_err(|e| e.to_string())?;
+                    changed = true;
+                    Ok(format!("Restored {count} sample reference(s)."))
+                });
+            self.notice = Some(result.clone());
+            if let Err(error) = result
+                && !changed
+            {
+                return Err(error);
+            }
+        }
+        if self.pending.is_some() || self.relink.is_some() {
             ctx.request_repaint_after(Duration::from_millis(25));
         }
         if self.dirty {
@@ -840,6 +900,20 @@ impl BrowserState {
             }
         }
         Ok(changed)
+    }
+
+    fn start_relink(&mut self, session: &ProjectSession, path: PathBuf) -> Result<(), String> {
+        if self.relink.is_some() {
+            return Err("Already checking a replacement WAV.".into());
+        }
+        let relink = session.prepare_sample_relink();
+        let worker = std::thread::Builder::new()
+            .name("ndms-relink".into())
+            .spawn(move || relink(fs::File::open(path)?))
+            .map_err(|error| error.to_string())?;
+        self.relink = Some(worker);
+        self.notice = Some(Ok("Checking WAV content…".into()));
+        Ok(())
     }
 
     fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
@@ -1189,12 +1263,147 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run explicitly in release mode to measure the P23 100 ms filter budget"]
+    fn unicode_filter_p95_with_10_000_indexed_samples() {
+        let mut browser = BrowserState::default();
+        for i in 0..10_000 {
+            let path = PathBuf::from(format!("素材/カフェ Cafe\u{301} {i:05}.wav"));
+            browser.preferences.tags.insert(
+                path.clone(),
+                vec![format!("Group-{}", i % 10), "打楽器".into()],
+            );
+            browser.library.push(Entry::new(path, "素材".into()));
+        }
+        let queries = [
+            ("ＣＡＦÉ", 10_000),
+            ("カフェ ＧＲＯＵＰ－３", 1_000),
+            ("素材 GROUP-7", 1_000),
+            ("カフェ not-indexed", 0),
+            (" ", 10_000),
+        ];
+        for _ in 0..3 {
+            for (query, expected) in queries {
+                browser.query = query.into();
+                assert_eq!(browser.matching_samples().len(), expected);
+            }
+        }
+        let mut samples = Vec::with_capacity(100);
+        for (query, expected) in queries.into_iter().cycle().take(100) {
+            browser.query = query.into();
+            let start = Instant::now();
+            let matches = std::hint::black_box(&browser).matching_samples();
+            samples.push(start.elapsed());
+            assert_eq!(matches.len(), expected, "{query}");
+        }
+        samples.sort_unstable();
+        let p95 = samples[95 - 1];
+        eprintln!(
+            "10,000 indexed samples, 100 filters: p95={p95:?}, range={:?}–{:?}",
+            samples[0], samples[99]
+        );
+        assert!(p95 <= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn restarted_browser_restores_matching_favorites_in_saved_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("素材");
+        fs::create_dir(&root).unwrap();
+        let a = root.join("カフェ Cafe\u{301} A.wav");
+        let b = root.join("カフェ Café B.wav");
+        let untagged = root.join("カフェ Café C.wav");
+        for path in [&a, &b, &untagged] {
+            fs::write(path, []).unwrap();
+        }
+
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let state = temp.path().join("ndms");
+        let mut browser = BrowserState::default();
+        browser.configure(Some(state.clone()));
+        browser.approve_folder(&ctx, &root).unwrap();
+        browser.preferences.favorites = vec![b.clone(), untagged, a.clone()];
+        browser.preferences.favorites_only = true;
+        browser
+            .preferences
+            .tags
+            .insert(a.clone(), vec!["Drums".into()]);
+        browser
+            .preferences
+            .tags
+            .insert(b.clone(), vec!["ＤＲＵＭＳ".into()]);
+        browser.pump(&ctx, &mut session, None, 0.0).unwrap();
+
+        let mut reopened = BrowserState::default();
+        reopened.configure(Some(state));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            reopened.pump(&ctx, &mut session, None, 0.0).unwrap();
+            if reopened.scans.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out scanning saved folders"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        reopened.query = "カフェ CAFÉ drums".into();
+        let paths: Vec<_> = reopened
+            .matching_samples()
+            .into_iter()
+            .map(|entry| &entry.path)
+            .collect();
+        assert_eq!(paths, [&b, &a]);
+    }
+
+    #[test]
+    fn relink_applies_only_to_the_session_that_requested_it() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("found.wav");
+        let audio = Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5; 2]; 1234],
+        };
+        audio.write_wav(&path).unwrap();
+        let info = ndms_project::PreparedAudioInfo::from_pcm(&audio, 2).unwrap();
+        let reference = ndms_project::sample_reference(&info.digest);
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = serde_json::json!([{"type":0,"audioClips":[{"sample":reference}]}]);
+        let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+        let mut session = ProjectSession::new(doc.clone());
+        let ctx = Context::default();
+        let mut browser = BrowserState::default();
+        let finish = |browser: &mut BrowserState, session: &mut ProjectSession| {
+            let start = Instant::now();
+            while browser.relink.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                if browser.pump(&ctx, session, None, 0.)? {
+                    return Ok::<_, String>(true);
+                }
+                std::thread::yield_now();
+            }
+            Ok(false)
+        };
+        browser.start_relink(&session, path.clone()).unwrap();
+        assert!(finish(&mut browser, &mut session).unwrap());
+        assert!(session.document().warnings().is_empty());
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.document().warnings().is_empty());
+        browser.start_relink(&session, path).unwrap();
+        let mut replacement = ProjectSession::new(doc);
+        assert!(finish(&mut browser, &mut replacement).is_err());
+        assert!(!replacement.can_undo());
+    }
+
+    #[test]
     fn a_local_drop_commits_at_its_stamped_audio_track_and_position() {
         let temp = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         let mut browser = BrowserState::default();
         browser.configure(Some(temp.path().join("ndms")));
         let root = fs::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("Other.wav"), []).unwrap();
         let source = root.join("パルス.wav");
         Audio {
             sample_rate: 48_000,
@@ -1216,7 +1425,60 @@ mod tests {
             .unwrap();
         let track = session.track_id(0).unwrap();
         let expected = session.stamp();
-        browser.request_insert(source.clone(), expected, track, 3.5);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !browser.scans.is_empty() {
+            browser.pump(&ctx, &mut session, Some(track), 0.0).unwrap();
+            assert!(Instant::now() < deadline, "timed out scanning sample");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("display".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        browser.query = "ﾊﾟﾙｽ".into();
+        assert_eq!(browser.matching_samples().len(), 1);
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(280.0, 450.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        browser.show(ui, &session, Some(track), 0.0);
+                    });
+                },
+            )
+        };
+        let output = frame(vec![]);
+        let row = output
+            .shapes
+            .iter()
+            .find_map(|paint| match &paint.shape {
+                egui::Shape::Text(text) if text.galley.text() == "パルス.wav" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("the Unicode query shows the sample row");
+        frame(vec![
+            egui::Event::PointerMoved(row),
+            egui::Event::PointerButton {
+                pos: row,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        frame(vec![egui::Event::PointerMoved(row + vec2(40.0, 0.0))]);
+        let payload =
+            egui::DragAndDrop::take_payload::<BrowserAudio>(&ctx).expect("browser audio drag");
+        assert_eq!(payload.0, source);
+        browser.request_insert(payload.0.clone(), expected, track, 3.5);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !browser.pump(&ctx, &mut session, Some(track), 0.0).unwrap() {
             assert!(Instant::now() < deadline, "timed out staging sample");
@@ -1241,6 +1503,14 @@ mod tests {
                 .contains("changed before import")
         );
         assert_eq!(session.stamp(), current);
+        let mut restarted = BrowserState::default();
+        restarted.configure(Some(temp.path().join("ndms")));
+        assert_eq!(restarted.preferences.recent, browser.preferences.recent);
+        assert_eq!(restarted.preferences.recent.len(), 1);
+        assert_eq!(
+            restarted.preferences.recent[0].file_name().unwrap(),
+            "パルス.wav"
+        );
         session.undo(current).unwrap();
         assert!(
             session.document().manifest()["tracks"][0]["audioClips"]

@@ -775,3 +775,159 @@ fn script_controller_snapshot_rejects_an_oversized_clip_without_returning_a_part
         Err(ScriptError::Rejected(reason)) if reason.contains("script snapshot limit")
     ));
 }
+
+#[test]
+fn track_creation_and_mixer_reads_follow_script_order_in_one_undo() {
+    let host = host();
+    let mut session = session();
+    let before = session.document().manifest().clone();
+    let source = r#"
+        tool({can: "change", run() {
+            const before = nota.get_overview();
+            const audio = nota.add_audio_track();
+            const room = nota.add_return_track(null);
+            const group = nota.add_group_track({});
+            nota.rename_track({trackId: room, name: "Room"});
+            nota.set_track_color({trackId: audio, colorIndex: 3});
+            nota.set_track_pan({trackId: audio, pan: -0.25});
+            nota.set_track_volume({trackId: audio, volume: 0.5});
+            nota.set_track_mute({trackId: audio, mute: true});
+            nota.set_track_solo({trackId: audio, solo: true});
+            nota.set_track_mute({trackId: audio, mute: false});
+            const solo = nota.get_overview().tracks.find(t => t.id === audio);
+            nota.set_track_solo({trackId: audio, solo: false});
+            nota.set_send({trackId: audio, returnBus: 0, level: 0.75});
+            nota.set_tempo({bpm: 130});
+            nota.set_tempo({bpm: nota.get_transport().bpm + 5});
+            nota.set_loop({enabled: true, startBeat: -1, endBeat: 8});
+            nota.add_return_track();
+            nota.add_return_track();
+            nota.add_return_track();
+            const full = nota.add_return_track();
+            const now = nota.get_overview();
+            const [a, r, g] = now.tracks.slice(1);
+            return {
+                ids: [audio, room, group],
+                trackIds: now.tracks.slice(1, 4).map(t => t.id),
+                trackCountBefore: before.tracks.length,
+                trackCountAfter: now.tracks.length,
+                types: [a.type, r.type, g.type],
+                audio: {muted:a.muted, soloed:a.soloed, pan:a.pan, volume:a.volume,
+                        colorIndex:a.colorIndex, clips:a.clips},
+                duringSolo: [solo.muted, solo.soloed],
+                returns: nota.list_returns().map(t => [t.name, t.bus]),
+                send: nota.get_send({trackId: audio, bus: 0}),
+                transport: nota.get_transport(),
+                overviewBpm: now.bpm,
+                full,
+                creation: nota.list().filter(t => /^add_(audio|group|return)_track$/.test(t.name)),
+            };
+        }});
+    "#;
+    let fingerprint = Fingerprint::of(source).unwrap();
+    assert!(matches!(
+        host.prepare(&session, source, json!({})),
+        Err(ScriptError::Unapproved(_))
+    ));
+    host.approve(fingerprint);
+    let cancel = Cancellation::default();
+    let run = host.prepare(&session, source, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let outcome = host.commit(&mut session, staged, &cancel).unwrap();
+    let ids = json!([
+        session.track_id(1).unwrap(),
+        session.track_id(2).unwrap(),
+        session.track_id(3).unwrap()
+    ]);
+    assert_eq!(
+        outcome.result,
+        json!({
+            "ids": ids, "trackIds": ids, "trackCountBefore": 1, "trackCountAfter": 7,
+            "types": ["audio", "return", "group"],
+            "audio": {"muted": true, "soloed": false, "pan": -0.25, "volume": 0.5,
+                      "colorIndex": 3, "clips": []},
+            "duringSolo": [false, true],
+            "returns": [["Room", 0], ["Return", 1], ["Return", 2], ["Return", 3]],
+            "send": 0.75,
+            "transport": {"bpm": 135, "loopEnabled": true, "loopStart": 0, "loopEnd": 8},
+            "overviewBpm": 135,
+            "full": 0,
+            "creation": [
+                {"name": "add_audio_track", "safety": "change"},
+                {"name": "add_return_track", "safety": "change"},
+                {"name": "add_group_track", "safety": "change"},
+            ]
+        })
+    );
+    let manifest = session.document().manifest();
+    assert_eq!(manifest["tracks"][1]["mute"], true);
+    assert_eq!(manifest["tracks"][1]["solo"], false);
+    assert_eq!(manifest["tracks"][1]["pan"], -0.25);
+    assert_eq!(manifest["tracks"][1]["volume"], 0.5);
+    assert_eq!(manifest["tracks"][1]["colorIndex"], 3);
+    assert_eq!(manifest["tracks"][1]["sends"][0], 0.75);
+    assert_eq!(manifest["tracks"][2]["name"], "Room");
+    assert_eq!(manifest["transport"]["bpm"], 135.0);
+    assert_eq!(manifest["transport"]["loopOn"], true);
+    assert_eq!(manifest["transport"]["loopEnd"], 8.0);
+    session.undo(outcome.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn failed_or_cancelled_track_creation_preserves_project_and_redo() {
+    let host = host();
+    let mut session = session();
+    let stamp = session.undo(session.stamp()).unwrap();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    for source in [
+        "nota.add_audio_track(); throw new Error('synthetic');",
+        "nota.add_group_track(); nota.add_audio_track({trackId: 1});",
+        "tool({can:'read', run() { try { nota.add_group_track(); } catch (_) {} }});",
+    ] {
+        host.approve(Fingerprint::of(source).unwrap());
+        let run = host.prepare(&session, source, json!({})).unwrap();
+        assert!(matches!(
+            host.execute(run, &cancel),
+            Err(ScriptError::Rejected(_))
+        ));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(session.can_redo());
+    }
+
+    let source = "nota.add_audio_track(); nota.set_loop({enabled:true,startBeat:5,endBeat:4});";
+    host.approve(Fingerprint::of(source).unwrap());
+    let run = host.prepare(&session, source, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Session(_))
+    ));
+
+    let source = "nota.add_audio_track();";
+    let fingerprint = Fingerprint::of(source).unwrap();
+    host.approve(fingerprint);
+    let run = host.prepare(&session, source, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    host.revoke(fingerprint);
+    host.approve(fingerprint);
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Revoked(_))
+    ));
+
+    let run = host.prepare(&session, source, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Cancelled)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    assert!(session.can_redo());
+}

@@ -205,7 +205,7 @@ impl Desktop {
                 }
                 self.recording.message =
                     Some("Recorded Session slot. Undo removes the take.".into());
-                self.revision_changed_with_session(ctx, true);
+                self.revision_changed_for_graph(ctx, crate::playback::GraphChange::SessionGates);
             }
             Err(error) => {
                 self.recording.message = Some(format!(

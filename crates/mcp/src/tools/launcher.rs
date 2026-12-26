@@ -4,14 +4,13 @@
 use std::collections::{BTreeMap, HashSet};
 
 use ndms_session::{
-    Command, ProjectSession, SessionNote, SessionScenePatch, SessionSlotPatch,
-    SessionTimeSignature, Stamp, TrackId,
+    Command, ProjectSession, SessionScenePatch, SessionSlotPatch, SessionTimeSignature, Stamp,
+    TrackId,
 };
 use ndms_transport::MeterMap;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{clip_at, index, items, number, session_error, track_at};
+use super::{clip_at, index, items, number, parse_notes, session_error, track_at};
 
 const MAX_SCENES: usize = 4096;
 const MAX_SLOT_ROWS: usize = 16384;
@@ -241,17 +240,6 @@ pub(crate) fn snapshot(
         "followActions":settings["follow"].as_bool().unwrap_or(true),"recordLengthBeats":number(&settings["recordLength"],0.0),
         "scenes":scenes,"filledSlots":filled,"playing":playing,"noStopButton":no_stop,"preparedSlots":prepared,"landingRules":landings}),
     )
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Note {
-    pitch: u8,
-    start: f64,
-    length: f64,
-    velocity: f64,
-    #[serde(default)]
-    articulation: u32,
 }
 
 fn signature(wire: &str) -> Result<SessionTimeSignature, String> {
@@ -501,18 +489,8 @@ pub(super) fn edit(
                     json!(row_at(node, scene).is_some()),
                 ),
                 "set_session_notes" => {
-                    let notes: Vec<Note> = serde_json::from_value(args["notes"].clone())
-                        .map_err(|_| "Invalid Session note fields")?;
-                    let notes = notes
-                        .into_iter()
-                        .map(|note| SessionNote {
-                            pitch: note.pitch,
-                            start: note.start,
-                            length: note.length,
-                            velocity: note.velocity,
-                            articulation: note.articulation,
-                        })
-                        .collect();
+                    let notes =
+                        parse_notes(&args["notes"]).map_err(|_| "Invalid Session note fields")?;
                     (
                         Command::ReplaceSessionNotes {
                             track,

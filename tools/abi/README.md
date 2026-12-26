@@ -14,6 +14,21 @@ python3 tools/abi/smoke.py ../nota target/release/libnota_engine.dylib "$nota_ma
 
 C クライアントは固定コミットのヘッダーをコンパイルする。C# クライアントは元の `Nota.Engine.dll` をそのまま使う。両者で日本語の WAV パスとトラック名、状態取得、リセット後の古いトラック、楽曲の再生、PCM、エンコーダーの寿命を検査する。PCM は 48 kHz、128 フレームのブロックで生成した 8,192 フレームを固定済みの元版出力とバイト単位で照合する。実際に読み込んだライブラリのパスを記録し、成功した呼出しを `tested.json` に保存する。
 
+## 編集窓を開かずに追加検査する
+
+上の検査と同じライブラリを指定します。`--no-editor-windows` は編集窓を必要としないキー入力、オートメーション、サンプラーの初期値などを検査します。窓を開く必要がある `hosted_rack_editor` は併用できません。
+
+```bash
+checks=$(mktemp -d)
+python3 tools/abi/groups.py \
+  --source ../nota --library target/release/libnota_engine.dylib \
+  --managed "$nota_managed_dll" --base-evidence "$out/tested.json" \
+  --group plugin_editor --group managed_device_editor \
+  --no-editor-windows --output "$checks"
+```
+
+以下の監査で `--evidence "$checks/tested.json"` を指定すると、実際に呼び出した分だけを集計できます。無効なハンドルを渡す検査では、編集窓の表示や操作を確認できません。
+
 ## 未実装と未検証を数える
 
 ```bash

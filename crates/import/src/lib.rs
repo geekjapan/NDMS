@@ -2,6 +2,7 @@
 
 mod codec;
 mod stage;
+mod tempo;
 mod waveform;
 
 use std::{fmt, io};
@@ -10,6 +11,7 @@ pub use codec::{
     AudioMetadata, DecodedAudio, InputFormat, Preview, decode, decode_file, decode_with_metadata,
 };
 pub use stage::{ImportJob, StagedImport, stage_import};
+pub use tempo::{detect_tempo, detect_warp};
 pub use waveform::{PEAK_BLOCK_FRAMES, Peak, PeakLevel, Waveform};
 
 #[derive(Debug)]

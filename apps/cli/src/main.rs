@@ -61,6 +61,9 @@ enum Operation {
     SaveAs {
         #[command(flatten)]
         input: Input,
+        /// Match a missing content-named sample by decoded WAV data (repeatable)
+        #[arg(long, value_name = "WAV")]
+        relink_sample: Vec<PathBuf>,
         #[command(flatten)]
         target: edit::Destination,
     },
@@ -201,8 +204,20 @@ fn main() -> Result<()> {
                 target.create(audio)?
             }
         }
-        Operation::SaveAs { input, target } => {
-            target.write(ndms_session::ProjectSession::new(input.open()?))?
+        Operation::SaveAs {
+            input,
+            relink_sample,
+            target,
+        } => {
+            let mut session = ndms_session::ProjectSession::new(input.open()?);
+            for path in relink_sample {
+                let file = std::fs::File::open(&path)
+                    .with_context(|| format!("could not open {}", path.display()))?;
+                let (edit, _) = session.prepare_sample_relink()(file)
+                    .with_context(|| format!("could not relink {}", path.display()))?;
+                session.commit_preview(edit)?;
+            }
+            target.write(session)?
         }
         Operation::History { bundle } => {
             serde_json::to_value(ndms_history::read_history(&bundle)?)?

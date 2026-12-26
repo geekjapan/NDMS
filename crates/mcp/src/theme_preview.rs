@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::{AppearanceLook, HostAction, HostRequest, HostRequestError, ThemeAction, ThemeDraft};
 
 pub(crate) const MAX_SURFACE_NAMES: usize = 32;
-const MAX_NAME_BYTES: usize = 64;
+pub(crate) const MAX_NAME_BYTES: usize = 64;
 const MAX_PNG_BYTES: usize = 1_048_576;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -85,7 +85,7 @@ pub struct ThemePreview {
     pub look: Option<AppearanceLook>,
     pub theme_accent: bool,
     surfaces: Vec<ThemePreviewSurface>,
-    unknown: Vec<String>,
+    unknown: Vec<Option<String>>,
 }
 
 impl ThemePreview {
@@ -106,19 +106,24 @@ impl ThemePreview {
         };
         let names = args["surfaces"].as_array();
         let mut wanted = Vec::new();
-        let mut unknown = Vec::new();
+        let mut unknown: Vec<Option<String>> = Vec::new();
         for name in names.into_iter().flatten() {
-            let name = name
-                .as_str()
-                .filter(|name| name.len() <= MAX_NAME_BYTES)
-                .ok_or("Invalid preview surface name")?;
+            let name = if name.is_null() {
+                None
+            } else {
+                Some(
+                    name.as_str()
+                        .filter(|name| name.len() <= MAX_NAME_BYTES)
+                        .ok_or("Invalid preview surface name")?,
+                )
+            };
             if let Some(surface) = ThemePreviewSurface::ALL
                 .into_iter()
-                .find(|surface| surface.metadata().0 == name)
+                .find(|surface| Some(surface.metadata().0) == name)
             {
                 wanted.push(surface);
-            } else if !unknown.iter().any(|previous| previous == name) {
-                unknown.push(name.to_owned());
+            } else if !unknown.iter().any(|previous| previous.as_deref() == name) {
+                unknown.push(name.map(str::to_owned));
             }
         }
         let surfaces = ThemePreviewSurface::ALL
@@ -160,7 +165,11 @@ impl ThemePreview {
     }
 }
 
-fn header(validation: &Value, rendered: &[ThemePreviewSurface], unknown: &[String]) -> Value {
+fn header(
+    validation: &Value,
+    rendered: &[ThemePreviewSurface],
+    unknown: &[Option<String>],
+) -> Value {
     let rendered: Vec<_> = rendered
         .iter()
         .map(|surface| surface.metadata().0)

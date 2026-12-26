@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Warp marker gestures follow Nota AudioClipEditorView.cs.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::ops::Range;
+
+use eframe::egui::{self, Key, Sense, Stroke, Ui, vec2};
+use ndms_session::{
+    ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker, audio_warp_editable,
+};
+
+use super::{SelectedClip, number, paint_waveform};
+use crate::arrangement::snap_beat;
+use crate::song::{Waveform, array};
+use crate::theme::{AMBER, GRID, SUBTLE, WELL, secondary};
+
+const MODE_LABELS: [&str; 6] = [
+    "Beats",
+    "Tones",
+    "Texture",
+    "Complex",
+    "Complex Pro",
+    "Re-Pitch",
+];
+
+pub(super) struct MarkerDrag {
+    clip: ClipId,
+    stamp: Stamp,
+    index: usize,
+}
+
+pub(super) fn controls(
+    ui: &mut Ui,
+    target: SelectedClip<'_>,
+    source: Range<f64>,
+    out: &mut Vec<Command>,
+) -> Option<ClipWarp> {
+    let clip = target.id;
+    let enabled = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
+    let editable = audio_warp_editable(target.data);
+    let mapping = read_mapping(target, source, enabled);
+    let mode = ClipWarpMode::from_clip(target.data).ok();
+    ui.horizontal(|ui| {
+        let mut warp = enabled;
+        if ui
+            .add_enabled(
+                editable && mode.is_some() && (enabled || mapping.is_some()),
+                egui::Checkbox::new(&mut warp, "Warp"),
+            )
+            .changed()
+        {
+            out.push(Command::SetAudioClipWarp {
+                clip,
+                warp: if warp { mapping.clone() } else { None },
+            });
+        }
+        let mut selected = mode;
+        ui.add_enabled_ui(editable, |ui| {
+            let label = ui.label(secondary("Warp mode"));
+            egui::ComboBox::from_id_salt("warp-mode")
+                .selected_text(mode.map_or("Unknown mode", |mode| MODE_LABELS[mode as usize]))
+                .show_ui(ui, |ui| {
+                    for mode in ClipWarpMode::ALL {
+                        ui.selectable_value(&mut selected, Some(mode), MODE_LABELS[mode as usize]);
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
+        if let Some(next) = selected.filter(|next| Some(*next) != mode) {
+            out.push(Command::SetAudioClipWarpMode { clip, mode: next });
+        }
+    });
+    if enabled { mapping } else { None }
+}
+
+fn read_mapping(target: SelectedClip<'_>, source: Range<f64>, enabled: bool) -> Option<ClipWarp> {
+    let mut markers = array(&target.data["warpMarkers"])
+        .iter()
+        .map(|point| {
+            Some(WarpMarker {
+                beat: point["beat"].as_f64()?,
+                source_frame: point["src"].as_f64()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut beats = number(&target.data["warpBeats"], 0.0);
+    if !enabled && markers.is_empty() && beats <= 0.0 {
+        beats = target.clip.end - target.clip.start;
+    }
+    if markers.len() < 2 {
+        if !beats.is_finite() || beats <= 0.0 || source.is_empty() {
+            return None;
+        }
+        markers = vec![
+            WarpMarker {
+                beat: 0.0,
+                source_frame: source.start,
+            },
+            WarpMarker {
+                beat: beats,
+                source_frame: source.end,
+            },
+        ];
+    } else {
+        markers.sort_by(|a, b| a.source_frame.total_cmp(&b.source_frame));
+        beats = markers.last()?.beat;
+        if markers[0].beat < 0.0
+            || markers[0].source_frame < 0.0
+            || !markers.windows(2).all(|pair| {
+                pair[0].beat < pair[1].beat && pair[0].source_frame < pair[1].source_frame
+            })
+        {
+            return None;
+        }
+    }
+    Some(ClipWarp { beats, markers })
+}
+
+pub(super) fn waveform(
+    ui: &mut Ui,
+    target: SelectedClip<'_>,
+    wave: &Waveform,
+    mut mapping: ClipWarp,
+    position: f64,
+    drag: &mut Option<MarkerDrag>,
+    out: &mut Vec<Command>,
+) {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(
+            ui.available_width(),
+            ui.available_height().clamp(55.0, 250.0),
+        ),
+        Sense::click_and_drag(),
+    );
+    let response = response.on_hover_text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.");
+    let stamp = target.session.stamp();
+    let editable = audio_warp_editable(target.data);
+    let x = |beat: f64| rect.left() + rect.width() * (beat / mapping.beats) as f32;
+    let mut changed = false;
+    let mut commit = false;
+    if !editable || ui.input(|input| input.key_pressed(Key::Escape)) {
+        *drag = None;
+    } else {
+        let at = |px: f32| {
+            let beat = f64::from((px - rect.left()) / rect.width()).clamp(0.0, 1.0) * mapping.beats;
+            if ui.input(|input| input.modifiers.alt) {
+                beat
+            } else {
+                snap_beat(
+                    &target.song.meter,
+                    target.clip.start + beat,
+                    f64::from(rect.width()) / mapping.beats,
+                ) - target.clip.start
+            }
+        };
+        let hit = |px: f32| {
+            mapping.markers[1..mapping.markers.len() - 1]
+                .iter()
+                .enumerate()
+                .map(|(i, mark)| (i + 1, (x(mark.beat) - px).abs()))
+                .filter(|(_, distance)| *distance <= 7.0)
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(index, _)| index)
+        };
+        if response.double_clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            if let Some(index) = hit(pointer.x) {
+                mapping.markers.remove(index);
+                commit = true;
+            } else {
+                let beat = at(pointer.x);
+                let index = mapping.markers.partition_point(|marker| marker.beat < beat);
+                if index > 0 && index < mapping.markers.len() && beat < mapping.markers[index].beat
+                {
+                    let source_frame = source_at(&mapping.markers, beat);
+                    mapping
+                        .markers
+                        .insert(index, WarpMarker { beat, source_frame });
+                    commit = true;
+                }
+            }
+        } else if response.drag_started()
+            && let Some(index) = ui
+                .input(|input| input.pointer.press_origin())
+                .and_then(|pos| hit(pos.x))
+        {
+            *drag = Some(MarkerDrag {
+                clip: target.id,
+                stamp,
+                index,
+            });
+        }
+        if let Some(active) = drag
+            .as_ref()
+            .filter(|active| active.clip == target.id && active.stamp == stamp)
+            && let Some(pointer) = response.interact_pointer_pos()
+            && (response.dragged() || response.drag_stopped())
+        {
+            let lo = mapping.markers[active.index - 1].beat;
+            let hi = mapping.markers[active.index + 1].beat;
+            let gap = ((hi - lo) / 4.0).min(1e-3);
+            let beat = at(pointer.x).clamp(lo + gap, hi - gap);
+            let marker = &mut mapping.markers[active.index];
+            changed = beat > lo && beat < hi && beat != marker.beat;
+            if changed {
+                marker.beat = beat;
+                commit = response.drag_stopped();
+            }
+        }
+        if !response.dragged() {
+            *drag = None;
+        }
+    }
+
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 4.0, WELL);
+    painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+    paint_waveform(&painter, rect, target, wave, |progress| {
+        source_at(&mapping.markers, progress * mapping.beats) as usize
+    });
+    let trimmed_end = number(&target.data["warpPlayEnd"], 0.0);
+    let length = (target.clip.end - target.clip.start).clamp(0.0, mapping.beats);
+    let begin = if trimmed_end > 0.0 {
+        number(&target.data["warpPlayStart"], 0.0).clamp(0.0, mapping.beats - length)
+    } else {
+        0.0
+    };
+    let played = position - target.clip.start;
+    if (0.0..=length).contains(&played) {
+        let beat = if target.data["reversed"].as_bool().unwrap_or(false) {
+            begin + length - played
+        } else {
+            begin + played
+        };
+        painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, SUBTLE));
+    }
+    for (index, mark) in mapping.markers.iter().enumerate() {
+        let color = if changed && drag.as_ref().is_some_and(|active| active.index == index) {
+            SUBTLE
+        } else {
+            AMBER
+        };
+        painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
+    }
+    if commit {
+        out.push(Command::SetAudioClipWarp {
+            clip: target.id,
+            warp: Some(mapping),
+        });
+    }
+}
+
+fn source_at(markers: &[WarpMarker], beat: f64) -> f64 {
+    let next = markers.partition_point(|marker| marker.beat <= beat);
+    if next == 0 {
+        return markers[0].source_frame;
+    }
+    let a = markers[next - 1];
+    let Some(b) = markers.get(next) else {
+        return a.source_frame;
+    };
+    let progress = (beat - a.beat) / (b.beat - a.beat);
+    a.source_frame + progress * (b.source_frame - a.source_frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2};
+    use ndms_project::ProjectDocument;
+    use ndms_session::{ClipKind, ProjectSession};
+    use serde_json::json;
+
+    use crate::arrangement::Selection;
+    use crate::editor::Editor;
+    use crate::song::{Assets, Song};
+
+    #[test]
+    fn moving_markers_keeps_source_frames_and_each_selected_warp_mode() {
+        const SAMPLE: &str = "samples/pulse.wav";
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("warp.nota");
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        let mut frames = vec![[0.0; 2]; 48_000];
+        for (i, frame) in frames[22_000..26_000].iter_mut().enumerate() {
+            frame[0] = 0.25 * (i as f32 * std::f32::consts::TAU / 96.0).sin();
+        }
+        frames[24_000][0] = 0.75;
+        let input = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames,
+        };
+        input.write_wav(&bundle.join(SAMPLE)).unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"pan":-1,"audioClips":[{
+            "sample":SAMPLE,"startBeat":0,"lengthFrames":48000,"warpEnabled":1,"warpMode":0,
+            "warpBeats":2,"warpPlayStart":0.125,"warpPlayEnd":1.875,
+            "warpMarkers":[{"src":0,"beat":0},{"src":24000,"beat":1},{"src":48000,"beat":2}]
+        }]}]);
+        std::fs::write(
+            bundle.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let mut assets = Assets::empty(false);
+        assets.waveforms.insert(
+            SAMPLE.into(),
+            Ok(std::sync::Arc::new(Waveform::from_audio(input))),
+        );
+        let mut editor = Editor::default();
+        let mut frame = |session: &ProjectSession, events| {
+            let song = Song::read(session, &assets);
+            let mut edits = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 360.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        edits = editor.show(
+                            ui,
+                            session,
+                            &song,
+                            &assets,
+                            Some(Selection {
+                                track,
+                                clip: Some(0),
+                            }),
+                            0.0,
+                        );
+                    });
+                },
+            );
+            (output, edits)
+        };
+        let center = |node: &egui::accesskit::Node| {
+            let bounds = node.bounds().unwrap();
+            pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            )
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let render = |document: &ProjectDocument| {
+            ndms_engine::Renderer::prepare(document, 48_000)
+                .unwrap()
+                .render(48_000, 256)
+                .unwrap()
+                .frames
+        };
+        for (code, mode) in ClipWarpMode::ALL.into_iter().enumerate() {
+            let name = MODE_LABELS[code];
+            if code != 0 {
+                let (screen, _) = frame(&session, vec![]);
+                let tree = screen.platform_output.accesskit_update.unwrap();
+                let label = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.role() == egui::accesskit::Role::Label
+                            && node.value() == Some("Warp mode")
+                    })
+                    .unwrap()
+                    .0;
+                let chooser = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.labelled_by().contains(&label))
+                    .map(|(_, node)| center(node))
+                    .unwrap();
+                let _ = frame(
+                    &session,
+                    vec![Event::PointerMoved(chooser), button(chooser, true)],
+                );
+                let (_, edits) = frame(&session, vec![button(chooser, false)]);
+                assert!(edits.is_empty());
+                let (screen, _) = frame(&session, vec![]);
+                let tree = screen.platform_output.accesskit_update.unwrap();
+                let item = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(name))
+                    .map(|(_, node)| center(node))
+                    .unwrap_or_else(|| panic!("warp mode menu did not show {name}"));
+                let _ = frame(
+                    &session,
+                    vec![Event::PointerMoved(item), button(item, true)],
+                );
+                let (_, edits) = frame(&session, vec![button(item, false)]);
+                assert_eq!(edits, [Command::SetAudioClipWarpMode { clip, mode }]);
+                session.apply(session.stamp(), &edits).unwrap();
+            }
+            let (screen, _) = frame(&session, vec![]);
+            let mut lines = screen.shapes.iter().filter_map(|shape| match shape.shape {
+                Shape::LineSegment {
+                    points: [a, b],
+                    stroke,
+                } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
+                _ => None,
+            });
+            let (left, middle, right) = (
+                lines.next().unwrap(),
+                lines.next().unwrap(),
+                lines.next().unwrap(),
+            );
+            let destination = left.lerp(right, if code % 2 == 0 { 0.375 } else { 0.75 });
+            let before = session.stamp();
+            let (_, edits) = frame(
+                &session,
+                vec![Event::PointerMoved(middle), button(middle, true)],
+            );
+            assert!(edits.is_empty());
+            let (_, edits) = frame(&session, vec![Event::PointerMoved(destination)]);
+            assert!(edits.is_empty());
+            let (_, edits) = frame(&session, vec![button(destination, false)]);
+            let [
+                Command::SetAudioClipWarp {
+                    clip: edited,
+                    warp: Some(mapping),
+                },
+            ] = edits.as_slice()
+            else {
+                panic!("expected one committed marker edit: {edits:?}");
+            };
+            let expected = if code % 2 == 0 { 0.75 } else { 1.5 };
+            assert_eq!(*edited, clip);
+            assert_eq!(
+                mapping.markers[1],
+                WarpMarker {
+                    beat: expected,
+                    source_frame: 24_000.0
+                }
+            );
+            session.apply(before, &edits).unwrap();
+            let data = session.document().manifest()["tracks"][0]["audioClips"][0].clone();
+            assert_eq!(data["warpMode"], code);
+            assert_eq!(data["warpPlayStart"], 0.125);
+            assert_eq!(data["warpPlayEnd"], 1.875);
+            assert_eq!(data["warpMarkers"][1]["beat"], expected);
+            let pcm = render(session.document());
+            assert!(pcm[..42_000].iter().any(|frame| frame[0] != 0.0));
+            assert!(pcm[42_000..].iter().all(|frame| *frame == [0.0; 2]));
+            if mode == ClipWarpMode::RePitch {
+                assert_eq!(pcm[33_000], [0.75, 0.0]);
+            }
+            session.undo(session.stamp()).unwrap();
+            let previous = &session.document().manifest()["tracks"][0]["audioClips"][0];
+            assert_eq!(previous["warpMode"], code);
+            assert_ne!(previous["warpMarkers"][1]["beat"], expected);
+            session.redo(session.stamp()).unwrap();
+        }
+
+        let pcm = render(session.document());
+        let destination = temp.path().join("saved.nota");
+        ndms_storage::save_as(session.document(), &destination).unwrap();
+        let saved = ProjectDocument::open(&destination).unwrap();
+        assert_eq!(render(&saved), pcm);
+    }
+}

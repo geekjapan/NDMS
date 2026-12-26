@@ -78,12 +78,13 @@ impl Preset {
         &self.name
     }
 
-    pub(super) fn audition_kind(&self) -> Option<(DeviceKind, i32)> {
-        if matches!(self.family, Family::Midi | Family::Instrument) {
-            Some((self.family.kind(), i32::try_from(self.kind).ok()?))
-        } else {
-            None
+    pub(super) fn audition_patch(&self) -> Option<PresetPatch> {
+        let kind = self.family.kind();
+        let builtin = i32::try_from(self.kind).ok()?;
+        if kind == DeviceKind::Instrument && builtin == 1 {
+            return None;
         }
+        PresetPatch::from_values(kind, builtin, &self.params)
     }
 
     pub(super) fn parameter_commands(&self, device: DeviceId) -> Vec<Command> {
@@ -170,7 +171,7 @@ pub(super) struct PresetState {
     name: String,
     apply: Option<(Stamp, Vec<Command>)>,
     capture: Option<Capture>,
-    pub(super) audition: Option<Preset>,
+    pub(super) audition: Option<PresetPatch>,
 }
 
 impl PresetState {
@@ -278,13 +279,13 @@ impl PresetState {
                     {
                         self.apply = Some((session.stamp(), commands));
                     }
-                    if preset.audition_kind().is_some()
+                    if let Some(patch) = preset.audition_patch()
                         && ui
                             .add(theme::quiet_button("Audition preset"))
                             .on_hover_text("Play a single note through the system default output")
                             .clicked()
                     {
-                        self.audition = Some(preset.clone());
+                        self.audition = Some(patch);
                     }
                     ui.add(theme::quiet_button("Remove preset")).clicked()
                 })

@@ -9,6 +9,7 @@ mod listeners;
 mod patch;
 pub use patch::validate_tool_patch;
 mod process;
+mod project_view;
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,
 };
@@ -27,14 +28,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ndms_session::{Command, ProjectSession, SessionError, Stamp, TrackId};
+use ndms_session::{Command, ProjectSession, SessionError, Stamp, TrackId, TrackReservation};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use arrangement::Arrangement;
 use listeners::EventPermit;
-use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, RunMode, Track, Transport};
+use project_view::{ProjectView, Track, Transport};
+use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, RunMode};
 
 pub struct CheckedJavaScript(String);
 
@@ -150,9 +152,9 @@ impl ScriptHost {
             mode: RunMode::CheckSyntax,
             source,
             arguments: serde_json::json!({}),
-            tracks: Vec::new(),
+            project: ProjectView::default(),
             arrangement: Arrangement::default(),
-            transport: Transport::new(&Value::Null),
+            new_track_ids: None,
         };
         let result = process::evaluate(&self.executable, &request, || {
             if cancel.is_cancelled() {
@@ -400,12 +402,9 @@ impl ScriptHost {
             let id = session
                 .track_id(index)
                 .ok_or(ScriptError::Input("track has no session identity"))?;
-            let public_id = serde_json::to_value(id)?
-                .as_u64()
-                .and_then(|id| u32::try_from(id).ok())
-                .ok_or(ScriptError::Input(
-                    "track identity exceeds the script range",
-                ))?;
+            let public_id = script_track_id(id).ok_or(ScriptError::Input(
+                "track identity exceeds the script range",
+            ))?;
             ids.push((public_id, id));
             views.push(Track::new(public_id, track));
         }
@@ -415,19 +414,36 @@ impl ScriptHost {
                 .zip(tracks.into_iter().flatten())
                 .map(|(view, track)| (view.id, track)),
         );
+        let mut reserved = Vec::new();
+        let new_track_ids = matches!(mode, RunMode::Run | RunMode::Published { .. }).then(|| {
+            let mut public_ids = Vec::new();
+            for _ in 0..MAX_EDITS.min(MAX_TRACKS - count) {
+                let reservation = session.reserve_track();
+                let Some(public_id) = script_track_id(reservation.id()) else {
+                    break;
+                };
+                reserved.push((public_id, reservation));
+                public_ids.push(public_id);
+            }
+            public_ids
+        });
         Ok(ScriptRun {
             request: Request {
                 mode,
                 source: code,
                 arguments,
-                tracks: views,
+                project: ProjectView {
+                    tracks: views,
+                    transport: Transport::new(&session.document().manifest()["transport"]),
+                },
                 arrangement,
-                transport: Transport::new(&session.document().manifest()["transport"]),
+                new_track_ids,
             },
             stamp: session.stamp(),
             fingerprint,
             approval,
             ids,
+            reserved,
             review,
             event_permit: None,
         })
@@ -451,11 +467,24 @@ impl ScriptHost {
         if output.edits.len() > MAX_EDITS {
             return Err(ScriptError::Input("too many staged edits"));
         }
-        let commands = output
-            .edits
-            .into_iter()
-            .map(|edit| edit.command(&run.ids))
-            .collect::<Result<_, _>>()?;
+        let mut ids = run.ids;
+        let mut reserved = run.reserved.into_iter();
+        let mut commands = Vec::with_capacity(output.edits.len());
+        for edit in output.edits {
+            if let Some((kind, name)) = edit.new_track() {
+                let (public_id, reservation) = reserved
+                    .next()
+                    .ok_or(ScriptError::Input("track creation exceeds its limit"))?;
+                commands.push(Command::CreateReservedTrack {
+                    reservation,
+                    kind,
+                    name: name.into(),
+                });
+                ids.push((public_id, reservation.id()));
+            } else {
+                commands.push(edit.command(&ids)?);
+            }
+        }
         Ok(StagedRun {
             commands,
             stamp: run.stamp,
@@ -526,6 +555,10 @@ impl ScriptHost {
     }
 }
 
+fn script_track_id(id: TrackId) -> Option<u32> {
+    u32::try_from(u64::from(id)).ok()
+}
+
 fn check_approval(
     approvals: &HashMap<Fingerprint, Arc<Approval>>,
     fingerprint: Fingerprint,
@@ -554,6 +587,7 @@ pub struct ScriptRun {
     fingerprint: Fingerprint,
     approval: Arc<Approval>,
     ids: Vec<(u32, TrackId)>,
+    reserved: Vec<(u32, TrackReservation)>,
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
 }

@@ -153,6 +153,12 @@ impl StudioState {
         input
     }
 
+    pub(crate) fn keep_held_slot_after_routing(&mut self, stamp: Stamp) {
+        if let Some(held) = &mut self.held {
+            held.keep_after_routing(stamp);
+        }
+    }
+
     pub(crate) fn release_hidden_session(
         &mut self,
         session: &ProjectSession,

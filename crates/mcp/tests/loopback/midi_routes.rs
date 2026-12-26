@@ -134,6 +134,9 @@ fn mcp_midi_routes_require_scope_and_refuse_stale_devices_or_running_transport()
             json!({"trackId":receiver,"uid":"raw-private-hardware","channel":5}),
             json!({"trackId":receiver,"inputs":[],"channel":-1}),
             json!({"trackId":receiver,"inputs":[{"uid":"midi-input-9","channels":[0]}]}),
+            json!({"trackId":receiver,"inputs":[null]}),
+            json!({"trackId":receiver,"inputs":[{"uid":null,"channels":[1]}]}),
+            json!({"trackId":receiver,"inputs":[{"uid":"midi-input-9","channels":null}]}),
         ] {
             assert!(throws(&client.tool(
                 "set_track_midi_input",

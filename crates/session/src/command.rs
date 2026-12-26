@@ -7,6 +7,7 @@ use crate::{SessionScenePatch, SessionSlotPatch};
 
 use crate::{
     ClipId, ClipSnapshot, CvLinkIdentity, CvOwner, DeviceId, NoteId, ScriptAsset, Section, TrackId,
+    TrackReservation,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -84,6 +85,56 @@ pub struct ClipLoop {
     pub end: f64,
     pub offset: f64,
     pub duration: Option<f64>,
+}
+
+/// ADSR stage durations in clip-local beats, normalized sustain and signed stage curves.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClipAdsr {
+    pub attack: f64,
+    pub decay: f64,
+    pub sustain: f64,
+    pub release: f64,
+    pub attack_curve: f64,
+    pub decay_curve: f64,
+    pub release_curve: f64,
+}
+
+impl Default for ClipAdsr {
+    fn default() -> Self {
+        Self {
+            attack: 0.0,
+            decay: 0.0,
+            sustain: 1.0,
+            release: 0.0,
+            attack_curve: 0.0,
+            decay_curve: 0.0,
+            release_curve: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipWarpMode {
+    Beats = 0,
+    Tones = 1,
+    Texture = 2,
+    Complex = 3,
+    ComplexPro = 4,
+    RePitch = 5,
+}
+
+impl ClipWarpMode {
+    pub const ALL: [Self; 6] = [
+        Self::Beats,
+        Self::Tones,
+        Self::Texture,
+        Self::Complex,
+        Self::ComplexPro,
+        Self::RePitch,
+    ];
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -280,6 +331,13 @@ pub enum Command {
         name: String,
     },
     CreateTrack {
+        kind: TrackKind,
+        name: String,
+    },
+    /// Local authoring only. Reserved identities cannot cross the command wire format.
+    #[serde(skip)]
+    CreateReservedTrack {
+        reservation: TrackReservation,
         kind: TrackKind,
         name: String,
     },
@@ -517,9 +575,17 @@ pub enum Command {
         clip: ClipId,
         split_frame: u64,
     },
+    SetAudioClipAdsr {
+        clip: ClipId,
+        adsr: ClipAdsr,
+    },
     SetAudioClipWarp {
         clip: ClipId,
         warp: Option<ClipWarp>,
+    },
+    SetAudioClipWarpMode {
+        clip: ClipId,
+        mode: ClipWarpMode,
     },
     SelectAudioTake {
         track: TrackId,

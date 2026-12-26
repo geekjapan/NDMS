@@ -2,9 +2,10 @@
 
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
 
-use ndms_import::{ImportJob, InputFormat, Preview, decode, decode_with_metadata, stage_import};
+use ndms_import::{
+    ImportJob, InputFormat, Preview, Waveform, decode, decode_with_metadata, stage_import,
+};
 use ndms_media::Audio;
 
 // ffmpeg encoded an original 44.1 kHz mono PCM16 buffer of 5,000 frames,
@@ -73,6 +74,14 @@ fn decodes_real_flac_and_mp3_by_content_with_gapless_frame_positions() {
             );
         }
     }
+    let stage = root.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    let staged = stage_import(&mp3, &stage).unwrap();
+    assert_eq!(staged.source, lossy.metadata);
+    assert_eq!(staged.waveform, Waveform::analyze(&lossy.audio).unwrap());
+    let (canonical, channels) = Audio::read_with_channels(&staged.wav_path).unwrap();
+    assert_eq!(channels, lossy.metadata.channels);
+    assert_eq!(canonical.frames, lossy.audio.frames);
 }
 
 #[test]
@@ -89,6 +98,10 @@ fn stages_on_a_worker_deduplicates_and_recomputes_missing_or_corrupt_waveforms()
         Some(stage.canonicalize().unwrap().as_path())
     );
     assert_eq!(staged.source.format, InputFormat::Flac);
+    assert_eq!(
+        staged.wav_path.file_name().unwrap(),
+        "ndms-v1-e60cf2844b238e836f202474a4f12a7f5506f38df36754c39bb5279d2bfd4372.wav"
+    );
     assert_eq!(staged.waveform.frame_count, 5000);
     let base = &staged.waveform.levels[0];
     assert_eq!(base.frames_per_peak, 512);
@@ -116,6 +129,10 @@ fn stages_on_a_worker_deduplicates_and_recomputes_missing_or_corrupt_waveforms()
     assert_eq!(staged.wav_path, reused.wav_path);
     assert_eq!(staged.waveform, reused.waveform);
     assert_eq!(fs::read_dir(&stage).unwrap().count(), 2);
+    let identical_wav = stage_import(&staged.wav_path, &stage).unwrap();
+    assert_eq!(identical_wav.wav_path, staged.wav_path);
+    assert_eq!(identical_wav.waveform, staged.waveform);
+    assert!(identical_wav.waveform_cache_hit);
 
     let cache = staged.wav_path.with_extension("peaks");
     let mut corrupt = fs::read(&cache).unwrap();
@@ -161,7 +178,7 @@ fn seeks_to_tail_and_back_in_sparse_minute_long_stereo_wav() {
     let path = root.path().join("long.audio");
     let reference = root.path().join("header.wav");
     let rate = 48000;
-    let total = rate * 60;
+    let total = rate * 60 + 17;
     Audio {
         sample_rate: rate,
         frames: Vec::new(),
@@ -180,7 +197,7 @@ fn seeks_to_tail_and_back_in_sparse_minute_long_stereo_wav() {
     file.write_all(&(-0.5f32).to_le_bytes()).unwrap();
     drop(file);
 
-    let mut preview = Preview::open(Path::new(&path)).unwrap();
+    let mut preview = Preview::open(&path).unwrap();
     assert_eq!(preview.metadata().frames, Some(u64::from(total)));
     assert_eq!(
         preview.read_frames(u64::from(total) - 2, 12).unwrap(),
@@ -188,4 +205,96 @@ fn seeks_to_tail_and_back_in_sparse_minute_long_stereo_wav() {
     );
     assert_eq!(preview.read_frames(0, 2).unwrap(), [[0.0; 2]; 2]);
     assert!(preview.read_frames(u64::from(total), 1).unwrap().is_empty());
+
+    let stage = root.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    let staged = ImportJob::start(&path, &stage).unwrap().join().unwrap();
+    assert_eq!(staged.source, preview.metadata());
+    assert_eq!(staged.waveform.frame_count, u64::from(total));
+    let peaks = &staged.waveform.levels[0].peaks;
+    assert_eq!(peaks.len(), (total as usize).div_ceil(512));
+    assert_eq!(peaks.last().unwrap().min, [0.0, -0.5]);
+    assert_eq!(peaks.last().unwrap().max, [0.75, 0.0]);
+    assert_eq!(
+        staged
+            .open_preview()
+            .unwrap()
+            .read_frames(u64::from(total) - 2, 8)
+            .unwrap(),
+        [[0.0; 2], [0.75, -0.5]]
+    );
+
+    let mut invalid = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    invalid.seek(SeekFrom::End(-4)).unwrap();
+    invalid.write_all(&f32::NAN.to_le_bytes()).unwrap();
+    assert!(stage_import(&path, &stage).is_err());
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 2);
+    assert_eq!(
+        staged
+            .open_preview()
+            .unwrap()
+            .read_frames(u64::from(total) - 1, 1)
+            .unwrap(),
+        [[0.75, -0.5]]
+    );
+}
+
+fn metronome(seconds: usize) -> Audio {
+    let mut frames = vec![[0.0; 2]; seconds * 48_000 + 173];
+    for chunk in frames.chunks_mut(24_000) {
+        chunk[..120].fill([0.5; 2]);
+    }
+    Audio {
+        sample_rate: 48_000,
+        frames,
+    }
+}
+
+#[test]
+fn import_publishes_tempo_alongside_peaks_including_on_cache_hits() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("拍 子.wav");
+    let mut audio = metronome(4);
+    audio.write_wav(&path).unwrap();
+    for cached in [false, true] {
+        let staged = ImportJob::start(&path, root.path())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(staged.waveform_cache_hit, cached);
+        assert_eq!(staged.tempo_bpm, Some(120.0));
+        assert_eq!(staged.waveform.frame_count, audio.frames.len() as u64);
+    }
+    audio.frames.fill([0.0; 2]);
+    let path = root.path().join("silence.wav");
+    audio.write_wav(&path).unwrap();
+    assert_eq!(stage_import(&path, root.path()).unwrap().tempo_bpm, None);
+}
+
+#[test]
+#[ignore = "release-mode P15 decode and analysis timings"]
+fn one_minute_stereo_import_latency() {
+    use std::time::{Duration, Instant};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ticks.wav");
+    let mut audio = metronome(60);
+    audio.frames.truncate(60 * 48_000);
+    audio.write_wav(&path).unwrap();
+    let start = Instant::now();
+    let (decoded, channels) = decode(&path).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(channels, 2);
+    assert_eq!(decoded.frames, audio.frames);
+    let start = Instant::now();
+    let staged = ImportJob::start(&path, root.path())
+        .unwrap()
+        .join()
+        .unwrap();
+    let ready = start.elapsed();
+    assert!(!staged.waveform_cache_hit);
+    assert_eq!(staged.waveform.frame_count, 60 * 48_000);
+    assert_eq!(staged.tempo_bpm, Some(120.0));
+    eprintln!("P15 decode={elapsed:?} import to waveform + tempo={ready:?}");
+    assert!(elapsed < Duration::from_secs(1));
+    assert!(ready < Duration::from_secs(5));
 }

@@ -3,10 +3,62 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ndms_project::ProjectDocument;
+use ndms_project::{ProjectDocument, ProjectError, StreamedAudio};
 use serde_json::Value;
 
-use crate::SessionError;
+use crate::{EditPreview, ProjectSession, SessionError};
+
+impl ProjectSession {
+    /// Take an immutable edit snapshot so the WAV copy and content check can run on a worker.
+    pub fn prepare_sample_relink(
+        &self,
+    ) -> impl FnOnce(std::fs::File) -> Result<(EditPreview, usize), SessionError> + use<> {
+        let stamp = self.stamp();
+        let snapshot = self.current.clone();
+        move |file| {
+            if !file.metadata()?.is_file() {
+                return Err(SessionError::InvalidEdit("select a regular WAV file"));
+            }
+            let asset = StreamedAudio::stage_wav(file)?;
+            let reference = asset.sample_reference()?;
+            let mut count = 0;
+            let preview = snapshot.build_preview(
+                stamp,
+                |candidate| {
+                    if !matches!(
+                        candidate.document.resolve_sample(&reference),
+                        Err(ProjectError::MissingSample(_))
+                    ) {
+                        return Err(SessionError::InvalidEdit(
+                            "sample is already present or its path is unsafe",
+                        ));
+                    }
+                    let replacement = asset
+                        .path()
+                        .to_str()
+                        .ok_or(SessionError::InvalidEdit("staged sample path is not UTF-8"))?;
+                    visit_paths(&mut candidate.manifest, &mut |kind, sample| {
+                        if kind == AssetKind::Sample && sample.replace('\\', "/") == reference {
+                            *sample = replacement.to_owned();
+                            count += 1;
+                        }
+                    });
+                    if count == 0 {
+                        return Err(SessionError::InvalidEdit(
+                            "WAV content does not match a missing sample",
+                        ));
+                    }
+                    candidate.document = std::borrow::Cow::Owned(
+                        candidate.document.with_staged_streamed_audio(asset),
+                    );
+                    Ok(())
+                },
+                false,
+            )?;
+            Ok((preview, count))
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum AssetKind {

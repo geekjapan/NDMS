@@ -5,12 +5,14 @@ use std::io::{self, Read, Write};
 use std::rc::Rc;
 use std::time::Instant;
 
+use ndms_session::TrackKind;
 use rquickjs::{Context, Ctx, Error, Exception, Function, IntoJs, Object, Runtime, Value};
 use serde::Deserialize;
 
 use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
 use crate::process::read_bounded;
+use crate::project_view::ProjectView;
 use crate::wire::{
     EDIT_OPERATIONS, Edit, MAX_ARGUMENTS, MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS,
     Outcome, Output, READ_OPERATIONS, Request, RunMode,
@@ -41,7 +43,13 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
 
 fn evaluate(request: Request) -> Outcome {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
-    if !request.arguments.is_object() || request.tracks.len() > MAX_TRACKS {
+    if !request.arguments.is_object()
+        || request.project.tracks.len() > MAX_TRACKS
+        || request
+            .new_track_ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() > MAX_EDITS)
+    {
         return Err("invalid worker request".into());
     }
     let arguments = request.arguments.to_string();
@@ -113,6 +121,8 @@ fn evaluate(request: Request) -> Outcome {
 struct Staging {
     edits: Vec<Edit>,
     arrangement: Arrangement,
+    project: ProjectView,
+    new_track_ids: Option<std::vec::IntoIter<u32>>,
     log: Vec<String>,
     log_bytes: usize,
     rejected: Option<&'static str>,
@@ -149,7 +159,12 @@ fn execute<'js>(
     request: Request,
     state: Rc<RefCell<Staging>>,
 ) -> rquickjs::Result<serde_json::Value> {
-    state.borrow_mut().arrangement = request.arrangement;
+    {
+        let mut state = state.borrow_mut();
+        state.arrangement = request.arrangement;
+        state.project = request.project;
+        state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
+    }
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
@@ -179,13 +194,29 @@ fn execute<'js>(
             {
                 return Err(state.reject(&ctx, "unexpected edit argument"));
             }
-            let Ok(edit) = serde_json::from_value(serde_json::Value::Object(fields)) else {
+            let Ok(edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields)) else {
                 return Err(state.reject(&ctx, "invalid Nota edit arguments"));
             };
+            if let Some((kind, name)) = edit.new_track() {
+                if state.new_track_ids.is_none() {
+                    return Err(state.reject(&ctx, "track creation requires a tool run"));
+                }
+                if kind == TrackKind::Return && !state.project.has_return_slot() {
+                    return 0_u32.into_js(&ctx);
+                }
+                let Some(id) = state.new_track_ids.as_mut().and_then(Iterator::next) else {
+                    return Err(state.reject(&ctx, "track creation exceeds its limit"));
+                };
+                state.project.add_track(id, kind, name);
+                state.arrangement.add_track(id);
+                state.edits.push(edit);
+                return id.into_js(&ctx);
+            }
             let index = state
                 .arrangement
                 .stage(&edit)
                 .map_err(|reason| state.reject(&ctx, reason))?;
+            state.project.stage(&edit);
             state.edits.push(edit);
             if let Some(index) = index {
                 index.into_js(&ctx)
@@ -271,12 +302,17 @@ fn execute<'js>(
         }
     })?;
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
-    let tracks = serialize(&request.tracks)?;
-    let transport = serialize(&request.transport)?;
     let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS))?;
+    let get_tracks = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>| ctx.json_parse(serialize(&state.borrow().project.tracks)?)
+    })?;
+    let get_transport = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>| ctx.json_parse(serialize(&state.borrow().project.transport)?)
+    })?;
     let get_send = Function::new(ctx.clone(), {
         let state = state.clone();
-        let tracks = request.tracks;
         move |ctx: Ctx<'js>, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
             if encoded.len() > MAX_OPERATION_BYTES {
@@ -287,31 +323,7 @@ fn execute<'js>(
             }
             let query: SendQuery = serde_json::from_str(&encoded)
                 .map_err(|_| Exception::throw_type(&ctx, "invalid get_send arguments"))?;
-            let Some(level) = usize::try_from(query.bus).ok().and_then(|bus| {
-                tracks
-                    .iter()
-                    .find(|track| track.id == query.track_id)?
-                    .sends
-                    .get(bus)
-            }) else {
-                return Ok(0.);
-            };
-            Ok(state
-                .borrow()
-                .edits
-                .iter()
-                .rev()
-                .find_map(|edit| match edit {
-                    Edit::SetSend {
-                        track_id,
-                        return_bus,
-                        level,
-                    } if *track_id == query.track_id && i32::from(*return_bus) == query.bus => {
-                        Some(level.clamp(0., 1.))
-                    }
-                    _ => None,
-                })
-                .unwrap_or(*level))
+            Ok(state.borrow().project.send(query.track_id, query.bus))
         }
     })?;
     let get_clip_data = Function::new(ctx.clone(), {
@@ -370,6 +382,8 @@ fn execute<'js>(
     })?;
     let commands = Object::new(ctx.clone())?;
     commands.set("stage", stage)?;
+    commands.set("getTracks", get_tracks)?;
+    commands.set("getTransport", get_transport)?;
     commands.set("getSend", get_send)?;
     commands.set("getClips", get_clips)?;
     commands.set("getClipData", get_clip_data)?;
@@ -378,8 +392,6 @@ fn execute<'js>(
         write_log,
         declare,
         register,
-        ctx.json_parse(tracks)?,
-        ctx.json_parse(transport)?,
         ctx.json_parse(operations)?,
     ))?;
     let _: Value = ctx.eval(strip_export(&request.source).as_ref())?;

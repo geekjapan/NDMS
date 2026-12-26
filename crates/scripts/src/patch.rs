@@ -245,6 +245,13 @@ impl<'a> Graph<'a> {
                         .ok_or_else(|| invalid(id, "unsupported action"))?;
                     let fields = operation_fields(operation)
                         .ok_or_else(|| invalid(id, "unknown operation"))?;
+                    if matches!(
+                        operation,
+                        "add_audio_track" | "add_return_track" | "add_group_track"
+                    ) && self.block(event)?.kind != "event.run"
+                    {
+                        return Err(invalid(id, "track creation requires an On run block"));
+                    }
                     let mut arguments = Vec::new();
                     for field in fields {
                         if !self.values.contains_key(&(id, field))

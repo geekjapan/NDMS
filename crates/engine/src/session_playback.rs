@@ -344,6 +344,29 @@ impl Renderer {
         }
     }
 
+    /// Keep native voices after rebinding a Session. Track order, instruments and MIDI
+    /// configuration must be unchanged. The new audio routing and inserts stay in place.
+    pub fn continue_routing_voices(&mut self, previous: &mut Self) {
+        if self.sample_rate != previous.sample_rate
+            || self.position != previous.position
+            || self.tracks.len() != previous.tracks.len()
+        {
+            return;
+        }
+        for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
+            if let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
+                && next.chain.is_native()
+                && old.chain.is_native()
+                && next.instrument.continue_unchanged(&mut old.instrument)
+            {
+                next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
+                if let (Some(next), Some(old)) = (&mut self.midi, &mut previous.midi) {
+                    next.continue_track_notes(old, track);
+                }
+            }
+        }
+    }
+
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
     pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
         self.continue_session_rows(previous, None)

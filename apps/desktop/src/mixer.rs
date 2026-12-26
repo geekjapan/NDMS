@@ -23,7 +23,7 @@ pub fn show(
     song: &Song,
     session: &ProjectSession,
     selected: Option<TrackId>,
-    peak: [f32; 2],
+    meters: (&[[f32; 2]], [f32; 2]),
     playing: bool,
 ) -> MixerInput {
     let mut input = MixerInput::default();
@@ -54,9 +54,9 @@ pub fn show(
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             for track in &song.tracks {
-                                if let Some(route) = session
+                                if let Some((index, route)) = session
                                     .track_index(track.id)
-                                    .and_then(|index| routing.get(index))
+                                    .and_then(|index| Some((index, routing.get(index)?)))
                                 {
                                     ui.push_id(track.id, |ui| {
                                         strip(
@@ -64,6 +64,7 @@ pub fn show(
                                             track,
                                             route,
                                             &returns,
+                                            meters.0.get(index).copied().unwrap_or_default(),
                                             selected == Some(track.id),
                                             &mut input,
                                         );
@@ -75,7 +76,7 @@ pub fn show(
             },
         );
         ui.separator();
-        master(ui, peak, playing);
+        master(ui, meters.1, playing);
     });
     input
 }
@@ -85,6 +86,7 @@ fn strip(
     track: &Track,
     routing: &Value,
     returns: &[Option<&Track>; 4],
+    peak: [f32; 2],
     selected: bool,
     input: &mut MixerInput,
 ) {
@@ -197,8 +199,34 @@ fn strip(
                     ui.label(digits(db, 10.0).color(MUTED));
                 });
             });
+            track_meter(ui, &track.title, peak);
         });
     });
+}
+
+fn track_meter(ui: &mut Ui, track: &str, peak: [f32; 2]) {
+    let peak = peak[0].max(peak[1]);
+    let db = 20.0 * peak.log10();
+    let level = (1.0 + db / 60.0).clamp(0.0, 1.0);
+    let color = if peak >= 1.0 {
+        DANGER
+    } else if db >= -6.0 {
+        WARNING
+    } else {
+        GREEN
+    };
+    let (rail, response) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+    ui.painter().rect_filled(rail, 2.0, WELL);
+    if level > 0.0 {
+        let fill = Rect::from_min_size(rail.min, vec2(rail.width() * level, rail.height()));
+        ui.painter().rect_filled(fill, 2.0, color);
+    }
+    let value = if level > 0.0 {
+        format!("{db:.1} dBFS")
+    } else {
+        "Silent".into()
+    };
+    response.on_hover_text(format!("{track} peak · {value}"));
 }
 
 fn sends(
@@ -246,7 +274,7 @@ fn sends(
                 let Some(target) = target.filter(|target| target.id != track.id) else {
                     continue;
                 };
-                ui.push_id(bus, |ui| {
+                ui.push_id(target.id, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(secondary(&target.title));
                         if let Some(value) = number(
@@ -491,7 +519,8 @@ mod tests {
                         },
                         |ctx| {
                             egui::CentralPanel::default().show(ctx, |ui| {
-                                input = show(ui, &song, session, Some(track), [0.0; 2], false);
+                                input =
+                                    show(ui, &song, session, Some(track), (&[], [0.0; 2]), false);
                             });
                         },
                     )

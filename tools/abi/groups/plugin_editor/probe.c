@@ -78,6 +78,10 @@ int main(int argc, char **argv) {
     CALL(nota_editor_keys_drain);
 
 #ifdef __APPLE__
+    if (getenv("NDMS_ABI_NO_EDITOR_WINDOWS")) {
+        nota_engine_destroy(engine);
+        return 0;
+    }
     assert(nota_pluginhost_open_test_window() == NOTA_OK);
     assert(nota_pluginhost_open_test_window() == NOTA_OK);
     close_test_window();

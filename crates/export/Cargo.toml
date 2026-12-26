@@ -8,6 +8,7 @@ license = "AGPL-3.0-only"
 flacenc = { version = "0.5.1", default-features = false }
 hound = "3.5.1"
 mp3lame-encoder = { version = "0.3.0", features = ["std"] }
+ndms-effects = { path = "../effects" }
 ndms-engine = { path = "../engine" }
 ndms-media = { path = "../media" }
 ndms-project = { path = "../project" }

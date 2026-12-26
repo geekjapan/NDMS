@@ -65,6 +65,32 @@ impl StreamedAudio {
         &self.source
     }
 
+    /// Compute the bundle reference from the private WAV, independent of its filename.
+    pub fn sample_reference(&self) -> Result<String, ProjectError> {
+        let source = self.source();
+        if source.frames == 0 {
+            return Err(ProjectError::InvalidManifest("empty sample".into()));
+        }
+        let mut digest = sample_digest(source.channels, source.sample_rate, source.frames);
+        let mut block = Audio {
+            sample_rate: source.sample_rate,
+            frames: vec![[0.0; 2]; source.frames.min(4096)],
+        };
+        let mut offset = 0;
+        while offset < source.frames {
+            block.frames.truncate(source.frames - offset);
+            let read = source
+                .read_frames(offset, &mut block.frames)
+                .map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
+            if read != block.frames.len() {
+                return Err(ProjectError::InvalidManifest("truncated WAV".into()));
+            }
+            hash_pcm(&mut digest, &block, source.channels);
+            offset += read;
+        }
+        Ok(crate::sample_reference(&digest.finalize().into()))
+    }
+
     pub fn decode(&self) -> Result<PreparedAudio, ProjectError> {
         let count = self.source.frames;
         let mut frames = Vec::new();
@@ -347,21 +373,20 @@ impl PreparedAudioInfo {
     }
 }
 
-fn metadata(audio: &Audio, channels: u16) -> PreparedAudioInfo {
+fn sample_digest(channels: u16, rate: u32, frames: usize) -> Sha256 {
     let mut digest = Sha256::new();
     digest.update(b"nota-sample-v1");
     digest.update(i32::from(channels).to_le_bytes());
-    digest.update(audio.sample_rate.to_le_bytes());
-    digest.update((audio.frames.len() as u64).to_le_bytes());
+    digest.update(rate.to_le_bytes());
+    digest.update((frames as u64).to_le_bytes());
+    digest
+}
+
+fn hash_pcm(digest: &mut Sha256, audio: &Audio, channels: u16) {
     #[cfg(target_endian = "little")]
     if channels == 2 {
         digest.update(audio.stereo_pcm_le());
-        return PreparedAudioInfo {
-            channels,
-            frames: audio.frames.len(),
-            sample_rate: audio.sample_rate,
-            digest: digest.finalize().into(),
-        };
+        return;
     }
     let width = usize::from(channels) * 4;
     let mut bytes = [0_u8; 8192];
@@ -375,6 +400,11 @@ fn metadata(audio: &Audio, channels: u16) -> PreparedAudioInfo {
         }
         digest.update(&bytes[..frames.len() * width]);
     }
+}
+
+fn metadata(audio: &Audio, channels: u16) -> PreparedAudioInfo {
+    let mut digest = sample_digest(channels, audio.sample_rate, audio.frames.len());
+    hash_pcm(&mut digest, audio, channels);
     PreparedAudioInfo {
         channels,
         frames: audio.frames.len(),

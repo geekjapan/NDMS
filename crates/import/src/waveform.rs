@@ -32,24 +32,14 @@ impl Waveform {
         if audio.frames.is_empty() {
             return Err(ImportError::InvalidAudio("no audio frames"));
         }
-        let mut base = Vec::with_capacity(audio.frames.len().div_ceil(PEAK_BLOCK_FRAMES));
-        for block in audio.frames.chunks(PEAK_BLOCK_FRAMES) {
-            let mut peak = Peak {
-                min: block[0],
-                max: block[0],
-            };
-            for &frame in block {
-                if frame.iter().any(|sample| !sample.is_finite()) {
-                    return Err(ImportError::InvalidAudio("non-finite sample"));
-                }
-                peak = peak.merge(Peak {
-                    min: frame,
-                    max: frame,
-                });
+        for frame in &audio.frames {
+            if frame.iter().any(|sample| !sample.is_finite()) {
+                return Err(ImportError::InvalidAudio("non-finite sample"));
             }
-            base.push(peak);
         }
-        Ok(Self::from_base(audio.frames.len() as u64, base))
+        let mut builder = WaveformBuilder::default();
+        builder.push(&audio.frames)?;
+        Ok(builder.finish())
     }
 
     pub(crate) fn from_base(frame_count: u64, base: Vec<Peak>) -> Self {
@@ -72,6 +62,50 @@ impl Waveform {
             frame_count,
             levels,
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WaveformBuilder {
+    frames: u64,
+    partial: Option<Peak>,
+    base: Vec<Peak>,
+}
+
+impl WaveformBuilder {
+    pub(crate) fn push(&mut self, mut frames: &[[f32; 2]]) -> Result<(), ImportError> {
+        self.base
+            .try_reserve(frames.len().div_ceil(PEAK_BLOCK_FRAMES))
+            .map_err(|_| ImportError::TooLarge)?;
+        while let Some(&first) = frames.first() {
+            let room = PEAK_BLOCK_FRAMES - self.frames as usize % PEAK_BLOCK_FRAMES;
+            let (block, rest) = frames.split_at(room.min(frames.len()));
+            frames = rest;
+            let start = self.partial.take().unwrap_or(Peak {
+                min: first,
+                max: first,
+            });
+            let peak = block.iter().fold(start, |peak, &frame| {
+                peak.merge(Peak {
+                    min: frame,
+                    max: frame,
+                })
+            });
+            self.frames += block.len() as u64;
+            if block.len() == room {
+                self.base.push(peak);
+            } else {
+                self.partial = Some(peak);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Waveform {
+        if let Some(peak) = self.partial {
+            self.base.push(peak);
+        }
+        Waveform::from_base(self.frames, self.base)
     }
 }
 

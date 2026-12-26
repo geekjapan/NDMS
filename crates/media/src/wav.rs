@@ -252,6 +252,12 @@ impl WavReader {
         self.layout.frames == 0
     }
 
+    /// Check the entire stream, including non-finite samples, without retaining the PCM.
+    pub fn validate_samples(&mut self) -> Result<(), MediaError> {
+        self.layout
+            .decode(&mut self.input, 0, self.layout.frames, |_| {})
+    }
+
     /// Decode at most `out.len()` frames, leaving any tail after EOF untouched.
     pub fn read_frames(&mut self, start: usize, out: &mut [[f32; 2]]) -> Result<usize, MediaError> {
         let length = self.layout.frames.saturating_sub(start).min(out.len());

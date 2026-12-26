@@ -20,13 +20,39 @@ const RATE: u32 = 48_000;
 const FRAMES: usize = 6237;
 
 fn impulses(root: &Path, tracks: usize, frames_per_track: usize) -> ProjectDocument {
+    project_with_audio(root, tracks, frames_per_track, |track, frame| {
+        if frame == frames_per_track - 1 {
+            [0.175, -0.125]
+        } else if (2048 + track * 3..2050 + track * 3).contains(&frame) {
+            [0.35, -0.25]
+        } else {
+            [0.0; 2]
+        }
+    })
+}
+
+fn tones(root: &Path, tracks: usize, frames: usize) -> ProjectDocument {
+    project_with_audio(root, tracks, frames, |track, frame| {
+        let t = frame as f32 * std::f32::consts::TAU / RATE as f32;
+        [
+            0.12 * (t * (431 + track * 101) as f32).sin(),
+            0.16 * (t * (887 + track * 137) as f32).sin(),
+        ]
+    })
+}
+
+fn project_with_audio(
+    root: &Path,
+    tracks: usize,
+    frames_per_track: usize,
+    sample_at: impl Fn(usize, usize) -> [f32; 2],
+) -> ProjectDocument {
     let mut manifest = ProjectDocument::new().manifest().clone();
     for index in 0..tracks {
-        let mut frames = vec![[0.0; 2]; frames_per_track];
-        frames[2048 + index * 3] = [0.35, -0.25];
-        frames[2049 + index * 3] = [0.35, -0.25];
-        frames[frames_per_track - 1] = [0.175, -0.125];
-        let sample = format!("impulse-{index}.wav");
+        let frames = (0..frames_per_track)
+            .map(|frame| sample_at(index, frame))
+            .collect();
+        let sample = format!("test-source-{index}.wav");
         Audio {
             sample_rate: RATE,
             frames,
@@ -34,7 +60,7 @@ fn impulses(root: &Path, tracks: usize, frames_per_track: usize) -> ProjectDocum
         .write_wav(&root.join(&sample))
         .unwrap();
         manifest["tracks"].as_array_mut().unwrap().push(json!({
-            "name": format!("Impulse {index}"),
+            "name": format!("Test source {index}"),
             "type": 0,
             "volume": 0.8,
             "pan": index as f64 * 0.2 - 0.25,
@@ -81,6 +107,50 @@ fn float_export_matches_playback_and_frame_range() {
     assert_eq!(audio.frames[FRAMES - 123..], [[0.0; 2]; 13]);
     assert_eq!(doc.manifest()["transport"]["loopOn"], true);
     assert_eq!(doc.manifest()["transport"]["metronomeOn"], true);
+}
+
+#[test]
+fn adjacent_ranges_rejoin_full_stateful_render_across_block_sizes() {
+    let root = TempDir::new().unwrap();
+    let doc = tones(root.path(), 1, FRAMES);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([
+        {"builtinKind": 1, "params": [-36, 4, 10, 120, 0, 6, 100, 2]}
+    ]);
+    let wet = doc.with_manifest(manifest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let plain = Renderer::prepare(&doc, RATE)
+        .unwrap()
+        .render(FRAMES, 199)
+        .unwrap();
+    let write = |name: &str, range, block_size| {
+        let output = root.path().join(name);
+        export_mix(
+            &wet,
+            &output,
+            &ExportOptions {
+                range: Some(range),
+                block_size,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+        Audio::read(&output).unwrap().frames
+    };
+    let full = write("full.wav", 0..FRAMES as u64, 127);
+    let mut joined = write("lead.wav", 0..2501, 64);
+    assert_eq!(joined.len(), 2501);
+    joined.extend(write("rest.wav", 2501..FRAMES as u64, 317));
+    assert_eq!(joined.len(), full.len());
+    assert_eq!(
+        joined
+            .iter()
+            .zip(&full)
+            .position(|(left, right)| left != right),
+        None
+    );
+    assert_ne!(full, plain.frames);
 }
 
 #[test]
@@ -147,17 +217,28 @@ fn encoders_round_trip_and_dither_only_affects_sixteen_bits() {
         assert_eq!(decode(&single_frame).unwrap().0.frames, [flac_pcm[2048]]);
     }
 
-    let out = root.path().join("test.mp3");
-    export_mix(
-        &doc,
-        &out,
-        &ExportOptions {
-            format: ExportFormat::Mp3,
-            ..Default::default()
-        },
-        &cancel,
-    )
-    .unwrap();
+    for format in [ExportFormat::WavF32, ExportFormat::Mp3] {
+        let make_output = |dither| {
+            let output = root
+                .path()
+                .join(format!("test-{dither}.{}", format.extension()));
+            export_mix(
+                &doc,
+                &output,
+                &ExportOptions {
+                    format,
+                    dither,
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .unwrap();
+            fs::read(output).unwrap()
+        };
+        assert!(make_output(false) == make_output(true), "{format:?}");
+    }
+
+    let out = root.path().join("test-false.mp3");
     let decoded = decode_with_metadata(&out).unwrap();
     assert_eq!(decoded.metadata.channels, 2);
     assert!(decoded.metadata.delay_frames.is_some_and(|delay| delay > 0));
@@ -215,11 +296,40 @@ fn stems_sum_to_normalized_mix_and_tail_uses_final_meter() {
     {
         assert!((sum - actual).abs() < 1e-6, "{sum} vs {actual}");
     }
+}
 
-    let rendered = Audio::read(&mix).unwrap();
-    let [p0, p1, p2, p3] = [2047, 2048, 2049, 2050].map(|frame| rendered.frames[frame][0]);
-    let at_midpoint = (9.0 * (p1 + p2) - (p0 + p3)) / 16.0;
-    assert!((20.0 * at_midpoint.log10() + 1.0).abs() < 0.1);
+#[test]
+fn normalization_matches_nota_native_meter_through_the_last_frame() {
+    let root = TempDir::new().unwrap();
+    let doc = project_with_audio(root.path(), 1, 1024, |_, frame| {
+        if (254..256).contains(&frame) {
+            [0.1, -0.5]
+        } else {
+            [0.0; 2]
+        }
+    });
+    let path = root.path().join("normalized.wav");
+    export_mix(
+        &doc,
+        &path,
+        &ExportOptions {
+            normalize: true,
+            range: Some(0..256),
+            block_size: 255,
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+
+    let frames = Audio::read(&path).unwrap().frames;
+    assert_eq!(frames.len(), 256);
+    assert_eq!(frames[254], frames[255]);
+    assert!(frames[..254].iter().all(|frame| *frame == [0.0; 2]));
+    assert!(frames[255][1].abs() > frames[255][0].abs());
+    // Pinned Nota native 4× FIR measured a 0.631176293 peak for a two-sample 0.5 pulse.
+    let peak = frames[255][1].abs() * (0.631_176_3 / 0.5);
+    assert!((20.0 * peak.log10() + 1.0).abs() <= 0.1);
 }
 
 #[test]
@@ -243,24 +353,61 @@ fn publishes_only_complete_outputs_and_keeps_existing_destinations() {
         Err(ExportError::DestinationExists(_))
     ));
 
-    let out = root.path().join("cancelled.wav");
-    let deliberately_long = ExportOptions {
-        range: Some(0..200_000_000),
-        ..options.clone()
-    };
-    let before = fs::read_dir(root.path()).unwrap().count();
-    std::thread::scope(|scope| {
-        let job = scope.spawn(|| export_mix(&doc, &out, &deliberately_long, &cancel));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fs::read_dir(root.path()).unwrap().count() == before && !job.is_finished() {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
+    struct CancelAfterBlock<'a> {
+        inner: Renderer,
+        cancel: &'a AtomicBool,
+        destination: &'a Path,
+    }
+
+    impl ExportRenderer for CancelAfterBlock<'_> {
+        fn sample_rate(&self) -> u32 {
+            self.inner.sample_rate()
         }
-        cancel.store(true, Ordering::Relaxed);
-        assert!(matches!(job.join().unwrap(), Err(ExportError::Cancelled)));
+
+        fn position(&self) -> u64 {
+            self.inner.position()
+        }
+
+        fn duration_frames(&self) -> u64 {
+            self.inner.duration_frames()
+        }
+
+        fn render_block(&mut self, output: &mut [[f32; 2]]) -> Result<(), RenderError> {
+            self.inner.process_offline(output)?;
+            if self.position() == 4096 {
+                fs::write(self.destination, b"created during export").unwrap();
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    let mut playback = Renderer::prepare(&doc, RATE).unwrap();
+    let mut before_cancel = [[0.0; 2]; 2048];
+    playback.process(&mut before_cancel);
+    let out = root.path().join("cancelled.wav");
+    let before = fs::read_dir(root.path()).unwrap().count();
+    let result = export_mix_with_renderer(&doc, &out, &options, &cancel, |doc, rate| {
+        Ok(CancelAfterBlock {
+            inner: Renderer::prepare(doc, rate)?,
+            cancel: &cancel,
+            destination: &out,
+        })
     });
-    assert!(!out.exists());
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), before);
+    assert!(matches!(result, Err(ExportError::Cancelled)));
+    assert_eq!(fs::read(&out).unwrap(), b"created during export");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), before + 1);
+    assert_eq!(playback.position(), 2048);
+    let mut continued = [[0.0; 2]; 64];
+    playback.process(&mut continued);
+    let expected = Renderer::prepare(&doc, RATE)
+        .unwrap()
+        .render(2048 + 64, 257)
+        .unwrap();
+    assert_eq!(continued, expected.frames[2048..]);
+    assert!(continued[0][0] > 0.0);
+    assert!(!playback.faulted());
+    fs::remove_file(out).unwrap();
 
     cancel.store(false, Ordering::Relaxed);
     let fail = ExportOptions {
@@ -278,7 +425,7 @@ fn publishes_only_complete_outputs_and_keeps_existing_destinations() {
 fn four_track_wav_export_budget() {
     const TEN_SECONDS: usize = RATE as usize * 10;
     let root = TempDir::new().unwrap();
-    let doc = impulses(root.path(), 4, TEN_SECONDS);
+    let doc = tones(root.path(), 4, TEN_SECONDS);
     let expected = Renderer::prepare(&doc, RATE)
         .unwrap()
         .render(TEN_SECONDS, 256)
@@ -321,7 +468,16 @@ fn bounce_captures_pre_fader_and_freeze_preserves_playback_and_edit_state() {
     assert_eq!(frozen.audio().frames.len(), FRAMES + 2 * RATE as usize);
     let playback = frozen.prepare(RATE).unwrap().render(FRAMES, 123).unwrap();
     assert_eq!(playback.frames, original.frames);
-    assert_eq!(frozen.unfreeze().manifest(), doc.manifest());
+    let restored = frozen.unfreeze();
+    assert_eq!(restored.manifest(), doc.manifest());
+    assert_eq!(
+        Renderer::prepare(&restored, RATE)
+            .unwrap()
+            .render(FRAMES, 177)
+            .unwrap()
+            .frames,
+        original.frames
+    );
 
     cancel.store(true, Ordering::Relaxed);
     assert!(matches!(

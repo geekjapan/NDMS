@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{ClipKind, DeviceKind};
+use crate::{ClipKind, DeviceKind, Stamp};
 
 pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -32,6 +32,25 @@ identity!(TrackId);
 identity!(ClipId);
 identity!(NoteId);
 identity!(DeviceId);
+
+impl From<TrackId> for u64 {
+    fn from(id: TrackId) -> Self {
+        id.0
+    }
+}
+
+/// A track identity available for creation in one specific project revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrackReservation {
+    pub(crate) stamp: Stamp,
+    pub(crate) id: TrackId,
+}
+
+impl TrackReservation {
+    pub fn id(self) -> TrackId {
+        self.id
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Identities(pub Vec<TrackIdentity>);
@@ -152,8 +171,12 @@ impl TrackIdentity {
     }
 
     pub fn from_track(track: &Value) -> Self {
+        Self::with_id(track, TrackId::new())
+    }
+
+    pub(crate) fn with_id(track: &Value, id: TrackId) -> Self {
         Self {
-            id: TrackId::new(),
+            id,
             audio_devices: items(&track["devices"])
                 .iter()
                 .map(|_| DeviceId::new())

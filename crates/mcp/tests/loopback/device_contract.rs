@@ -180,9 +180,28 @@ fn rack_raw_addresses_match_instrument_slot_and_text_rules() {
             }
             address
         };
+        let tools = client.request("tools/list", json!({}));
+        let bind = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "set_device_params")
+            .unwrap();
+        let device = &bind["inputSchema"]["properties"]["device"];
+        let rack = &device["properties"]["rack"];
+        assert_eq!(device["additionalProperties"], false);
+        assert_eq!(rack["additionalProperties"], false);
+        let family = &device["properties"]["chain"];
+        assert_eq!(family, &rack["properties"]["kind"]);
+        assert_eq!(family["examples"], json!(["audio", "midi", "instrument"]));
+        assert!(family["pattern"].is_string());
+
+        let mut formatted_address = address(Some(2));
+        formatted_address["chain"] = json!("\u{85} AuDIO ");
+        formatted_address["rack"]["kind"] = json!("\tInSTruMENt\n");
         let changed = result(&client.tool(
             "set_device_params",
-            json!({"device":address(Some(2)),"raw":[{"index":0,"value":0.75}]}),
+            json!({"device":formatted_address,"raw":[{"index":0,"value":0.75}]}),
             None,
         ));
         assert_eq!(changed["parameters"][0]["value"], 0.75);
@@ -199,9 +218,18 @@ fn rack_raw_addresses_match_instrument_slot_and_text_rules() {
             None,
         ));
         assert_eq!(read, reset);
+        let mut wrong_chain = address(None);
+        wrong_chain["chain"] = json!("audiobooks");
+        let mut wrong_kind = address(None);
+        wrong_kind["rack"]["kind"] = json!("private");
+        let mut extra_field = address(None);
+        extra_field["rack"]["private"] = json!(true);
         for args in [
             json!({"device":address(Some(-1)),"raw":true}),
             json!({"device":address(None),"text":[2]}),
+            json!({"device":wrong_chain}),
+            json!({"device":wrong_kind}),
+            json!({"device":extra_field}),
         ] {
             assert_eq!(
                 client.tool("get_device_state", args, None)["result"]["isError"],

@@ -37,10 +37,7 @@ pub(super) fn show(
             })
         })
         .collect::<Vec<_>>();
-    let selected = match selected_track {
-        Some(id) => strips.iter().find(|strip| strip.id == id),
-        None => strips.first(),
-    };
+    let selected = selected_track.and_then(|id| strips.iter().find(|strip| strip.id == id));
     theme::panel(PANEL, 10, 7).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::strong(tr("Modular"), 16.0));
@@ -181,7 +178,7 @@ fn send_routes(ui: &mut Ui, strip: &Strip<'_>, strips: &[Strip<'_>], input: &mut
                     let Some(target) = target.filter(|target| target.id != strip.id) else {
                         continue;
                     };
-                    ui.push_id(bus, |ui| {
+                    ui.push_id(target.id, |ui| {
                         let gain = send_gain(strip, bus);
                         let pre = strip.data["sendPre"][bus].as_bool().unwrap_or(false);
                         let name = format!("{} · {}", ['A', 'B', 'C', 'D'][bus], target.name);

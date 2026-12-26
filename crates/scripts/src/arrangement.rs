@@ -25,7 +25,7 @@ pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct ClipTrack {
     instrument: bool,
     midi_count: usize,
@@ -144,6 +144,10 @@ impl Arrangement {
 
 #[cfg(feature = "worker")]
 impl Arrangement {
+    pub(crate) fn add_track(&mut self, id: u32) {
+        self.tracks.insert(id, ClipTrack::default());
+    }
+
     pub(crate) fn clips(&self, track_id: u32) -> Result<Vec<ClipInfo<'_>>, &'static str> {
         let track = self.tracks.get(&track_id).ok_or("unknown trackId")?;
         if track.clips.len() != track.clip_count {

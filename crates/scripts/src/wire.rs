@@ -2,15 +2,15 @@
 
 use std::time::Duration;
 
-use ndms_session::{Command, SessionNote, TrackId};
+use ndms_session::{Command, SessionNote, TrackId, TrackKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::arrangement::Arrangement;
 use crate::controller::{ControllerPoint, replacement};
+use crate::project_view::ProjectView;
 use crate::{ListenerSpec, ScriptError, StopMode, ToolDeclaration};
 
-const RETURN_BUSES: usize = 4;
 pub(crate) const MAX_SOURCE: usize = 256 * 1024;
 pub(crate) const MAX_ARGUMENTS: usize = 16 * 1024;
 pub(crate) const MAX_TRACKS: usize = 1024;
@@ -43,79 +43,9 @@ pub(crate) struct Request {
     pub mode: RunMode,
     pub source: String,
     pub arguments: Value,
-    pub tracks: Vec<Track>,
-    pub transport: Transport,
+    pub project: ProjectView,
+    pub new_track_ids: Option<Vec<u32>>,
     pub arrangement: Arrangement,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Track {
-    pub id: u32,
-    name: String,
-    color_index: i32,
-    volume: f64,
-    pan: f64,
-    muted: bool,
-    soloed: bool,
-    #[serde(rename = "type")]
-    kind: String,
-    return_index: Option<usize>,
-    pub sends: [f64; RETURN_BUSES],
-}
-
-impl Track {
-    pub(crate) fn new(id: u32, track: &Value) -> Self {
-        Self {
-            id,
-            name: track["name"]
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .take(256)
-                .collect(),
-            color_index: track["colorIndex"]
-                .as_i64()
-                .and_then(|value| i32::try_from(value).ok())
-                .unwrap_or(-1),
-            volume: track["volume"].as_f64().unwrap_or(1.),
-            pan: track["pan"].as_f64().unwrap_or(0.),
-            muted: track["mute"].as_bool().unwrap_or(false),
-            soloed: track["solo"].as_bool().unwrap_or(false),
-            kind: match track["type"].as_u64() {
-                Some(0) => "audio",
-                Some(1) => "instrument",
-                Some(2) => "return",
-                Some(3) => "group",
-                _ => "unknown",
-            }
-            .into(),
-            return_index: track["returnIndex"]
-                .as_u64()
-                .and_then(|value| usize::try_from(value).ok()),
-            sends: std::array::from_fn(|bus| track["sends"][bus].as_f64().unwrap_or(0.)),
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Transport {
-    bpm: f64,
-    loop_enabled: bool,
-    loop_start: f64,
-    loop_end: f64,
-}
-
-impl Transport {
-    pub(crate) fn new(transport: &Value) -> Self {
-        Self {
-            bpm: transport["bpm"].as_f64().unwrap_or(120.),
-            loop_enabled: transport["loopOn"].as_bool().unwrap_or(false),
-            loop_start: transport["loopStart"].as_f64().unwrap_or(0.),
-            loop_end: transport["loopEnd"].as_f64().unwrap_or(0.),
-        }
-    }
 }
 
 pub(crate) type Outcome = Result<Output, String>;
@@ -139,6 +69,9 @@ pub(crate) struct Output {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
+    AddAudioTrack {},
+    AddReturnTrack {},
+    AddGroupTrack {},
     RenameTrack {
         track_id: u32,
         name: String,
@@ -171,6 +104,11 @@ pub(crate) enum Edit {
     SetTempo {
         bpm: f64,
     },
+    SetLoop {
+        enabled: bool,
+        start_beat: f64,
+        end_beat: f64,
+    },
     AddMidiClip {
         track_id: u32,
         start_beat: f64,
@@ -202,6 +140,9 @@ pub(crate) enum Edit {
 }
 
 pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
+    ("add_audio_track", &[]),
+    ("add_return_track", &[]),
+    ("add_group_track", &[]),
     ("rename_track", &["trackId", "name"]),
     ("set_track_color", &["trackId", "colorIndex"]),
     ("set_track_volume", &["trackId", "volume"]),
@@ -210,6 +151,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("set_track_solo", &["trackId", "solo"]),
     ("set_send", &["trackId", "returnBus", "level"]),
     ("set_tempo", &["bpm"]),
+    ("set_loop", &["enabled", "startBeat", "endBeat"]),
     ("add_midi_clip", &["trackId", "startBeat", "lengthBeats"]),
     ("add_notes", &["trackId", "clipIndex", "notes"]),
     (
@@ -241,6 +183,15 @@ pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str
 }
 
 impl Edit {
+    pub(crate) fn new_track(&self) -> Option<(TrackKind, &'static str)> {
+        Some(match self {
+            Self::AddAudioTrack {} => (TrackKind::Audio, "Audio"),
+            Self::AddReturnTrack {} => (TrackKind::Return, "Return"),
+            Self::AddGroupTrack {} => (TrackKind::Group, "Group"),
+            _ => return None,
+        })
+    }
+
     pub fn command(self, ids: &[(u32, TrackId)]) -> Result<Command, ScriptError> {
         let track = |id| {
             ids.iter()
@@ -249,6 +200,11 @@ impl Edit {
                 .ok_or(ScriptError::Input("unknown trackId"))
         };
         Ok(match self {
+            Self::AddAudioTrack {} | Self::AddReturnTrack {} | Self::AddGroupTrack {} => {
+                return Err(ScriptError::Input(
+                    "track creation requires a reserved identity",
+                ));
+            }
             Self::RenameTrack { track_id, name } => Command::RenameTrack {
                 track: track(track_id)?,
                 name,
@@ -291,6 +247,18 @@ impl Edit {
                 value: level.clamp(0., 1.),
             },
             Self::SetTempo { bpm } => Command::SetTempo { bpm },
+            Self::SetLoop {
+                enabled,
+                start_beat,
+                end_beat,
+            } => {
+                let (start_beat, end_beat) = loop_range(start_beat, end_beat);
+                Command::SetLoop {
+                    enabled,
+                    start_beat,
+                    end_beat,
+                }
+            }
             Self::AddMidiClip {
                 track_id,
                 start_beat,
@@ -350,6 +318,11 @@ impl Edit {
             },
         })
     }
+}
+
+pub(crate) fn loop_range(start: f64, end: f64) -> (f64, f64) {
+    let start = start.max(0.);
+    (start, end.max(start))
 }
 
 fn note_arguments<'de, D: serde::Deserializer<'de>>(

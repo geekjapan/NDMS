@@ -27,17 +27,19 @@ const PARAMS: [Param; 12] = [
     param("View", 0.0, 0.0, 1.0),
 ];
 
-pub(crate) type TruePeakCoeffs = [[f32; 16]; 3];
+pub type TruePeakCoeffs = [[f32; 16]; 3];
 const PROTECTION: usize = 16;
 
+/// Nota’s 4× oversampling FIR detector for a single channel.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct TruePeak {
+pub struct TruePeak {
     history: [f32; 32],
     write: usize,
 }
 
 impl TruePeak {
-    pub(crate) fn detect(&mut self, value: f32, coefs: &TruePeakCoeffs) -> f32 {
+    /// Returns the maximum of the new sample and the delayed oversampling window.
+    pub fn detect(&mut self, value: f32, coefs: &TruePeakCoeffs) -> f32 {
         self.history[self.write] = value;
         self.history[self.write + 16] = value;
         self.write = (self.write + 1) & 15;
@@ -51,7 +53,8 @@ impl TruePeak {
     }
 }
 
-pub(crate) fn true_peak_coeffs() -> TruePeakCoeffs {
+/// Builds the three fractional phases of the 4× detector.
+pub fn true_peak_coeffs() -> TruePeakCoeffs {
     std::array::from_fn(|p| {
         let phase = (p + 1) as f64 * 0.25;
         let taps: [f64; 16] = std::array::from_fn(|i| {

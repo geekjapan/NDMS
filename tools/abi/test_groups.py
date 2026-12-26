@@ -13,6 +13,10 @@ import groups
 
 
 class GroupTests(unittest.TestCase):
+    def test_no_editor_windows_refuses_the_rack_probe_before_launch(self):
+        with self.assertRaisesRegex(ValueError, "requires visible editor windows"):
+            groups.collect(None, None, None, None, ["hosted_rack_editor"], no_editor_windows=True)
+
     def test_parses_calls_unsupported_and_complete_layout(self):
         receipt = groups.parse_receipts(
             "call nota_create\nunsupported nota_later\n"

@@ -198,6 +198,11 @@ impl<'a> Candidate<'a> {
                 object(self.track_mut(*track)?, "track")?.insert("name".into(), json!(name));
             }
             CreateTrack { kind, name } => self.create_track(*kind, name)?,
+            CreateReservedTrack {
+                reservation,
+                kind,
+                name,
+            } => self.create_track_with_id(*kind, name, Some(reservation.id()))?,
             CreateInstrumentTrack { kind } => crate::track_authoring::instrument(self, *kind)?,
             GroupTracks { tracks } => crate::track_authoring::group(self, tracks)?,
             MoveTrack { track, index } => self.move_track(*track, *index)?,
@@ -449,6 +454,8 @@ impl<'a> Candidate<'a> {
             | MakeMidiLoopOccurrenceUnique { .. }
             | SetAudioClipTrim { .. }
             | SplitAudioClip { .. }
+            | SetAudioClipAdsr { .. }
+            | SetAudioClipWarpMode { .. }
             | SetAudioClipWarp { .. } => crate::clip_edit::apply(self, command)?,
             EditMidiOutputRole { edit } => {
                 crate::midi_output_role::apply(&mut self.manifest, edit)?
@@ -586,6 +593,15 @@ impl<'a> Candidate<'a> {
     }
 
     pub(crate) fn create_track(&mut self, kind: TrackKind, name: &str) -> Result<(), SessionError> {
+        self.create_track_with_id(kind, name, None)
+    }
+
+    fn create_track_with_id(
+        &mut self,
+        kind: TrackKind,
+        name: &str,
+        id: Option<TrackId>,
+    ) -> Result<(), SessionError> {
         validate_name(name)?;
         let return_index = if kind == TrackKind::Return {
             routing::next_return_slot(self.tracks())?
@@ -606,7 +622,8 @@ impl<'a> Candidate<'a> {
         } else if kind == TrackKind::Instrument {
             track["instrument"] = json!({ "kind": 0 });
         }
-        self.ids.0.push(TrackIdentity::from_track(&track));
+        let id = id.unwrap_or_else(TrackId::new);
+        self.ids.0.push(TrackIdentity::with_id(&track, id));
         self.tracks_mut()?.push(track);
         Ok(())
     }

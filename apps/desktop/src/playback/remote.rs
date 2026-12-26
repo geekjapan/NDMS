@@ -28,14 +28,8 @@ impl Playback {
     }
 
     pub(crate) fn remote_meters(&self, session: &ProjectSession) -> (Vec<[f32; 2]>, [f32; 2]) {
-        if self.studio_ready(session)
-            && let Some((graph, peaks)) = &self.track_peaks
-            && *graph == stamp(session)
-            && let Some(snapshot) = self.snapshot
-        {
-            return (peaks.take(), snapshot.peak);
-        }
-        Default::default()
+        let (tracks, main) = self.mixer_meters(session);
+        (tracks.to_vec(), main)
     }
 
     pub(crate) fn remote_input(&mut self, session: &ProjectSession, event: &RemoteEvent) {

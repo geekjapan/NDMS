@@ -1869,7 +1869,22 @@ fn grouping_and_scene_authoring_keep_track_and_slot_identity() {
         let call = |name, args| result(&client.tool(name, args, None));
         let audio = call("add_audio_track", json!({}));
         let instrument = call("add_instrument_track", json!({"kind":6}));
-        let group = call("group_tracks", json!({"trackIds":[instrument,audio]}));
+        let tools = client.request("tools/list", json!({}));
+        let tools = tools["result"]["tools"].as_array().unwrap();
+        for (name, min_items) in [
+            ("group_tracks", json!(1)),
+            ("consolidate_clips", Value::Null),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let schema = &tool["inputSchema"]["properties"]["trackIds"];
+            assert_eq!(schema["minItems"], min_items);
+            assert_eq!(schema["maxItems"], 256);
+            assert_ne!(schema["uniqueItems"], true);
+        }
+        let group = call(
+            "group_tracks",
+            json!({"trackIds":[instrument,audio,instrument]}),
+        );
         let project = call("get_overview", json!({}));
         assert_eq!(project["tracks"][0]["id"], group);
         assert_eq!(project["tracks"][1]["groupId"], group);
@@ -2828,6 +2843,78 @@ fn device_transfer_reports_cleared_self_key_and_moves_or_copies_atomically() {
 }
 
 #[test]
+fn arrangement_notes_round_trip_articulation_across_linked_clips() {
+    let original = json!({"pitch":60,"start":0.,"length":0.5,"velocity":0.5,"articulation":0});
+    let clip = json!({"startBeat":0,"lengthBeats":4,"clipSourceId":7,"notes":[original]});
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"articulationMap":{"articulations":[{"id":3},{"id":4}]},"midiClips":[clip]},
+        {"type":1,"articulationMap":{"articulations":[{"id":3}]},"midiClips":[clip]},
+    ]);
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let linked = session.track_id(1).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+
+    owner(&mut server, &mut session, |client| {
+        let read = |track| {
+            client.tool(
+                "get_clip_notes",
+                json!({"trackId":track,"clipIndex":0}),
+                None,
+            )
+        };
+        let edited = json!({"pitch":64,"start":1.,"length":0.5,"velocity":0.75,"articulation":3});
+        let added = client.tool(
+            "add_notes",
+            json!({"trackId":track,"clipIndex":0,"notes":[edited]}),
+            None,
+        );
+        assert!(result(&added).is_null());
+        for id in [track, linked] {
+            assert_eq!(result(&read(id)), json!([original, edited]));
+        }
+
+        let mut unavailable_on_peer = edited.clone();
+        unavailable_on_peer["articulation"] = json!(4);
+        let mut out_of_range_velocity = edited.clone();
+        out_of_range_velocity["velocity"] = json!(1.5);
+        let mut unknown_field = edited.clone();
+        unknown_field["unknown"] = json!(true);
+        for malformed in [unavailable_on_peer, out_of_range_velocity, unknown_field] {
+            let rejected = client.tool(
+                "set_clip_notes",
+                json!({"trackId":track,"clipIndex":0,"notes":[edited, malformed]}),
+                Some(recent(&added)),
+            );
+            assert_eq!(rejected["result"]["isError"], true);
+            assert_eq!(recent(&rejected), recent(&added));
+            for id in [track, linked] {
+                assert_eq!(result(&read(id)), json!([original, edited]));
+            }
+        }
+
+        let mut replacement = edited.clone();
+        replacement["velocity"] = json!(0.25);
+        assert!(
+            result(&client.tool(
+                "set_clip_notes",
+                json!({"trackId":track,"clipIndex":0,"notes":[replacement]}),
+                Some(recent(&added)),
+            ))
+            .is_null()
+        );
+        for id in [track, linked] {
+            assert_eq!(result(&read(id)), json!([replacement]));
+        }
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        for id in [track, linked] {
+            assert_eq!(result(&read(id)), json!([original, edited]));
+        }
+    });
+}
+
+#[test]
 fn consolidation_returns_appended_placements_and_rejects_partial_midi_ranges() {
     let mut session=ProjectSession::new(ProjectDocument::new().with_manifest(json!({
         "formatVersion":39,
@@ -2844,6 +2931,13 @@ fn consolidation_returns_appended_placements_and_rejects_partial_midi_ranges() {
         let args = |start, end| json!({"trackIds":[track],"startBeat":start,"endBeat":end});
         let overview = client.tool("get_overview", json!({}), None);
         let stamp = recent(&overview).clone();
+        let empty = client.tool(
+            "consolidate_clips",
+            json!({"trackIds":[],"startBeat":0.,"endBeat":2.}),
+            Some(&stamp),
+        );
+        assert_eq!(result(&empty), json!([]));
+        assert_eq!(recent(&empty), &stamp);
         let partial = client.tool("consolidate_clips", args(0.25, 2.), Some(&stamp));
         assert_eq!(partial["result"]["isError"], true);
         assert_eq!(recent(&partial), &stamp);

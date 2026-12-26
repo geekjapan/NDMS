@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::Path;
 
-use ndms_media::Audio;
+use ndms_media::{Audio, WavReader};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
     CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16LE,
@@ -61,55 +61,21 @@ pub fn decode_with_metadata(path: &Path) -> Result<DecodedAudio, ImportError> {
 }
 
 fn decode_file_with_metadata(file: File) -> Result<DecodedAudio, ImportError> {
-    let (source, wav) = probe_source(file)?;
-    if wav {
-        let (audio, channels) = Audio::read_wav_file(&source)?;
-        if audio.frames.is_empty() {
-            return Err(ImportError::InvalidAudio("no audio frames"));
-        }
-        return Ok(DecodedAudio {
-            metadata: AudioMetadata {
-                format: InputFormat::Wav,
-                sample_rate: audio.sample_rate,
-                channels,
-                frames: Some(audio.frames.len() as u64),
-                delay_frames: None,
-                padding_frames: None,
-            },
-            audio,
-        });
-    }
-
-    let mut stream = PacketStream::open(source, false, true)?;
-    let mut metadata = stream.metadata;
+    let blocks = AudioBlocks::open(file)?;
+    let mut metadata = blocks.metadata();
     let mut frames = Vec::new();
-    while let Some((timestamp, samples)) = stream.next_samples()? {
-        if timestamp != (frames.len() as u64) {
-            return Err(ImportError::InvalidAudio("discontinuous packet timestamps"));
-        }
-        append_frames(samples, metadata.channels, &mut frames)?;
-        if metadata
-            .frames
-            .is_some_and(|count| (frames.len() as u64) > count)
-        {
-            return Err(ImportError::InvalidAudio(
-                "decoded frame count exceeds source length",
-            ));
-        }
+    if metadata.format == InputFormat::Wav {
+        frames
+            .try_reserve_exact(metadata.frames.unwrap() as usize)
+            .map_err(|_| ImportError::TooLarge)?;
     }
-    if frames.is_empty()
-        || metadata
-            .frames
-            .is_some_and(|count| count != frames.len() as u64)
-    {
-        return Err(ImportError::InvalidAudio(
-            "missing or incomplete audio frames",
-        ));
-    }
-    if stream.decoder.finalize().verify_ok == Some(false) {
-        return Err(ImportError::InvalidAudio("audio checksum mismatch"));
-    }
-    metadata.frames = Some(frames.len() as u64);
+    metadata.frames = Some(blocks.read(|block| {
+        frames
+            .try_reserve(block.frames.len())
+            .map_err(|_| ImportError::TooLarge)?;
+        frames.extend_from_slice(&block.frames);
+        Ok(())
+    })?);
     Ok(DecodedAudio {
         audio: Audio {
             sample_rate: metadata.sample_rate,
@@ -117,6 +83,95 @@ fn decode_file_with_metadata(file: File) -> Result<DecodedAudio, ImportError> {
         },
         metadata,
     })
+}
+
+pub(crate) struct AudioBlocks {
+    source: BlockSource,
+    metadata: AudioMetadata,
+}
+
+enum BlockSource {
+    Wav(WavReader),
+    Compressed(PacketStream),
+}
+
+impl AudioBlocks {
+    pub(crate) fn open(file: File) -> Result<Self, ImportError> {
+        let (file, wav) = probe_source(file)?;
+        let (source, metadata) = if wav {
+            let reader = WavReader::open(file)?;
+            if reader.is_empty() {
+                return Err(ImportError::InvalidAudio("no audio frames"));
+            }
+            let metadata = AudioMetadata {
+                format: InputFormat::Wav,
+                sample_rate: reader.sample_rate(),
+                channels: reader.channels(),
+                frames: Some(reader.len() as u64),
+                delay_frames: None,
+                padding_frames: None,
+            };
+            (BlockSource::Wav(reader), metadata)
+        } else {
+            let stream = PacketStream::open(file, false, true)?;
+            let metadata = stream.metadata;
+            (BlockSource::Compressed(stream), metadata)
+        };
+        Ok(Self { source, metadata })
+    }
+
+    pub(crate) fn metadata(&self) -> AudioMetadata {
+        self.metadata
+    }
+
+    pub(crate) fn read(
+        self,
+        mut emit: impl FnMut(&Audio) -> Result<(), ImportError>,
+    ) -> Result<u64, ImportError> {
+        let mut frames = 0;
+        let mut block = Audio {
+            sample_rate: self.metadata.sample_rate,
+            frames: Vec::new(),
+        };
+        match self.source {
+            BlockSource::Wav(mut reader) => {
+                block.frames.resize(8192, [0.0; 2]);
+                while frames < reader.len() as u64 {
+                    let count = reader.read_frames(frames as usize, &mut block.frames)?;
+                    block.frames.truncate(count);
+                    emit(&block)?;
+                    frames += count as u64;
+                }
+            }
+            BlockSource::Compressed(mut stream) => {
+                while let Some((timestamp, samples)) = stream.next_samples()? {
+                    if timestamp != frames {
+                        return Err(ImportError::InvalidAudio("discontinuous packet timestamps"));
+                    }
+                    block.frames.clear();
+                    append_frames(samples, self.metadata.channels, &mut block.frames)?;
+                    frames = frames
+                        .checked_add(block.frames.len() as u64)
+                        .ok_or(ImportError::TooLarge)?;
+                    if self.metadata.frames.is_some_and(|count| frames > count) {
+                        return Err(ImportError::InvalidAudio(
+                            "decoded frame count exceeds source length",
+                        ));
+                    }
+                    emit(&block)?;
+                }
+                if stream.decoder.finalize().verify_ok == Some(false) {
+                    return Err(ImportError::InvalidAudio("audio checksum mismatch"));
+                }
+            }
+        }
+        if frames == 0 || self.metadata.frames.is_some_and(|count| count != frames) {
+            return Err(ImportError::InvalidAudio(
+                "missing or incomplete audio frames",
+            ));
+        }
+        Ok(frames)
+    }
 }
 
 /// Blocking, bounded-memory preview. Read windows from a worker, not an audio callback.

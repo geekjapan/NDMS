@@ -517,3 +517,54 @@ fn standard_midi_file_is_a_playable_independent_bundle() {
     let audio = Audio::read(&out).unwrap();
     assert!(audio.frames.iter().any(|[l, r]| l.abs() + r.abs() > 0.001));
 }
+
+#[test]
+fn save_as_relinks_only_a_matching_wav_and_keeps_the_source_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.nota");
+    let copy = dir.path().join("コピー.nota");
+    let sample = dir.path().join("original.wav");
+    let audio = Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.5]; 4099],
+    };
+    audio.write_wav(&sample).unwrap();
+    success(cli("new").arg(&source).arg("--audio").arg(&sample));
+    let original_manifest = fs::read(source.join("project.json")).unwrap();
+    let doc: Value = serde_json::from_slice(&original_manifest).unwrap();
+    let reference = doc["tracks"][0]["audioClips"][0]["sample"]
+        .as_str()
+        .unwrap();
+    let moved = dir.path().join("移動 した WAV.wav");
+    fs::rename(source.join(reference), &moved).unwrap();
+    let mismatch = Audio {
+        sample_rate: 44_100,
+        frames: audio.frames.clone(),
+    };
+    let wrong = dir.path().join("different-rate.wav");
+    mismatch.write_wav(&wrong).unwrap();
+    let restore = |wav: &std::path::Path| {
+        let mut cmd = cli("save-as");
+        cmd.arg(&source).arg(&copy).arg("--relink-sample").arg(wav);
+        cmd
+    };
+    let failure = restore(&wrong).output().unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("does not match"));
+    assert!(!copy.exists());
+    success(&mut restore(&moved));
+    assert_eq!(
+        fs::read(source.join("project.json")).unwrap(),
+        original_manifest
+    );
+    assert!(!source.join(reference).exists());
+    let restored = ndms_project::ProjectDocument::open(&copy).unwrap();
+    assert!(restored.warnings().is_empty(), "{:?}", restored.warnings());
+    assert_eq!(
+        restored.manifest()["tracks"][0]["audioClips"][0]["sample"],
+        reference
+    );
+    let path = restored.resolve_sample(reference).unwrap();
+    assert!(path.starts_with(copy.canonicalize().unwrap()));
+    assert_eq!(Audio::read(&path).unwrap().frames, audio.frames);
+}

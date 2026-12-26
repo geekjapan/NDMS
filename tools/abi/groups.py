@@ -193,7 +193,9 @@ def managed_probe(source, group, assembly, digest, library, env):
     )
 
 
-def collect(source, library, original_managed, output, groups, base=None):
+def collect(source, library, original_managed, output, groups, base=None, *, no_editor_windows=False):
+    if no_editor_windows and "hosted_rack_editor" in groups:
+        raise ValueError("hosted_rack_editor requires visible editor windows")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("group runtime probes require macOS arm64")
     if not output.is_dir() or any(output.iterdir()):
@@ -272,6 +274,10 @@ def collect(source, library, original_managed, output, groups, base=None):
         DOTNET_NOLOGO="1",
         CARGO_BUILD_JOBS="2",
     )
+    env.pop("NDMS_ABI_NO_EDITOR_WINDOWS", None)
+    if no_editor_windows:
+        env["NDMS_ABI_NO_EDITOR_WINDOWS"] = "1"
+        env.pop("NDMS_TEST_MANAGED_STOCK_EDITOR", None)
     traces = {}
     for name, (native, managed) in selected.items():
         folder = output / name
@@ -310,6 +316,7 @@ def collect(source, library, original_managed, output, groups, base=None):
         "symbols": symbols,
         "layouts": observed,
         "groups": traces,
+        "no_editor_windows": no_editor_windows,
     }
     if base:
         if contract.sha256(base) != base_digest:
@@ -332,6 +339,10 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--group", action="append", required=True)
     parser.add_argument("--base-evidence", type=Path)
+    parser.add_argument(
+        "--no-editor-windows", action="store_true",
+        help="run only non-window checks in plugin_editor and managed_device_editor",
+    )
     args = parser.parse_args(argv)
     try:
         print(
@@ -342,6 +353,7 @@ def main(argv=None):
                 args.output.resolve(),
                 args.group,
                 args.base_evidence.resolve() if args.base_evidence else None,
+                no_editor_windows=args.no_editor_windows,
             )
         )
     except (OSError, ValueError, subprocess.SubprocessError) as error:

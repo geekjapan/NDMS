@@ -48,12 +48,13 @@ mod studio;
 mod track_authoring;
 pub mod twin;
 
+pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
 pub use command::{
-    AutomationPoint, AutomationTarget, ClipKind, ClipLoop, ClipWarp, Command, DeviceKind,
-    ExpressionDimension, HostedEffect, RecordInput, SessionNote, TrackKind, TrackOutput,
-    WarpMarker,
+    AutomationPoint, AutomationTarget, ClipAdsr, ClipKind, ClipLoop, ClipWarp, ClipWarpMode,
+    Command, DeviceKind, ExpressionDimension, HostedEffect, RecordInput, SessionNote, TrackKind,
+    TrackOutput, WarpMarker,
 };
 pub use device::preset;
 pub use device::rhythm::{
@@ -61,7 +62,7 @@ pub use device::rhythm::{
     RhythmState, RhythmStep,
 };
 pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
-pub use identity::{ClipId, DeviceId, NoteId, TrackId};
+pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
@@ -328,6 +329,14 @@ impl ProjectSession {
         self.stamp
     }
 
+    /// Reserve an identity for an ordered command batch without changing the session.
+    pub fn reserve_track(&self) -> TrackReservation {
+        TrackReservation {
+            stamp: self.stamp,
+            id: TrackId::new(),
+        }
+    }
+
     pub fn track_id(&self, index: usize) -> Option<TrackId> {
         Some(self.current.ids.0.get(index)?.id)
     }
@@ -539,6 +548,15 @@ impl ProjectSession {
         commands: &[Command],
     ) -> Result<EditPreview, SessionError> {
         self.check_stamp(expected)?;
+        let mut reserved = std::collections::HashSet::new();
+        for command in commands {
+            if let Command::CreateReservedTrack { reservation, .. } = command {
+                self.check_stamp(reservation.stamp)?;
+                if !reserved.insert(reservation.id()) {
+                    return Err(SessionError::InvalidEdit("duplicate track reservation"));
+                }
+            }
+        }
         let mut preview = self.build_preview(
             expected,
             |candidate| candidate.apply_all(commands),
@@ -624,10 +642,12 @@ impl ProjectSession {
             let (_, path) = approved.sample_files().find(|(_, file)| *file == absolute)
                 .ok_or(SessionError::InvalidEdit("staged audio grant changed during import"))?;
             let sample = path.to_str().ok_or(SessionError::InvalidEdit("staged audio path is not UTF-8"))?.to_owned();
-            let asset = ndms_media::Audio::read(&approved.resolve_sample(&sample)?)?;
-            if asset.frames.is_empty() {
+            let file = std::fs::File::open(approved.resolve_sample(&sample)?)?;
+            let mut reader = ndms_media::WavReader::open(file)?;
+            if reader.is_empty() {
                 return Err(SessionError::InvalidEdit("staged audio contains no frames"));
             }
+            reader.validate_samples()?;
             candidate.document = std::borrow::Cow::Owned(approved);
             let mut clip = serde_json::json!({"sample":sample,"startBeat":start_beat,"active":true,"lengthFrames":0,"sourceOffsetFrames":0,"gain":1});
             if let Some(name) = name {

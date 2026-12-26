@@ -74,14 +74,14 @@ impl Entry {
     }
 
     pub(super) fn matches(&self, terms: &[&str], tags: &[String]) -> bool {
-        let tags = if tags.is_empty() {
-            String::new()
-        } else {
-            normalize(&tags.join(" "))
-        };
-        terms
-            .iter()
-            .all(|term| self.query_text.contains(term) || tags.contains(term))
+        let mut normalized_tags = None;
+        terms.iter().all(|term| {
+            self.query_text.contains(term)
+                || (!tags.is_empty()
+                    && normalized_tags
+                        .get_or_insert_with(|| normalize(&tags.join(" ")))
+                        .contains(term))
+        })
     }
 }
 
@@ -186,12 +186,14 @@ mod tests {
         let prefs = Preferences {
             favorites: vec![b.clone(), a.clone()],
             tags: BTreeMap::from([(a.clone(), vec!["素材".into()])]),
+            recent: vec![a.clone(), b.clone()],
             favorites_only: true,
             ..Default::default()
         };
         prefs.save(&path).unwrap();
         let loaded = Preferences::load(&path).unwrap();
-        assert_eq!(loaded.favorites, [b, a.clone()]);
+        assert_eq!(loaded.favorites, [b.clone(), a.clone()]);
+        assert_eq!(loaded.recent, [a.clone(), b]);
         assert_eq!(loaded.tags[&a], ["素材"]);
         assert!(loaded.favorites_only);
         fs::write(&path, b"{ corrupt").unwrap();

@@ -1,28 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-(({stage, getSend, getClips, getClipData}, logLine, declare, register, tracks, transport, operations) => {
+(({stage, getTracks, getTransport, getSend, getClips, getClipData}, logLine, declare, register, operations) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
   const PromiseType = Promise;
   const [edits, reads] = operations;
-  for (const [operation] of edits) {
-    nota[operation] = args => stage(operation, args);
+  for (const [operation, fields] of edits) {
+    nota[operation] = args => stage(operation, fields.length === 0 ? args ?? {} : args);
   }
-  const returns = [];
-  const overviewTracks = tracks.map(({ sends, returnIndex, ...track }) => {
-    if (track.type === 'return') {
-      returns.push(Object.freeze({ id: track.id, name: track.name, bus: returnIndex ?? returns.length }));
+  const freeze = Object.freeze;
+  const define = Object.defineProperty;
+  const push = Function.call.bind(Array.prototype.push);
+  nota.get_overview = () => {
+    const tracks = getTracks();
+    const overviewTracks = [];
+    for (let i = 0; i < tracks.length; i++) {
+      const { sends, returnIndex, muteBeforeSolo, ...track } = tracks[i];
+      define(track, 'clips', { enumerable: true, get: () => getClips(track.id) });
+      push(overviewTracks, freeze(track));
     }
-    Object.defineProperty(track, 'clips', { enumerable: true, get: () => getClips(track.id) });
-    return Object.freeze(track);
-  });
-  Object.freeze(transport);
-  const overview = Object.freeze({ bpm: transport.bpm, tracks: Object.freeze(overviewTracks) });
-  Object.freeze(returns);
-  nota.get_overview = () => overview;
-  nota.get_transport = () => transport;
-  nota.list_returns = () => returns;
+    return freeze({ bpm: getTransport().bpm, tracks: freeze(overviewTracks) });
+  };
+  nota.get_transport = () => freeze(getTransport());
+  nota.list_returns = () => {
+    const returns = [];
+    const tracks = getTracks();
+    for (let i = 0; i < tracks.length; i++) {
+      const track = tracks[i];
+      if (track.type === 'return') {
+        push(returns, freeze({ id: track.id, name: track.name, bus: track.returnIndex ?? returns.length }));
+      }
+    }
+    return freeze(returns);
+  };
   nota.get_send = getSend;
   nota.get_clip_notes = args => getClipData(args, false);
   nota.get_clip_controllers = args => getClipData(args, true);
@@ -42,7 +53,6 @@
     return item;
   };
   const listeners = [];
-  const push = Function.call.bind(Array.prototype.push);
   globalThis.on = (event, handler, options = {}) => {
     if (typeof handler !== 'function') throw new TypeError('listener requires a handler');
     register(event, options);

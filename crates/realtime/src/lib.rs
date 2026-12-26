@@ -89,6 +89,7 @@ enum GraphPosition {
     Sample,
     Beat,
     Session,
+    Routing,
     Sound(Option<usize>),
     InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
@@ -501,6 +502,16 @@ impl Control {
         renderer: Renderer,
     ) -> Result<(), PublishError> {
         self.publish_graph(stamp, renderer, GraphPosition::Session)
+    }
+
+    /// Continue Session through a mix or audio routing edit. Both graphs must have the same
+    /// ordered tracks, clip content, instruments, MIDI routing and MIDI processors.
+    pub fn publish_routing_edit(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::Routing)
     }
 
     /// Publish a clip or instrument bypass edit with the same strip layout and inserts.
@@ -1032,7 +1043,10 @@ impl AudioEndpoint {
             let outgoing_position = current.renderer.position();
             let same_generation = current.stamp.generation == graph.stamp.generation;
             let continued_session = same_generation
-                && matches!(graph.position, GraphPosition::Session)
+                && matches!(
+                    graph.position,
+                    GraphPosition::Session | GraphPosition::Routing
+                )
                 && graph.renderer.continue_session_from(&mut current.renderer);
             let position = if same_generation {
                 if matches!(graph.position, GraphPosition::Beat) {
@@ -1055,14 +1069,24 @@ impl AudioEndpoint {
             );
             let continued_sound = if same_generation {
                 match graph.position {
-                    GraphPosition::Session => Some(std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
+                    GraphPosition::Session | GraphPosition::Routing => Some(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if !continued_session {
                                 graph.renderer.seek_for_graph_install(position);
                             }
-                            graph.renderer.continue_gate_audio(&mut current.renderer);
-                        }),
-                    )),
+                            match graph.position {
+                                GraphPosition::Session => {
+                                    graph.renderer.continue_gate_audio(&mut current.renderer);
+                                }
+                                GraphPosition::Routing if continued_session => {
+                                    graph
+                                        .renderer
+                                        .continue_routing_voices(&mut current.renderer);
+                                }
+                                _ => {}
+                            }
+                        })),
+                    ),
                     GraphPosition::Sound(instrument) => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);

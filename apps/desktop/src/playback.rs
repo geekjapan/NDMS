@@ -6,6 +6,7 @@ mod external_midi;
 mod mcp;
 mod recording;
 mod remote;
+mod routing_edit;
 mod scene_capture;
 mod typing;
 
@@ -41,6 +42,8 @@ use crate::song::array;
 use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
 use crate::theme::*;
 
+pub(crate) use routing_edit::RoutingEdit;
+
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 const HOST_WAIT: Duration = Duration::from_secs(3);
 
@@ -73,11 +76,21 @@ enum GraphDestination {
         beat: f64,
         keep_session: bool,
     },
+    Routing {
+        beat: f64,
+    },
     Open {
         negotiation: OutputNegotiation,
         settings: OutputSettings,
         start_at: Option<f64>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphChange {
+    Replace,
+    SessionGates,
+    Routing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,6 +138,11 @@ struct HostedWorker {
 #[derive(Clone)]
 struct HostedWorker;
 
+struct RoutingRelease {
+    target: GraphStamp,
+    slot: Option<(TrackId, usize)>,
+}
+
 #[derive(Default)]
 pub struct Playback {
     typing: typing::Typing,
@@ -135,6 +153,9 @@ pub struct Playback {
     lookahead: Option<HybridCounters>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
     track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    mixer_levels: Vec<[f32; 2]>,
+    unpublished_non_routing_edit: bool,
+    routing_release: Option<RoutingRelease>,
     settings: OutputSettings,
     pending: Option<GraphRequest>,
     hosted_permissions: Vec<Consent>,
@@ -701,6 +722,8 @@ impl Playback {
         self.render_extent = None;
         self.settings = settings;
         self.graph_target = Some(stamp);
+        self.routing_release = None;
+        self.unpublished_non_routing_edit = false;
         self.snapshot = None;
         self.slots.clear();
         self.studio_requests.clear();
@@ -756,6 +779,7 @@ impl Playback {
     }
 
     pub fn pause(&mut self, tempo: &TempoMap) {
+        self.routing_release = None;
         self.external_midi.playing(false);
         if let Some(output) = &mut self.output {
             let snapshot = output.control().snapshot();
@@ -771,6 +795,7 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
+        self.routing_release = None;
         self.external_midi.playing(false);
         if self
             .pending
@@ -789,6 +814,7 @@ impl Playback {
     }
 
     pub fn seek(&mut self, beat: f64, tempo: &TempoMap) {
+        self.routing_release = None;
         self.beat = beat.clamp(0.0, 1.0e9);
         if let Some(output) = &mut self.output {
             let frame = tempo.beat_to_frame(self.beat, output.sample_rate());
@@ -811,6 +837,8 @@ impl Playback {
         self.disk_observer = None;
         self.hybrid_observer = None;
         self.track_peaks = None;
+        self.mixer_levels.clear();
+        self.unpublished_non_routing_edit = false;
         self.hosted_workers.clear();
         self.snapshot = None;
         self.graph_target = None;
@@ -824,25 +852,37 @@ impl Playback {
     }
 
     pub fn update_graph(&mut self, ctx: &Context, session: &ProjectSession) {
-        self.update_graph_with_session(ctx, session, false);
+        self.update_graph_for_change(ctx, session, GraphChange::Replace);
     }
 
-    pub(crate) fn update_graph_with_session(
+    pub(crate) fn update_graph_for_change(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
-        keep_session: bool,
-    ) {
+        mut change: GraphChange,
+    ) -> bool {
+        let previous_release = self.routing_release.take();
         self.withdraw_device_action();
         self.external_midi.playing(false);
         self.custom_permissions.refresh(session);
+        // Unpublished revisions are folded into this graph even when their preparation failed.
+        if self.unpublished_non_routing_edit
+            || change == GraphChange::SessionGates
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|job| matches!(job.destination, GraphDestination::Routing { .. }))
+        {
+            change = GraphChange::Replace;
+        }
+        self.unpublished_non_routing_edit |= change != GraphChange::Routing;
         self.hosted_permissions
             .retain(|permission| resolve_consent(session, permission).is_some());
         let previous_connect = self.pending.take().and_then(|job| match job.destination {
             GraphDestination::Open {
                 settings, start_at, ..
             } => Some((settings, start_at)),
-            GraphDestination::Publish { .. } => None,
+            GraphDestination::Publish { .. } | GraphDestination::Routing { .. } => None,
         });
         if let Some((settings, start_at)) = previous_connect {
             match self.connect_at(ctx, session, settings, start_at) {
@@ -856,9 +896,11 @@ impl Playback {
                 Ok(()) => {}
                 Err(error) => self.setup_failed(error),
             }
-            return;
+            return false;
         }
-        let Some(output) = &self.output else { return };
+        let Some(output) = &self.output else {
+            return false;
+        };
         let rate = output.sample_rate();
         let frames = output
             .config()
@@ -874,26 +916,46 @@ impl Playback {
                 rate,
                 frames,
                 self.hosted_workers.clone(),
-                GraphDestination::Publish {
-                    beat: self.beat,
-                    keep_session,
+                if change == GraphChange::Routing {
+                    GraphDestination::Routing { beat: self.beat }
+                } else {
+                    GraphDestination::Publish {
+                        beat: self.beat,
+                        keep_session: change == GraphChange::SessionGates,
+                    }
                 },
             )
         });
         match attempt {
             Ok(job) => {
                 self.pending = Some(job);
-                self.graph_target = Some(stamp(session));
-                self.slots.clear();
-                self.slot_cursor = 0;
+                let target = stamp(session);
+                self.graph_target = Some(target);
+                if change == GraphChange::Routing {
+                    let slot = previous_release
+                        .filter(|release| {
+                            release.target.generation == target.generation
+                                && release.target.revision.checked_add(1) == Some(target.revision)
+                        })
+                        .and_then(|release| release.slot);
+                    self.routing_release = Some(RoutingRelease { target, slot });
+                } else {
+                    self.slots.clear();
+                    self.slot_cursor = 0;
+                }
                 self.preparing = true;
+                change == GraphChange::Routing
             }
-            Err(error) => self.setup_failed(error),
+            Err(error) => {
+                self.setup_failed(error);
+                false
+            }
         }
     }
 
     fn setup_failed(&mut self, error: String) {
         self.preparing = false;
+        self.routing_release = None;
         self.error = Some(if self.playing {
             format!("Previous mix still playing. {error}")
         } else {
@@ -944,14 +1006,18 @@ impl Playback {
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
-            GraphDestination::Publish { keep_session, .. } => {
+            GraphDestination::Publish { .. } | GraphDestination::Routing { .. } => {
                 if let Some(output) = &mut self.output {
                     let control = output.control();
                     control.reclaim();
-                    let result = if keep_session {
-                        control.publish_session_gates(target, renderer)
-                    } else {
-                        control.publish(target, renderer)
+                    let result = match destination {
+                        GraphDestination::Routing { .. } => {
+                            control.publish_routing_edit(target, renderer)
+                        }
+                        GraphDestination::Publish {
+                            keep_session: true, ..
+                        } => control.publish_session_gates(target, renderer),
+                        _ => control.publish(target, renderer),
                     };
                     match result {
                         Ok(()) => {
@@ -966,6 +1032,7 @@ impl Playback {
                             }
                             self.hybrid_observer = hybrid_observer;
                             self.track_peaks = track_peaks;
+                            self.unpublished_non_routing_edit = false;
                             self.error = None;
                         }
                         Err(error) => self.setup_failed(error.to_string()),
@@ -993,6 +1060,7 @@ impl Playback {
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
                         self.track_peaks = track_peaks;
+                        self.unpublished_non_routing_edit = false;
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
                         }
@@ -1033,6 +1101,26 @@ impl Playback {
         let status = output.status();
         let snapshot = output.control().snapshot();
         self.snapshot = Some(snapshot);
+        if self
+            .routing_release
+            .as_ref()
+            .is_some_and(|release| release.target == snapshot.stamp)
+            && let Some(release) = self.routing_release.take()
+            && let Some((track, scene)) = release.slot
+            && let Some(index) = session.track_index(track)
+        {
+            match output.control().release_slot(snapshot.stamp, index, scene) {
+                Ok(request) => {
+                    self.studio_requests.insert(request, None);
+                }
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+        self.mixer_levels = self
+            .track_peaks
+            .as_ref()
+            .filter(|(graph, _)| *graph == snapshot.stamp && *graph == stamp(session))
+            .map_or_else(Vec::new, |(_, peaks)| peaks.take());
         if let Some(action) = &self.device_action {
             action.cancel_if_stale(output.control(), session);
         }
@@ -1197,6 +1285,16 @@ impl Playback {
         }
     }
 
+    pub(crate) fn mixer_meters(&self, session: &ProjectSession) -> (&[[f32; 2]], [f32; 2]) {
+        if self.studio_ready(session)
+            && let Some(snapshot) = self.snapshot
+        {
+            (&self.mixer_levels, snapshot.peak)
+        } else {
+            (&[], [0.0; 2])
+        }
+    }
+
     pub fn hosted_graph_ready(&self, session: &ProjectSession) -> bool {
         !self.hosted_workers.is_empty()
             && self.studio_ready(session)
@@ -1235,11 +1333,20 @@ impl Playback {
             .control();
         let current = control.snapshot();
         if self.external_midi.graph_dirty
-            || current.stamp != expected
             || current.faulted
             || current.closed
             || current.render_faulted
         {
+            return Err("Wait for a current audio graph before sending Session actions.".into());
+        }
+        if current.stamp != expected {
+            if let StudioPlayback::ReleaseSlot { track, scene } = action
+                && let Some(release) = &mut self.routing_release
+                && release.target == expected
+            {
+                release.slot = Some((track, scene));
+                return Ok(());
+            }
             return Err("Wait for a current audio graph before sending Session actions.".into());
         }
         let request = match action {
@@ -1450,7 +1557,7 @@ fn prepare_graph(
     let target = stamp(session);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
-        GraphDestination::Publish { beat, .. } => *beat,
+        GraphDestination::Publish { beat, .. } | GraphDestination::Routing { beat } => *beat,
     };
     let ctx = ctx.clone();
     let (sender, incoming) = mpsc::channel();

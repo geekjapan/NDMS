@@ -607,7 +607,10 @@ impl Desktop {
                         actions.push(Action::SelectTrack(track));
                     }
                     if !input.commands.is_empty() {
-                        actions.push(Action::Commands(input.commands));
+                        actions.push(Action::PanelCommands(
+                            workspace.session.stamp(),
+                            input.commands,
+                        ));
                     }
                     if let Some(action) = input.playback {
                         actions.push(Action::Studio(action));
@@ -867,10 +870,10 @@ impl Desktop {
                     &workspace.song,
                     &workspace.session,
                     selected,
-                    self.playback.peak,
+                    self.playback.mixer_meters(&workspace.session),
                     self.playback.playing,
                 );
-                take_mixer(result, actions);
+                take_mixer(result, workspace.session.stamp(), actions);
             });
     }
 
@@ -908,9 +911,10 @@ impl Desktop {
                     &workspace.song,
                     &workspace.session,
                     selected,
-                    self.playback.peak,
+                    self.playback.mixer_meters(&workspace.session),
                     self.playback.playing,
                 ),
+                workspace.session.stamp(),
                 actions,
             );
         };
@@ -987,7 +991,7 @@ impl Desktop {
                         &mut commands,
                     );
                     if !commands.is_empty() {
-                        actions.push(Action::Commands(commands));
+                        actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
                     }
                     return;
                 }
@@ -1817,12 +1821,12 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft, language: Language) -> Opti
     .inner
 }
 
-fn take_mixer(input: mixer::MixerInput, actions: &mut Vec<Action>) {
+fn take_mixer(input: mixer::MixerInput, stamp: ndms_session::Stamp, actions: &mut Vec<Action>) {
     if let Some(track) = input.selection {
         actions.push(Action::SelectTrack(track));
     }
     if !input.commands.is_empty() {
-        actions.push(Action::Commands(input.commands));
+        actions.push(Action::PanelCommands(stamp, input.commands));
     }
 }
 

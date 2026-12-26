@@ -1596,3 +1596,96 @@ fn stopped_audio_tail_survives_clip_edits_until_an_explicit_seek() {
     assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
     assert_eq!(output, [[0.0; 2]; 512]);
 }
+
+#[test]
+fn a_routing_edit_moves_an_already_held_session_voice_and_its_meter() {
+    let prepare = |sends, length| {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "sceneCount": 2,
+                "transport": {"bpm": 120},
+                "session": {"launchQuant": 0.0625, "scenes": [{"index": 0, "tempo": 90}, {"index": 1, "tempo": 75}]},
+                "tracks": [
+                    {"type": 1, "mainOutput": -1, "instrument": {"kind": 0}, "sends": sends,
+                     "sessionSlots": [{"scene": 0, "lengthBeats": length, "launchMode": 1,
+                                       "notes": [{"pitch": 60, "start": 0, "length": 1.0, "velocity": 0.8}]}]},
+                    {"type": 2, "returnIndex": 0, "pan": -1.0},
+                    {"type": 2, "returnIndex": 1, "pan": 1.0}
+                ]
+            }))
+            .unwrap();
+        Renderer::prepare(&doc, RATE).unwrap()
+    };
+    let mut left = prepare([1.0, 0.0], 2.0);
+    let left_peaks = left.observe_track_peaks();
+    assert_eq!(left_peaks.take(), vec![[0.0; 2]; 3]);
+    let (mut control, mut audio) = connect(left, FIRST);
+    control.play();
+    control.queue_scene(FIRST, 0).unwrap();
+    let mut frames = [[0.0; 2]; 512];
+    audio.process(&mut frames);
+    let first = control.snapshot();
+    assert_eq!(first.active_scene, Some(0));
+    assert_eq!(first.session_bpm, 90.0);
+    assert!(first.peak[0] > 0.01 && first.peak[1] < 0.0001);
+    let left_levels = left_peaks.take();
+    assert!(left_levels[1][0] > 0.01);
+    assert_eq!(left_levels[2], [0.0; 2]);
+
+    control.queue_scene(FIRST, 1).unwrap();
+    audio.process(&mut frames[..32]);
+    let pending = control.snapshot();
+    assert_eq!(pending.pending_scene, Some(1));
+    let mut right = prepare([0.0, 1.0], 2.0);
+    let right_peaks = right.observe_track_peaks();
+    right_peaks.take();
+    control.publish_routing_edit(revision(1), right).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    let moved = control.snapshot();
+    assert_eq!(moved.active_scene, Some(0));
+    assert_eq!(moved.pending_scene_frame, pending.pending_scene_frame);
+    assert_eq!(moved.session_bpm, 90.0);
+    assert_eq!(moved.position, pending.position + 512);
+    assert!(moved.peak[1] > 0.01 && moved.peak[0] < 0.0001);
+    let right_levels = right_peaks.take();
+    assert!(right_levels[2][1] > 0.01);
+    assert_eq!(right_levels[1], [0.0; 2]);
+
+    control.cancel_scene_if_pending(revision(1), 1).unwrap();
+    audio.process(&mut frames[..32]);
+    let canceled = control.snapshot();
+    assert_eq!(canceled.pending_scene, None);
+    assert_eq!(canceled.pending_scene_frame, None);
+    assert_eq!(canceled.session_bpm, 90.0);
+    assert!(canceled.peak[1] > 0.01);
+    let release = control.release_slot(revision(1), 0, 0).unwrap();
+    for _ in 0..60 {
+        audio.process(&mut frames);
+    }
+    let receipt = std::iter::from_fn(|| control.poll_session_receipt())
+        .find(|receipt| receipt.id == release)
+        .unwrap();
+    assert!(matches!(
+        receipt.outcome,
+        SessionOutcome::SlotReleased {
+            track: 0,
+            scene: 0,
+            frame: Some(_),
+        }
+    ));
+    assert_eq!(control.snapshot().peak, [0.0; 2]);
+
+    control.queue_scene(revision(1), 0).unwrap();
+    for _ in 0..6 {
+        audio.process(&mut frames);
+    }
+    assert_eq!(control.snapshot().active_scene, Some(0));
+    assert!(control.snapshot().peak[1] > 0.01);
+    control
+        .publish_routing_edit(revision(2), prepare([1.0, 0.0], 3.0))
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert_eq!(control.snapshot().active_scene, None);
+    assert_eq!(control.snapshot().peak, [0.0; 2]);
+}
