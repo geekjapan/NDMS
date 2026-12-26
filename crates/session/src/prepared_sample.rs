@@ -18,8 +18,13 @@ use crate::{
 const SAMPLE_METADATA: &str = "ndmsPreparedSample";
 const MAX_FRAMES: usize = 16_000_000;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PreparedSampleTarget {
+    SessionAudioSlot {
+        track: TrackId,
+        scene: usize,
+        beat: f64,
+    },
     NewTrack {
         kind: SampleInstrumentKind,
         name: String,
@@ -214,6 +219,10 @@ pub(crate) fn assign(
         ));
     }
     match target {
+        PreparedSampleTarget::SessionAudioSlot { track, scene, beat } => {
+            crate::session_slots::add_prepared_audio(candidate, track, scene, asset, beat)?;
+            Ok(track)
+        }
         PreparedSampleTarget::NewTrack {
             kind,
             name: track_name,

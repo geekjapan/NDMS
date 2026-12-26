@@ -54,6 +54,7 @@ struct Track {
     structural_revision: u64,
     mute_before_solo: bool,
     orphaned_main_output: Option<i32>,
+    orphaned_midi_sources: Vec<(usize, i32)>,
 }
 
 pub(crate) struct SampleAsset {
@@ -168,7 +169,24 @@ pub(crate) struct Snapshot {
 
 enum RendererHandoff {
     Session(Renderer),
+    SceneInserted(Renderer, usize),
     SampleRate(Renderer),
+    Sound(Renderer, SoundEdit),
+}
+
+#[derive(Clone, Copy)]
+enum SoundEdit {
+    Clips,
+    Instrument(usize),
+}
+
+impl SoundEdit {
+    fn instrument(self) -> Option<usize> {
+        match self {
+            Self::Clips => None,
+            Self::Instrument(track) => Some(track),
+        }
+    }
 }
 
 struct RackCheckpoint {
@@ -202,7 +220,8 @@ pub(crate) struct Engine {
     insert_continuation: Option<(Renderer, EffectId, ndms_engine::InsertContinuation)>,
     rate: u32,
     position: ClockPosition,
-    stop_anchor_beat: f64,
+    stop_anchor: ClockPosition,
+    pending_seek: bool,
     rewind_at_render: bool,
     playing: bool,
     offline_mode: bool,
@@ -264,7 +283,8 @@ impl Engine {
             insert_continuation: None,
             rate: DEFAULT_RATE,
             position: ClockPosition::default(),
-            stop_anchor_beat: 0.0,
+            stop_anchor: ClockPosition::default(),
+            pending_seek: false,
             rewind_at_render: false,
             playing: false,
             offline_mode: false,
@@ -347,8 +367,11 @@ impl Engine {
     }
 
     pub(crate) fn add_track(&mut self) -> Option<i32> {
-        self.add_track_row(json!({"type": 0, "volume": 1.0, "pan": 0.0, "audioClips": []}))
-            .ok()
+        self.add_track_row(json!({
+            "type": 0, "volume": 1.0, "pan": 0.0, "audioClips": [],
+            "inputFirst": 1, "inputWidth": 1,
+        }))
+        .ok()
     }
 
     pub(crate) fn add_track_row(&mut self, row: Value) -> Result<i32, NotaResult> {
@@ -976,10 +999,13 @@ impl Engine {
             manifest["tracks"][index][field] = value;
             Ok(())
         };
-        if matches!(
-            field,
-            "volume" | "pan" | "mute" | "solo" | "sends" | "armed" | "cue"
-        ) {
+        if field == "armed" {
+            // Arming changes live input ownership, not offline synthesis or its active voices.
+            let renderer = self.renderer.take();
+            let result = self.edit_live_manifest(edit);
+            self.renderer = renderer;
+            result
+        } else if matches!(field, "volume" | "pan" | "mute" | "solo" | "sends" | "cue") {
             self.edit_live_manifest(edit)
         } else {
             self.edit_manifest(edit)
@@ -988,6 +1014,17 @@ impl Engine {
 
     pub(crate) fn track_index(&self, id: i32) -> Option<usize> {
         self.tracks.iter().position(|track| track.id == id)
+    }
+
+    pub(crate) fn orphaned_midi_sources(&self, track: i32) -> &[(usize, i32)] {
+        self.track_index(track)
+            .map_or(&[], |index| &self.tracks[index].orphaned_midi_sources)
+    }
+
+    pub(crate) fn clear_orphaned_midi_sources(&mut self, track: i32) {
+        if let Some(index) = self.track_index(track) {
+            self.tracks[index].orphaned_midi_sources.clear();
+        }
     }
 
     pub(crate) fn ordered_track_ids(&self) -> Vec<i32> {
@@ -1107,6 +1144,16 @@ impl Engine {
         edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
     ) -> Result<T, NotaResult> {
         self.update_manifest(false, edit)
+    }
+
+    pub(crate) fn edit_recording_midi_preview<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
+    ) -> Result<T, NotaResult> {
+        self.recording.applying_midi_preview = true;
+        let result = self.edit_live_manifest(edit);
+        self.recording.applying_midi_preview = false;
+        result
     }
 
     pub(crate) fn update_manifest<T>(
@@ -1347,6 +1394,28 @@ impl Engine {
                 {
                     track.orphaned_main_output = Some(dest_id);
                 }
+                if retained.len() < self.tracks.len() {
+                    let mut slot = 0;
+                    let mut previous = track.orphaned_midi_sources.iter().peekable();
+                    let mut removed = Vec::new();
+                    for source in crate::track_io::midi_source_indices(old) {
+                        while previous
+                            .peek()
+                            .is_some_and(|(position, _)| *position == slot)
+                        {
+                            previous.next();
+                            slot += 1;
+                        }
+                        if let Some(source) = self.track_id(source)
+                            && !retained.contains(&source)
+                        {
+                            removed.push((slot, source));
+                        }
+                        slot += 1;
+                    }
+                    track.orphaned_midi_sources.extend(removed);
+                    track.orphaned_midi_sources.sort_unstable();
+                }
                 if checkpoint && row != old {
                     track.structural_revision = revision;
                 }
@@ -1384,6 +1453,26 @@ impl Engine {
         self.renderer = None;
         self.gate_renderer = None;
         self.insert_continuation = None;
+    }
+
+    pub(crate) fn edit_inserting_scene<T>(
+        &mut self,
+        at: usize,
+        edit: impl FnOnce(&mut Self) -> Result<T, NotaResult>,
+    ) -> Result<T, NotaResult> {
+        if self.gate_renderer.is_some() {
+            self.ensure_renderer()?;
+        }
+        let previous = self.renderer.take();
+        let result = edit(self);
+        if let Some(previous) = previous {
+            if result.is_ok() {
+                self.gate_renderer = Some(RendererHandoff::SceneInserted(previous, at));
+            } else {
+                self.renderer = Some(previous);
+            }
+        }
+        result
     }
 
     pub(crate) fn edit_retaining_insert<T>(
@@ -1911,6 +2000,9 @@ impl Engine {
         previous_grains: Arc<crate::rack::grain::Bindings>,
         pending_sample: Option<&SampleAsset>,
     ) -> Result<(), NotaResult> {
+        if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..))) {
+            self.ensure_renderer()?;
+        }
         let revision = self.revision.checked_add(1).ok_or(NotaResult::Unknown)?;
         let old = self.document.manifest();
         let new = document.manifest();
@@ -1918,11 +2010,17 @@ impl Engine {
         let routing = previous_routing.reconcile(&document, ids);
         let grains = previous_grains.reconcile(&routing, ids, self.rate)?;
 
-        let session_gates = ids
+        let same_tracks = ids
             .iter()
             .copied()
-            .eq(self.tracks.iter().map(|track| track.id))
-            && only_session_compatible_track_fields_changed(old, new);
+            .eq(self.tracks.iter().map(|track| track.id));
+        let sound_edit = same_tracks.then(|| sound_edit(old, new)).flatten();
+        let session_gates = same_tracks
+            && only_session_compatible_track_fields_changed(
+                old,
+                new,
+                self.recording.applying_midi_preview,
+            );
         let sections_changed = old["sections"] != new["sections"];
         let meter_changed = old["transport"]["meterMarkers"] != new["transport"]["meterMarkers"]
             || old["transport"]["timeSigNumerator"] != new["transport"]["timeSigNumerator"]
@@ -1975,6 +2073,8 @@ impl Engine {
             ids,
             if tempo_change.is_some() && !keep_sample_time {
                 GraphClock::Beat
+            } else if let Some(edit) = sound_edit {
+                GraphClock::Sound(edit.instrument())
             } else if session_gates {
                 GraphClock::SessionGates
             } else {
@@ -1988,7 +2088,17 @@ impl Engine {
         self.rack_grains = Arc::new(grains);
         self.next_cv_id = next_cv;
         self.revision = revision;
-        if session_gates {
+        if let Some(sound_edit) = sound_edit {
+            if let SoundEdit::Instrument(track) = sound_edit
+                && self.document.manifest()["tracks"][track]["instrument"]["bypassed"].as_bool()
+                    == Some(true)
+            {
+                self.live_midi.release_track(ids[track]);
+            }
+            if let Some(renderer) = self.renderer.take() {
+                self.gate_renderer = Some(RendererHandoff::Sound(renderer, sound_edit));
+            }
+        } else if session_gates {
             if let Some(renderer) = self.renderer.take() {
                 self.gate_renderer = Some(RendererHandoff::Session(renderer));
             }
@@ -2014,25 +2124,31 @@ impl Engine {
     }
 
     pub(crate) fn transport_anchor(&self) -> f64 {
-        self.stop_anchor_beat
+        self.stop_anchor.beat(&self.tempo, self.rate)
     }
 
     pub(crate) fn set_playing(&mut self, playing: bool) {
+        self.set_playing_at(playing, None);
+    }
+
+    fn set_playing_at(&mut self, playing: bool, stop_beat: Option<f64>) {
         if self.playing != playing || !playing {
             self.transport_runtime.playing_changed();
         }
-        self.runtime.set_playing(playing);
+        self.runtime.set_playing(playing, stop_beat);
         self.playing = playing;
         if !playing {
             self.gate_renderer = None;
             self.insert_continuation = None;
-            self.meters.clear();
         }
     }
 
     pub(crate) fn stop_transport(&mut self) {
-        self.set_playing(false);
-        self.runtime.seek(self.stop_anchor_beat);
+        if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..))) {
+            let _ = self.ensure_renderer();
+        }
+        self.set_playing_at(false, Some(self.transport_anchor()));
+        self.live_midi.stop_playback_notes();
         self.rewind_at_render = true;
     }
 
@@ -2064,7 +2180,9 @@ impl Engine {
     }
 
     pub(crate) fn bpm(&self) -> f64 {
-        self.tempo.bpm_at(self.position())
+        self.cached_session_renderer()
+            .and_then(Renderer::scene_bpm_override)
+            .unwrap_or_else(|| self.tempo.bpm_at(self.position()))
     }
 
     pub(crate) fn flat_layout_bpm(&self) -> Option<f64> {
@@ -2158,6 +2276,10 @@ impl Engine {
         if let Some((tempo, position)) = change {
             self.tempo = tempo;
             self.position = position;
+            // Device callbacks do not clear the offline pending seek.
+            if self.pending_seek && !self.runtime.has_output() {
+                self.stop_anchor = position;
+            }
             self.transport_runtime.discontinuity();
         }
     }
@@ -2167,15 +2289,17 @@ impl Engine {
             return Err(NotaResult::InvalidArg);
         }
         let beat = beat.max(0.0);
-        self.move_playhead(beat)?;
-        self.stop_anchor_beat = beat;
+        let position = ClockPosition::at_beat(&self.tempo, beat, self.rate)?;
+        crate::recording::seek_audio(self, beat)?;
+        self.move_playhead(position);
+        self.stop_anchor = self.position;
+        self.pending_seek = true;
         self.rewind_at_render = false;
         self.runtime.seek(beat);
         Ok(())
     }
 
-    fn move_playhead(&mut self, beat: f64) -> Result<(), NotaResult> {
-        let position = ClockPosition::at_beat(&self.tempo, beat, self.rate)?;
+    fn move_playhead(&mut self, position: ClockPosition) {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.seek(position.frame());
         }
@@ -2183,7 +2307,6 @@ impl Engine {
         self.gate_renderer = None;
         self.insert_continuation = None;
         self.transport_runtime.discontinuity();
-        Ok(())
     }
 
     pub(crate) fn set_mode(&mut self, offline: bool, rate: Option<u32>) -> Result<(), NotaResult> {
@@ -2196,7 +2319,11 @@ impl Engine {
 
     fn change_rate(&mut self, rate: u32) -> Result<(), NotaResult> {
         if rate != self.rate {
-            self.position = ClockPosition::at_beat(&self.tempo, self.position(), rate)?;
+            // The native callback sets its rate before draining seeks. Settled clocks keep samples.
+            if self.pending_seek {
+                self.position = ClockPosition::at_beat(&self.tempo, self.transport_anchor(), rate)?;
+                self.stop_anchor = self.position;
+            }
             self.rate = rate;
             if let Some(renderer) = self.renderer.take() {
                 self.gate_renderer = Some(RendererHandoff::SampleRate(renderer));
@@ -2286,39 +2413,47 @@ impl Engine {
             .map_err(|_| NotaResult::InvalidArg)?;
             renderer.seek(self.frame());
             renderer.capture_offline_midi_boundaries();
+            if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..)))
+                && let Some(RendererHandoff::Sound(mut previous, edit)) = self.gate_renderer.take()
+            {
+                renderer.continue_sound_from(&mut previous, edit.instrument());
+            }
             let retained_tracks = self.insert_continuation.take().map_or_else(
                 Vec::new,
                 |(mut previous, id, change)| {
                     renderer.continue_insert_from(&mut previous, id, change)
                 },
             );
-            renderer.enable_device_telemetry(self.runtime.device_telemetry_policy());
             renderer.enable_midi_effect_observation();
             renderer
                 .observe_instruments()
                 .map_err(|_| NotaResult::Unknown)?;
+            renderer.enable_device_telemetry(self.runtime.device_telemetry_policy());
             renderer
                 .observe_stereo(None)
                 .map_err(|_| NotaResult::Unknown)?;
             renderer.observe_routing_activity(self.routing_activity_plan());
             if let Some(handoff) = self.gate_renderer.take() {
-                let mut previous = match handoff {
-                    RendererHandoff::Session(previous) => previous,
+                let (mut previous, inserted) = match handoff {
+                    RendererHandoff::Session(previous) => (previous, None),
+                    RendererHandoff::SceneInserted(previous, at) => (previous, Some(at)),
+                    RendererHandoff::Sound(..) => {
+                        unreachable!("sound state transferred before observation")
+                    }
                     RendererHandoff::SampleRate(mut previous) => {
                         renderer
                             .inherit_pending_live_midi(&mut previous)
                             .map_err(|_| NotaResult::InvalidArg)?;
-                        previous
+                        (previous, None)
                     }
                 };
                 if previous.position() == self.frame() || previous.sample_rate() != self.rate {
-                    renderer.continue_session_from(&mut previous);
+                    renderer.continue_session_rows(&mut previous, inserted);
                 }
             }
-            if !self.playing {
-                self.live_midi
-                    .restore_notes(self, &mut renderer, &retained_tracks);
-            }
+            self.live_midi
+                .restore_notes(self, &mut renderer, &retained_tracks, self.playing);
+            self.live_midi.clear_route_replays();
             provider.commit();
             self.renderer = Some(renderer);
         }
@@ -2332,6 +2467,18 @@ impl Engine {
 
     pub(crate) fn cached_renderer(&self) -> Option<&Renderer> {
         self.renderer.as_ref()
+    }
+
+    pub(crate) fn cached_session_renderer(&self) -> Option<&Renderer> {
+        self.renderer.as_ref().or(match &self.gate_renderer {
+            Some(
+                RendererHandoff::Session(renderer)
+                | RendererHandoff::SampleRate(renderer)
+                | RendererHandoff::SceneInserted(renderer, _)
+                | RendererHandoff::Sound(renderer, _),
+            ) => Some(renderer),
+            None => None,
+        })
     }
 
     pub(crate) fn strip_latency(&mut self, node: NodeId) -> Option<usize> {
@@ -2477,18 +2624,51 @@ impl Engine {
             .delivered_controller(track, controller)
     }
 
+    pub(crate) fn wrap_pending_seam(&mut self) {
+        let transport = &self.document.manifest()["transport"];
+        if !self.playing || transport["loopOn"] != true {
+            return;
+        }
+        let Some(end) = transport["loopEnd"].as_f64() else {
+            return;
+        };
+        let end = self.tempo.sample_at(end, self.rate);
+        // A half sample left at the beginning of a segment belongs to the next pass.
+        if (end - 0.5..end).contains(&self.position.samples())
+            && let Some(landing) = crate::transport::loop_landing(self, &self.tempo)
+        {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.wrap_to_loop_start();
+            }
+            self.position = landing;
+        }
+    }
+
     pub(crate) fn render(
         &mut self,
         out: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
         rate: Option<u32>,
-    ) -> Result<(), NotaResult> {
+    ) -> Result<(f64, usize), NotaResult> {
         if let Some(rate) = rate {
             self.change_rate(rate)?;
         }
-        if self.rewind_at_render && !out.is_empty() {
-            self.move_playhead(self.stop_anchor_beat)?;
-            self.rewind_at_render = false;
+        if !out.is_empty() {
+            self.pending_seek = false;
+            if self.rewind_at_render {
+                if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..))) {
+                    self.ensure_renderer()?;
+                }
+                self.position = self.stop_anchor;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.stop_with_session_changes(self.position.frame(), |_| {});
+                }
+                self.gate_renderer = None;
+                self.insert_continuation = None;
+                self.transport_runtime.discontinuity();
+                self.rewind_at_render = false;
+            }
+            crate::live_midi::flush_disarms(self)?;
         }
         if !out.is_empty()
             && matches!(&self.gate_renderer, Some(RendererHandoff::SampleRate(previous)) if previous.has_pending_live_midi())
@@ -2537,15 +2717,37 @@ impl Engine {
         out: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
     ) {
-        if self.insert_continuation.is_some() {
-            let _ = self.ensure_renderer();
+        if !out.is_empty() {
+            self.meters.clear();
         }
-        if let Some(renderer) = self
-            .renderer
-            .as_mut()
-            .filter(|renderer| renderer.has_live_preview())
-        {
+        let handoff = self.insert_continuation.is_some()
+            || matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..)));
+        if handoff || (!out.is_empty() && self.renderer.is_none()) {
+            let manifest = self.document.manifest();
+            let has_points = |row: &Value| row.as_array().is_some_and(|points| !points.is_empty());
+            let has_automation = |row: &Value| {
+                row["automation"]
+                    .as_array()
+                    .is_some_and(|lanes| lanes.iter().any(|lane| has_points(&lane["points"])))
+            };
+            if handoff
+                || has_points(&manifest["masterVolumeAutomation"])
+                || has_automation(&manifest["master"])
+                || manifest["tracks"].as_array().is_some_and(|tracks| {
+                    tracks.iter().any(|track| {
+                        has_automation(track)
+                            || ndms_instruments::Instrument::track_uses_stopped_idle_render(track)
+                    })
+                })
+            {
+                let _ = self.ensure_renderer();
+            }
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
             renderer.process_live_preview(out, cue);
+            if !out.is_empty() && renderer.has_mixer_automation() {
+                crate::track_reads::invalidate();
+            }
         } else {
             out.fill([0.0; 2]);
             if let Some(cue) = cue {
@@ -2606,7 +2808,13 @@ impl Engine {
         };
         let mut session_changes = Vec::new();
         let mut recorded = Ok(());
+        let record_clock = self.playing && crate::recording::wants_session_clock(&self.recording);
         let renderer = self.renderer.as_mut().expect("prepared renderer");
+        if record_clock {
+            renderer
+                .observe_session_clock(out.len())
+                .map_err(|_| NotaResult::Unknown)?;
+        }
         if let Some(track) = capture_track {
             self.freeze
                 .process_capture(renderer, track, out)
@@ -2634,6 +2842,9 @@ impl Engine {
             // Applied faders can change without advancing the edit revision.
             crate::track_reads::invalidate();
         }
+        if record_clock {
+            crate::recording::observe_session_clock(&mut self.recording, renderer)?;
+        }
         for change in &session_changes {
             crate::recording::session_transition(self, change);
         }
@@ -2641,14 +2852,73 @@ impl Engine {
     }
 }
 
-fn only_session_compatible_track_fields_changed(before: &Value, after: &Value) -> bool {
+fn sound_edit(before: &Value, after: &Value) -> Option<SoundEdit> {
+    let equal_except = |left: &Value, right: &Value, excluded: &[&str]| {
+        let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
+            return false;
+        };
+        left.iter()
+            .filter(|(key, _)| !excluded.contains(&key.as_str()))
+            .eq(right
+                .iter()
+                .filter(|(key, _)| !excluded.contains(&key.as_str())))
+    };
+    if !equal_except(before, after, &["tracks"]) {
+        return None;
+    }
+    let before = before["tracks"].as_array()?;
+    let after = after["tracks"].as_array()?;
+    let mut edit = None;
+    for (track, (left, right)) in before.iter().zip(after).enumerate() {
+        if left == right {
+            continue;
+        }
+        if !equal_except(left, right, &["audioClips", "instrument"]) {
+            return None;
+        }
+        let (left, right) = (&left["instrument"], &right["instrument"]);
+        if left != right {
+            if matches!(edit, Some(SoundEdit::Instrument(_)))
+                || !equal_except(left, right, &["bypassed"])
+            {
+                return None;
+            }
+            edit = Some(SoundEdit::Instrument(track));
+        } else if edit.is_none() {
+            edit = Some(SoundEdit::Clips);
+        }
+    }
+    edit
+}
+
+fn only_session_compatible_track_fields_changed(
+    before: &Value,
+    after: &Value,
+    midi_preview: bool,
+) -> bool {
     let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
         return false;
     };
     if !before
         .iter()
-        .filter(|(key, _)| *key != "tracks")
-        .eq(after.iter().filter(|(key, _)| *key != "tracks"))
+        .filter(|(key, _)| *key != "tracks" && *key != "session")
+        .eq(after
+            .iter()
+            .filter(|(key, _)| *key != "tracks" && *key != "session"))
+    {
+        return false;
+    }
+    let session_field = |key: &str| !matches!(key, "launchQuant" | "follow");
+    let before_session = before.get("session").and_then(Value::as_object);
+    let after_session = after.get("session").and_then(Value::as_object);
+    if !before_session
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| session_field(key))
+        .eq(after_session
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| session_field(key)))
     {
         return false;
     }
@@ -2658,25 +2928,24 @@ fn only_session_compatible_track_fields_changed(before: &Value, after: &Value) -
     ) else {
         return false;
     };
-    before != after
-        && before.len() == after.len()
+    before.len() == after.len()
         && before.iter().zip(after).all(|(left, right)| {
             let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
                 return false;
             };
-            let retained = |key: &str| {
-                !matches!(
-                    key,
-                    "mute"
-                        | "solo"
-                        | "muteBeforeSolo"
-                        | "articulationMap"
-                        | "abiArticulationMapJson"
-                        | "sessionSlots"
-                        | "sessionTakeLengths"
-                        | "sessionLandingRules"
-                        | "sessionNoStop"
-                )
+            let retained = |key: &str| match key {
+                "midiClips" => !midi_preview,
+                "mute"
+                | "solo"
+                | "muteBeforeSolo"
+                | "armed"
+                | "articulationMap"
+                | "abiArticulationMapJson"
+                | "sessionSlots"
+                | "sessionTakeLengths"
+                | "sessionLandingRules"
+                | "sessionNoStop" => false,
+                _ => true,
             };
             left.iter()
                 .filter(|(key, _)| retained(key))
@@ -2730,7 +2999,8 @@ mod tests {
         engine
             .render(&mut vec![[0.; 2]; 12_000], None, None)
             .unwrap();
-        assert!((engine.position() - 2.).abs() < 1e-10);
+        assert_eq!(engine.frame(), 22_050 + 24_000);
+        assert!((engine.position() - 46_050. / 24_000.).abs() < 1e-10);
     }
 
     #[test]
@@ -2778,6 +3048,91 @@ mod tests {
             engine.instrument_readback().unwrap().sounding_notes(0),
             Some([0, 0])
         );
+    }
+
+    #[test]
+    fn stopped_preview_keeps_flux_and_monolith_pedal_takes_sample_identical() {
+        use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+        fn send(engine: &mut Engine, kind: LiveMidiKind) {
+            engine
+                .route_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind,
+                })])
+                .unwrap();
+        }
+
+        fn render(engine: &mut Engine, blocks: usize) -> Vec<[f32; 2]> {
+            let mut audio = vec![[0.0; 2]; blocks * 512];
+            for block in audio.chunks_mut(512) {
+                engine.render(block, None, None).unwrap();
+            }
+            audio
+        }
+
+        fn take(kind: u32, pedal: bool) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+            let mut engine = Engine::new();
+            engine
+                .add_track_row(json!({"type": 1, "instrument": {"kind": kind}}))
+                .unwrap();
+            assert!(
+                render(&mut engine, 2)
+                    .iter()
+                    .all(|frame| *frame == [0.0; 2])
+            );
+            let sustain = |value| LiveMidiKind::ControlChange {
+                controller: 64,
+                value,
+            };
+            let release = LiveMidiKind::NoteOff {
+                note_id: 1,
+                pitch: 60,
+                velocity: 0,
+            };
+            if pedal {
+                send(&mut engine, sustain(127));
+            }
+            render(&mut engine, 1);
+            send(
+                &mut engine,
+                LiveMidiKind::NoteOn {
+                    note_id: 1,
+                    pitch: 60,
+                    velocity: 114,
+                },
+            );
+            render(&mut engine, 16);
+            if pedal {
+                send(&mut engine, release);
+            }
+            let held = render(&mut engine, 16);
+            send(&mut engine, if pedal { sustain(0) } else { release });
+            let released = render(&mut engine, 24);
+            assert_eq!(engine.frame(), 0);
+            (held, released)
+        }
+
+        for kind in [11, 13] {
+            let held = take(kind, false);
+            let pedalled = take(kind, true);
+            assert!(held.0.iter().flatten().any(|sample| sample.abs() > 0.01));
+            for (phase, expected, actual) in [
+                ("held", held.0, pedalled.0),
+                ("release", held.1, pedalled.1),
+            ] {
+                let error = expected
+                    .iter()
+                    .flatten()
+                    .zip(actual.iter().flatten())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert_eq!(error, 0.0, "instrument {kind}, {phase}");
+            }
+        }
     }
 
     #[test]

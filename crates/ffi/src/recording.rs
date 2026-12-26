@@ -2,8 +2,10 @@
 // Recording ABI and behaviors adapted from Nota's EngineRecording and EngineRecordingAudio.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod clock;
 mod commit;
 mod controller;
+mod expression;
 pub(crate) mod monitor;
 mod performance;
 pub(crate) mod retry;
@@ -13,6 +15,7 @@ pub(crate) mod session;
 use std::{collections::VecDeque, slice};
 
 use ndms_engine::{NodeId, SessionTransition};
+use ndms_midi::ExpressionDimension;
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
@@ -34,6 +37,7 @@ pub(crate) struct RecordingState {
     landed_slots: Vec<(i32, i32)>,
     landing_wait: Option<session::LandingWait>,
     pub(crate) monitor: monitor::Monitor,
+    pub(crate) applying_midi_preview: bool,
 }
 
 impl RecordingState {
@@ -65,7 +69,8 @@ struct LoopWindow {
 
 struct MidiLane {
     track: i32,
-    held: Vec<NotaRecordHeldNote>,
+    capturing: bool,
+    held: Vec<HeldNote>,
     notes: Vec<TimedNote>,
     controllers: Vec<controller::Captured>,
 }
@@ -76,20 +81,28 @@ struct Press {
     rolling_beat: Option<f64>,
 }
 
+struct HeldNote {
+    on: NotaRecordHeldNote,
+    expression: expression::Captured,
+}
+
 struct TimedNote {
     on: NotaRecordHeldNote,
     end: f64,
     pass: usize,
+    expression: expression::Recorded,
 }
 
 struct Take {
     start: f64,
+    audio_start: f64,
     return_to: f64,
     started_transport: bool,
     counted_in: bool,
     attempt: Option<retry::Attempt>,
     rate: u32,
     tempo: TempoMap,
+    session_clock: clock::RecordedClock,
     loop_window: Option<LoopWindow>,
     audio: Vec<AudioLane>,
     midi: Vec<MidiLane>,
@@ -111,7 +124,8 @@ impl Take {
     }
 
     fn preview_origin(&self) -> f64 {
-        self.loop_window.map_or(self.start, |window| window.beat)
+        self.loop_window
+            .map_or(self.audio_start, |window| window.beat)
     }
 
     fn preview_len(&self, lane: &AudioLane) -> usize {
@@ -180,15 +194,13 @@ const _: () = {
     }
 };
 
-fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
-    if !start.is_finite() || start < 0.0 {
-        return Err(NotaResult::InvalidArg);
-    }
-    let rate = engine.sample_rate();
-    let manifest = engine.document().manifest();
-    let tempo = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
-    let transport = &manifest["transport"];
-    let loop_window = if transport["loopOn"] == true {
+fn capture_window(
+    transport: &Value,
+    tempo: &TempoMap,
+    rate: u32,
+    start: f64,
+) -> Result<Option<LoopWindow>, NotaResult> {
+    Ok(if transport["loopOn"] == true {
         let begin = transport["loopStart"].as_f64().unwrap_or(0.0);
         let end = transport["loopEnd"].as_f64().unwrap_or(4.0);
         if end > begin && start < end {
@@ -210,14 +222,57 @@ fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
         }
     } else {
         None
+    })
+}
+
+// Drain before the seek so the first sample on the other side lands at its actual beat.
+pub(crate) fn seek_audio(engine: &mut Engine, beat: f64) -> Result<(), NotaResult> {
+    let Some(take) = engine
+        .recording
+        .take
+        .as_ref()
+        .filter(|t| t.slots.is_empty() && !t.audio.is_empty())
+    else {
+        return Ok(());
     };
+    let transport = &engine.document().manifest()["transport"];
+    let start = take.tempo.beat_at_seconds(engine.seconds_at_beat(beat));
+    let window = capture_window(transport, &take.tempo, take.rate, start)?;
+    if window.is_some() == take.loop_window.is_some() {
+        return Ok(());
+    }
+    drain_queued(engine)?;
+    let mut take = engine.recording.take.take().expect("queued take");
+    let placed = commit::place(engine, &take, false, None);
+    if placed.is_ok() {
+        for lane in &mut take.audio {
+            lane.captured.clear();
+        }
+        take.audio_start = start;
+        take.loop_window = window;
+        engine.recording.last_audio_start = beat;
+    }
+    engine.recording.take = Some(take);
+    placed
+}
+
+fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
+    if !start.is_finite() || start < 0.0 {
+        return Err(NotaResult::InvalidArg);
+    }
+    let rate = engine.sample_rate();
+    let manifest = engine.document().manifest();
+    let tempo = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
+    let loop_window = capture_window(&manifest["transport"], &tempo, rate, start)?;
     Ok(Take {
         start,
+        audio_start: start,
         return_to: start,
         started_transport: !engine.playing(),
         counted_in: false,
         attempt: None,
         rate,
+        session_clock: clock::RecordedClock::new(tempo.bpm_at(start)),
         tempo,
         loop_window,
         audio: Vec::new(),
@@ -271,6 +326,7 @@ fn select_lanes(
             } else {
                 take.midi.push(MidiLane {
                     track,
+                    capturing: true,
                     held: Vec::new(),
                     notes: Vec::new(),
                     controllers: Vec::new(),
@@ -385,6 +441,20 @@ fn start_take(engine: &mut Engine) -> Result<(), NotaResult> {
     Ok(())
 }
 
+pub(crate) fn finish_transport(engine: &mut Engine) -> Result<(), NotaResult> {
+    if engine
+        .recording
+        .take
+        .as_ref()
+        .is_some_and(|take| take.slots.is_empty())
+    {
+        stop_take(engine)?;
+    }
+    Ok(())
+}
+
+pub(crate) use clock::{observe_session_clock, wants_session_clock};
+
 fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
     if engine
         .recording
@@ -403,19 +473,21 @@ fn stop_take(engine: &mut Engine) -> Result<(), NotaResult> {
         return Err(error);
     }
     let end = crate::transport::record_position(engine);
+    let span_end = take.session_clock.position(end);
     crate::transport::cancel_count_in(engine);
     for midi in &mut take.midi {
-        for on in midi.held.drain(..) {
-            if on.source > 0 && end > on.start_beat {
+        for held in midi.held.drain(..) {
+            if held.on.source > 0 && end > held.on.start_beat {
                 midi.notes.push(TimedNote {
-                    on,
+                    on: held.on,
                     end,
                     pass: take.pass,
+                    expression: held.expression.finish(&mut engine.note_expressions),
                 });
             }
         }
     }
-    performance::close_all(&mut take.spans, end);
+    performance::close_all(&mut take.spans, span_end);
     let rollback = take.started_transport.then_some(take.return_to);
     if let Err(error) = engine.checkpoint_recording_commit(take.attempt.as_ref(), |engine| {
         commit::place(engine, &take, true, None)
@@ -607,6 +679,27 @@ pub(crate) fn disarm_track(engine: &mut Engine, track: i32) -> Result<(), NotaRe
     let Some(mut take) = engine.recording.take.take() else {
         return Ok(());
     };
+    if take.spans.iter().any(|span| span.wire.track_id == track)
+        && let Some(lane) = take.midi.iter_mut().find(|lane| lane.track == track)
+    {
+        let end = take
+            .session_clock
+            .position(crate::transport::record_position(engine));
+        lane.capturing = false;
+        for held in lane.held.drain(..) {
+            if end - held.on.start_beat >= 1.0 / 64.0 {
+                lane.notes.push(TimedNote {
+                    on: held.on,
+                    end,
+                    pass: take.pass,
+                    expression: held.expression.finish(&mut engine.note_expressions),
+                });
+            }
+        }
+        take.midi_dirty = true;
+        engine.recording.take = Some(take);
+        return Ok(());
+    }
     let midi = take.midi.iter().any(|lane| lane.track == track);
     let audio = take.audio.iter().any(|lane| lane.track == track);
     if midi || audio {
@@ -669,6 +762,22 @@ fn recording_source(engine: &Engine, from: i32, destination: i32, original: i32)
     }
 }
 
+fn recording_lanes(engine: &Engine, track: i32, source: i32) -> ([(usize, i32); MAX_LANES], usize) {
+    let mut routed = [(0, 0); MAX_LANES];
+    let mut count = 0;
+    if let Some(take) = &engine.recording.take {
+        for (index, lane) in take.midi.iter().enumerate() {
+            if lane.capturing
+                && let Some(source) = recording_source(engine, track, lane.track, source)
+            {
+                routed[count] = (index, source);
+                count += 1;
+            }
+        }
+    }
+    (routed, count)
+}
+
 fn seed_held_notes(engine: &Engine, take: &mut Take) {
     let now = crate::transport::record_position(engine);
     for lane in &mut take.midi {
@@ -676,10 +785,13 @@ fn seed_held_notes(engine: &Engine, take: &mut Take) {
             if let Some(source) =
                 recording_source(engine, press.track, lane.track, press.note.source)
             {
-                lane.held.push(NotaRecordHeldNote {
-                    source,
-                    start_beat: press.rolling_beat.unwrap_or(now).min(now),
-                    ..press.note
+                lane.held.push(HeldNote {
+                    on: NotaRecordHeldNote {
+                        source,
+                        start_beat: press.rolling_beat.unwrap_or(now).min(now),
+                        ..press.note
+                    },
+                    expression: Default::default(),
                 });
             }
         }
@@ -714,17 +826,7 @@ pub(crate) fn record_midi(
         });
     }
 
-    let Some(take) = &engine.recording.take else {
-        return;
-    };
-    let mut routed = [(0, 0); MAX_LANES];
-    let mut count = 0;
-    for (index, lane) in take.midi.iter().enumerate() {
-        if let Some(source) = recording_source(engine, track, lane.track, source) {
-            routed[count] = (index, source);
-            count += 1;
-        }
-    }
+    let (routed, count) = recording_lanes(engine, track, source);
     let Some(take) = &mut engine.recording.take else {
         return;
     };
@@ -743,11 +845,44 @@ pub(crate) fn record_midi(
                 ..note
             },
             down,
+            &mut engine.note_expressions,
         );
     }
 }
 
-fn record_midi_lane(take: &mut Take, index: usize, note: NotaRecordHeldNote, down: bool) {
+pub(crate) fn record_expression(
+    engine: &mut Engine,
+    track: i32,
+    source: i32,
+    pitch: u8,
+    dimension: ExpressionDimension,
+    value: f32,
+) -> Result<(), NotaResult> {
+    let beat = crate::transport::record_position(engine);
+    let (routed, count) = recording_lanes(engine, track, source);
+    let Some(take) = &mut engine.recording.take else {
+        return Ok(());
+    };
+    for &(index, source) in &routed[..count] {
+        if let Some(held) = take.midi[index]
+            .held
+            .iter_mut()
+            .find(|held| held.on.pitch == i32::from(pitch) && held.on.source == source)
+        {
+            let offset = (beat - held.on.start_beat).max(0.0) as f32;
+            held.expression.push(dimension, offset, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn record_midi_lane(
+    take: &mut Take,
+    index: usize,
+    note: NotaRecordHeldNote,
+    down: bool,
+    store: &mut Vec<Vec<crate::track_clip::NotaExprPoint>>,
+) {
     let beat = note.start_beat;
     let writing_note = down && note.velocity > 0.0;
     if writing_note
@@ -767,20 +902,24 @@ fn record_midi_lane(take: &mut Take, index: usize, note: NotaRecordHeldNote, dow
     if let Some(index) = lane
         .held
         .iter()
-        .position(|on| on.pitch == note.pitch && on.source == note.source)
+        .position(|held| held.on.pitch == note.pitch && held.on.source == note.source)
     {
-        let on = lane.held.remove(index);
-        if beat > on.start_beat && beat > 0.0 {
+        let held = lane.held.remove(index);
+        if beat > held.on.start_beat && beat > 0.0 {
             take.midi_dirty = true;
             lane.notes.push(TimedNote {
-                on,
+                on: held.on,
                 end: beat,
                 pass: take.pass,
+                expression: held.expression.finish(store),
             });
         }
     }
     if writing_note {
-        lane.held.push(note);
+        lane.held.push(HeldNote {
+            on: note,
+            expression: Default::default(),
+        });
     }
 }
 
@@ -818,16 +957,19 @@ pub(crate) fn advance_arrangement(
     for _ in 0..wraps {
         performance::rollover(&mut take.spans, window.beat, loop_end);
         for lane in &mut take.midi {
-            for note in &mut lane.held {
-                if loop_end - note.start_beat >= 1.0 / 64.0 {
+            for held in &mut lane.held {
+                let carry = held.expression.carry();
+                let expression = std::mem::replace(&mut held.expression, carry);
+                if loop_end - held.on.start_beat >= 1.0 / 64.0 {
                     take.midi_dirty = true;
                     lane.notes.push(TimedNote {
-                        on: *note,
+                        on: held.on,
                         end: loop_end,
                         pass: take.pass,
+                        expression: expression.finish(&mut engine.note_expressions),
                     });
                 }
-                note.start_beat = window.beat;
+                held.on.start_beat = window.beat;
             }
         }
         take.pass += 1;
@@ -888,10 +1030,19 @@ pub(crate) fn session_transition(engine: &mut Engine, event: &SessionTransition)
     let phase_and_gain = event
         .capture
         .map_or((0.0, 1.0), |capture| (capture.phase(), capture.gain()));
+    let session_beat = engine.cached_renderer().and_then(|renderer| {
+        renderer
+            .observed_session_clock(event.frame)
+            .map(|clock| clock.beat)
+            .or_else(|| (event.frame == renderer.position()).then(|| renderer.session_beat()))
+    });
     let Some(take) = &mut engine.recording.take else {
         return;
     };
-    let beat = take.tempo.frame_to_beat(event.frame, take.rate);
+    let beat = take.session_clock.transition_beat(
+        take.tempo.frame_to_beat(event.frame, take.rate),
+        session_beat,
+    );
     if event.started {
         add_span(
             take,
@@ -1350,7 +1501,7 @@ pub unsafe extern "C" fn nota_engine_session_pass_spans(
         let Some(take) = &engine.recording.take else {
             return 0;
         };
-        let now = engine.position();
+        let now = take.session_clock.position(engine.position());
         if !out.is_null() && out.is_aligned() {
             for (index, mut span) in take
                 .spans
@@ -1407,7 +1558,7 @@ pub unsafe extern "C" fn nota_engine_record_held_notes(
             for (index, mut note) in lane
                 .held
                 .iter()
-                .copied()
+                .map(|held| held.on)
                 .take(cap.max(0) as usize)
                 .enumerate()
             {

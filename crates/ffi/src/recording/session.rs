@@ -66,9 +66,12 @@ pub(crate) fn cancel_launch(engine: &mut Engine, track: i32, scene: i32) -> bool
 
 fn cancel_pending(engine: &mut Engine, slot: SlotTake) {
     if slot.midi
+        && !slot.cancelled
+        && !slot.awaiting_count_in
         && engine.frame() <= slot.start_frame
         && let Some(index) = engine.track_index(slot.track)
         && let Ok(renderer) = engine.session_renderer()
+        && renderer.pending_slot(index) == Some(slot.scene as usize)
     {
         renderer.cancel_slot(index);
     }
@@ -218,15 +221,19 @@ fn start_request(
             .filter_map(|press| {
                 let source =
                     super::recording_source(engine, press.track, track, press.note.source)?;
-                Some(super::NotaRecordHeldNote {
-                    source,
-                    start_beat: next.start_beat,
-                    ..press.note
+                Some(super::HeldNote {
+                    on: super::NotaRecordHeldNote {
+                        source,
+                        start_beat: next.start_beat,
+                        ..press.note
+                    },
+                    expression: Default::default(),
                 })
             })
             .collect();
         take.midi.push(MidiLane {
             track,
+            capturing: true,
             held,
             notes: Vec::new(),
             controllers: Vec::new(),
@@ -251,27 +258,34 @@ fn activate(
     let scene = next.scene;
     let arrangement = crate::session::playback::arrangement_active(engine);
     if next.midi {
-        if immediate {
-            engine
-                .session_renderer()?
-                .queue_slot_immediate(index, scene as usize)
-                .map_err(|_| NotaResult::InvalidArg)?;
-        } else if retry
+        if immediate
+            || retry
             || engine
                 .cached_renderer()
                 .and_then(|renderer| renderer.active_slot(index))
                 != Some(scene as usize)
         {
             let renderer = engine.session_renderer()?;
-            let frame = if retry {
+            let frame = if next.fresh {
+                renderer.queue_empty_recording(
+                    index,
+                    scene as usize,
+                    immediate,
+                    immediate || retry || arrangement,
+                )
+            } else if immediate {
+                renderer.queue_slot_immediate(index, scene as usize)
+            } else if retry {
                 renderer.queue_slot_relaunch(index, scene as usize)
             } else {
                 renderer.queue_slot_with_arrangement(index, scene as usize, arrangement)
             }
             .map_err(|_| NotaResult::InvalidArg)?;
-            next.start_frame = frame;
-            next.start_beat =
-                engine.beat_at_seconds(frame as f64 / f64::from(engine.sample_rate()));
+            if !immediate {
+                next.start_frame = frame;
+                next.start_beat =
+                    engine.beat_at_seconds(frame as f64 / f64::from(engine.sample_rate()));
+            }
         }
     } else if !engine.playing() {
         engine.session_renderer()?.return_to_arrangement();
@@ -678,7 +692,11 @@ fn land(engine: &mut Engine, take: &mut Take, slot: SlotTake) -> Result<bool, No
     let Some(midi) = take.midi.iter().find(|lane| lane.track == slot.track) else {
         return Ok(false);
     };
-    let notes = midi_notes(midi, slot, length, live_length);
+    let notes = midi_notes(midi, slot, length, live_length, |held, note| {
+        held.clone()
+            .finish(&mut engine.note_expressions)
+            .attach(note);
+    });
     if !slot.fresh && notes.is_empty() && midi.controllers.is_empty() {
         return Ok(false);
     }
@@ -737,25 +755,40 @@ pub(crate) fn live_notes(engine: &Engine, track: i32, scene: i32) -> Vec<Value> 
         .and_then(|slot| slot["lengthBeats"].as_f64())
         .or_else(|| provisional_length(engine, track, scene));
     length.map_or_else(Vec::new, |length| {
-        midi_notes(midi, slot, length, elapsed(engine, slot))
+        midi_notes(midi, slot, length, elapsed(engine, slot), |_, _| {})
     })
 }
 
-fn midi_notes(midi: &MidiLane, slot: SlotTake, length: f64, live_length: f64) -> Vec<Value> {
+fn midi_notes(
+    midi: &MidiLane,
+    slot: SlotTake,
+    length: f64,
+    live_length: f64,
+    mut attach_held: impl FnMut(&super::expression::Captured, &mut Value),
+) -> Vec<Value> {
     let last = slot.start_beat + live_length;
-    midi.notes
-        .iter()
-        .map(|note| (note.on, note.end))
-        .chain(midi.held.iter().map(|note| (*note, last)))
-        .filter_map(|(note, end)| {
+    let note_value =
+        |note: super::NotaRecordHeldNote, end: f64| {
             let start = (note.start_beat - slot.start_beat)
                 .max(0.0)
                 .rem_euclid(length);
             let duration = (end - note.start_beat).min(length - start);
             (duration > 0.0).then(|| json!({
-                "pitch": note.pitch, "start": start, "length": duration, "velocity": note.velocity
-            }))
+            "pitch": note.pitch, "start": start, "length": duration, "velocity": note.velocity
+        }))
+        };
+    midi.notes
+        .iter()
+        .filter_map(|note| {
+            let mut value = note_value(note.on, note.end)?;
+            note.expression.attach(&mut value);
+            Some(value)
         })
+        .chain(midi.held.iter().filter_map(|held| {
+            let mut value = note_value(held.on, last)?;
+            attach_held(&held.expression, &mut value);
+            Some(value)
+        }))
         .collect()
 }
 
@@ -845,6 +878,62 @@ mod tests {
         assert_eq!(clip["notes"], json!([]));
         engine.undo().unwrap();
         assert!(session::slot(&engine, track, 0).is_none());
+    }
+
+    #[test]
+    fn stopping_a_waiting_take_keeps_the_outgoing_slot_playing() {
+        let mut engine = Engine::new();
+        engine.set_mode(true, Some(48_000)).unwrap();
+        let track = instrument(&mut engine);
+        let index = engine.track_index(track).unwrap();
+        engine
+            .edit_manifest(|project| {
+                project["session"]["launchQuant"] = json!(1.0);
+                project["tracks"][index]["sessionSlots"] =
+                    json!([{"scene": 1, "lengthBeats": 4, "loop": true, "notes": []}]);
+                Ok(())
+            })
+            .unwrap();
+        engine.set_playing(true);
+        engine
+            .session_renderer()
+            .unwrap()
+            .queue_slot_immediate(index, 1)
+            .unwrap();
+        let mut block = [[0.0; 2]; 128];
+        engine.render_arrangement(&mut block, None).unwrap();
+        let mut render_through = |engine: &mut Engine, boundary| {
+            let blocks = (boundary - engine.frame()) / block.len() as u64 + 1;
+            for _ in 0..blocks {
+                engine.render_arrangement(&mut block, None).unwrap();
+            }
+            assert!(engine.frame() > boundary);
+        };
+        assert_eq!(
+            engine.cached_session_renderer().unwrap().active_slot(index),
+            Some(1)
+        );
+
+        assert!(start(&mut engine, track, 0).unwrap());
+        let boundary = slot_recording(&engine, track).unwrap().start_frame;
+        assert!(engine.frame() < boundary);
+        stop(&mut engine, None, true).unwrap();
+        render_through(&mut engine, boundary);
+        assert!(slot_recording(&engine, track).is_none());
+        assert!(session::slot(&engine, track, 0).is_none());
+        assert_eq!(
+            engine.cached_session_renderer().unwrap().active_slot(index),
+            Some(1)
+        );
+
+        assert!(start(&mut engine, track, 0).unwrap());
+        let boundary = slot_recording(&engine, track).unwrap().start_frame;
+        render_through(&mut engine, boundary);
+        assert_eq!(
+            engine.cached_session_renderer().unwrap().active_slot(index),
+            None
+        );
+        assert_eq!(playing_scene(&engine, track), Some(0));
     }
 
     #[test]

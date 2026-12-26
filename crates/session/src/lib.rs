@@ -9,6 +9,10 @@ mod device;
 mod edit;
 mod hosted;
 mod identity;
+mod midi_input;
+pub use midi_input::{MidiInputPort, MidiInputRouting};
+mod midi_output_role;
+pub use midi_output_role::MidiOutputRoleEdit;
 mod note_journal;
 mod prepared_sample;
 pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
@@ -42,7 +46,10 @@ pub use identity::{ClipId, DeviceId, NoteId, TrackId};
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
 pub use rack_transactions::{RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
-pub use session_scenes::{SessionScenePatch, SessionSlotPatch, SessionTimeSignature};
+pub use session_scenes::{
+    SessionLandingRule, SessionScenePatch, SessionSlotPatch, SessionTakeLength,
+    SessionTimeSignature,
+};
 pub use studio::{CvLinkIdentity, CvOwner};
 
 use std::collections::{HashMap, VecDeque};

@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // The normalized controller contract follows Nota ea4778c2.
 
-use ndms_engine::LiveMidiEvent;
+use std::collections::BTreeSet;
+
+use ndms_engine::{LiveMidiError, LiveMidiEvent};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
@@ -12,6 +14,9 @@ pub(crate) struct LiveMidi {
     audition: Option<i32>,
     held: [u64; 2],
     active_notes: std::collections::BTreeMap<(i32, u8, u8), u8>,
+    held_pedals: BTreeSet<(i32, u8)>,
+    disarmed: BTreeSet<i32>,
+    route_replays: std::collections::BTreeMap<i32, u64>,
     excluded_rack_replays:
         std::collections::BTreeMap<(i32, u8, u8), std::collections::BTreeSet<u64>>,
 }
@@ -21,8 +26,7 @@ impl LiveMidi {
         Self {
             audition: None,
             held: self.held,
-            active_notes: Default::default(),
-            excluded_rack_replays: Default::default(),
+            ..Self::default()
         }
     }
     pub(crate) fn has_active_notes(&self) -> bool {
@@ -38,13 +42,49 @@ impl LiveMidi {
         }
     }
 
+    pub(crate) fn mark_route_replay(&mut self, track: i32, instrument: u64) {
+        if self.active_notes.keys().any(|(id, _, _)| *id == track) {
+            self.route_replays.insert(track, instrument);
+        }
+    }
+
+    pub(crate) fn clear_route_replays(&mut self) {
+        self.route_replays.clear();
+    }
+
+    pub(crate) fn release_track(&mut self, track: i32) {
+        self.active_notes.retain(|(id, _, _), _| *id != track);
+        self.excluded_rack_replays
+            .retain(|(id, _, _), _| *id != track);
+        self.route_replays.remove(&track);
+    }
+
+    pub(crate) fn stop_playback_notes(&mut self) {
+        self.active_notes.clear();
+        self.held_pedals.clear();
+        self.disarmed.clear();
+        self.excluded_rack_replays.clear();
+        self.clear_route_replays();
+    }
+
     pub(crate) fn restore_notes(
         &self,
         engine: &Engine,
         renderer: &mut ndms_engine::Renderer,
         retained_tracks: &[usize],
+        route_only: bool,
     ) {
+        if route_only && self.route_replays.is_empty() {
+            return;
+        }
         for (&(id, channel, pitch), &velocity) in &self.active_notes {
+            if route_only
+                && !self.route_replays.get(&id).is_some_and(|identity| {
+                    engine.routing_identities.query(id, -1, -1, 0, -1) == Some(*identity)
+                })
+            {
+                continue;
+            }
             if let Some(track) = engine
                 .track_index(id)
                 .filter(|track| !retained_tracks.contains(track))
@@ -81,6 +121,84 @@ impl LiveMidi {
     }
 }
 
+pub(crate) fn disarmed(engine: &mut Engine, track: i32) -> Result<(), NotaResult> {
+    engine.live_midi.disarmed.insert(track);
+    if engine.runtime.has_output() {
+        flush_disarms(engine)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn flush_disarms(engine: &mut Engine) -> Result<(), NotaResult> {
+    while let Some(&track) = engine.live_midi.disarmed.first() {
+        if let Some(index) = engine.track_index(track)
+            && engine.track_info(index).is_some_and(|info| info.armed == 0)
+            && engine.live_midi.audition != Some(track)
+        {
+            let wire = |channel, kind| {
+                LiveMidiEvent::new(MidiEvent {
+                    frame_offset: 0,
+                    track: index,
+                    role: 0,
+                    channel,
+                    kind,
+                })
+            };
+            let pedals = engine
+                .live_midi
+                .held_pedals
+                .range((track, 0)..=(track, 127));
+            let notes = engine
+                .live_midi
+                .active_notes
+                .range((track, 0, 0)..=(track, 15, 127));
+            let release: Vec<_> = pedals
+                .map(|&(_, controller)| {
+                    wire(
+                        0,
+                        MidiEventKind::ControlChange {
+                            controller,
+                            value: 0,
+                        },
+                    )
+                })
+                .chain(notes.map(|(&(id, channel, pitch), _)| {
+                    wire(
+                        channel,
+                        MidiEventKind::NoteOff {
+                            note_id: live_note_id(id, pitch),
+                            pitch,
+                            velocity: 0,
+                        },
+                    )
+                }))
+                .collect();
+            if !release.is_empty() {
+                if let Some(result) = engine.runtime.route_live_midi(&release) {
+                    result?;
+                } else {
+                    match engine.session_renderer()?.queue_live_midi(&release) {
+                        Ok(()) | Err(LiveMidiError::Destination) => {}
+                        Err(LiveMidiError::Full) => break,
+                    }
+                }
+                engine
+                    .live_midi
+                    .active_notes
+                    .retain(|&(id, _, _), _| id != track);
+                engine.live_midi.held_pedals.retain(|&(id, _)| id != track);
+                engine
+                    .live_midi
+                    .excluded_rack_replays
+                    .retain(|&(id, _, _), _| id != track);
+                engine.live_midi.route_replays.remove(&track);
+            }
+        }
+        engine.live_midi.disarmed.remove(&track);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Target {
     Broadcast,
@@ -115,6 +233,7 @@ fn submit(
     event: Event,
     channel: u8,
 ) -> Result<(), NotaResult> {
+    flush_disarms(engine)?;
     let mut events = Vec::new();
     let mut selected = Vec::new();
     for index in 0..engine.track_count() as usize {
@@ -195,7 +314,32 @@ fn submit(
         engine.route_live_midi(&events)?;
         if let Event::Control(kind) | Event::AddressedControl(kind) = event {
             for &id in &selected {
+                if let (
+                    Target::Broadcast,
+                    MidiEventKind::ControlChange {
+                        controller: controller @ (64 | 66 | 67),
+                        value,
+                    },
+                ) = (target, kind)
+                {
+                    let pedal = (id, controller);
+                    if value >= 64 {
+                        engine.live_midi.held_pedals.insert(pedal);
+                    } else {
+                        engine.live_midi.held_pedals.remove(&pedal);
+                    }
+                }
                 crate::recording::record_control(engine, id, channel, kind)?;
+            }
+        }
+        if let Event::Expression {
+            pitch,
+            dimension,
+            value,
+        } = event
+        {
+            for &id in &selected {
+                crate::recording::record_expression(engine, id, -1, pitch, dimension, value)?;
             }
         }
     }
@@ -508,4 +652,39 @@ pub unsafe extern "C" fn nota_engine_live_held_notes(
         }
         written
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        nota_engine_create, nota_engine_destroy, track_clip::nota_track_set_armed,
+        track_instrument::nota_engine_add_instrument_track,
+    };
+
+    #[test]
+    fn disarm_releases_the_pedal_on_that_track_only() {
+        let engine = nota_engine_create();
+        let left = nota_engine_add_instrument_track(engine);
+        let right = nota_engine_add_instrument_track(engine);
+        assert_eq!(nota_track_set_armed(engine, left, 1), NotaResult::Ok);
+        assert_eq!(nota_track_set_armed(engine, right, 1), NotaResult::Ok);
+        let render = || {
+            access(engine, (), (), |engine| {
+                engine
+                    .render(&mut [[0.0; 2]; 128], None, Some(48_000))
+                    .unwrap();
+            })
+        };
+        assert_eq!(nota_engine_controller(engine, 64, 1.0), NotaResult::Ok);
+        render();
+        assert_eq!(nota_track_delivered_controller(engine, left, 64), 1.0);
+        assert_eq!(nota_track_delivered_controller(engine, right, 64), 1.0);
+
+        assert_eq!(nota_track_set_armed(engine, left, 0), NotaResult::Ok);
+        render();
+        assert_eq!(nota_track_delivered_controller(engine, left, 64), 0.0);
+        assert_eq!(nota_track_delivered_controller(engine, right, 64), 1.0);
+        nota_engine_destroy(engine);
+    }
 }

@@ -12,7 +12,7 @@ pub(crate) mod tempo;
 mod tempo_selftest;
 
 pub(crate) use click::{
-    Runtime, cancel_count_in, count_in_frames, record_position, render, start_count_in,
+    Runtime, cancel_count_in, count_in_frames, publish, record_position, render, start_count_in,
 };
 pub(crate) use clock::ClockPosition;
 pub(crate) use presentation::hide_snapshot;

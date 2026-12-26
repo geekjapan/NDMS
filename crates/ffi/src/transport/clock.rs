@@ -29,8 +29,12 @@ impl ClockPosition {
         self.frame
     }
 
+    pub(crate) fn samples(&self) -> f64 {
+        self.frame as f64 + self.fraction
+    }
+
     pub(crate) fn beat(&self, tempo: &TempoMap, rate: u32) -> f64 {
-        tempo.beat_at_seconds((self.frame as f64 + self.fraction) / f64::from(rate))
+        tempo.beat_at_seconds(self.samples() / f64::from(rate))
     }
 
     // The renderer advances on integer sample indexes, but the musical playhead keeps the
@@ -53,6 +57,39 @@ mod tests {
     };
     use super::*;
     use crate::state::Engine;
+
+    #[test]
+    fn first_render_keeps_a_pending_seek_after_a_tempo_edit() {
+        for rate in [44_100, 48_000] {
+            let mut engine = Engine::new();
+            let seek = 2.125;
+            engine.seek(seek).unwrap();
+            engine.set_bpm(150.0).unwrap();
+            engine.set_playing(true);
+            let mut block = [[0.0; 2]; 192];
+            let (start, _) = engine.render(&mut block, None, Some(rate)).unwrap();
+            assert!((start - seek).abs() < 1e-9);
+            engine.stop_transport();
+            engine.render(&mut block, None, None).unwrap();
+            assert!((engine.position() - seek).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn settled_seek_and_stop_anchor_stay_at_their_samples_across_a_rate_change() {
+        let mut engine = Engine::new();
+        engine.set_bpm(120.).unwrap();
+        engine.seek(2.125).unwrap();
+        engine.set_playing(true);
+        let mut block = [[0.; 2]; 256];
+        engine.render(&mut block, None, Some(48_000)).unwrap();
+        assert_eq!(engine.frame(), 51_000 + 256);
+        engine.render(&mut block, None, Some(96_000)).unwrap();
+        assert_eq!(engine.frame(), 51_000 + 512);
+        engine.stop_transport();
+        engine.render(&mut block, None, None).unwrap();
+        assert_eq!(engine.position(), 1.0625);
+    }
 
     #[test]
     fn stop_rewinds_on_render_and_preserves_fractional_seek_across_rates() {

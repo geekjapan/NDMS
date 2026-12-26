@@ -194,6 +194,7 @@ pub struct Renderer {
     sample_rate: u32,
     position: u64,
     preview_frame: Option<u64>,
+    bypass_fade_track: Option<usize>,
     duration: u64,
     tracks: Vec<TrackSource>,
     hybrid: Option<parallel::HybridLease>,
@@ -627,8 +628,16 @@ impl Renderer {
     ) {
         if !preview {
             self.preview_frame = None;
+            self.mixer.hold_automation_at(None);
         }
         self.custom_fault = false;
+        self.effects.set_preview(preview);
+        if !output.is_empty()
+            && let Some(track) = self.bypass_fade_track.take()
+            && let TrackSource::Instrument(source) = &mut self.tracks[track]
+        {
+            source.begin_bypass_fade(output.len());
+        }
         if let Some(activity) = &mut self.routing_activity {
             activity.begin(output.len(), self.sample_rate);
         }
@@ -694,33 +703,7 @@ impl Renderer {
                 && self.loop_armed
                 && self.position == window.end
             {
-                let start = window.start;
-                if self
-                    .midi
-                    .as_mut()
-                    .is_some_and(|midi| midi.retain_midi_on_wrap(start))
-                {
-                    let jump = self.tempo.frame_to_beat(start, self.sample_rate)
-                        - self.tempo.frame_to_beat(self.position, self.sample_rate);
-                    for track in &mut self.tracks {
-                        if let TrackSource::Instrument(source) = track {
-                            source.chain.time_jump(jump);
-                            source.instrument.midi_time_jump(jump);
-                        }
-                    }
-                } else {
-                    self.reset_instrument_sources();
-                    if let Some(midi) = &mut self.midi {
-                        midi.wrap_arrangement(start, self.position);
-                    }
-                }
-                if let Some(modulation) = &mut self.modulation {
-                    modulation.chase();
-                }
-                if let Some(metronome) = &mut self.metronome {
-                    metronome.reset_pulse(self.tempo.frame_to_beat(start, self.sample_rate), None);
-                }
-                self.position = start;
+                self.wrap_to_loop_start();
             }
             cursor = end;
         }
@@ -736,6 +719,41 @@ impl Renderer {
         if let Some(stereo) = &self.stereo {
             stereo.observe_internal_master(output, self.sample_rate);
         }
+    }
+
+    /// Complete a loop seam without releasing live-held notes or effect tails.
+    pub fn wrap_to_loop_start(&mut self) {
+        let Some(window) = &self.loop_window else {
+            return;
+        };
+        self.loop_armed = true;
+        let start = window.start;
+        if self
+            .midi
+            .as_mut()
+            .is_some_and(|midi| midi.wrap_session(start) || midi.retain_midi_on_wrap(start))
+        {
+            let jump = self.tempo.frame_to_beat(start, self.sample_rate)
+                - self.tempo.frame_to_beat(self.position, self.sample_rate);
+            for track in &mut self.tracks {
+                if let TrackSource::Instrument(source) = track {
+                    source.chain.time_jump(jump);
+                    source.instrument.midi_time_jump(jump);
+                }
+            }
+        } else {
+            self.reset_instrument_sources();
+            if let Some(midi) = &mut self.midi {
+                midi.wrap_arrangement(start, self.position);
+            }
+        }
+        if let Some(modulation) = &mut self.modulation {
+            modulation.chase();
+        }
+        if let Some(metronome) = &mut self.metronome {
+            metronome.reset_pulse(self.tempo.frame_to_beat(start, self.sample_rate), None);
+        }
+        self.position = start;
     }
 
     fn render_span(
@@ -823,6 +841,7 @@ impl Renderer {
                                 if let Some(midi) = midi.as_mut() {
                                     midi_effects::update_cc(&midi_cc[index], instrument, true);
                                     let can_read_hybrid = hybrid.is_some()
+                                        && !instrument.bypassed
                                         && !preview
                                         && !midi.uses_player()
                                         && !midi.live.has_engaged_input();
@@ -1115,19 +1134,38 @@ impl Renderer {
     }
 
     pub fn seek_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner(frame, false, emit);
+        self.seek_inner(frame, false, false, emit);
     }
 
     pub fn seek_while_playing(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner(frame, true, emit);
+        self.seek_inner(frame, true, false, emit);
     }
 
-    fn seek_inner(&mut self, frame: u64, rolling: bool, emit: impl FnMut(SessionTransition)) {
+    /// Rewind the transport and release instruments while leaving audio inserts ringing.
+    pub fn stop_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
+        let tail_frame = self.preview_frame.unwrap_or(self.position);
+        self.seek_inner(frame, false, true, emit);
+        self.preview_frame = Some(tail_frame);
+    }
+
+    fn seek_inner(
+        &mut self,
+        frame: u64,
+        rolling: bool,
+        keep_effects: bool,
+        emit: impl FnMut(SessionTransition),
+    ) {
         if let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
         self.mixer.reset();
-        self.effects.reset();
+        self.bypass_fade_track = None;
+        if keep_effects {
+            self.effects.midi_keys.reset();
+        } else {
+            self.preview_frame = None;
+            self.effects.reset();
+        }
         for track in &mut self.tracks {
             if let TrackSource::Instrument(source) = track {
                 if rolling {
@@ -1213,6 +1251,28 @@ impl Renderer {
             NodeId::Master => 0,
         };
         Some(source.saturating_add(self.effects.strip_latency(node)))
+    }
+
+    /// Transfer audio state across a clip edit or a change to the instrument switch.
+    /// Call only when the track layout and insert settings are unchanged.
+    pub fn continue_sound_from(&mut self, previous: &mut Self, bypassed_track: Option<usize>) {
+        if self.sample_rate != previous.sample_rate || self.position != previous.position {
+            return;
+        }
+        self.effects.continue_unchanged(&mut previous.effects);
+        self.continue_live_preview(previous);
+        if let Some(track) = bypassed_track
+            && let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) =
+                (self.tracks.get_mut(track), previous.tracks.get_mut(track))
+        {
+            if let Some(midi) = &mut self.midi {
+                midi.live.discard_track_input(track);
+            }
+            if next.bypassed && !old.bypassed {
+                next.fade_from(old);
+                self.bypass_fade_track = Some(track);
+            }
+        }
     }
 
     /// Continue native processors through a sample-aligned offline graph edit.

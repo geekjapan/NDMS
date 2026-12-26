@@ -478,7 +478,7 @@ impl Clip {
                         end: off,
                         chase: chased,
                     };
-                    curve.emit(points, false, true, |value| {
+                    curve.emit_expression(points, |value| {
                         dest.event(
                             note.channel,
                             MidiEventKind::Expression {
@@ -535,6 +535,46 @@ struct CurveWindow<'a, 'window, 'events> {
 }
 
 impl CurveWindow<'_, '_, '_> {
+    fn emit_expression(
+        &mut self,
+        points: &[Point],
+        event: impl Fn(f32) -> MidiEvent,
+    ) -> Result<(), MidiError> {
+        const STEP: u64 = 64;
+        let start = self.start.max(self.sink.window.start);
+        let end = self.end.min(self.sink.window.end);
+        if start >= end {
+            return Ok(());
+        }
+        let sample = |frame| {
+            let beat = self
+                .clock
+                .beat(frame as f64 - self.clock.sample_offset(self.shift));
+            event(value_at(points, beat - self.origin, false))
+        };
+        let entry = start == self.start || self.chase;
+        if entry {
+            self.sink.put(start, sample(start))?;
+        }
+        if points.len() > 1 {
+            // Sample the curve on the render grid so its authored point density does not affect playback.
+            let first = self.clock.frame(self.origin + points[0].beat, self.shift);
+            let last = self
+                .clock
+                .frame(self.origin + points[points.len() - 1].beat, self.shift);
+            let first_sample = start.max(first.saturating_sub(STEP));
+            let end = end.min(last.saturating_add(STEP + 1));
+            for frame in
+                (first_sample.div_ceil(STEP).saturating_mul(STEP)..end).step_by(STEP as usize)
+            {
+                if !entry || frame != start {
+                    self.sink.put(frame, sample(frame))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn emit(
         &mut self,
         points: &[Point],

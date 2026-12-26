@@ -163,7 +163,7 @@ pub(super) fn place(
             });
         } else {
             let len = lane.captured.len();
-            let seconds = take.tempo.seconds_at(take.start);
+            let seconds = take.tempo.seconds_at(take.audio_start);
             let start = engine.beat_at_seconds(seconds);
             carves.push(make_carve(
                 engine,
@@ -209,7 +209,10 @@ pub(super) fn place(
     } else {
         Vec::new()
     };
-    if files.is_empty() && midi_targets.is_empty() && spans.is_empty() {
+    let tempo = include_events
+        .then(|| take.session_clock.points(engine))
+        .flatten();
+    if files.is_empty() && midi_targets.is_empty() && spans.is_empty() && tempo.is_none() {
         return Ok(());
     }
 
@@ -276,6 +279,14 @@ pub(super) fn place(
         }
         for (&(index, key), clips) in &timeline_edits {
             manifest["tracks"][index][key] = Value::Array(clips.clone());
+        }
+        if let Some(points) = &tempo {
+            let lanes = array(&mut manifest["master"]["automation"])?;
+            if let Some(lane) = lanes.iter_mut().find(|lane| lane["target"] == 6) {
+                lane["points"] = json!(points);
+            } else {
+                lanes.push(json!({"target":6,"deviceIndex":-1,"paramIndex":-1,"points":points}));
+            }
         }
         Ok(())
     };
@@ -359,10 +370,10 @@ fn place_midi_lane(
     let notes = array(&mut clip["notes"])?;
     for note in &lane.notes {
         if note.end > note.on.start_beat {
-            notes.push(
-                json!({"pitch":note.on.pitch,"start":note.on.start_beat-begin,
-                "length":note.end-note.on.start_beat,"velocity":note.on.velocity}),
-            );
+            let mut value = json!({"pitch":note.on.pitch,"start":note.on.start_beat-begin,
+                "length":note.end-note.on.start_beat,"velocity":note.on.velocity});
+            note.expression.attach(&mut value);
+            notes.push(value);
         }
     }
     super::controller::fold(
@@ -417,7 +428,7 @@ pub(super) fn unpublish_midi(engine: &mut Engine, take: &mut Take) -> Result<(),
         .iter()
         .filter_map(|published| Some((engine.track_index(published.track)?, published)))
         .collect::<Vec<_>>();
-    engine.edit_live_manifest(|manifest| {
+    engine.edit_recording_midi_preview(|manifest| {
         for (index, published) in present {
             remove_preview(manifest, index, published)?;
         }
@@ -443,7 +454,7 @@ pub(super) fn publish_midi(engine: &mut Engine, take: &mut Take) -> Result<(), N
         .filter_map(|lane| Some((engine.track_index(lane.track)?, lane)))
         .collect::<Vec<_>>();
     let stop_beat = crate::transport::record_position(engine);
-    let previews = engine.edit_live_manifest(|manifest| {
+    let previews = engine.edit_recording_midi_preview(|manifest| {
         for (index, published) in present {
             remove_preview(manifest, index, published)?;
         }
@@ -581,7 +592,7 @@ fn place_span(
         .as_f64()
         .filter(|len| *len > 0.0)
         .ok_or(NotaResult::InvalidArg)?;
-    let loops = slot["loop"].as_bool().unwrap_or(false);
+    let loops = slot["loop"].as_bool().unwrap_or(true);
     let start = span.wire.start_beat;
     let end = span.wire.end_beat;
     if slot["audio"].is_object() {
@@ -601,10 +612,12 @@ fn place_span(
             notes.extend(lane.notes.iter().filter_map(|note| {
                 let on = note.on.start_beat;
                 ((start..end).contains(&on) && note.end > on).then(|| {
-                    json!({
+                    let mut value = json!({
                         "pitch":note.on.pitch,"start":on-start,
                         "length":note.end.min(end)-on,"velocity":note.on.velocity
-                    })
+                    });
+                    note.expression.attach(&mut value);
+                    value
                 })
             }));
             notes.sort_by(|a, b| number(a, "start", 0.0).total_cmp(&number(b, "start", 0.0)));

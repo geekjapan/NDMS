@@ -44,6 +44,13 @@ pub enum SessionTakeMaterial<'a> {
 }
 
 impl SessionTakePlan {
+    pub fn first_armed_empty_track(session: &ProjectSession, scene: usize) -> Option<TrackId> {
+        let tracks = session.document().manifest()["tracks"].as_array()?;
+        (0..tracks.len())
+            .filter_map(|index| session.track_id(index))
+            .find(|track| empty_armed_slot(session, *track, scene).is_ok())
+    }
+
     pub fn new(
         session: &ProjectSession,
         track: TrackId,

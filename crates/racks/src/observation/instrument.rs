@@ -6,8 +6,8 @@ use std::sync::atomic::{
     fence,
 };
 
-use ndms_effects::ActionSender;
-use ndms_instruments::{GRAIN_SCOPE_VALUES, Instrument, MosaicReadback};
+use ndms_effects::{ActionSender, DeviceTelemetryPolicy};
+use ndms_instruments::{GRAIN_SCOPE_VALUES, Instrument, InstrumentScope, MosaicReadback};
 
 const MIDI_PITCHES: usize = 128;
 
@@ -18,6 +18,7 @@ pub(super) struct VoiceReadback {
     count: AtomicU8,
     sampler_position: AtomicU32,
     grain: Option<GrainScope>,
+    synth_scope: Option<InstrumentScope>,
     mosaic: Option<MosaicReadback>,
     actions: Option<ActionSender>,
 }
@@ -27,8 +28,12 @@ impl VoiceReadback {
         let actions = instrument
             .as_deref_mut()
             .and_then(Instrument::enable_actions);
+        let synth_scope = instrument
+            .as_deref_mut()
+            .and_then(Instrument::observe_synth_scope);
         let instrument = instrument.as_deref();
         Self {
+            synth_scope,
             active: AtomicI32::new(
                 instrument
                     .and_then(Instrument::active_voices)
@@ -63,7 +68,17 @@ impl VoiceReadback {
     }
 
     pub(super) fn scope(&self, output: &mut [f32]) -> usize {
-        self.grain.as_ref().map_or(0, |grain| grain.read(output))
+        if let Some(scope) = &self.synth_scope {
+            scope.read(output)
+        } else {
+            self.grain.as_ref().map_or(0, |grain| grain.read(output))
+        }
+    }
+
+    pub(super) fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
+        if let Some(scope) = &self.synth_scope {
+            scope.bind_device_telemetry(policy);
+        }
     }
 
     pub(super) fn held_notes(&self, output: &mut [u8]) -> usize {

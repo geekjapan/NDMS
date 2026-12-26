@@ -221,3 +221,44 @@ fn a_borrowed_grid_tracks_the_fast_journal_without_rewriting_raw_provenance() {
     assert_eq!(raw_notes(session.document()), raw_notes(&changed));
     assert!(!session.is_dirty());
 }
+
+#[test]
+fn compact_and_extended_rows_keep_exact_fields_through_the_note_journal() {
+    let compact = json!({"pitch": 60, "length": 0.5});
+    let mut extended = json!({"pitch": 62, "length": 0.25});
+    extended["start"] = serde_json::from_str("0.2500").unwrap();
+    for index in 0..12 {
+        extended[format!("legacy{index}")] = json!(index);
+    }
+    let (base, mut session, clip) = fixture(json!([compact, extended]));
+    let initial = raw_notes(&base).clone();
+    drop(base);
+    let commands = [0, 1].map(|index| Command::MoveNote {
+        note: session.note_id(clip, index).unwrap(),
+        start: (index + 1) as f64,
+    });
+
+    session.apply(session.stamp(), &commands).unwrap();
+    let mut moved = initial.clone();
+    moved[0]["start"] = json!(1.);
+    moved[1]["start"] = json!(2.);
+    assert_eq!(raw_notes(session.document()), &moved);
+    let geometry = session.document().arrangement_midi_notes(0, 0).unwrap();
+    assert_eq!(
+        (geometry[0].start, geometry[0].length),
+        (Some(1.), Some(0.5))
+    );
+    assert_eq!(
+        (geometry[1].start, geometry[1].length),
+        (Some(2.), Some(0.25))
+    );
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(raw_notes(session.document()), &initial);
+    assert_eq!(
+        session.document().arrangement_midi_notes(0, 0).unwrap()[0].start,
+        Some(0.)
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(raw_notes(session.document()), &moved);
+}

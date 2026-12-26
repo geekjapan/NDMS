@@ -168,7 +168,8 @@ impl Desktop {
         journal: &std::path::Path,
     ) {
         if active.cancelled {
-            self.recording.message = Some("Session recording canceled before its boundary.".into());
+            self.recording.message =
+                Some("Session recording canceled. Its recovery journal was retained.".into());
             return;
         }
         let recording = match finished.recording {

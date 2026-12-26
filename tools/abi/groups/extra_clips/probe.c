@@ -163,13 +163,24 @@ static void editing(const char *file, const char *level) {
     track = nota_engine_add_empty_instrument_track(e);
     assert(track >= 0 && nota_track_add_midi_clip(e, track, 0, 2) == 0);
     NotaNoteData note = {.pitch = 60, .velocity = 0.5f, .start_beat = 0.5, .length_beats = 0.25};
-    assert(nota_clip_set_notes(e, track, 0, &note, 1) == NOTA_OK);
+    NotaExprPoint curve[] = {{0, .125f, .75f}, {9, 1.f, 1234.f}};
+    note.expr_id = nota_note_expr_create(e, curve, 2);
+    assert(note.expr_id > 0);
+    NotaNoteData pair[] = {note, note};
+    pair[1].pitch = 62;
+    assert(nota_clip_set_notes(e, track, 0, pair, 2) == NOTA_OK);
     result = nota_clip_stretch_midi(e, track, 0, 1, 4);
-    NotaNoteData shifted = {0};
-    int count = nota_clip_get_notes(e, track, 0, &shifted, 1);
-    CHECK(nota_clip_stretch_midi, result == NOTA_OK && clip_is(e, track, 0, 1, 4) && count == 1 &&
-        near(shifted.start_beat, 1) && near(shifted.length_beats, 0.5) &&
+    NotaNoteData shifted[2] = {0};
+    int count = nota_clip_get_notes(e, track, 0, shifted, 2);
+    CHECK(nota_clip_stretch_midi, result == NOTA_OK && clip_is(e, track, 0, 1, 4) && count == 2 &&
+        near(shifted[0].start_beat, 1) && near(shifted[0].length_beats, 0.5) &&
+        shifted[0].expr_id != note.expr_id && shifted[0].expr_id == shifted[1].expr_id &&
+        nota_note_expr_points(e, shifted[0].expr_id, curve, 2) == 2 &&
+        near(curve[0].beat, .25) && near(curve[1].beat, 1.0) && near(curve[1].value, 1234) &&
+        nota_note_expr_points(e, note.expr_id, curve, 2) == 2 && near(curve[0].beat, .125) &&
         nota_clip_stretch_midi(e, track, -1, 0, 1) == NOTA_ERR_INVALID_ARG);
+    assert(nota_engine_undo(e) == NOTA_OK && nota_clip_get_notes(e, track, 0, shifted, 2) == 2);
+    assert(shifted[0].expr_id == note.expr_id && shifted[1].expr_id == note.expr_id);
 
     track = nota_engine_add_empty_instrument_track(e);
     assert(track >= 0 && nota_track_add_midi_clip(e, track, 0, 4) == 0);

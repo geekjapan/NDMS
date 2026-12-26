@@ -3,8 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ndms_project::{NoteStartValue, NoteStarts, ProjectDocument};
-use serde_json::Value;
+use ndms_project::{MidiNoteGeometry, NoteStartValue, NoteStarts, ProjectDocument};
 
 use crate::edit::{source_id, validate_span};
 use crate::identity::{ClipPosition, Identities, items};
@@ -157,7 +156,8 @@ pub(crate) fn plan(
     let notes = items(&clip["notes"]);
     let geometry = document.cached_arrangement_midi_notes(track, clip_index);
     let ids = &ids.clip(position).notes;
-    let mut changes = Vec::with_capacity(commands.len());
+    let mut values = Vec::with_capacity(commands.len());
+    let mut unchanged = Vec::new();
     let mut ascending = true;
     let mut previous = index;
     for (step, command) in commands.iter().enumerate() {
@@ -181,32 +181,36 @@ pub(crate) fn plan(
             let row = geometry.get(index)?;
             (row.start, row.length?)
         } else {
-            let note = notes.get(index)?.as_object()?;
-            (
-                note.get("start").map_or(Some(0.), Value::as_f64),
-                note.get("length")?.as_f64()?,
-            )
+            let note = notes.get(index)?;
+            if !note.is_object() {
+                return None;
+            }
+            let (start, length) = MidiNoteGeometry::start_and_length(note);
+            (start, length?)
         };
         if validate_span(*start, length).is_err() {
             return None;
         }
-        let next = if before == Some(*start) {
-            None
+        if before == Some(*start) {
+            unchanged.push(index);
         } else {
-            Some(*start)
-        };
-        changes.push((index, next));
+            values.push((index, *start));
+        }
     }
     if !ascending {
-        changes.sort_unstable_by_key(|(index, _)| *index);
-        if changes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        values.sort_unstable_by_key(|(index, _)| *index);
+        unchanged.sort_unstable();
+        if values.windows(2).any(|pair| pair[0].0 == pair[1].0)
+            || unchanged.windows(2).any(|pair| pair[0] == pair[1])
+            || unchanged.iter().any(|index| {
+                values
+                    .binary_search_by_key(index, |(index, _)| *index)
+                    .is_ok()
+            })
+        {
             return None;
         }
     }
-    let values = changes
-        .into_iter()
-        .filter_map(|(index, value)| value.map(|value| (index, value)))
-        .collect();
     Some(PlannedStarts {
         track,
         clip: clip_index,

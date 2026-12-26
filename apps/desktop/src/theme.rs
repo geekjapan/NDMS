@@ -5,6 +5,9 @@ use eframe::egui::{
     RichText, Stroke, TextStyle, Vec2, Visuals,
 };
 
+mod preview;
+pub(crate) use preview::{SkinPreview, templates};
+
 pub const BASE: Color32 = Color32::from_rgb(20, 22, 25);
 pub const CANVAS: Color32 = Color32::from_rgb(24, 26, 29);
 pub const WELL: Color32 = Color32::from_rgb(17, 19, 22);
@@ -52,19 +55,23 @@ pub fn numeric(size: f32) -> FontId {
 }
 
 pub fn strong(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text).font(display(size)).color(INK)
+    RichText::new(text)
+        .font(display(size))
+        .color(preview::color(INK))
 }
 
 pub fn secondary(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(12.0).color(MUTED)
+    RichText::new(text).size(12.0).color(preview::color(MUTED))
 }
 
 pub fn digits(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text).font(numeric(size)).color(INK)
+    RichText::new(text)
+        .font(numeric(size))
+        .color(preview::color(INK))
 }
 
 pub fn track_color(index: usize) -> Color32 {
-    TRACKS[index % TRACKS.len()]
+    preview::color(TRACKS[index % TRACKS.len()])
 }
 
 pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
@@ -78,7 +85,7 @@ pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
 
 pub fn panel(fill: Color32, horizontal: i8, vertical: i8) -> Frame {
     Frame::new()
-        .fill(fill)
+        .fill(preview::color(fill))
         .inner_margin(Margin::symmetric(horizontal, vertical))
 }
 
@@ -88,7 +95,7 @@ pub fn quiet_button(label: impl Into<String>) -> Button<'static> {
 
 pub fn primary_button(label: impl Into<String>) -> Button<'static> {
     Button::new(strong(label, 13.0).color(Color32::from_rgb(34, 24, 16)))
-        .fill(AMBER)
+        .fill(preview::color(AMBER))
         .stroke(Stroke::NONE)
         .min_size(Vec2::new(0.0, 30.0))
 }

@@ -6,7 +6,8 @@ mod versions;
 
 pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
 pub use versions::{
-    HistoryIndex, Version, checkout_version, commit_version, read_history, save_version,
+    HistoryIndex, Version, VersionAnnotation, annotate_version, checkout_version, commit_version,
+    read_history, save_version,
 };
 
 use std::io;
@@ -36,6 +37,8 @@ pub enum HistoryError {
     Busy(PathBuf),
     #[error("history changed while the operation was preparing: {0}")]
     Changed(PathBuf),
+    #[error("version annotation is unsupported on this platform: {0}")]
+    UnsupportedAnnotation(PathBuf),
     #[error("invalid recovery state: {0}")]
     InvalidRecovery(String),
     #[error(transparent)]

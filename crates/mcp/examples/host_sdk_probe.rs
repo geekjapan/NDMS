@@ -11,10 +11,11 @@ use std::time::Duration;
 use ndms_engine::Renderer;
 use ndms_export::{ExportOptions, export_mix, export_stems};
 use ndms_mcp::{
-    ApprovedSample, ApprovedSampleCatalog, DownloadCatalog, DownloadEntry, DownloadSource,
-    ExportDepth, ExportFormat, ExportKind, ExportRequest, HostAction, HostOutcome,
-    HostRequestError, McpServer, SessionAction, SessionActionKind, SessionRuntimeView,
-    SessionSlotState, SessionSlotView, TransportView,
+    AppearanceLook, AppearanceView, ApprovedSample, ApprovedSampleCatalog, DownloadCatalog,
+    DownloadEntry, DownloadSource, ExportDepth, ExportFormat, ExportKind, ExportRequest,
+    HostAction, HostOutcome, HostRequestError, McpServer, SessionAction, SessionActionKind,
+    SessionRuntimeView, SessionSlotState, SessionSlotView, ThemeAction, ThemeReceipt,
+    TransportView,
 };
 use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
@@ -23,6 +24,9 @@ use ndms_transport::TempoMap;
 use serde_json::json;
 
 const RATE: u32 = 48_000;
+
+#[path = "support/theme.rs"]
+mod theme;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let document = ProjectDocument::new().with_manifest(json!({
@@ -100,6 +104,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false,
     )?));
     server.set_download_requests_enabled(true);
+    let mut preview = None;
+    let mut look = AppearanceLook::New;
+    server.set_appearance_view(Some(AppearanceView {
+        stored: look,
+        worn: look,
+    }));
+    server.set_appearance_requests_enabled(true);
+    server.set_theme_templates(Some(theme::templates()), None);
+    server.set_theme_save_enabled(true);
     let output = tempfile::tempdir()?;
     let mut block = [[0.0; 2]; 128];
 
@@ -155,12 +168,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return;
                 }
+                if matches!(request.action(), HostAction::Appearance(_)) {
+                    let _ = request.commit_appearance(session.stamp(), |requested| {
+                        look = requested;
+                        preview = None;
+                        Ok(AppearanceView {
+                            stored: look,
+                            worn: look,
+                        })
+                    });
+                    return;
+                }
+                if matches!(request.action(), HostAction::Theme(_)) {
+                    let _ = request.commit_theme(session.stamp(), |action| {
+                        let mut saved = false;
+                        match action {
+                            ThemeAction::TryOn(draft) => preview = Some(draft.id().to_owned()),
+                            ThemeAction::Revert => preview = None,
+                            ThemeAction::Save(draft) => {
+                                let target = output.path().join(format!("{}.json", draft.id()));
+                                saved = std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(target)
+                                    .and_then(|mut file| {
+                                        use std::io::Write;
+                                        file.write_all(draft.document_text().as_bytes())
+                                    })
+                                    .is_ok();
+                            }
+                        }
+                        Ok(ThemeReceipt {
+                            preview: preview.clone(),
+                            worn: look,
+                            saved,
+                        })
+                    });
+                    return;
+                }
                 let outcome = match request.action() {
                     HostAction::Session(action) => playback(&mut renderer, *action, session),
                     HostAction::Export(request) => export(session, request, output.path()),
-                    HostAction::Downloads(_) | HostAction::SampleLoad(_) => {
-                        Err(HostRequestError::Denied)
-                    }
+                    HostAction::Downloads(_)
+                    | HostAction::Recorder(_)
+                    | HostAction::ProjectHistory(_)
+                    | HostAction::SampleLoad(_)
+                    | HostAction::Appearance(_)
+                    | HostAction::Theme(_) => Err(HostRequestError::Denied),
                 };
                 request.finish(outcome, session.stamp());
             },

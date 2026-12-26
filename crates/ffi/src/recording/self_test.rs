@@ -197,6 +197,42 @@ pub extern "C" fn nota_audio_record_selftest(engine: *mut NotaEngine) -> i32 {
 }
 
 #[test]
+fn seek_out_of_loop_drains_each_capture_region_at_its_own_beat() {
+    let (mut engine, track) = fixture(48_000).unwrap();
+    engine.set_bpm(120.).unwrap();
+    engine
+        .edit_manifest(|m| {
+            m["transport"]["loopOn"] = json!(true);
+            m["transport"]["loopStart"] = json!(0.);
+            m["transport"]["loopEnd"] = json!(4.);
+            Ok(())
+        })
+        .unwrap();
+    engine.seek(1.).unwrap();
+    capture(&mut engine, track, 1.).unwrap();
+    queue_input(&mut engine, &[0.25; 4800], 2).unwrap();
+    engine.seek(8.).unwrap();
+    queue_input(&mut engine, &[0.5; 9600], 2).unwrap();
+    engine.seek(2.).unwrap();
+    queue_input(&mut engine, &[0.75; 2400], 2).unwrap();
+    stop_take(&mut engine).unwrap();
+    let clips = row(&engine, track).unwrap()["audioClips"]
+        .as_array()
+        .unwrap();
+    let mut placed: Vec<_> = clips
+        .iter()
+        .map(|clip| {
+            (
+                clip["startBeat"].as_f64().unwrap(),
+                clip["lengthFrames"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    placed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(placed, [(1., 2400), (2., 1200), (8., 4800)]);
+}
+
+#[test]
 fn arrangement_publishes_releases_and_undoes_the_take_once() {
     let mut engine = Engine::new();
     let track = engine
@@ -283,4 +319,56 @@ fn retry_drops_recorded_automation_and_kept_automation_has_one_undo() {
     assert_eq!(lane_count(), 0);
     assert_eq!(crate::history::nota_engine_can_undo(engine), 0);
     crate::nota_engine_destroy(engine);
+}
+
+#[test]
+fn armed_take_uses_mono_default_and_each_tracks_input_pick() {
+    let mut engine = Engine::new();
+    engine.set_mode(true, Some(48_000)).unwrap();
+    let mono = engine.add_track().unwrap();
+    let stereo = engine.add_track().unwrap();
+    let disabled = engine.add_track().unwrap();
+    for track in [mono, stereo, disabled] {
+        engine.set_track_field(track, "armed", json!(true)).unwrap();
+    }
+    engine
+        .edit_manifest(|manifest| {
+            manifest["tracks"][1]["inputFirst"] = json!(3);
+            manifest["tracks"][1]["inputWidth"] = json!(2);
+            manifest["tracks"][2]["inputFirst"] = json!(2);
+            Ok(())
+        })
+        .unwrap();
+    engine.track_io.disabled_inputs = 1 << 1;
+    let input = [0.125, 0.25, 0.375, 0.5].repeat(4_096);
+    assert_eq!(
+        super::record_armed(&mut engine, &input, 4, 2.0, None),
+        Ok(2)
+    );
+    assert_eq!(engine.recording.skipped, [(disabled, 3)]);
+
+    for (track, channels, expected) in [(mono, 1, [0.125; 2]), (stereo, 2, [0.375, 0.5])] {
+        let clip = &row(&engine, track).unwrap()["audioClips"][0];
+        assert_eq!(clip["startBeat"], 2.0);
+        let path = Path::new(clip["sample"].as_str().unwrap());
+        let sample = engine.sample_by_path(path).unwrap();
+        assert_eq!(sample.channels, channels);
+        assert_eq!(sample.frame_count(), 4_096);
+        assert_eq!(sample.pcm(2_048..2_049).unwrap()[0], expected);
+    }
+    assert!(
+        row(&engine, disabled).unwrap()["audioClips"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    engine.undo().unwrap();
+    for track in [mono, stereo] {
+        assert!(
+            row(&engine, track).unwrap()["audioClips"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

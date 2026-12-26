@@ -247,3 +247,46 @@ pub unsafe extern "C" fn nota_engine_cue_meter(
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Engine;
+
+    #[test]
+    fn return_meter_keeps_the_rendered_block_until_the_next_callback() {
+        let directory = tempfile::tempdir().unwrap();
+        let tone = directory.path().join("send.wav");
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 512],
+        }
+        .write_wav(&tone)
+        .unwrap();
+
+        let mut engine = Engine::new();
+        let source = engine.add_track().unwrap();
+        engine.add_audio(source, &tone, 0.0).unwrap();
+        engine
+            .set_track_field(source, "sends", json!([0.5]))
+            .unwrap();
+        engine.add_track_row(json!({
+            "type": 2, "returnIndex": 0,
+            "automation": [{"target": 0, "points": [{"beat": 0.0, "value": 0.5}, {"beat": 1.0, "value": 0.0}]}]
+        })).unwrap();
+        let mut output = [[0.0; 2]; 128];
+        engine.set_playing(true);
+        engine.render(&mut output, None, Some(48_000)).unwrap();
+        let sounded = engine.meters.track(1).peak_l;
+        assert!(sounded > 0.01);
+
+        engine.stop_transport();
+        assert_eq!(engine.meters.track(1).peak_l, sounded);
+        engine.seek(1.0).unwrap();
+        engine.render(&mut output, None, None).unwrap();
+        assert_eq!(engine.meters.track(1).peak_l, 0.0);
+        assert_eq!(engine.track_info(1).unwrap().volume, 0.0);
+        assert_eq!(engine.position(), 1.0);
+        assert_eq!(output, [[0.0; 2]; 128]);
+    }
+}

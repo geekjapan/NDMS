@@ -26,6 +26,7 @@ pub(crate) enum GraphClock {
     Frame,
     Beat,
     SessionGates,
+    Sound(Option<usize>),
 }
 
 struct GraphSources<'a> {
@@ -115,6 +116,9 @@ impl GraphReadback {
                 .observe_instruments()
                 .map_err(|_| NotaResult::Unknown)?,
         };
+        if let Some(instruments) = &graph.instruments {
+            instruments.bind_device_telemetry(policy);
+        }
         for effect in &graph.effects {
             if let Some(observer) = &effect.observer {
                 observer.bind_device_telemetry(policy);
@@ -524,7 +528,7 @@ impl Runtime {
         (!snapshot.closed && !snapshot.faulted).then_some((snapshot.position, snapshot.sample_rate))
     }
 
-    pub(crate) fn set_playing(&mut self, playing: bool) {
+    pub(crate) fn set_playing(&mut self, playing: bool, stop_beat: Option<f64>) {
         let Some(output) = &mut self.output else {
             return;
         };
@@ -532,9 +536,12 @@ impl Runtime {
             output.control().play();
         } else {
             self.external_midi.flush();
-            let frame = output.snapshot().position;
-            output.control().stop();
-            output.control().seek(frame);
+            if let Some(beat) = stop_beat {
+                output.control().stop_at_beat(beat);
+            } else {
+                let frame = output.snapshot().position;
+                output.control().stop_at(frame);
+            }
         }
     }
 
@@ -632,8 +639,24 @@ impl Runtime {
             GraphClock::Frame => control.publish(stamp, renderer),
             GraphClock::Beat => control.publish_preserving_beat(stamp, renderer),
             GraphClock::SessionGates => control.publish_session_gates(stamp, renderer),
+            GraphClock::Sound(instrument) => {
+                control.publish_sound_edit(stamp, renderer, instrument)
+            }
         };
         published.map_err(|_| NotaResult::Unknown)?;
+        if matches!(clock, GraphClock::Sound(_)) {
+            // The callback keeps the live audio processors and their readback handles.
+            std::mem::swap(&mut readback.effects, &mut self.readback.effects);
+            for rack in &mut readback.racks {
+                if matches!(rack.address, ndms_engine::RackAddress::Audio(_))
+                    && let Some(previous) = self.readback.racks.iter_mut().find(|previous| {
+                        previous.node == rack.node && previous.address == rack.address
+                    })
+                {
+                    std::mem::swap(rack, previous);
+                }
+            }
+        }
         self.external_midi.commit(external);
         provider.commit();
         self.revision = stamp.revision;

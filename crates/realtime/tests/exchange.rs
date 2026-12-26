@@ -1173,7 +1173,10 @@ fn session_readiness_survives_snapshot_publication_and_closing() {
 
     let looped = ProjectDocument::new()
         .with_manifest(json!({
-            "formatVersion":39,"tracks":[{"type":1}],
+            "formatVersion":39,"sceneCount":1,
+            "tracks":[{"type":1, "instrument":{"kind":0}, "sessionSlots":[
+                {"scene":0,"lengthBeats":1,"notes":[{"pitch":60,"length":0.5}]}
+            ]}],
             "transport":{"loopOn":true,"loopStart":0,"loopEnd":1}
         }))
         .unwrap();
@@ -1183,8 +1186,23 @@ fn session_readiness_survives_snapshot_publication_and_closing() {
     assert!(control.snapshot_for(revision(1)).is_none());
     audio.process(&mut [[0.0; 2]; 1]);
     let current = control.snapshot_for(revision(1)).unwrap();
-    assert!(!current.session_available);
+    assert!(current.session_available);
     assert_eq!(current.scene_readiness, Err(SceneError::IncompatibleClock));
+    control.play();
+    let launch = control.queue_slot(revision(1), 0, 0).unwrap();
+    let mut block = [[0.; 2]; 256];
+    assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, launch);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SlotQueued {
+            track: 0,
+            scene: 0,
+            frame: 0
+        }
+    );
+    assert!(block.iter().flatten().any(|sample| sample.abs() > 1e-5));
     drop(audio);
     assert_eq!(
         control.snapshot().scene_readiness,
@@ -1311,4 +1329,133 @@ fn same_generation_gate_publication_keeps_session_phase_without_callback_heap_wo
         std::iter::from_fn(|| control.poll_session_event())
             .all(|event| !matches!(event.kind, SessionEventKind::Transition(_)))
     );
+}
+
+#[test]
+fn scene_snapshot_tags_only_active_slots_at_one_boundary_without_allocating() {
+    let tracks = (0..2)
+        .map(|track| {
+            let slots = [0, 1].map(|scene| json!({
+            "scene":scene, "lengthBeats":1, "notes":[{"pitch":60 + track + scene,"length":0.25}]
+        }));
+            json!({"type":1,"instrument":{"kind":0},"sessionSlots":slots})
+        })
+        .collect::<Vec<_>>();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":2,"session":{"launchQuant":1},"tracks":tracks
+        }))
+        .unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&document, RATE).unwrap(), FIRST);
+    control.play();
+    control.queue_slot_immediate(FIRST, 0, 0).unwrap();
+    control.queue_slot_immediate(FIRST, 1, 1).unwrap();
+    audio.process(&mut [[0.0; 2]; 64]);
+    while control.poll_session_receipt().is_some() {}
+    while control.poll_session_event().is_some() {}
+
+    control.queue_slot(FIRST, 0, 1).unwrap();
+    let request = control.snapshot_active_scene(FIRST).unwrap();
+    assert_eq!(
+        memory_operations(|| audio.process(&mut [[0.0; 2]; 32])),
+        (0, 0)
+    );
+    assert!(control.poll_session_receipt().is_some());
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, request);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SceneSnapshot {
+            frame: 64,
+            count: 2
+        }
+    );
+    for (track, scene) in [(0, 0), (1, 1)] {
+        let event = control.poll_session_event().unwrap();
+        assert_eq!(event.stamp, FIRST);
+        assert_eq!(
+            event.kind,
+            SessionEventKind::SceneClip {
+                request,
+                track,
+                scene
+            }
+        );
+    }
+    assert!(control.poll_session_event().is_none());
+
+    let mut full = None;
+    for _ in 0..128 {
+        let queued = control.snapshot_active_scene(FIRST).unwrap();
+        audio.process(&mut [[0.0; 2]; 1]);
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, queued);
+        if receipt.outcome == SessionOutcome::SceneSnapshotFull {
+            full = Some(queued);
+            break;
+        }
+        assert!(matches!(
+            receipt.outcome,
+            SessionOutcome::SceneSnapshot { count: 2, .. }
+        ));
+    }
+    let rejected = full.expect("bounded snapshot queue reaches capacity");
+    assert_eq!(control.session_event_loss(), 0);
+    while let Some(event) = control.poll_session_event() {
+        let SessionEventKind::SceneClip { request, .. } = event.kind else {
+            panic!("unexpected Session event: {event:?}");
+        };
+        assert_ne!(request, rejected);
+    }
+
+    let stale = control.snapshot_active_scene(FIRST).unwrap();
+    control.seek(0);
+    audio.process(&mut [[0.0; 2]; 32]);
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, stale);
+    assert_eq!(receipt.outcome, SessionOutcome::Superseded);
+    while let Some(event) = control.poll_session_event() {
+        assert!(!matches!(event.kind, SessionEventKind::SceneClip { .. }));
+    }
+}
+
+#[test]
+fn stopped_audio_tail_survives_clip_edits_until_an_explicit_seek() {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind": 2}]);
+    let document = source.with_manifest(manifest.clone()).unwrap();
+    let prepare = |doc| Renderer::prepare(doc, RATE).unwrap();
+    let (mut control, mut audio) = connect(prepare(&document), FIRST);
+    let (mut reference_control, mut reference) = connect(prepare(&document), FIRST);
+    let mut output = [[0.0; 2]; 512];
+    let mut expected = output;
+    for (control, audio) in [
+        (&mut control, &mut audio),
+        (&mut reference_control, &mut reference),
+    ] {
+        control.play();
+        assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+        control.stop_at_beat(0.25);
+    }
+
+    manifest["tracks"][0]["audioClips"][0]["gain"] = json!(0.5);
+    let edited = source.with_manifest(manifest).unwrap();
+    control
+        .publish_sound_edit(revision(1), prepare(&edited), None)
+        .unwrap();
+    let mut heard_tail = false;
+    for _ in 0..16 {
+        assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+        reference.process(&mut expected);
+        assert_eq!(output, expected);
+        heard_tail |= output.iter().flatten().any(|sample| sample.abs() > 1e-4);
+    }
+    assert!(heard_tail);
+    assert_eq!(control.snapshot().position, RATE as u64 / 8);
+    assert!(!control.snapshot().playing);
+
+    control.seek(0);
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert_eq!(output, [[0.0; 2]; 512]);
 }

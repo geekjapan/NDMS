@@ -78,6 +78,7 @@ pub struct WarpRequest {
     rate: u32,
     pitch: f32,
     mode: Option<Mode>,
+    shares_source_window: bool,
 }
 
 impl WarpRequest {
@@ -147,6 +148,10 @@ impl WarpRequest {
                 (WarpClock::Mapped { tempo: a, .. }, WarpClock::Mapped { tempo: b, .. }) => a == b,
                 _ => false,
             }
+    }
+
+    pub fn shares_source_window(&self) -> bool {
+        self.shares_source_window
     }
 
     pub fn requires_direct_repitch(&self) -> bool {
@@ -328,33 +333,69 @@ impl WarpPlayback {
         let total = markers.last().unwrap().position;
         let trim_end = finite(clip, "warpPlayEnd", 0.0)?;
         let trim_start = finite(clip, "warpPlayStart", 0.0)?;
-        let (from, to) = if trim_end > 0.0 {
-            let minimum = total.min(1e-4);
-            let from = trim_start.clamp(0.0, total - minimum);
-            let to = trim_end.clamp((from + minimum).min(total), total);
-            (from, to)
-        } else {
-            (0.0, total)
-        };
+        let window = &clip["warpSourceWindow"];
+        let preserve = clip["loop"].is_null() && !window.is_null();
+        let (from, to) =
+            if preserve && 0.0 <= trim_start && trim_start < trim_end && trim_end <= total {
+                (trim_start, trim_end)
+            } else if trim_end > 0.0 {
+                let minimum = total.min(1e-4);
+                let from = trim_start.clamp(0.0, total - minimum);
+                let to = trim_end.clamp((from + minimum).min(total), total);
+                (from, to)
+            } else {
+                (0.0, total)
+            };
         let length_beats = to - from;
         let rate = f64::from(sample_rate);
-        // A retained slice reads a subrange of the original cache, including its frame phase.
-        let retained_source = retained_source
-            .filter(|source| source.from <= from && source.to >= to && source.to <= total);
-        let source = retained_source.unwrap_or_else(|| RetainedWarpSource {
+        let mut source_window = None;
+        if preserve {
+            let low = finite(window, "playStart", -1.0)?;
+            let high = finite(window, "playEnd", -1.0)?;
+            let anchor = finite(window, "startBeat", -1.0)?;
+            if 0.0 <= low && low <= from && to <= high && high <= total {
+                let offset = if reversed { high - to } else { from - low };
+                let beat = if (start_beat - (anchor + offset)).abs() <= 1e-9 {
+                    anchor
+                } else {
+                    start_beat - offset
+                };
+                source_window = Some(RetainedWarpSource {
+                    beat,
+                    seconds: tempo.seconds_at(beat),
+                    from: low,
+                    to: high,
+                });
+            }
+        }
+        // Split pieces read the original stretch on its frame grid, even after repeated cuts.
+        let source_window = retained_source
+            .filter(|source| source.from <= from && source.to >= to && source.to <= total)
+            .or(source_window);
+        let source = source_window.unwrap_or_else(|| RetainedWarpSource {
             beat: start_beat,
             seconds: tempo.seconds_at(start_beat),
             from,
             to,
         });
-        let source_end = tempo.seconds_at(source.beat + source.to - source.from);
-        let (start_seconds, timeline_end) = retained
-            .map_or((source.seconds, source_end), |range| {
-                (range.start, range.end)
-            });
+        let source_end = tempo.seconds_at(source.beat + (source.to - source.from));
+        let (start_seconds, timeline_end) = retained.map_or_else(
+            || {
+                let (head, tail) = if reversed {
+                    (source.to - to, source.to - from)
+                } else {
+                    (from - source.from, to - source.from)
+                };
+                (
+                    tempo.seconds_at(source.beat + head),
+                    tempo.seconds_at(source.beat + tail),
+                )
+            },
+            |range| (range.start, range.end),
+        );
         let start = (start_seconds * rate).round();
         let end = (timeline_end * rate).round();
-        let cache_origin = retained_source.map_or(start_seconds, |source| source.seconds);
+        let cache_origin = source_window.map_or(start_seconds, |source| source.seconds);
         let source_start = (cache_origin * rate).round();
         validate_frame(start)?;
         validate_frame(end)?;
@@ -400,6 +441,7 @@ impl WarpPlayback {
                 rate: sample_rate,
                 pitch,
                 mode,
+                shares_source_window: source_window.is_some(),
             })?
         } else {
             None

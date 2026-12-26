@@ -38,7 +38,7 @@ impl RenderWorkers {
     }
 
     /// Render independent, resident arrangement sources before the ordinary
-    /// mixer pull. The caller keeps one track and all ordered graph operations.
+    /// mixer pull. Only ordered graph operations remain on the caller.
     pub fn process_offline_observed(
         &mut self,
         renderer: &mut Renderer,
@@ -58,17 +58,25 @@ impl RenderWorkers {
         {
             return mix(renderer);
         }
-        let tracks = &mut renderer.tracks;
-        let mut next = 0;
-        for (index, source) in tracks
+        let mut sources = renderer
+            .tracks
             .iter_mut()
             .enumerate()
             .filter(|(_, source)| {
                 matches!(source, TrackSource::Clips(clips) if !clips.is_empty())
                     || matches!(source, TrackSource::Frozen { .. })
             })
-            .skip(1)
-        {
+            .peekable();
+        let Some(first) = sources.next() else {
+            return mix(renderer);
+        };
+        if sources.peek().is_none() {
+            return mix(renderer);
+        }
+        // The mixer cannot pull its first track until all dispatches complete.
+        // Render that track concurrently with its peers instead of after the join.
+        let mut next = 0;
+        for (index, source) in std::iter::once(first).chain(sources) {
             let width = self.lanes.len();
             let lane = &mut self.lanes[next % width];
             let jobs = lane.scratch.as_mut().expect("synchronous render lane");

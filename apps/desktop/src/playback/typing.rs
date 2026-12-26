@@ -53,7 +53,14 @@ impl Typing {
                     array(&w.document().manifest()["tracks"])
                         .iter()
                         .enumerate()
-                        .filter(|(_, track)| track["type"] == 1 && track["armed"] == true)
+                        .filter(|(_, track)| {
+                            track["type"] == 1
+                                && track["armed"] == true
+                                && ndms_session::MidiInputRouting::from_track(track)
+                                    .channels_for(None)
+                                    & 1
+                                    != 0
+                        })
                         .map(|(i, _)| i),
                 );
             }

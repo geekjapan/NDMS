@@ -103,9 +103,8 @@ fn later_source_arrangement_stream_matches_direct_pcm_across_blocks() {
     }
 }
 
-#[test]
-fn master_midi_key_uses_the_muted_tracks_events_once_even_in_long_callbacks() {
-    let document = ProjectDocument::new()
+fn master_midi_key_document() -> ProjectDocument {
+    ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion":39, "transport":{"bpm":120},
             "tracks":[{"type":1, "mute":true, "instrument":{"kind":0}, "midiClips":[{
@@ -116,7 +115,12 @@ fn master_midi_key_uses_the_muted_tracks_events_once_even_in_long_callbacks() {
             }]}],
             "master":{"devices":[{"builtinKind":27,"sidechainSource":0}]}
         }))
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn master_midi_key_uses_the_muted_tracks_events_once_even_in_long_callbacks() {
+    let document = master_midi_key_document();
     for block in [127, 256, 1024] {
         let mut player = Renderer::prepare(&document, 48_000).unwrap();
         let observer = player.observe_effects().pop().unwrap().observer.unwrap();
@@ -133,6 +137,30 @@ fn master_midi_key_uses_the_muted_tracks_events_once_even_in_long_callbacks() {
             assert_eq!(scope[1026], expected, "callback {block}");
         }
     }
+}
+
+#[test]
+fn stopping_clears_the_arrangement_key_and_accepts_stopped_live_input() {
+    let mut player = Renderer::prepare(&master_midi_key_document(), 48_000).unwrap();
+    let observer = player.observe_effects().pop().unwrap().observer.unwrap();
+    let mask = || {
+        let mut scope = [0.0; 1027];
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        scope[1026] as u16
+    };
+
+    player.process(&mut [[0.0; 2]; 1024]);
+    assert_eq!(mask(), 1 << 2);
+    player.stop_with_session_changes(0, |_| {});
+    let mut preview = [[0.0; 2]; 256];
+    player.process_live_preview(&mut preview, None);
+
+    player.queue_live_midi(&[key(0, 67, true)]).unwrap();
+    player.process_live_preview(&mut preview, None);
+    assert_eq!(mask(), 1 << 7);
+    player.queue_live_midi(&[key(0, 67, false)]).unwrap();
+    player.process_live_preview(&mut preview, None);
+    assert_eq!(mask(), 0);
 }
 
 #[test]

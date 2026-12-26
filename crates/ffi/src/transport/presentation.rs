@@ -127,16 +127,9 @@ impl Publisher {
         self.0.timestamp.store(0, Ordering::Release);
     }
 
-    pub(super) fn publish(
-        &mut self,
-        engine: &Engine,
-        start_frame: u64,
-        leading: usize,
-        frames: usize,
-    ) {
+    pub(super) fn publish(&self, engine: &Engine, start: f64, leading: usize, frames: usize) {
         use Ordering::{AcqRel, Release};
         let playing = engine.playing();
-        let start = engine.beat_at_seconds(start_frame as f64 / f64::from(engine.sample_rate()));
         let project = &engine.document().manifest()["transport"];
         let loop_start = project["loopStart"].as_f64().unwrap_or(0.0);
         let loop_end = project["loopEnd"].as_f64().unwrap_or(0.0);
@@ -224,4 +217,34 @@ pub unsafe extern "C" fn nota_transport_snapshot(
         unsafe { out.write(snapshot) };
         1
     })
+}
+
+#[test]
+fn host_snapshot_spans_scratch_blocks_and_wraps_a_half_sample_seam() {
+    use crate::{
+        NotaResult::Ok, nota_engine_create, nota_engine_destroy, nota_engine_render_offline,
+        nota_transport_play, nota_transport_seek, transport::nota_transport_set_loop,
+    };
+    let handle = nota_engine_create();
+    assert_eq!(nota_transport_set_loop(handle, 1, 1.0, 1.25), Ok);
+    assert_eq!(nota_transport_seek(handle, 1.0), Ok);
+    assert_eq!(nota_transport_play(handle), Ok);
+    let render = |frames: i32| {
+        let mut buffer = vec![0.; frames as usize * 2];
+        assert_eq!(
+            unsafe { nota_engine_render_offline(handle, buffer.as_mut_ptr(), frames) },
+            Ok
+        );
+        find(handle.addr())
+            .unwrap()
+            .snapshot(handle.addr())
+            .unwrap()
+    };
+    let first = render(5512);
+    assert_eq!(first.start_beat, 1.0);
+    assert_eq!(first.duration_seconds, 5512.0 / 44100.0);
+    let second = render(1024);
+    assert_eq!(second.start_beat, 1.0);
+    assert!((second.position_beats - (1.0 + 1024.0 / 22050.0)).abs() < 1e-12);
+    nota_engine_destroy(handle);
 }

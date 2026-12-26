@@ -72,6 +72,10 @@ pub(crate) fn scene_exists(manifest: &Value, scene: usize) -> bool {
     scene_count(manifest).is_ok_and(|count| scene < count)
 }
 
+pub(crate) fn can_insert_scene(manifest: &Value, at: usize) -> bool {
+    scene_count(manifest).is_ok_and(|count| at <= count && count < MAX_SCENES)
+}
+
 pub(super) fn scene_count(manifest: &Value) -> Result<usize, String> {
     let count = manifest["sceneCount"].as_u64().unwrap_or(8);
     usize::try_from(count)
@@ -325,6 +329,71 @@ pub(super) fn edit(
             },
             Value::Null,
         ),
+        "set_session_slot_take_length" => {
+            use ndms_session::SessionTakeLength;
+            let count = |key: &str| -> Result<u8, String> {
+                if args[key].is_null() {
+                    return Ok(0);
+                }
+                args[key]
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| format!("Invalid {key}"))
+            };
+            let length = match args["mode"]
+                .as_str()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("global") => SessionTakeLength::Global,
+                Some("open") => SessionTakeLength::Open,
+                Some("fixed") => SessionTakeLength::Fixed {
+                    bars: count("bars")?,
+                    beats: count("beats")?,
+                },
+                _ => return Err("Choose global, open or fixed".into()),
+            };
+            (
+                Command::SetSessionSlotTakeLength {
+                    track: super::track_id(args)?,
+                    scene: index(args, "scene")?,
+                    length,
+                },
+                Value::Null,
+            )
+        }
+        "set_session_slot_landing_rule" => {
+            use ndms_session::SessionLandingRule;
+            let quant_beats = number(&args["quantBeats"], -1.0);
+            if !quant_beats.is_finite() || quant_beats > 32.0 {
+                return Err("Invalid landing quantization".into());
+            }
+            let rule = match args["action"]
+                .as_str()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("off") => SessionLandingRule::Off,
+                Some("next_scene") => SessionLandingRule::NextScene { quant_beats },
+                Some("scene") => SessionLandingRule::Scene {
+                    target: if args["targetScene"].is_null() {
+                        0
+                    } else {
+                        index(args, "targetScene")?
+                    },
+                    quant_beats,
+                },
+                _ => return Err("Choose off, next_scene or scene".into()),
+            };
+            (
+                Command::SetSessionSlotLandingRule {
+                    track: super::track_id(args)?,
+                    scene: index(args, "scene")?,
+                    rule,
+                },
+                Value::Null,
+            )
+        }
         "insert_scene" => {
             let scene = index(args, "at")?;
             (Command::InsertSessionScene { scene }, json!(scene))

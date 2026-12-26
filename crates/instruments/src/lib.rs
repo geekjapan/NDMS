@@ -22,7 +22,11 @@ mod synth;
 mod twin;
 pub use twin::authoring as twin_authoring;
 
+mod scope;
 mod volt;
+
+pub use scope::InstrumentScope;
+use scope::{ScopeTiming, SynthScope};
 
 pub use grain::GRAIN_SCOPE_VALUES;
 pub use mosaic::{MosaicReadback, MosaicSourceKey, MosaicZoneAsset, read_mosaic_program};
@@ -109,10 +113,16 @@ pub(crate) trait VoiceEngine: Send {
     fn audition_active(&self) -> bool {
         false
     }
+    fn needs_stopped_idle_render(&self) -> bool {
+        false
+    }
     fn sample_playheads(&self) -> Option<[f32; SAMPLE_PLAYHEADS]> {
         None
     }
     fn mosaic_readback(&self) -> Option<&MosaicReadback> {
+        None
+    }
+    fn synth_scope(&self) -> Option<SynthScope> {
         None
     }
     fn has_grain_scope(&self) -> bool {
@@ -204,6 +214,7 @@ pub struct Instrument {
     device: Option<Box<dyn VoiceEngine>>,
     actions: Option<ActionQueue>,
     pedals: pedals::Pedals,
+    scope: Option<ScopeTiming>,
 }
 
 enum StateSource<'a> {
@@ -258,6 +269,7 @@ impl Instrument {
             sampler::Sampler::with_sample(&manifest, Some(Arc::new(audio)), state, sample_rate)?;
         Ok(Self {
             device: Some(Box::new(sampler)),
+            scope: None,
             actions: None,
             pedals: Default::default(),
         })
@@ -271,6 +283,7 @@ impl Instrument {
         sample_rate: u32,
     ) -> Result<Self, InstrumentError> {
         Ok(Self {
+            scope: None,
             device: Some(Box::new(grain::Grain::prepare_sample(
                 state,
                 sample_rate,
@@ -301,6 +314,7 @@ impl Instrument {
         if bypassed || kind == -2 {
             return Ok(Self {
                 device: None,
+                scope: None,
                 actions: None,
                 pedals: Default::default(),
             });
@@ -328,6 +342,7 @@ impl Instrument {
         let device = PREPARE_INSTRUMENTS[index](doc, instrument, state, sample_rate)?;
         Ok(Self {
             device: Some(device),
+            scope: None,
             actions: None,
             pedals: Default::default(),
         })
@@ -352,6 +367,9 @@ impl Instrument {
         let Some(device) = &mut self.device else {
             return;
         };
+        if let Some(scope) = &mut self.scope {
+            scope.begin(output.len());
+        }
         if let Some(actions) = &mut self.actions {
             actions.drain(|action| device.apply_action(action));
         }
@@ -379,6 +397,11 @@ impl Instrument {
         if cursor < output.len() {
             let end = output.len();
             device.render_with_key(&mut output[cursor..], key_range(cursor, end));
+        }
+        if let Some(scope) = &self.scope
+            && !output.is_empty()
+        {
+            scope.finish(device.as_ref(), output);
         }
     }
 
@@ -410,6 +433,24 @@ impl Instrument {
         Some(actions.sender().clone())
     }
 
+    /// Whether this track may need its voice engine primed before the first live note.
+    pub fn track_uses_stopped_idle_render(track: &Value) -> bool {
+        let instrument = &track["instrument"];
+        track["type"].as_i64() == Some(1)
+            && instrument["bypassed"].as_bool() != Some(true)
+            && read_kind(instrument).is_ok_and(|kind| {
+                kind == i64::from(flux::REGISTRATION.kind)
+                    || kind == i64::from(monolith::REGISTRATION.kind)
+            })
+    }
+
+    /// Whether an otherwise silent stopped block still advances this device.
+    pub fn needs_stopped_idle_render(&self) -> bool {
+        self.device
+            .as_deref()
+            .is_some_and(VoiceEngine::needs_stopped_idle_render)
+    }
+
     pub fn audition_active(&self) -> bool {
         self.actions.as_ref().is_some_and(ActionQueue::is_pending)
             || self
@@ -425,6 +466,9 @@ impl Instrument {
         }
         if let Some(device) = &mut self.device {
             device.reset();
+            if let Some(scope) = &mut self.scope {
+                scope.reset(device.as_ref());
+            }
         }
     }
 
@@ -446,6 +490,14 @@ impl Instrument {
 
     pub fn mosaic_readback(&self) -> Option<&MosaicReadback> {
         self.device.as_ref()?.mosaic_readback()
+    }
+
+    pub fn observe_synth_scope(&mut self) -> Option<InstrumentScope> {
+        if self.scope.is_none() {
+            let device = self.device.as_mut()?;
+            self.scope = Some(ScopeTiming::new(device.synth_scope()?));
+        }
+        Some(self.scope.as_ref()?.readback())
     }
 
     pub fn has_grain_scope(&self) -> bool {

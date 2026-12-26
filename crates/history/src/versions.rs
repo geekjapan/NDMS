@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{HistoryError, fs as io};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod annotation;
+
 const INDEX: &str = ".history/versions.json";
 const MANIFEST: &str = "project.json";
 const MAX_INDEX: u64 = 16 * 1024 * 1024;
@@ -23,7 +26,7 @@ const MAX_COMPRESSED: u64 = MAX_OBJECT + 1024 * 1024;
 const MAX_SNAPSHOT: u64 = 256 * 1024 * 1024;
 const MAX_SCRIPT: u64 = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryIndex {
     pub history_format: u32,
@@ -45,7 +48,7 @@ impl Default for HistoryIndex {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Version {
     pub id: String,
@@ -71,6 +74,60 @@ pub struct Version {
 pub fn read_history(bundle: &Path) -> Result<HistoryIndex, HistoryError> {
     let root = io::real_dir(bundle)?;
     parse_index(read_index_bytes(&root)?.as_deref())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VersionAnnotation {
+    pub label: Option<String>,
+    pub note: Option<String>,
+    pub starred: Option<bool>,
+}
+
+/// Updates only the history index after checking the reviewed index under the writer lock.
+pub fn annotate_version(
+    bundle: &Path,
+    expected: &HistoryIndex,
+    id: &str,
+    annotation: &VersionAnnotation,
+) -> Result<HistoryIndex, HistoryError> {
+    let root = io::real_dir(bundle)?;
+    if !expected.versions.iter().any(|version| version.id == id) {
+        return Err(HistoryError::UnknownVersion(id.into()));
+    }
+    let mut index = expected.clone();
+    let version = index
+        .versions
+        .iter_mut()
+        .find(|version| version.id == id)
+        .ok_or_else(|| HistoryError::UnknownVersion(id.into()))?;
+    let text = |value: &str| (!value.trim().is_empty()).then(|| value.trim().to_owned());
+    if let Some(label) = &annotation.label {
+        version.label = text(label);
+    }
+    if let Some(note) = &annotation.note {
+        version.note = text(note);
+    }
+    if let Some(starred) = annotation.starred {
+        version.starred = starred;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let target = annotation::Index::open(&root)?;
+        let previous = target.read()?;
+        if &parse_index(Some(&previous))? != expected {
+            return Err(HistoryError::Changed(root.join(INDEX)));
+        }
+        if &index != expected {
+            write_index(&root, &index, |_, bytes| target.publish(&previous, bytes))?;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = &index;
+        return Err(HistoryError::UnsupportedAnnotation(root));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Ok(index)
 }
 
 /// Records the saved state of an isolated bundle. A byte-identical HEAD adds no version.
@@ -173,7 +230,22 @@ pub fn save_version(
     let (destination, stage) = io::destination_stage(destination, document.root())?;
     let prepared = stage.path().join("project.nota");
     ndms_storage::save_as(document, &prepared)?;
-    commit_version(&prepared, note)?;
+    if commit_version(&prepared, note)?.is_none()
+        && let Some(note) = note.map(str::trim).filter(|note| !note.is_empty())
+    {
+        let mut index = read_history(&prepared)?;
+        if let Some(head) = index
+            .versions
+            .iter_mut()
+            .find(|version| Some(&version.id) == index.head.as_ref())
+        {
+            head.note = Some(match &head.note {
+                Some(previous) if !previous.is_empty() => format!("{previous}\n{note}"),
+                _ => note.to_owned(),
+            });
+            write_index(&prepared, &index, io::atomic_write)?;
+        }
+    }
     io::publish_bundle(&prepared, &destination)?;
     Ok(ProjectDocument::open(&destination)?)
 }

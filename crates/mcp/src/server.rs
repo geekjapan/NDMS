@@ -51,7 +51,7 @@ pub struct McpServer {
     catalogs: Arc<Mutex<LocalCatalogs>>,
     queue: mpsc::Receiver<Pending>,
     stamp: Arc<Mutex<Option<Stamp>>>,
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<oneshot::Sender<bool>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -170,10 +170,14 @@ impl McpServer {
         allow_info: bool,
         references: &[String],
     ) -> io::Result<()> {
-        if (allow_info || !references.is_empty()) && !self.toolsets.includes("instruments") {
+        if (allow_info && !self.toolsets.includes("instruments"))
+            || (!references.is_empty()
+                && !self.toolsets.includes("instruments")
+                && !self.toolsets.includes("session"))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "The instruments toolset is disabled",
+                "The required instruments or Session toolset is disabled",
             ));
         }
         if references.len() > 32 {
@@ -217,6 +221,83 @@ impl McpServer {
             changed
         });
         Ok(())
+    }
+
+    /// Publish an approved, path-free history view. The stamp binds it to one owner revision.
+    pub fn set_project_history(
+        &mut self,
+        view: Option<crate::ProjectHistoryView>,
+    ) -> io::Result<()> {
+        if view.is_some() && !self.toolsets.includes("project") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The project toolset is disabled",
+            ));
+        }
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        catalogs.host.update(|host| {
+            if host.project_history.as_deref() == view.as_ref() {
+                return false;
+            }
+            host.project_history = view.map(Arc::new);
+            true
+        });
+        Ok(())
+    }
+
+    /// Withdraw this project transport after a completed history operation. An already
+    /// queued receipt can finish writing, while all earlier grants are revoked immediately.
+    pub fn retire_project(mut self) {
+        *self.stamp.lock().expect("MCP stamp lock") = None;
+        *self.catalogs.lock().expect("MCP catalog lock") = LocalCatalogs::default();
+        *self.publications.lock().expect("MCP publications lock") = Publications::default();
+        self.transport_allowed.store(false, Ordering::Release);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(true);
+        }
+        // The worker drains the bounded set of already accepted connections.
+        self.worker.take();
+    }
+
+    /// Publish the existing appearance state without reading the settings store.
+    pub fn set_appearance_view(&mut self, view: Option<crate::AppearanceView>) {
+        let view = view.filter(|_| self.toolsets.includes("settings"));
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .appearance_view = view;
+    }
+
+    /// Allow the appearance tools to request owner review for each change.
+    pub fn set_appearance_requests_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && self.toolsets.includes("settings");
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| std::mem::replace(&mut host.appearance_changes, enabled) != enabled);
+    }
+
+    /// Publish built-in theme files computed from the desktop's actual palette.
+    pub fn set_theme_templates(
+        &mut self,
+        templates: Option<Arc<crate::ThemeTemplates>>,
+        preview: Option<String>,
+    ) {
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        catalogs.host.theme_templates = templates.filter(|_| self.toolsets.includes("settings"));
+        catalogs.host.theme_preview = preview;
+    }
+
+    /// Permit review of standalone Save As requests; clients cannot name a destination.
+    pub fn set_theme_save_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && self.toolsets.includes("settings");
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| std::mem::replace(&mut host.theme_save, enabled) != enabled);
     }
 
     /// Publish independently verified model status from the host without downloading or opening assets.
@@ -290,6 +371,13 @@ impl McpServer {
         Ok(())
     }
 
+    /// Publish only an already owner-selected MIDI input; names and routing identifiers stay private.
+    pub fn set_midi_route_view(&mut self, view: Option<crate::MidiRouteView>) {
+        let view = view
+            .filter(|_| self.toolsets.includes("mixer") || self.toolsets.includes("arrangement"));
+        self.catalogs.lock().expect("MCP catalog lock").midi_routes = view.map(Arc::new);
+    }
+
     /// Publish diagnostics already measured by the engine or host.
     pub fn set_engine_diagnostics(
         &mut self,
@@ -324,6 +412,20 @@ impl McpServer {
                 }
                 gates.session = actions;
                 true
+            });
+    }
+
+    /// Offer the dedicated owner confirmation for Session recording operations.
+    pub fn set_recorder_requests_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && self.toolsets.includes("session");
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|gates| {
+                let changed = gates.recorder != enabled;
+                gates.recorder = enabled;
+                changed
             });
     }
 
@@ -426,10 +528,41 @@ impl McpServer {
     pub fn poll_with_host_requests(
         &mut self,
         session: &mut ProjectSession,
+        transport: TransportView,
+        playback: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
+        invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
+        host: impl FnMut(&mut ProjectSession, HostRequest),
+    ) -> bool {
+        self.poll_owner(session, transport, playback, invoke, host, false)
+    }
+
+    /// Keep approved reads and Session stop requests responsive during a take.
+    pub fn poll_during_session_recording(
+        &mut self,
+        session: &mut ProjectSession,
+        transport: TransportView,
+        host: impl FnMut(&mut ProjectSession, HostRequest),
+    ) {
+        self.poll_owner(
+            session,
+            transport,
+            |_, _| Err("Session recording is active".into()),
+            |session, request| {
+                request.finish(Err("Session recording is active".into()), session.stamp())
+            },
+            host,
+            true,
+        );
+    }
+
+    fn poll_owner(
+        &mut self,
+        session: &mut ProjectSession,
         mut transport: TransportView,
         mut playback: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
         mut invoke: impl FnMut(&mut ProjectSession, UserToolInvocation),
         mut host: impl FnMut(&mut ProjectSession, HostRequest),
+        recording: bool,
     ) -> bool {
         let before = session.stamp();
         self.catalogs
@@ -437,11 +570,18 @@ impl McpServer {
             .expect("MCP catalog lock")
             .host
             .update(|host| {
+                let history_changed = host
+                    .project_history
+                    .as_ref()
+                    .is_some_and(|view| view.stamp.generation != before.generation);
+                if history_changed {
+                    host.project_history = None;
+                }
                 if host
                     .sample_generation
                     .is_none_or(|generation| generation == before.generation)
                 {
-                    return false;
+                    return history_changed;
                 }
                 host.sample_generation = None;
                 host.sample_info = false;
@@ -455,6 +595,14 @@ impl McpServer {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
+                if recording && !allowed_during_session_recording(&pending.call.target) {
+                    let _ = pending.reply.send(protocol::tool_response(
+                        pending.call.id,
+                        Err("Only reads and Session recording stops are available during an active take".into()),
+                        Some(session.stamp()),
+                    ));
+                    continue;
+                }
                 match pending.call.target {
                     Target::Builtin(_) => {
                         let published = self.catalogs.lock().expect("MCP catalog lock").clone();
@@ -483,6 +631,16 @@ impl McpServer {
                         let verified = pending.call.expected.or(pending.observed) == Some(stamp);
                         let valid = match &action {
                             HostAction::Session(action) => valid_session_action(session, *action),
+                            HostAction::Recorder(action) => valid_recorder_action(session, *action),
+                            HostAction::SampleLoad(action) => match action.destination {
+                                crate::SampleDestination::SessionAudioSlot { track, scene } => {
+                                    let manifest = session.document().manifest();
+                                    session.track_index(track).is_some_and(|index| {
+                                        manifest["tracks"][index]["type"].as_u64().unwrap_or(0) == 0
+                                    }) && tools::launcher::scene_exists(manifest, scene)
+                                }
+                                _ => true,
+                            },
                             _ => true,
                         };
                         if !verified || !valid {
@@ -546,6 +704,50 @@ impl McpServer {
     }
 }
 
+fn allowed_during_session_recording(target: &Target) -> bool {
+    use crate::tools::Access;
+    match target {
+        Target::Builtin(tool) => matches!(
+            tool.access,
+            Access::Read
+                | Access::Reference
+                | Access::Samples
+                | Access::Models
+                | Access::SessionView
+                | Access::DspSource
+                | Access::Meters
+                | Access::AudioInputs
+                | Access::Diagnostics
+                | Access::CpuLoad
+                | Access::DownloadCatalog
+                | Access::SampleInstrumentInfo
+        ),
+        Target::Host {
+            action:
+                HostAction::Recorder(
+                    crate::RecorderAction::Stop | crate::RecorderAction::StopSlot { .. },
+                ),
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+fn valid_recorder_action(session: &ProjectSession, action: crate::RecorderAction) -> bool {
+    use crate::RecorderAction::*;
+    let scene = |scene| tools::launcher::scene_exists(session.document().manifest(), scene);
+    match action {
+        RecordSlot {
+            track,
+            scene: target,
+        } => session.track_index(track).is_some() && scene(target),
+        RecordScene { scene: target } => scene(target),
+        CaptureScene { at } => tools::launcher::can_insert_scene(session.document().manifest(), at),
+        StopSlot { track } => session.track_index(track).is_some(),
+        Stop => true,
+    }
+}
+
 fn valid_session_action(session: &ProjectSession, action: SessionAction) -> bool {
     let (track, scene) = match action {
         SessionAction::LaunchScene { scene }
@@ -574,7 +776,7 @@ impl Drop for McpServer {
     fn drop(&mut self) {
         *self.stamp.lock().expect("MCP stamp lock") = None;
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+            let _ = stop.send(false);
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -585,13 +787,19 @@ impl Drop for McpServer {
 async fn serve(
     listener: tokio::net::TcpListener,
     state: HttpState,
-    mut stopped: oneshot::Receiver<()>,
+    mut stopped: oneshot::Receiver<bool>,
 ) {
     let connections = Arc::new(Semaphore::new(16));
     loop {
         tokio::select! {
             biased;
-            _ = &mut stopped => break,
+            drain = &mut stopped => {
+                drop(listener);
+                if drain == Ok(true) {
+                    let _ = timeout(Duration::from_secs(1), connections.acquire_many(16)).await;
+                }
+                break;
+            },
             connection = listener.accept() => {
                 let Ok((mut stream, peer)) = connection else { break };
                 let Ok(slot) = connections.clone().try_acquire_owned() else { continue };
@@ -753,7 +961,13 @@ async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Va
             *version,
             matches!(
                 action,
-                HostAction::Export(_) | HostAction::Downloads(_) | HostAction::SampleLoad(_)
+                HostAction::Export(_)
+                    | HostAction::Downloads(_)
+                    | HostAction::SampleLoad(_)
+                    | HostAction::Recorder(_)
+                    | HostAction::ProjectHistory(_)
+                    | HostAction::Appearance(_)
+                    | HostAction::Theme(_)
             ),
         )),
         _ => None,

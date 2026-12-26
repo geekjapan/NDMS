@@ -12,7 +12,12 @@ use ndms_session::ProjectSession;
 
 use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
 
+mod appearance;
+mod history;
+mod midi;
+mod recorder;
 mod samples;
+mod scene_capture;
 
 const SESSION_ACTIONS: &[SessionActionKind] = &[
     SessionActionKind::LaunchScene,
@@ -33,7 +38,13 @@ pub(super) struct Grants {
     launch: bool,
     diagnostics: bool,
     allow_export: bool,
+    allow_recorder: bool,
+    recorder: recorder::Review,
+    appearance: appearance::Reviews,
+    scene_capture: Option<HostRequest>,
     samples: samples::Reviews,
+    history: history::Reviews,
+    midi: midi::Grants,
     pending: Option<HostRequest>,
     writing: Option<HostRequest>,
     exports: u64,
@@ -41,15 +52,24 @@ pub(super) struct Grants {
 
 impl Grants {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, server: &mut McpServer) {
+        self.midi.show(ui, server);
         if server.has_toolset("session") {
             ui.checkbox(&mut self.session, "Share Session playback positions");
             ui.checkbox(&mut self.launch, "Allow Session commands during playback");
+            ui.checkbox(
+                &mut self.allow_recorder,
+                "Review Session recording and scene capture requests",
+            );
+        }
+        if server.has_toolset("project") {
+            self.history.show_settings(ui);
         }
         if server.has_toolset("settings") {
             ui.checkbox(
                 &mut self.diagnostics,
                 "Share output rate, dropouts and DSP load",
             );
+            self.appearance.controls(ui);
         }
         if server.has_toolset("export") {
             ui.checkbox(&mut self.allow_export, "Review export requests");
@@ -58,13 +78,17 @@ impl Grants {
     }
 
     fn sync(
-        &self,
+        &mut self,
         server: &mut McpServer,
         playback: &Playback,
+        recording: &crate::record::RecordingState,
         session: &ProjectSession,
     ) -> io::Result<()> {
         server.set_session_runtime(if self.session {
-            playback.session_view(session)
+            playback.session_view(session).map(|mut view| {
+                recording.share_slot_capture(&mut view);
+                view
+            })
         } else {
             None
         })?;
@@ -75,7 +99,8 @@ impl Grants {
         })?;
         server.set_session_actions(if self.launch { SESSION_ACTIONS } else { &[] });
         server.set_export_requests_enabled(self.allow_export);
-        Ok(())
+        server.set_recorder_requests_enabled(self.allow_recorder);
+        self.history.sync(server, session)
     }
 
     pub(super) fn finish_export(
@@ -136,6 +161,8 @@ impl Desktop {
             self.scripts.clear_mcp_publication();
             self.mcp.scripts = Default::default();
         }
+        self.revoke_mcp_recording();
+        self.revoke_mcp_scene_capture();
         self.analysis.clear_mcp();
         self.downloads.clear_mcp();
         if self.mcp.host.writing.is_some()
@@ -144,12 +171,20 @@ impl Desktop {
             job.cancel();
         }
         self.playback.withdraw_session_requests();
+        self.settings.revert_mcp_theme();
         self.mcp.host = Grants::default();
         self.mcp.allow_transport = false;
         self.mcp.server = None;
     }
 
     pub(super) fn sync_mcp_grants(&mut self) -> io::Result<()> {
+        if !self.mcp.host.allow_recorder {
+            self.revoke_mcp_recording();
+            self.revoke_mcp_scene_capture();
+            if let Some(workspace) = &self.workspace {
+                self.mcp.host.recorder.revoke(workspace.session.stamp());
+            }
+        }
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &self.workspace) else {
             return Ok(());
         };
@@ -157,7 +192,15 @@ impl Desktop {
         self.analysis.sync_mcp(server)?;
         self.analysis.sync_sample_loads(server, session.stamp())?;
         self.downloads.sync_mcp(server, session.stamp())?;
-        self.mcp.host.sync(server, &self.playback, session)?;
+        self.mcp
+            .host
+            .sync(server, &self.playback, &self.recording, session)?;
+        server.set_midi_route_view(self.mcp.host.midi.view(
+            session.stamp().generation,
+            self.recording.selected_midi_source(),
+            !self.recording.busy() && self.modal.is_none() && self.after_export.is_none(),
+        ));
+        self.mcp.host.appearance.sync(server, &mut self.settings);
         if let Some(request) = &self.mcp.host.writing
             && (request.is_cancelled() || request.expected_stamp() != session.stamp())
             && let Some(job) = &self.export
@@ -179,12 +222,17 @@ impl Desktop {
         match request.action() {
             HostAction::Downloads(_) => self.downloads.submit_mcp(request, stamp, ctx),
             HostAction::Session(_) => self.playback.submit_session(&workspace.session, request),
+            HostAction::Recorder(_) => self.mcp.host.recorder.submit(request, stamp),
+            HostAction::Appearance(_) | HostAction::Theme(_) => {
+                self.mcp.host.appearance.submit(request, stamp)
+            }
             HostAction::SampleLoad(_) => {
                 self.mcp
                     .host
                     .samples
                     .submit(request, &self.analysis, &workspace.session)
             }
+            HostAction::ProjectHistory(_) => self.mcp.host.history.submit(request, stamp),
             HostAction::Export(_) if self.mcp.host.pending.is_none() && self.export.is_none() => {
                 self.mcp.host.pending = Some(request);
             }
@@ -193,6 +241,9 @@ impl Desktop {
     }
 
     pub(super) fn mcp_reviews(&mut self, ctx: &Context) {
+        if self.review_mcp_history(ctx) {
+            return;
+        }
         let Some(workspace) = self
             .workspace
             .as_mut()
@@ -201,6 +252,20 @@ impl Desktop {
             return;
         };
         let stamp = workspace.session.stamp();
+        let (shown, approved) = self.mcp.host.recorder.show(ctx, &workspace.session);
+        if shown {
+            if let Some(request) = approved {
+                if matches!(
+                    request.action(),
+                    HostAction::Recorder(ndms_mcp::RecorderAction::CaptureScene { .. })
+                ) {
+                    self.approve_mcp_scene_capture(ctx, request);
+                } else {
+                    self.approve_mcp_recording(ctx, request);
+                }
+            }
+            return;
+        }
         if self.downloads.show_mcp_confirmation(ctx, stamp) {
             return;
         }
@@ -209,11 +274,20 @@ impl Desktop {
             &self.analysis,
             &mut workspace.session,
             self.recording.busy(),
+            self.playback.beat,
         );
         if showed {
             if changed {
                 self.revision_changed(ctx);
             }
+            return;
+        }
+        if self
+            .mcp
+            .host
+            .appearance
+            .show(ctx, stamp, &mut self.settings)
+        {
             return;
         }
         let Some(request) = self.mcp.host.pending.take() else {

@@ -108,7 +108,10 @@ impl Path {
             Complex::new(0.0, 1.0),
         ];
         for k in 1..bins {
-            let power = frame.bins[0][k].norm_sqr() + frame.bins[1][k].norm_sqr();
+            let left = frame.bins[0][k];
+            let right = frame.bins[1][k];
+            let power = left.re.mul_add(left.re, left.im * left.im)
+                + right.re.mul_add(right.re, right.im * right.im);
             let magnitude = power.sqrt();
             frame.mag[k] = magnitude;
             frame.energy += power;
@@ -119,12 +122,13 @@ impl Path {
             let cross = frame.bins[0][k] * frame.previous[0][k].conj()
                 + frame.bins[1][k] * frame.previous[1][k].conj();
             let offset = (cross * UNDO_HOP[k % 4]).arg() / FRAC_PI_2;
-            let mag_product = magnitude * frame.prev_mag[k] + FLOOR;
+            let mag_product = magnitude.mul_add(frame.prev_mag[k], FLOOR);
             let delta = offset - frame.prev_offset[k];
-            let coherence = (cross.norm() / mag_product) / (1.0 + 3.5 * delta * delta);
+            let coherence = (cross.norm() / mag_product) / (3.5 * delta).mul_add(delta, 1.0);
             frame.prev_offset[k] = offset;
             frame.inst_freq[k] = k as f32 + offset;
-            frame.tonality[k] = smoothstep((coherence - 0.22) / 0.48);
+            let tone = ((coherence - 0.22) / 0.48).clamp(0.0, 1.0);
+            frame.tonality[k] = tone * tone * (-2.0_f32).mul_add(tone, 3.0);
         }
         frame.l2_slope = l2_slope_sq.sqrt();
         let rms = (frame.energy / bins.max(1) as f32).sqrt();

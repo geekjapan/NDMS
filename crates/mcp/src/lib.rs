@@ -2,25 +2,38 @@
 
 //! Opt-in local MCP transport. The owner thread keeps the live project and runs queued edits.
 
+mod appearance;
 mod host_request;
 mod local_catalog;
+mod project_history;
 mod protocol;
 mod sample_load;
+mod scene_capture;
 mod server;
+mod theme_validation;
 mod tools;
 mod user_tool;
 
+pub use appearance::{
+    AppearanceAction, AppearanceLook, AppearanceView, ThemeAction, ThemeReceipt, ThemeTemplates,
+};
 pub use host_request::{
     DownloadCatalog, DownloadEntry, DownloadOperation, DownloadRequest, DownloadResult,
     DownloadSource, DownloadStatus, ExportDepth, ExportFormat, ExportKind, ExportRequest,
-    HostAction, HostOutcome, HostRequest, HostRequestError, SessionAction, SessionActionKind,
+    HostAction, HostOutcome, HostRequest, HostRequestError, RecorderAction, SessionAction,
+    SessionActionKind,
 };
 pub use local_catalog::{
     ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
     TempoSource, Timbre,
 };
+pub use project_history::{
+    ProjectHistoryAction, ProjectHistoryView, ProjectVersion, VersionMetadata,
+};
 pub use sample_load::{PreparedSampleLoad, SampleDestination, SampleLoadRequest, SampleLoadWork};
 pub use server::McpServer;
+pub use theme_validation::{ThemeDraft, theme_template};
+pub use tools::midi_routes::{MidiRouteView, SelectedMidiInput};
 pub use tools::{
     ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,
     SessionSlotView, Toolsets,

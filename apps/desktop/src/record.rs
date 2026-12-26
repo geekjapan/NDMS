@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod capture;
+mod mcp;
+pub(crate) use capture::midi_source_uid;
 mod slot;
 
 use std::path::{Path, PathBuf};
@@ -27,6 +29,8 @@ pub(crate) struct RecordingState {
     recovery_root: Option<PathBuf>,
     active_slot: Option<slot::Active>,
     slot_landing: Option<slot::Landing>,
+    mcp_authorization: Option<mcp::Authorization>,
+    mcp_active: bool,
 }
 
 #[derive(Default)]
@@ -90,6 +94,20 @@ impl RecordingState {
 
     pub(crate) fn reveal(&mut self) {
         self.open = true;
+    }
+
+    pub(crate) fn selected_midi_source(&self) -> Option<(i32, bool)> {
+        let id = self.settings.midi_device?;
+        let present = self.devices.as_ref().is_some_and(|inventory| {
+            inventory
+                .midi
+                .inputs
+                .iter()
+                .filter(|port| port.id == id)
+                .count()
+                == 1
+        });
+        Some((id, present))
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -202,6 +220,7 @@ impl Desktop {
             }
             RecordingAction::Stop => {
                 if matches!(self.recording.phase, Phase::Authorizing(..)) {
+                    self.finish_mcp_authorization(Err(ndms_mcp::HostRequestError::Denied));
                     self.recording.phase = Phase::Idle;
                     self.recording.message = Some("Recording canceled.".into());
                 }
@@ -382,18 +401,26 @@ impl Desktop {
 
     pub(crate) fn recording_tick(&mut self, ctx: &Context) {
         self.tick_slot_landing();
+        self.check_mcp_recording_authorization();
         if let Phase::Authorizing(receiver, expected, intent) = &self.recording.phase {
             let (expected, intent) = (*expected, *intent);
             match receiver.try_recv() {
                 Ok(result) => {
                     self.recording.phase = Phase::Idle;
-                    self.recording.message = result
+                    let result = result
                         .map_err(|error| error.to_string())
-                        .and_then(|()| self.start_intent(expected, intent))
-                        .err();
+                        .and_then(|()| self.start_intent(expected, intent));
+                    self.finish_mcp_authorization(
+                        result
+                            .as_ref()
+                            .map(|_| ())
+                            .map_err(|_| ndms_mcp::HostRequestError::Unavailable),
+                    );
+                    self.recording.message = result.err();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.recording.phase = Phase::Idle;
+                    self.finish_mcp_authorization(Err(ndms_mcp::HostRequestError::Unavailable));
                     self.recording.message = Some("Microphone permission did not complete.".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -430,6 +457,7 @@ impl Desktop {
                 Ok(finished) => {
                     self.recording.open = true;
                     if let Some(active) = self.recording.active_slot.take() {
+                        self.recording.mcp_active = false;
                         let journal = journal.clone();
                         self.recording.phase = Phase::Idle;
                         self.finish_slot_recording(ctx, active, finished, &journal);
@@ -455,6 +483,7 @@ impl Desktop {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.recording.active_slot = None;
+                    self.recording.mcp_active = false;
                     self.recording.message = Some(format!(
                         "The recording worker stopped. Recovery journal: {}",
                         journal.display()

@@ -2,8 +2,9 @@
 
 use std::sync::{Arc, Weak};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::midi_geometry::MAX_LINEAR_NOTE_FIELDS;
 use crate::{MidiNoteGeometry, ProjectDocument, ProjectError, projection};
 
 /// The exact previous representation, including a missing field or an explicit null.
@@ -67,26 +68,47 @@ impl ProjectDocument {
         clip: usize,
         starts: Vec<(usize, f64)>,
     ) -> Result<NoteStarts, ProjectError> {
+        let notes = note_rows(&self.manifest, track, clip)?;
+        let mut previous_index = None;
+        for &(index, start) in &starts {
+            if !start.is_finite()
+                || start < 0.
+                || previous_index.is_some_and(|previous| previous >= index)
+                || !notes.get(index).is_some_and(Value::is_object)
+            {
+                return Err(invalid());
+            }
+            previous_index = Some(index);
+        }
+        let warnings = self.note_warnings(None)?;
+        let previous = self.retained_manifest();
+        let notes = self.note_rows_mut(track, clip);
         let values = starts
-            .into_iter()
-            .map(|(index, start)| {
-                if !start.is_finite() || start < 0. {
-                    return Err(invalid());
-                }
-                Ok((index, NoteStartValue(Some(Value::from(start)))))
+            .iter()
+            .map(|&(index, start)| {
+                let next = Value::from(start);
+                let note = notes[index].as_object_mut().expect("patch already checked");
+                let old = match start_field_mut(note) {
+                    Some(start) => Some(std::mem::replace(start, next)),
+                    None => note.insert("start".into(), next),
+                };
+                (index, NoteStartValue(old))
             })
-            .collect::<Result<_, _>>()?;
+            .collect();
+        if let Some(geometry) = self.midi_geometry.cached_mut(track, clip) {
+            for (index, start) in starts {
+                geometry[index].start = Some(start);
+            }
+        }
         let mut patch = NoteStarts::from_preimages(track, clip, values);
-        self.exchange_note_starts(&mut patch)?;
+        self.finish_note_exchange(&mut patch, previous, warnings);
         Ok(patch)
     }
 
     /// Exchange a previously captured inverse with the current note starts.
     pub fn exchange_note_starts(&mut self, patch: &mut NoteStarts) -> Result<(), ProjectError> {
         let (track, clip) = patch.clip_position();
-        let notes = self.manifest["tracks"][track]["midiClips"][clip]["notes"]
-            .as_array()
-            .ok_or_else(invalid)?;
+        let notes = note_rows(&self.manifest, track, clip)?;
         if !patch.values.windows(2).all(|pair| pair[0].0 < pair[1].0)
             || !patch
                 .values
@@ -95,17 +117,7 @@ impl ProjectDocument {
         {
             return Err(invalid());
         }
-        let warnings = if let Some(exchange) = &patch.warnings
-            && Arc::ptr_eq(&self.warnings, &exchange.expected)
-        {
-            exchange.saved.clone()
-        } else {
-            // Arrangement note starts are outside the diagnostic schema.
-            // Check all actual referenced files before changing the raw document.
-            let mut warnings = self.import_warnings.clone();
-            warnings.extend(projection::inspect(self)?);
-            warnings.into()
-        };
+        let warnings = self.note_warnings(patch.warnings.as_ref())?;
 
         if let Some(geometry) = self.midi_geometry.cached_mut(track, clip) {
             for (index, value) in &patch.values {
@@ -118,8 +130,7 @@ impl ProjectDocument {
                 .then(|| exchange.saved.upgrade())
                 .flatten()
         });
-        let previous =
-            (Arc::strong_count(&self.manifest) > 1).then(|| Arc::downgrade(&self.manifest));
+        let previous = self.retained_manifest();
         if let Some(retained) = retained {
             // The inverse already exists in another live snapshot. Keep the
             // exact current values for Redo without copying either whole tree.
@@ -128,12 +139,49 @@ impl ProjectDocument {
             }
             self.manifest = retained;
         } else {
-            let manifest = Arc::make_mut(&mut self.manifest);
-            let notes = manifest["tracks"][track]["midiClips"][clip]["notes"]
-                .as_array_mut()
-                .expect("the note edit preserves the clip shape");
-            swap(notes, &mut patch.values);
+            swap(self.note_rows_mut(track, clip), &mut patch.values);
         }
+        self.finish_note_exchange(patch, previous, warnings);
+        Ok(())
+    }
+
+    fn note_rows_mut(&mut self, track: usize, clip: usize) -> &mut [Value] {
+        Arc::make_mut(&mut self.manifest)
+            .get_mut("tracks")
+            .and_then(|tracks| tracks.get_mut(track))
+            .and_then(|track| track.get_mut("midiClips"))
+            .and_then(|clips| clips.get_mut(clip))
+            .and_then(|clip| clip.get_mut("notes"))
+            .and_then(Value::as_array_mut)
+            .expect("the note edit preserves the clip shape")
+    }
+
+    fn note_warnings(
+        &self,
+        exchange: Option<&WarningExchange>,
+    ) -> Result<Arc<[String]>, ProjectError> {
+        if let Some(exchange) = exchange
+            && Arc::ptr_eq(&self.warnings, &exchange.expected)
+        {
+            return Ok(exchange.saved.clone());
+        }
+        // Arrangement note starts are outside the diagnostic schema.
+        // Check all actual referenced files before changing the raw document.
+        let mut warnings = self.import_warnings.clone();
+        warnings.extend(projection::inspect(self)?);
+        Ok(warnings.into())
+    }
+
+    fn retained_manifest(&self) -> Option<Weak<Value>> {
+        (Arc::strong_count(&self.manifest) > 1).then(|| Arc::downgrade(&self.manifest))
+    }
+
+    fn finish_note_exchange(
+        &mut self,
+        patch: &mut NoteStarts,
+        previous: Option<Weak<Value>>,
+        warnings: Arc<[String]>,
+    ) {
         patch.manifests = previous.map(|saved| ManifestExchange {
             expected: Arc::downgrade(&self.manifest),
             saved,
@@ -143,8 +191,14 @@ impl ProjectDocument {
             expected: self.warnings.clone(),
             saved: previous_warnings,
         });
-        Ok(())
     }
+}
+
+fn note_rows(manifest: &Value, track: usize, clip: usize) -> Result<&[Value], ProjectError> {
+    manifest["tracks"][track]["midiClips"][clip]["notes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(invalid)
 }
 
 fn invalid() -> ProjectError {
@@ -156,7 +210,7 @@ fn swap(notes: &mut [Value], values: &mut [(usize, NoteStartValue)]) {
         let note = notes[*index]
             .as_object_mut()
             .expect("patch already checked");
-        if let Some(start) = note.get_mut("start") {
+        if let Some(start) = start_field_mut(note) {
             if let Some(next) = value {
                 std::mem::swap(start, next);
             } else {
@@ -165,5 +219,15 @@ fn swap(notes: &mut [Value], values: &mut [(usize, NoteStartValue)]) {
         } else if let Some(next) = value.take() {
             note.insert("start".into(), next);
         }
+    }
+}
+
+#[inline]
+fn start_field_mut(note: &mut Map<String, Value>) -> Option<&mut Value> {
+    if note.len() <= MAX_LINEAR_NOTE_FIELDS {
+        note.iter_mut()
+            .find_map(|(key, value)| (key == "start").then_some(value))
+    } else {
+        note.get_mut("start")
     }
 }

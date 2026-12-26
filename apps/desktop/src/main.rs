@@ -712,6 +712,15 @@ impl Desktop {
                 return false;
             }
         };
+        self.adopt_saved_copy(ctx, destination, document)
+    }
+
+    fn adopt_saved_copy(
+        &mut self,
+        ctx: &Context,
+        destination: &Path,
+        document: ProjectDocument,
+    ) -> bool {
         let path = document.root().to_path_buf();
         let workspace = self.workspace.as_mut().expect("workspace already checked");
         match workspace.session.mark_saved_as(document) {
@@ -962,6 +971,24 @@ impl Desktop {
             if workspace.session.stamp() != before {
                 self.revision_changed(ctx);
             }
+            for request in host_requests {
+                self.route_mcp_request(ctx, request);
+            }
+        } else if self.modal.is_none()
+            && self.recording.has_slot_recording()
+            && self.after_export.is_none()
+        {
+            #[cfg(target_os = "macos")]
+            self.mcp.scripts.cancel_run();
+            let mut host_requests = Vec::new();
+            server.poll_during_session_recording(
+                &mut workspace.session,
+                TransportView {
+                    playing: self.playback.playing,
+                    position_beats: self.playback.beat,
+                },
+                |_, request| host_requests.push(request),
+            );
             for request in host_requests {
                 self.route_mcp_request(ctx, request);
             }
@@ -1471,8 +1498,11 @@ impl Desktop {
         }
         self.recording_tick(ctx);
         if !self.recording.session_capture() {
-            while self.playback.recording_session_event().is_some() {}
+            while let Some(event) = self.playback.recording_session_event() {
+                self.playback.accept_scene_snapshot_event(event);
+            }
         }
+        self.tick_mcp_scene_capture(ctx);
         self.tick_export(ctx);
         self.tick_mcp(ctx);
         self.tick_remote(ctx, false);

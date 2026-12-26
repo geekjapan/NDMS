@@ -59,6 +59,9 @@ pub unsafe extern "C" fn nota_clip_set_warp_markers(
         let length = points.last().ok_or(INVALID)?.1;
         e.edit_manifest(|manifest| {
             let clip = a.content_mut(manifest)?;
+            clip.as_object_mut()
+                .ok_or(INVALID)?
+                .remove("warpSourceWindow");
             clip["warpMarkers"] = Value::Array(
                 points
                     .into_iter()
@@ -133,6 +136,9 @@ pub extern "C" fn nota_clip_set_warp(
         e.edit_manifest(|manifest| {
             let clip = a.content_mut(manifest)?;
             if let Some((offset, frames, width)) = seed {
+                clip.as_object_mut()
+                    .ok_or(INVALID)?
+                    .remove("warpSourceWindow");
                 clip["warpMarkers"] =
                     json!([{"src":offset,"beat":0.0},{"src":offset+frames,"beat":width}]);
                 clip["warpBeats"] = json!(width);
@@ -160,6 +166,11 @@ pub extern "C" fn nota_clip_set_warp_length(
         let a = ClipAddress::resolve(e, track, clip)?.audio()?;
         e.edit_manifest(|manifest| {
             let clip = a.content_mut(manifest)?;
+            if field(clip, "warpBeats", 0.0) != beats {
+                clip.as_object_mut()
+                    .ok_or(INVALID)?
+                    .remove("warpSourceWindow");
+            }
             if let Some(markers) = clip["warpMarkers"].as_array_mut()
                 && let Some(mut endpoint) = markers.pop()
             {

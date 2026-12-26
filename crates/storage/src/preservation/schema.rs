@@ -55,12 +55,36 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             _ => Opaque,
         },
         "TrackDto" => match key {
-            "type" | "name" | "volume" | "pan" | "mute" | "solo" | "muteBeforeSolo" | "armed"
-            | "cue" | "returnIndex" | "groupId" | "mainOutput" | "colorIndex" | "pianoFold"
-            | "editLink" | "recordInput" | "monitor" | "inputChannels" | "inputFirst"
-            | "inputWidth" | "midiFrom" | "midiFromTracks" | "midiInputUid"
-            | "midiInputChannel" | "midiOffsetMs" | "articulationMap" | "sends"
-            | "sessionNoStop" | "frozenState" => Leaf,
+            "type"
+            | "name"
+            | "volume"
+            | "pan"
+            | "mute"
+            | "solo"
+            | "muteBeforeSolo"
+            | "armed"
+            | "cue"
+            | "returnIndex"
+            | "groupId"
+            | "mainOutput"
+            | "colorIndex"
+            | "pianoFold"
+            | "editLink"
+            | "recordInput"
+            | "monitor"
+            | "inputChannels"
+            | "inputFirst"
+            | "inputWidth"
+            | "midiFrom"
+            | "midiFromTracks"
+            | "midiInputUid"
+            | "midiInputChannel"
+            | "midiInputAllChannels"
+            | "midiOffsetMs"
+            | "articulationMap"
+            | "sends"
+            | "sessionNoStop"
+            | "frozenState" => Leaf,
             "midiInputs" => Array("MidiInputRouteDto"),
             "instrument" => Object("InstrumentDto"),
             "midiEffects" => Array("MidiDeviceDto"),
@@ -163,6 +187,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             "loopTiming" => Object("AudioLoopTimingDto"),
             "loop" => Object("ArrangementClipLoopDto"),
             "warpMarkers" => Array("WarpMarkerDto"),
+            "warpSourceWindow" => Object("WarpSourceWindow"),
             "volumeEnvelope" => Array("AutomationPointDto"),
             "panEnvelope" => Array("AutomationPointDto"),
             "retainedTiming" => Object("RetainedAudioTimingDto"),
@@ -182,6 +207,10 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
         "ClipAdsrDto" => match key {
             "attack" | "decay" | "sustain" | "release" | "attackCurve" | "decayCurve"
             | "releaseCurve" => Leaf,
+            _ => Opaque,
+        },
+        "WarpSourceWindow" => match key {
+            "playStart" | "playEnd" | "startBeat" => Leaf,
             _ => Opaque,
         },
         "WarpMarkerDto" => match key {

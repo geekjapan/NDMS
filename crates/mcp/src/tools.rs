@@ -17,6 +17,7 @@ mod automation;
 mod device;
 pub(crate) mod dsp_source;
 pub(crate) mod launcher;
+pub(crate) mod midi_routes;
 pub(crate) mod mixer;
 
 pub use dsp_source::{ApprovedDeviceSource, CustomDeviceStatus};
@@ -94,12 +95,18 @@ pub(crate) enum Access {
     DspSource,
     Meters,
     AudioInputs,
+    MidiRoutes,
+    MidiInputEdit,
+    MidiRoleEdit,
+    MidiRoleDelete,
     Diagnostics,
     CpuLoad,
     MonitorControl,
     HostChange,
     HostDestroy,
     DownloadCatalog,
+    ProjectHistory,
+    AppearanceView,
     SampleInstrumentInfo,
     Transport,
     Change,
@@ -116,6 +123,10 @@ pub(crate) struct Tool {
 
 fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
     match kind.trim_end_matches('?') {
+        "midi_inputs" => json!({"type":"array","maxItems":16,"items":{"type":"object",
+            "properties":{"uid":{"type":"string"},"channels":{"type":"array","minItems":1,"maxItems":16,
+            "items":{"type":"integer","minimum":1,"maximum":16}}},
+            "required":["uid","channels"],"additionalProperties":false}}),
         "rhythm_steps" => {
             json!({"type":"array","maxItems":16,"items":{"type":"object","properties":{
             "index":{"type":"integer","minimum":0,"maximum":15},"velocity":{"type":"number"},"accent":{"type":"boolean"}
@@ -164,6 +175,7 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         },"required":["beat","value","curve"],"additionalProperties":false}})
         }
         "any" => json!({}),
+        "nullable_string" => json!({"type":["string","null"]}),
         "edits" => json!({"type": "array", "minItems": 1, "maxItems": MAX_EDITS, "items": {
             "type": "object", "properties": {
                 "name": {"enum": catalog(toolsets).map(|tool| tool.name).filter(|name| BATCH_TOOLS.contains(name)).collect::<Vec<_>>()},
@@ -190,8 +202,8 @@ impl Tool {
             "name": self.name, "description": self.description,
             "inputSchema": {"type": "object", "properties": fields.collect::<serde_json::Map<_, _>>(),
                 "required": required, "additionalProperties": false},
-            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog | Access::SampleInstrumentInfo),
-                "destructiveHint": matches!(self.access, Access::Destroy | Access::HostDestroy)}
+            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::MidiRoutes | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog | Access::AppearanceView | Access::SampleInstrumentInfo | Access::ProjectHistory),
+                "destructiveHint": matches!(self.access, Access::Destroy | Access::HostDestroy | Access::MidiRoleDelete)}
         })
     }
 
@@ -219,10 +231,13 @@ impl Tool {
                 "number" => value.is_number(),
                 "boolean" => value.is_boolean(),
                 "string" => value.is_string(),
+                "nullable_string" => value.is_string() || value.is_null(),
                 "object" | "device" => value.is_object(),
                 "rhythm_rows" => value.as_object().is_some_and(|rows| rows.len() <= 8),
                 "rhythm_values" => value.as_object().is_some_and(|values| values.len() <= 64),
-                "rhythm_steps" => value.as_array().is_some_and(|steps| steps.len() <= 16),
+                "rhythm_steps" | "midi_inputs" => {
+                    value.as_array().is_some_and(|steps| steps.len() <= 16)
+                }
                 "array" | "raw" | "points" | "controller_points" | "sections" | "notes"
                 | "edits" | "track_ids" | "download_ids" => value
                     .as_array()
@@ -253,6 +268,7 @@ static TOOLS: &[Tool] = &[
         SessionView,
         "Read the project's Session launcher and its owner-supplied live slot state."
     ),
+    tool!("add_session_audio_file", ["session"], HostChange, "Load an approved sample reference into a Session audio slot after desktop confirmation.", "trackId":"integer","scene":"integer","path":"string"),
     tool!("add_session_midi_clip", ["session"], Change, "Create a looping MIDI clip in an empty Session slot.", "trackId":"integer","scene":"integer","lengthBeats":"number?"),
     tool!("clear_session_slot", ["session"], Destroy, "Clear the clip in a Session slot, or return false if it is empty.", "trackId":"integer","scene":"integer"),
     tool!("copy_session_slot", ["session"], Destroy, "Copy or move a Session slot to an empty slot on a track of the same kind.", "srcTrackId":"integer","srcScene":"integer","dstTrackId":"integer","dstScene":"integer","move":"boolean?"),
@@ -271,6 +287,15 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("set_sections", ["project"], Change, "Replace the arrangement sections in one undo step.", "sections":"sections"),
     tool!("set_time_signature", ["core"], Change, "Set the project's initial time signature.", "numerator":"integer","denominator":"integer"),
+    tool!(
+        "list_versions",
+        ["project"],
+        ProjectHistory,
+        "List the owner's published project history and current version."
+    ),
+    tool!("save_version", ["project"], HostChange, "Ask the owner to pick a fresh copy and save a version of the open project.", "note":"string?"),
+    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to open the selected version in a fresh bundle. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?"),
+    tool!("annotate_version", ["project"], HostChange, "Ask the owner to name, note or star a saved version. Empty text clears a field.", "versionId":"string","label":"string?","note":"string?","starred":"boolean?"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
     tool!("set_loop", ["core"], Change, "Set the arrangement loop region and enabled state.", "enabled":"boolean","startBeat":"number","endBeat":"number"),
     tool!("set_master_volume", ["mixer"], Change, "Set the master linear fader gain from 0 to 1.", "volume":"number"),
@@ -363,6 +388,18 @@ static TOOLS: &[Tool] = &[
     tool!("set_launch_quant", ["session"], Change, "Set Session launch quantization in beats (0 = immediate).", "beats":"number"),
     tool!("set_session_follow", ["session"], Change, "Enable or disable Session follow actions.", "on":"boolean"),
     tool!("set_session_record_length", ["session"], Change, "Save the requested Session recording length in beats (0 = until stopped).", "beats":"number"),
+    tool!("set_session_slot_take_length", ["session"], Change, "Prepare the length for the next take in an empty Session slot.", "trackId":"integer","scene":"integer","mode":"string","bars":"integer?","beats":"integer?"),
+    tool!("set_session_slot_landing_rule", ["session"], Change, "Set the Session scene to follow a newly recorded take.", "trackId":"integer","scene":"integer","action":"string","targetScene":"integer?","quantBeats":"number?"),
+    tool!("capture_scene", ["session"], HostChange, "Request owner approval to insert a scene containing the currently playing Session clips.", "at":"integer"),
+    tool!("record_session_slot", ["session"], HostChange, "Request owner approval to record into an empty armed Session slot.", "trackId":"integer","scene":"integer"),
+    tool!("record_session_scene", ["session"], HostChange, "Request owner approval to record into the first eligible armed slot in a Session scene.", "scene":"integer"),
+    tool!("stop_session_record_slot", ["session"], HostChange, "Request owner approval to stop recording the track's Session slot.", "trackId":"integer"),
+    tool!(
+        "stop_session_record",
+        ["session"],
+        HostChange,
+        "Request owner approval to stop the current Session take."
+    ),
     tool!("insert_scene", ["session"], Change, "Insert a new empty scene row before the given index.", "at":"integer"),
     tool!("duplicate_scene", ["session"], Change, "Copy a scene and its slots to a new row below it.", "scene":"integer"),
     tool!("move_scene", ["session"], Change, "Move a scene with its clips and settings to another row.", "from":"integer","to":"integer"),
@@ -415,7 +452,38 @@ static TOOLS: &[Tool] = &[
         AudioInputs,
         "List the approved capture device's already available inputs."
     ),
+    tool!("get_track_midi_input", ["mixer"], MidiRoutes, "Read an instrument track's saved MIDI input channels and any owner-shared input handle.", "trackId":"integer"),
+    tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set a stopped instrument track's MIDI input to All inputs or the selected input handle. Channel 0 means all channels. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?", "inputs":"midi_inputs?"),
+    tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved external routes and internal MIDI sources. External output connections are unavailable on this desktop.", "source":"string?", "destination":"string?"),
+    tool!("get_external_midi", ["arrangement"], MidiRoutes, "Read an External MIDI track's saved role and channel. Desktop output and telemetry are unavailable.", "trackId":"integer"),
+    tool!(
+        "list_midi_output_roles",
+        ["arrangement"],
+        MidiRoutes,
+        "Read saved output roles, configured or unbound status, and tracks using them."
+    ),
+    tool!("create_midi_output_role", ["arrangement"], MidiRoleEdit, "Create an unbound project MIDI output role.", "name":"string", "outputUid":"string?"),
+    tool!("rename_midi_output_role", ["arrangement"], MidiRoleEdit, "Rename a saved MIDI output role by its published handle or name.", "role":"string","name":"string"),
+    tool!("delete_midi_output_role", ["arrangement"], MidiRoleDelete, "Delete an unused MIDI output role by its published handle or name.", "role":"string"),
     tool!("get_track_input", ["mixer"], AudioInputs, "Read a track's saved hardware input and its availability.", "trackId":"integer"),
+    tool!(
+        "list_themes",
+        ["settings"],
+        AppearanceView,
+        "Read the desktop's published built-in appearance options and current look."
+    ),
+    tool!("set_look", ["settings"], HostChange, "Request owner approval to store the New or Classic desktop look.", "look":"string"),
+    tool!("apply_theme", ["settings"], HostChange, "Request owner approval to wear and store a built-in desktop appearance from list_themes.", "id":"string"),
+    tool!("get_theme", ["settings"], AppearanceView, "Read the owner-published NDMS built-in theme template as JSON.", "id":"string","look":"string?"),
+    tool!("try_on_theme", ["settings"], HostChange, "Request a temporary preview of supported desktop colours and radii. The owner reviews each change.", "theme":"string"),
+    tool!(
+        "revert_try_on",
+        ["settings"],
+        HostChange,
+        "Request owner approval to end a temporary desktop theme preview."
+    ),
+    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save validated standalone theme JSON to a new file.", "theme":"string","overwrite":"boolean?"),
+    tool!("validate_theme", ["settings"], Reference, "Validate inline theme JSON syntax, formatting, font declarations, radii, contrast and colour distance.", "theme":"string"),
     tool!(
         "get_theme_catalogue",
         ["settings"],
@@ -542,6 +610,13 @@ static TOOLS: &[Tool] = &[
         Read,
         "Read playback position, tempo and loop state."
     ),
+    tool!(
+        "get_project_key",
+        ["library"],
+        Read,
+        "Read the project key as a short name, or null if it is unset."
+    ),
+    tool!("set_project_key", ["library"], Change, "Set the project key, or clear it with empty text or null.", "key":"nullable_string"),
     tool!("set_tempo", ["core"], Change, "Set the manual project tempo in BPM.", "bpm":"number"),
     tool!(
         "undo",
@@ -683,6 +758,7 @@ pub(crate) fn query(
             .map_err(|_| "Project tempo map is invalid".to_string())
     };
     match name {
+        "get_project_key" => Ok(json!(session.document().project_key().map(|key| key.short()))),
         "get_rhythm" => rhythm::query(args, session, state),
         "get_rhythm_macros" | "get_rhythm_voice_fx" => rhythm::effects::query(name, args, session),
         "get_twin_pattern" => twin::query(args, session),
@@ -1017,6 +1093,8 @@ pub(crate) fn edit(
         | "set_launch_quant"
         | "set_session_follow"
         | "set_session_record_length"
+        | "set_session_slot_take_length"
+        | "set_session_slot_landing_rule"
         | "insert_scene"
         | "duplicate_scene"
         | "move_scene"
@@ -1096,6 +1174,21 @@ pub(crate) fn edit(
         | "move_midi_rack_chain_device"
         | "duplicate_rack_chain"
         | "move_rack_chain_midi_fx" => device::edit(name, args, session, expected, transport),
+        "set_project_key" => {
+            let key = args["key"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    ndms_project::ProjectKey::parse(value)
+                        .ok_or("Invalid musical key. Try Am, C or F# minor.")
+                })
+                .transpose()?;
+            apply(session, &[Command::SetProjectKey { key }])?;
+            Ok(json!(
+                session.document().project_key().map(|key| key.short())
+            ))
+        }
         "apply_edits" => {
             let edits = items(&args["edits"]);
             if edits.is_empty() {
@@ -1235,9 +1328,10 @@ pub(crate) fn read_resource(uri: &str) -> Option<Value> {
 
 pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
     if name == "get_theme_catalogue" {
-        // Nota DAW ea4778c2, ThemeAccess.Catalogue. Copyright 2026 Nota DAW contributors, AGPL-3.0-only.
-        return serde_json::from_str(include_str!("../resources/theme-catalogue.json"))
-            .map_err(|_| "The bundled theme catalogue is invalid".into());
+        return Ok(crate::theme_validation::catalogue().clone());
+    }
+    if name == "validate_theme" {
+        return crate::theme_validation::query(args["theme"].as_str().unwrap_or_default());
     }
     if name == "list_dsp_library" {
         return Ok(json!(ndms_custom::intrinsics::all().iter().filter(|intrinsic| intrinsic.is_supported()).map(|intrinsic| {

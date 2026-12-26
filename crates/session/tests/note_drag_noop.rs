@@ -100,3 +100,43 @@ fn same_start_does_not_skip_normalizing_null_or_validating_note_length() {
         Value::Null
     );
 }
+
+#[test]
+fn duplicate_target_is_ordered_even_when_its_last_command_matches_the_original() {
+    let mut session = session(json!([{"lengthBeats": 4, "notes": [
+        {"pitch": 60, "start": 0.25, "length": 0.75, "future": {"value": "preserve"}},
+        {"pitch": 61, "start": 0.75, "length": 0.5}
+    ]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let first = session.note_id(clip, 0).unwrap();
+    let second = session.note_id(clip, 1).unwrap();
+    let original = session.document().clone();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::MoveNote {
+                    note: first,
+                    start: 1.0,
+                },
+                Command::MoveNote {
+                    note: second,
+                    start: 1.5,
+                },
+                Command::MoveNote {
+                    note: first,
+                    start: 0.25,
+                },
+            ],
+        )
+        .unwrap();
+    let notes = &session.document().manifest()["tracks"][0]["midiClips"][0]["notes"];
+    assert_eq!(notes[0]["start"], json!(0.25));
+    assert_eq!(notes[0]["future"], json!({"value": "preserve"}));
+    assert_eq!(notes[1]["start"], json!(1.5));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), original.manifest());
+    assert!(!session.can_undo());
+    assert!(session.can_redo());
+}

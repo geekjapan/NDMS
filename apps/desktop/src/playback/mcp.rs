@@ -241,14 +241,12 @@ mod tests {
         control.read_slot(stamp(&session), 0).unwrap();
         audio.process(&mut []);
         let mut slots = BTreeMap::new();
-        let snapshot = control.snapshot();
         super::super::poll_studio(
             &mut control,
             &session,
-            snapshot,
             &mut Default::default(),
+            &mut None,
             &mut slots,
-            &mut 0,
             &mut None,
         );
         let views = slot_views(&session, &slots).unwrap();

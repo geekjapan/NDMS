@@ -18,6 +18,25 @@ fn sqrt_hann_kernel(distance: f32) -> f32 {
     }
 }
 
+// Match the reference's four-bin products and fused scalar tail. Different
+// rounding changes how a peak's mass is split across phase-accumulating bins.
+fn partial_mass(magnitudes: &[f32], tonality: &[f32]) -> f32 {
+    let (magnitude_lanes, magnitude_tail) = magnitudes.as_chunks::<4>();
+    let (tone_lanes, tone_tail) = tonality.as_chunks::<4>();
+    let mut mass = 0.0;
+    for (magnitudes, tones) in magnitude_lanes.iter().zip(tone_lanes) {
+        let weights = tones.map(|tone| 0.75_f32.mul_add(tone, 0.25));
+        for (&magnitude, weight) in magnitudes.iter().zip(weights) {
+            mass += (magnitude * magnitude) * weight;
+        }
+    }
+    for (&magnitude, &tone) in magnitude_tail.iter().zip(tone_tail) {
+        let weight = 0.75_f32.mul_add(tone, 0.25);
+        mass = (magnitude * magnitude).mul_add(weight, mass);
+    }
+    mass
+}
+
 fn kernel_weights(bins: usize, center: f32) -> impl Iterator<Item = (usize, f32)> {
     let base = center.round() as i32;
     ((base - 2).max(1)..=(base + 2).min(bins as i32 - 1)).map(move |k| {
@@ -114,9 +133,7 @@ impl Path {
             };
             let left = left.clamp(1, center);
             let right = right.clamp(center + 1, bins);
-            let mass = (left..right)
-                .map(|k| mag[k] * mag[k] * (0.25 + 0.75 * frame.tonality[k]))
-                .sum::<f32>();
+            let mass = partial_mass(&mag[left..right], &frame.tonality[left..right]);
             peaks[i].left = left as i32;
             peaks[i].right = right as i32;
             peaks[i].mass = mass;

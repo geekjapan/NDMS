@@ -5,14 +5,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ndms_mcp::{
-    ApprovedDeviceSource, ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog,
-    AssetStatus, AudioInputView, CpuLoad, CustomDeviceStatus, DownloadCatalog, DownloadEntry,
-    DownloadSource, EngineDiagnosticsView, HostRequestError, McpServer, MeterLevels, MeterView,
-    SessionActionKind, SessionRuntimeView, Toolsets, TransportView, UserTool,
+    AppearanceLook, AppearanceView, ApprovedDeviceSource, ApprovedModelInventory, ApprovedSample,
+    ApprovedSampleCatalog, AssetStatus, AudioInputView, CpuLoad, CustomDeviceStatus,
+    DownloadCatalog, DownloadEntry, DownloadSource, EngineDiagnosticsView, HostRequestError,
+    McpServer, MeterLevels, MeterView, SessionActionKind, SessionRuntimeView, Toolsets,
+    TransportView, UserTool,
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{DeviceKind, ProjectSession};
 use serde_json::json;
+
+#[path = "support/theme.rs"]
+mod theme;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -64,7 +68,37 @@ fn publish(
     let stamp = session.stamp();
     let track = session.track_id(0).ok_or("Missing fixture track")?;
     server.enable_transport_commands(true);
+    if server.has_toolset("project") {
+        let version = ndms_mcp::ProjectVersion::from_metadata(ndms_mcp::VersionMetadata {
+            id: "fixture-1",
+            parent: None,
+            saved_at: "2026-01-01T00:00:00Z",
+            label: None,
+            note: None,
+            starred: false,
+            current: true,
+            can_open: true,
+        })
+        .ok_or("Invalid fixture version")?;
+        server.set_project_history(Some(ndms_mcp::ProjectHistoryView {
+            stamp,
+            saved: true,
+            allow_requests: true,
+            allow_annotation: true,
+            versions: vec![version].into(),
+        }))?;
+    }
+    if server.has_toolset("mixer") || server.has_toolset("arrangement") {
+        server.set_midi_route_view(Some(ndms_mcp::MidiRouteView {
+            generation: stamp.generation,
+            selected_input: None,
+            allow_input_edit: true,
+            allow_role_edit: true,
+            allow_role_delete: true,
+        }));
+    }
     if server.has_toolset("session") {
+        server.set_recorder_requests_enabled(true);
         server.set_session_runtime(Some(SessionRuntimeView {
             stamp,
             position_beats: 0.,
@@ -102,6 +136,13 @@ fn publish(
         server.enable_monitor_control(true);
     }
     if server.has_toolset("settings") {
+        server.set_appearance_view(Some(AppearanceView {
+            stored: AppearanceLook::New,
+            worn: AppearanceLook::New,
+        }));
+        server.set_appearance_requests_enabled(true);
+        server.set_theme_templates(Some(theme::templates()), None);
+        server.set_theme_save_enabled(true);
         server.set_engine_diagnostics(Some(EngineDiagnosticsView {
             stamp,
             sample_rate: 48_000,
@@ -147,13 +188,14 @@ fn publish(
             0,
         )?))?;
     }
-    if server.has_toolset("instruments") {
+    let instruments = server.has_toolset("instruments");
+    if instruments || server.has_toolset("session") {
         let references = if server.has_toolset("library") {
             vec!["ndms-sample:inventory-audio".into()]
         } else {
             Vec::new()
         };
-        server.set_sample_load_publication(session.stamp(), true, &references)?;
+        server.set_sample_load_publication(session.stamp(), instruments, &references)?;
     }
     if cfg!(feature = "local-models") && server.has_toolset("ai") {
         match server.set_model_inventory(Some(ApprovedModelInventory {

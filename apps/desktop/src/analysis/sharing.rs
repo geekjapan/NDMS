@@ -170,12 +170,15 @@ impl AnalysisPanel {
                 &mut self.sharing.sample_metadata,
                 "Share metadata for approved instrument samples",
             );
-            if self.sharing.samples == Grant::Published && !self.sharing.candidates.is_empty() {
-                ui.checkbox(
-                    &mut self.sharing.sample_requests,
-                    "Review instrument sample loading requests",
-                );
-            }
+        }
+        if (instruments || server.has_toolset("session"))
+            && self.sharing.samples == Grant::Published
+            && !self.sharing.candidates.is_empty()
+        {
+            ui.checkbox(
+                &mut self.sharing.sample_requests,
+                "Review approved sample loading requests",
+            );
         }
         if let Err(error) = self.sync_mcp(server) {
             self.sharing.error = Some(error.to_string());

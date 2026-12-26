@@ -215,13 +215,11 @@ impl Runtime {
         engine: &mut Engine,
         output: &mut [[f32; 2]],
         mut cue: Option<&mut [[f32; 2]]>,
-    ) -> Result<(), NotaResult> {
+    ) -> Result<(f64, usize), NotaResult> {
         if output.is_empty() {
-            return Ok(());
+            return Ok((engine.position(), 0));
         }
         let mut leading = 0;
-        let frames = output.len();
-        let start_frame = engine.frame();
         let rate = engine.sample_rate();
         if let Some(mut count) = self.count.take() {
             let frames_per_beat =
@@ -249,13 +247,14 @@ impl Runtime {
                 self.last_pulse = None;
             } else {
                 self.count = Some(count);
-                if let Some(snapshot) = &mut self.snapshot {
-                    snapshot.publish(engine, start_frame, leading, frames);
-                }
-                return Ok(());
+                return Ok((engine.position(), leading));
             }
         }
 
+        if leading < output.len() {
+            engine.wrap_pending_seam();
+        }
+        let start_beat = engine.position();
         let song_start = engine.frame();
         let output = &mut output[leading..];
         let mut cue = cue.map(|cue| &mut cue[leading..]);
@@ -293,10 +292,7 @@ impl Runtime {
             self.refresh_meter(engine)?;
             self.mix_preview(engine, output, cue);
         }
-        if let Some(snapshot) = &mut self.snapshot {
-            snapshot.publish(engine, start_frame, leading, frames);
-        }
-        Ok(())
+        Ok((start_beat, leading))
     }
 
     fn mix_playing(
@@ -413,11 +409,17 @@ pub(crate) fn loop_frames(engine: &Engine) -> Option<std::ops::Range<u64>> {
     (start < end).then_some(start..end)
 }
 
+pub(crate) fn publish(engine: &Engine, start: f64, leading: usize, frames: usize) {
+    if let Some(snapshot) = &engine.transport_runtime.snapshot {
+        snapshot.publish(engine, start, leading, frames);
+    }
+}
+
 pub(crate) fn render(
     engine: &mut Engine,
     main: &mut [[f32; 2]],
     cue: Option<&mut [[f32; 2]]>,
-) -> Result<(), NotaResult> {
+) -> Result<(f64, usize), NotaResult> {
     let mut runtime = std::mem::take(&mut engine.transport_runtime);
     let result = runtime.render(engine, main, cue);
     engine.transport_runtime = runtime;

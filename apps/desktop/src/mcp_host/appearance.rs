@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{io::Write, path::Path};
+
+use eframe::egui::{self, Context};
+use ndms_mcp::{
+    AppearanceLook, HostAction, HostRequest, HostRequestError, McpServer, ThemeAction, ThemeDraft,
+    ThemeReceipt, theme_template,
+};
+use ndms_session::Stamp;
+
+use crate::{settings::Settings, theme};
+
+#[derive(Default)]
+pub(super) struct Reviews {
+    share: bool,
+    allow_changes: bool,
+    allow_save: bool,
+    pending: Option<HostRequest>,
+}
+
+impl Reviews {
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.share, "Share the current desktop appearance");
+        ui.checkbox(&mut self.allow_changes, "Review desktop appearance changes");
+        ui.checkbox(&mut self.allow_save, "Review standalone theme saves");
+    }
+
+    pub(super) fn sync(&self, server: &mut McpServer, settings: &mut Settings) {
+        if !self.allow_changes {
+            settings.revert_mcp_theme();
+        }
+        server.set_appearance_view(self.share.then(|| settings.mcp_appearance_view()));
+        server.set_appearance_requests_enabled(self.allow_changes);
+        server.set_theme_templates(
+            self.share.then(theme::templates),
+            settings.mcp_preview_id().map(str::to_owned),
+        );
+        server.set_theme_save_enabled(self.allow_save);
+    }
+
+    fn permitted(&self, action: &HostAction) -> bool {
+        match action {
+            HostAction::Appearance(_)
+            | HostAction::Theme(ThemeAction::TryOn(_) | ThemeAction::Revert) => self.allow_changes,
+            HostAction::Theme(ThemeAction::Save(_)) => self.allow_save,
+            _ => false,
+        }
+    }
+
+    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp) {
+        if !self.permitted(request.action()) || self.pending.is_some() {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+        } else {
+            self.pending = Some(request);
+        }
+    }
+
+    pub(super) fn show(&mut self, ctx: &Context, stamp: Stamp, settings: &mut Settings) -> bool {
+        let Some(request) = self.pending.take() else {
+            return false;
+        };
+        if !self.permitted(request.action())
+            || stamp != request.expected_stamp()
+            || request.is_cancelled()
+        {
+            request.finish(Err(HostRequestError::Disconnected), stamp);
+            return false;
+        }
+        let (message, button) = match request.action() {
+            HostAction::Appearance(action) => (
+                format!(
+                    "From {} to {}",
+                    AppearanceLook::from_classic(settings.current.classic).label(),
+                    action.look().label()
+                ),
+                "Apply appearance",
+            ),
+            HostAction::Theme(ThemeAction::TryOn(draft)) => {
+                if !settings.supports_mcp_theme(draft) {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                    return false;
+                }
+                (format!("Temporarily wear {}", name(draft)), "Try on")
+            }
+            HostAction::Theme(ThemeAction::Revert) => {
+                ("Restore the stored appearance".to_owned(), "Restore")
+            }
+            HostAction::Theme(ThemeAction::Save(draft)) => {
+                if filename(draft).is_none() {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                    return false;
+                }
+                (
+                    format!("Save {} as a new standalone theme file", name(draft)),
+                    "Choose location…",
+                )
+            }
+            _ => unreachable!("appearance review verified the request kind"),
+        };
+        let modal = egui::Modal::new("mcp-appearance-review".into()).show(ctx, |ui| {
+            ui.set_width(380.);
+            ui.heading("Review desktop appearance request");
+            ui.label(message);
+            ui.horizontal(|ui| {
+                if ui.button("Decline").clicked() {
+                    return Some(false);
+                }
+                ui.button(button).clicked().then_some(true)
+            })
+            .inner
+        });
+        match modal.inner {
+            Some(true) => approve(ctx, stamp, settings, request),
+            Some(false) => request.finish(Err(HostRequestError::Denied), stamp),
+            None if modal.should_close() => request.finish(Err(HostRequestError::Denied), stamp),
+            None => self.pending = Some(request),
+        }
+        true
+    }
+}
+
+fn approve(ctx: &Context, stamp: Stamp, settings: &mut Settings, request: HostRequest) {
+    if request.is_cancelled() {
+        request.finish(Err(HostRequestError::Disconnected), stamp);
+        return;
+    }
+    match request.action() {
+        HostAction::Appearance(_) => {
+            let _ = request.commit_appearance(stamp, |look| {
+                if settings.apply_mcp_look(ctx, look) {
+                    Ok(settings.mcp_appearance_view())
+                } else {
+                    Err(HostRequestError::Unavailable)
+                }
+            });
+        }
+        HostAction::Theme(ThemeAction::TryOn(_) | ThemeAction::Revert) => {
+            let _ = request.commit_theme(stamp, |action| {
+                match action {
+                    ThemeAction::TryOn(theme) if settings.try_mcp_theme(ctx, theme) => {}
+                    ThemeAction::TryOn(_) => return Err(HostRequestError::Unavailable),
+                    ThemeAction::Revert => settings.revert_mcp_theme(),
+                    ThemeAction::Save(_) => unreachable!("preview action cannot save"),
+                }
+                Ok(receipt(settings, false))
+            });
+        }
+        HostAction::Theme(ThemeAction::Save(draft)) => {
+            let Some(filename) = filename(draft) else {
+                request.finish(Err(HostRequestError::Unavailable), stamp);
+                return;
+            };
+            let chosen = rfd::FileDialog::new()
+                .set_title("Save standalone theme")
+                .set_file_name(&filename)
+                .add_filter("Theme JSON", &["json"])
+                .save_file();
+            let Some(path) = chosen else {
+                request.finish(Err(HostRequestError::Denied), stamp);
+                return;
+            };
+            let _ = request.commit_theme(stamp, |action| {
+                let ThemeAction::Save(draft) = action else {
+                    unreachable!("save action required")
+                };
+                Ok(receipt(settings, save_fresh(&path, draft)))
+            });
+        }
+        _ => request.finish(Err(HostRequestError::Unavailable), stamp),
+    }
+}
+
+fn receipt(settings: &Settings, saved: bool) -> ThemeReceipt {
+    ThemeReceipt {
+        preview: settings.mcp_preview_id().map(str::to_owned),
+        worn: settings.mcp_appearance_view().worn,
+        saved,
+    }
+}
+
+fn name(theme: &ThemeDraft) -> &str {
+    theme.data()["name"].as_str().expect("validated theme name")
+}
+
+fn filename(theme: &ThemeDraft) -> Option<String> {
+    let id = theme.id();
+    (id.len() <= 120 && !matches!(id, "ndms-studio" | "ndms-classic")).then(|| format!("{id}.json"))
+}
+
+fn save_fresh(path: &Path, draft: &ThemeDraft) -> bool {
+    let Some(filename) = filename(draft) else {
+        return false;
+    };
+    if path.file_name().and_then(|name| name.to_str()) != Some(&filename) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(canonical) = theme_template(draft.data().clone()) else {
+        return false;
+    };
+    tempfile::NamedTempFile::new_in(parent).is_ok_and(|mut staged| {
+        staged
+            .write_all(canonical.document_text().as_bytes())
+            .is_ok()
+            && staged.as_file().sync_all().is_ok()
+            && staged.persist_noclobber(path).is_ok()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_theme_save_keeps_existing_files_and_rejects_renames() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut data = theme::templates().studio.data().clone();
+        data["id"] = serde_json::json!("synthetic");
+        let draft = theme_template(data).unwrap();
+        let target = directory.path().join("synthetic.json");
+        assert!(!save_fresh(&directory.path().join("other.json"), &draft));
+        assert!(save_fresh(&target, &draft));
+        let original = std::fs::read(&target).unwrap();
+        let mut changed = draft.data().clone();
+        changed["name"] = serde_json::json!("Other");
+        assert!(!save_fresh(&target, &theme_template(changed).unwrap()));
+        assert_eq!(std::fs::read(target).unwrap(), original);
+    }
+}

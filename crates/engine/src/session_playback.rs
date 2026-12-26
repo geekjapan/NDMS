@@ -81,6 +81,23 @@ impl Renderer {
             .queue_landing_scene(self.position, scene, quantum)
     }
 
+    pub fn queue_empty_recording(
+        &mut self,
+        track: usize,
+        scene: usize,
+        immediate: bool,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        self.validate_slot_track(track)?;
+        let scheduled = self
+            .midi
+            .as_mut()
+            .ok_or(SceneError::Unavailable)?
+            .queue_empty_recording(self.position, track, scene, immediate, arrangement_running)?;
+        self.arrangement_running &= arrangement_running;
+        Ok(scheduled)
+    }
+
     pub fn queue_slot_immediate(&mut self, track: usize, scene: usize) -> Result<u64, SceneError> {
         self.validate_slot_track(track)?;
         self.midi
@@ -101,6 +118,18 @@ impl Renderer {
         self.midi
             .as_mut()
             .is_some_and(|midi| midi.player.cancel_scene())
+    }
+
+    pub fn cancel_scene_row(&mut self, scene: usize) -> bool {
+        self.midi
+            .as_mut()
+            .is_some_and(|midi| midi.player.cancel_scene_row(scene))
+    }
+
+    pub fn scene_queued(&self, scene: usize) -> bool {
+        self.midi
+            .as_ref()
+            .is_some_and(|midi| midi.player.scene_queued(scene))
     }
 
     pub fn return_to_arrangement(&mut self) {
@@ -181,7 +210,7 @@ impl Renderer {
 
     /// Whether the prepared renderer can schedule individual Session slots.
     pub fn session_available(&self) -> bool {
-        !self.faulted && self.loop_window.is_none() && self.midi.is_some()
+        !self.faulted && self.midi.is_some()
     }
 
     /// Whether the prepared renderer can schedule a whole scene.
@@ -280,9 +309,6 @@ impl Renderer {
             Some(TrackSource::Clips(_)) if self.session_audio_available() => {}
             _ => return Err(SceneError::InvalidTrack(track)),
         }
-        if self.loop_window.is_some() {
-            return Err(SceneError::IncompatibleClock);
-        }
         Ok(())
     }
 
@@ -312,10 +338,14 @@ impl Renderer {
 
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
     pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
+        self.continue_session_rows(previous, None)
+    }
+
+    pub fn continue_session_rows(&mut self, previous: &mut Self, inserted: Option<usize>) -> bool {
         let (Some(midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) else {
             return false;
         };
-        if !midi.continue_session_from(old_midi) {
+        if !midi.continue_session_rows(old_midi, inserted) {
             return false;
         }
         if self.sample_rate == previous.sample_rate {
@@ -361,6 +391,15 @@ impl Renderer {
         self.midi
             .as_ref()?
             .observed_clock_at(frame, self.sample_rate, &self.tempo)
+    }
+
+    pub fn scene_bpm_override(&self) -> Option<f64> {
+        self.midi.as_ref()?.player.scene_bpm_override()
+    }
+
+    /// Read the beat and BPM of each clock segment captured by the last observed render.
+    pub fn observed_session_tempos(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.midi.iter().flat_map(|midi| midi.observed_tempos())
     }
 
     pub fn session_bpm(&self) -> f64 {

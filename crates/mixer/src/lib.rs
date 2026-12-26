@@ -78,6 +78,7 @@ pub struct Mixer {
     fade: Option<PanFade>,
     master_law: PanLaw,
     master_block: Option<(usize, usize)>,
+    held_beat: Option<f64>,
     last_beat: f64,
     has_processed: bool,
 }
@@ -175,6 +176,7 @@ impl Mixer {
             master_law: graph.law,
             master_block: None,
 
+            held_beat: None,
             last_beat: 0.0,
             has_processed: false,
             graph,
@@ -382,7 +384,9 @@ impl Mixer {
             let block = &mut main[offset..end];
             let start = start_frame.saturating_add(offset as u64);
             let beats = &mut self.beats[..block.len()];
-            if self.graph.automated {
+            if let Some(beat) = self.held_beat {
+                beats.fill(beat);
+            } else if self.graph.automated {
                 for (offset, beat) in beats.iter_mut().enumerate() {
                     *beat = self
                         .tempo
@@ -538,6 +542,15 @@ impl Mixer {
         match &self.graph.stages[self.graph.main].operation {
             graph::Operation::Fader(fader) => fader.controls_at(self.last_beat),
             _ => unreachable!("prepared master fader"),
+        }
+    }
+
+    /// Hold the automation clock at the parked transport position during live preview.
+    pub fn hold_automation_at(&mut self, frame: Option<u64>) {
+        self.held_beat = frame.map(|frame| self.tempo.frame_to_beat(frame, self.sample_rate));
+        if let Some(beat) = self.held_beat {
+            self.last_beat = beat;
+            self.has_processed = true;
         }
     }
 

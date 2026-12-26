@@ -87,6 +87,7 @@ enum GraphPosition {
     Sample,
     Beat,
     Session,
+    Sound(Option<usize>),
 }
 
 impl Graph {
@@ -475,6 +476,16 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Session)
     }
 
+    /// Publish a clip or instrument bypass edit with the same strip layout and inserts.
+    pub fn publish_sound_edit(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        instrument: Option<usize>,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::Sound(instrument))
+    }
+
     fn publish_graph(
         &mut self,
         stamp: GraphStamp,
@@ -549,9 +560,21 @@ impl Control {
 
     /// Stop and rewind at the next block boundary, even when the graph queue is full.
     pub fn stop(&mut self) {
+        self.stop_at(0);
+    }
+
+    pub fn stop_at(&mut self, frame: u64) {
+        self.stop_at_position(SeekPosition::Frame(frame));
+    }
+
+    pub fn stop_at_beat(&mut self, beat: f64) {
+        self.stop_at_position(SeekPosition::Beat(beat));
+    }
+
+    fn stop_at_position(&mut self, position: SeekPosition) {
         self.intent.playing = false;
-        self.intent.stop_version = self.intent.stop_version.wrapping_add(1);
-        self.seek(0);
+        self.intent.stop_version = self.intent.seek_version.wrapping_add(1);
+        self.set_seek(position);
     }
 
     pub fn seek(&mut self, frame: u64) {
@@ -709,6 +732,14 @@ impl Control {
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         self.submit_session(stamp, SessionCommand::CaptureActiveSlots)
+    }
+
+    /// Capture all currently playing Session slots at one callback boundary.
+    pub fn snapshot_active_scene(
+        &mut self,
+        stamp: GraphStamp,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::SnapshotActiveScene)
     }
 
     /// Request one track's slot state at the callback boundary.
@@ -955,9 +986,31 @@ impl AudioEndpoint {
                     frame: outgoing_position,
                 },
             );
+            let continued_sound =
+                if same_generation && let GraphPosition::Sound(instrument) = graph.position {
+                    Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || {
+                            graph.renderer.seek(position);
+                            graph
+                                .renderer
+                                .continue_sound_from(&mut current.renderer, instrument);
+                        },
+                    )))
+                } else {
+                    None
+                };
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
-            if !continued_session && !self.run_renderer(|renderer, _, _| renderer.seek(position)) {
-                return;
+            match continued_sound {
+                Some(Err(payload)) => {
+                    self.renderer_panicked(payload);
+                    return;
+                }
+                None if !continued_session
+                    && !self.run_renderer(|renderer, _, _| renderer.seek(position)) =>
+                {
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -974,7 +1027,9 @@ impl AudioEndpoint {
                         SeekPosition::Beat(beat) => renderer.arrangement_frame_at(beat),
                     };
                     let emit = |change| session.transition(stamp, change);
-                    if arrangement_running && intent.playing {
+                    if intent.seek_version == intent.stop_version {
+                        renderer.stop_with_session_changes(frame, emit);
+                    } else if arrangement_running && intent.playing {
                         renderer.seek_while_playing(frame, emit);
                     } else {
                         renderer.seek_with_session_changes(frame, emit);
@@ -1013,7 +1068,7 @@ impl AudioEndpoint {
             } else {
                 let mut outcome = SessionOutcome::Closed;
                 self.run_renderer(|renderer, session, stamp| {
-                    outcome = session.apply(renderer, stamp, request.command, arrangement_running);
+                    outcome = session.apply(renderer, stamp, request, arrangement_running);
                 });
                 outcome
             };
@@ -1071,6 +1126,11 @@ impl AudioEndpoint {
             return true;
         };
 
+        self.renderer_panicked(payload);
+        false
+    }
+
+    fn renderer_panicked(&mut self, payload: Box<dyn std::any::Any + Send>) {
         self.faulted = true;
         self.playing = false;
         self.session.note_loss();
@@ -1080,7 +1140,6 @@ impl AudioEndpoint {
             .write_chunk_uninit(1)
             .expect("reserved panic retirement slot")
             .fill_from_iter([Retired::Panic(payload)]);
-        false
     }
 
     fn end_block(&mut self, peak: [f32; 2], callback_frames: usize) {

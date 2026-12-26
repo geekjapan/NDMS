@@ -69,7 +69,6 @@ pub(crate) fn renderer(
     let mut duration = 0;
     let mut has_instruments = false;
     let mut has_midi_effects = false;
-    let mut has_chain_midi_effects = false;
     let mut staged_midi = false;
 
     for (index, track) in tracks.iter().enumerate() {
@@ -143,9 +142,6 @@ pub(crate) fn renderer(
             let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
             has_instruments = true;
             has_midi_effects |= !chain.is_empty();
-            has_chain_midi_effects |= instrument
-                .rack(None)
-                .is_some_and(ndms_racks::InstrumentRack::has_chain_midi_effects);
             if loop_window.is_some() && !chain.supports_midi_loop() {
                 return Err(unsupported(
                     "Transport",
@@ -159,6 +155,7 @@ pub(crate) fn renderer(
                 instrument,
                 chain,
                 dynamic_clock,
+                track["instrument"]["bypassed"].as_bool() == Some(true),
                 automation,
                 prepare_midi_clip_volume(track, &tempo, sample_rate)?,
             ))));
@@ -400,7 +397,6 @@ pub(crate) fn renderer(
         }
         let loop_releases = loop_window
             .as_ref()
-            .filter(|_| has_midi_effects || has_chain_midi_effects)
             .map(|window| timeline.arrangement_loop_releases(window.end));
         Some(MidiRender::new(
             timeline,
@@ -446,6 +442,7 @@ pub(crate) fn renderer(
         sample_rate,
         position: 0,
         preview_frame: None,
+        bypass_fade_track: None,
         duration,
         tracks: prepared,
         hybrid: None,

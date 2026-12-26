@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ndms_project::ProjectKey;
 use serde::{Deserialize, Serialize};
 
 use crate::{SessionScenePatch, SessionSlotPatch};
@@ -189,6 +190,9 @@ pub enum Command {
     SetTempo {
         bpm: f64,
     },
+    SetProjectKey {
+        key: Option<ProjectKey>,
+    },
     SetTimeSignature {
         numerator: u8,
         denominator: u8,
@@ -322,6 +326,10 @@ pub enum Command {
     SetSessionRecordLength {
         beats: f64,
     },
+    CaptureSessionScene {
+        at: usize,
+        active: Vec<(TrackId, usize)>,
+    },
     InsertSessionScene {
         scene: usize,
     },
@@ -343,6 +351,16 @@ pub enum Command {
         track: TrackId,
         scene: usize,
         settings: SessionSlotPatch,
+    },
+    SetSessionSlotTakeLength {
+        track: TrackId,
+        scene: usize,
+        length: crate::SessionTakeLength,
+    },
+    SetSessionSlotLandingRule {
+        track: TrackId,
+        scene: usize,
+        rule: crate::SessionLandingRule,
     },
     SetSessionSlotStopButton {
         track: TrackId,
@@ -472,6 +490,13 @@ pub enum Command {
     SetTrackMidiSources {
         track: TrackId,
         sources: Vec<TrackId>,
+    },
+    EditMidiOutputRole {
+        edit: crate::MidiOutputRoleEdit,
+    },
+    SetTrackMidiInput {
+        track: TrackId,
+        input: crate::MidiInputRouting,
     },
     SetTrackRecordInput {
         track: TrackId,

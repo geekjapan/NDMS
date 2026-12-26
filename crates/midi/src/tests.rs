@@ -89,6 +89,53 @@ fn arrangement_loop_and_boundaries_are_sample_exact() {
 }
 
 #[test]
+fn note_expression_is_independent_of_point_density_and_chases_at_seek() {
+    let prepare = |segments: u16| {
+        let bend: Vec<_> = (0..=segments)
+            .flat_map(|i| {
+                let beat = f32::from(i) / f32::from(segments);
+                [beat, beat * 12.0]
+            })
+            .collect();
+        prepare_fixture(
+            json!([{"type":1, "midiClips":[{
+                "startBeat":0.1, "lengthBeats":2,
+                "notes":[{"pitch":57,"start":0,"length":2,"mpe":{"bend":bend}}]
+            }]}]),
+            Value::Null,
+            48_000,
+        )
+    };
+    let sparse = prepare(1);
+    let dense = prepare(1024);
+    let events = arrangement(&sparse, 373);
+    let dense_events = arrangement(&dense, 256);
+    assert_eq!(events.len(), dense_events.len());
+    for (sparse_event, dense_event) in events.iter().zip(dense_events) {
+        assert_eq!(*sparse_event, dense_event);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|(_, event)| matches!(event.kind, MidiEventKind::Expression { value: 12.0, .. }))
+    );
+
+    let chase = |timeline: &MidiTimeline| {
+        let mut player = timeline.new_player();
+        player.seek(14_400);
+        let mut events = Vec::new();
+        player
+            .process(timeline, 257, |event| events.push(event))
+            .unwrap();
+        events
+    };
+    let chased = chase(&sparse);
+    assert_eq!(chased, chase(&dense));
+    assert!(chased.iter().any(|event| event.frame_offset == 0
+        && matches!(event.kind, MidiEventKind::Expression { value: 6.0, .. })));
+}
+
+#[test]
 fn controller_pickup_role_articulation_and_polyphonic_expression() {
     let midi = timeline(
         json!([{ "type": 1, "instrument": { "kind": 10, "externalMidi": {"roleId":"stage", "channel":0} },
@@ -985,4 +1032,72 @@ fn weighted_slot_gain_follows_clip_and_stops_quantized_without_resuming_arrangem
     assert_eq!(player.stop_all_session(&midi).unwrap(), Some(1000));
     player.process(&midi, 500, |_| {}).unwrap();
     assert_eq!(player.active_slot(&midi, 1), None);
+}
+
+#[test]
+fn session_loop_seam_starts_waiting_slot_and_keeps_its_note_through_next_wrap() {
+    let midi = timeline(
+        json!([{"type": 1, "sessionSlots": [
+            {"scene": 0, "lengthBeats": 8, "notes": [{"pitch": 60, "start": 0, "length": 4}]}
+        ]}]),
+        json!({"launchQuant": 4}),
+    );
+    let mut player = midi.new_player();
+    player.sync_arrangement(2500); // Beat 5 inside [4.5, 7.5).
+    assert_eq!(player.queue_slot(&midi, 0, 0).unwrap(), 4000);
+    player.process(&midi, 1250, |_| {}).unwrap();
+    assert_eq!(player.pending_slot(0), Some(0));
+
+    player.wrap_session(2250);
+    let mut note_on = None;
+    player
+        .process(&midi, 1500, |event| {
+            if let MidiEventKind::NoteOn { note_id, .. } = event.kind {
+                assert!(note_on.replace(note_id).is_none());
+                assert_eq!(event.frame_offset, 0);
+            }
+        })
+        .unwrap();
+    let note_on = note_on.expect("slot fired at the seam");
+    player.wrap_session(2250);
+    let mut release = Vec::new();
+    player
+        .process(&midi, 501, |event| release.push(event))
+        .unwrap();
+    assert_eq!(
+        release
+            .into_iter()
+            .filter(|event| matches!(event.kind, MidiEventKind::NoteOff { note_id, .. } if note_id == note_on))
+            .map(|event| event.frame_offset)
+            .collect::<Vec<_>>(),
+        [500]
+    );
+}
+
+#[test]
+fn scene_at_the_rendered_block_end_can_no_longer_be_cancelled() {
+    let midi = scene_fixture();
+    let mut player = midi.new_player();
+    player.sync_arrangement(1990);
+    assert_eq!(player.queue_scene(&midi, 0).unwrap(), 2000);
+    player.process(&midi, 10, |_| {}).unwrap();
+    assert_eq!(player.pending_scene(), Some(0));
+    assert_eq!(player.pending_scene_frame(), Some(2000));
+    assert!(!player.scene_queued(0));
+    assert!(!player.cancel_scene());
+    assert!(!player.cancel_scene_row(0));
+
+    let mut applied = Vec::new();
+    player
+        .process_with_changes(&midi, 1, |_| {}, |change| applied.push(change))
+        .unwrap();
+    assert_eq!(
+        applied,
+        [SlotChange {
+            track: 0,
+            scene: 0,
+            frame_offset: 0,
+            started: true
+        }]
+    );
 }

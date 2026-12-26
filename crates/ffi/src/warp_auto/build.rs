@@ -339,12 +339,23 @@ impl WarpCacheProvider for Provider {
             return Ok(None);
         }
         let state = self.owner.0.lock().expect("warp build lock");
-        let old = state
-            .graphs
-            .get(&self.rate)
+        let old_entries = state.graphs.get(&self.rate);
+        let same_asset =
+            |entry: &Entry| entry.path == path && entry.request.same_source_pcm(&request);
+        let old = old_entries
             .and_then(|entries| entries.get(&id))
-            .filter(|entry| entry.path == path && entry.request.same_source_pcm(&request));
-        let matching = old.filter(|entry| request.matches(&entry.request));
+            .filter(|entry| same_asset(entry));
+        let matching = old
+            .filter(|entry| request.matches(&entry.request))
+            .or_else(|| {
+                if !request.shares_source_window() {
+                    return None;
+                }
+                self.entries
+                    .values()
+                    .chain(old_entries.into_iter().flat_map(|entries| entries.values()))
+                    .find(|entry| request.matches(&entry.request) && same_asset(entry))
+            });
         let (cache, activation, held) = match matching {
             Some(entry) => (
                 entry.cache.clone(),

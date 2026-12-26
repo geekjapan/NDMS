@@ -9,8 +9,7 @@ use std::sync::{
 use crate::{CompressorObserver, Processor};
 
 pub(crate) mod cpu;
-use cpu::{CpuReadback, CpuTimer};
-pub use cpu::{DeviceTelemetryMode, DeviceTelemetryPolicy};
+pub use cpu::{CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy};
 
 /// Maximum supported scalar and history scope payload, in floats.
 pub const EFFECT_SCOPE_CAPACITY: usize = 16 + 3 * 2048;

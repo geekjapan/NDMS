@@ -135,6 +135,7 @@ pub(crate) struct Pentad {
     control: VoiceControl,
     sample_rate: f64,
     polyphony: usize,
+    mix_peak: f32,
     mode: usize,
     glide_mode: usize,
     stacks: usize,
@@ -262,6 +263,7 @@ impl Pentad {
             control,
             sample_rate,
             polyphony,
+            mix_peak: 0.0,
             mode: steps(p(VoiceMode), 2.0),
             glide_mode: steps(p(GlideMode), 2.0),
             stacks: [1, 2, 5][steps(p(Unison), 2.0)].min(polyphony),
@@ -567,7 +569,7 @@ impl Pentad {
                     &frames[index],
                     &noise_frames[index],
                     &mut mix[index],
-                    &mut self.order,
+                    (&mut self.order, &mut self.mix_peak),
                 );
                 if !voice.active {
                     break;
@@ -592,6 +594,7 @@ impl Pentad {
     }
 
     fn reset_all(&mut self) {
+        self.mix_peak = 0.0;
         let seed = seed_of(self.parameter(Param::Seed));
         self.voices = array::from_fn(|index| Voice::new(index, seed, seed, &self.control));
         self.held = Held::default();
@@ -635,6 +638,15 @@ fn seed_of(value: f32) -> u32 {
 }
 
 impl VoiceEngine for Pentad {
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        Some(crate::SynthScope::Pentad {
+            polyphony: self.polyphony,
+            mix_peak: self.mix_peak,
+            oversampling: self.control.oversampling,
+            rate: self.sample_rate,
+        })
+    }
+
     fn held_notes(&self, output: &mut [u8]) -> usize {
         let count = output.len().min(self.held.keys().len());
         for (slot, key) in output.iter_mut().zip(self.held.keys()) {
@@ -719,6 +731,7 @@ impl VoiceEngine for Pentad {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         self.transport.frames += output.len() as u64;
+        self.mix_peak *= (-(output.len() as f64) / (0.3 * self.sample_rate)).exp() as f32;
         for chunk in output.chunks_mut(BLOCK) {
             self.render_block(chunk);
         }

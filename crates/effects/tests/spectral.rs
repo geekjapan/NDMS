@@ -449,12 +449,21 @@ fn compare_fusion(reference: &std::path::Path) {
             .sum::<f64>();
         let rms = (energy / (2 * audio.len()) as f64).sqrt();
         let algorithm = mode % 15;
-        let (peak_limit, rms_limit) = match algorithm {
-            0 => (2.0e-4, 6.0e-5),
-            // A near-antipodal FFT phase can cross the branch cut and offset Clear’s phase accumulator.
-            8 => (2.0e-3, 4.0e-4),
-            10 => (2.5e-5, 5.0e-6),
-            _ => (7.0e-6, 2.0e-6),
+        let (peak_limit, rms_limit) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            // The pinned ARM64 Apple reference uses the same real FFT backend.
+            if mode == 45 {
+                (4.0e-5, 1.0e-5)
+            } else {
+                (7.0e-6, 2.0e-6)
+            }
+        } else {
+            match algorithm {
+                0 => (2.0e-4, 6.0e-5),
+                // Different FFT backends can choose opposite branches near antipodal phases.
+                8 => (2.0e-3, 4.0e-4),
+                10 => (2.5e-5, 5.0e-6),
+                _ => (7.0e-6, 2.0e-6),
+            }
         };
         eprintln!("Fusion {mode}: peak {peak:e}, rms {rms:e}");
         assert!(

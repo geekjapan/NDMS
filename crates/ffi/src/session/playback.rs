@@ -6,8 +6,25 @@ use super::*;
 pub(crate) fn arrangement_active(engine: &Engine) -> bool {
     engine.playing()
         && engine
-            .cached_renderer()
+            .cached_session_renderer()
             .is_none_or(ndms_engine::Renderer::arrangement_active)
+}
+
+fn belongs_to_group(tracks: &[Value], mut track: usize, group: usize) -> bool {
+    for _ in 0..tracks.len() {
+        if track == group {
+            return true;
+        }
+        let Some(parent) = tracks
+            .get(track)
+            .and_then(|row| row["groupId"].as_u64())
+            .and_then(|id| usize::try_from(id).ok())
+        else {
+            return false;
+        };
+        track = parent;
+    }
+    false
 }
 
 fn launch(engine: &mut Engine, track: i32, scene: i32, velocity: f32) -> Result {
@@ -71,17 +88,25 @@ pub extern "C" fn nota_session_cancel_slot_launch(
         if crate::recording::session::cancel_launch(engine, track, scene) {
             return Ok(());
         }
-        if engine
-            .cached_renderer()
-            .is_none_or(|renderer| renderer.pending_slot(index) != Some(scene as usize))
-        {
+        if engine.cached_session_renderer().is_none() {
             return Err(NotaResult::Unknown);
         }
-        if engine.session_renderer()?.cancel_slot(index) {
-            Ok(())
-        } else {
-            Err(NotaResult::Unknown)
+        let targets: Vec<_> = rows(engine.document().manifest(), "tracks")
+            .iter()
+            .enumerate()
+            .filter_map(|(track, _)| {
+                let tracks = rows(engine.document().manifest(), "tracks");
+                belongs_to_group(tracks, track, index).then_some(track)
+            })
+            .collect();
+        let renderer = engine.session_renderer()?;
+        let mut cancelled = false;
+        for target in targets {
+            if renderer.pending_slot(target) == Some(scene as usize) {
+                cancelled |= renderer.cancel_slot(target);
+            }
         }
+        cancelled.then_some(()).ok_or(NotaResult::Unknown)
     })
 }
 
@@ -95,17 +120,14 @@ pub extern "C" fn nota_session_cancel_scene_launch(
             return Err(INVALID);
         }
         let scene = scene as usize;
-        let Some(renderer) = engine.cached_renderer() else {
-            return Err(NotaResult::Unknown);
-        };
-        if renderer.pending_scene().or(renderer.active_scene()) != Some(scene) {
+        if engine.cached_session_renderer().is_none() {
             return Err(NotaResult::Unknown);
         }
-        if engine.session_renderer()?.cancel_scene() {
-            Ok(())
-        } else {
-            Err(NotaResult::Unknown)
-        }
+        engine
+            .session_renderer()?
+            .cancel_scene_row(scene)
+            .then_some(())
+            .ok_or(NotaResult::Unknown)
     })
 }
 
@@ -117,7 +139,7 @@ pub extern "C" fn nota_session_release_slot(
 ) -> NotaResult {
     change(engine, |engine| {
         let index = locate(engine, track, scene)?;
-        if engine.cached_renderer().is_some_and(|renderer| {
+        if engine.cached_session_renderer().is_some_and(|renderer| {
             renderer.pending_slot(index) == Some(scene as usize)
                 || renderer.active_slot(index) == Some(scene as usize)
         }) {
@@ -134,7 +156,7 @@ pub extern "C" fn nota_session_release_slot(
 pub extern "C" fn nota_session_stop_slot(engine: *mut NotaEngine, track: i32) -> NotaResult {
     change(engine, |engine| {
         let index = engine.track_index(track).ok_or(INVALID)?;
-        if engine.cached_renderer().is_some_and(|renderer| {
+        if engine.cached_session_renderer().is_some_and(|renderer| {
             renderer.pending_slot(index).is_some() || renderer.active_slot(index).is_some()
         }) {
             engine
@@ -152,7 +174,7 @@ pub extern "C" fn nota_session_stop_scene(engine: *mut NotaEngine, scene: i32) -
         if !in_scene(engine.document().manifest(), scene) {
             return Err(INVALID);
         }
-        if engine.cached_renderer().is_some() {
+        if engine.cached_session_renderer().is_some() {
             engine
                 .session_renderer()?
                 .stop_scene(scene as usize)
@@ -165,7 +187,7 @@ pub extern "C" fn nota_session_stop_scene(engine: *mut NotaEngine, scene: i32) -
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_session_back_to_arrangement(engine: *mut NotaEngine) -> NotaResult {
     change(engine, |engine| {
-        if engine.cached_renderer().is_some() {
+        if engine.cached_session_renderer().is_some() {
             let mut transitions = Vec::new();
             engine
                 .session_renderer()?
@@ -184,7 +206,7 @@ pub extern "C" fn nota_session_playing_slot(engine: *const NotaEngine, track: i3
         crate::recording::session::playing_scene(engine, track).unwrap_or_else(|| {
             engine
                 .track_index(track)
-                .and_then(|index| engine.cached_renderer()?.active_slot(index))
+                .and_then(|index| engine.cached_session_renderer()?.active_slot(index))
                 .map_or(-1, |scene| scene as i32)
         })
     })
@@ -200,11 +222,13 @@ pub extern "C" fn nota_session_slot_launch_queued(
         let Ok(index) = locate(engine, track, scene) else {
             return 0;
         };
-        i32::from(
-            engine
-                .cached_renderer()
-                .is_some_and(|r| r.pending_slot(index) == Some(scene as usize)),
-        )
+        let tracks = rows(engine.document().manifest(), "tracks");
+        i32::from(engine.cached_session_renderer().is_some_and(|renderer| {
+            (0..tracks.len()).any(|track| {
+                belongs_to_group(tracks, track, index)
+                    && renderer.pending_slot(track) == Some(scene as usize)
+            })
+        }))
     })
 }
 
@@ -214,15 +238,10 @@ pub extern "C" fn nota_session_scene_queued(engine: *const NotaEngine, scene: i3
         if !in_scene(engine.document().manifest(), scene) {
             return 0;
         }
-        let Some(renderer) = engine.cached_renderer() else {
+        let Some(renderer) = engine.cached_session_renderer() else {
             return 0;
         };
-        let scene = scene as usize;
-        i32::from(
-            renderer.pending_scene() == Some(scene)
-                || (0..renderer.session_track_count())
-                    .any(|track| renderer.pending_slot(track) == Some(scene)),
-        )
+        i32::from(renderer.scene_queued(scene as usize))
     })
 }
 
@@ -246,7 +265,7 @@ pub extern "C" fn nota_session_slot_state(
             };
         }
         let filled = slot(engine, track, scene).is_some();
-        if let Some(renderer) = engine.cached_renderer() {
+        if let Some(renderer) = engine.cached_session_renderer() {
             if renderer.active_slot(index) == Some(scene as usize) {
                 return 3;
             }
@@ -268,7 +287,7 @@ pub extern "C" fn nota_session_stop_all(engine: *mut NotaEngine) -> NotaResult {
     change(engine, |engine| {
         crate::recording::session::stop(engine, None, false)?;
         crate::recording::session::clear_landing(engine);
-        if engine.cached_renderer().is_some() {
+        if engine.cached_session_renderer().is_some() {
             engine
                 .session_renderer()?
                 .stop_all_session()
@@ -287,7 +306,7 @@ pub extern "C" fn nota_session_track_back_to_arrangement(
         let Some(index) = engine.track_index(track) else {
             return Ok(());
         };
-        if engine.cached_renderer().is_none() {
+        if engine.cached_session_renderer().is_none() {
             return Ok(());
         }
         let mut transitions = Vec::new();
@@ -309,7 +328,11 @@ pub extern "C" fn nota_session_slot_position(engine: *const NotaEngine, track: i
     access(engine, 0.0, 0.0, |engine| {
         engine
             .track_index(track)
-            .and_then(|index| engine.cached_renderer()?.active_slot_position(index))
+            .and_then(|index| {
+                engine
+                    .cached_session_renderer()?
+                    .active_slot_position(index)
+            })
             .unwrap_or(0.0)
     })
 }
@@ -327,7 +350,7 @@ pub unsafe extern "C" fn nota_session_take_scene_tempo(
         return 0;
     }
     access(engine, 0, 0, |engine| {
-        if engine.cached_renderer().is_none() {
+        if engine.cached_session_renderer().is_none() {
             return 0;
         }
         let Ok(renderer) = engine.session_renderer() else {

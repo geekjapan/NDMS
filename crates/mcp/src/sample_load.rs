@@ -17,6 +17,10 @@ use crate::{HostAction, HostRequest, HostRequestError, protocol, tools};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleDestination {
+    SessionAudioSlot {
+        track: TrackId,
+        scene: usize,
+    },
     NewTrack(SampleInstrumentKind),
     Instrument {
         track: TrackId,
@@ -41,6 +45,7 @@ pub(crate) fn load_tool(name: &str) -> bool {
     matches!(
         name,
         "add_sampler_track"
+            | "add_session_audio_file"
             | "load_sampler_sample"
             | "add_grain_track"
             | "load_grain_sample"
@@ -65,6 +70,10 @@ pub(crate) fn parse(
         SampleInstrumentKind::Sampler
     };
     let destination = match name {
+        "add_session_audio_file" => SampleDestination::SessionAudioSlot {
+            track: tools::track_id(args)?,
+            scene: tools::index(args, "scene")?,
+        },
         "add_sampler_track" | "add_grain_track" => SampleDestination::NewTrack(kind),
         "load_sampler_sample" | "load_grain_sample" => SampleDestination::Instrument {
             track: tools::track_id(args)?,
@@ -95,8 +104,11 @@ pub(crate) fn parse(
 }
 
 impl SampleLoadRequest {
-    fn target(&self, session: &ProjectSession) -> Result<PreparedSampleTarget, String> {
+    fn target(&self, session: &ProjectSession, beat: f64) -> Result<PreparedSampleTarget, String> {
         Ok(match self.destination {
+            SampleDestination::SessionAudioSlot { track, scene } => {
+                PreparedSampleTarget::SessionAudioSlot { track, scene, beat }
+            }
             SampleDestination::NewTrack(kind) => {
                 let name = match kind {
                     SampleInstrumentKind::Sampler => "Sampler",
@@ -173,6 +185,15 @@ impl HostRequest {
         session: &ProjectSession,
         detected_root: Option<u8>,
     ) -> Result<SampleLoadWork, HostRequestError> {
+        self.prepare_sample_load_at(session, detected_root, 0.0)
+    }
+
+    pub fn prepare_sample_load_at(
+        self,
+        session: &ProjectSession,
+        detected_root: Option<u8>,
+        beat: f64,
+    ) -> Result<SampleLoadWork, HostRequestError> {
         let stamp = session.stamp();
         let HostAction::SampleLoad(action) = &self.action else {
             self.finish(Err(HostRequestError::Unavailable), stamp);
@@ -182,7 +203,7 @@ impl HostRequest {
             self.finish(Err(HostRequestError::Disconnected), stamp);
             return Err(HostRequestError::Disconnected);
         }
-        let target = action.target(session);
+        let target = action.target(session, beat);
         let root = detected_root
             .filter(|note| *note < 128 && action.detect_root)
             .unwrap_or(action.root);
@@ -289,7 +310,9 @@ impl PreparedSampleLoad {
             SampleDestination::NewTrack(kind) | SampleDestination::Instrument { kind, .. } => {
                 Some(kind)
             }
-            SampleDestination::RackChain { .. } => None,
+            SampleDestination::RackChain { .. } | SampleDestination::SessionAudioSlot { .. } => {
+                None
+            }
         };
         if let Some(kind) = metadata_kind
             && (!self
@@ -308,6 +331,35 @@ impl PreparedSampleLoad {
                 Some(stamp),
             ));
             return Err(HostRequestError::Failed);
+        }
+        if let SampleDestination::SessionAudioSlot { track, scene } = action.destination {
+            let document = self.preview.document();
+            let matched = session
+                .track_index(track)
+                .and_then(|index| document.manifest()["tracks"][index]["sessionSlots"].as_array())
+                .and_then(|slots| {
+                    slots.iter().find(|row| {
+                        row["scene"]
+                            .as_u64()
+                            .or_else(|| row["scene"].is_null().then_some(0))
+                            == Some(scene as u64)
+                    })
+                })
+                .and_then(|row| row["audio"]["sample"].as_str())
+                .is_some_and(|path| self.backing.matches(document, Path::new(path)));
+            if !matched
+                || self.backing.audio.upgrade().is_none()
+                || document
+                    .prepared_audio(&self.backing.path)
+                    .is_none_or(|asset| asset.check_backing().is_err())
+            {
+                let _ = request.reply.send(protocol::tool_response(
+                    request.rpc_id,
+                    Err("The prepared Session audio did not produce a valid receipt".into()),
+                    Some(stamp),
+                ));
+                return Err(HostRequestError::Failed);
+            }
         }
         let committed = session
             .commit_preview(self.preview)

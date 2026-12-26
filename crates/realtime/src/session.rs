@@ -73,6 +73,11 @@ pub enum SessionOutcome {
     ActiveSlotsCaptured {
         frame: u64,
     },
+    SceneSnapshot {
+        frame: u64,
+        count: usize,
+    },
+    SceneSnapshotFull,
     SessionStopped {
         frame: Option<u64>,
     },
@@ -100,10 +105,24 @@ pub struct SessionEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
     Transition(SessionTransition),
-    ActiveSlotSnapshot { frame: u64 },
-    GraphReplaced { next: GraphStamp, frame: u64 },
-    RenderFault { frame: u64 },
-    Closed { frame: u64 },
+    ActiveSlotSnapshot {
+        frame: u64,
+    },
+    SceneClip {
+        request: SessionRequestId,
+        track: usize,
+        scene: usize,
+    },
+    GraphReplaced {
+        next: GraphStamp,
+        frame: u64,
+    },
+    RenderFault {
+        frame: u64,
+    },
+    Closed {
+        frame: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +162,7 @@ pub(crate) enum Command {
     StopScene(usize),
     StopAllSession,
     CaptureActiveSlots,
+    SnapshotActiveScene,
     ReadSlot(usize),
 }
 
@@ -302,10 +322,36 @@ impl SessionAudio {
         &mut self,
         renderer: &mut Renderer,
         stamp: GraphStamp,
-        command: Command,
+        request: Request,
         arrangement_running: bool,
     ) -> SessionOutcome {
-        match command {
+        match request.command {
+            Command::SnapshotActiveScene => {
+                let tracks = 0..renderer.session_track_count();
+                let count = tracks
+                    .clone()
+                    .filter(|&track| renderer.active_slot(track).is_some())
+                    .count();
+                if count > self.events.slots() {
+                    return SessionOutcome::SceneSnapshotFull;
+                }
+                for track in tracks {
+                    if let Some(scene) = renderer.active_slot(track) {
+                        self.event(
+                            stamp,
+                            SessionEventKind::SceneClip {
+                                request: request.id,
+                                track,
+                                scene,
+                            },
+                        );
+                    }
+                }
+                SessionOutcome::SceneSnapshot {
+                    frame: renderer.position(),
+                    count,
+                }
+            }
             Command::CaptureActiveSlots => {
                 let frame = renderer.position();
                 for track in 0..renderer.session_track_count() {

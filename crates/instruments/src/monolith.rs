@@ -349,6 +349,10 @@ impl Monolith {
 }
 
 impl VoiceEngine for Monolith {
+    fn needs_stopped_idle_render(&self) -> bool {
+        !self.voice.asleep
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(usize::from(self.voice.amp.stage != Stage::Off))
     }

@@ -130,17 +130,19 @@ fn remap_scene_rows(
 fn insert_row(engine: &mut Engine, at: i32, content: RowContent<'_>) -> Result<i32> {
     let map = |old| Some(old + i32::from(old >= at));
     let waiting = crate::recording::session::has_waiting_landing(engine);
-    engine.edit_manifest(|doc| {
-        let count = scene_count(doc);
-        if !(0..=count).contains(&at)
-            || count >= MAX_SCENES
-            || content.scene().is_some_and(|from| !in_scene(doc, from))
-        {
-            return Err(INVALID);
-        }
-        remap_scene_rows(doc, map, at, content)?;
-        doc["sceneCount"] = json!(count + 1);
-        Ok(at)
+    engine.edit_inserting_scene(usize::try_from(at).map_err(|_| INVALID)?, |engine| {
+        engine.edit_manifest(|doc| {
+            let count = scene_count(doc);
+            if !(0..=count).contains(&at)
+                || count >= MAX_SCENES
+                || content.scene().is_some_and(|from| !in_scene(doc, from))
+            {
+                return Err(INVALID);
+            }
+            remap_scene_rows(doc, map, at, content)?;
+            doc["sceneCount"] = json!(count + 1);
+            Ok(at)
+        })
     })?;
     crate::recording::session::remap_scenes(engine, map, waiting)?;
     Ok(at)
@@ -173,15 +175,17 @@ pub extern "C" fn nota_session_duplicate_scene(engine: *mut NotaEngine, from: i3
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_session_capture_scene(engine: *mut NotaEngine, at: i32) -> i32 {
     access(engine, -1, -1, |engine| {
-        let playing: Vec<_> = engine.cached_renderer().map_or_else(Vec::new, |renderer| {
-            (0..renderer.session_track_count())
-                .map(|track| {
-                    renderer
-                        .active_slot(track)
-                        .and_then(|scene| i32::try_from(scene).ok())
-                })
-                .collect()
-        });
+        let playing: Vec<_> = engine
+            .cached_session_renderer()
+            .map_or_else(Vec::new, |renderer| {
+                (0..renderer.session_track_count())
+                    .map(|track| {
+                        renderer
+                            .active_slot(track)
+                            .and_then(|scene| i32::try_from(scene).ok())
+                    })
+                    .collect()
+            });
         insert_row(engine, at, RowContent::Playing(&playing)).unwrap_or(-1)
     })
 }

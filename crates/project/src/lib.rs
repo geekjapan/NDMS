@@ -7,7 +7,9 @@ mod note_starts;
 mod paths;
 mod prepared_audio;
 pub use prepared_audio::{PreparedAudio, PreparedAudioInfo};
+mod project_key;
 mod projection;
+pub use project_key::ProjectKey;
 mod scripting;
 mod staged_state;
 
@@ -303,6 +305,12 @@ impl ProjectDocument {
 
     pub fn manifest(&self) -> &Value {
         &self.manifest
+    }
+
+    pub fn project_key(&self) -> Option<ProjectKey> {
+        self.manifest["transport"]["key"]
+            .as_str()
+            .and_then(ProjectKey::parse)
     }
 
     pub fn original_version(&self) -> u32 {

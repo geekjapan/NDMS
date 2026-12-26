@@ -991,6 +991,19 @@ fn start_poly(
 }
 
 impl VoiceEngine for Consort {
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        let mode = if self.params.truepoly > 0.5 {
+            3
+        } else {
+            self.slot_count.trailing_zeros()
+        };
+        Some(crate::SynthScope::Consort {
+            mode,
+            oversampling: self.circuit.os,
+            rate: self.circuit.sample_rate,
+        })
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(self.voices.iter().filter(|voice| voice.active).count())
     }

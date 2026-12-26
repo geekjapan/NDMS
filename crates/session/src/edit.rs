@@ -168,6 +168,14 @@ impl<'a> Candidate<'a> {
                 validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
                 set_number(&mut self.manifest["transport"], "bpm", *bpm, 120.)?;
             }
+            SetProjectKey { key } => {
+                let transport = object(&mut self.manifest["transport"], "transport")?;
+                if let Some(key) = key {
+                    transport.insert("key".into(), json!(key.short()));
+                } else {
+                    transport.remove("key");
+                }
+            }
             SetTimeSignature { .. }
             | SetLoop { .. }
             | SetMetronome { .. }
@@ -249,9 +257,12 @@ impl<'a> Candidate<'a> {
             | InsertSessionScene { .. }
             | DeleteSessionScene { .. }
             | DuplicateSessionScene { .. }
+            | CaptureSessionScene { .. }
             | MoveSessionScene { .. }
             | SetSessionScene { .. }
             | SetSessionSlot { .. }
+            | SetSessionSlotTakeLength { .. }
+            | SetSessionSlotLandingRule { .. }
             | SetSessionSlotStopButton { .. } => crate::session_scenes::apply(self, command)?,
             MakeClipUnique { clip } => {
                 let position = self.clip_position(*clip)?;
@@ -391,9 +402,13 @@ impl<'a> Candidate<'a> {
             | SetAudioClipTrim { .. }
             | SplitAudioClip { .. }
             | SetAudioClipWarp { .. } => crate::clip_edit::apply(self, command)?,
+            EditMidiOutputRole { edit } => {
+                crate::midi_output_role::apply(&mut self.manifest, edit)?
+            }
             SetTrackOutput { .. }
             | SetTrackGroup { .. }
             | SetTrackMidiSources { .. }
+            | SetTrackMidiInput { .. }
             | SetTrackRecordInput { .. }
             | SetSend { .. }
             | SetSendPre { .. }

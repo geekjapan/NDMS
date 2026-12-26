@@ -57,8 +57,7 @@ pub(super) fn submit(
         return Ok(());
     }
     let mut events = Vec::new();
-    let mut notes = Vec::new();
-    let mut controls = Vec::new();
+    let mut captures = Vec::new();
     for track in 0..engine.track_count() as usize {
         let Some(info) = engine.track_info(track).filter(|info| info.r#type == 1) else {
             continue;
@@ -79,22 +78,16 @@ pub(super) fn submit(
         };
         for &(_, _, message) in &messages {
             let kind = match message {
-                Performance::On { pitch, velocity } => {
-                    notes.push((info.id, pitch, velocity, true));
-                    MidiEventKind::NoteOn {
-                        note_id: note_id(pitch),
-                        pitch,
-                        velocity,
-                    }
-                }
-                Performance::Off { pitch, velocity } => {
-                    notes.push((info.id, pitch, velocity, false));
-                    MidiEventKind::NoteOff {
-                        note_id: note_id(pitch),
-                        pitch,
-                        velocity,
-                    }
-                }
+                Performance::On { pitch, velocity } => MidiEventKind::NoteOn {
+                    note_id: note_id(pitch),
+                    pitch,
+                    velocity,
+                },
+                Performance::Off { pitch, velocity } => MidiEventKind::NoteOff {
+                    note_id: note_id(pitch),
+                    pitch,
+                    velocity,
+                },
                 Performance::Controller { controller, value } if controller < 128 => {
                     MidiEventKind::ControlChange {
                         controller,
@@ -129,9 +122,7 @@ pub(super) fn submit(
                     value,
                 },
             };
-            if matches!(message, Performance::Controller { .. }) {
-                controls.push((info.id, kind));
-            }
+            captures.push((info.id, kind));
             events.push(LiveMidiEvent::new(MidiEvent {
                 frame_offset: 0,
                 track,
@@ -144,18 +135,41 @@ pub(super) fn submit(
     if !events.is_empty() {
         engine.route_live_midi(&events)?;
     }
-    for (track, pitch, velocity, down) in notes {
-        crate::recording::record_midi(
-            engine,
-            track,
-            pitch,
-            f32::from(velocity) / 127.0,
-            down,
-            -2 - source,
-        );
-    }
-    for (track, event) in controls {
-        crate::recording::record_control(engine, track, channel, event)?;
+    let source = -2 - 16 * source - i32::from(channel);
+    for (track, event) in captures {
+        match event {
+            MidiEventKind::NoteOn {
+                pitch, velocity, ..
+            } => crate::recording::record_midi(
+                engine,
+                track,
+                pitch,
+                f32::from(velocity) / 127.0,
+                true,
+                source,
+            ),
+            MidiEventKind::NoteOff {
+                pitch, velocity, ..
+            } => crate::recording::record_midi(
+                engine,
+                track,
+                pitch,
+                f32::from(velocity) / 127.0,
+                false,
+                source,
+            ),
+            MidiEventKind::Expression {
+                pitch,
+                dimension,
+                value,
+                ..
+            } => {
+                crate::recording::record_expression(
+                    engine, track, source, pitch, dimension, value,
+                )?;
+            }
+            _ => crate::recording::record_control(engine, track, channel, event)?,
+        }
     }
     Ok(())
 }

@@ -109,6 +109,13 @@ impl TrackInstrument {
         }
     }
 
+    pub(crate) fn observe_synth_scope(&mut self) -> Option<ndms_instruments::InstrumentScope> {
+        match self {
+            Self::Leaf(leaf) => leaf.observe_synth_scope(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn custom_device(&self) -> Option<&CustomDevice> {
         match self {
             Self::Custom(custom) => Some(custom),

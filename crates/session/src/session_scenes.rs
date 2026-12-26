@@ -49,6 +49,22 @@ pub struct SessionSlotPatch {
     pub follow_bypass: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionTakeLength {
+    Global,
+    Open,
+    Fixed { bars: u8, beats: u8 },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionLandingRule {
+    Off,
+    NextScene { quant_beats: f64 },
+    Scene { target: usize, quant_beats: f64 },
+}
+
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     use Command::*;
     match command {
@@ -70,13 +86,30 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             })?;
         }
         InsertSessionScene { scene } => {
-            change_layout(&mut edit.manifest, SceneEdit::Insert(*scene))?;
+            change_layout(&mut edit.manifest, SceneEdit::Insert(*scene), &[])?;
         }
         DeleteSessionScene { scene } => {
-            change_layout(&mut edit.manifest, SceneEdit::Delete(*scene))?;
+            change_layout(&mut edit.manifest, SceneEdit::Delete(*scene), &[])?;
         }
         DuplicateSessionScene { scene } => {
-            change_layout(&mut edit.manifest, SceneEdit::Duplicate(*scene))?;
+            change_layout(&mut edit.manifest, SceneEdit::Duplicate(*scene), &[])?;
+        }
+        CaptureSessionScene { at, active } => {
+            let track_count = edit.ids.0.len();
+            if active.len() > track_count {
+                return Err(SessionError::InvalidEdit("invalid active Session snapshot"));
+            }
+            let mut captured = vec![None; track_count];
+            for &(track, scene) in active {
+                let slot = Slot::resolve(edit, track, scene)?;
+                slot.existing(edit)?;
+                if captured[slot.track].replace(scene).is_some() {
+                    return Err(SessionError::InvalidEdit(
+                        "multiple active slots on one track",
+                    ));
+                }
+            }
+            change_layout(&mut edit.manifest, SceneEdit::Insert(*at), &captured)?;
         }
         MoveSessionScene { from, to } => {
             change_layout(
@@ -85,6 +118,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     from: *from,
                     to: *to,
                 },
+                &[],
             )?;
         }
         SetSessionScene { scene, settings } => {
@@ -103,6 +137,61 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let index = slot.existing(edit)?;
             let slot = &mut edit.manifest["tracks"][slot.track]["sessionSlots"][index];
             set_slot(slot, count, settings)?;
+        }
+        SetSessionSlotTakeLength {
+            track,
+            scene,
+            length,
+        } => {
+            let slot = Slot::resolve(edit, *track, *scene)?;
+            slot.vacant(edit)?;
+            let value = match *length {
+                SessionTakeLength::Global => None,
+                SessionTakeLength::Open => Some(json!({"scene":scene,"mode":1,"bars":0,"beats":0})),
+                SessionTakeLength::Fixed { bars, beats }
+                    if bars <= 64
+                        && beats < 32
+                        && (bars > 0 || beats > 0)
+                        && (bars < 64 || beats == 0) =>
+                {
+                    Some(json!({"scene":scene,"mode":2,"bars":bars,"beats":beats}))
+                }
+                _ => {
+                    return Err(SessionError::InvalidEdit(
+                        "fixed Session take length must be 1 beat through 64 bars",
+                    ));
+                }
+            };
+            set_slot_rule(
+                &mut edit.manifest["tracks"][slot.track],
+                "sessionTakeLengths",
+                *scene,
+                value,
+                &["mode", "bars", "beats"],
+            )?;
+        }
+        SetSessionSlotLandingRule { track, scene, rule } => {
+            let slot = Slot::resolve(edit, *track, *scene)?;
+            let value = match *rule {
+                SessionLandingRule::Off => None,
+                SessionLandingRule::NextScene { quant_beats } => {
+                    Some(landing(*scene, 1, 0, quant_beats)?)
+                }
+                SessionLandingRule::Scene {
+                    target,
+                    quant_beats,
+                } => {
+                    require_scene(scene_count(&edit.manifest)?, target)?;
+                    Some(landing(*scene, 2, target, quant_beats)?)
+                }
+            };
+            set_slot_rule(
+                &mut edit.manifest["tracks"][slot.track],
+                "sessionLandingRules",
+                *scene,
+                value,
+                &["action", "targetScene", "quantBeats"],
+            )?;
         }
         SetSessionSlotStopButton {
             track,
@@ -162,23 +251,39 @@ impl SceneEdit {
     }
 }
 
-fn change_layout(manifest: &mut Value, edit: SceneEdit) -> Result<(), SessionError> {
+fn change_layout(
+    manifest: &mut Value,
+    edit: SceneEdit,
+    captured: &[Option<usize>],
+) -> Result<(), SessionError> {
     let count = scene_count(manifest)?;
     let next = edit.new_count(count)?;
     if matches!(edit, SceneEdit::Move { from, to } if from == to) {
         return Ok(());
     }
+    let duplicate = match edit {
+        SceneEdit::Duplicate(from) => Some((from, from + 1)),
+        _ => None,
+    };
     edit_session(manifest, |session| {
-        remap_rows(session, "scenes", Some("index"), edit, count)
+        remap_rows(session, "scenes", Some("index"), edit, count, duplicate)
     })?;
-    for track in list(manifest, "tracks")? {
+    for (index, track) in list(manifest, "tracks")?.iter_mut().enumerate() {
+        let duplicate = match edit {
+            SceneEdit::Insert(at) => captured
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|from| (from, at)),
+            _ => duplicate,
+        };
         for (field, key) in [
             ("sessionSlots", Some("scene")),
             ("sessionNoStop", None),
             ("sessionTakeLengths", Some("scene")),
             ("sessionLandingRules", Some("scene")),
         ] {
-            remap_rows(track, field, key, edit, count)?;
+            remap_rows(track, field, key, edit, count, duplicate)?;
         }
         if let Some(slots) = track.get_mut("sessionSlots").and_then(Value::as_array_mut) {
             for slot in slots {
@@ -237,6 +342,7 @@ fn remap_rows(
     property: Option<&'static str>,
     edit: SceneEdit,
     count: usize,
+    duplicate: Option<(usize, usize)>,
 ) -> Result<(), SessionError> {
     let Some(rows) = owner.get_mut(field).filter(|value| !value.is_null()) else {
         return Ok(());
@@ -267,9 +373,11 @@ fn remap_rows(
             if new_index != index {
                 set_index(&mut row, property, new_index);
             }
-            if matches!(edit, SceneEdit::Duplicate(source) if index == source) {
+            if let Some((source, destination)) = duplicate
+                && index == source
+            {
                 let mut duplicate = row.clone();
-                set_index(&mut duplicate, property, index + 1);
+                set_index(&mut duplicate, property, destination);
                 moved.push(row);
                 moved.push(duplicate);
             } else {
@@ -324,6 +432,63 @@ fn edit_session(
     change(&mut session)?;
     if !session.as_object().expect("session object").is_empty() {
         manifest.insert("session".into(), session);
+    }
+    Ok(())
+}
+
+fn landing(
+    scene: usize,
+    action: u8,
+    target: usize,
+    quant_beats: f64,
+) -> Result<Value, SessionError> {
+    if !quant_beats.is_finite() || quant_beats > 32.0 {
+        return Err(SessionError::InvalidEdit(
+            "invalid Session landing quantization",
+        ));
+    }
+    let quant_beats = if quant_beats < 0.0 { -1.0 } else { quant_beats };
+    Ok(json!({"scene":scene,"action":action,"targetScene":target,"quantBeats":quant_beats}))
+}
+
+fn set_slot_rule(
+    track: &mut Value,
+    field: &'static str,
+    scene: usize,
+    replacement: Option<Value>,
+    known_fields: &[&str],
+) -> Result<(), SessionError> {
+    if replacement.is_none() && track[field].is_null() {
+        return Ok(());
+    }
+    let rows = ensure_rows(track, field)?;
+    let mut existing = None;
+    for (index, row) in rows.iter().enumerate() {
+        let scene_value = &row["scene"];
+        let row_scene = scene_value
+            .as_u64()
+            .or_else(|| scene_value.is_null().then_some(0))
+            .filter(|_| row.is_object())
+            .ok_or(SessionError::MalformedField(field))?;
+        if row_scene == scene as u64 && existing.replace(index).is_some() {
+            return Err(SessionError::MalformedField(field));
+        }
+    }
+    match (existing, replacement) {
+        (Some(index), Some(mut settings)) => {
+            object(&mut rows[index], field)?.append(object(&mut settings, field)?);
+        }
+        (Some(index), None) => {
+            let row = object(&mut rows[index], field)?;
+            for key in known_fields {
+                row.remove(*key);
+            }
+            if row.keys().all(|key| key == "scene") {
+                rows.remove(index);
+            }
+        }
+        (None, Some(row)) => rows.push(row),
+        (None, None) => (),
     }
     Ok(())
 }

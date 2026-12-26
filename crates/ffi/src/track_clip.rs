@@ -192,13 +192,14 @@ pub extern "C" fn nota_track_set_armed(
 ) -> NotaResult {
     change(engine, |e| {
         if let Some(index) = e.track_index(track) {
+            let was_armed = e.track_info(index).is_some_and(|info| info.armed != 0);
             if armed == 0 {
                 crate::recording::disarm_track(e, track)?;
             }
-            e.edit_live_manifest(|m| {
-                m["tracks"][index]["armed"] = json!(armed != 0);
-                Ok(())
-            })?;
+            e.set_track_field(track, "armed", json!(armed != 0))?;
+            if was_armed && armed == 0 {
+                crate::live_midi::disarmed(e, track)?;
+            }
         }
         Ok(())
     })

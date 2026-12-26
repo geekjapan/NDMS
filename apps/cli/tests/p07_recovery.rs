@@ -97,8 +97,14 @@ fn version_branches_render_exact_pcm_and_keep_history_only_assets() {
     assert_eq!(versions[2]["id"], graph["head"]);
 
     let unchanged = temp.path().join("identical.nota");
-    save_version(&current, &unchanged, Some("same content")).unwrap();
+    save_version(&current, &unchanged, None).unwrap();
     assert_eq!(run(ndms("history").arg(&unchanged)), graph);
+
+    let annotated = temp.path().join("annotated.nota");
+    save_version(&current, &annotated, Some("same content")).unwrap();
+    let mut expected = graph.clone();
+    expected["versions"][2]["note"] = json!("C\nsame content");
+    assert_eq!(run(ndms("history").arg(&annotated)), expected);
 
     for (version, (sample, index, level)) in versions.iter().zip(sources) {
         let id = version["id"].as_str().unwrap();

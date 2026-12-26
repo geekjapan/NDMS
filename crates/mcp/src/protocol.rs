@@ -101,6 +101,19 @@ pub(crate) fn dispatch(
             Access::DspSource => !catalogs.dsp_sources.is_empty(),
             Access::Meters => catalogs.meters.is_some(),
             Access::AudioInputs => catalogs.audio_inputs.is_some(),
+            Access::MidiRoutes => catalogs.midi_routes.is_some(),
+            Access::MidiInputEdit => catalogs
+                .midi_routes
+                .as_ref()
+                .is_some_and(|view| view.allow_input_edit),
+            Access::MidiRoleEdit => catalogs
+                .midi_routes
+                .as_ref()
+                .is_some_and(|view| view.allow_role_edit),
+            Access::MidiRoleDelete => catalogs
+                .midi_routes
+                .as_ref()
+                .is_some_and(|view| view.allow_role_edit && view.allow_role_delete),
             Access::Diagnostics => catalogs.diagnostics.is_some(),
             Access::CpuLoad => catalogs
                 .diagnostics
@@ -109,7 +122,9 @@ pub(crate) fn dispatch(
             Access::HostChange
             | Access::HostDestroy
             | Access::DownloadCatalog
-            | Access::SampleInstrumentInfo => catalogs.host.enabled(tool.name),
+            | Access::AppearanceView
+            | Access::SampleInstrumentInfo
+            | Access::ProjectHistory => catalogs.host.enabled(tool.name),
             _ => true,
         })
     };
@@ -197,6 +212,30 @@ pub(crate) fn dispatch(
             if let Err(message) = tool.validate(&arguments) {
                 return Dispatch::Reply(success(id, tool_result(Err(message), None)));
             }
+            if tool.access == Access::AppearanceView {
+                let result = if tool.name == "get_theme" {
+                    catalogs
+                        .host
+                        .theme_templates
+                        .as_ref()
+                        .ok_or_else(|| {
+                            "The owner has not published desktop theme templates".to_owned()
+                        })
+                        .and_then(|templates| templates.file(&arguments))
+                } else {
+                    catalogs
+                        .host
+                        .appearance_view
+                        .map(|appearance| {
+                            appearance.listing(
+                                catalogs.host.theme_preview.as_deref(),
+                                catalogs.host.theme_templates.as_deref(),
+                            )
+                        })
+                        .ok_or_else(|| "The owner has not published the desktop appearance".into())
+                };
+                return Dispatch::Reply(tool_response(id, result, None));
+            }
             if tool.access == Access::DownloadCatalog {
                 let result = catalogs
                     .host
@@ -205,6 +244,22 @@ pub(crate) fn dispatch(
                     .ok_or("No approved download catalog".to_owned())
                     .and_then(|catalog| catalog.query(&arguments, toolsets));
                 return Dispatch::Reply(tool_response(id, result, None));
+            }
+            if matches!(tool.name, "try_on_theme" | "revert_try_on" | "save_theme") {
+                return match crate::ThemeAction::from_call(tool.name, &arguments) {
+                    Ok(action) => Dispatch::Project(Call {
+                        id,
+                        target: Target::Host {
+                            tool,
+                            action: HostAction::Theme(action),
+                            version: catalogs.host.version,
+                        },
+                        arguments,
+                        expected,
+                        toolsets: *toolsets,
+                    }),
+                    Err(result) => Dispatch::Reply(tool_response(id, Ok(result), None)),
+                };
             }
             if matches!(tool.access, Access::HostChange | Access::HostDestroy) {
                 return match host_request::parse(tool.name, &arguments, toolsets, &catalogs.host) {
@@ -282,9 +337,44 @@ impl Call {
                     None => Err("Project owner has not published a revision yet.".into()),
                 }
             }
+            Access::MidiRoutes => tools::midi_routes::query(
+                tool.name,
+                &self.arguments,
+                session,
+                published.midi_routes.as_deref(),
+            ),
+            Access::MidiInputEdit | Access::MidiRoleEdit | Access::MidiRoleDelete
+                if transport.playing =>
+            {
+                Err("Stop playback before editing MIDI routing".into())
+            }
+            Access::MidiInputEdit | Access::MidiRoleEdit | Access::MidiRoleDelete
+                if self.expected.or(observed) != Some(session.stamp()) =>
+            {
+                Err("Stale project generation or revision. Read get_overview and retry.".into())
+            }
+            Access::MidiInputEdit => tools::midi_routes::edit(
+                &self.arguments,
+                session,
+                self.expected.or(observed).expect("verified stamp"),
+                published.midi_routes.as_deref(),
+            ),
+            Access::MidiRoleEdit | Access::MidiRoleDelete => tools::midi_routes::edit_role(
+                tool.name,
+                &self.arguments,
+                session,
+                session.stamp(),
+                published.midi_routes.as_deref(),
+            ),
             Access::Meters | Access::AudioInputs | Access::Diagnostics | Access::CpuLoad => {
                 tools::mixer::query(tool.name, &self.arguments, session, published)
             }
+            Access::ProjectHistory => published
+                .host
+                .project_history
+                .as_ref()
+                .ok_or_else(|| "Project history is not shared".into())
+                .and_then(|view| view.result(session.stamp(), session.is_dirty())),
             Access::SampleInstrumentInfo if published.host.enabled(tool.name) => {
                 crate::sample_load::info(tool.name, &self.arguments, session, &published.host)
             }
@@ -310,6 +400,7 @@ impl Call {
             Access::HostChange
             | Access::HostDestroy
             | Access::DownloadCatalog
+            | Access::AppearanceView
             | Access::Reference
             | Access::Samples
             | Access::Models => {

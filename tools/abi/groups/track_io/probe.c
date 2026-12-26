@@ -20,7 +20,8 @@ int main(int argc, char **argv) {
     const int source = nota_engine_add_empty_instrument_track(engine);
     assert(audio > 0 && target > audio && instrument > target && source > instrument);
 
-    assert(nota_track_get_input(engine, audio) == (2 << 8));
+    assert(nota_track_get_input(engine, audio) == (1 << 8));
+    assert(nota_track_get_input_channels(engine, audio) == 1);
     assert(nota_track_get_input(engine, instrument) == -1);
     assert(nota_track_set_input(engine, instrument, 0, 2) == NOTA_ERR_INVALID_ARG);
     assert(nota_track_set_input(engine, audio, 1, 2) == NOTA_ERR_INVALID_ARG);

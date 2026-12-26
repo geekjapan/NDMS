@@ -89,10 +89,9 @@ fn write_inputs(
         object.remove("midiInputUid");
         object.remove("midiInputChannel");
         if let Some(mask) = all {
-            object.remove("midiInputs");
-            object.insert(
-                "midiInputAllChannels".into(),
-                json!(if mask == 0 { ALL } else { mask }),
+            ndms_session::MidiInputRouting::write_all_channels(
+                object,
+                if mask == 0 { ALL } else { mask },
             );
         } else {
             object.remove("midiInputAllChannels");
@@ -322,20 +321,26 @@ pub unsafe extern "C" fn nota_midi_source_of_uid(
     })
 }
 
+pub(crate) fn midi_source_indices(track: &Value) -> impl Iterator<Item = usize> + '_ {
+    let array = track["midiFromTracks"]
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(&track["midiFrom"]), Vec::as_slice);
+    array
+        .iter()
+        .filter_map(|value| usize::try_from(value.as_i64()?).ok())
+}
+
 fn midi_sources(engine: &Engine, id: i32) -> Vec<i32> {
     let Some(track) = row(engine, id) else {
         return Vec::new();
     };
-    let to_id = |value: &Value| {
-        usize::try_from(value.as_i64()?)
-            .ok()
-            .and_then(|i| engine.track_id(i))
-    };
-    if let Some(list) = track["midiFromTracks"].as_array() {
-        list.iter().filter_map(to_id).collect()
-    } else {
-        to_id(&track["midiFrom"]).into_iter().collect()
+    let mut sources: Vec<_> = midi_source_indices(track)
+        .filter_map(|index| engine.track_id(index))
+        .collect();
+    for &(slot, source) in engine.orphaned_midi_sources(id) {
+        sources.insert(slot.min(sources.len()), source);
     }
+    sources
 }
 
 fn set_midi_sources(engine: &mut Engine, id: i32, sources: &[i32]) -> Result<(), NotaResult> {
@@ -350,13 +355,29 @@ fn set_midi_sources(engine: &mut Engine, id: i32, sources: &[i32]) -> Result<(),
         }
         indices.push(engine.track_index(*source).ok_or(NotaResult::InvalidArg)?);
     }
+    let track = row(engine, id).ok_or(NotaResult::InvalidArg)?;
+    let route_changed = midi_source_indices(track).ne(indices.iter().copied());
+    if !engine.orphaned_midi_sources(id).is_empty()
+        && track["midiFromTracks"] == json!(indices)
+        && track.get("midiFrom").is_none()
+    {
+        engine.checkpoint_track(id)?;
+    }
     edit_track(engine, id, |track| {
         track["midiFromTracks"] = json!(indices);
         track
             .as_object_mut()
             .expect("track object")
             .remove("midiFrom");
-    })
+    })?;
+    engine.clear_orphaned_midi_sources(id);
+    if route_changed
+        && engine.playing()
+        && let Some(instrument) = engine.routing_identities.query(id, -1, -1, 0, -1)
+    {
+        engine.live_midi.mark_route_replay(id, instrument);
+    }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -519,4 +540,41 @@ pub extern "C" fn nota_track_main_output(handle: *const NotaEngine, id: i32) -> 
                 .unwrap_or(-1),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removed_midi_sources_keep_ids_and_order_without_leaving_graph_edges() {
+        let mut engine = Engine::new();
+        let tracks: Vec<_> = (0..4)
+            .map(|_| engine.add_track_row(json!({"type": 1})).unwrap())
+            .collect();
+        let [first, second, third, destination] = tracks[..] else {
+            unreachable!()
+        };
+        set_midi_sources(&mut engine, destination, &[third, first, second]).unwrap();
+
+        engine.remove_track(first).unwrap();
+        engine.remove_track(third).unwrap();
+        assert_eq!(midi_sources(&engine, destination), [third, first, second]);
+        assert_eq!(
+            row(&engine, destination).unwrap()["midiFromTracks"],
+            json!([engine.track_index(second).unwrap()])
+        );
+
+        engine.undo().unwrap();
+        assert!(engine.track_index(third).is_some());
+        assert_eq!(midi_sources(&engine, destination), [third, first, second]);
+        engine.redo().unwrap();
+        assert!(engine.track_index(third).is_none());
+        assert_eq!(midi_sources(&engine, destination), [third, first, second]);
+
+        set_midi_sources(&mut engine, destination, &[second]).unwrap();
+        assert_eq!(midi_sources(&engine, destination), [second]);
+        engine.undo().unwrap();
+        assert_eq!(midi_sources(&engine, destination), [third, first, second]);
+    }
 }

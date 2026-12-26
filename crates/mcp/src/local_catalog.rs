@@ -290,6 +290,7 @@ pub(crate) struct LocalCatalogs {
     pub dsp_sources: Arc<[crate::ApprovedDeviceSource]>,
     pub meters: Option<Arc<crate::MeterView>>,
     pub audio_inputs: Option<Arc<crate::AudioInputView>>,
+    pub midi_routes: Option<Arc<crate::MidiRouteView>>,
     pub diagnostics: Option<crate::EngineDiagnosticsView>,
     pub monitor_control: bool,
 }

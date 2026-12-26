@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Instrument bypass transition follows Nota DAW ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::ops::Range;
 
@@ -42,6 +44,8 @@ pub(crate) struct PlayedInstrument {
     pub instrument: TrackInstrument,
     pub chain: TrackMidi,
     pub dynamic_clock: bool,
+    pub bypassed: bool,
+    bypass_fade: Option<Range<usize>>,
     pub(crate) automation: InstrumentAutomation,
     clip_volume: Vec<ClipVolume>,
     rack_parts: Vec<RackPartTap>,
@@ -101,6 +105,7 @@ impl PlayedInstrument {
         instrument: TrackInstrument,
         chain: TrackMidi,
         dynamic_clock: bool,
+        bypassed: bool,
         automation: InstrumentAutomation,
         clip_volume: Vec<ClipVolume>,
     ) -> Self {
@@ -108,10 +113,25 @@ impl PlayedInstrument {
             instrument,
             chain,
             dynamic_clock,
+            bypassed,
+            bypass_fade: None,
             automation,
             clip_volume,
             rack_parts: Vec::new(),
             part_frames: 0,
+        }
+    }
+
+    pub(crate) fn fade_from(&mut self, previous: &mut Self) {
+        std::mem::swap(&mut self.instrument, &mut previous.instrument);
+        self.bypass_fade = Some(0..0);
+    }
+
+    pub(crate) fn begin_bypass_fade(&mut self, frames: usize) {
+        if let Some(fade) = &mut self.bypass_fade
+            && fade.end == 0
+        {
+            fade.end = frames;
         }
     }
 
@@ -178,6 +198,7 @@ impl PlayedInstrument {
     }
 
     pub(crate) fn release_for_playback_seek(&mut self) {
+        self.bypass_fade = None;
         self.chain.reset();
         match &mut self.instrument {
             TrackInstrument::Leaf(device) => device.release_for_playback_seek(),
@@ -186,6 +207,7 @@ impl PlayedInstrument {
     }
 
     pub fn reset(&mut self) {
+        self.bypass_fade = None;
         self.chain.reset();
         self.instrument.reset();
     }
@@ -389,6 +411,12 @@ impl MidiRender {
         Ok(())
     }
 
+    pub fn observed_tempos(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.captured_clocks
+            .iter()
+            .map(|(_, point)| (point.beat, point.bpm))
+    }
+
     pub fn observed_clock_at(
         &self,
         frame: u64,
@@ -440,6 +468,15 @@ impl MidiRender {
         }
     }
 
+    pub(crate) fn wrap_session(&mut self, landing: u64) -> bool {
+        if self.mode != Schedule::Session || !self.player.has_session_source() {
+            return false;
+        }
+        self.player.wrap_session(landing);
+        self.release_at_seam = true;
+        true
+    }
+
     pub(crate) fn retain_midi_on_wrap(&mut self, landing: u64) -> bool {
         if self.loop_releases.is_none()
             || self.uses_player()
@@ -449,6 +486,11 @@ impl MidiRender {
             return false;
         }
         self.player.sync_arrangement(landing);
+        if landing != 0 {
+            // Chase held Arrangement notes without issuing an all-notes-off to live input.
+            self.player.wrap_session(landing);
+            self.mode = Schedule::Chase;
+        }
         self.release_at_seam = true;
         true
     }
@@ -496,6 +538,23 @@ impl MidiRender {
         let scheduled = self
             .player
             .queue_slot_with_velocity(&self.timeline, track, scene, velocity)
+            .map_err(scene_error)?;
+        self.mode = Schedule::Session;
+        Ok(scheduled)
+    }
+
+    pub fn queue_empty_recording(
+        &mut self,
+        frame: u64,
+        track: usize,
+        scene: usize,
+        immediate: bool,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        self.ensure_clock(frame, arrangement_running);
+        let scheduled = self
+            .player
+            .queue_empty_recording(&self.timeline, track, scene, immediate)
             .map_err(scene_error)?;
         self.mode = Schedule::Session;
         Ok(scheduled)
@@ -668,6 +727,8 @@ impl MidiRender {
             dispatched_stops,
             transitions,
             audio,
+            loop_releases,
+            release_at_seam,
             ..
         } = self;
         ordered.clear();
@@ -675,6 +736,14 @@ impl MidiRender {
         transitions.clear();
         audio.clear();
         let mut overflow = false;
+        if *release_at_seam && let Some(releases) = loop_releases {
+            for &event in releases
+                .iter()
+                .filter(|event| player.arrangement_source(event.track))
+            {
+                overflow |= !push_bounded(ordered, (ordered.len(), event));
+            }
+        }
         let mut transition_overflow = false;
         let mut audio_overflow = false;
         let result = player.process_session_with_capture(
@@ -742,10 +811,21 @@ impl MidiRender {
     }
 
     pub(crate) fn continue_session_from(&mut self, previous: &mut Self) -> bool {
+        self.continue_session_rows(previous, None)
+    }
+
+    pub(crate) fn continue_session_rows(
+        &mut self,
+        previous: &mut Self,
+        inserted: Option<usize>,
+    ) -> bool {
         if !previous.uses_player()
-            || !previous
-                .player
-                .rebind_session(&previous.timeline, &self.timeline, &mut self.player)
+            || !previous.player.rebind_session_rows(
+                &previous.timeline,
+                &self.timeline,
+                &mut self.player,
+                inserted,
+            )
         {
             return false;
         }
@@ -970,7 +1050,23 @@ impl MidiRender {
             rack_replays: self.live.pending_at(start),
             ..keys
         };
-        if !self.live.preview && self.mode == Schedule::Session && !instrument.dynamic_clock {
+        if instrument.bypassed {
+            if let Some(mut fade) = instrument.bypass_fade.take() {
+                instrument.render(tempo, rate, start, (frames, keys), &mut []);
+                for frame in frames.iter_mut() {
+                    fade.start = (fade.start + 1).min(fade.end);
+                    let gain = (fade.end - fade.start) as f32 / fade.end as f32;
+                    frame[0] *= gain;
+                    frame[1] *= gain;
+                }
+                if fade.start == fade.end {
+                    instrument.instrument.reset();
+                } else {
+                    instrument.bypass_fade = Some(fade);
+                }
+            }
+        } else if !self.live.preview && self.mode == Schedule::Session && !instrument.dynamic_clock
+        {
             render_session(
                 instrument,
                 &self.clocks,

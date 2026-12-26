@@ -23,9 +23,9 @@ pub struct NotaNoteData {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct NotaExprPoint {
-    dim: i32,
-    beat: f32,
-    value: f32,
+    pub(crate) dim: i32,
+    pub(crate) beat: f32,
+    pub(crate) value: f32,
 }
 
 const _: () = {

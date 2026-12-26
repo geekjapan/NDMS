@@ -538,7 +538,7 @@ fn flat_points(
     let mut points = Vec::new();
     for pair in values.chunks_exact(2) {
         points.push(Point {
-            beat: scalar(&pair[0], field, 0.0, MAX_BEAT)?,
+            beat: f64::from(scalar(&pair[0], field, 0.0, MAX_BEAT)? as f32),
             value: scalar(&pair[1], field, min, max)? as f32,
             shape: 0.0,
         });

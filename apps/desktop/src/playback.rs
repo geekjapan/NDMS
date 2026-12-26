@@ -3,6 +3,7 @@
 mod mcp;
 mod recording;
 mod remote;
+mod scene_capture;
 mod typing;
 
 use std::collections::{BTreeMap, HashMap};
@@ -137,6 +138,7 @@ pub struct Playback {
     graph_target: Option<GraphStamp>,
     render_extent: Option<(GraphStamp, u64)>,
     studio_requests: HashMap<SessionRequestId, Option<ndms_mcp::HostRequest>>,
+    scene_snapshot: Option<scene_capture::Pending>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,
 }
@@ -954,12 +956,12 @@ impl Playback {
         poll_studio(
             output.control(),
             session,
-            snapshot,
             &mut self.studio_requests,
+            &mut self.scene_snapshot,
             &mut self.slots,
-            &mut self.slot_cursor,
             &mut self.error,
         );
+        request_slot_state(output.control(), session, snapshot, &mut self.slot_cursor);
         let Snapshot {
             playing,
             position,
@@ -1404,14 +1406,18 @@ fn prepare_graph(
 fn poll_studio(
     control: &mut ndms_realtime::Control,
     session: &ProjectSession,
-    snapshot: Snapshot,
     requests: &mut HashMap<SessionRequestId, Option<ndms_mcp::HostRequest>>,
+    scene_snapshot: &mut Option<scene_capture::Pending>,
     slots: &mut BTreeMap<usize, SlotState>,
-    cursor: &mut usize,
     error: &mut Option<String>,
 ) {
     let expected = stamp(session);
     while let Some(receipt) = control.poll_session_receipt() {
+        if let Some(snapshot) = scene_snapshot
+            && snapshot.accept_receipt(receipt)
+        {
+            continue;
+        }
         let origin = requests.remove(&receipt.id);
         let requested = origin.is_some();
         if let Some(Some(request)) = origin {
@@ -1467,6 +1473,15 @@ fn poll_studio(
             _ => {}
         }
     }
+}
+
+fn request_slot_state(
+    control: &mut ndms_realtime::Control,
+    session: &ProjectSession,
+    snapshot: Snapshot,
+    cursor: &mut usize,
+) {
+    let expected = stamp(session);
     if snapshot.stamp != expected || !snapshot.playing {
         return;
     }

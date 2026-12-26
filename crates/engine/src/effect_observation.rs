@@ -28,6 +28,9 @@ impl Renderer {
                 observer.bind_device_telemetry(policy);
             }
         });
+        if let Some(instruments) = self.instrument_readback() {
+            instruments.bind_device_telemetry(policy);
+        }
         for rack in self.observe_racks() {
             rack.readback.bind_device_telemetry(policy);
         }

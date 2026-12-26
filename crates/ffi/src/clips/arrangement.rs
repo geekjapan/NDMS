@@ -7,6 +7,7 @@ use crate::state::Engine;
 use crate::{NotaEngine, NotaResult, access, change};
 
 use super::media::{region, source_sample};
+use super::ranges::raise_fade;
 use super::{AUDIO, ClipAddress, INVALID, MIDI, array_mut, field, finite, items, kind};
 
 const MIN_BEATS: f64 = 0.0001;
@@ -304,14 +305,23 @@ pub(crate) fn slice_clip(
             timing["endSeconds"] = json!(slice.seconds_end);
         }
         let reverse = clip["reversed"].as_bool().unwrap_or(false);
-        if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 && items(&clip["warpMarkers"]).len() >= 2
-        {
+        if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
             let first = field(clip, "warpPlayStart", 0.0);
             let last = clip["warpPlayEnd"]
                 .as_f64()
                 .filter(|v| *v > first)
                 .unwrap_or(field(clip, "warpBeats", 0.0));
-            if retained.is_some() && result["retainedTiming"]["warpSource"].is_null() {
+            if result["warpSourceWindow"].is_null() && retained.is_none() {
+                result["warpSourceWindow"] = json!({
+                    "playStart": first,
+                    "playEnd": last,
+                    "startBeat": original_start,
+                });
+            }
+            if retained.is_some()
+                && result["warpSourceWindow"].is_null()
+                && result["retainedTiming"]["warpSource"].is_null()
+            {
                 result["retainedTiming"]["warpSource"] = json!({
                     "startSeconds": clip["retainedTiming"]["startSeconds"],
                     "originalStartBeat": clip["retainedTiming"]["originalStartBeat"],
@@ -319,13 +329,23 @@ pub(crate) fn slice_clip(
                     "playEnd": last,
                 });
             }
-            let (a, b) = if reverse {
-                (last - to, last - from)
+            let (a, b, keep_a, keep_b) = if reverse {
+                (
+                    last - to,
+                    last - from,
+                    end == original_end,
+                    start == original_start,
+                )
             } else {
-                (first + from, first + to)
+                (
+                    first + from,
+                    first + to,
+                    start == original_start,
+                    end == original_end,
+                )
             };
-            result["warpPlayStart"] = json!(a.max(first));
-            result["warpPlayEnd"] = json!(b.min(last));
+            result["warpPlayStart"] = json!(if keep_a { first } else { a.max(first) });
+            result["warpPlayEnd"] = json!(if keep_b { last } else { b.min(last) });
         } else {
             let sample = source_sample(engine, clip).ok_or(INVALID)?;
             let (offset, length) = region(clip, sample).ok_or(INVALID)?;
@@ -661,17 +681,9 @@ pub extern "C" fn nota_clip_split(engine: *mut NotaEngine, track: i32, clip: i32
                     .as_bool()
                     .unwrap_or(true)
             {
-                let fade = e.bpm() * (0.004 / 60.0);
-                let tail = fade.min((at - start) / 2.0);
-                let head = fade.min((end - at) / 2.0);
-                for (clip, edge, length) in
-                    [(&mut left, "release", tail), (&mut right, "attack", head)]
-                {
-                    if clip["adsr"].is_null() {
-                        clip["adsr"] = json!({"attack":0,"decay":0,"release":0,"sustain":1});
-                    }
-                    clip["adsr"][edge] = json!(length);
-                }
+                let fade = e.bpm() * 0.004 / 60.0;
+                raise_fade(&mut left, false, true, fade, at - start);
+                raise_fade(&mut right, true, false, fade, end - at);
             }
             let index = clip.checked_add(1).ok_or(INVALID)?;
             e.edit_manifest(|m| {
@@ -776,13 +788,52 @@ pub extern "C" fn nota_clip_stretch_midi(
         {
             return Err(INVALID);
         }
+        let scale = finite(length / previous)?;
+        if start == field(current, "startBeat", 0.0) && length == previous {
+            return Ok(());
+        }
+        let mut edited = current.clone();
+        edited["startBeat"] = json!(start);
+        edited["lengthBeats"] = json!(length);
+        let mut expressions = Vec::new();
+        if scale != 1.0 {
+            reshape_midi_time(&mut edited, 0.0, scale);
+            // The ABI reads curves by handle. Other clips and undo retain the original handles.
+            let mut copies = std::collections::HashMap::new();
+            for note in edited
+                .get_mut("notes")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let Some(source) = note["ndmsAbiExprId"].as_i64().filter(|&id| id > 0) else {
+                    continue;
+                };
+                let id = match copies.entry(source) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let id = e
+                            .note_expressions
+                            .len()
+                            .checked_add(expressions.len() + 1)
+                            .and_then(|n| i32::try_from(n).ok())
+                            .ok_or(NotaResult::Unknown)?;
+                        expressions.push(crate::track_clip::expression_points(note));
+                        *entry.insert(id)
+                    }
+                };
+                note["ndmsAbiExprId"] = json!(id);
+            }
+        }
+        e.note_expressions
+            .try_reserve(expressions.len())
+            .map_err(|_| NotaResult::Unknown)?;
         e.edit_manifest(|m| {
-            let clip = a.content_mut(m)?;
-            clip["startBeat"] = json!(start);
-            clip["lengthBeats"] = json!(length);
-            reshape_midi_time(clip, 0.0, length / previous);
+            *a.content_mut(m)? = edited;
             Ok(())
-        })
+        })?;
+        e.note_expressions.extend(expressions);
+        Ok(())
     })
 }
 
@@ -919,9 +970,9 @@ pub extern "C" fn nota_clip_stretch_audio(
         let (offset, frames) = region(original, sample).ok_or(INVALID)?;
         let scale = length / old_length;
         let mut clip = original.clone();
-        clip.as_object_mut()
-            .ok_or(INVALID)?
-            .remove("retainedTiming");
+        let fields = clip.as_object_mut().ok_or(INVALID)?;
+        fields.remove("retainedTiming");
+        fields.remove("warpSourceWindow");
         clip["startBeat"] = json!(start);
         let width = field(original, "warpBeats", 0.0);
         let first = field(original, "warpPlayStart", 0.0);
@@ -970,4 +1021,96 @@ pub extern "C" fn nota_clip_stretch_audio(
             Ok(())
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        nota_engine_add_audio_track, nota_engine_create, nota_engine_destroy,
+        nota_engine_render_offline_at, nota_track_add_audio_clip, nota_transport_play,
+        nota_transport_seek, nota_transport_set_bpm, nota_transport_stop,
+        track_clip::nota_engine_set_split_fades,
+    };
+    use std::{f32::consts::TAU, ffi::CString};
+
+    #[test]
+    fn repeated_warp_splits_preserve_the_original_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tone.wav");
+        const RATE: u32 = 44_100;
+        ndms_media::Audio {
+            frames: (0..RATE * 2)
+                .map(|frame| {
+                    let phase = frame as f32 / RATE as f32 * TAU;
+                    [(phase * 330.0).sin() * 0.5, (phase * 440.0).sin() * 0.5]
+                })
+                .collect(),
+            sample_rate: RATE,
+        }
+        .write_wav(&path)
+        .unwrap();
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let engine = nota_engine_create();
+        assert_eq!(nota_transport_set_bpm(engine, 123.0), NotaResult::Ok);
+        nota_engine_set_split_fades(engine, 0);
+        let track = nota_engine_add_audio_track(engine);
+        let clip = unsafe {
+            nota_track_add_audio_clip(engine, track, path.as_ptr(), 0.695_930_839_002_267_6)
+        };
+        assert_eq!(clip, 0);
+        assert_eq!(
+            super::super::warp::nota_clip_set_warp(engine, track, clip, 1, 3),
+            NotaResult::Ok,
+        );
+        assert_eq!(
+            super::super::warp::nota_clip_set_warp_length(engine, track, clip, 4.8),
+            NotaResult::Ok,
+        );
+        assert_eq!(
+            super::super::warp::nota_clip_set_warp_trim(
+                engine,
+                track,
+                clip,
+                0.737_077_549_354_199_1,
+                2.737_077_549_354_199_2,
+            ),
+            NotaResult::Ok,
+        );
+        assert_eq!(
+            super::super::nota_clip_set_reverse(engine, track, clip, 1),
+            NotaResult::Ok,
+        );
+
+        let render = || {
+            assert_eq!(nota_transport_seek(engine, 0.0), NotaResult::Ok);
+            assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+            let frames = RATE as i32 * 3;
+            let mut output = vec![0.0; frames as usize * 2];
+            assert_eq!(
+                unsafe {
+                    nota_engine_render_offline_at(engine, output.as_mut_ptr(), frames, RATE as f64)
+                },
+                NotaResult::Ok,
+            );
+            assert_eq!(nota_transport_stop(engine), NotaResult::Ok);
+            output
+        };
+        let whole = render();
+        assert!(whole.iter().any(|sample| sample.abs() > 0.1));
+        assert_eq!(
+            nota_clip_split(engine, track, clip, 1.337_776_077_097_505_6),
+            1
+        );
+        assert_eq!(nota_clip_split(engine, track, 1, 2.11), 2);
+        let split = render();
+        nota_engine_destroy(engine);
+        assert_eq!(
+            whole
+                .iter()
+                .zip(&split)
+                .position(|(whole, split)| whole != split),
+            None,
+        );
+    }
 }

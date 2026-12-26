@@ -51,6 +51,7 @@ pub fn instrument() -> (Instrument, Trace) {
     let instrument = Instrument {
         device: Some(Box::new(TraceVoice(output.clone()))),
         actions: None,
+        scope: None,
         pedals: Default::default(),
     };
     (instrument, output)

@@ -9,7 +9,7 @@ var destination = engine.Tracks.AddAudio();
 var instrument = engine.Tracks.AddEmptyInstrument();
 var source = engine.Tracks.AddEmptyInstrument();
 
-Require(audio.GetInput() == (0, 2));
+Require(audio.GetInput() == (0, 1) && audio.InputChannels == 1);
 Require(!audio.SetInput(1, 2));
 Require(audio.SetInput(2, 2) && audio.GetInput() == (2, 2));
 Call("nota_track_set_input");

@@ -362,7 +362,7 @@ impl Voice {
         frame: &FrameControl,
         noise: &[f32; 4],
         output: &mut [[f32; 2]; 4],
-        order: &mut u64,
+        (order, mix_peak): (&mut u64, &mut f32),
     ) {
         let mut fade_gain = 1.0;
         if self.fade > 0 {
@@ -506,6 +506,7 @@ impl Voice {
             let (a, _) = self.osc[0].tick(step_a, c.width[0] + pwm * b, control.waves[0], sync);
             let [mix_a, mix_b, mix_noise] = frame.mix;
             let mix = self.mixer.tick(mix_a * a + mix_b * b + mix_noise * noise);
+            *mix_peak = mix_peak.max(mix.abs());
             let filter = if audio_cutoff {
                 filter_for(c.cutoff + cutoff_mod * b)
             } else {

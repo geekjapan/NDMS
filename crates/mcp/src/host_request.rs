@@ -79,6 +79,46 @@ pub enum SessionAction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecorderAction {
+    CaptureScene { at: usize },
+    RecordSlot { track: TrackId, scene: usize },
+    RecordScene { scene: usize },
+    StopSlot { track: TrackId },
+    Stop,
+}
+
+impl RecorderAction {
+    fn tool(name: &str) -> bool {
+        matches!(
+            name,
+            "capture_scene"
+                | "record_session_slot"
+                | "record_session_scene"
+                | "stop_session_record_slot"
+                | "stop_session_record"
+        )
+    }
+
+    fn parse(name: &str, args: &Value) -> Result<Self, String> {
+        let track = || crate::tools::track_id(args);
+        let scene = || crate::tools::index(args, "scene");
+        Ok(match name {
+            "capture_scene" => Self::CaptureScene {
+                at: crate::tools::index(args, "at")?,
+            },
+            "record_session_slot" => Self::RecordSlot {
+                track: track()?,
+                scene: scene()?,
+            },
+            "record_session_scene" => Self::RecordScene { scene: scene()? },
+            "stop_session_record_slot" => Self::StopSlot { track: track()? },
+            "stop_session_record" => Self::Stop,
+            _ => return Err("Unknown recording operation".into()),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportKind {
     Master,
     Stems,
@@ -248,15 +288,21 @@ pub struct DownloadResult {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostAction {
     Session(SessionAction),
+    Recorder(RecorderAction),
     Export(ExportRequest),
     Downloads(DownloadRequest),
     SampleLoad(crate::SampleLoadRequest),
+    ProjectHistory(crate::ProjectHistoryAction),
+    Appearance(crate::AppearanceAction),
+    Theme(crate::ThemeAction),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostOutcome {
     SessionDone,
     SessionCancelled(bool),
+    RecorderDone,
+    RecorderTrack(Option<TrackId>),
     ExportedMaster { receipt: String },
     ExportedStems { count: u32 },
     Downloads(Vec<DownloadResult>),
@@ -267,15 +313,21 @@ pub enum HostRequestError {
     Denied,
     Disconnected,
     Unavailable,
+    UnsavedChanges,
+    StaleHistory,
     Failed,
 }
 
 impl HostRequestError {
-    fn message(self) -> &'static str {
+    pub(crate) fn message(self) -> &'static str {
         match self {
             Self::Denied => "The project owner declined the request",
             Self::Disconnected => "The request is no longer active",
             Self::Unavailable => "The requested operation is unavailable in the project owner",
+            Self::UnsavedChanges => "The project has unsaved changes",
+            Self::StaleHistory => {
+                "Project history changed after publication. Refresh history and retry."
+            }
             Self::Failed => "The project owner could not complete the request",
         }
     }
@@ -285,7 +337,13 @@ impl HostRequestError {
 pub(crate) struct HostPublications {
     pub version: u64,
     pub session: BTreeSet<SessionActionKind>,
+    pub recorder: bool,
     pub export: bool,
+    pub appearance_changes: bool,
+    pub appearance_view: Option<crate::AppearanceView>,
+    pub theme_templates: Option<Arc<crate::ThemeTemplates>>,
+    pub theme_preview: Option<String>,
+    pub theme_save: bool,
     pub sample_generation: Option<u64>,
     pub sample_info: bool,
     pub sample_loads: std::collections::BTreeMap<String, String>,
@@ -294,6 +352,7 @@ pub(crate) struct HostPublications {
     pub download_install: bool,
     pub download_remove: bool,
     pub catalog: Option<Arc<DownloadCatalog>>,
+    pub project_history: Option<Arc<crate::ProjectHistoryView>>,
 }
 
 impl HostPublications {
@@ -301,12 +360,26 @@ impl HostPublications {
         if let Some(kind) = SessionActionKind::from_tool(name) {
             return self.session.contains(&kind);
         }
+        if RecorderAction::tool(name) {
+            return self.recorder;
+        }
         if crate::sample_load::load_tool(name) {
             return !self.sample_loads.is_empty();
+        }
+        if crate::project_history::is_history_tool(name) {
+            return self
+                .project_history
+                .as_ref()
+                .is_some_and(|view| view.enabled(name));
         }
         match name {
             "get_sampler_info" | "get_grain_info" => self.sample_info,
             "export_master" | "export_stems" => self.export,
+            "set_look" | "apply_theme" => self.appearance_changes,
+            "list_themes" => self.appearance_view.is_some(),
+            "get_theme" => self.appearance_view.is_some() && self.theme_templates.is_some(),
+            "try_on_theme" | "revert_try_on" => self.appearance_changes,
+            "save_theme" => self.theme_save,
             "install_downloads" => self.download_install && self.catalog.is_some(),
             "remove_downloads" => self.download_remove && self.catalog.is_some(),
             "list_downloads" => self.catalog.is_some(),
@@ -401,12 +474,26 @@ pub(crate) fn parse(
         )
         .map(HostAction::Session);
     }
+    if RecorderAction::tool(name) {
+        return RecorderAction::parse(name, args).map(HostAction::Recorder);
+    }
     if matches!(name, "export_master" | "export_stems") {
         return export_action(name, args).map(HostAction::Export);
+    }
+    if matches!(name, "set_look" | "apply_theme") {
+        return crate::AppearanceAction::parse(name, args).map(HostAction::Appearance);
     }
     if crate::sample_load::load_tool(name) {
         return crate::sample_load::parse(name, args, &published.sample_loads)
             .map(HostAction::SampleLoad);
+    }
+    if crate::project_history::is_history_tool(name) {
+        return published
+            .project_history
+            .as_ref()
+            .ok_or("Project history is not shared")?
+            .parse(name, args)
+            .map(HostAction::ProjectHistory);
     }
     let source = DownloadSource::parse(args)?;
     if !toolsets.includes(source.group()) {
@@ -566,6 +653,18 @@ fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, St
             ),
             HostOutcome::SessionDone,
         ) => Err("The owner did not return a cancellation receipt".into()),
+        (
+            HostAction::Recorder(RecorderAction::RecordScene { .. }),
+            HostOutcome::RecorderTrack(track),
+        ) => Ok(track.map_or_else(|| json!(0), |track| json!(track))),
+        (
+            HostAction::Recorder(
+                RecorderAction::RecordSlot { .. }
+                | RecorderAction::StopSlot { .. }
+                | RecorderAction::Stop,
+            ),
+            HostOutcome::RecorderDone,
+        ) => Ok(Value::Null),
         (HostAction::Session(_), HostOutcome::SessionDone) => Ok(Value::Null),
         (
             HostAction::Export(ExportRequest {

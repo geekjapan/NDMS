@@ -48,7 +48,7 @@ impl Mpe {
                 held: 0,
                 range,
                 rpn: [127, 127],
-                expression: [0.0; 3],
+                expression: [0.0, 0.0, 0.5],
             }; 16],
         }
     }

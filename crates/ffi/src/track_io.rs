@@ -3,6 +3,7 @@
 
 mod articulation;
 mod midi;
+pub(crate) use midi::midi_source_indices;
 mod output;
 
 use crate::{

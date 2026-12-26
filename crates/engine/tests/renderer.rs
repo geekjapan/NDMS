@@ -566,7 +566,19 @@ fn arrangement_loop_restarts_crossing_notes_without_partition_drift() {
     let mut joined = [[0.0; 2]; 600];
     renderer.process(&mut joined);
     assert_eq!(renderer.position(), 120);
-    assert_eq!(joined[240..360], joined[360..480]);
+    // Retrigger crossing notes at the seam while retaining the previous voice's release tail.
+    let mut linear = doc.manifest().clone();
+    linear["transport"]["loopOn"] = json!(false);
+    linear["tracks"][0]["midiClips"][0]["notes"] = json!([
+        {"pitch":60,"start":0,"length":240.0/24_000.0,"velocity":0.7},
+        {"pitch":60,"start":240.0/24_000.0,"length":120.0/24_000.0,"velocity":0.7},
+        {"pitch":60,"start":360.0/24_000.0,"length":120.0/24_000.0,"velocity":0.7},
+        {"pitch":60,"start":480.0/24_000.0,"length":120.0/24_000.0,"velocity":0.7}
+    ]);
+    let mut explicit = Renderer::prepare(&doc.with_manifest(linear).unwrap(), RATE).unwrap();
+    let mut expected = [[0.0; 2]; 600];
+    explicit.process(&mut expected);
+    assert_eq!(joined, expected);
     assert!(joined[240..360].iter().any(|&frame| frame != [0.0; 2]));
 
     let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
@@ -857,8 +869,11 @@ fn session_readiness_matches_the_prepared_clock_and_sources() {
     assert!(midi.session_available());
     assert_eq!(midi.scene_readiness(), Ok(()));
 
-    let arrangement_loop = Renderer::prepare(&midi_session_project(true), RATE).unwrap();
-    assert!(!arrangement_loop.session_available());
+    let mut arrangement_loop = Renderer::prepare(&midi_session_project(true), RATE).unwrap();
+    assert!(arrangement_loop.session_available());
+    assert_eq!(arrangement_loop.queue_slot_immediate(0, 0), Ok(0));
+    arrangement_loop.process(&mut [[0.0; 2]; 600]);
+    assert_eq!(arrangement_loop.active_slot(0), Some(0));
     assert_eq!(
         arrangement_loop.scene_readiness(),
         Err(SceneError::IncompatibleClock)

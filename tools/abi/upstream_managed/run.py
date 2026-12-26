@@ -149,6 +149,49 @@ PROJECT_SUITES = {
         "MultiInputRecordTests.Run",
         "GlobalRoutingTests.AudioRendering",
     ),
+    "project_session": (
+        "SessionLaunchTests.Run",
+        "SessionToArrangementTests.Run",
+        "CancelLaunchTests.Run",
+        "SessionInputTests.Run",
+        "ClipLaunchKeyTests.Run",
+    ),
+    "project_transport": (
+        "TransportDisplayTests.Run",
+        "PlayCountInTests.Run",
+        "PlayPastLoopTests.Run",
+        "LoopSeamTests.Run",
+    ),
+    "project_midi": (
+        "MidiClipLoopTests.Run",
+        "MidiClipStretchTests.Run",
+        "MpeTests.Run",
+        "SustainPedalTests.Run",
+        "AutomationOverrideTests.Run",
+        "MidiSourceSwitchTests.Run",
+    ),
+    "project_mixing": (
+        "MuteSoloTests.Run",
+        "PanLawTests.Run",
+        "GroupLinkTests.Run",
+        "GroupMembershipTests.Run",
+        "ReturnAutomationTests.Run",
+        "ReturnDeleteTests.Run",
+        "TrackMeterAndTelemetryTests.Run",
+        "StereoMeasureTests.Run",
+    ),
+    "project_arrangement": (
+        "DeviceFoldTests.Run",
+        "PadAndWarpTests.Run",
+        "WarpSplitTests.Run",
+        "SplitFadeTests.Run",
+        "RangeClipboardTests.Run",
+        "AudioClipStretchTests.Run",
+        "AudioTailTests.Run",
+        "SectionNamingTests.Run",
+        "SectionRearrangeTests.Run",
+        "InstrumentBypassTests.Run",
+    ),
 }
 RACK_FIXTURE_FILES = (
     "instrument.bin",
@@ -685,7 +728,7 @@ def main():
         const=True,
         type=Path,
         metavar="NUGET_DIR",
-        help="build the pinned .csproj and run 17 additional audited methods using NuGet.org or a local package directory",
+        help="build the pinned .csproj and run the additional audited methods using NuGet.org or a local package directory",
     )
     args = parser.parse_args()
     suites = (

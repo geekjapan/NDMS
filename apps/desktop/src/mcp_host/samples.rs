@@ -35,6 +35,9 @@ fn destination(session: &ProjectSession, target: SampleDestination) -> String {
             .unwrap_or("Unknown track")
     };
     match target {
+        SampleDestination::SessionAudioSlot { track, scene } => {
+            format!("{} · Session scene {}", track_name(track), scene + 1)
+        }
         SampleDestination::NewTrack(kind) => format!("New {} track", instrument_name(kind)),
         SampleDestination::Instrument { track, kind } => {
             format!("{} on {}", instrument_name(kind), track_name(track))
@@ -76,6 +79,7 @@ impl Reviews {
         analysis: &AnalysisPanel,
         session: &mut ProjectSession,
         recording_busy: bool,
+        beat: f64,
     ) -> (bool, bool) {
         let stamp = session.stamp();
         if let Some(staging) = self.staging.take() {
@@ -121,7 +125,18 @@ impl Reviews {
             ui.set_width(390.);
             ui.heading("Load a sample for the local MCP client?");
             ui.label(&candidate.name);
-            ui.label(format!("{target} · MIDI root {root}"));
+            if matches!(
+                action.destination,
+                SampleDestination::SessionAudioSlot { .. }
+            ) {
+                let seconds =
+                    candidate.audio.frames.len() as f64 / f64::from(candidate.audio.sample_rate);
+                ui.label(format!("{} · {:.3} s", action.display_name, seconds));
+                ui.label(target);
+                ui.small("If the slot already contains audio, this replaces its source.");
+            } else {
+                ui.label(format!("{target} · MIDI root {root}"));
+            }
             ui.horizontal(|ui| {
                 if ui.button("Load sample").clicked() {
                     Some(true)
@@ -136,7 +151,7 @@ impl Reviews {
         match response.inner {
             Some(true) => {
                 let reference = action.reference.clone();
-                let Ok(work) = request.prepare_sample_load(session, detected_root) else {
+                let Ok(work) = request.prepare_sample_load_at(session, detected_root, beat) else {
                     return (true, false);
                 };
                 let (sender, result) = mpsc::channel();

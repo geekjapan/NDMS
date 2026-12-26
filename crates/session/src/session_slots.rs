@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Slot and note-copy semantics are based on Nota EngineSessionSlots.cpp.
 
+use ndms_project::PreparedAudio;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
@@ -75,6 +76,43 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             copy_to_arrangement(edit, slot, *start_beat)?;
         }
         _ => unreachable!(),
+    }
+    Ok(())
+}
+
+pub(crate) fn add_prepared_audio(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    scene: usize,
+    asset: PreparedAudio,
+    beat: f64,
+) -> Result<(), SessionError> {
+    let slot = Slot::resolve(edit, track, scene)?;
+    slot.require_kind(ClipKind::Audio)?;
+    validate_number(beat, 0.0, MAX_BEAT, "invalid Session import beat")?;
+    let tempo = TempoMap::from_manifest(&edit.manifest)
+        .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
+    let info = asset.info();
+    let length = info.frames as f64 / f64::from(info.sample_rate) * tempo.bpm_at(beat) / 60.0;
+    if !(0.0 < length && length <= MAX_BEAT) {
+        return Err(SessionError::InvalidEdit(
+            "invalid Session audio file length",
+        ));
+    }
+    let reference = asset.path().to_str().ok_or(SessionError::InvalidEdit(
+        "prepared sample has non-UTF-8 reference",
+    ))?;
+    let audio = json!({
+        "sample": reference, "sourceOffsetFrames": 0.0, "lengthFrames": info.frames, "gain": 1.0
+    });
+    let existing = slot.index(edit)?.map(|_| slot.existing(edit)).transpose()?;
+    edit.document = std::borrow::Cow::Owned(edit.document.with_prepared_audio_asset(asset)?);
+    if let Some(index) = existing {
+        let row = &mut edit.manifest["tracks"][slot.track][SLOTS][index];
+        row["lengthBeats"] = json!(length);
+        row["audio"] = audio;
+    } else {
+        slot.insert(edit, json!({"lengthBeats":length,"audio":audio}))?;
     }
     Ok(())
 }

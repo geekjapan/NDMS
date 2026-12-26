@@ -446,6 +446,11 @@ fn morph(phase: f64, increment: f64, mix: f64) -> f64 {
 }
 
 impl VoiceEngine for Flux {
+    // Nota keeps Flux's Motion, drift and RNG clocks running through silence.
+    fn needs_stopped_idle_render(&self) -> bool {
+        true
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(
             self.voices

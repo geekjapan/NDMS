@@ -67,6 +67,9 @@ impl RackReadback {
     }
 
     pub fn bind_device_telemetry(&self, policy: &ndms_effects::DeviceTelemetryPolicy) {
+        for voice in &self.0.voices {
+            voice.bind_device_telemetry(policy);
+        }
         for (observer, _) in self.0.effects.iter().flatten() {
             if let Some(observer) = observer {
                 observer.bind_device_telemetry(policy);

@@ -304,6 +304,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             edit.validate_midi_routes = true;
         }
+        SetTrackMidiInput { track, input } => input.apply(edit.track_mut(*track)?)?,
         SetTrackRecordInput { track, input } => {
             let source = match input {
                 RecordInput::Hardware { first, width } => {

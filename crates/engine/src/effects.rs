@@ -130,11 +130,22 @@ pub enum InsertContinuation {
     },
 }
 
+// Stopped inserts retain their own tail budget so that a silent delayed
+// signal can still wake a later insert in the same chain.
+enum Tail {
+    Untracked,
+    Idle,
+    Fed,
+    Ringing(u64),
+}
+
 pub(crate) struct Effects {
     pub(crate) midi_keys: crate::midi_keys::MidiKeys,
     tracks: Vec<Vec<Option<Insert>>>,
     master: Vec<Option<Insert>>,
     clock: EffectClock,
+    tails: Vec<Vec<Tail>>,
+    preview: bool,
     tail: u64,
     applied_rack_parameters: Vec<AppliedRackParameter>,
 }
@@ -394,10 +405,30 @@ impl Effects {
                 }
             })?;
         let clock = EffectClock::prepare(manifest, tempo, sample_rate, active)?;
+        let tails = tracks
+            .iter()
+            .chain([&master])
+            .map(|strip| {
+                strip
+                    .iter()
+                    .map(|insert| {
+                        if insert.as_ref().is_some_and(|insert| {
+                            insert.tail_frames() != 0 || insert.latency_frames() != 0
+                        }) {
+                            Tail::Idle
+                        } else {
+                            Tail::Untracked
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
         Ok(Self {
             tracks,
             master,
             clock,
+            tails,
+            preview: false,
             tail,
             applied_rack_parameters,
             midi_keys,
@@ -532,7 +563,53 @@ impl Effects {
             })
     }
 
+    pub(crate) fn set_preview(&mut self, preview: bool) {
+        self.preview = preview;
+    }
+
+    pub(crate) fn has_ringing_inserts(&self) -> bool {
+        self.tails
+            .iter()
+            .flatten()
+            .any(|tail| matches!(tail, Tail::Fed | Tail::Ringing(_)))
+    }
+
+    pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) {
+        let old = previous.tracks.iter_mut().chain([&mut previous.master]);
+        let next = self.tracks.iter_mut().chain([&mut self.master]);
+        for ((strip, old_strip), (tails, old_tails)) in next
+            .zip(old)
+            .zip(self.tails.iter_mut().zip(&mut previous.tails))
+        {
+            for ((next, old), (tail, old_tail)) in strip
+                .iter_mut()
+                .zip(old_strip)
+                .zip(tails.iter_mut().zip(old_tails))
+            {
+                let same_processor = match (&*next, &*old) {
+                    (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) => {
+                        next.id() == old.id() && next.latency_frames() == old.latency_frames()
+                    }
+                    (Some(Insert::Rack(next)), Some(Insert::Rack(old))) => {
+                        next.is_builtin() && old.is_builtin()
+                    }
+                    (Some(Insert::Custom(_)), Some(Insert::Custom(_))) => true,
+                    _ => false,
+                };
+                if same_processor {
+                    std::mem::swap(next, old);
+                    std::mem::swap(tail, old_tail);
+                }
+            }
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
+        for tail in self.tails.iter_mut().flatten() {
+            if !matches!(tail, Tail::Untracked) {
+                *tail = Tail::Idle;
+            }
+        }
         self.midi_keys.reset();
         for parameter in &mut self.applied_rack_parameters {
             parameter.value = None;
@@ -603,6 +680,31 @@ impl Effects {
         let Some(effect) = strip[slot].as_mut() else {
             return false;
         };
+        let tail_index = match id.node {
+            NodeId::Track(index) => index,
+            NodeId::Master => self.tails.len() - 1,
+        };
+        let tail = &mut self.tails[tail_index][slot];
+        if !matches!(tail, Tail::Untracked) && (self.preview || !matches!(tail, Tail::Fed)) {
+            if frames.iter().any(|frame| *frame != [0.0; 2]) {
+                *tail = Tail::Fed;
+            } else if self.preview {
+                let remaining = match *tail {
+                    Tail::Fed => effect
+                        .tail_frames()
+                        .saturating_add(effect.latency_frames() as u64),
+                    Tail::Ringing(remaining) => remaining,
+                    Tail::Untracked | Tail::Idle => 0,
+                };
+                *tail = match remaining {
+                    u64::MAX => Tail::Ringing(u64::MAX),
+                    frames_left if frames_left > frames.len() as u64 => {
+                        Tail::Ringing(frames_left - frames.len() as u64)
+                    }
+                    _ => Tail::Idle,
+                };
+            }
+        }
         #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
         if let Insert::Hosted(hosted) = effect {
             hosted.process(frames, start, &[]);

@@ -106,14 +106,20 @@ struct TrackReadback {
     held_notes: [AtomicU8; MIDI_PITCHES],
     held_count: AtomicU8,
     grain_scope: Option<Box<GrainScope>>,
+    synth_scope: Option<ndms_instruments::InstrumentScope>,
     output: Option<OutputTap>,
     mosaic: Option<MosaicReadback>,
     lfo: Option<Box<[[LfoTap; 3]; 2]>>,
 }
 
 impl TrackReadback {
-    fn new(instrument: Option<&TrackInstrument>) -> Self {
+    fn new(mut instrument: Option<&mut TrackInstrument>) -> Self {
+        let synth_scope = instrument
+            .as_deref_mut()
+            .and_then(TrackInstrument::observe_synth_scope);
+        let instrument = instrument.as_deref();
         Self {
+            synth_scope,
             sounding: Default::default(),
             playheads: std::array::from_fn(|_| AtomicU32::new((-1.0_f32).to_bits())),
             active_voices: AtomicI32::new(
@@ -152,11 +158,28 @@ impl InstrumentReadback {
         self.tracks.get(track)?.mosaic.as_ref()
     }
 
-    pub fn grain_scope(&self, track: usize, output: &mut [f32]) -> usize {
-        self.tracks
-            .get(track)
-            .and_then(|track| track.grain_scope.as_ref())
-            .map_or(0, |scope| scope.read(output))
+    pub fn scope(&self, track: usize, output: &mut [f32]) -> usize {
+        let Some(track) = self.tracks.get(track) else {
+            return 0;
+        };
+        if let Some(scope) = &track.synth_scope {
+            scope.read(output)
+        } else {
+            track
+                .grain_scope
+                .as_ref()
+                .map_or(0, |scope| scope.read(output))
+        }
+    }
+
+    pub fn bind_device_telemetry(&self, policy: &ndms_effects::DeviceTelemetryPolicy) {
+        for scope in self
+            .tracks
+            .iter()
+            .filter_map(|track| track.synth_scope.as_ref())
+        {
+            scope.bind_device_telemetry(policy);
+        }
     }
 
     pub fn output(&self, track: usize, output: &mut [f32]) -> usize {
@@ -295,6 +318,10 @@ impl LiveMidi {
 
     pub(crate) fn has_engaged_input(&self) -> bool {
         self.engaged
+    }
+
+    pub(crate) fn discard_track_input(&mut self, track: usize) {
+        self.pending.retain(|queued| queued.event.track != track);
     }
 
     pub(crate) fn begin_block(&mut self, start: u64, preview: bool) {
@@ -476,9 +503,9 @@ impl Renderer {
             .try_reserve_exact(tracks)
             .map_err(RenderError::MidiAllocation)?;
         state.resize_with(tracks, SoundingTrack::default);
-        shared.extend(self.tracks.iter().map(|track| {
+        shared.extend(self.tracks.iter_mut().map(|track| {
             let instrument = match track {
-                TrackSource::Instrument(source) => Some(&source.instrument),
+                TrackSource::Instrument(source) => Some(&mut source.instrument),
                 _ => None,
             };
             TrackReadback::new(instrument)
@@ -598,8 +625,10 @@ impl Renderer {
         }
     }
 
-    pub fn has_live_preview(&self) -> bool {
-        self.modulation.is_some()
+    fn has_audible_preview(&self) -> bool {
+        self.effects.has_ringing_inserts()
+            || self.bypass_fade_track.is_some()
+            || self.modulation.is_some()
             || self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
             || self.tracks.iter().any(|source| {
                 matches!(source, TrackSource::Instrument(source)
@@ -607,10 +636,28 @@ impl Renderer {
             })
     }
 
+    fn needs_stopped_idle_render(&self) -> bool {
+        self.tracks.iter().any(|source| {
+            matches!(source, TrackSource::Instrument(source)
+                if matches!(&source.instrument, TrackInstrument::Leaf(instrument)
+                    if instrument.needs_stopped_idle_render()))
+        })
+    }
+
+    pub fn has_live_preview(&self) -> bool {
+        self.has_audible_preview() || self.needs_stopped_idle_render()
+    }
+
     /// Process live voices and the existing mixer while keeping the arrangement playhead still.
     /// Cue, when supplied, must have the Main buffer length.
-    pub fn process_live_preview(&mut self, main: &mut [Frame], cue: Option<&mut [Frame]>) {
-        if !self.has_live_preview() || cue.as_ref().is_some_and(|cue| cue.len() != main.len()) {
+    pub fn process_live_preview(&mut self, main: &mut [Frame], mut cue: Option<&mut [Frame]>) {
+        if !main.is_empty() && self.mixer.has_automation() {
+            self.mixer.hold_automation_at(Some(self.position));
+        }
+        let audible = self.has_audible_preview();
+        if (!audible && !self.needs_stopped_idle_render())
+            || cue.as_ref().is_some_and(|cue| cue.len() != main.len())
+        {
             main.fill([0.0; 2]);
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);
@@ -619,7 +666,13 @@ impl Renderer {
         }
         let transport_frame = self.position;
         self.position = self.preview_frame.unwrap_or(transport_frame);
-        self.process_block(main, cue, (|_, _, _| {}, |_, _, _| {}), true);
+        self.process_block(main, cue.as_deref_mut(), (|_, _, _| {}, |_, _, _| {}), true);
+        if !audible {
+            main.fill([0.0; 2]);
+            if let Some(cue) = cue {
+                cue.fill([0.0; 2]);
+            }
+        }
         let render_frame = self.position;
         self.position = transport_frame;
         self.preview_frame = Some(render_frame);

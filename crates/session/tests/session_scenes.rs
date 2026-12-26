@@ -2,7 +2,8 @@
 
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    Command, DeviceKind, ProjectSession, SessionScenePatch, SessionSlotPatch, SessionTimeSignature,
+    Command, DeviceKind, ProjectSession, SessionLandingRule, SessionScenePatch, SessionSlotPatch,
+    SessionTakeLength, SessionTimeSignature,
 };
 use serde_json::{Value, json};
 
@@ -309,5 +310,207 @@ fn invalid_scene_edits_keep_redo_and_stale_stamps_cannot_write() {
         session
             .apply(initial, &[Command::InsertSessionScene { scene: 0 }])
             .is_err()
+    );
+}
+
+#[test]
+fn scene_setting_edits_and_resets_roundtrip_with_opaque_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let draft = fixture(
+        json!([{"type":1,
+            "sessionSlots":[{"scene":1,"notes":[],"futureSlot":true}],
+            "sessionTakeLengths":[
+                {"mode":2,"bars":2,"beats":1,"futureTake":{"version":3}},
+                {"scene":2,"mode":1,"bars":0,"beats":0}
+            ],
+            "sessionLandingRules":[
+                {"scene":0,"action":2,"targetScene":1,"quantBeats":4,"futureRule":[5,6]},
+                {"scene":2,"action":1,"targetScene":0,"quantBeats":-1}
+            ]
+        }]),
+        json!({"scenes":[{"name":"Beginning","futureScene":5}]}),
+        3,
+    );
+    let source = temp.path().join("source.nota");
+    ndms_storage::save_as(draft.document(), &source).unwrap();
+    let source = ProjectDocument::open(&source).unwrap();
+    let before = source.manifest().clone();
+    let mut session = ProjectSession::new(source);
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetSessionSlotTakeLength {
+                    track,
+                    scene: 0,
+                    length: SessionTakeLength::Open,
+                },
+                Command::SetSessionSlotLandingRule {
+                    track,
+                    scene: 0,
+                    rule: SessionLandingRule::NextScene { quant_beats: 0.5 },
+                },
+                Command::SetSessionScene {
+                    scene: 0,
+                    settings: SessionScenePatch {
+                        name: Some("Opening".into()),
+                        ..SessionScenePatch::default()
+                    },
+                },
+                Command::SetSessionSlot {
+                    track,
+                    scene: 1,
+                    settings: SessionSlotPatch {
+                        name: Some("Lead".into()),
+                        ..SessionSlotPatch::default()
+                    },
+                },
+            ],
+        )
+        .unwrap();
+
+    let track_data = &manifest(&session)["tracks"][0];
+    assert_eq!(
+        track_data["sessionTakeLengths"][0],
+        json!({"scene":0,"mode":1,"bars":0,"beats":0,"futureTake":{"version":3}})
+    );
+    assert_eq!(
+        track_data["sessionLandingRules"][0],
+        json!({"scene":0,"action":1,"targetScene":0,"quantBeats":0.5,"futureRule":[5,6]})
+    );
+    assert_eq!(
+        track_data["sessionSlots"][0],
+        json!({"scene":1,"notes":[],"futureSlot":true,"name":"Lead"})
+    );
+    assert_eq!(
+        manifest(&session)["session"]["scenes"][0],
+        json!({"name":"Opening","futureScene":5})
+    );
+    let path = temp.path().join("edited.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let edited = ProjectDocument::open(&path).unwrap();
+    assert_eq!(edited.manifest(), manifest(&session));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), edited.manifest());
+
+    let edited_manifest = edited.manifest().clone();
+    let mut ambiguous = edited_manifest.clone();
+    let rules = ambiguous["tracks"][0]["sessionLandingRules"]
+        .as_array_mut()
+        .unwrap();
+    rules[0]["quantBeats"] = json!(1);
+    rules.push(json!({"scene":0,"action":0}));
+    let ambiguous = edited.with_manifest(ambiguous).unwrap();
+    let rejected = temp.path().join("ambiguous.nota");
+    assert!(matches!(
+        ndms_storage::save_as(&ambiguous, &rejected),
+        Err(ndms_storage::SaveError::Metadata(path)) if path == "/tracks/0/sessionLandingRules/0"
+    ));
+    assert!(!rejected.exists());
+
+    let mut session = ProjectSession::new(edited);
+    let track = session.track_id(0).unwrap();
+    let reset: Vec<_> = [0, 2]
+        .into_iter()
+        .flat_map(|scene| {
+            [
+                Command::SetSessionSlotTakeLength {
+                    track,
+                    scene,
+                    length: SessionTakeLength::Global,
+                },
+                Command::SetSessionSlotLandingRule {
+                    track,
+                    scene,
+                    rule: SessionLandingRule::Off,
+                },
+            ]
+        })
+        .collect();
+    session.apply(session.stamp(), &reset).unwrap();
+    let path = temp.path().join("reset.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reset = ProjectDocument::open(&path).unwrap();
+    assert_eq!(
+        reset.manifest()["tracks"][0]["sessionTakeLengths"],
+        json!([{"scene":0,"futureTake":{"version":3}}])
+    );
+    assert_eq!(
+        reset.manifest()["tracks"][0]["sessionLandingRules"],
+        json!([{"scene":0,"futureRule":[5,6]}])
+    );
+
+    session.undo(session.stamp()).unwrap();
+    let path = temp.path().join("undo.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let undone = ProjectDocument::open(&path).unwrap();
+    assert_eq!(undone.manifest(), &edited_manifest);
+}
+
+#[test]
+fn ambiguous_rule_edits_and_saves_fail_without_losing_the_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let draft = fixture(
+        json!([{"type":1,
+            "sessionTakeLengths":[
+                {"scene":0,"mode":2,"bars":2,"beats":1,"futureTake":"first"},
+                {"scene":0,"mode":1,"futureTake":"second"}
+            ],
+            "sessionLandingRules":[
+                {"action":1,"futureRule":"implicit zero"},
+                {"scene":0,"action":2,"targetScene":1,"futureRule":"explicit zero"}
+            ]
+        }]),
+        json!({}),
+        2,
+    );
+    let source = ndms_storage::save_as(draft.document(), &temp.path().join("source.nota")).unwrap();
+    let mut session = ProjectSession::new(source.clone());
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    for (field, property, command) in [
+        (
+            "sessionTakeLengths",
+            "mode",
+            Command::SetSessionSlotTakeLength {
+                track,
+                scene: 0,
+                length: SessionTakeLength::Global,
+            },
+        ),
+        (
+            "sessionLandingRules",
+            "action",
+            Command::SetSessionSlotLandingRule {
+                track,
+                scene: 0,
+                rule: SessionLandingRule::Off,
+            },
+        ),
+    ] {
+        assert!(matches!(
+            session.apply(stamp, &[Command::SetTempo { bpm: 130. }, command]),
+            Err(ndms_session::SessionError::MalformedField(key)) if key == field
+        ));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(manifest(&session), source.manifest());
+
+        let mut edited = source.manifest().clone();
+        edited["tracks"][0][field][0][property] = json!(0);
+        let edited = source.with_manifest(edited).unwrap();
+        let rejected = temp.path().join("rejected.nota");
+        assert!(matches!(
+            ndms_storage::save_as(&edited, &rejected),
+            Err(ndms_storage::SaveError::Metadata(path))
+                if path == format!("/tracks/0/{field}/0")
+        ));
+        assert!(!rejected.exists());
+    }
+    assert_eq!(
+        ProjectDocument::open(source.root()).unwrap().manifest(),
+        source.manifest()
     );
 }

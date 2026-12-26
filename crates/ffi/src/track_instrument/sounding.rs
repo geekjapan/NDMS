@@ -134,7 +134,7 @@ pub unsafe extern "C" fn nota_track_instrument_scope(
         return 0;
     }
     access(handle, 0, 0, |engine| {
-        let Ok(index) = matching_track(engine, track, GRAIN) else {
+        let Some((_, index)) = instrument_at(engine, track) else {
             return 0;
         };
         if engine.instrument_readback().is_none() {
@@ -143,9 +143,12 @@ pub unsafe extern "C" fn nota_track_instrument_scope(
         let Some(readback) = engine.instrument_readback() else {
             return 0;
         };
-        // SAFETY: The caller guarantees this many writable floats.
-        let output = unsafe { std::slice::from_raw_parts_mut(output, capacity as usize) };
-        readback.grain_scope(index, output) as i32
+        let mut initialized = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
+        let capacity = (capacity as usize).min(initialized.len());
+        let count = readback.scope(index, &mut initialized[..capacity]);
+        // SAFETY: The caller guarantees storage for at least capacity floats.
+        unsafe { std::ptr::copy_nonoverlapping(initialized.as_ptr(), output, count) };
+        count as i32
     })
 }
 

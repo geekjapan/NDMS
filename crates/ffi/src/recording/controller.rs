@@ -42,7 +42,11 @@ pub(crate) fn record_control(
     {
         return Ok(());
     }
-    let Some(lane) = take.midi.iter_mut().find(|lane| lane.track == track) else {
+    let Some(lane) = take
+        .midi
+        .iter_mut()
+        .find(|lane| lane.capturing && lane.track == track)
+    else {
         return Ok(());
     };
     lane.controllers

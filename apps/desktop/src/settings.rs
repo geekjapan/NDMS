@@ -332,11 +332,13 @@ pub struct Settings {
     pub current: Preferences,
     draft: Option<Preferences>,
     listening: Option<Shortcut>,
+    mcp_preview: Option<theme::SkinPreview>,
     error: Option<String>,
 }
 
 impl Settings {
     pub fn open(&mut self) {
+        self.revert_mcp_theme();
         self.draft = Some(self.current.clone());
         self.listening = None;
         self.error = None;
@@ -348,6 +350,44 @@ impl Settings {
 
     pub fn is_open(&self) -> bool {
         self.draft.is_some()
+    }
+
+    pub(crate) fn mcp_appearance_view(&self) -> ndms_mcp::AppearanceView {
+        ndms_mcp::AppearanceView {
+            stored: ndms_mcp::AppearanceLook::from_classic(self.current.classic),
+            worn: ndms_mcp::AppearanceLook::from_classic(self.preview().classic),
+        }
+    }
+
+    pub(crate) fn apply_mcp_look(&mut self, ctx: &Context, look: ndms_mcp::AppearanceLook) -> bool {
+        if self.is_open() {
+            return false;
+        }
+        self.revert_mcp_theme();
+        self.current.classic = look == ndms_mcp::AppearanceLook::Classic;
+        theme::apply(ctx, self.current.classic);
+        true
+    }
+
+    pub(crate) fn mcp_preview_id(&self) -> Option<&str> {
+        self.mcp_preview.as_ref().map(theme::SkinPreview::id)
+    }
+
+    pub(crate) fn supports_mcp_theme(&self, theme: &ndms_mcp::ThemeDraft) -> bool {
+        !self.is_open() && theme::SkinPreview::applicable(self.mcp_appearance_view().stored, theme)
+    }
+
+    pub(crate) fn try_mcp_theme(&mut self, ctx: &Context, theme: &ndms_mcp::ThemeDraft) -> bool {
+        if !self.supports_mcp_theme(theme) {
+            return false;
+        }
+        self.revert_mcp_theme();
+        self.mcp_preview = theme::SkinPreview::apply(ctx, self.mcp_appearance_view().stored, theme);
+        self.mcp_preview.is_some()
+    }
+
+    pub(crate) fn revert_mcp_theme(&mut self) {
+        self.mcp_preview = None;
     }
 
     pub fn capture(&mut self, ctx: &Context) {
@@ -494,6 +534,58 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_theme_preview_applies_actual_egui_colours_and_restores_on_revert() {
+        let mut settings = Settings::default();
+        let ctx = Context::default();
+        theme::apply(&ctx, false);
+        let original = ctx.style().visuals.window_fill;
+        let templates = theme::templates();
+        let mut data = templates.studio.data().clone();
+        data["id"] = serde_json::json!("synthetic-preview");
+        data["colors"]["Panel"] = serde_json::json!("#63358A");
+        data["radius"]["steps"]["card"] = serde_json::json!(14);
+        let draft = ndms_mcp::theme_template(data.clone()).unwrap();
+        assert!(settings.try_mcp_theme(&ctx, &draft));
+        assert_eq!(settings.mcp_preview_id(), Some("synthetic-preview"));
+        let shown = ctx.style();
+        assert_eq!(
+            shown.visuals.window_fill,
+            egui::Color32::from_rgb(0x63, 0x35, 0x8A)
+        );
+        assert_eq!(
+            shown.visuals.window_corner_radius,
+            egui::CornerRadius::same(14)
+        );
+        data["colors"]["MiniKeyWhite"] = serde_json::json!("#999999");
+        assert!(!settings.try_mcp_theme(&ctx, &ndms_mcp::theme_template(data).unwrap()));
+        assert_eq!(ctx.style().visuals.window_fill, shown.visuals.window_fill);
+        settings.revert_mcp_theme();
+        assert_eq!(settings.mcp_preview_id(), None);
+        assert_eq!(ctx.style().visuals.window_fill, original);
+        assert!(!settings.current.classic);
+    }
+
+    #[test]
+    fn approved_mcp_look_updates_the_preference_and_visuals() {
+        use ndms_mcp::AppearanceLook;
+        let mut settings = Settings::default();
+        let ctx = Context::default();
+        assert!(settings.apply_mcp_look(&ctx, AppearanceLook::Classic));
+        assert_eq!(
+            ctx.style().visuals.window_corner_radius,
+            egui::CornerRadius::same(1)
+        );
+        let saved = serde_json::to_value(&settings.current).unwrap();
+        assert_eq!(saved["classic"], true);
+        settings.open();
+        assert!(!settings.apply_mcp_look(&ctx, AppearanceLook::New));
+        assert_eq!(
+            settings.mcp_appearance_view().stored,
+            AppearanceLook::Classic
+        );
+    }
 
     #[test]
     fn note_bindings_are_bare_unique_letters_and_round_trip() {

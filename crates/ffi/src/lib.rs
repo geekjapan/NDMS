@@ -126,8 +126,13 @@ const _: () = {
     assert!(offset_of!(NotaClipInfo, active) == 20);
 };
 
+struct EngineSlot {
+    admission: Mutex<()>,
+    state: Mutex<Engine>,
+}
+
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
-static ENGINES: LazyLock<Mutex<HashMap<usize, Arc<Mutex<Engine>>>>> = LazyLock::new(Mutex::default);
+static ENGINES: LazyLock<Mutex<HashMap<usize, Arc<EngineSlot>>>> = LazyLock::new(Mutex::default);
 static DATA_DIR: Mutex<Option<CString>> = Mutex::new(None);
 thread_local! {
     static DATA_DIR_RETURN: RefCell<CString> = RefCell::new(CString::default());
@@ -155,10 +160,15 @@ where
         };
         let engine = registry.get(&handle.addr()).cloned();
         drop(registry);
-        let Some(engine) = engine else { return missing };
-        let Ok(mut engine) = engine.lock() else {
+        let Some(slot) = engine else { return missing };
+        // A tight offline render loop must not reacquire the engine ahead of a waiting edit.
+        let Ok(admission) = slot.admission.lock() else {
             return failed;
         };
+        let Ok(mut engine) = slot.state.lock() else {
+            return failed;
+        };
+        drop(admission);
         let revision = engine.revision();
         let result = invoke(&mut engine);
         if revision != engine.revision() {
@@ -206,7 +216,13 @@ pub extern "C" fn nota_engine_create() -> *mut NotaEngine {
         if !engine.transport_runtime.bind_snapshot(id) {
             return ptr::null_mut();
         }
-        registry.insert(id, Arc::new(Mutex::new(engine)));
+        registry.insert(
+            id,
+            Arc::new(EngineSlot {
+                admission: Mutex::new(()),
+                state: Mutex::new(engine),
+            }),
+        );
         ptr::without_provenance_mut(id)
     })
 }
@@ -492,11 +508,12 @@ pub extern "C" fn nota_transport_play(handle: *mut NotaEngine) -> NotaResult {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_transport_stop(handle: *mut NotaEngine) -> NotaResult {
     change(handle, |engine| {
-        let write_result = automation::write::finish(engine);
+        let result =
+            automation::write::finish(engine).and_then(|()| recording::finish_transport(engine));
         recording::session::clear_landing(engine);
         recording::session::cancel_count_in(engine);
         engine.stop_transport();
-        write_result
+        result
     })
 }
 
@@ -603,10 +620,16 @@ unsafe fn render(
         let frames = frames as usize;
         let mut block = [[0.0; 2]; BLOCK];
         let mut cue_block = [[0.0; 2]; BLOCK];
+        let mut start_beat = 0.0;
+        let mut leading = 0;
         for start in (0..frames).step_by(BLOCK) {
             let chunk = &mut block[..(frames - start).min(BLOCK)];
             let cue_chunk = (!cue.is_null()).then(|| &mut cue_block[..chunk.len()]);
-            engine.render(chunk, cue_chunk, rate)?;
+            let (beat, count_in) = engine.render(chunk, cue_chunk, rate)?;
+            if leading == start {
+                start_beat = beat;
+            }
+            leading += count_in;
             if device_block {
                 let rate = engine.sample_rate();
                 engine.runtime.render_preview_block(chunk, rate);
@@ -628,6 +651,8 @@ unsafe fn render(
                 };
             }
         }
+        // The host sees one callback even when its output needs several scratch buffers.
+        transport::publish(engine, start_beat, leading, frames);
         Ok(())
     })
 }

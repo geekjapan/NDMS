@@ -128,6 +128,13 @@ impl<'a> Pairing<'a> {
     }
 
     fn match_record(&mut self, record: &str, old_index: usize) -> Option<usize> {
+        match record {
+            "SceneDto" => return self.match_scene(old_index, "index"),
+            "SessionSlotDto" | "SlotTakeLengthDto" | "SlotLandingRuleDto" => {
+                return self.match_scene(old_index, "scene");
+            }
+            _ => {}
+        }
         let original = &self.old[old_index];
         let (strong, weak): (&[&str], &[&str]) = match record {
             "TrackDto" => (&["type", "name", "returnIndex"], &["type", "returnIndex"]),
@@ -146,7 +153,6 @@ impl<'a> Pairing<'a> {
             ),
             "DeviceDto" => (&["builtinKind", "pluginId"], &[]),
             "SectionDto" => (&["start", "name"], &[]),
-            "SessionSlotDto" => (&["scene"], &[]),
             "ScriptItemDto" | "AudioTakeDto" | "MidiOutputRoleDto" => (&["id"], &[]),
             "MidiInputRouteDto" => (&["uid"], &[]),
             "CustomDeviceSourceDto" => (&["fingerprint"], &[]),
@@ -184,5 +190,21 @@ impl<'a> Pairing<'a> {
             }
         }
         None
+    }
+
+    fn match_scene(&self, old_index: usize, key: &str) -> Option<usize> {
+        let scene_key = |row: &Value| match row.as_object()?.get(key) {
+            None | Some(Value::Null) => Some(0),
+            Some(scene) => scene.as_u64(),
+        };
+        let scene = scene_key(&self.old[old_index])?;
+        let matches = |row: &&Value| scene_key(row) == Some(scene);
+        // Exact matches must count toward ambiguity too.
+        if self.old.iter().filter(matches).nth(1).is_some() {
+            return None;
+        }
+        let mut candidates = self.new.iter().enumerate().filter(|(_, row)| matches(row));
+        let (index, _) = candidates.next()?;
+        (candidates.next().is_none() && !self.new_matched[index]).then_some(index)
     }
 }

@@ -120,3 +120,54 @@ fn check_callback(operation: impl FnOnce()) {
     operation();
     assert_eq!(MEMORY.replace(None), Some(0));
 }
+
+#[test]
+fn instrument_bypass_fades_a_held_voice_and_requires_a_new_press() {
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let (mut control, mut audio) = connect(renderer(), stamp);
+    let press = event(MidiEventKind::NoteOn {
+        note_id: u64::MAX,
+        pitch: 69,
+        velocity: 110,
+    });
+    let mut output = [0.0; 1024];
+    control.enqueue_live_midi(stamp, &[press]).unwrap();
+    for _ in 0..8 {
+        check_callback(|| audio.process_interleaved(&mut output, 2));
+    }
+    let peak = |samples: &[f32]| samples.iter().fold(0.0_f32, |max, x| max.max(x.abs()));
+    let playing = peak(&output);
+    assert!(playing > 0.01);
+
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{
+            "type":1,"instrument":{"kind":0,"bypassed":true}
+        }]}))
+        .unwrap();
+    let off = GraphStamp {
+        revision: 2,
+        ..stamp
+    };
+    control
+        .publish_sound_edit(off, Renderer::prepare(&doc, 48_000).unwrap(), Some(0))
+        .unwrap();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert!(peak(&output[..64]) > playing * 0.2);
+    assert_eq!(output[1022..], [0.0; 2]);
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert_eq!(output, [0.0; 1024]);
+
+    let on = GraphStamp {
+        revision: 3,
+        ..stamp
+    };
+    control.publish_sound_edit(on, renderer(), Some(0)).unwrap();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert_eq!(output, [0.0; 1024]);
+    control.enqueue_live_midi(on, &[press]).unwrap();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert!(peak(&output) > 0.01);
+}

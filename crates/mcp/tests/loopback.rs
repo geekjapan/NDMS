@@ -118,6 +118,233 @@ fn static_theme_catalogue_requires_only_the_settings_toolset() {
 }
 
 #[test]
+fn test_theme_validation_reports_pinned_rules_and_display_metrics() {
+    let server = McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
+    let client = Client(server.local_addr());
+    let call = |theme: &str| result(&client.tool("validate_theme", json!({"theme":theme}), None));
+    let catalogue = result(&client.tool("get_theme_catalogue", json!({}), None));
+    let colors: serde_json::Map<_, _> = catalogue["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["name"].as_str().unwrap().into(), json!("#777777")))
+        .collect();
+    let valid = format!(
+        r#"{{
+        "formatVersion":3, // values font may stand alone
+        "id":"synthetic",
+        "name":"// /* inside strings */",
+        "kind":"dark",
+        "font":{{"values":"Fixture",}},
+        "radius":{{"scale":2,"steps":{{"fine":0,"card":24,}},}},
+        "colors":{},
+    }}"#,
+        Value::Object(colors)
+    );
+    let reply = call(&valid);
+    assert_eq!(reply["valid"], true);
+    assert_eq!(reply["problems"], json!([]));
+    assert_eq!(
+        reply["warnings"][0],
+        json!({
+            "kind":"readability","pairing":"T3.1","tokens":["TextPrimary","BgApp"],
+            "measured":1.0,"minimum":4.5,"message":"TextPrimary on BgApp: contrast 1, needs 4.5"
+        })
+    );
+    let colors = reply["warnings"].as_array().unwrap();
+    assert!(
+        colors
+            .iter()
+            .any(|warning| warning["pairing"] == "T3.7" && warning["measured"] == 0.0)
+    );
+
+    let malformed = call("{\"formatVersion\":1,,}");
+    assert_eq!(malformed["valid"], false);
+    assert_eq!(malformed["problems"][0]["rule"], "JSON");
+    assert_eq!(call("/*")["problems"][0]["rule"], "JSON");
+
+    let errors = call(
+        r##"{
+      "formatVersion":2,"id":"system","name":"  ","kind":"sepia",
+      "colors":{"Unknown":"#FFF","BgApp":"#20777777","Well":"#20777777","BadColor":8},
+      "font":{"family":" ","values":"Other","weights":true},
+      "radius":{"scale":2.1,"steps":{"bad":0,"card":25},"zoom":true}
+    }"##,
+    );
+    assert_eq!(errors["valid"], false);
+    assert_eq!(errors["warnings"], json!([]));
+    let problems = errors["problems"].as_array().unwrap();
+    for (rule, field) in [
+        ("F2", "id"),
+        ("F3", "name"),
+        ("F4", "kind"),
+        ("F5", "colors.Unknown"),
+        ("F6", "colors.BgApp"),
+        ("V1", "font.values"),
+        ("V2", "font.family"),
+        ("V3", "radius.scale"),
+        ("V4", "radius.steps.card"),
+        ("V4", "radius.steps.bad"),
+    ] {
+        assert!(
+            problems
+                .iter()
+                .any(|row| row["rule"] == rule && row["field"] == field),
+            "{rule} {field}"
+        );
+    }
+    assert!(!problems.iter().any(|row| row["field"] == "colors.Well"));
+    assert_eq!(
+        call(&valid.replace("\"formatVersion\":3", "\"formatVersion\":1"))["problems"][0]["rule"],
+        "V1"
+    );
+    assert_eq!(
+        call(&valid.replace("\"formatVersion\":3", "\"formatVersion\":4"))["problems"][0]["rule"],
+        "F1"
+    );
+}
+
+#[test]
+fn desktop_look_requires_owner_publication_and_revokes_pending_requests() {
+    use ndms_mcp::{AppearanceLook, AppearanceView, HostAction, HostRequestError};
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    server.poll(&mut session);
+    let client = Client(server.local_addr());
+    assert!(client.tool("set_look", json!({"look":"classic"}), None)["error"].is_object());
+    assert!(client.tool("list_themes", json!({}), None)["error"].is_object());
+    server.set_appearance_view(Some(AppearanceView {
+        stored: AppearanceLook::New,
+        worn: AppearanceLook::Classic,
+    }));
+    let shown = result(&client.tool("list_themes", json!({}), None));
+    assert_eq!(shown["worn"], "ndms-classic");
+    assert_eq!(shown["choice"]["look"], "new");
+    assert_eq!(shown["tryOn"], true);
+    assert!(client.tool("set_look", json!({"look":"classic"}), None)["error"].is_object());
+
+    server.set_appearance_requests_enabled(true);
+    let rejected = client.tool("apply_theme", json!({"id":"../../settings.json"}), None);
+    assert_eq!(rejected["result"]["isError"], true);
+    let stamp = session.stamp();
+    for (name, args, outcome) in [
+        (
+            "set_look",
+            json!({"look":" CLASSIC "}),
+            json!({"look":"classic","worn":"ndms-classic"}),
+        ),
+        (
+            "apply_theme",
+            json!({"id":"ndms-studio"}),
+            json!({"worn":"ndms-studio"}),
+        ),
+        ("set_look", json!({"look":"classic"}), Value::Null),
+    ] {
+        thread::scope(|scope| {
+            let caller = scope.spawn(|| client.tool(name, args, None));
+            let mut captured = None;
+            let deadline = Instant::now() + TIMEOUT;
+            while captured.is_none() && Instant::now() < deadline {
+                server.poll_with_host_requests(
+                    &mut session,
+                    TransportView::default(),
+                    |_, _| unreachable!(),
+                    |_, _| unreachable!(),
+                    |_, request| captured = Some(request),
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let request = captured.unwrap();
+            assert!(matches!(request.action(), HostAction::Appearance(_)));
+            if outcome.is_null() {
+                server.set_appearance_requests_enabled(false);
+                assert_eq!(
+                    request.commit_appearance(stamp, |_| panic!("revoked SDK request applied")),
+                    Err(HostRequestError::Disconnected)
+                );
+                assert_eq!(caller.join().unwrap()["result"]["isError"], true);
+            } else {
+                request
+                    .commit_appearance(stamp, |look| {
+                        Ok(AppearanceView {
+                            stored: look,
+                            worn: look,
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(result(&caller.join().unwrap()), outcome);
+                let shown = result(&client.tool("list_themes", json!({}), None));
+                assert_eq!(shown["worn"], outcome["worn"]);
+                assert_eq!(shown["tryOn"], false);
+            }
+        });
+    }
+    assert_eq!(session.stamp(), stamp);
+}
+
+#[test]
+fn theme_save_permit_is_independent_and_rechecks_revocation_and_project_stamp() {
+    use ndms_mcp::{HostAction, HostRequestError, ThemeAction};
+
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
+    let client = Client(server.local_addr());
+    server.poll(&mut session);
+    server.set_appearance_requests_enabled(true);
+    assert!(client.tool("save_theme", json!({"theme":"{}"}), None)["error"].is_object());
+    server.set_appearance_requests_enabled(false);
+    let catalogue: Value =
+        serde_json::from_str(include_str!("../resources/theme-catalogue.json")).unwrap();
+    let colors = catalogue["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|token| (token["name"].as_str().unwrap().to_owned(), json!("#65758A")))
+        .collect();
+    let theme = json!({
+        "formatVersion":1,"id":"synthetic","name":"Synthetic","kind":"dark","colors":Value::Object(colors)
+    })
+    .to_string();
+    for replace_project in [false, true] {
+        server.set_theme_save_enabled(true);
+        assert!(client.tool("try_on_theme", json!({"theme":theme}), None)["error"].is_object());
+        thread::scope(|scope| {
+            let caller = scope.spawn(|| client.tool("save_theme", json!({"theme":theme}), None));
+            let deadline = Instant::now() + TIMEOUT;
+            let mut captured = None;
+            while captured.is_none() && Instant::now() < deadline {
+                server.poll_with_host_requests(
+                    &mut session,
+                    TransportView::default(),
+                    |_, _| unreachable!(),
+                    |_, _| unreachable!(),
+                    |_, request| captured = Some(request),
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let request = captured.unwrap();
+            assert!(matches!(
+                request.action(),
+                HostAction::Theme(ThemeAction::Save(_))
+            ));
+            if replace_project {
+                session.replace(ProjectDocument::new());
+                server.poll(&mut session);
+            } else {
+                server.set_theme_save_enabled(false);
+            }
+            assert_eq!(
+                request.commit_theme(session.stamp(), |_| panic!("invalid save permit was used")),
+                Err(HostRequestError::Disconnected)
+            );
+            assert_eq!(caller.join().unwrap()["result"]["isError"], true);
+        });
+    }
+}
+
+#[test]
 fn client_edits_atomically_and_refuses_old_revisions() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     session
@@ -3256,5 +3483,93 @@ fn sample_token_requests_refuse_unpublished_sources_and_revoked_commits() {
             .as_array()
             .unwrap()
             .is_empty()
+    );
+}
+
+#[path = "loopback/midi_routes.rs"]
+mod midi_routes;
+#[path = "loopback/recorder.rs"]
+mod recorder;
+#[test]
+fn project_key_is_a_library_tool_with_stamped_edits_and_undo() {
+    let core = McpServer::start_with_toolsets(0, Toolsets::parse("core").unwrap()).unwrap();
+    let list = Client(core.local_addr()).request("tools/list", json!({}));
+    assert!(
+        !list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| {
+                matches!(
+                    tool["name"].as_str(),
+                    Some("get_project_key" | "set_project_key")
+                )
+            })
+    );
+
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library").unwrap()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    owner(&mut server, &mut session, |client| {
+        let list = client.request("tools/list", json!({}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let tool = |name| tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(tool("get_project_key")["annotations"]["readOnlyHint"], true);
+        assert_eq!(
+            tool("set_project_key")["annotations"]["readOnlyHint"],
+            false
+        );
+
+        let empty = client.tool("get_project_key", json!({}), None);
+        assert!(result(&empty).is_null());
+        let initial = recent(&empty);
+        let changed = client.tool("set_project_key", json!({"key":"F# minor"}), Some(initial));
+        assert_eq!(result(&changed), "F#m");
+        let stamp = recent(&changed);
+        let omitted = client.tool("set_project_key", json!({}), Some(stamp));
+        assert_eq!(omitted["result"]["isError"], true);
+        assert_eq!(
+            result(&client.tool("get_project_key", json!({}), None)),
+            "F#m"
+        );
+        let invalid = client.tool(
+            "set_project_key",
+            json!({"key":"raised major half"}),
+            Some(stamp),
+        );
+        assert_eq!(invalid["result"]["isError"], true);
+        assert_eq!(recent(&invalid), stamp);
+        let stale = client.tool("set_project_key", json!({"key":"Db"}), Some(initial));
+        assert_eq!(stale["result"]["isError"], true);
+
+        let undone = client.tool("undo", json!({}), Some(stamp));
+        assert_eq!(result(&undone), true);
+        assert!(result(&client.tool("get_project_key", json!({}), None)).is_null());
+        let redone = client.tool("redo", json!({}), Some(recent(&undone)));
+        assert_eq!(result(&redone), true);
+        assert_eq!(
+            result(&client.tool("get_project_key", json!({}), None)),
+            "F#m"
+        );
+
+        let cleared = client.tool(
+            "set_project_key",
+            json!({"key":"  "}),
+            Some(recent(&redone)),
+        );
+        assert!(result(&cleared).is_null());
+        let set = client.tool(
+            "set_project_key",
+            json!({"key":"Eb"}),
+            Some(recent(&cleared)),
+        );
+        assert_eq!(result(&set), "Eb");
+        let cleared = client.tool("set_project_key", json!({"key":null}), Some(recent(&set)));
+        assert!(result(&cleared).is_null());
+    });
+    assert!(
+        session.document().manifest()["transport"]
+            .get("key")
+            .is_none()
     );
 }

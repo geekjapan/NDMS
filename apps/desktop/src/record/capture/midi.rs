@@ -9,8 +9,7 @@ use ndms_recording::MidiInput as RecordingMidiInput;
 pub(super) struct Source {
     input: MidiInput,
     sink: RecordingMidiInput,
-    tracks: Vec<usize>,
-    channel_filter: u8,
+    tracks: Vec<(usize, u16)>,
     started: InputClock,
     gate: Option<StartGate>,
 }
@@ -40,8 +39,7 @@ impl StartGate {
 impl Source {
     pub(super) fn open(
         id: i32,
-        channel_filter: u8,
-        tracks: Vec<usize>,
+        tracks: Vec<(usize, u16)>,
         sink: RecordingMidiInput,
         start_frame: u64,
         quantized_start: Option<u64>,
@@ -55,7 +53,6 @@ impl Source {
             input,
             sink,
             tracks,
-            channel_filter,
             started,
             gate: quantized_start.map(|frame| StartGate {
                 frame,
@@ -102,9 +99,6 @@ impl Source {
             let Some((channel, kind)) = decode(packet.words()[0]) else {
                 continue;
             };
-            if self.channel_filter != 0 && channel + 1 != self.channel_filter {
-                continue;
-            }
             let offset = ndms_io::midi_host_delta_frames(clock.host_time, packet.host_time, rate)
                 .map_err(|error| error.to_string())?;
             let Some(frame) = clock.frame.checked_add_signed(offset) else {
@@ -141,7 +135,10 @@ impl Source {
     }
 
     fn push(&mut self, generation: u64, frame: u64, channel: u8, kind: MidiEventKind) {
-        for &track in &self.tracks {
+        for &(track, channels) in &self.tracks {
+            if channels & (1 << channel) == 0 {
+                continue;
+            }
             let event = MidiEvent {
                 track,
                 frame_offset: 0,

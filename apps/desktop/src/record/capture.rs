@@ -1,5 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) fn midi_source_uid(id: i32) -> String {
+    #[cfg(target_os = "macos")]
+    return id.to_string();
+    #[cfg(not(target_os = "macos"))]
+    format!("ndms-midi-port:{id}")
+}
+
+fn capture_midi_channels(track: &serde_json::Value, uid: Option<&str>, channel: u8) -> u16 {
+    let selected_channel = match channel {
+        0 => u16::MAX,
+        1..=16 => 1 << (channel - 1),
+        _ => 0,
+    };
+    ndms_session::MidiInputRouting::from_track(track).channels_for(uid) & selected_channel
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
 
@@ -244,6 +260,9 @@ impl Capture {
             .ok_or("The project does not contain a track list.")?;
         let mut selected_audio = Vec::new();
         let mut midi_routes = Vec::new();
+        let mut midi_masks = Vec::new();
+        let mut armed_midi = false;
+        let midi_uid = settings.midi_device.map(midi_source_uid);
         for (index, track) in tracks.iter().enumerate() {
             if track["armed"].as_bool() != Some(true)
                 || slot.is_some_and(|plan| plan.track_index != index)
@@ -252,19 +271,31 @@ impl Capture {
             }
             match track["type"].as_i64().unwrap_or_default() {
                 0 => selected_audio.push((index, hardware_channels(track)?)),
-                1 => midi_routes.push(MidiRoute {
-                    track: index,
-                    mode: if settings.midi_replace {
-                        MidiMode::Replace
-                    } else {
-                        MidiMode::Overdub
-                    },
-                }),
+                1 => {
+                    armed_midi = true;
+                    let mask =
+                        capture_midi_channels(track, midi_uid.as_deref(), settings.midi_channel);
+                    if mask != 0 {
+                        midi_masks.push((index, mask));
+                        midi_routes.push(MidiRoute {
+                            track: index,
+                            mode: if settings.midi_replace {
+                                MidiMode::Replace
+                            } else {
+                                MidiMode::Overdub
+                            },
+                        });
+                    }
+                }
                 _ => return Err("Only audio and MIDI tracks can be recorded.".into()),
             }
         }
         if selected_audio.is_empty() && midi_routes.is_empty() {
-            return Err("Arm at least one audio or MIDI track.".into());
+            return Err(if armed_midi {
+                "No armed MIDI track matches the selected source and channel.".into()
+            } else {
+                "Arm at least one audio or MIDI track.".into()
+            });
         }
         let device = if selected_audio.is_empty() {
             None
@@ -362,8 +393,7 @@ impl Capture {
         } else {
             Some((
                 settings.midi_device.ok_or("Select a MIDI source.")?,
-                settings.midi_channel,
-                midi_routes.iter().map(|route| route.track).collect(),
+                midi_masks,
             ))
         };
         let config = RecordingConfig {
@@ -382,10 +412,9 @@ impl Capture {
         let (stream, recorder) = open(root, config)?;
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let midi = midi_plan
-            .map(|(id, channel, tracks)| {
+            .map(|(id, tracks)| {
                 midi::Source::open(
                     id,
-                    channel,
                     tracks,
                     stream.midi,
                     span.start,
@@ -550,6 +579,7 @@ impl Capture {
                     self.report.problem = Some("Session transition queue overflowed.".into());
                 }
             }
+            SessionEventKind::SceneClip { .. } => {}
             SessionEventKind::ActiveSlotSnapshot { frame } => {
                 if frame >= self.span.start {
                     session.waiting_for_snapshot = false;
@@ -1016,5 +1046,38 @@ mod tests {
         let (saved_frame, landed_rms) = measure(&landed);
         assert_eq!((start_frame, saved_frame), (1_200, 1_200));
         assert!(heard_rms > 0.0 && (heard_rms - landed_rms).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod midi_routing_tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saved_core_midi_routes_keep_signed_endpoint_ids_and_channels() {
+        let selected = midi_source_uid(-47);
+        let legacy = serde_json::json!({"midiInputUid":"-47","midiInputChannel":5});
+        let routed = serde_json::json!({"midiInputs":[{"uid":"-47","channels":0x8010}]});
+        assert_eq!(capture_midi_channels(&legacy, Some(&selected), 0), 0x10);
+        assert_eq!(capture_midi_channels(&routed, Some(&selected), 16), 0x8000);
+        assert_eq!(capture_midi_channels(&legacy, Some("47"), 5), 0);
+    }
+
+    #[test]
+    fn selected_input_masks_preserve_channel_restrictions() {
+        let selected = midi_source_uid(47);
+        let other = midi_source_uid(48);
+        let track = serde_json::json!({"midiInputs":[{"uid":selected,"channels":0x8010}]});
+        assert_eq!(capture_midi_channels(&track, Some(&selected), 0), 0x8010);
+        assert_eq!(capture_midi_channels(&track, Some(&selected), 5), 0x0010);
+        assert_eq!(capture_midi_channels(&track, Some(&selected), 7), 0);
+        assert_eq!(capture_midi_channels(&track, Some(&other), 0), 0);
+        assert_eq!(
+            capture_midi_channels(&Value::Null, Some(&selected), 5),
+            0x0010
+        );
+        let legacy = serde_json::json!({"midiInputUid":selected,"midiInputChannel":16});
+        assert_eq!(capture_midi_channels(&legacy, Some(&selected), 0), 0x8000);
     }
 }

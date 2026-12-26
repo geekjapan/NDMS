@@ -111,8 +111,15 @@ fn enqueue(
     let track = session
         .track_index(track)
         .ok_or(LiveMidiSubmitError::Stale)?;
-    if session.document().manifest()["tracks"][track]["type"] != 1 {
+    let target = &session.document().manifest()["tracks"][track];
+    if target["type"] != 1 {
         return Err(LiveMidiSubmitError::Stale);
+    }
+    if !matches!(kind, MidiEventKind::NoteOff { .. })
+        && ndms_session::MidiInputRouting::from_track(target).channels_for(None) & (1 << channel)
+            == 0
+    {
+        return Ok(());
     }
     let wire = MidiEvent {
         frame_offset: 0,

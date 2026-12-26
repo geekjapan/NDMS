@@ -48,22 +48,22 @@ fn decode(word: u64) -> (DeviceTelemetryMode, u32) {
 }
 
 #[derive(Default)]
-pub(crate) struct CpuReadback {
+pub struct CpuReadback {
     policy: OnceLock<DeviceTelemetryPolicy>,
     requests: AtomicU32,
     measured: AtomicU64,
 }
 
 impl CpuReadback {
-    pub(crate) fn bind(&self, policy: &DeviceTelemetryPolicy) {
+    pub fn bind(&self, policy: &DeviceTelemetryPolicy) {
         let _ = self.policy.get_or_init(|| policy.clone());
     }
 
-    pub(crate) fn observe(&self) {
+    pub fn observe(&self) {
         self.requests.fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn read(&self) -> f32 {
+    pub fn read(&self) -> f32 {
         let (mode, epoch) = self.mode();
         if mode == DeviceTelemetryMode::AlwaysOff {
             return 0.0;
@@ -94,7 +94,7 @@ impl CpuReadback {
     }
 }
 
-pub(crate) struct CpuTimer {
+pub struct CpuTimer {
     rate: f64,
     request: u32,
     lease: usize,
@@ -104,7 +104,7 @@ pub(crate) struct CpuTimer {
 }
 
 impl CpuTimer {
-    pub(crate) fn new(rate: f64) -> Self {
+    pub fn new(rate: f64) -> Self {
         Self {
             rate,
             request: 0,
@@ -115,7 +115,7 @@ impl CpuTimer {
         }
     }
 
-    pub(crate) fn begin(&mut self, readback: &CpuReadback, frames: usize) {
+    pub fn begin(&mut self, readback: &CpuReadback, frames: usize) {
         self.clock = None;
         if frames == 0 {
             return;
@@ -142,7 +142,7 @@ impl CpuTimer {
         }
     }
 
-    pub(crate) fn finish(&self, readback: &CpuReadback) {
+    pub fn finish(&self, readback: &CpuReadback) {
         if let Some(clock) = self.clock {
             let previous = readback.value(self.epoch);
             let load = (clock.elapsed().as_secs_f64() * self.rate / self.frames as f64) as f32;
@@ -150,7 +150,7 @@ impl CpuTimer {
         }
     }
 
-    pub(crate) fn reset(&mut self, readback: &CpuReadback) {
+    pub fn reset(&mut self, readback: &CpuReadback) {
         self.lease = 0;
         self.clock = None;
         readback.publish(readback.mode().1, 0.0);

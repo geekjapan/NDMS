@@ -29,8 +29,8 @@ pub use metadata::{
     ParameterInfo, builtin_accepts_midi_key, builtin_accepts_sidechain, builtin_parameters,
 };
 pub use observation::{
-    DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY, EffectObserver, LayerWaves,
-    ScopeLayout,
+    CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,
+    EffectObserver, LayerWaves, ScopeLayout,
 };
 
 pub type Frame = [f32; 2];
