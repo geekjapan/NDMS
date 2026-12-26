@@ -3,7 +3,7 @@
 use super::*;
 use crate::devices_editor::{
     DeviceEditor,
-    tests::{frame, test_context, text_position},
+    tests::{frame, frame_at_height, test_context, text_position},
 };
 use ndms_engine::Renderer;
 use ndms_session::TrackKind;
@@ -296,4 +296,83 @@ fn binds_two_macro_targets_and_changes_audio_rack_mode() {
             .iter()
             .all(|mapping| mapping.macro_index == 0)
     );
+}
+
+#[test]
+fn creates_and_edits_nested_drum_pads_in_egui() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    apply(
+        &mut session,
+        &[Command::CreateTrack {
+            kind: TrackKind::Instrument,
+            name: "Nested kit".into(),
+        }],
+    );
+    let track = session.track_id(0).unwrap();
+    apply(
+        &mut session,
+        &[Command::InsertDevice {
+            track,
+            kind: DeviceKind::Instrument,
+            builtin_kind: 3,
+            index: 0,
+        }],
+    );
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    apply(
+        &mut session,
+        &[Command::EditRack {
+            rack,
+            edit: RackEdit::AddChain {
+                instrument_kind: None,
+            },
+        }],
+    );
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    let ctx = test_context();
+    let click = |editor: &mut DeviceEditor, session: &ProjectSession, label| {
+        let (shapes, commands) = frame_at_height(&ctx, editor, session, track, None, 900.0);
+        assert!(commands.is_empty());
+        let at = text_position(&shapes, label);
+        frame_at_height(&ctx, editor, session, track, Some(at), 900.0).1
+    };
+    assert!(click(&mut editor, &session, "Chain 1").is_empty());
+    assert!(click(&mut editor, &session, "Add chain instrument").is_empty());
+    let insert = click(&mut editor, &session, "Drum Rack");
+    apply(&mut session, &insert);
+    load(&mut editor, &session, track);
+
+    assert!(click(&mut editor, &session, "Drum Rack").is_empty());
+    let add_pad = click(&mut editor, &session, "Add pad");
+    assert!(matches!(
+        add_pad.as_slice(),
+        [Command::EditNestedDrumRack { rack: parent, outer_chain: 0, edit: RackEdit::AddChain { .. } },
+         Command::EditNestedDrumRack { rack: parent_again, outer_chain: 0, edit: RackEdit::SetChainTrigger { .. } }]
+        if *parent == rack && *parent_again == rack
+    ));
+    session.apply_manual(session.stamp(), &add_pad).unwrap();
+    load(&mut editor, &session, track);
+    let with_pad = session.rack_state(rack).unwrap();
+    let drum = with_pad.chains[0].instrument.payload.rack().unwrap();
+    assert_eq!(drum.chains[0].trigger, 36);
+
+    assert!(click(&mut editor, &session, "Pad 36").is_empty());
+    let duplicate = click(&mut editor, &session, "Duplicate pad");
+    session.apply_manual(session.stamp(), &duplicate).unwrap();
+    Renderer::prepare(session.document(), 48_000).unwrap();
+    let duplicated = session.rack_state(rack).unwrap();
+    let drum = duplicated.chains[0].instrument.payload.rack().unwrap();
+    assert_eq!(
+        drum.chains
+            .iter()
+            .map(|pad| pad.trigger)
+            .collect::<Vec<_>>(),
+        [36, 37]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), with_pad);
 }

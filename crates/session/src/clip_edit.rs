@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// MIDI trim and loop semantics follow Nota ClipArrangementOps.cpp and ClipPersistenceOps.cpp.
+// Trim and split semantics follow Nota ClipArrangementOps.cpp and ClipHelpers.h.
+// MIDI loop semantics follow Nota ClipPersistenceOps.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_media::Audio;
@@ -327,17 +328,13 @@ fn split(edit: &mut Candidate<'_>, id: ClipId, split_frame: u64) -> Result<(), S
     let pos = position(edit, id, ClipKind::Audio)?;
     let original = edit.clip(pos);
     ensure_source_geometry_editable(original)?;
-    if original["reversed"].as_bool().unwrap_or(false) {
-        return Err(SessionError::InvalidEdit(
-            "reverse the clip back before splitting",
-        ));
-    }
     let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
     let offset = original["sourceOffsetFrames"].as_f64().unwrap_or(0.);
     let length = original["lengthFrames"].as_u64().unwrap_or(0);
-    check_region(offset, length, geometry.frames)?;
+    // Playback counts frames from the integer source index, even for a fractional start.
+    check_region(offset.floor(), length, geometry.frames)?;
     let length = if length == 0 {
-        geometry.frames - offset.ceil() as u64
+        geometry.frames - offset as u64
     } else {
         length
     };
@@ -354,14 +351,21 @@ fn split(edit: &mut Candidate<'_>, id: ClipId, split_frame: u64) -> Result<(), S
             "split does not produce a positive clip span",
         ));
     }
+    let right_length = length - split_frame;
+    let reversed = original["reversed"].as_bool().unwrap_or(false);
     let mut right = original.clone();
     right["startBeat"] = json!(beat);
-    right["sourceOffsetFrames"] = json!(offset + split_frame as f64);
-    right["lengthFrames"] = json!(length - split_frame);
+    if !reversed {
+        right["sourceOffsetFrames"] = json!(offset + split_frame as f64);
+    }
+    right["lengthFrames"] = json!(right_length);
     let edges = original["joinedEdges"].as_u64().unwrap_or(0);
     right["joinedEdges"] = json!(1 | (edges & 2));
     object(&mut right, "audio clip")?.remove("clipSourceId");
     let left = edit.clip_mut(pos)?;
+    if reversed {
+        left["sourceOffsetFrames"] = json!(offset + right_length as f64);
+    }
     left["lengthFrames"] = json!(split_frame);
     left["joinedEdges"] = json!(2 | (edges & 1));
     object(left, "audio clip")?.remove("clipSourceId");

@@ -936,10 +936,11 @@ impl Editor {
         };
         let offset = number(&target.data["sourceOffsetFrames"], 0.0);
         let available = (wave.frames as f64 - offset).floor().max(0.0) as u64;
+        let playback_frames = wave.frames.saturating_sub(offset as usize) as u64;
         let length = target.data["lengthFrames"]
             .as_u64()
             .filter(|length| *length > 0)
-            .map_or(available, |length| length.min(available));
+            .map_or(playback_frames, |length| length.min(playback_frames));
         if length == 0 {
             ui.colored_label(DANGER, "No audio frames in the selected source range.");
             return;
@@ -957,6 +958,7 @@ impl Editor {
         } else {
             play_frame
         };
+        let can_split = !unsupported && (1..length).contains(&split_frame);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!unsupported, |ui| {
                 let new_offset = numeric_edit(
@@ -974,7 +976,7 @@ impl Editor {
                     1.0,
                 );
                 if new_offset.is_some() || new_length.is_some() {
-                    let source_offset_frames = new_offset.unwrap_or(offset).round();
+                    let source_offset_frames = new_offset.map_or(offset, f64::round);
                     let remaining =
                         (wave.frames as f64 - source_offset_frames).floor().max(1.0) as u64;
                     out.push(Command::SetAudioClipTrim {
@@ -986,10 +988,7 @@ impl Editor {
                 }
             });
             if ui
-                .add_enabled(
-                    !unsupported && !*reverse && split_frame > 0 && split_frame < length,
-                    egui::Button::new("Split"),
-                )
+                .add_enabled(can_split, egui::Button::new("Split"))
                 .on_hover_text("Split at the marked waveform position or playhead")
                 .clicked()
             {
@@ -1001,8 +1000,6 @@ impl Editor {
             ui.label(secondary(
                 "Source trim and split require a plain, unwarped clip.",
             ));
-        } else if *reverse {
-            ui.label(secondary("Switch off Reverse to split this clip."));
         }
         let (rect, response) = ui.allocate_exact_size(
             vec2(
@@ -1023,13 +1020,7 @@ impl Editor {
                 .round();
             response.request_focus();
         }
-        if response.has_focus()
-            && !unsupported
-            && !*reverse
-            && split_frame > 0
-            && split_frame < length
-            && consume(ui, Key::S)
-        {
+        if response.has_focus() && can_split && consume(ui, Key::S) {
             out.push(Command::SplitAudioClip { clip, split_frame });
             self.anchor = 0.0;
         }
@@ -2033,6 +2024,236 @@ mod tests {
         assert_eq!(
             session.document().manifest()["tracks"][0]["audioClips"][1]["lengthFrames"],
             12_000
+        );
+    }
+
+    #[test]
+    fn reversed_audio_split_and_arrangement_extension_preserve_source_and_undo() {
+        use egui::accesskit::{Action, ActionData, ActionRequest};
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("reverse.nota");
+        const SAMPLE: &str = "samples/source.wav";
+        std::fs::create_dir_all(bundle.join("samples")).unwrap();
+        let mut frames = vec![[0.125, 0.0]; 48_000];
+        for (frame, value) in [
+            (35_000, 0.5),
+            (30_000, 0.75),
+            (29_999, 0.25),
+            (1_000, 0.625),
+        ] {
+            frames[frame][0] = value;
+        }
+        let input = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames,
+        };
+        input.write_wav(&bundle.join(SAMPLE)).unwrap();
+        let source_bytes = std::fs::read(bundle.join(SAMPLE)).unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0, "pan":-1, "audioClips":[
+            {"sample":SAMPLE, "startBeat":1, "sourceOffsetFrames":12_000.5, "lengthFrames":23_999}
+        ]}]);
+        std::fs::write(
+            bundle.join("project.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let track = session.track_id(0).unwrap();
+        let id = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let mut assets = Assets::empty(false);
+        assets.waveforms.insert(
+            SAMPLE.to_string(),
+            Ok(std::sync::Arc::new(crate::song::Waveform::from_audio(
+                input,
+            ))),
+        );
+        let mut editor = Editor::default();
+        let mut edit_frame = |session: &ProjectSession, events| {
+            let song = Song::read(session, &assets);
+            let mut edits = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 250.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        edits = editor.show(
+                            ui,
+                            session,
+                            &song,
+                            &assets,
+                            Some(Selection {
+                                track,
+                                clip: Some(0),
+                            }),
+                            1.25,
+                        );
+                    });
+                },
+            );
+            (output.platform_output.accesskit_update.unwrap(), edits)
+        };
+        let activate = |tree: &egui::accesskit::TreeUpdate, label| {
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap()
+                .0;
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                target,
+                action: Action::Click,
+                data: None,
+            })]
+        };
+        let (tree, _) = edit_frame(&session, vec![]);
+        let source_frames = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.numeric_value() == Some(23_999.0))
+            .unwrap()
+            .0;
+        let (_, trim) = edit_frame(
+            &session,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                target: source_frames,
+                action: Action::SetValue,
+                data: Some(ActionData::NumericValue(24_000.0)),
+            })],
+        );
+        assert_eq!(
+            trim,
+            [Command::SetAudioClipTrim {
+                clip: id,
+                source_offset_frames: 12_000.5,
+                length_frames: 24_000,
+            }]
+        );
+        session.apply(session.stamp(), &trim).unwrap();
+        let (tree, _) = edit_frame(&session, vec![]);
+        let (_, reverse) = edit_frame(&session, activate(&tree, "Reverse"));
+        assert_eq!(
+            reverse,
+            [Command::SetClipReversed {
+                clip: id,
+                reversed: true
+            }]
+        );
+        session.apply(session.stamp(), &reverse).unwrap();
+        let render = |document: &ProjectDocument| {
+            ndms_engine::Renderer::prepare(document, 48_000)
+                .unwrap()
+                .render(61_000, 256)
+                .unwrap()
+                .frames
+        };
+        let before_split = render(session.document());
+        assert_eq!(before_split[24_999], [0.3125, 0.0]);
+        let (tree, _) = edit_frame(&session, vec![]);
+        let (_, split) = edit_frame(&session, activate(&tree, "Split"));
+        assert_eq!(
+            split,
+            [Command::SplitAudioClip {
+                clip: id,
+                split_frame: 6_000
+            }]
+        );
+        session.apply(session.stamp(), &split).unwrap();
+        let halves = &session.document().manifest()["tracks"][0]["audioClips"];
+        assert_eq!(halves[0]["sourceOffsetFrames"], 30_000.5);
+        assert_eq!(halves[1]["sourceOffsetFrames"], 12_000.5);
+        let after_split = render(session.document());
+        assert!(
+            after_split == before_split,
+            "splitting changed rendered audio"
+        );
+        assert_eq!(after_split[29_999..30_001], [[0.4375, 0.0], [0.5, 0.0]]);
+
+        let song = Song::read(&session, &assets);
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut arrangement = crate::arrangement::Arrangement::default();
+        let mut tick = 0;
+        let mut arrange_frame = |events| {
+            tick += 1;
+            let mut edits = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    events,
+                    time: Some(f64::from(tick) / 60.0),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        edits = arrangement
+                            .show(ui, &session, &song, &assets, 0.0, false)
+                            .commands;
+                    });
+                },
+            );
+            (output, edits)
+        };
+        let (first, _) = arrange_frame(vec![]);
+        let color = track_color(song.tracks[0].color);
+        let clip_rect = first
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == color && rect.rect.height() > 10.0 => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.right().total_cmp(&b.right()))
+            .unwrap();
+        let edge = pos2(clip_rect.right() - 2.0, clip_rect.center().y);
+        let moved = edge + vec2(28.0, 0.0);
+        assert!(
+            arrange_frame(vec![Event::PointerMoved(edge), click(edge, true)])
+                .1
+                .is_empty()
+        );
+        assert!(arrange_frame(vec![Event::PointerMoved(moved)]).1.is_empty());
+        let (_, extension) = arrange_frame(vec![click(moved, false)]);
+        let right = session.clip_id(track, ClipKind::Audio, 1).unwrap();
+        assert_eq!(
+            extension,
+            [Command::SetAudioClipTrim {
+                clip: right,
+                source_offset_frames: 0.5,
+                length_frames: 30_000,
+            }]
+        );
+        session.apply(session.stamp(), &extension).unwrap();
+        let extended = render(session.document());
+        assert_eq!(extended[29_999..30_001], after_split[29_999..30_001]);
+        assert_eq!(extended[58_999], [0.375, 0.0]);
+        assert!((extended[59_928][0] - 0.0625).abs() < 1e-6);
+        assert_eq!(extended[60_000], [0.0; 2]);
+
+        let saved = temp.path().join("saved.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        assert!(
+            render(&ProjectDocument::open(&saved).unwrap()) == extended,
+            "reopening changed the rendered extension"
+        );
+        assert_eq!(std::fs::read(bundle.join(SAMPLE)).unwrap(), source_bytes);
+        session.undo(session.stamp()).unwrap();
+        assert!(
+            render(session.document()) == after_split,
+            "undo did not remove the extension"
+        );
+        session.undo(session.stamp()).unwrap();
+        assert!(
+            render(session.document()) == before_split,
+            "undo did not restore the unsplit clip"
         );
     }
 

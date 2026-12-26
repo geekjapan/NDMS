@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Rack child CC routing follows Nota DAW ea4778c2's RenderLiveMidi.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
 use std::cell::Cell;
 
 use ndms_mixer::EffectId;
@@ -40,10 +43,22 @@ impl CcSource {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Destination {
+    Insert {
+        slot: usize,
+        child: Option<(usize, usize)>,
+    },
+    RackChild {
+        outer: Option<usize>,
+        chain: usize,
+        slot: usize,
+    },
+}
+
 pub(crate) struct CcRoute {
     source: CcSource,
-    pub slot: usize,
-    pub child: Option<(usize, usize)>,
+    destination: Destination,
     pub parameter: u32,
     min: f32,
     width: f32,
@@ -51,55 +66,105 @@ pub(crate) struct CcRoute {
     pub value: Cell<Option<f32>>,
 }
 
+impl CcRoute {
+    pub(crate) fn insert_child(&self, insert: usize) -> Option<Option<(usize, usize)>> {
+        match self.destination {
+            Destination::Insert { slot, child } if slot == insert => Some(child),
+            _ => None,
+        }
+    }
+}
+
 struct CcTarget {
-    slot: usize,
-    child: Option<(usize, usize)>,
+    destination: Destination,
     parameter: u32,
     depth: f32,
 }
 
 impl CcTarget {
-    fn read(value: &Value, fields: [&str; 5]) -> Option<Self> {
-        let [device, chain, slot, parameter, depth] = fields;
-        Some(Self {
-            slot: index(&value[device])?,
-            child: index(&value[chain]).zip(index(&value[slot])),
-            parameter: u32::try_from(value[parameter].as_i64()?).ok()?,
-            depth: (value[depth].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
-        })
+    fn read(
+        value: &Value,
+        [device, chain, slot, parameter, depth]: [&str; 5],
+        track: usize,
+    ) -> Result<Option<Self>, RenderError> {
+        let Some(host) = value[device].as_i64() else {
+            return Ok(None);
+        };
+        let chain = index(&value[chain]);
+        let leaf_slot_default = slot == "ccDestSlot" && value[slot].is_null();
+        let slot = index(&value[slot]);
+        let parameter = value[parameter]
+            .as_i64()
+            .and_then(|p| u32::try_from(p).ok());
+        let depth = (value[depth].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0);
+        let destination = if let Ok(insert) = usize::try_from(host) {
+            Destination::Insert {
+                slot: insert,
+                child: chain.zip(slot),
+            }
+        } else {
+            if chain.is_none() && slot.is_none() && matches!(host, -1 | -2) {
+                return Ok(None);
+            }
+            let invalid = |reason| invalid_cc(track, reason);
+            let outer = match host {
+                -1 => None,
+                ..=-100_000 => Some(
+                    usize::try_from(-100_000_i64 - host)
+                        .map_err(|_| invalid("invalid Drum Rack host"))?,
+                ),
+                _ => return Err(invalid("invalid instrument rack host")),
+            };
+            // Nota's leaf Arp loader uses slot zero when the optional slot is absent.
+            let slot = slot.or_else(|| leaf_slot_default.then_some(0));
+            let (Some(chain), Some(slot), Some(_)) = (chain, slot, parameter) else {
+                return Err(invalid("expected a chain, audio child slot and parameter"));
+            };
+            Destination::RackChild { outer, chain, slot }
+        };
+        Ok(parameter.map(|parameter| Self {
+            destination,
+            parameter,
+            depth,
+        }))
     }
 }
 
 pub(crate) fn prepare_cc(
     doc: &ProjectDocument,
     effects: &Effects,
+    prepared: &[TrackSource],
 ) -> Result<Vec<Vec<CcRoute>>, RenderError> {
     let tracks = doc.manifest()["tracks"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     tracks
         .iter()
+        .zip(prepared)
         .enumerate()
-        .map(|(track, row)| {
+        .map(|(track, (row, prepared))| {
+            let TrackSource::Instrument(instrument) = prepared else {
+                return Ok(Vec::new());
+            };
             let midi = row["midiEffects"].as_array().map_or(&[][..], Vec::as_slice);
             let nested_rows = row["nestedCcRoutes"]
                 .as_array()
                 .map_or(&[][..], Vec::as_slice);
-            if nested_rows.iter().any(|route| {
-                route["destDevice"].as_i64().is_some_and(|host| host < 0)
-                    && index(&route["destChain"]).is_some()
-                    && index(&route["param"]).is_some()
-            }) {
-                return Err(RenderError::Unsupported {
-                    location: format!("Track {}", track + 1),
-                    feature: "MIDI effect CC destination inside an instrument rack".into(),
-                });
-            }
-            let leaf = midi.iter().enumerate().filter_map(|(source, arp)| {
-                if arp["kind"].as_i64() != Some(0) {
-                    return None;
+            let mut routes = Vec::new();
+            let mut add_route = |source, target| {
+                if let Some(route) =
+                    compile_cc(doc, effects, track, row, instrument, source, target)?
+                {
+                    routes.push(route);
                 }
-                let target = CcTarget::read(
+                Ok::<_, RenderError>(())
+            };
+            for (source, arp) in midi
+                .iter()
+                .enumerate()
+                .filter(|(_, arp)| arp["kind"].as_i64() == Some(0))
+            {
+                if let Some(target) = CcTarget::read(
                     arp,
                     [
                         "ccDestDevice",
@@ -108,44 +173,58 @@ pub(crate) fn prepare_cc(
                         "ccDestParam",
                         "ccDepth",
                     ],
-                )?;
-                Some((CcSource::Leaf(source), target))
-            });
-            let nested = nested_rows.iter().filter_map(|route| {
-                let host = route["host"].as_i64()?;
-                let chain = index(&route["chain"])?;
-                let slot = index(&route["index"])?;
-                let source = match host {
-                    -1 => CcSource::InstrumentRack(None, chain, slot),
-                    ..=-100_000 => CcSource::InstrumentRack(
-                        Some((-100_000_i64).checked_sub(host)? as usize),
-                        chain,
-                        slot,
-                    ),
-                    -99_999..=-1000 => {
-                        CcSource::MidiRack((-1000_i64).checked_sub(host)? as usize, chain, slot)
-                    }
-                    _ => return None,
-                };
-                let target = CcTarget::read(
-                    route,
+                    track,
+                )? {
+                    add_route(CcSource::Leaf(source), target)?;
+                }
+            }
+            for row in nested_rows {
+                let Some(target) = CcTarget::read(
+                    row,
                     ["destDevice", "destChain", "destSlot", "param", "depth"],
-                )?;
-                Some((source, target))
-            });
-            let mut routes: Vec<_> = leaf
-                .chain(nested)
-                .map(|(source, target)| compile_cc(doc, effects, track, row, source, target))
-                .filter_map(|route| route.transpose())
-                .collect::<Result<_, _>>()?;
+                    track,
+                )?
+                else {
+                    continue;
+                };
+                if let Some(source) = nested_source(row) {
+                    add_route(source, target)?;
+                } else if matches!(target.destination, Destination::RackChild { .. }) {
+                    return Err(invalid_cc(track, "invalid nested Arp source path"));
+                }
+            }
             routes.sort_by_key(|route| route.source.order());
             Ok(routes)
         })
         .collect()
 }
 
+fn nested_source(route: &Value) -> Option<CcSource> {
+    let host = route["host"].as_i64()?;
+    let chain = index(&route["chain"])?;
+    let slot = index(&route["index"])?;
+    match host {
+        -1 => Some(CcSource::InstrumentRack(None, chain, slot)),
+        ..=-100_000 => Some(CcSource::InstrumentRack(
+            Some(usize::try_from(-100_000_i64 - host).ok()?),
+            chain,
+            slot,
+        )),
+        -99_999..=-1000 => Some(CcSource::MidiRack(
+            usize::try_from(-1000_i64 - host).ok()?,
+            chain,
+            slot,
+        )),
+        _ => None,
+    }
+}
+
 fn index(value: &Value) -> Option<usize> {
     usize::try_from(value.as_i64()?).ok()
+}
+
+fn invalid_cc(track: usize, reason: &str) -> RenderError {
+    RenderError::InvalidSetting(format!("Track {}, MIDI effect CC: {reason}", track + 1))
 }
 
 fn compile_cc(
@@ -153,53 +232,98 @@ fn compile_cc(
     effects: &Effects,
     track: usize,
     row: &Value,
+    instrument: &PlayedInstrument,
     source: CcSource,
-    target: CcTarget,
-) -> Result<Option<CcRoute>, RenderError> {
-    let CcTarget {
-        slot,
-        child,
+    CcTarget {
+        destination,
         parameter,
         depth,
-    } = target;
-    let device = &row["devices"][slot];
-    if device.is_null() || device["bypassed"].as_bool() == Some(true) {
-        return Ok(None);
-    }
-    let location = format!("Track {}, CC target insert {}", track + 1, slot + 1);
-    let kind = device["builtinKind"].as_i64().unwrap_or(0);
-    let target_kind = if let Some((chain, slot)) = child {
-        if kind != 5 {
-            return Ok(None);
+    }: CcTarget,
+) -> Result<Option<CcRoute>, RenderError> {
+    let (location, range) = match destination {
+        Destination::Insert { slot, child } => {
+            let device = &row["devices"][slot];
+            if device.is_null() || device["bypassed"].as_bool() == Some(true) {
+                return Ok(None);
+            }
+            let location = format!("Track {}, CC target insert {}", track + 1, slot + 1);
+            let kind = device["builtinKind"].as_i64().unwrap_or(0);
+            let target_kind = if let Some((chain, slot)) = child {
+                if kind != 5 {
+                    return Ok(None);
+                }
+                let state = rack::load(doc, device, RackKind::Audio, &location)?;
+                let Some(child) = state
+                    .chains
+                    .get(chain)
+                    .and_then(|chain| chain.effects.get(slot))
+                else {
+                    return Ok(None);
+                };
+                if child.bypassed {
+                    return Ok(None);
+                }
+                i64::from(child.kind)
+            } else {
+                kind
+            };
+            let range = if target_kind == 5 && child.is_none() && parameter < 8 {
+                Some((0.0, 1.0))
+            } else {
+                effect_range(target_kind, parameter)
+            };
+            let id = EffectId {
+                node: NodeId::Track(track),
+                slot: Some(slot),
+            };
+            (
+                location,
+                range.filter(|_| effects.supports_cv(id, child, parameter)),
+            )
         }
-        let state = rack::load(doc, device, RackKind::Audio, &location)?;
-        let Some(child) = state
-            .chains
-            .get(chain)
-            .and_then(|chain| chain.effects.get(slot))
-        else {
-            return Ok(None);
-        };
-        if child.bypassed {
-            return Ok(None);
+        Destination::RackChild { outer, chain, slot } => {
+            let location = format!(
+                "Track {}, CC target rack chain {}, audio slot {}",
+                track + 1,
+                chain + 1,
+                slot + 1
+            );
+            if source.read(instrument).is_none() {
+                return Err(invalid_cc(track, "missing nested Arp source"));
+            }
+            let rack = instrument
+                .instrument
+                .rack(outer)
+                .ok_or_else(|| invalid_cc(track, "missing instrument or Drum Rack host"))?;
+            let device = &row["instrument"];
+            let kind = if device["kind"].as_i64() == Some(4) {
+                RackKind::Drum
+            } else {
+                RackKind::Instrument
+            };
+            let state = rack::load(doc, device, kind, &location)?;
+            let state = match outer {
+                Some(outer) => state
+                    .chains
+                    .get(outer)
+                    .and_then(|branch| branch.instrument.payload.rack())
+                    .ok_or_else(|| invalid_cc(track, "missing Drum Rack state"))?,
+                None => &state,
+            };
+            let child = state
+                .chains
+                .get(chain)
+                .and_then(|chain| chain.effects.get(slot))
+                .ok_or_else(|| invalid_cc(track, "missing rack chain or audio child"))?;
+            if child.bypassed {
+                return Ok(None);
+            }
+            let range = effect_range(i64::from(child.kind), parameter)
+                .filter(|_| rack.supports_chain_parameter(chain, slot, parameter));
+            (location, range)
         }
-        i64::from(child.kind)
-    } else {
-        kind
     };
-    let metadata = match (target_kind, child) {
-        (5, None) if parameter < 8 => Some((0.0, 1.0)),
-        (target, _) => u32::try_from(target)
-            .ok()
-            .and_then(ndms_effects::builtin_parameters)
-            .and_then(|params| params.get(parameter as usize))
-            .map(|info| (info.minimum, info.maximum)),
-    };
-    let id = EffectId {
-        node: NodeId::Track(track),
-        slot: Some(slot),
-    };
-    let Some((min, max)) = metadata.filter(|_| effects.supports_cv(id, child, parameter)) else {
+    let Some((min, max)) = range else {
         return Err(RenderError::Unsupported {
             location,
             feature: "MIDI effect CC destination parameter".into(),
@@ -207,8 +331,7 @@ fn compile_cc(
     };
     Ok(Some(CcRoute {
         source,
-        slot,
-        child,
+        destination,
         parameter,
         min,
         width: max - min,
@@ -217,18 +340,28 @@ fn compile_cc(
     }))
 }
 
-// Instrument-rack MIDI runs after the native render pass reads its CC lane.
-pub(crate) fn update_cc(routes: &[CcRoute], instrument: &PlayedInstrument, instrument_rack: bool) {
+fn effect_range(kind: i64, parameter: u32) -> Option<(f32, f32)> {
+    u32::try_from(kind)
+        .ok()
+        .and_then(ndms_effects::builtin_parameters)
+        .and_then(|params| params.get(parameter as usize))
+        .map(|info| (info.minimum, info.maximum))
+}
+
+// Rack MIDI runs during synthesis, so its CC lane here is from the previous pass.
+pub(crate) fn update_cc(routes: &[CcRoute], instrument: &mut PlayedInstrument) {
     for route in routes {
-        if matches!(route.source, CcSource::InstrumentRack(..)) != instrument_rack {
-            continue;
+        let value = route
+            .source
+            .read(instrument)
+            .map(|lane| route.min + route.width * (lane * route.depth).clamp(0.0, 1.0));
+        route.value.set(value);
+        if let (Destination::RackChild { outer, chain, slot }, Some(value)) =
+            (route.destination, value)
+            && let Some(rack) = instrument.instrument.rack_mut(outer)
+        {
+            rack.set_chain_parameter(chain, slot, route.parameter, value);
         }
-        route.value.set(
-            route
-                .source
-                .read(instrument)
-                .map(|lane| route.min + route.width * (lane * route.depth).clamp(0.0, 1.0)),
-        );
     }
 }
 
@@ -250,7 +383,7 @@ impl Renderer {
         };
         let slot = effect.slot?;
         self.midi_cc.get(track)?.iter().rev().find_map(|route| {
-            (route.slot == slot && route.child == child && route.parameter == parameter)
+            (route.insert_child(slot) == Some(child) && route.parameter == parameter)
                 .then(|| route.value.get())
                 .flatten()
         })

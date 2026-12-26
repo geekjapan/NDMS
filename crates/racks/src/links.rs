@@ -455,22 +455,31 @@ pub fn duplicate_chain(
         edit_list(bus, field, |items| {
             let mut copies = Vec::new();
             for item in items.iter() {
-                let matched = if is_cc {
+                let (row_host, chain) = if is_cc {
                     let route = cc_route(item)?;
-                    route.host == host && route.chain == source
+                    (route.host, route.chain)
                 } else {
                     let route = sidechain(item)?;
-                    route.host == host && route.chain == source
+                    (route.host, route.chain)
                 };
-                if matched {
+                if row_host == host && chain == source {
                     let mut copy = item.clone();
                     copy["chain"] = json!(at);
                     if is_cc {
                         let route = cc_route(item)?;
                         if route.dest_device == host && route.dest_chain == Some(source) {
                             copy["destChain"] = json!(at);
+                        } else if host == INSTRUMENT
+                            && route.dest_chain.is_some()
+                            && drum_host_index(route.dest_device) == Some(source)
+                        {
+                            copy["destDevice"] = json!(DRUM_BASE - at as i32);
                         }
                     }
+                    copies.push(copy);
+                } else if host == INSTRUMENT && drum_host_index(row_host) == Some(source) {
+                    let mut copy = item.clone();
+                    copy["host"] = json!(DRUM_BASE - at as i32);
                     copies.push(copy);
                 }
             }
@@ -500,8 +509,13 @@ fn remap_in_place(
         keep_links(bus, "nestedSidechains", |item| {
             let route = sidechain(item)?;
             if owner == edited
-                && route.host == host
-                && !change_index(item, "chain", route.chain, map)?
+                && !remap_rack_path(
+                    item,
+                    (route.host, Some(route.chain)),
+                    ("host", "chain"),
+                    host,
+                    map,
+                )?
             {
                 return Ok(false);
             }
@@ -530,20 +544,27 @@ fn remap_in_place(
                 if route.host == host && !change_index(item, "chain", route.chain, map)? {
                     return Ok(false);
                 }
-                if let Some(chain) = route.dest_chain
-                    && route.dest_device == host
-                {
-                    return change_index(item, "destChain", chain, map);
-                }
-                Ok(true)
+                remap_rack_path(
+                    item,
+                    (route.dest_device, route.dest_chain),
+                    ("destDevice", "destChain"),
+                    host,
+                    map,
+                )
             })?;
             edit_list(bus, "midiEffects", |effects| {
                 for effect in effects {
-                    if let Some(chain) = option_index(effect, "ccDestChain")?
-                        && int(effect, "ccDestDevice", -2)? == host
-                        && !change_index(effect, "ccDestChain", chain, map)?
-                    {
-                        clear_cc_target(effect);
+                    if let Some(chain) = option_index(effect, "ccDestChain")? {
+                        let device = int(effect, "ccDestDevice", -2)?;
+                        if !remap_rack_path(
+                            effect,
+                            (device, Some(chain)),
+                            ("ccDestDevice", "ccDestChain"),
+                            host,
+                            map,
+                        )? {
+                            clear_cc_target(effect);
+                        }
                     }
                 }
                 Ok(())
@@ -565,12 +586,24 @@ fn remap_in_place(
         keep_links(bus, "cvLinks", |item| {
             let link = cv_link(item)?;
             if owner == edited
-                && !remap_cv_path(item, link.source, "sourceDevice", "sourceChain", host, map)?
+                && !remap_rack_path(
+                    item,
+                    (link.source.device, link.source.chain),
+                    ("sourceDevice", "sourceChain"),
+                    host,
+                    map,
+                )?
             {
                 return Ok(false);
             }
             if target_owner(owner, link.track) == edited {
-                return remap_cv_path(item, link.target, "device", "targetChain", host, map);
+                return remap_rack_path(
+                    item,
+                    (link.target.device, link.target.chain),
+                    ("device", "targetChain"),
+                    host,
+                    map,
+                );
             }
             Ok(true)
         })?;
@@ -916,22 +949,21 @@ fn remap_top_sidechain(
     Ok(())
 }
 
-fn remap_cv_path(
+fn remap_rack_path(
     item: &mut Value,
-    path: CvPath,
-    device: &'static str,
-    chain: &'static str,
+    (device, position): (i32, Option<usize>),
+    (host_field, chain_field): (&'static str, &'static str),
     host: i32,
     map: &[Option<usize>],
 ) -> Result<bool, RackError> {
-    let Some(position) = path.chain else {
+    let Some(position) = position else {
         return Ok(true);
     };
-    if path.device == host {
-        return change_index(item, chain, position, map);
+    if device == host {
+        return change_index(item, chain_field, position, map);
     }
     if host == INSTRUMENT
-        && let Some(outer) = drum_host_index(path.device)
+        && let Some(outer) = drum_host_index(device)
     {
         let Some(new) = mapped(outer, map)? else {
             return Ok(false);
@@ -940,7 +972,7 @@ fn remap_cv_path(
             .checked_sub(new as i32)
             .ok_or(RackError::Invalid("nested drum rack address"))?;
         if new != outer {
-            item[device] = json!(address);
+            item[host_field] = json!(address);
         }
     }
     Ok(true)

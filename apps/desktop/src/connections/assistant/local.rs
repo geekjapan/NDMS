@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{AssistantError, Cancellation, LocalModel, act_prompt};
-use ndms_session::{Stamp, TrackId};
+use ndms_session::{ProjectSession, Stamp, TrackId};
 
 use super::Mode;
 use crate::theme;
@@ -18,9 +18,7 @@ pub(super) struct Target {
 
 pub(super) struct Context<'a> {
     pub target: Target,
-    pub bpm: f64,
-    pub name: &'a str,
-    pub volume: f64,
+    pub session: &'a ProjectSession,
 }
 
 #[derive(Default)]
@@ -201,23 +199,43 @@ impl LocalPanel {
                 .desired_rows(2)
                 .char_limit(1_024),
         );
-        let target_ready = match mode {
-            Mode::Ask => {
-                ui.label(theme::secondary("Sends your text to the loopback server."));
-                true
+        let request = self.question.trim();
+        let submission = match (mode, context) {
+            (Mode::Ask, _) => Some((None, request.to_owned())),
+            (Mode::Act, Some(context)) if !recording => {
+                act_prompt(request, context.session, context.target.track)
+                    .map(|prompt| (Some(context.target), prompt))
             }
-            Mode::Act => {
-                if let Some(context) = &context {
-                    ui.label(theme::secondary(format!(
-                        "Sends your request, the current tempo ({} BPM), and selected track name ({:?}) and volume ({}).",
-                        context.bpm, context.name, context.volume,
-                    )));
-                } else {
-                    ui.label(theme::secondary("Select the target track below."));
-                }
-                context.is_some() && !recording
-            }
+            (Mode::Act, _) => None,
         };
+        let ready = match &submission {
+            Some((_, prompt)) if !request.is_empty() => {
+                ui.label(theme::secondary(
+                    "Message that Send will share with the loopback server",
+                ));
+                egui::ScrollArea::vertical()
+                    .id_salt("local-send-preview")
+                    .max_height(125.0)
+                    .show(ui, |ui| {
+                        ui.monospace(prompt);
+                    });
+                if LocalModel::validate_prompt(prompt).is_err() {
+                    ui.label(theme::secondary(
+                        "Shorten your request to send this message.",
+                    ));
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        };
+        if submission.is_none() && mode == Mode::Act && !recording {
+            ui.label(theme::secondary(
+                "Choose a target track or finish reviewing the current preview.",
+            ));
+        }
+
         let busy = self.model.as_ref().is_some_and(LocalModel::is_busy);
         if busy {
             ui.label(theme::secondary(
@@ -225,33 +243,18 @@ impl LocalPanel {
             ));
         }
         if ui
-            .add_enabled(
-                !busy && target_ready && !self.question.trim().is_empty(),
-                theme::primary_button("Send to local model"),
-            )
+            .add_enabled(!busy && ready, theme::primary_button("Send to local model"))
             .clicked()
+            && let Some((target, prompt)) = submission
         {
-            self.send(context);
+            self.send(target, prompt);
             ui.ctx().request_repaint();
         }
     }
 
-    fn send(&mut self, context: Option<Context<'_>>) {
+    fn send(&mut self, target: Option<Target>, prompt: String) {
         let Some(model) = self.model.clone() else {
             return;
-        };
-        let (target, prompt) = if let Some(context) = context {
-            (
-                Some(context.target),
-                act_prompt(
-                    self.question.trim(),
-                    context.bpm,
-                    context.name,
-                    context.volume,
-                ),
-            )
-        } else {
-            (None, self.question.trim().to_owned())
         };
         let (send, response) = mpsc::channel();
         let cancellation = Cancellation::default();
@@ -294,7 +297,8 @@ impl LocalPanel {
             },
             Err(AssistantError::Cancelled) => None,
             Err(_) => {
-                self.status = Some("The local model could not answer. Retry or use the manual.");
+                self.status =
+                    Some("The local model could not answer. Retry or search the manual in Ask.");
                 None
             }
         }

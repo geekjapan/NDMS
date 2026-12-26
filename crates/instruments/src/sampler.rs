@@ -5,6 +5,7 @@ use std::f64::consts::{FRAC_PI_4, TAU};
 use std::ops::Range;
 use std::sync::Arc;
 
+use ndms_clip::{SamplerStretch, SamplerStretchInput};
 use ndms_media::Audio;
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -14,8 +15,8 @@ use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, VOICES, exp_map,
     expression_coeff, pitch_ratio, rate, steps, velocity, voice_slot, wheel,
 };
-use crate::sampler_program::{LoopMode, Policy, Program};
-use crate::{InstrumentError, Parameter, Registration, normalized, optional};
+use crate::sampler_program::{LoopMode, Playback, Policy, Program};
+use crate::{InstrumentError, Parameter, Registration, normalized, optional, scope::SynthScope};
 
 macro_rules! parameters {
     ($($field:ident: $default:expr, $units:literal;)*) => {
@@ -177,6 +178,57 @@ pub(super) fn read_parameter_values(
     read_program(sampler, state, has_sample).map(|(_, values)| values.to_vec())
 }
 
+pub(super) fn parameter_state(
+    sampler: &Value,
+    state: Option<&[u8]>,
+    incoming: Option<&[u8]>,
+    edit: Option<(usize, f32)>,
+) -> Result<Vec<u8>, InstrumentError> {
+    let has_sample =
+        optional(sampler, "sample", Value::as_str)?.is_some_and(|path| !path.is_empty());
+    let (_, mut params) = read_program(sampler, state, has_sample)?;
+    let header = if let Some(bytes) = incoming.or(state).filter(|bytes| !bytes.is_empty()) {
+        let mut decoded = PARAMETERS.map(|parameter| parameter.default);
+        let (_, count) = Program::decode(bytes, &mut decoded)?;
+        if count > 0 {
+            copy_legacy_filter_envelope(&mut decoded, count);
+            params = decoded;
+        }
+        &bytes[..bytes.len() - count * 4]
+    } else {
+        &[]
+    };
+    let mut result = Vec::with_capacity(header.len().max(48) + size_of_val(&params));
+    // Editing an existing file preserves its header. Native getState always emits SLC2.
+    if header.is_empty() || (edit.is_none() && header.starts_with(b"SLC1")) {
+        result.resize(48, 0);
+        result[..4].copy_from_slice(b"SLC2");
+        result[8] = 36;
+        result[24] = VOICES as u8;
+        result[32..36].copy_from_slice(&0.001_f32.to_le_bytes());
+        result[36..40].copy_from_slice(&0.001_f32.to_le_bytes());
+        if !header.is_empty() {
+            // SLC2 adds a second policy bit before the playback field.
+            result[4] = (header[4] & 3) | ((header[4] >> 2) << 3);
+            result[8..24].copy_from_slice(&header[8..24]);
+            result.extend_from_slice(&header[24..]);
+        }
+    } else {
+        result.extend_from_slice(header);
+        if edit.is_none() && result[24] == 0 {
+            result[24] = VOICES as u8;
+        }
+    }
+    if let Some((index, value)) = edit {
+        *params
+            .get_mut(index)
+            .ok_or(InstrumentError::Invalid("sampler parameter index"))? = value;
+    }
+    result.extend(params.into_iter().flat_map(f32::to_le_bytes));
+    Ok(result)
+}
+
+const STRETCH_VOICES: usize = 4;
 const CONTROL_RATE: usize = 16;
 const RANDOM_SEED: u32 = 0x1357_9bdf;
 
@@ -188,12 +240,20 @@ struct Voice {
     start: f64,
     end: f64,
     cursor: f64,
+    stretch_prime: bool,
     note: f64,
     velocity: f32,
     envelope: Envelope,
     filter_env: Envelope,
     expression: Expression,
     filters: [[FilterState; 2]; 2],
+    filter: FilterCoefficients,
+    cutoff: f64,
+    control_frame: usize,
+    pitch_step: f64,
+    gains: [f32; 2],
+    lfo_amp: f32,
+    press_amp: f32,
     sustained: bool,
     trigger: bool,
     audition: bool,
@@ -217,6 +277,7 @@ pub struct Sampler {
     sample_rate: f64,
     samples_per_beat: f64,
     program: Program,
+    stretch: Option<Box<[SamplerStretch; STRETCH_VOICES]>>,
     params: Params,
     region: Range<f64>,
     loop_region: Range<f64>,
@@ -246,7 +307,7 @@ pub struct Sampler {
     lfo_phase: f64,
     global: [f32; 3],
     mod_wheel: f32,
-    pedal: u16,
+    pedal: bool,
 }
 
 impl Sampler {
@@ -347,8 +408,28 @@ impl Sampler {
         } else {
             1.0
         };
+        let stretch = if program.playback == Playback::Repitch {
+            None
+        } else {
+            // Window geometry matches SamplerStretch.cpp at Nota ea4778c2.
+            let (window, hop) = [
+                (2048.0 / 48000.0, 512.0 / 48000.0),
+                (3072.0 / 48000.0, 768.0 / 48000.0),
+                (0.060, 0.012),
+                (0.100, 0.025),
+                (0.220, 0.055),
+            ][program.warp_mode];
+            let window = ((sample_rate * window) as i32).clamp(512, 16384);
+            let hop = ((sample_rate * hop) as i32).clamp(128, window / 2);
+            let create = || {
+                SamplerStretch::new(window, hop)
+                    .map_err(|_| InstrumentError::Invalid("sampler stretch configuration"))
+            };
+            Some(Box::new([create()?, create()?, create()?, create()?]))
+        };
         Ok(Self {
             sample,
+            stretch,
             root,
             sample_rate,
             program,
@@ -392,17 +473,51 @@ impl Sampler {
             random: RANDOM_SEED,
             lfo_phase: 0.0,
             global: [0.0; 3],
-            pedal: 0,
+            pedal: false,
         })
     }
 }
 
 impl Sampler {
+    pub(super) fn can_continue_from(&self, previous: &Self) -> bool {
+        self.sample_rate == previous.sample_rate
+            && self.root == previous.root
+            && self.program.sliced == previous.program.sliced
+            && self.program.playback == previous.program.playback
+    }
+
+    pub(super) fn continue_from(&mut self, previous: &mut Self) {
+        self.voices = previous.voices;
+        for voice in &mut self.voices {
+            voice.control_frame = 0;
+        }
+        std::mem::swap(&mut self.held, &mut previous.held);
+        self.pending_audition = previous.pending_audition.take();
+        self.last_note = previous.last_note;
+        self.random = previous.random;
+        self.lfo_phase = previous.lfo_phase;
+        self.global = previous.global;
+        self.pedal = previous.pedal;
+        if self.params.pedal < 0.5 {
+            self.release_sustained();
+        }
+        if self.params.modwheel == previous.params.modwheel {
+            self.mod_wheel = previous.mod_wheel;
+        }
+        if self.program.warp_mode == previous.program.warp_mode {
+            std::mem::swap(&mut self.stretch, &mut previous.stretch);
+        } else {
+            for voice in &mut self.voices {
+                voice.stretch_prime = self.stretch.is_some();
+            }
+        }
+    }
+
     fn all_notes_off(&mut self) {
         self.voices.fill(Voice::default());
         self.held = Held::default();
         self.global = [0.0; 3];
-        self.pedal = 0;
+        self.pedal = false;
     }
 
     fn note_on(&mut self, key: Key, vel: u8, audition: bool) {
@@ -448,7 +563,7 @@ impl Sampler {
             }
         }
 
-        let glide = !self.program.sliced && self.params.glide > 0.001;
+        let glide = !self.program.sliced && self.stretch.is_none() && self.params.glide > 0.001;
         let from = self.last_note.unwrap_or(key.pitch);
         self.last_note = Some(key.pitch);
         if self.voice_mode == 1 {
@@ -477,9 +592,12 @@ impl Sampler {
                 *voice = Voice::default();
             }
         }
-        let index = voice_slot(&self.voices[..self.program.voice_limit], |voice| {
-            voice.envelope
-        });
+        let limit = if self.stretch.is_some() {
+            self.program.voice_limit.min(STRETCH_VOICES)
+        } else {
+            self.program.voice_limit
+        };
+        let index = voice_slot(&self.voices[..limit], |voice| voice.envelope);
         let voice = &mut self.voices[index];
         *voice = Voice {
             key,
@@ -490,6 +608,7 @@ impl Sampler {
             },
             direction: if self.reverse { -1.0 } else { 1.0 },
             start: region.start,
+            stretch_prime: self.stretch.is_some(),
             end: region.end,
             note: f64::from(if glide { from } else { key.pitch }),
             velocity,
@@ -508,6 +627,13 @@ impl Sampler {
         voice.envelope.start();
         voice.filter_env.start();
         voice.pitch_env.start();
+    }
+
+    fn release_sustained(&mut self) {
+        for voice in self.voices.iter_mut().filter(|voice| voice.sustained) {
+            voice.sustained = false;
+            voice.release();
+        }
     }
 
     fn note_off(&mut self, key: Key) {
@@ -529,7 +655,7 @@ impl Sampler {
         }
         for voice in &mut self.voices {
             if voice.envelope.playing() && voice.key == key && !voice.trigger && !voice.sustained {
-                if self.pedal == 0 {
+                if !self.pedal || self.params.pedal < 0.5 {
                     voice.release();
                 } else {
                     voice.sustained = true;
@@ -540,6 +666,10 @@ impl Sampler {
 }
 
 impl crate::VoiceEngine for Sampler {
+    fn sampler_mut(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+
     fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
         self.sample
             .as_ref()
@@ -582,6 +712,29 @@ impl crate::VoiceEngine for Sampler {
                 .filter(|voice| voice.envelope.stage != Stage::Off)
                 .count(),
         )
+    }
+
+    fn synth_scope(&self) -> Option<SynthScope> {
+        let voice = self.loudest_voice();
+        let envelope = voice.map(|voice| voice.envelope).unwrap_or_default();
+        let stage = envelope.stage as u32 as f32;
+        let position = self
+            .sample_playheads()
+            .map_or(-1.0, |positions| positions[0]);
+        Some(SynthScope::Sampler([
+            self.active_voices().unwrap_or(0) as f32,
+            position,
+            envelope.level,
+            voice.map_or(-1.0, |_| stage),
+            voice.map_or(-1.0, |voice| voice.key.pitch as f32),
+            voice
+                .filter(|_| self.filter_mode > 0)
+                .map_or(-1.0, |voice| voice.cutoff as f32),
+            0.0,
+            self.held.keys().len() as f32,
+            stage,
+            envelope.stage_progress(self.envelope.sustain),
+        ]))
     }
 
     fn sample_playheads(&self) -> Option<[f32; crate::SAMPLE_PLAYHEADS]> {
@@ -664,20 +817,11 @@ impl crate::VoiceEngine for Sampler {
             MidiEventKind::ControlChange {
                 controller: 64,
                 value,
-            } if self.params.pedal >= 0.5 => {
-                let channel = 1_u16 << channel;
-                if value >= 64 {
-                    self.pedal |= channel;
-                } else {
-                    self.pedal &= !channel;
-                    if self.pedal == 0 {
-                        for voice in &mut self.voices {
-                            if voice.sustained {
-                                voice.sustained = false;
-                                voice.release();
-                            }
-                        }
-                    }
+            } => {
+                // Instrument's pedal router already merges channels and addressed sources.
+                self.pedal = value >= 64;
+                if !self.pedal {
+                    self.release_sustained();
                 }
             }
             MidiEventKind::ControlChange {
@@ -761,14 +905,17 @@ impl crate::VoiceEngine for Sampler {
                 continue;
             }
             let slice_length = (voice.end - voice.start).max(1.0);
-            let mut advance = 0.0;
-            let mut filter = FilterCoefficients::default();
-            let mut gains = [0.0; 2];
-            let mut lfo_amp = 1.0;
-            let mut press_amp = 1.0;
+            let stretch = self.stretch.as_mut().and_then(|bank| bank.get_mut(index));
+            let bounded = stretch.is_some() || self.program.sliced;
+            let mut stretch = stretch;
+            let mut wet_samples = [[0.0; 2]; CONTROL_RATE];
+            let mut wet_start = 0;
+            let mut wet_end = 0;
+            let mut wet_advance = source_ratio;
+            let frame_count = output.len();
             for (frame_index, frame) in output.iter_mut().enumerate() {
                 voice.expression.tick(self.global, self.expression_coeff);
-                if frame_index % CONTROL_RATE == 0 {
+                if voice.control_frame == 0 {
                     voice.lfo_phase += lfo_inc;
                     if voice.lfo_phase >= 1.0 {
                         voice.lfo_phase -= voice.lfo_phase.floor();
@@ -794,7 +941,7 @@ impl crate::VoiceEngine for Sampler {
                     let pitch = (played_note - self.root) * f64::from(self.params.pitchtrack)
                         + self.pitch_offset
                         + modulation;
-                    advance = pitch_ratio(pitch) * source_ratio;
+                    voice.pitch_step = pitch_ratio(pitch);
 
                     if self.filter_mode > 0 {
                         let mut cutoff = self.filter_cutoff;
@@ -817,16 +964,16 @@ impl crate::VoiceEngine for Sampler {
                                 cutoff *= 2.0_f64.powf(depth * f64::from(input));
                             }
                         }
-                        filter = FilterCoefficients::new(
-                            cutoff.max(20.0),
-                            self.sample_rate,
-                            self.filter_k,
-                        );
+                        voice.cutoff = cutoff.clamp(20.0, (self.sample_rate * 0.49).max(20.0));
+                        voice.filter =
+                            FilterCoefficients::new(voice.cutoff, self.sample_rate, self.filter_k);
                     }
-                    if lfo_volume > 0.001 {
-                        lfo_amp = (1.0 + lfo * lfo_volume * 0.5 - lfo_volume * 0.5).max(0.0);
-                    }
-                    press_amp =
+                    voice.lfo_amp = if lfo_volume > 0.001 {
+                        (1.0 + lfo * lfo_volume * 0.5 - lfo_volume * 0.5).max(0.0)
+                    } else {
+                        1.0
+                    };
+                    voice.press_amp =
                         1.0 + voice.expression.pressure() * (self.params.pressurelevel * 2.0);
                     let spread_bias = if self.params.spread > 0.001 {
                         let side = if index & 1 == 0 { -0.35 } else { 0.35 };
@@ -840,9 +987,52 @@ impl crate::VoiceEngine for Sampler {
                         + spread_bias)
                         .clamp(-1.0, 1.0);
                     let angle = (pan + 1.0) * FRAC_PI_4;
-                    gains = [angle.cos() as f32, angle.sin() as f32];
+                    voice.gains = [angle.cos() as f32, angle.sin() as f32];
                 }
 
+                if let Some(stretch) = &mut stretch
+                    && (frame_index == wet_end || voice.stretch_prime)
+                {
+                    let chunk = (CONTROL_RATE - voice.control_frame).min(frame_count - frame_index);
+                    let ratio = self.program.stretch_ratio(
+                        (f64::from(audio.sample_rate), self.sample_rate),
+                        self.samples_per_beat,
+                        if voice.direction > 0.0 {
+                            voice.start + voice.cursor
+                        } else {
+                            voice.end - voice.cursor
+                        },
+                        voice.direction,
+                        chunk,
+                    );
+                    wet_advance = source_ratio * ratio;
+                    stretch.render(
+                        SamplerStretchInput {
+                            frames: &audio.frames,
+                            region: voice.start..voice.end,
+                            source_step: source_ratio,
+                            reverse: voice.direction < 0.0,
+                            ratio: ratio as f32,
+                            pitch: voice.pitch_step.clamp(0.0625, 16.0) as f32,
+                            formant: if self.program.warp_mode == 1 {
+                                (self.program.formant / 12.0).exp2()
+                            } else {
+                                0.0
+                            },
+                        },
+                        voice.stretch_prime.then_some(voice.cursor),
+                        &mut wet_samples[..chunk],
+                    );
+                    voice.stretch_prime = false;
+                    wet_start = frame_index;
+                    wet_end = frame_index + chunk;
+                }
+                voice.control_frame = (voice.control_frame + 1) % CONTROL_RATE;
+                let advance = if stretch.is_some() {
+                    wet_advance
+                } else {
+                    voice.pitch_step * source_ratio
+                };
                 voice.envelope.tick(&self.envelope);
                 if voice.envelope.stage == Stage::Off {
                     break;
@@ -850,7 +1040,9 @@ impl crate::VoiceEngine for Sampler {
                 if self.filter_mode > 0 && env_active {
                     voice.filter_env.tick(&self.filter_env);
                 }
-                let mut samples = if self.program.sliced {
+                let mut samples = if stretch.is_some() {
+                    wet_samples[frame_index - wet_start]
+                } else if self.program.sliced {
                     read_slice(&audio.frames, voice.position, voice.end)
                 } else {
                     interpolate(&audio.frames, voice.position)
@@ -860,7 +1052,7 @@ impl crate::VoiceEngine for Sampler {
                     let side = 0.5 * (samples[0] - samples[1]) * (1.0 + self.params.spread * 0.75);
                     samples = [mid + side, mid - side];
                 }
-                if !self.program.sliced
+                if !bounded
                     && self.loop_mode == LoopMode::Forward
                     && self.crossfade > 1.0
                     && voice.direction > 0.0
@@ -881,18 +1073,23 @@ impl crate::VoiceEngine for Sampler {
                             *sample = (*sample * self.drive).tanh();
                         }
                         let states = &mut voice.filters[channel];
-                        *sample = filter.tick(&mut states[0], f64::from(*sample), self.filter_mode)
-                            as f32;
+                        *sample =
+                            voice
+                                .filter
+                                .tick(&mut states[0], f64::from(*sample), self.filter_mode)
+                                as f32;
                         if self.params.filterslope >= 0.5 {
-                            *sample =
-                                filter.tick(&mut states[1], f64::from(*sample), self.filter_mode)
-                                    as f32;
+                            *sample = voice.filter.tick(
+                                &mut states[1],
+                                f64::from(*sample),
+                                self.filter_mode,
+                            ) as f32;
                         }
                     }
                 }
 
                 let mut edge = 1.0_f32;
-                if self.program.sliced {
+                if bounded {
                     let fades = advance * self.sample_rate;
                     let fade_in = (slice_length * 0.5).min(fades * self.program.fade_in);
                     if fade_in > 0.0 && voice.cursor < fade_in {
@@ -905,17 +1102,23 @@ impl crate::VoiceEngine for Sampler {
                 }
                 let vel_gain =
                     self.params.velamount * voice.velocity + (1.0 - self.params.velamount);
-                let amp = voice.envelope.level * vel_gain * self.gain * edge * lfo_amp * press_amp;
+                let amp = voice.envelope.level
+                    * vel_gain
+                    * self.gain
+                    * edge
+                    * voice.lfo_amp
+                    * voice.press_amp;
                 for channel in 0..2 {
-                    frame[channel] += samples[channel] * amp * gains[channel];
+                    frame[channel] += samples[channel] * amp * voice.gains[channel];
                 }
 
-                if self.program.sliced {
+                if bounded {
                     voice.cursor += advance;
                     if voice.cursor >= slice_length {
                         if looping_slice {
                             let wraps = (voice.cursor / slice_length).floor();
                             voice.cursor -= wraps * slice_length;
+                            voice.stretch_prime = stretch.is_some();
                             if self.program.loop_mode == LoopMode::PingPong && wraps % 2.0 != 0.0 {
                                 voice.direction = -voice.direction;
                             }

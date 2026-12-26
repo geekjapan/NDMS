@@ -943,7 +943,7 @@ pub(crate) fn set_effect_param(
     while child.params.len() <= param {
         child.params.push(params[child.params.len()].default);
     }
-    child.params[param] = value;
+    child.params[param] = crate::devices::audio_control_value(child.kind as u32, param, value);
     Ok(())
 }
 

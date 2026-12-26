@@ -22,14 +22,17 @@ var tests = Assembly.GetExecutingAssembly();
 // RhythmBankTests is declared in the global namespace of the pinned assembly.
 string name = method[0] == "RhythmBankTests" ? method[0] : $"Nota.SmokeTest.{method[0]}";
 Type type = tests.GetType(name, throwOnError: true)!;
-var entry = type.GetMethod(method[1], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, Type.EmptyTypes)
+// Use the non-benchmark overload for the synthetic sampler fixture.
+bool slices = args[0] == "SamplerSliceTests.Run";
+var entry = type.GetMethod(method[1], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+    slices ? [typeof(bool)] : Type.EmptyTypes)
     ?? throw new MissingMethodException(type.Name, method[1]);
 
 int count = 0;
 int failures = 0;
 try
 {
-    var results = (IEnumerable<(bool Ok, string Label)>)entry.Invoke(null, null)!;
+    var results = (IEnumerable<(bool Ok, string Label)>)entry.Invoke(null, slices ? [false] : null)!;
     foreach (var (ok, label) in results)
     {
         var data = JsonSerializer.Serialize(new { index = ++count, ok, label });

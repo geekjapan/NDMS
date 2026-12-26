@@ -362,3 +362,62 @@ fn cross_chain_transfer_keeps_audio_and_midi_routes_attached() {
     );
     assert_eq!(manifest, before);
 }
+
+#[test]
+fn duplicating_or_removing_outer_chains_updates_nested_drum_addresses() {
+    let owner = LinkOwner::Track(0);
+    let mut manifest = json!({
+        "tracks":[
+            {"nestedSidechains":[
+                {"host":-100000,"chain":3,"slot":0,"source":1},
+                {"host":-100001,"chain":2,"slot":1,"source":1}
+             ],
+             "nestedCcRoutes":[
+                {"host":-1,"chain":0,"index":0,"destDevice":-100000,"destChain":3,"destSlot":0,"param":0},
+                {"host":-1,"chain":1,"index":0,"destDevice":-100001,"destChain":2,"destSlot":1,"param":0}
+             ],
+             "midiEffects":[{"kind":0,"ccDestDevice":-100001,"ccDestChain":2,"ccDestSlot":1,"ccDestParam":0}]},
+            {}
+        ]
+    });
+    duplicate_chain(&mut manifest, owner, -1, 0, 2).unwrap();
+    let bus = &manifest["tracks"][0];
+    let sidechains = nested_sidechains(bus).unwrap();
+    assert_eq!(
+        sidechains
+            .iter()
+            .map(|route| (route.host, route.chain))
+            .collect::<Vec<_>>(),
+        [(-100000, 3), (-100002, 2), (-100001, 3)]
+    );
+    let cc = nested_cc_routes(bus).unwrap();
+    assert_eq!(
+        cc.iter()
+            .map(|route| (route.chain, route.dest_device, route.dest_chain))
+            .collect::<Vec<_>>(),
+        [
+            (0, -100000, Some(3)),
+            (2, -100002, Some(2)),
+            (1, -100001, Some(3))
+        ]
+    );
+    assert_eq!(bus["midiEffects"][0]["ccDestDevice"], -100002);
+
+    remap_chains(&mut manifest, owner, -1, &[Some(0), Some(1), None]).unwrap();
+    let bus = &manifest["tracks"][0];
+    let sidechains = nested_sidechains(bus).unwrap();
+    assert_eq!(
+        sidechains
+            .iter()
+            .map(|route| route.host)
+            .collect::<Vec<_>>(),
+        [-100000, -100001]
+    );
+    let cc = nested_cc_routes(bus).unwrap();
+    assert_eq!(
+        cc.iter().map(|route| route.dest_device).collect::<Vec<_>>(),
+        [-100000, -100001]
+    );
+    assert!(bus["midiEffects"][0]["ccDestChain"].is_null());
+    assert_eq!(bus["midiEffects"][0]["ccDestParam"], -1);
+}

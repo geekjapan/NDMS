@@ -563,15 +563,23 @@ int main(int argc, char **argv) {
         'S','L','C','1', 1,0,0,0, 36,0,0,0, 1,0,0,0, 0,0,0,0,0,0,0,0,
         1,0,0,0,0,0,0,0, 0,0,0,63
     };
-    unsigned char restored[sizeof sliced] = {0};
+    /* The pinned engine exports SLC2 and all 62 controls even for this short SLC1 input. */
+    enum { header = 48, controls = 62 * 4, cut = 8 };
+    unsigned char before[header + cut + controls] = {0}, restored[sizeof before] = {0};
     assert(nota_track_instrument_set_state_undoable(engine, sampler, sliced, sizeof sliced) == 1);
+    assert(nota_plugin_get_state(engine, sampler, -1, before, sizeof before) == (int32_t)sizeof before);
+    assert(memcmp(before, "SLC2", 4) == 0 && before[4] == 1 && before[8] == 36);
+    assert(before[12] == 1 && before[24] == 16 && memcmp(before + header, sliced + 24, cut + 4) == 0);
     assert(nota_track_set_sampler_sample(engine, sampler, named, 57) == 1);
-    assert(nota_track_sampler_info(engine, sampler, &info) == 1 && info.loop == 1 && info.root_note == 57);
-    assert(nota_plugin_get_state(engine, sampler, -1, restored, sizeof restored) == 28);
-    assert(memcmp(restored, "SLC1", 4) == 0 && restored[12] == 0 && restored[27] == 63);
+    assert(nota_track_sampler_info(engine, sampler, &info) == 1 && info.loop == 0 && info.root_note == 57);
+    assert(nota_plugin_get_state(engine, sampler, -1, restored, sizeof restored) == header + controls);
+    assert(memcmp(restored, before, 12) == 0 && restored[12] == 0);
+    assert(memcmp(restored + 13, before + 13, header - 13) == 0);
+    assert(memcmp(restored + header, before + header + cut, controls) == 0);
     assert(nota_engine_undo(engine) == NOTA_OK);
-    assert(nota_plugin_get_state(engine, sampler, -1, restored, sizeof restored) == (int32_t)sizeof sliced);
-    assert(memcmp(restored, sliced, sizeof sliced) == 0);
+    assert(nota_plugin_get_state(engine, sampler, -1, restored, sizeof restored) == (int32_t)sizeof before);
+    assert(memcmp(restored, before, sizeof before) == 0);
+    assert(nota_track_sampler_info(engine, sampler, &info) == 1 && info.loop == 0 && info.root_note == 72);
 
     CALL(nota_track_instrument_set_state_undoable);
     CALL(nota_track_set_sampler_sample);

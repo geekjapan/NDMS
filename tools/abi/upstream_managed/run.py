@@ -216,6 +216,13 @@ PROJECT_SUITES = {
         "SnapGridTests.Run",
         "VelocityResetTests.Run",
     ),
+    "project_device_state": (
+        "ArticulationManagerTests.Run",
+        "ClipSourceTests.Run",
+        "DisplayTests.Run",
+        "ColorTests.Run",
+        "SamplerSliceTests.Run",
+    ),
     "project_audio_io": (
         "DiskStreamingAndHybridBufferTests.Run",
         "PreviewMasterTests.Run",

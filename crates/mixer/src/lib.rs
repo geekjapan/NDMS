@@ -668,6 +668,11 @@ impl Mixer {
         self.graph.set_capture_active(false);
     }
 
+    /// Transfer buffered audio only between layouts that differ in their mute or solo gates.
+    pub fn continue_delays(&mut self, previous: &mut Self) {
+        self.graph.continue_delays(&mut previous.graph);
+    }
+
     /// Clear routing delay history after a discontinuity. Reset the external
     /// effect processors separately.
     pub fn reset(&mut self) {
@@ -721,6 +726,19 @@ impl Mixer {
 
     pub fn resume_automation(&mut self, target: MixTarget) -> Result<(), AutomationError> {
         self.control(target)?.manual = None;
+        Ok(())
+    }
+
+    /// A transient touch takes precedence over both a manual override and the saved lane.
+    pub fn preview_mix(
+        &mut self,
+        target: MixTarget,
+        value: Option<f32>,
+    ) -> Result<(), AutomationError> {
+        if value.is_some_and(|v| !v.is_finite()) {
+            return Err(AutomationError::NonFinite);
+        }
+        self.control(target)?.preview = value;
         Ok(())
     }
 

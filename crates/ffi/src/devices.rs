@@ -16,6 +16,7 @@ use std::ffi::{CString, c_char};
 use serde_json::{Value, json};
 
 use crate::state::{Engine, MASTER_TRACK_ID};
+use crate::track_instrument::external_midi::{EXTERNAL_KIND, unrouted_instrument};
 use crate::tracks::identity::{Edit, List, structural_manifest, with_edit};
 use crate::{NotaEngine, NotaResult, access, change};
 
@@ -262,11 +263,23 @@ pub(crate) fn audio_parameter(
     )
 }
 
+pub(crate) fn audio_control_value(kind: u32, param: usize, value: f32) -> f32 {
+    match (ndms_effects::builtin_id(kind), param) {
+        (Some("color"), 24) => 0.0,
+        (Some("color"), 28) => (value * 2.0).round() * 0.5,
+        _ => value,
+    }
+}
+
 pub(crate) fn audio_parameter_from(node: &Value, index: i32, parameter: i32) -> Option<f32> {
     let row = device(node, index)?;
     let info = metadata(row, parameter)?;
     let raw = row["params"][parameter as usize].as_f64();
-    Some(raw.map_or(info.default, |value| value as f32))
+    Some(audio_control_value(
+        audio_code(row)?,
+        parameter as usize,
+        raw.map_or(info.default, |value| value as f32),
+    ))
 }
 
 pub(crate) fn put_audio_parameter(
@@ -281,12 +294,19 @@ pub(crate) fn put_audio_parameter(
     let Some(info) = metadata(row, parameter) else {
         return Ok(());
     };
-    let Some(defaults) = audio_code(row).and_then(ndms_effects::builtin_parameters) else {
+    let Some(kind) = audio_code(row) else {
+        return Ok(());
+    };
+    let Some(defaults) = ndms_effects::builtin_parameters(kind) else {
         return Ok(());
     };
     let params = row_list(row, "params")?;
     params.extend(defaults.iter().skip(params.len()).map(|p| json!(p.default)));
-    params[parameter as usize] = json!(value.clamp(info.minimum, info.maximum));
+    params[parameter as usize] = json!(audio_control_value(
+        kind,
+        parameter as usize,
+        value.clamp(info.minimum, info.maximum)
+    ));
     Ok(())
 }
 
@@ -448,7 +468,9 @@ pub extern "C" fn nota_device_get_param(
 ) -> f32 {
     access(handle, 0.0, 0.0, |engine| {
         let automated = || {
-            let node = match node_index(engine, track)? {
+            let node = node_index(engine, track)?;
+            let kind = audio_code(device(node.read(engine.document().manifest()), index)?)?;
+            let node = match node {
                 Node::Track(index) => ndms_engine::NodeId::Track(index),
                 Node::Master => ndms_engine::NodeId::Master,
             };
@@ -462,6 +484,7 @@ pub extern "C" fn nota_device_get_param(
                 .applied_midi_cc_parameter(id, None, parameter)
                 .or_else(|| renderer.cv_audio_parameter(id, None, parameter))
                 .or_else(|| renderer.automated_effect_parameter(id, parameter as usize))
+                .map(|value| audio_control_value(kind, parameter as usize, value))
         };
         automated()
             .or_else(|| audio_parameter(engine, track, index, parameter))
@@ -696,7 +719,7 @@ fn set_instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), Nota
             ))
         });
     }
-    if !matches!(kind, -2 | 20)
+    if !matches!(kind, -2 | EXTERNAL_KIND | 20)
         && !ndms_instruments::REGISTRATIONS
             .iter()
             .any(|registration| registration.kind == kind)
@@ -706,6 +729,7 @@ fn set_instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), Nota
     structural_manifest(engine, |manifest| {
         let instrument = match kind {
             1 => json!({"kind":1,"sampler":{"sample":"","rootNote":60,"loop":false,"params":[]}}),
+            EXTERNAL_KIND => unrouted_instrument(),
             20 => crate::custom::empty_row(ndms_custom::Kind::Instrument),
             _ => json!({"kind":kind}),
         };

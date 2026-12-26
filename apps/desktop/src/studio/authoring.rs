@@ -9,6 +9,7 @@ use ndms_session::{
 };
 use serde_json::Value;
 
+use crate::settings::Language;
 use crate::song::array;
 use crate::theme::{self, WARNING};
 
@@ -96,9 +97,11 @@ impl Editor {
         context: &egui::Context,
         session: &ProjectSession,
         recording: bool,
+        language: Language,
         output: &mut Vec<Command>,
     ) {
         let Some(draft) = &mut self.draft else { return };
+        let tr = |s: &'static str| language.text(s);
         if !egui::Popup::is_any_open(context)
             && context
                 .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -110,7 +113,7 @@ impl Editor {
         let mut open = true;
         let mut cancel = false;
         let mut change = None;
-        egui::Window::new(&draft.title)
+        egui::Window::new(language.text(&draft.title))
             .id(egui::Id::new(("session-edit", draft.stamp.generation)))
             .open(&mut open)
             .default_width(360.)
@@ -118,14 +121,15 @@ impl Editor {
             .show(context, |ui| {
                 if !current {
                     ui.label(
-                        theme::secondary(
+                        theme::secondary(tr(
                             "The project changed. Close this editor and reopen the current item.",
-                        )
+                        ))
                         .color(WARNING),
                     );
                 } else if recording {
                     ui.label(
-                        theme::secondary("Stop Session recording before editing.").color(WARNING),
+                        theme::secondary(tr("Stop Session recording before editing."))
+                            .color(WARNING),
                     );
                 }
                 ui.add_enabled_ui(current && !recording, |ui| {
@@ -138,7 +142,7 @@ impl Editor {
                 if let Some(error) = &draft.error {
                     ui.label(theme::secondary(error).color(WARNING));
                 }
-                cancel = ui.button("Close editor").clicked();
+                cancel = ui.button(tr("Close editor")).clicked();
             });
         if let Some(change) = change.filter(|_| !cancel && open && current && !recording) {
             match change.and_then(|commands| {

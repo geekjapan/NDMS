@@ -35,6 +35,10 @@ impl ActProposal {
         self.preview.stamp()
     }
 
+    pub fn preview_manifest(&self) -> &serde_json::Value {
+        self.preview.document().manifest()
+    }
+
     /// Resolve once. Cancellation drops the candidate without touching the session or history.
     pub fn resolve(
         self,

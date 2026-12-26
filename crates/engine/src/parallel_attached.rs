@@ -392,7 +392,7 @@ impl Renderer {
             self.sample_rate,
             index,
             (frame, self.arrangement_running),
-            (output, keys, None),
+            (output, keys, None, &self.midi_cc[index]),
         );
         assert!(events.is_some(), "prepared instrument worker MIDI capacity");
         midi.finish_block();

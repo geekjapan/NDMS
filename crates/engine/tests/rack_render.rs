@@ -399,6 +399,165 @@ fn cv_controls_instrument_rack_macros_and_nested_drum_children() {
 }
 
 #[test]
+fn arpeggiator_cc_drives_only_the_addressed_instrument_or_drum_rack_insert() {
+    use ndms_midi_effects::MidiEffectKind;
+
+    let folder = tempfile::tempdir().unwrap();
+    let voice = || Child {
+        kind: 0,
+        payload: Payload::Bytes(
+            include_bytes!("../../instruments/tests/reference/synth.bin").to_vec(),
+        ),
+        ..Child::default()
+    };
+    let branch = |pitch| Chain {
+        trigger: pitch,
+        key: [pitch, pitch],
+        instrument: voice(),
+        effects: vec![Child {
+            kind: 4,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    };
+    let arp = MidiEffectKind::Arpeggiator;
+    let mut params: Vec<_> = (0..arp.param_count())
+        .map(|index| arp.param(index).unwrap().default)
+        .collect();
+    params[109] = 127.0;
+
+    for (nested_source, drum) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut state = RackState::empty(RackKind::Instrument);
+        state.chains.push(Chain {
+            gain: 0.0,
+            instrument: voice(),
+            midi: if nested_source {
+                vec![Child {
+                    kind: 0,
+                    params: params.clone(),
+                    ..Child::default()
+                }]
+            } else {
+                Vec::new()
+            },
+            ..Chain::default()
+        });
+        let (host, chain) = if drum {
+            let mut drum = RackState::empty(RackKind::Drum);
+            drum.chains = vec![branch(61), branch(62)];
+            state.chains.push(Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Child::default()
+                },
+                ..Chain::default()
+            });
+            (-100001, 0)
+        } else {
+            state.chains.extend([branch(61), branch(62)]);
+            (-1, 1)
+        };
+        let bytes = state.encode().unwrap();
+        for pitch in [61, 62] {
+            let mut track = instrument(3, "rack.bin", json!([note(pitch, 91, 0, 512)]));
+            if nested_source {
+                track["nestedCcRoutes"] = json!([{
+                    "host":-1, "chain":0, "index":0, "destDevice":host,
+                    "destChain":chain, "destSlot":0, "param":7, "depth":0.75
+                }]);
+            } else {
+                track["midiEffects"] = json!([{
+                    "kind":0,"params":params,"ccDestDevice":host,"ccDestChain":chain,
+                    "ccDestSlot":0,"ccDestParam":7,"ccDepth":0.75
+                }]);
+            }
+            let wet = project(
+                folder.path(),
+                json!([track.clone()]),
+                &[("rack.bin", &bytes)],
+            );
+            let wet = tap(&wet, 0, 512, 128);
+            if nested_source {
+                track["nestedCcRoutes"][0]["depth"] = json!(0.25);
+            } else {
+                track["midiEffects"][0]["ccDepth"] = json!(0.25);
+                track["midiEffects"][0]["ccDestSlot"] = json!(null);
+            }
+            let dry = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+            let dry = tap(&dry, 0, 512, 128);
+            assert!(dry[..128].iter().any(|frame| frame[0].abs() > 1e-4));
+            assert!(dry[128..].iter().any(|frame| frame[0].abs() > 1e-4));
+            for (frame, ([l, r], wet)) in dry.into_iter().zip(wet).enumerate() {
+                let invert = pitch == 61 && (!nested_source || frame >= 128);
+                assert_eq!(
+                    [if invert { -l } else { l }, r],
+                    wet,
+                    "nested source {nested_source}, Drum Rack {drum}, pitch {pitch}, frame {frame}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_instrument_rack_cc_paths_fail_preparation() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 0,
+            ..Child::default()
+        },
+        midi: vec![Child {
+            kind: 0,
+            ..Child::default()
+        }],
+        effects: vec![Child {
+            kind: 4,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let bytes = rack.encode().unwrap();
+    let mut track = instrument(3, "rack.bin", json!([]));
+    track["nestedCcRoutes"] = json!([{
+        "host":-1, "chain":0, "index":0, "destDevice":-1, "destChain":0,
+        "destSlot":0, "param":7, "depth":1
+    }]);
+    let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+    assert!(Renderer::prepare(&doc, RATE).is_ok());
+
+    for (field, value) in [
+        ("destDevice", json!(-100000)),
+        ("destDevice", json!(-1000)),
+        ("destChain", json!(8)),
+        ("destChain", json!(null)),
+        ("destSlot", json!(8)),
+        ("destSlot", json!(-1)),
+        ("index", json!(4)),
+    ] {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["nestedCcRoutes"][0][field] = value;
+        let malformed = doc.with_manifest(manifest).unwrap();
+        assert!(
+            matches!(
+                Renderer::prepare(&malformed, RATE),
+                Err(RenderError::InvalidSetting(_))
+            ),
+            "accepted malformed CC route at {field}",
+        );
+    }
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["nestedCcRoutes"][0]["param"] = json!(999);
+    let unsupported = doc.with_manifest(manifest).unwrap();
+    assert!(matches!(
+        Renderer::prepare(&unsupported, RATE),
+        Err(RenderError::Unsupported { .. })
+    ));
+}
+
+#[test]
 fn cv_reaches_midi_effects_and_midi_rack_macros_before_synthesis() {
     use ndms_racks::MacroMapping;
 

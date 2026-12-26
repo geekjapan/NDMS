@@ -257,3 +257,58 @@ pub extern "C" fn nota_sidechain_route_in_use(
         i32::from(sidechain_routes(engine.document().manifest()).contains(&(index, part)))
     })
 }
+
+#[test]
+fn midi_key_change_chases_held_notes_through_the_arpeggiator() {
+    use crate::{
+        devices::{
+            midi::nota_track_add_midi_effect, nota_track_add_builtin_device,
+            telemetry::nota_device_scope,
+        },
+        live_midi::nota_track_note_on,
+        nota_engine_add_audio_track, nota_engine_create, nota_engine_destroy, nota_track_set_mute,
+        nota_transport_play,
+        track_instrument::nota_engine_add_instrument_track,
+    };
+    let engine = nota_engine_create();
+    let audio = nota_engine_add_audio_track(engine);
+    let source = nota_engine_add_instrument_track(engine);
+    let color = nota_track_add_builtin_device(engine, audio, 27);
+    assert_eq!(color, 0);
+    assert_eq!(nota_track_add_midi_effect(engine, source, 0), 0);
+    assert_eq!(nota_track_set_mute(engine, source, 1), NotaResult::Ok);
+    assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+    for pitch in [60, 64] {
+        assert_eq!(
+            nota_track_note_on(engine, source, pitch, 0.8),
+            NotaResult::Ok
+        );
+    }
+    let render = || {
+        let mut block = [0.0; 512];
+        assert_eq!(
+            unsafe {
+                crate::nota_engine_render_offline_at(engine, block.as_mut_ptr(), 256, 48_000.0)
+            },
+            NotaResult::Ok
+        );
+        let mut scope = [0.0; 1027];
+        assert_eq!(
+            unsafe { nota_device_scope(engine, audio, color, scope.as_mut_ptr(), 1027) },
+            1027
+        );
+        scope[1026] as u32
+    };
+    assert_eq!(render(), 0);
+    assert_eq!(
+        nota_device_set_sidechain_key(engine, audio, color, source, -1),
+        0
+    );
+    assert!((0..20).any(|_| matches!(render(), 1 | 16)));
+    assert_eq!(
+        nota_device_set_sidechain_key(engine, audio, color, -1, -1),
+        0
+    );
+    assert_eq!(render(), 0);
+    nota_engine_destroy(engine);
+}

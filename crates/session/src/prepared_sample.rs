@@ -173,11 +173,7 @@ pub(crate) fn info(
     let actual = if let Some(asset) = document.prepared_audio(std::path::Path::new(reference)) {
         asset.info()
     } else {
-        let digest_name: String = receipt.digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if reference.as_str() != format!("samples/{digest_name}.wav")
+        if reference.as_str() != ndms_project::sample_reference(&receipt.digest)
             || !(1..=2).contains(&receipt.channels)
             || !(1..=MAX_FRAMES).contains(&receipt.frames)
             || receipt.sample_rate == 0

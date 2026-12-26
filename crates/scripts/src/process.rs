@@ -84,6 +84,7 @@ pub(crate) fn probe_sandbox(executable: &Path) -> Result<(), ScriptError> {
         source: "void 0;".into(),
         arguments: serde_json::json!({}),
         tracks: Vec::new(),
+        arrangement: Default::default(),
         transport: Transport::new(&serde_json::Value::Null),
     };
     match evaluate(executable, &request, || Ok(())) {

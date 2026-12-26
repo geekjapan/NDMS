@@ -319,6 +319,7 @@ struct Path {
     bleed_state: [Vec<f32>; 2],
     harmonic_mask: [Vec<f32>; 2],
     synth_phase: [Vec<f32>; 2],
+    clear_reverse: Vec<algorithms::ClearBin>,
     freeze_freq: [Vec<f32>; 2],
     freeze_spec: [Spectrum; 2],
     freeze_hold: [[f32; MAX_ATOMS]; 2],
@@ -379,6 +380,7 @@ impl Path {
             bleed_state: scalar_pair(),
             harmonic_mask: scalar_pair(),
             synth_phase: scalar_pair(),
+            clear_reverse: Vec::new(),
             freeze_freq: scalar_pair(),
             freeze_spec: [spectrum(bins), spectrum(bins)],
             freeze_hold: [[0.0; MAX_ATOMS]; 2],
@@ -613,6 +615,9 @@ impl Stft {
             resonate: (algorithm == Algorithm::Resonate)
                 .then(|| resonate::Resonate::new(rate, size)),
         };
+        if algorithm == Algorithm::Clear {
+            result.path.clear_reverse = vec![algorithms::ClearBin::default(); size / 2];
+        }
         result.reset(0);
         result
     }

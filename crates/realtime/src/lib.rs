@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod live_midi;
+mod mix;
 mod session;
 
 pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
@@ -80,6 +81,7 @@ struct Graph {
     stamp: GraphStamp,
     renderer: Renderer,
     position: GraphPosition,
+    previews: Arc<mix::Previews>,
 }
 
 #[derive(Clone, Copy)]
@@ -392,10 +394,12 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     // One extra slot for a panic payload and one for the active graph at shutdown.
     let (retired_out, retired_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY + 2);
     let (live_control, live_audio) = live_midi::connect(&renderer);
+    let (mix, previews) = mix::connect(&renderer);
     let graph = Graph {
         stamp,
         renderer,
         position: GraphPosition::Sample,
+        previews,
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -421,6 +425,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             session: session_control,
             device_action_request: None,
             live: live_control,
+            mix,
             shared: Arc::clone(&shared),
             intent,
             rejected: 0,
@@ -449,6 +454,7 @@ pub struct Control {
     session: SessionControl,
     device_action_request: Option<SessionRequestId>,
     live: live_midi::LiveControl,
+    mix: mix::Writer,
     shared: Arc<Shared>,
     intent: Intent,
     rejected: u64,
@@ -457,6 +463,22 @@ pub struct Control {
 }
 
 impl Control {
+    /// Replace the active touches for this exact graph. Missing faders return to their
+    /// prepared values at the next block. A stale or invalid update changes nothing.
+    pub fn preview_mix(
+        &mut self,
+        stamp: GraphStamp,
+        values: &[(ndms_engine::MixTarget, f32)],
+    ) -> bool {
+        stamp == self.intent.stamp
+            && self.shared.accepting_graphs.load(Acquire)
+            && self.mix.replace(values)
+    }
+
+    pub fn clear_mix_previews(&mut self) {
+        self.mix.replace(&[]);
+    }
+
     /// Queue a prepared graph. A new generation resets the transport. Rejected graphs are
     /// dropped here, and the caller can retry the same stamp with a newly prepared renderer.
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
@@ -515,11 +537,14 @@ impl Control {
         } else if renderer.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
         } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
+            let (mix, previews) = mix::connect(&renderer);
             slot.fill_from_iter([Box::new(Graph {
                 stamp,
                 renderer,
                 position,
+                previews,
             })]);
+            self.mix = mix;
             Ok(())
         } else {
             Err(PublishError::Full)
@@ -1030,6 +1055,14 @@ impl AudioEndpoint {
             );
             let continued_sound = if same_generation {
                 match graph.position {
+                    GraphPosition::Session => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            if !continued_session {
+                                graph.renderer.seek_for_graph_install(position);
+                            }
+                            graph.renderer.continue_gate_audio(&mut current.renderer);
+                        }),
+                    )),
                     GraphPosition::Sound(instrument) => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);
@@ -1059,14 +1092,13 @@ impl AudioEndpoint {
                     self.renderer_panicked(payload);
                     return;
                 }
-                None if !continued_session
-                    && !self.run_renderer(|renderer, _, _| {
-                        if same_generation {
-                            renderer.seek_for_graph_install(position);
-                        } else {
-                            renderer.seek(position);
-                        }
-                    }) =>
+                None if !self.run_renderer(|renderer, _, _| {
+                    if same_generation {
+                        renderer.seek_for_graph_install(position);
+                    } else {
+                        renderer.seek(position);
+                    }
+                }) =>
                 {
                     return;
                 }
@@ -1074,6 +1106,9 @@ impl AudioEndpoint {
             }
         }
 
+        if let Some(graph) = &mut self.active {
+            graph.previews.apply(&mut graph.renderer);
+        }
         let Some(intent) = self.shared.intent.read().map(Intent::from_words) else {
             return;
         };

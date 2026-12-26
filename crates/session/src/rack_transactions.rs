@@ -5,7 +5,7 @@
 mod chain;
 mod mapping;
 
-use ndms_racks::{RackKind, RackState, links::LinkOwner};
+use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
 
 use crate::{DeviceId, DeviceKind, SessionError, device, edit::Candidate, rack_edit};
@@ -103,6 +103,33 @@ pub enum RackEdit {
         slot: usize,
         bypassed: bool,
     },
+    MoveChain {
+        chain: usize,
+        index: usize,
+    },
+    DuplicateChain {
+        chain: usize,
+        index: usize,
+    },
+    MoveChild {
+        chain: usize,
+        kind: DeviceKind,
+        slot: usize,
+        index: usize,
+    },
+    DuplicateChild {
+        chain: usize,
+        kind: DeviceKind,
+        slot: usize,
+        index: usize,
+    },
+    SetDeviceParameter {
+        chain: usize,
+        kind: DeviceKind,
+        slot: usize,
+        index: usize,
+        value: f64,
+    },
     AddMapping {
         macro_index: usize,
         target: RackMappingTarget,
@@ -123,18 +150,31 @@ pub enum RackEdit {
 pub(crate) fn apply(
     batch: &mut Candidate<'_>,
     id: DeviceId,
+    outer_chain: Option<usize>,
     edit: &RackEdit,
 ) -> Result<(), SessionError> {
     let position = device::position(batch, id)?;
-    let host = rack_edit::host(position)?;
+    let mut root = rack_edit::read_at(&batch.document, device::get(batch, position), position)?;
+    let (rack, host) = if let Some(index) = outer_chain {
+        let nested = (root.kind == RackKind::Instrument)
+            .then(|| root.chains.get_mut(index))
+            .flatten()
+            .filter(|chain| chain.instrument.kind == 4)
+            .map(|chain| &mut chain.instrument.payload);
+        let Some(Payload::Rack(rack)) = nested else {
+            return Err(SessionError::InvalidEdit("unknown nested drum rack"));
+        };
+        (rack.as_mut(), DRUM_BASE - index as i32)
+    } else {
+        (&mut root, rack_edit::host(position)?)
+    };
     let owner = LinkOwner::Track(position.track);
-    let mut rack = rack_edit::read_at(&batch.document, device::get(batch, position), position)?;
     let changed = match edit {
         RackEdit::SetMacro { index, value, name } => {
-            set_macro(&mut rack, *index, *value, name.as_deref())?
+            set_macro(rack, *index, *value, name.as_deref())?
         }
         RackEdit::SetRackGain { volume } => {
-            require_audio_signal(&rack)?;
+            require_audio_signal(rack)?;
             set(
                 &mut rack.volume,
                 bounded(*volume, 0.0, 4.0, "rack gain outside 0..4")?,
@@ -164,7 +204,7 @@ pub(crate) fn apply(
             update(&mut rack.merge, *merge) | update(&mut rack.thru, *thru)
         }
         RackEdit::SetRackPdc { enabled } => {
-            require_audio_signal(&rack)?;
+            require_audio_signal(rack)?;
             set(&mut rack.pdc, *enabled)
         }
         RackEdit::SetSelectorFollow { follow } => {
@@ -201,14 +241,21 @@ pub(crate) fn apply(
         | RackEdit::AddChild { .. }
         | RackEdit::RemoveChild { .. }
         | RackEdit::SetChildBypass { .. } => {
-            chain::apply(&mut rack, &mut batch.manifest, owner, host, edit)?
+            chain::apply(rack, &mut batch.manifest, owner, host, edit)?
+        }
+        RackEdit::MoveChain { .. }
+        | RackEdit::DuplicateChain { .. }
+        | RackEdit::MoveChild { .. }
+        | RackEdit::DuplicateChild { .. }
+        | RackEdit::SetDeviceParameter { .. } => {
+            rack_edit::apply_operation(rack, &mut batch.manifest, owner, host, edit)?
         }
         RackEdit::AddMapping { .. }
         | RackEdit::RemoveMapping { .. }
-        | RackEdit::SetMapping { .. } => mapping::apply(&mut rack, edit)?,
+        | RackEdit::SetMapping { .. } => mapping::apply(rack, edit)?,
     };
     if changed {
-        rack_edit::stage(batch, position, &rack)?;
+        rack_edit::stage(batch, position, &root)?;
     }
     Ok(())
 }

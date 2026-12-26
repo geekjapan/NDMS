@@ -24,13 +24,9 @@ enum Asset {
 
 impl Asset {
     fn content_name(self, digest: &[u8; 32]) -> String {
-        let short: String = digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
         match self {
-            Self::Sample | Self::Wavetable => format!("samples/{short}.wav"),
-            Self::State => format!("plugin-states/{short}.bin"),
+            Self::Sample | Self::Wavetable => ndms_project::sample_reference(digest),
+            Self::State => ndms_project::plugin_state_reference(digest),
         }
     }
 

@@ -93,19 +93,14 @@ impl Fx<'_> {
             .chunks_exact(4)
             .map(|bytes| f32::from_bits(number(bytes, 0)))
             .collect::<Vec<_>>();
-        let effect = Effect::prepare_with_state(
+        Effect::prepare_with_state(
             &json!({"builtinKind":kind,"params":parameters}),
             Some(self.state),
             48_000,
             128,
         )
-        .map_err(|_| SessionError::InvalidEdit("Rhythm insert is unsupported by the renderer"))?;
-        if effect.latency_frames() != 0 {
-            return Err(SessionError::InvalidEdit(
-                "Rhythm voice inserts cannot add latency",
-            ));
-        }
-        Ok(())
+        .map(|_| ())
+        .map_err(|_| SessionError::InvalidEdit("Rhythm insert is unsupported by the renderer"))
     }
 
     fn set(&mut self, values: &[(usize, f32)], bypassed: Option<bool>) -> Result<(), SessionError> {

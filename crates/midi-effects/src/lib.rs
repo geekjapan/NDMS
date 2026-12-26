@@ -846,7 +846,14 @@ impl MidiChain {
         self.order.extend(0..self.a.len());
         self.order.sort_unstable_by_key(|&i| {
             let note = self.a[i];
-            (note.offset, event_priority(note.event(origin).kind), i)
+            // A live press can be replayed and released at frame zero after a graph edit.
+            // Keep both edges in input order, including a release followed by a retrigger.
+            let priority = if note.id & (1 << 63) != 0 {
+                LIVE_NOTE_PRIORITY
+            } else {
+                event_priority(note.event(origin).kind)
+            };
+            (note.offset, priority, i)
         });
         let mut other = input
             .filter(|e| {
@@ -871,6 +878,8 @@ impl MidiChain {
     }
 }
 
+const LIVE_NOTE_PRIORITY: u8 = 5;
+
 fn event_priority(kind: MidiEventKind) -> u8 {
     match kind {
         MidiEventKind::AllNotesOff => 0,
@@ -888,7 +897,7 @@ fn event_priority(kind: MidiEventKind) -> u8 {
         | MidiEventKind::PitchBend { .. }
         | MidiEventKind::ChannelPressure { .. }
         | MidiEventKind::PolyPressure { .. } => 4,
-        MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => 5,
+        MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => LIVE_NOTE_PRIORITY,
         MidiEventKind::NoteOn { .. } => 6,
         MidiEventKind::Expression { .. } => 7,
     }

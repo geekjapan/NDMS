@@ -4,7 +4,7 @@
 
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 
-use crate::RenderError;
+use crate::{LiveMidiEvent, RenderError};
 
 use super::{MAX_MIDI_SOURCES, allocated, push_bounded};
 
@@ -99,7 +99,11 @@ impl MidiRoutes {
         }
     }
 
-    pub(super) fn gather(&mut self, track: usize) -> Option<&mut Vec<MidiEvent>> {
+    pub(super) fn gather(
+        &mut self,
+        track: usize,
+        replayed: &[LiveMidiEvent],
+    ) -> Option<&mut Vec<MidiEvent>> {
         self.merged.clear();
         let inputs = &self.inputs[track];
         if inputs.is_empty() {
@@ -120,7 +124,7 @@ impl MidiRoutes {
                     let event = *self.own[source].as_ref()?.get(cursor)?;
                     Some((wire, event))
                 })
-                .min_by_key(|(_, event)| (event.frame_offset, priority(event.kind)));
+                .min_by_key(|(_, event)| (event.frame_offset, priority(*event, replayed)));
             let Some((wire, event)) = next else {
                 return Some(&mut self.merged);
             };
@@ -132,12 +136,17 @@ impl MidiRoutes {
     }
 }
 
-fn priority(kind: MidiEventKind) -> u8 {
-    match kind {
-        MidiEventKind::NoteOff { .. } | MidiEventKind::AllNotesOff => 0,
-        MidiEventKind::NoteOn { velocity: 0, .. } => 0,
-        MidiEventKind::NoteOn { .. } => 1,
-        _ => 2,
+fn priority(event: MidiEvent, replayed: &[LiveMidiEvent]) -> u8 {
+    match event.kind {
+        // A held pedal chased onto a newly connected wire applies before key-up.
+        MidiEventKind::ControlChange {
+            controller: 64 | 66 | 67,
+            value: 64..,
+        } if replayed.iter().any(|queued| queued.replays(event)) => 0,
+        MidiEventKind::NoteOff { .. } | MidiEventKind::AllNotesOff => 1,
+        MidiEventKind::NoteOn { velocity: 0, .. } => 1,
+        MidiEventKind::NoteOn { .. } => 2,
+        _ => 3,
     }
 }
 

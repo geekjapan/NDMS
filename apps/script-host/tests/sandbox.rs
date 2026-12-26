@@ -88,6 +88,142 @@ fn approved_nota_tool_edits_as_one_undoable_batch() {
 }
 
 #[test]
+fn approved_mixer_tool_discovers_returns_and_stages_send_and_color_together() {
+    let host = host();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::CreateTrack {
+                    kind: TrackKind::Return,
+                    name: "Near".into(),
+                },
+                Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Other".into(),
+                },
+                Command::CreateTrack {
+                    kind: TrackKind::Return,
+                    name: "Far".into(),
+                },
+                Command::SetSend {
+                    track,
+                    bus: 1,
+                    value: 0.25,
+                },
+                Command::SetTrackColor {
+                    track,
+                    color_index: 2,
+                },
+            ],
+        )
+        .unwrap();
+    let before = session.document().manifest().clone();
+    let source = r#"
+        tool({
+            can: 'change',
+            run() {
+                const {id: trackId, colorIndex} = nota.get_overview().tracks[0];
+                const returns = nota.list_returns();
+                const bus = returns.find(bus => bus.name === 'Far').bus;
+                const before = nota.get_send({trackId, bus});
+                nota.set_send({trackId, returnBus: bus, level: 0.5});
+                nota.set_send({trackId, returnBus: bus, level: 0.75});
+                nota.set_track_color({trackId, colorIndex: colorIndex + 1});
+                const after = nota.get_send({trackId, bus});
+                const operations = nota.list();
+                return {returns, before, after,
+                    read: operations.find(op => op.name === 'get_send').safety,
+                    change: operations.find(op => op.name === 'set_send').safety};
+            },
+        });
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let run = host.prepare(&session, source, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "returns": [
+                {"id": session.track_id(1).unwrap(), "name": "Near", "bus": 0},
+                {"id": session.track_id(3).unwrap(), "name": "Far", "bus": 1}
+            ],
+            "before": 0.25, "after": 0.75, "read": "read", "change": "change"
+        })
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["sends"],
+        json!([0, 0.75, 0, 0])
+    );
+    assert_eq!(session.document().manifest()["tracks"][0]["colorIndex"], 3);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn mixer_edits_obey_read_capability_cancellation_and_routing_validation() {
+    let host = host();
+    let mut session = session();
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+    let read_tool = r#"
+        tool({ can: 'read', run() {
+            const {id: trackId} = nota.get_overview().tracks[0];
+            try { nota.set_send({ trackId, returnBus: 0, level: 0.5 }); } catch (_) {}
+        }});
+    "#;
+    host.approve(Fingerprint::of(read_tool).unwrap());
+    let run = host.prepare(&session, read_tool, json!({})).unwrap();
+    assert!(matches!(
+        host.execute(run, &cancel),
+        Err(ScriptError::Rejected(_))
+    ));
+
+    let edit = r#"
+        const {id: trackId} = nota.get_overview().tracks[0];
+        nota.set_track_color({trackId, colorIndex: 6});
+        nota.set_send({trackId, returnBus: 0, level: 0.75});
+    "#;
+    host.approve(Fingerprint::of(edit).unwrap());
+    let run = host.prepare(&session, edit, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Session(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.is_dirty());
+
+    let stamp = session
+        .apply(
+            stamp,
+            &[Command::CreateTrack {
+                kind: TrackKind::Return,
+                name: "Return".into(),
+            }],
+        )
+        .unwrap();
+    let run = host.prepare(&session, edit, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Cancelled)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest()["tracks"][0]["colorIndex"], -1);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["sends"],
+        json!([0, 0, 0, 0])
+    );
+}
+
+#[test]
 fn rejected_runs_and_stale_results_leave_history_intact() {
     let host = host();
     let mut session = session();
@@ -234,5 +370,408 @@ fn worker_exposes_no_io_or_native_module_api() {
     assert!(matches!(
         host.execute(host.prepare(&session, script, json!({})).unwrap(), &cancel),
         Err(ScriptError::Rejected(_))
+    ));
+}
+
+#[test]
+fn midi_script_creates_appends_reads_moves_and_trims_in_one_undo_step() {
+    let host = host();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    let original_note = json!({
+        "pitch":56,"start":0.25,"length":0.5,"velocity":0.75,"articulation":3,
+        "mpe":{"bend":[0,0,0.5,1]},"futureNoteData":{"keep":true}
+    });
+    let mut linked_clip = json!({
+        "startBeat":0,"lengthBeats":4,"clipSourceId":42, "name":"Pattern",
+        "loop":{"start":0,"length":2,"offset":0},"notes":[original_note]
+    });
+    manifest["tracks"] = json!([
+        {"type":1, "articulationMap":{"articulations":[{"id":3}]}, "midiClips":[linked_clip]},
+        {"type":1, "articulationMap":{"articulations":[{"id":3}]}, "midiClips":[linked_clip]}
+    ]);
+    linked_clip["startBeat"] = json!(8);
+    manifest["tracks"][1]["midiClips"][0] = linked_clip;
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let first_clip = session
+        .clip_id(
+            session.track_id(0).unwrap(),
+            ndms_session::ClipKind::Midi,
+            0,
+        )
+        .unwrap();
+    let first_note = session.note_id(first_clip, 0);
+    let source = r#"
+        tool({ run() {
+            const [track, linked] = nota.get_overview().tracks;
+            const trackId = track.id;
+            const original = track.clips[0];
+            const clipIndex = nota.add_midi_clip({trackId, startBeat: 12, lengthBeats: 4});
+            if (nota.get_clip_notes({trackId, clipIndex}).length !== 0) throw Error('new clip has notes');
+            const note = {pitch: 71, start: 0.75, length: 0.25, velocity: 2};
+            nota.add_notes({trackId, clipIndex, notes:[note]});
+            nota.add_notes({trackId, clipIndex: original.index, notes:[{...note, articulation: 3}]});
+            nota.move_clip({trackId, clipIndex, newStartBeat: 16});
+            const moved = nota.get_overview().tracks[0].clips[clipIndex];
+            nota.trim_clip({trackId, clipIndex, newStartBeat: 16.25, newLengthBeats: 3});
+            nota.trim_clip({trackId, clipIndex:original.index, newStartBeat:0.125, newLengthBeats:4});
+            return {
+                clipIndex,
+                original,
+                moved,
+                placed: nota.get_overview().tracks[0].clips[clipIndex],
+                created: nota.get_clip_notes({trackId, clipIndex}),
+                linked: nota.get_clip_notes({trackId:linked.id, clipIndex:0}),
+                tools: nota.list().filter(tool => ['get_clip_notes', 'add_notes', 'set_clip_notes']
+                    .includes(tool.name)),
+            };
+        } })
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let staged = host
+        .execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
+        .unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let outcome = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        outcome.result,
+        json!({
+            "clipIndex": 1,
+            "original": {"index":0,"startBeat":0,"lengthBeats":4,"isMidi":true,"name":"Pattern"},
+            "moved": {"index":1,"startBeat":16,"lengthBeats":4,"isMidi":true,"name":""},
+            "placed": {"index":1,"startBeat":16.25,"lengthBeats":3,"isMidi":true,"name":""},
+            "created": [{"pitch":71,"start":0.5,"length":0.25,"velocity":1,"articulation":0}],
+            "linked": [
+                {"pitch":56,"start":0.25,"length":0.5,"velocity":0.75,"articulation":3},
+                {"pitch":71,"start":0.75,"length":0.25,"velocity":1,"articulation":3}
+            ],
+            "tools": [{"name":"add_notes","safety":"change"},{"name":"get_clip_notes","safety":"read"}]
+        })
+    );
+    let tracks = &session.document().manifest()["tracks"];
+    for index in 0..2 {
+        let clip = &tracks[index]["midiClips"][0];
+        assert_eq!(clip["loop"]["length"], 2);
+        assert_eq!(clip["notes"][0], original_note);
+        assert_eq!(clip["notes"][1]["articulation"], 3);
+    }
+    assert_eq!(tracks[0]["midiClips"][0]["loop"]["offset"], 0.125);
+    assert_eq!(tracks[1]["midiClips"][0]["loop"]["offset"], 0.);
+    assert_eq!(tracks[0]["midiClips"][1]["startBeat"], 16.25);
+    assert_eq!(tracks[0]["midiClips"][1]["notes"][0]["start"], 0.5);
+    assert_eq!(tracks[0]["midiClips"][1]["notes"][0]["velocity"], 1.);
+    assert_eq!(session.note_id(first_clip, 0), first_note);
+    session.undo(outcome.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn midi_script_rejects_forbidden_and_invalid_appends_without_partial_edits() {
+    let host = host();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type": 1}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+    let denied = r#"
+        tool({can:'read', run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            try { nota.add_midi_clip({trackId, startBeat:0, lengthBeats:4}); } catch {}
+        }})
+    "#;
+    host.approve(Fingerprint::of(denied).unwrap());
+    assert!(matches!(
+        host.execute(host.prepare(&session, denied, json!({})).unwrap(), &cancel),
+        Err(ScriptError::Rejected(_))
+    ));
+    for invalid in [
+        "{pitch:128,start:0,length:1,velocity:1}",
+        "{pitch:64,start:0,length:0,velocity:1}",
+        "{pitch:64,start:0,length:1,velocity:1,articulation:3}",
+    ] {
+        let source = format!(
+            r#"
+            const trackId = nota.get_overview().tracks[0].id;
+            const clipIndex = nota.add_midi_clip({{trackId, startBeat:0, lengthBeats:4}});
+            nota.add_notes({{trackId, clipIndex, notes:[{invalid}]}});
+        "#
+        );
+        host.approve(Fingerprint::of(&source).unwrap());
+        let staged = host
+            .execute(host.prepare(&session, &source, json!({})).unwrap(), &cancel)
+            .unwrap();
+        assert!(matches!(
+            host.commit(&mut session, staged, &cancel),
+            Err(ScriptError::Session(_))
+        ));
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn midi_script_read_snapshot_refuses_oversized_clips_without_truncating_notes() {
+    let host = host();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    let note = json!({"pitch":52,"start":0.5,"length":0.25,"velocity":0.5});
+    let oversized = vec![note.clone(); 513];
+    manifest["tracks"] = json!([{"type":1, "midiClips":[
+        {"startBeat":0,"lengthBeats":4,"notes":[note]},
+        {"startBeat":8,"lengthBeats":4,"notes":oversized}
+    ]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let stamp = session.stamp();
+    let source = r#"
+        tool({can:'read', run() {
+            const {id: trackId, clips} = nota.get_overview().tracks[0];
+            const first = nota.get_clip_notes({trackId, clipIndex:clips[0].index});
+            let bounded = false;
+            try { nota.get_clip_notes({trackId, clipIndex:clips[1].index}); }
+            catch (error) { bounded = error instanceof RangeError; }
+            return {first, bounded};
+        }})
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let run = host.prepare(&session, source, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!({
+            "first": [{"pitch":52,"start":0.5,"length":0.25,"velocity":0.5,"articulation":0}],
+            "bounded": true
+        })
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn script_controller_curves_follow_staged_edits_and_undo_without_touching_their_peers() {
+    let host = host();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    let other_channel = json!({"ctl":64,"channel":2,"beats":[0],"values":[1]});
+    let untouched_curve = json!({
+        "ctl":3,"beats":[0],"values":[0.25],"curves":[0.5],"retained":true
+    });
+    let source_clip = json!({
+        "startBeat":0,"lengthBeats":4,"clipSourceId":7,
+        "notes":[{"pitch":60,"start":0,"length":1,"velocity":0.75}],
+        "controllers":[{"ctl":64,"beats":[0,1],"values":[1,0]},other_channel,untouched_curve]
+    });
+    let mut linked = source_clip.clone();
+    linked["startBeat"] = json!(8);
+    manifest["tracks"] = json!([
+        {"type":1,"midiClips":[source_clip]},
+        {"type":1,"midiClips":[linked]},
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+
+    let source = r#"
+        tool({run() {
+            const [track, peer] = nota.get_overview().tracks;
+            const clip = {trackId:track.id, clipIndex:0};
+            const before = nota.get_clip_controllers(clip);
+            const updated = nota.set_clip_controller({...clip, ctl:' SuStAiN Pedal ',
+                points:[{beat:4,value:2},{beat:0,value:0.5}]});
+            const replaced = nota.get_clip_controllers(clip);
+            nota.set_clip_controller({...clip, ctl:'cc_64', points:[]});
+            nota.set_clip_controller({...clip, ctl:'cc74', points:[
+                {beat:6,value:0.5},{beat:-90,value:-1},{beat:1,value:0.25},
+                {beat:1.0000000001,value:0.75},
+            ]});
+            const index = nota.add_midi_clip({trackId:track.id, startBeat:16,lengthBeats:2});
+            const created = {...clip, clipIndex:index};
+            nota.set_clip_controller({...created,ctl:'Pitch Bend',
+                points:[{beat:0,value:-2},{beat:2,value:0.25}]});
+            nota.trim_clip({...created,newStartBeat:16.25,newLengthBeats:1.75});
+            return {
+                voidReturn: updated === undefined,
+                before,
+                replaced,
+                after: nota.get_clip_controllers(clip),
+                created: nota.get_clip_controllers(created),
+                peer: nota.get_clip_controllers({...clip,trackId:peer.id}),
+                missing: [50,-1].map(clipIndex => nota.get_clip_controllers({...clip,clipIndex})),
+                tools: nota.list().filter(tool => tool.name.includes('controller')),
+            };
+        }})
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let cancel = Cancellation::default();
+    let stamp = session.stamp();
+    let staged = host
+        .execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
+        .unwrap();
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    let outcome = host.commit(&mut session, staged, &cancel).unwrap();
+    let cc3 = json!({"ctl":3,"name":"CC 3","points":[{"beat":0,"value":0.25}]});
+    let original = json!([cc3, {"ctl":64,"name":"Sustain","points":[
+        {"beat":0,"value":1},{"beat":1,"value":0}
+    ]}]);
+    assert_eq!(
+        outcome.result,
+        json!({
+            "voidReturn":true,
+            "before":original,
+            "replaced":[cc3,{"ctl":64,"name":"Sustain","points":[
+                {"beat":0,"value":0.5},{"beat":4,"value":1}
+            ]}],
+            "after":[cc3,{"ctl":74,"name":"Brightness","points":[
+                {"beat":-64,"value":0},{"beat":1.0000000001,"value":0.75},{"beat":6,"value":0.5}
+            ]}],
+            "created":[{"ctl":128,"name":"Pitch wheel","points":[
+                {"beat":-0.25,"value":-1},{"beat":1.75,"value":0.25}
+            ]}],
+            "peer":original,
+            "missing":[[],[]],
+            "tools":[{"name":"set_clip_controller","safety":"change"},{"name":"get_clip_controllers","safety":"read"}]
+        })
+    );
+
+    let tracks = &session.document().manifest()["tracks"];
+    let mut edited = before["tracks"][0]["midiClips"][0].clone();
+    edited["controllers"] = json!([
+        other_channel, untouched_curve,
+        {"ctl":74,"beats":[-64.0,1.0000000001,6.0],"values":[0.0,0.75,0.5]}
+    ]);
+    assert_eq!(tracks[0]["midiClips"][0], edited);
+    assert_eq!(tracks[1], before["tracks"][1]);
+    assert_eq!(
+        tracks[0]["midiClips"][1]["controllers"],
+        json!([
+            {"ctl":128,"beats":[-0.25,1.75],"values":[-1.0,0.25]}
+        ])
+    );
+
+    let read = r#"
+        tool({can:'read', run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            return [0,1].map(clipIndex => nota.get_clip_controllers({trackId,clipIndex}));
+        }})
+    "#;
+    host.approve(Fingerprint::of(read).unwrap());
+    let staged = host
+        .execute(host.prepare(&session, read, json!({})).unwrap(), &cancel)
+        .unwrap();
+    let read = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        read.result,
+        json!([outcome.result["after"], outcome.result["created"]])
+    );
+    session.undo(read.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn script_controller_validation_rolls_back_the_whole_batch() {
+    let host = host();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"midiClips":[{"startBeat":0,"lengthBeats":2}]},
+        {"type":0,"audioClips":[{"startBeat":0,"warpBeats":2}]},
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let cancel = Cancellation::default();
+    for args in [
+        "{ctl:'CC 6',points:[]}",
+        "{ctl:'1290',points:[]}",
+        "{ctl:64,points:[]}",
+        "{ctl:'sustain'}",
+        "{ctl:'sustain',points:[{beat:NaN,value:1}]}",
+        "{ctl:'sustain',points:(()=>{ const p=[]; p.push(p); return p; })()}",
+        "{ctl:'sustain',points:[{beat:0,value:1,curve:0.5}]}",
+        "{ctl:'sustain',points:Array.from({length:60},(_,beat)=>({beat,value:1}))}",
+        "{ctl:'sustain',points:[],clipIndex:9}",
+        "{ctl:'sustain',points:[],trackId:tracks[1].id}",
+    ] {
+        let source = format!(
+            r#"
+            tool({{run() {{
+                const tracks = nota.get_overview().tracks;
+                const trackId = tracks[0].id;
+                nota.set_clip_controller({{trackId,clipIndex:0,ctl:'mod',points:[{{beat:0,value:1}}]}});
+                try {{ nota.set_clip_controller({{trackId,clipIndex:0,...{args}}}); }} catch {{}}
+            }}}})
+        "#
+        );
+        host.approve(Fingerprint::of(&source).unwrap());
+        assert!(
+            matches!(
+                host.execute(host.prepare(&session, &source, json!({})).unwrap(), &cancel),
+                Err(ScriptError::Rejected(_))
+            ),
+            "{args}"
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+    let source = r#"
+        const trackId = nota.get_overview().tracks[0].id;
+        nota.rename_track({trackId,name:'would change'});
+        nota.set_clip_controller({trackId,clipIndex:0,ctl:'mod',points:[{beat:100000001,value:1}]});
+    "#;
+    host.approve(Fingerprint::of(source).unwrap());
+    let staged = host
+        .execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
+        .unwrap();
+    assert!(matches!(
+        host.commit(&mut session, staged, &cancel),
+        Err(ScriptError::Session(_))
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+
+    let denied = r#"
+        tool({can:'read',run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            try { nota.set_clip_controller({trackId,clipIndex:0,ctl:'mod',points:[]}); } catch {}
+        }})
+    "#;
+    host.approve(Fingerprint::of(denied).unwrap());
+    assert!(matches!(
+        host.execute(host.prepare(&session, denied, json!({})).unwrap(), &cancel),
+        Err(ScriptError::Rejected(_))
+    ));
+}
+
+#[test]
+fn script_controller_snapshot_rejects_an_oversized_clip_without_returning_a_partial_curve() {
+    let host = host();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"midiClips":[{"startBeat":0,"lengthBeats":4,
+        "controllers":[{"ctl":1,"beats":(0..600).collect::<Vec<_>>(),"values":vec![0.5;600]}]
+    }]}]);
+    let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let read = r#"
+        tool({can:'read',run() {
+            const trackId = nota.get_overview().tracks[0].id;
+            return nota.get_clip_controllers({trackId,clipIndex:0});
+        }})
+    "#;
+    host.approve(Fingerprint::of(read).unwrap());
+    let cancel = Cancellation::default();
+    let run = host.prepare(&session, read, json!({})).unwrap();
+    assert!(matches!(
+        host.execute(run, &cancel),
+        Err(ScriptError::Rejected(reason)) if reason.contains("script snapshot limit")
     ));
 }

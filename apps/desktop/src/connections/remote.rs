@@ -181,7 +181,9 @@ impl RemotePanel {
         session: &ProjectSession,
         runtime: &StudioRuntime,
         classic: bool,
+        (tracks, master): (Vec<[f32; 2]>, [f32; 2]),
     ) {
+        self.hub.set_meters(session.stamp(), tracks, master);
         self.presentation
             .update(&self.hub, session, runtime, classic);
         if !self.capabilities.macros && self.presentation.has_controls() {
@@ -193,6 +195,10 @@ impl RemotePanel {
 
     pub(crate) fn suspend(&self) -> Vec<RemoteEvent> {
         self.hub.suspend()
+    }
+
+    pub(crate) fn mix_previews(&self) -> Vec<(ndms_remote::Fader, f64)> {
+        self.hub.mix_previews()
     }
 
     pub(crate) fn stop(&mut self) {

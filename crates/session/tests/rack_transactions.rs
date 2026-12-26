@@ -496,3 +496,307 @@ fn instrument_and_drum_controls_update_their_distinct_sidecars() {
         (36, 2, -3, 0.5)
     );
 }
+
+fn nested_drum_session(bad_destination: bool) -> (ProjectSession, DeviceId) {
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains = vec![
+        Chain {
+            name: "Kick".into(),
+            trigger: 36,
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            sampler: Some(ndms_racks::EmbeddedSample {
+                root: 36,
+                loop_enabled: false,
+                channels: 1,
+                frames: 2,
+                sample_rate: 48_000.0,
+                samples: vec![0.5, -0.25],
+            }),
+            effects: vec![
+                Child {
+                    kind: 1,
+                    ..Child::default()
+                },
+                Child {
+                    kind: 4,
+                    ..Child::default()
+                },
+            ],
+            ..Chain::default()
+        },
+        Chain {
+            name: "Snare".into(),
+            trigger: 38,
+            ..Chain::default()
+        },
+    ];
+    let mut carrier = RackState::empty(RackKind::Instrument);
+    carrier.macro_names[0] = "Outer level".into();
+    carrier.chains = vec![
+        Chain {
+            name: "Other instrument".into(),
+            instrument: Child {
+                kind: 0,
+                ..Child::default()
+            },
+            midi: vec![Child {
+                kind: 0,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        },
+        Chain {
+            name: "Kit".into(),
+            instrument: Child {
+                kind: 4,
+                payload: ndms_racks::Payload::Rack(Box::new(drum)),
+                ..Child::default()
+            },
+            ..Chain::default()
+        },
+    ];
+    rack_session(carrier, |reference| {
+        json!([
+            {"type":1,"instrument":{"kind":3,"state":reference,"tag":"keep"},
+             "nestedSidechains":[{"host":-100001,"chain":0,"slot":0,"source":1,"tag":"key"}],
+             "nestedCcRoutes":[{"host":-1,"chain":0,"index":0,"destDevice":-100001,
+                 "destChain":if bad_destination { 3 } else { 0 },"destSlot":0,"param":0,"depth":0.5}]},
+            {"type":0,"modulators":[{"id":7}],
+             "cvLinks":[{"source":7,"targetTrack":0,"device":-100001,"targetChain":0,"targetSlot":0,"param":0}]}
+        ])
+    })
+}
+
+#[test]
+fn nested_pad_edits_keep_links_and_sample_through_undo_and_save_as() {
+    use ndms_racks::links::{LinkOwner, validate};
+
+    let (mut session, rack) = nested_drum_session(false);
+    let track = session.track_id(0).unwrap();
+    let before = session.stamp();
+    let original_manifest = session.document().manifest().clone();
+    let original = session.rack_state(rack).unwrap();
+    let edits = [
+        RackEdit::AddMapping {
+            macro_index: 0,
+            target: RackMappingTarget::ChainMix {
+                chain: 0,
+                parameter: RackMixParameter::Gain,
+            },
+            min: 0.0,
+            max: 2.0,
+        },
+        RackEdit::SetMacro {
+            index: 0,
+            value: Some(0.75),
+            name: Some("Pad gain".into()),
+        },
+        RackEdit::MoveChain { chain: 0, index: 1 },
+        RackEdit::MoveChild {
+            chain: 1,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            index: 1,
+        },
+        RackEdit::DuplicateChain { chain: 1, index: 2 },
+        RackEdit::SetChainTrigger { chain: 2, note: 42 },
+        RackEdit::SetDeviceParameter {
+            chain: 2,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            index: 0,
+            value: 6.0,
+        },
+    ]
+    .map(|edit| Command::EditNestedDrumRack {
+        rack,
+        outer_chain: 1,
+        edit,
+    });
+
+    session.apply(before, &edits).unwrap();
+    assert_eq!(session.stamp().revision, before.revision + 1);
+    assert_eq!(
+        session.device_id(track, DeviceKind::Instrument, 0),
+        Some(rack)
+    );
+    let expected = session.rack_state(rack).unwrap();
+    assert_eq!(expected.chains[0], original.chains[0]);
+    assert_eq!(expected.macro_names, original.macro_names);
+    let drum = expected.chains[1].instrument.payload.rack().unwrap();
+    assert_eq!(drum.macro_names[0], "Pad gain");
+    assert_eq!(drum.macro_values[0], 0.75);
+    assert_eq!(
+        drum.chains
+            .iter()
+            .map(|pad| pad.trigger)
+            .collect::<Vec<_>>(),
+        [38, 36, 42]
+    );
+    assert_eq!(drum.chains[1].gain, 1.5);
+    assert_eq!(drum.chains[2].gain, 1.5);
+    assert_eq!(
+        drum.mappings
+            .iter()
+            .map(|map| map.chain)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let kick = &drum.chains[1];
+    let copy = &drum.chains[2];
+    assert_eq!(kick.sampler.as_ref().unwrap().samples, [0.5, -0.25]);
+    assert_eq!(copy.sampler, kick.sampler);
+    assert!(kick.effects[0].params.is_empty());
+    assert_eq!(copy.effects[0].params[0], 6.0);
+
+    let manifest = session.document().manifest().clone();
+    assert_eq!(manifest["tracks"][0]["instrument"]["tag"], "keep");
+    assert_eq!(
+        manifest["tracks"][0]["nestedSidechains"],
+        json!([
+            {"host":-100001,"chain":1,"slot":1,"source":1,"tag":"key"},
+            {"host":-100001,"chain":2,"slot":1,"source":1,"tag":"key"}
+        ])
+    );
+    assert_eq!(
+        manifest["tracks"][0]["nestedCcRoutes"],
+        json!([
+            {"host":-1,"chain":0,"index":0,"destDevice":-100001,"destChain":1,"destSlot":1,"param":0,"depth":0.5}
+        ])
+    );
+    assert_eq!(
+        manifest["tracks"][1]["cvLinks"],
+        json!([
+            {"source":7,"targetTrack":0,"device":-100001,"targetChain":1,"targetSlot":1,"param":0}
+        ])
+    );
+    validate(&manifest, |owner, host| {
+        (owner == LinkOwner::Track(0) && host == -1).then_some(&expected)
+    })
+    .unwrap();
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), original);
+    assert_eq!(session.document().manifest(), &original_manifest);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), expected);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("Nested drums.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let reopened_device = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let saved = reopened.rack_state(reopened_device).unwrap();
+    assert_eq!(saved, expected);
+    let saved_manifest = reopened.document().manifest();
+    for key in ["nestedSidechains", "nestedCcRoutes"] {
+        assert_eq!(saved_manifest["tracks"][0][key], manifest["tracks"][0][key]);
+    }
+    assert_eq!(
+        saved_manifest["tracks"][1]["cvLinks"],
+        manifest["tracks"][1]["cvLinks"]
+    );
+    validate(saved_manifest, |owner, host| {
+        (owner == LinkOwner::Track(0) && host == -1).then_some(&saved)
+    })
+    .unwrap();
+}
+
+#[test]
+fn nested_edits_reject_invalid_routes_or_placement_without_committing() {
+    use ndms_session::SessionError;
+
+    let (mut session, rack) = nested_drum_session(true);
+    let before = session.stamp();
+    let manifest = session.document().manifest().clone();
+    let state = session.rack_state(rack).unwrap();
+    let target = |outer_chain, edit| Command::EditNestedDrumRack {
+        rack,
+        outer_chain,
+        edit,
+    };
+    let valid = target(1, RackEdit::SetRackGain { volume: 0.5 });
+    for (invalid, route) in [
+        (target(1, RackEdit::MoveChain { chain: 0, index: 1 }), true),
+        (target(0, RackEdit::SetRackGain { volume: 2.0 }), false),
+        (
+            target(usize::MAX, RackEdit::SetRackGain { volume: 2.0 }),
+            false,
+        ),
+        (
+            target(
+                1,
+                RackEdit::SetChainInstrument {
+                    chain: 0,
+                    instrument_kind: 4,
+                },
+            ),
+            false,
+        ),
+    ] {
+        let error = session
+            .apply(before, &[valid.clone(), invalid])
+            .unwrap_err();
+        if route {
+            assert!(matches!(
+                error,
+                SessionError::Rack(ndms_racks::RackError::Invalid("rack chain link index"))
+            ));
+        } else {
+            assert!(matches!(error, SessionError::InvalidEdit(_)));
+        }
+        assert_eq!(session.stamp(), before);
+        assert_eq!(session.rack_state(rack).unwrap(), state);
+        assert_eq!(session.document().manifest(), &manifest);
+        assert!(matches!(session.undo(before), Err(SessionError::NoUndo)));
+    }
+}
+
+#[test]
+fn moving_the_outer_chain_preserves_edited_drum_addresses_and_undo() {
+    let (mut session, rack) = nested_drum_session(false);
+    let original_manifest = session.document().manifest().clone();
+    let original = session.rack_state(rack).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::MoveRackChain {
+                    rack,
+                    chain: 1,
+                    index: 0,
+                },
+                Command::EditNestedDrumRack {
+                    rack,
+                    outer_chain: 0,
+                    edit: RackEdit::SetChainTrigger { chain: 0, note: 40 },
+                },
+            ],
+        )
+        .unwrap();
+    let moved = session.rack_state(rack).unwrap();
+    assert_eq!(moved.chains[0].name, "Kit");
+    assert_eq!(
+        moved.chains[0].instrument.payload.rack().unwrap().chains[0].trigger,
+        40
+    );
+    let manifest = session.document().manifest();
+    assert_eq!(
+        manifest["tracks"][0]["nestedSidechains"][0]["host"],
+        -100000
+    );
+    assert_eq!(
+        manifest["tracks"][0]["nestedCcRoutes"][0]["destDevice"],
+        -100000
+    );
+    assert_eq!(manifest["tracks"][0]["nestedCcRoutes"][0]["chain"], 1);
+    assert_eq!(manifest["tracks"][1]["cvLinks"][0]["device"], -100000);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), original);
+    assert_eq!(session.document().manifest(), &original_manifest);
+}

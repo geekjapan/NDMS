@@ -47,7 +47,7 @@ mod rack_observation;
 mod routing_activity;
 pub use rack_observation::{RackAddress, RackObserver};
 pub use routing_activity::{
-    ActivityEndpoint, ActivityStripPlan, RoutingActivityPlan, RoutingActivityReadback,
+    ActivityEndpoint, ActivityStripPlan, MixerPeaks, RoutingActivityPlan, RoutingActivityReadback,
     RoutingActivityRequest, RoutingEndpointSerials,
 };
 mod session_playback;
@@ -188,12 +188,12 @@ pub struct ModulatorObservers {
     pub scope: Option<ScopeObserver>,
 }
 
-/// Readback from an active compressor in a Rhythm voice effect slot.
+/// Readback from an insert in a Rhythm voice effect slot.
 pub struct RhythmObserver {
     pub track: usize,
     pub voice: usize,
     pub slot: usize,
-    pub compressor: ndms_effects::CompressorObserver,
+    pub observer: ndms_effects::EffectObserver,
 }
 
 /// An in-place control change to a leaf in a sample-aligned graph.
@@ -232,6 +232,7 @@ pub struct Renderer {
     streams: Option<streaming::Streams>,
     streaming_observer: StreamingObserver,
     stereo: Option<Arc<StereoReadback>>,
+    track_peaks: Option<Arc<MixerPeaks>>,
     routing_activity: Option<routing_activity::RoutingRenderActivity>,
 }
 
@@ -809,6 +810,7 @@ impl Renderer {
                 modulation,
                 metronome,
                 stereo,
+                track_peaks,
                 tracks,
                 tempo,
                 midi,
@@ -822,6 +824,9 @@ impl Renderer {
                 ..
             } = self;
             let activity = routing_activity.as_ref().map(|activity| activity.block());
+            let peaks = track_peaks
+                .as_deref()
+                .filter(|peaks| peaks.begin(output.len(), *sample_rate));
             let mut insert_fault = false;
             if let Some(pool) = offline_pool.as_mut() {
                 let eligible =
@@ -896,7 +901,6 @@ impl Renderer {
                         match track {
                             TrackSource::Instrument(instrument) => {
                                 if let Some(midi) = midi.as_mut() {
-                                    midi_effects::update_cc(&midi_cc[index], instrument, true);
                                     let can_read_hybrid = hybrid.is_some()
                                         && !instrument.bypassed
                                         && !preview
@@ -908,14 +912,13 @@ impl Renderer {
                                         *sample_rate,
                                         index,
                                         (start, *arrangement_running),
-                                        (frames, keys, activity),
+                                        (frames, keys, activity, &midi_cc[index]),
                                     );
                                     *faulted |= events.is_none();
                                     *custom_fault |= instrument.custom_faulted();
                                     if can_read_hybrid && let Some(hybrid) = hybrid {
                                         hybrid.read_instrument(index, start, frames);
                                     }
-                                    midi_effects::update_cc(&midi_cc[index], instrument, false);
                                     if let Some(events) = events
                                         && let Some(signals) = midi_signals.as_deref_mut()
                                         && let Some(signal) = signals[index].as_mut()
@@ -961,16 +964,18 @@ impl Renderer {
                 (
                     tap,
                     |node, start, frames| {
-                        if let NodeId::Track(index) = node
-                            && let Some(stereo) = stereo
-                        {
-                            stereo.observe_track(index, frames, *sample_rate);
-                        }
-                        if let NodeId::Track(index) = node
-                            && let Some(levels) = levels.as_deref_mut()
-                            && let Some(level) = levels[index].as_mut()
-                        {
-                            *level = modulation::rms(frames);
+                        if let NodeId::Track(index) = node {
+                            if let Some(stereo) = stereo {
+                                stereo.observe_track(index, frames, *sample_rate);
+                            }
+                            if let Some(peaks) = peaks {
+                                peaks.observe(index, frames);
+                            }
+                            if let Some(levels) = levels.as_deref_mut()
+                                && let Some(level) = levels[index].as_mut()
+                            {
+                                *level = modulation::rms(frames);
+                            }
                         }
                         meter(node, start, frames);
                     },
@@ -1068,12 +1073,12 @@ impl Renderer {
             if let TrackSource::Instrument(source) = source
                 && let rack::TrackInstrument::Leaf(instrument) = &mut source.instrument
             {
-                instrument.enable_rhythm_observation(|voice, slot, compressor| {
+                instrument.enable_rhythm_observation(|voice, slot, observer| {
                     observers.push(RhythmObserver {
                         track,
                         voice,
                         slot,
-                        compressor,
+                        observer,
                     });
                 });
             }
@@ -1081,19 +1086,19 @@ impl Renderer {
         observers
     }
 
-    pub fn rhythm_compressor(
+    pub fn rhythm_effect_observer(
         &self,
         track: usize,
         voice: usize,
         slot: usize,
-    ) -> Option<&ndms_effects::CompressorObserver> {
+    ) -> Option<&ndms_effects::EffectObserver> {
         let TrackSource::Instrument(source) = self.tracks.get(track)? else {
             return None;
         };
         let rack::TrackInstrument::Leaf(instrument) = &source.instrument else {
             return None;
         };
-        instrument.rhythm_compressor(voice, slot)
+        instrument.rhythm_effect_observer(voice, slot)
     }
 
     pub fn instrument_automation_value(&self, track: usize, parameter: usize) -> Option<f32> {
@@ -1203,6 +1208,14 @@ impl Renderer {
 
     pub fn resume_mix_automation(&mut self, target: MixTarget) -> Result<(), AutomationError> {
         self.mixer.resume_automation(target)
+    }
+
+    pub fn preview_mix(
+        &mut self,
+        target: MixTarget,
+        value: Option<f32>,
+    ) -> Result<(), AutomationError> {
+        self.mixer.preview_mix(target, value)
     }
 
     pub fn seek(&mut self, frame: u64) {
@@ -1404,6 +1417,7 @@ impl Renderer {
                 (self.tracks.get_mut(track), previous.tracks.get_mut(track))
         {
             let changed = next.bypassed != old.bypassed;
+            let mut continued_sampler = false;
             if !next.bypassed
                 && !old.bypassed
                 && let (
@@ -1412,14 +1426,16 @@ impl Renderer {
                 ) = (&mut next.instrument, &mut old.instrument)
             {
                 next.continue_rhythm_from(old);
+                continued_sampler = next.continue_sampler_from(old);
             } else if next.bypassed && !old.bypassed {
                 next.fade_from(old);
                 self.bypass_fade_track = Some(track);
             }
-            if !changed {
+            if !changed && !continued_sampler {
                 return;
             }
-            if !next.bypassed
+            if changed
+                && !next.bypassed
                 && let Some(midi) = &mut self.midi
             {
                 midi.live.discard_track_presses(track);
@@ -1436,7 +1452,9 @@ impl Renderer {
                     && old.chain.is_native()
                 {
                     next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-                    if index != track && next.instrument.continue_unchanged(&mut old.instrument) {
+                    if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
+                        || (index == track && continued_sampler)
+                    {
                         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
                             midi.continue_track_notes(old, index);
                         }

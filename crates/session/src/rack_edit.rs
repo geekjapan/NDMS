@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::device;
 use crate::edit::{Candidate, object, validate_number};
 use crate::identity::{DevicePosition, Identities};
-use crate::{Command, DeviceId, DeviceKind, SessionError};
+use crate::{Command, DeviceId, DeviceKind, RackEdit, SessionError, rack_transactions};
 
 pub(crate) fn read(
     document: &ProjectDocument,
@@ -60,56 +60,105 @@ pub(super) fn read_at(
 
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     use Command::*;
-    let rack_id = match command {
-        MoveRackChain { rack, .. }
-        | DuplicateRackChain { rack, .. }
-        | MoveRackChild { rack, .. }
-        | DuplicateRackChild { rack, .. }
-        | SetRackDeviceParameter { rack, .. } => *rack,
-        _ => unreachable!(),
-    };
-    let position = device::position(edit, rack_id)?;
-    let mut state = read_at(&edit.document, device::get(edit, position), position)?;
-    let owner = LinkOwner::Track(position.track);
-    let host = host(position)?;
-
-    match command {
-        MoveRackChain { chain, index, .. } => {
-            let mapping = state.move_chain(*chain, *index)?;
-            if chain == index {
-                return Ok(());
-            }
-            links::remap_chains(&mut edit.manifest, owner, host, &mapping)?;
-        }
-        DuplicateRackChain { chain, index, .. } => {
-            let count = state.chains.len();
-            let at = state.duplicate_chain(*chain)?;
-            links::duplicate_chain(&mut edit.manifest, owner, host, *chain, count)?;
-            if at != *index {
-                let mapping = state.move_chain(at, *index)?;
-                links::remap_chains(&mut edit.manifest, owner, host, &mapping)?;
-            }
+    let (rack_id, operation) = match *command {
+        MoveRackChain { rack, chain, index } => (rack, RackEdit::MoveChain { chain, index }),
+        DuplicateRackChain { rack, chain, index } => {
+            (rack, RackEdit::DuplicateChain { chain, index })
         }
         MoveRackChild {
+            rack,
             chain,
             kind,
             slot,
             index,
-            ..
+        } => (
+            rack,
+            RackEdit::MoveChild {
+                chain,
+                kind,
+                slot,
+                index,
+            },
+        ),
+        DuplicateRackChild {
+            rack,
+            chain,
+            kind,
+            slot,
+            index,
+        } => (
+            rack,
+            RackEdit::DuplicateChild {
+                chain,
+                kind,
+                slot,
+                index,
+            },
+        ),
+        SetRackDeviceParameter {
+            rack,
+            chain,
+            kind,
+            slot,
+            index,
+            value,
+        } => (
+            rack,
+            RackEdit::SetDeviceParameter {
+                chain,
+                kind,
+                slot,
+                index,
+                value,
+            },
+        ),
+        _ => unreachable!(),
+    };
+    rack_transactions::apply(edit, rack_id, None, &operation)
+}
+
+pub(super) fn apply_operation(
+    state: &mut RackState,
+    manifest: &mut Value,
+    owner: LinkOwner,
+    host: i32,
+    operation: &RackEdit,
+) -> Result<bool, SessionError> {
+    match operation {
+        RackEdit::MoveChain { chain, index } => {
+            let mapping = state.move_chain(*chain, *index)?;
+            if chain == index {
+                return Ok(false);
+            }
+            links::remap_chains(manifest, owner, host, &mapping)?;
+        }
+        RackEdit::DuplicateChain { chain, index } => {
+            let count = state.chains.len();
+            let at = state.duplicate_chain(*chain)?;
+            links::duplicate_chain(manifest, owner, host, *chain, count)?;
+            if at != *index {
+                let mapping = state.move_chain(at, *index)?;
+                links::remap_chains(manifest, owner, host, &mapping)?;
+            }
+        }
+        RackEdit::MoveChild {
+            chain,
+            kind,
+            slot,
+            index,
         } => {
             let midi = is_midi_insert(*kind)?;
             let mapping = state.move_child(*chain, midi, *slot, *index)?;
             if slot == index {
-                return Ok(());
+                return Ok(false);
             }
-            links::remap_children(&mut edit.manifest, owner, host, *chain, midi, &mapping)?;
+            links::remap_children(manifest, owner, host, *chain, midi, &mapping)?;
         }
-        DuplicateRackChild {
+        RackEdit::DuplicateChild {
             chain,
             kind,
             slot,
             index,
-            ..
         } => {
             let midi = is_midi_insert(*kind)?;
             let chain_data = state
@@ -122,24 +171,14 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 chain_data.effects.len()
             };
             state.duplicate_child(*chain, midi, *slot, *index)?;
-            links::duplicate_child(
-                &mut edit.manifest,
-                owner,
-                host,
-                *chain,
-                midi,
-                *slot,
-                *index,
-                count,
-            )?;
+            links::duplicate_child(manifest, owner, host, *chain, midi, *slot, *index, count)?;
         }
-        SetRackDeviceParameter {
+        RackEdit::SetDeviceParameter {
             chain,
             kind,
             slot,
             index,
             value,
-            ..
         } => {
             let chain = state
                 .chains
@@ -153,13 +192,13 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             }
             .ok_or(SessionError::InvalidEdit("unknown rack child"))?;
             if !set_parameter(child, *kind, *index, *value)? {
-                return Ok(());
+                return Ok(false);
             }
         }
         _ => unreachable!(),
     }
 
-    stage(edit, position, &state)
+    Ok(true)
 }
 
 pub(super) fn host(position: DevicePosition) -> Result<i32, SessionError> {

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::LiveMidiEvent;
+use ndms_engine::{LiveMidiEvent, MixTarget, NodeId};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, LiveMidiSubmitError};
-use ndms_remote::{HostAction, HostCapabilities, RemoteEvent};
+use ndms_remote::{Fader, HostAction, HostCapabilities, RemoteEvent};
 use ndms_session::ProjectSession;
 
 use super::{Playback, array, stamp};
@@ -27,6 +27,17 @@ impl Playback {
         }
     }
 
+    pub(crate) fn remote_meters(&self, session: &ProjectSession) -> (Vec<[f32; 2]>, [f32; 2]) {
+        if self.studio_ready(session)
+            && let Some((graph, peaks)) = &self.track_peaks
+            && *graph == stamp(session)
+            && let Some(snapshot) = self.snapshot
+        {
+            return (peaks.take(), snapshot.peak);
+        }
+        Default::default()
+    }
+
     pub(crate) fn remote_input(&mut self, session: &ProjectSession, event: &RemoteEvent) {
         if let Some(output) = &mut self.output
             && let Err(error) = enqueue(output.control(), session, event)
@@ -34,6 +45,39 @@ impl Playback {
             self.error = Some(format!("Remote MIDI input was dropped. {error}"));
         }
     }
+
+    pub(crate) fn remote_mix(&mut self, session: &ProjectSession, touches: &[(Fader, f64)]) {
+        if let Some(output) = &mut self.output {
+            let control = output.control();
+            // Keep the audible touch until its committed graph arrives, unless preparation failed.
+            if !preview_mix(control, session, touches) && self.pending.is_none() {
+                control.clear_mix_previews();
+            }
+        }
+    }
+
+    pub(crate) fn clear_remote_mix(&mut self) {
+        if let Some(output) = &mut self.output {
+            output.control().clear_mix_previews();
+        }
+    }
+}
+
+fn preview_mix(control: &mut Control, session: &ProjectSession, touches: &[(Fader, f64)]) -> bool {
+    let values = touches
+        .iter()
+        .filter_map(|&(target, value)| {
+            let target = match target {
+                Fader::Volume(track) => {
+                    MixTarget::Volume(NodeId::Track(session.track_index(track)?))
+                }
+                Fader::Pan(track) => MixTarget::Pan(NodeId::Track(session.track_index(track)?)),
+                Fader::MasterVolume => MixTarget::Volume(NodeId::Master),
+            };
+            Some((target, value as f32))
+        })
+        .collect::<Vec<_>>();
+    control.preview_mix(stamp(session), &values)
 }
 
 fn enqueue(
@@ -179,6 +223,43 @@ mod tests {
             audio.process(&mut output);
         }
         output.iter().flatten().map(|x| x.abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn remote_fader_touches_change_live_audio_without_editing_the_song() {
+        let (session, mut control, mut audio) = setup();
+        let track = session.track_id(0).unwrap();
+        enqueue(
+            &mut control,
+            &session,
+            &RemoteEvent {
+                connection: 1,
+                generation: session.stamp().generation,
+                action: HostAction::NoteOn {
+                    track,
+                    pitch: 60,
+                    velocity: 0.8,
+                },
+            },
+        )
+        .unwrap();
+        assert!(render(&mut audio, 4) > 1e-3);
+        for fader in [Fader::Volume(track), Fader::MasterVolume] {
+            assert!(preview_mix(&mut control, &session, &[(fader, 0.0)]));
+            assert_eq!(render(&mut audio, 2), 0.0);
+            control.clear_mix_previews();
+            assert!(render(&mut audio, 2) > 1e-3);
+        }
+        assert!(preview_mix(
+            &mut control,
+            &session,
+            &[(Fader::Pan(track), -1.0)]
+        ));
+        let mut frames = [[0.0; 2]; 128];
+        audio.process(&mut frames);
+        assert!(frames.iter().any(|frame| frame[0].abs() > 1e-3));
+        assert!(frames.iter().all(|frame| frame[1].abs() < 1e-6));
+        assert!(!session.can_undo());
     }
 
     #[test]

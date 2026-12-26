@@ -71,10 +71,11 @@ impl ConfirmRackEdit {
 }
 
 pub(super) struct RackEditor<'a> {
-    pub(super) rack: DeviceId,
+    rack: DeviceId,
+    outer_chain: Option<usize>,
     stamp: Stamp,
     track: TrackId,
-    pub(super) commands: &'a mut Vec<Command>,
+    commands: &'a mut Vec<Command>,
     confirmation: &'a mut Option<ConfirmRackEdit>,
 }
 
@@ -88,6 +89,7 @@ impl<'a> RackEditor<'a> {
     ) -> Self {
         Self {
             rack,
+            outer_chain: None,
             stamp,
             track,
             commands,
@@ -95,11 +97,75 @@ impl<'a> RackEditor<'a> {
         }
     }
 
-    pub(super) fn apply(&mut self, edit: RackEdit) {
-        self.commands.push(Command::EditRack {
+    pub(super) fn nested(&mut self, outer_chain: usize) -> RackEditor<'_> {
+        RackEditor {
             rack: self.rack,
-            edit,
-        });
+            outer_chain: Some(outer_chain),
+            stamp: self.stamp,
+            track: self.track,
+            commands: self.commands,
+            confirmation: self.confirmation,
+        }
+    }
+
+    fn command(&self, edit: RackEdit) -> Command {
+        let rack = self.rack;
+        if let Some(outer_chain) = self.outer_chain {
+            return Command::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit,
+            };
+        }
+        match edit {
+            RackEdit::MoveChain { chain, index } => Command::MoveRackChain { rack, chain, index },
+            RackEdit::DuplicateChain { chain, index } => {
+                Command::DuplicateRackChain { rack, chain, index }
+            }
+            RackEdit::MoveChild {
+                chain,
+                kind,
+                slot,
+                index,
+            } => Command::MoveRackChild {
+                rack,
+                chain,
+                kind,
+                slot,
+                index,
+            },
+            RackEdit::DuplicateChild {
+                chain,
+                kind,
+                slot,
+                index,
+            } => Command::DuplicateRackChild {
+                rack,
+                chain,
+                kind,
+                slot,
+                index,
+            },
+            RackEdit::SetDeviceParameter {
+                chain,
+                kind,
+                slot,
+                index,
+                value,
+            } => Command::SetRackDeviceParameter {
+                rack,
+                chain,
+                kind,
+                slot,
+                index,
+                value,
+            },
+            _ => Command::EditRack { rack, edit },
+        }
+    }
+
+    pub(super) fn apply(&mut self, edit: RackEdit) {
+        self.commands.push(self.command(edit));
     }
 
     pub(super) fn remove(&mut self, subject: String, edit: RackEdit) {
@@ -112,10 +178,7 @@ impl<'a> RackEditor<'a> {
             track: self.track,
             subject,
             verb,
-            command: Command::EditRack {
-                rack: self.rack,
-                edit,
-            },
+            command: self.command(edit),
         });
     }
 }
@@ -134,12 +197,11 @@ pub(super) struct RackControls {
     thru: bool,
     swing: f32,
     humanize: f32,
-    macros: Option<Macros>,
-    saved_macros: Vec<(String, f32)>,
+    macros: Macros,
 }
 
 impl RackControls {
-    pub(super) fn from_state(state: &RackState, editable: bool) -> Self {
+    pub(super) fn from_state(state: &RackState) -> Self {
         Self {
             kind: state.kind,
             gain: state.volume,
@@ -154,44 +216,7 @@ impl RackControls {
             thru: state.thru,
             swing: state.swing,
             humanize: state.humanize,
-            macros: editable.then(|| Macros::from_state(state)),
-            saved_macros: if editable {
-                Vec::new()
-            } else {
-                state
-                    .macro_names
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, name)| {
-                        let value = state.macro_values[index];
-                        let mapped = state
-                            .mappings
-                            .iter()
-                            .any(|mapping| mapping.macro_index == index as i32);
-                        if name.is_empty() && !mapped && value == 0.0 {
-                            return None;
-                        }
-                        let name = if name.is_empty() {
-                            format!("Macro {}", index + 1)
-                        } else {
-                            name.clone()
-                        };
-                        Some((name, value))
-                    })
-                    .collect()
-            },
-        }
-    }
-
-    pub(super) fn show_readonly(&self, ui: &mut Ui) {
-        if !self.saved_macros.is_empty() {
-            ui.collapsing("Saved macros", |ui| {
-                for (name, value) in &self.saved_macros {
-                    ui.add(
-                        egui::Label::new(theme::secondary(format!("{name} · {value:.3}"))).wrap(),
-                    );
-                }
-            });
+            macros: Macros::from_state(state),
         }
     }
 
@@ -290,9 +315,7 @@ impl RackControls {
                 }
             }
         });
-        if let Some(macros) = &self.macros {
-            macros.show(ui, edit);
-        }
+        self.macros.show(ui, edit);
     }
 }
 
@@ -425,7 +448,11 @@ impl ChainControls {
                     },
                     DeviceKind::Instrument,
                     true,
-                    |code| code != self.instrument && !matches!(code, 1 | 3 | 4 | 20),
+                    |code| {
+                        code != self.instrument
+                            && !matches!(code, 1 | 3 | 20)
+                            && (code != 4 || kind == RackKind::Instrument)
+                    },
                 )
             {
                 let set = RackEdit::SetChainInstrument {
@@ -476,11 +503,7 @@ impl ChainControls {
                     .clicked()
                     && let Some(index) = destination
                 {
-                    edit.commands.push(Command::MoveRackChain {
-                        rack: edit.rack,
-                        chain,
-                        index,
-                    });
+                    edit.apply(RackEdit::MoveChain { chain, index });
                 }
             }
             let label = if kind == RackKind::Drum {
@@ -492,8 +515,7 @@ impl ChainControls {
                 .add_enabled(count < chain_limit(kind), egui::Button::new(label))
                 .clicked()
             {
-                edit.commands.push(Command::DuplicateRackChain {
-                    rack: edit.rack,
+                edit.apply(RackEdit::DuplicateChain {
                     chain,
                     index: count,
                 });

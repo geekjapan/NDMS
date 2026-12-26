@@ -44,7 +44,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::sync::Arc;
 
-use ndms_effects::{ActionQueue, ActionSender, CompressorObserver, DeviceAction};
+use ndms_effects::{ActionQueue, ActionSender, DeviceAction, EffectObserver};
 use ndms_media::{Audio, MediaError};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
@@ -106,6 +106,7 @@ impl Default for LfoPlayback {
 /// Built-in parameters that can change without resetting voices or render topology.
 pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
+        1 => index < sampler::PARAMETERS.len(),
         12 => rhythm::supports_live_parameter(index),
         14 => pentad::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
@@ -114,6 +115,9 @@ pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
 }
 
 pub(crate) trait VoiceEngine: Send {
+    fn sampler_mut(&mut self) -> Option<&mut sampler::Sampler> {
+        None
+    }
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
@@ -187,8 +191,8 @@ pub(crate) trait VoiceEngine: Send {
     fn held_notes(&self, _: &mut [u8]) -> usize {
         0
     }
-    fn enable_rhythm_observation(&mut self, _: &mut dyn FnMut(usize, usize, CompressorObserver)) {}
-    fn rhythm_compressor(&self, _: usize, _: usize) -> Option<&CompressorObserver> {
+    fn enable_rhythm_observation(&mut self, _: &mut dyn FnMut(usize, usize, EffectObserver)) {}
+    fn rhythm_effect_observer(&self, _: usize, _: usize) -> Option<&EffectObserver> {
         None
     }
     fn plays_one_shot(&self) -> bool {
@@ -476,6 +480,30 @@ impl Instrument {
         }
     }
 
+    /// Preserve a Sampler's voice cursors when replacing its prepared program.
+    pub fn continue_sampler_from(&mut self, previous: &mut Self) -> bool {
+        let (Some(next), Some(old)) = (
+            self.device
+                .as_deref_mut()
+                .and_then(VoiceEngine::sampler_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::sampler_mut),
+        ) else {
+            return false;
+        };
+        if !next.can_continue_from(old) {
+            return false;
+        }
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| old.apply_action(action));
+        }
+        next.continue_from(old);
+        std::mem::swap(&mut self.pedals, &mut previous.pedals);
+        true
+    }
+
     /// Reuse the previous device's voice state after validating an edit against the same leaf.
     pub fn continue_parameter_from(
         &mut self,
@@ -483,6 +511,14 @@ impl Instrument {
         index: usize,
         value: f32,
     ) -> bool {
+        if self
+            .device
+            .as_deref_mut()
+            .and_then(VoiceEngine::sampler_mut)
+            .is_some()
+        {
+            return self.continue_sampler_from(previous);
+        }
         let (Some(_), Some(old)) = (&self.device, &mut previous.device) else {
             return false;
         };
@@ -648,18 +684,18 @@ impl Instrument {
             .map_or(0, |device| device.held_notes(output))
     }
 
-    /// Opt in to meter collection for Rhythm voice compressors before processing.
+    /// Opt in to telemetry for Rhythm voice inserts before processing.
     pub fn enable_rhythm_observation(
         &mut self,
-        mut emit: impl FnMut(usize, usize, CompressorObserver),
+        mut emit: impl FnMut(usize, usize, EffectObserver),
     ) {
         if let Some(device) = &mut self.device {
             device.enable_rhythm_observation(&mut emit);
         }
     }
 
-    pub fn rhythm_compressor(&self, voice: usize, slot: usize) -> Option<&CompressorObserver> {
-        self.device.as_ref()?.rhythm_compressor(voice, slot)
+    pub fn rhythm_effect_observer(&self, voice: usize, slot: usize) -> Option<&EffectObserver> {
+        self.device.as_ref()?.rhythm_effect_observer(voice, slot)
     }
 
     /// Whether a drum pad can let this instrument finish after key-up.
@@ -683,8 +719,35 @@ pub fn sampler_parameter_values(sampler: &Value) -> Result<Vec<f32>, InstrumentE
     sampler::read_parameter_values(sampler, None)
 }
 
+/// Capture the effective Sampler program and normalized controls.
+pub fn capture_sampler_state(
+    doc: &ProjectDocument,
+    instrument: &Value,
+) -> Result<Vec<u8>, InstrumentError> {
+    let state = load_state(doc, instrument)?;
+    sampler::parameter_state(&instrument["sampler"], state.as_deref(), None, None)
+}
+
+/// Restore a Sampler program. An edit-state blob without parameter words keeps current controls.
+pub fn restored_sampler_state(
+    doc: &ProjectDocument,
+    instrument: &Value,
+    incoming: &[u8],
+) -> Result<Vec<u8>, InstrumentError> {
+    let state = load_state(doc, instrument)?;
+    sampler::parameter_state(
+        &instrument["sampler"],
+        state.as_deref(),
+        Some(incoming),
+        None,
+    )
+}
+
 /// Reads the normalized controls of a supported native float-state instrument.
 pub fn parameter_values(kind: i32, state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
+    if kind == sampler::REGISTRATION.kind {
+        return sampler::read_parameter_values(&Value::Null, state);
+    }
     if kind == twin::REGISTRATION.kind {
         return twin::authoring::parameter_values(state);
     }
@@ -781,6 +844,9 @@ pub fn with_parameter_value(
 ) -> Result<Vec<u8>, InstrumentError> {
     if !(0.0..=1.0).contains(&value) {
         return Err(InstrumentError::Invalid("parameter out of range"));
+    }
+    if kind == sampler::REGISTRATION.kind {
+        return sampler::parameter_state(&Value::Null, state, None, Some((index, value)));
     }
     if kind == twin::REGISTRATION.kind {
         return twin::authoring::TwinProgram::read(state)?.with_parameter_value(index, value);

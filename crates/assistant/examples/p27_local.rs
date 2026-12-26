@@ -36,10 +36,10 @@ fn main() -> Result<(), &'static str> {
 
     let request = act_prompt(
         "Set the tempo to 126 BPM and rename the track Copper.",
-        120.0,
-        "Calibrator",
-        0.5,
-    );
+        &session,
+        track,
+    )
+    .ok_or("Act target")?;
     let answer = endpoint
         .reply(&request, &cancel)
         .map_err(|_| "Act inference")?;

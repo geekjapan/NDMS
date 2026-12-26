@@ -5,13 +5,15 @@ use std::io::{self, Read, Write};
 use std::rc::Rc;
 use std::time::Instant;
 
-use rquickjs::{Context, Ctx, Error, Exception, Function, Runtime, Value};
+use rquickjs::{Context, Ctx, Error, Exception, Function, IntoJs, Object, Runtime, Value};
+use serde::Deserialize;
 
+use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
 use crate::process::read_bounded;
 use crate::wire::{
-    Edit, MAX_ARGUMENTS, MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, OPERATIONS, Outcome,
-    Output, Request, RunMode,
+    EDIT_OPERATIONS, Edit, MAX_ARGUMENTS, MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS,
+    Outcome, Output, READ_OPERATIONS, Request, RunMode,
 };
 use crate::{Fingerprint, ListenerSpec, StopMode, ToolAccess, ToolDeclaration};
 
@@ -23,7 +25,7 @@ const STACK_BYTES: usize = 128 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024;
 const MAX_LOG_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
-const MAX_EDIT_BYTES: usize = 512;
+const MAX_OPERATION_BYTES: usize = 512;
 
 /// Run a single framed job after the executable has entered its OS sandbox.
 pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
@@ -110,6 +112,7 @@ fn evaluate(request: Request) -> Outcome {
 #[derive(Default)]
 struct Staging {
     edits: Vec<Edit>,
+    arrangement: Arrangement,
     log: Vec<String>,
     log_bytes: usize,
     rejected: Option<&'static str>,
@@ -127,29 +130,42 @@ impl Staging {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SendQuery {
+    track_id: u32,
+    bus: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClipQuery<I> {
+    track_id: u32,
+    clip_index: I,
+}
+
 fn execute<'js>(
     ctx: &Ctx<'js>,
     request: Request,
     state: Rc<RefCell<Staging>>,
 ) -> rquickjs::Result<serde_json::Value> {
+    state.borrow_mut().arrangement = request.arrangement;
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
-            let Some(object) = value.as_object() else {
+            if !value.is_object() {
                 return Err(state
                     .borrow_mut()
                     .reject(&ctx, "expected an arguments object"));
-            };
-            let encoded = ctx.json_stringify(object.clone())?;
-            let arguments = encoded
-                .map(|json| json.to_string())
-                .transpose()?
-                .unwrap_or_default();
+            }
+            let arguments = encoded_json(&ctx, value).inspect_err(|_| {
+                state.borrow_mut().rejected = Some("expected plain edit arguments");
+            })?;
             let mut state = state.borrow_mut();
             if !state.allow_edits {
                 return Err(state.reject(&ctx, "edit needs change capability"));
             }
-            if arguments.len() > MAX_EDIT_BYTES || state.edits.len() >= MAX_EDITS {
+            if arguments.len() > MAX_OPERATION_BYTES || state.edits.len() >= MAX_EDITS {
                 return Err(state.reject(&ctx, "edit size or count limit reached"));
             }
             let Ok(mut fields) =
@@ -166,8 +182,16 @@ fn execute<'js>(
             let Ok(edit) = serde_json::from_value(serde_json::Value::Object(fields)) else {
                 return Err(state.reject(&ctx, "invalid Nota edit arguments"));
             };
+            let index = state
+                .arrangement
+                .stage(&edit)
+                .map_err(|reason| state.reject(&ctx, reason))?;
             state.edits.push(edit);
-            Ok(())
+            if let Some(index) = index {
+                index.into_js(&ctx)
+            } else {
+                Ok(Value::new_undefined(ctx))
+            }
         }
     })?;
     let write_log = Function::new(ctx.clone(), {
@@ -249,9 +273,108 @@ fn execute<'js>(
     let prepare: Function = ctx.eval(include_str!("prelude.js"))?;
     let tracks = serialize(&request.tracks)?;
     let transport = serialize(&request.transport)?;
-    let operations = serialize(&OPERATIONS)?;
+    let operations = serialize(&(EDIT_OPERATIONS, READ_OPERATIONS))?;
+    let get_send = Function::new(ctx.clone(), {
+        let state = state.clone();
+        let tracks = request.tracks;
+        move |ctx: Ctx<'js>, value: Value<'js>| {
+            let encoded = encoded_json(&ctx, value)?;
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "get_send arguments exceed their size limit",
+                ));
+            }
+            let query: SendQuery = serde_json::from_str(&encoded)
+                .map_err(|_| Exception::throw_type(&ctx, "invalid get_send arguments"))?;
+            let Some(level) = usize::try_from(query.bus).ok().and_then(|bus| {
+                tracks
+                    .iter()
+                    .find(|track| track.id == query.track_id)?
+                    .sends
+                    .get(bus)
+            }) else {
+                return Ok(0.);
+            };
+            Ok(state
+                .borrow()
+                .edits
+                .iter()
+                .rev()
+                .find_map(|edit| match edit {
+                    Edit::SetSend {
+                        track_id,
+                        return_bus,
+                        level,
+                    } if *track_id == query.track_id && i32::from(*return_bus) == query.bus => {
+                        Some(level.clamp(0., 1.))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(*level))
+        }
+    })?;
+    let get_clip_data = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, value: Value<'js>, controllers: bool| {
+            let encoded = encoded_json(&ctx, value)?;
+            let (invalid, too_large) = if controllers {
+                (
+                    "invalid get_clip_controllers arguments",
+                    "get_clip_controllers arguments exceed their size limit",
+                )
+            } else {
+                (
+                    "invalid get_clip_notes arguments",
+                    "get_clip_notes arguments exceed their size limit",
+                )
+            };
+            if encoded.len() > MAX_OPERATION_BYTES {
+                return Err(Exception::throw_range(&ctx, too_large));
+            }
+            let state = state.borrow();
+            let error = |reason| Exception::throw_range(&ctx, reason);
+            let data = if controllers {
+                let query: ClipQuery<i32> = serde_json::from_str(&encoded)
+                    .map_err(|_| Exception::throw_type(&ctx, invalid))?;
+                let index = usize::try_from(query.clip_index).unwrap_or(usize::MAX);
+                serialize(
+                    &state
+                        .arrangement
+                        .controllers(query.track_id, index)
+                        .map_err(error)?,
+                )?
+            } else {
+                let query: ClipQuery<usize> = serde_json::from_str(&encoded)
+                    .map_err(|_| Exception::throw_type(&ctx, invalid))?;
+                serialize(
+                    &state
+                        .arrangement
+                        .notes(query.track_id, query.clip_index)
+                        .map_err(error)?,
+                )?
+            };
+            ctx.json_parse(data)
+        }
+    })?;
+    let get_clips = Function::new(ctx.clone(), {
+        let state = state.clone();
+        move |ctx: Ctx<'js>, track_id: u32| {
+            let state = state.borrow();
+            let clips = state
+                .arrangement
+                .clips(track_id)
+                .map_err(|reason| Exception::throw_range(&ctx, reason))?;
+            ctx.json_parse(serialize(&clips)?)
+        }
+    })?;
+    let commands = Object::new(ctx.clone())?;
+    commands.set("stage", stage)?;
+    commands.set("getSend", get_send)?;
+    commands.set("getClips", get_clips)?;
+    commands.set("getClipData", get_clip_data)?;
     let finish: Function = prepare.call((
-        stage,
+        commands,
         write_log,
         declare,
         register,
@@ -356,7 +479,7 @@ fn encoded_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Stri
         .map(Option::unwrap_or_default)
 }
 
-fn serialize(value: &impl serde::Serialize) -> rquickjs::Result<Vec<u8>> {
+fn serialize(value: &(impl serde::Serialize + ?Sized)) -> rquickjs::Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|_| Error::Unknown)
 }
 

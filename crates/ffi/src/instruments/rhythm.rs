@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ndms_effects::{Effect, ParameterInfo, builtin_parameters};
+use ndms_effects::{EFFECT_SCOPE_CAPACITY, Effect, ParameterInfo, builtin_parameters};
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
@@ -70,17 +70,13 @@ struct Device {
 
 impl Device {
     fn prepare(&self, state: &[u8], rate: u32) -> Result<Effect, NotaResult> {
-        let effect = Effect::prepare_with_state(
+        Effect::prepare_with_state(
             &json!({"builtinKind": self.kind, "params": self.values}),
             Some(state),
             rate,
             128,
         )
-        .map_err(|_| NotaResult::Unknown)?;
-        if effect.latency_frames() != 0 {
-            return Err(NotaResult::Unknown);
-        }
-        Ok(effect)
+        .map_err(|_| NotaResult::Unknown)
     }
 
     fn save_state(&self, rate: u32) -> Cow<'_, [u8]> {
@@ -612,11 +608,7 @@ pub extern "C" fn nota_rhythm_add_voice_device(
         if chain.len() >= CHAIN_LIMIT || kind < 0 {
             return Err(INVALID);
         }
-        let effect =
-            Effect::prepare(&json!({"builtinKind": kind}), rate, 128).map_err(|_| INVALID)?;
-        if effect.latency_frames() != 0 {
-            return Err(INVALID);
-        }
+        Effect::prepare(&json!({"builtinKind": kind}), rate, 128).map_err(|_| INVALID)?;
         let kind = kind as u32;
         let params = builtin_parameters(kind).ok_or(INVALID)?;
         let id = NEXT_ID
@@ -953,15 +945,7 @@ impl RhythmState {
                     .ok_or(INVALID)?;
                 effect.set(mapping.parameter, target)?;
                 if !effect.bypassed {
-                    let prepared = Effect::prepare(
-                        &json!({"builtinKind":effect.kind, "params":effect.values}),
-                        rate,
-                        128,
-                    )
-                    .map_err(|_| INVALID)?;
-                    if prepared.latency_frames() != 0 {
-                        return Err(INVALID);
-                    }
+                    effect.prepare(&effect.state, rate).map_err(|_| INVALID)?;
                 }
             }
         }
@@ -1478,8 +1462,8 @@ pub extern "C" fn nota_rhythm_voice_device_gain_reduction(
 ) -> f32 {
     access(handle, 0.0, 0.0, |engine| {
         engine
-            .rhythm_compressor(track, voice, device)
-            .map_or(0.0, ndms_effects::CompressorObserver::gain_reduction_db)
+            .rhythm_effect_observer(track, voice, device)
+            .map_or(0.0, ndms_effects::EffectObserver::gain_reduction_db)
     })
 }
 
@@ -1498,12 +1482,12 @@ pub unsafe extern "C" fn nota_rhythm_voice_device_scope(
         return 0;
     }
     access(handle, 0, 0, |engine| {
-        let Some(observer) = engine.rhythm_compressor(track, voice, device) else {
+        let Some(observer) = engine.rhythm_effect_observer(track, voice, device) else {
             return 0;
         };
-        let mut samples = [0.0; ndms_effects::COMPRESSOR_SCOPE_CAPACITY];
-        let count = observer
-            .read(&mut samples[..(capacity as usize).min(ndms_effects::COMPRESSOR_SCOPE_CAPACITY)]);
+        let mut samples = [0.0; EFFECT_SCOPE_CAPACITY];
+        let capacity = (capacity as usize).min(samples.len());
+        let count = observer.read_scope(&mut samples[..capacity]);
         unsafe { copy_output(&samples[..count], output, count) as i32 }
     })
 }
@@ -1511,6 +1495,109 @@ pub unsafe extern "C" fn nota_rhythm_voice_device_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rhythm_color_updates_latency_during_playback_and_restores_from_state() {
+        use crate::{
+            devices::nota_track_set_builtin_instrument,
+            nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
+            nota_transport_is_playing, nota_transport_play,
+            track_instrument::{
+                nota_engine_add_empty_instrument_track, nota_track_instrument_set_state_undoable,
+            },
+        };
+
+        struct Engine(*mut NotaEngine);
+        impl Drop for Engine {
+            fn drop(&mut self) {
+                nota_engine_destroy(self.0);
+            }
+        }
+        let engine = Engine(nota_engine_create());
+        let track = nota_engine_add_empty_instrument_track(engine.0);
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine.0, track, 12),
+            NotaResult::Ok
+        );
+        let color = nota_rhythm_add_voice_device(engine.0, track, 0, 27);
+        assert_eq!(
+            color, 0,
+            "Color has nonzero latency at its default settings"
+        );
+        assert_eq!(nota_transport_play(engine.0), NotaResult::Ok);
+        let mut block = [0.0; 512];
+        assert_eq!(
+            unsafe { nota_engine_render_offline_at(engine.0, block.as_mut_ptr(), 256, 48000.0) },
+            NotaResult::Ok
+        );
+
+        let read = |engine, track, capacity| {
+            let mut header = [-1.0; 2];
+            let count = unsafe {
+                nota_rhythm_voice_device_scope(
+                    engine,
+                    track,
+                    0,
+                    color,
+                    header.as_mut_ptr(),
+                    capacity,
+                )
+            };
+            (count, header)
+        };
+        assert_eq!(read(engine.0, track, 1), (0, [-1.0; 2]));
+        assert_eq!(read(engine.0, track, 2), (2, [48000.0, 1024.0]));
+        for parameter in [28, 22, 31] {
+            nota_rhythm_voice_device_param_set(engine.0, track, 0, color, parameter, 1.0);
+            assert_eq!(
+                nota_rhythm_voice_device_param_get(engine.0, track, 0, color, parameter),
+                1.0
+            );
+        }
+        assert_eq!(nota_transport_is_playing(engine.0), 1);
+        assert_eq!(read(engine.0, track, 2), (2, [48000.0, 6144.0]));
+        nota_rhythm_set_voice_device_bypassed(engine.0, track, 0, color, 1);
+        assert_eq!(
+            nota_rhythm_voice_device_bypassed(engine.0, track, 0, color),
+            1
+        );
+        assert_eq!(read(engine.0, track, 2), (2, [48000.0, 6144.0]));
+        nota_rhythm_set_voice_device_bypassed(engine.0, track, 0, color, 0);
+        assert_eq!(
+            nota_rhythm_voice_device_bypassed(engine.0, track, 0, color),
+            0
+        );
+
+        let mut bytes = Vec::new();
+        access(engine.0, (), (), |engine| {
+            let document = engine.document();
+            let instrument =
+                instrument_at(document, engine.track_index(track).unwrap(), 12).unwrap();
+            bytes = state(document, instrument).unwrap();
+        });
+        let restored = Engine(nota_engine_create());
+        let target = nota_engine_add_empty_instrument_track(restored.0);
+        assert_eq!(
+            nota_track_set_builtin_instrument(restored.0, target, 12),
+            NotaResult::Ok
+        );
+        assert_eq!(
+            unsafe {
+                nota_track_instrument_set_state_undoable(
+                    restored.0,
+                    target,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe { nota_engine_render_offline_at(restored.0, block.as_mut_ptr(), 256, 48000.0) },
+            NotaResult::Ok
+        );
+        assert_eq!(read(restored.0, target, 2), (2, [48000.0, 6144.0]));
+    }
 
     #[test]
     fn rhythm_actions_copy_and_clear_only_the_requested_cells() {

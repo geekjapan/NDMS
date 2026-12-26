@@ -714,8 +714,9 @@ impl Desktop {
         } else {
             "Save project as"
         };
+        let language = self.settings.preview().language;
         let Some(destination) =
-            files::choose_destination(dialog, &suggestion, "nota", self.parent())
+            files::choose_destination(language.text(dialog), &suggestion, "nota", self.parent())
         else {
             return false;
         };
@@ -853,15 +854,16 @@ impl Desktop {
                     ..clock.beat_to_frame(end - 1.0, options.sample_rate),
             );
         }
+        let language = self.settings.preview().language;
         let destination = match draft.mode {
             files::ExportMode::Mix => files::choose_destination(
-                "Export mix",
+                language.text("Export mix"),
                 &workspace.title(),
                 options.format.extension(),
                 self.parent(),
             ),
             files::ExportMode::Stems => {
-                files::choose_stems_destination(&draft.stems_folder, self.parent())
+                files::choose_stems_destination(&draft.stems_folder, self.parent(), language)
             }
         };
         let Some(destination) = destination else {
@@ -1158,7 +1160,9 @@ impl Desktop {
         match action {
             Action::Transition(transition) => self.request_transition(transition, ctx),
             Action::OpenPicker => {
-                if let Some(path) = files::pick_bundle(self.parent()) {
+                if let Some(path) =
+                    files::pick_bundle(self.parent(), self.settings.preview().language)
+                {
                     self.request_transition(Transition::Open(path), ctx);
                 }
             }
@@ -1457,6 +1461,7 @@ impl Desktop {
 
     fn suspend_remote(&mut self) {
         let releases = self.remote.suspend();
+        self.playback.clear_remote_mix();
         if let Some(workspace) = &self.workspace {
             for event in releases {
                 self.playback.remote_input(&workspace.session, &event);
@@ -1519,12 +1524,22 @@ impl Desktop {
         let _ = clock.seek(self.playback.beat);
         if !draining && self.remote.has_active_clients() {
             let runtime = self.playback.studio_runtime(&workspace.session, false);
-            self.remote
-                .present(&workspace.session, &runtime, self.settings.current.classic);
+            self.remote.present(
+                &workspace.session,
+                &runtime,
+                self.settings.current.classic,
+                self.playback.remote_meters(&workspace.session),
+            );
         }
         let events = self.remote.tick(&mut workspace.session, clock, selected);
         if workspace.session.stamp() != before {
             self.revision_changed(ctx);
+        }
+        if draining {
+            self.playback.clear_remote_mix();
+        } else if let Some(workspace) = &self.workspace {
+            self.playback
+                .remote_mix(&workspace.session, &self.remote.mix_previews());
         }
         for event in events
             .into_iter()

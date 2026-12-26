@@ -134,7 +134,7 @@ impl GraphReadback {
             rack.readback.bind_device_telemetry(policy);
         }
         for voice in &graph.rhythm {
-            voice.compressor.bind_device_telemetry(policy);
+            voice.observer.bind_device_telemetry(policy);
         }
         Ok(graph)
     }
@@ -420,12 +420,12 @@ impl Runtime {
             .map(|effect| &effect.observer)
     }
 
-    pub(crate) fn rhythm_compressor(
+    pub(crate) fn rhythm_effect_observer(
         &self,
         track: usize,
         voice: usize,
         slot: usize,
-    ) -> Option<&ndms_effects::CompressorObserver> {
+    ) -> Option<&ndms_effects::EffectObserver> {
         if !self.graph_is_current() {
             return None;
         }
@@ -435,7 +435,7 @@ impl Runtime {
             .find(|observer| {
                 (observer.track, observer.voice, observer.slot) == (track, voice, slot)
             })
-            .map(|observer| &observer.compressor)
+            .map(|observer| &observer.observer)
     }
 
     pub(crate) fn rack_readback(

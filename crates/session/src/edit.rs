@@ -290,20 +290,76 @@ impl<'a> Candidate<'a> {
                 length,
                 velocity,
             } => {
-                validate_span(*start, *length)?;
-                validate_number(*velocity, 0., 1., "note velocity must be between 0 and 1")?;
-                if *pitch > 127 {
-                    return Err(SessionError::InvalidEdit(
-                        "MIDI pitch must be between 0 and 127",
-                    ));
-                }
+                let note = authored_note(*pitch, *start, *length, *velocity)?;
                 let position = self.clip_position(*clip)?;
-                self.edit_notes(
-                    position,
-                    NoteEdit::Append(json!({
-                        "pitch": pitch, "start": start, "length": length, "velocity": velocity
-                    })),
-                )?;
+                self.edit_notes(position, NoteEdit::Append(&[note]))?;
+            }
+            AppendMidiNotes {
+                track,
+                index,
+                notes,
+            } => {
+                let track = self.track_index(*track)?;
+                let position = ClipPosition {
+                    track,
+                    kind: ClipKind::Midi,
+                    index: *index,
+                };
+                if self.ids.0[track]
+                    .clips(ClipKind::Midi)
+                    .get(*index)
+                    .is_none()
+                {
+                    return Err(SessionError::InvalidEdit("unknown MIDI clip index"));
+                }
+                if !notes.is_empty() {
+                    let notes = notes
+                        .iter()
+                        .map(|note| {
+                            let mut value =
+                                authored_note(note.pitch, note.start, note.length, note.velocity)?;
+                            if note.articulation != 0 {
+                                value["articulation"] = json!(note.articulation);
+                            }
+                            Ok(value)
+                        })
+                        .collect::<Result<Vec<_>, SessionError>>()?;
+                    self.edit_notes(position, NoteEdit::Append(&notes))?;
+                }
+            }
+            SetArrangementClipPlacement {
+                track,
+                index,
+                start_beat,
+                length_beats,
+            } => {
+                let position = self.track_index(*track)?;
+                let ids = &self.ids.0[position];
+                let clip = ids
+                    .clips(ClipKind::Midi)
+                    .iter()
+                    .chain(ids.clips(ClipKind::Audio))
+                    .nth(*index)
+                    .ok_or(SessionError::InvalidEdit("unknown clip index"))?;
+                let clip = clip.id;
+                if let Some(length_beats) = length_beats {
+                    crate::clip_edit::apply(
+                        self,
+                        &TrimMidiClipStart {
+                            clip,
+                            start_beat: *start_beat,
+                        },
+                    )?;
+                    crate::clip_edit::apply(
+                        self,
+                        &ResizeMidiClip {
+                            clip,
+                            length_beats: *length_beats,
+                        },
+                    )?;
+                } else {
+                    self.move_clip(clip, *track, *start_beat)?;
+                }
             }
             MoveNote { note, start } => {
                 let (position, index) = self.note_position(*note)?;
@@ -369,16 +425,8 @@ impl<'a> Candidate<'a> {
             SetNoteArticulation { note, articulation } => {
                 let (position, index) = self.note_position(*note)?;
                 let track = &self.manifest["tracks"][position.track];
-                if articulation.is_some_and(|id| {
-                    id == 0
-                        || id > u16::MAX as u32
-                        || !items(&track["articulationMap"]["articulations"])
-                            .iter()
-                            .any(|item| item["id"].as_u64() == Some(u64::from(id)))
-                }) {
-                    return Err(SessionError::InvalidEdit(
-                        "articulation is not on the note's track",
-                    ));
+                if let Some(id) = articulation {
+                    validate_articulation(track, *id)?;
                 }
                 self.edit_notes(
                     position,
@@ -450,6 +498,12 @@ impl<'a> Candidate<'a> {
             RemoveAutomationLane { track, index } => {
                 crate::curves::remove_automation(self, *track, *index)?
             }
+            ReplaceMidiControllerCurve {
+                track,
+                index,
+                controller,
+                points,
+            } => self.replace_midi_controller(*track, *index, *controller, points)?,
             SetControllerPoint {
                 clip,
                 controller,
@@ -461,7 +515,14 @@ impl<'a> Candidate<'a> {
             | MoveRackChild { .. }
             | DuplicateRackChild { .. }
             | SetRackDeviceParameter { .. } => crate::rack_edit::apply(self, command)?,
-            EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, edit)?,
+            EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, None, edit)?,
+            EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit,
+            } => {
+                crate::rack_transactions::apply(self, *rack, Some(*outer_chain), edit)?;
+            }
             CreateHostedInstrumentTrack { name, plugin_id } => {
                 self.create_track(crate::TrackKind::Instrument, name)?;
                 let track = self.ids.0.last().expect("new instrument track identity").id;
@@ -800,14 +861,93 @@ impl<'a> Candidate<'a> {
                 }
             }
         }
+        if let NoteEdit::Append(added) = &edit {
+            for peer in &peers {
+                for note in *added {
+                    if let Some(id) = note["articulation"].as_u64() {
+                        validate_articulation(&self.tracks()[peer.track], id as u32)?;
+                    }
+                }
+            }
+        }
         for peer in peers {
             let change = edit.apply(list(self.clip_mut(peer)?, "notes")?)?;
             match change {
-                NoteIdentityChange::Append => self.ids.clip_mut(peer).notes.push(NoteId::new()),
+                NoteIdentityChange::Append(count) => self
+                    .ids
+                    .clip_mut(peer)
+                    .notes
+                    .extend((0..count).map(|_| NoteId::new())),
                 NoteIdentityChange::Delete(index) => {
                     self.ids.clip_mut(peer).notes.remove(index);
                 }
                 NoteIdentityChange::Keep => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_midi_controller(
+        &mut self,
+        track: TrackId,
+        index: usize,
+        controller: u16,
+        points: &[(f64, f64)],
+    ) -> Result<(), SessionError> {
+        if matches!(controller, 6 | 38 | 96..=101 | 120..=127 | 130..) {
+            return Err(SessionError::InvalidEdit(
+                "unknown or reserved MIDI controller",
+            ));
+        }
+        let min = if controller == 128 { -1. } else { 0. };
+        if points.iter().any(|(beat, value)| {
+            !(-64. ..=100_000_000.).contains(beat) || !(min..=1.).contains(value)
+        }) || points.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(SessionError::InvalidEdit("invalid MIDI controller points"));
+        }
+        let track = self.track_index(track)?;
+        if self.ids.0[track].clips(ClipKind::Midi).get(index).is_none() {
+            return Err(SessionError::InvalidEdit("unknown MIDI clip index"));
+        }
+        let position = ClipPosition {
+            track,
+            kind: ClipKind::Midi,
+            index,
+        };
+        let clip = self.clip_mut(position)?;
+        if clip["controllers"].is_null() {
+            if points.is_empty() {
+                return Ok(());
+            }
+            clip["controllers"] = json!([]);
+        }
+
+        // Controller edits are local to this clip, including when its notes have a source link.
+        let curves = list(clip, "controllers")?;
+        let existing = curves.iter().position(|curve| {
+            curve["ctl"] == controller
+                && (curve["channel"].is_null() || matches!(curve["channel"].as_u64(), Some(0 | 1)))
+        });
+        if points.is_empty() {
+            if let Some(existing) = existing {
+                curves.remove(existing);
+            }
+        } else {
+            let (beats, values): (Vec<_>, Vec<_>) = points.iter().copied().unzip();
+            let curve = json!({"ctl":controller,"beats":beats,"values":values});
+            if let Some(existing) = existing {
+                curves[existing] = curve;
+            } else {
+                let position = curves
+                    .iter()
+                    .position(|curve| {
+                        curve["ctl"]
+                            .as_u64()
+                            .is_some_and(|id| id > u64::from(controller))
+                    })
+                    .unwrap_or(curves.len());
+                curves.insert(position, curve);
             }
         }
         Ok(())
@@ -894,6 +1034,31 @@ pub(crate) fn validate_span(start: f64, length: f64) -> Result<(), SessionError>
     if length <= 0. || !(start + length).is_finite() {
         return Err(SessionError::InvalidEdit(
             "length must define a finite positive span",
+        ));
+    }
+    Ok(())
+}
+
+fn authored_note(pitch: u8, start: f64, length: f64, velocity: f64) -> Result<Value, SessionError> {
+    validate_span(start, length)?;
+    validate_number(velocity, 0., 1., "note velocity must be between 0 and 1")?;
+    if pitch > 127 {
+        return Err(SessionError::InvalidEdit(
+            "MIDI pitch must be between 0 and 127",
+        ));
+    }
+    Ok(json!({ "pitch": pitch, "start": start, "length": length, "velocity": velocity }))
+}
+
+fn validate_articulation(track: &Value, id: u32) -> Result<(), SessionError> {
+    if id == 0
+        || id > u16::MAX as u32
+        || !items(&track["articulationMap"]["articulations"])
+            .iter()
+            .any(|item| item["id"].as_u64() == Some(u64::from(id)))
+    {
+        return Err(SessionError::InvalidEdit(
+            "articulation is not on the note's track",
         ));
     }
     Ok(())
@@ -1011,7 +1176,7 @@ enum NoteEdit<'a> {
         key: &'static str,
         value: Value,
     },
-    Append(Value),
+    Append(&'a [Value]),
     Move {
         index: usize,
         start: f64,
@@ -1032,7 +1197,7 @@ enum NoteEdit<'a> {
 
 enum NoteIdentityChange {
     Keep,
-    Append,
+    Append(usize),
     Delete(usize),
 }
 
@@ -1068,9 +1233,9 @@ impl NoteEdit<'_> {
                 }
                 Ok(NoteIdentityChange::Keep)
             }
-            Self::Append(ref note) => {
-                notes.push(note.clone());
-                Ok(NoteIdentityChange::Append)
+            Self::Append(added) => {
+                notes.extend_from_slice(added);
+                Ok(NoteIdentityChange::Append(added.len()))
             }
             Self::Move { index, start } => {
                 set_number(&mut notes[index], "start", start, 0.)?;
@@ -1080,7 +1245,7 @@ impl NoteEdit<'_> {
                 let mut copy = notes[index].clone();
                 set_number(&mut copy, "start", start, 0.)?;
                 notes.push(copy);
-                Ok(NoteIdentityChange::Append)
+                Ok(NoteIdentityChange::Append(1))
             }
             Self::Delete { index } => {
                 notes.remove(index);

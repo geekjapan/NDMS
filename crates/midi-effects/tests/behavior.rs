@@ -298,7 +298,7 @@ fn named_original_preset_and_unsupported_state_are_distinct() {
         json!({"kind":6}),
         json!({"kind":4,"slug":"random"}),
         json!({"kind":4,"state":"some/opaque/blob"}),
-        json!({"kind":0,"ccDestDevice":-1,"ccDestChain":0,"ccDestParam":3}),
+        json!({"kind":0,"ccDestDevice":"-1","ccDestChain":0,"ccDestParam":3}),
     ] {
         assert!(
             MidiChain::prepare(
@@ -308,6 +308,24 @@ fn named_original_preset_and_unsupported_state_are_distinct() {
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn arp_keeps_the_hosts_nested_cc_address() {
+    let authored = json!({
+        "kind":0,"ccDestDevice":-1,"ccDestChain":1,"ccDestSlot":2,"ccDestParam":3,"ccDepth":0.6
+    });
+    let chain = prepare(json!([authored]));
+    let saved = chain.device_state(0).unwrap();
+    for field in [
+        "ccDestDevice",
+        "ccDestChain",
+        "ccDestSlot",
+        "ccDestParam",
+        "ccDepth",
+    ] {
+        assert_eq!(saved[field], authored[field]);
     }
 }
 
@@ -464,4 +482,31 @@ fn export_tail_accounts_for_delays_and_arp_hold() {
     assert_eq!(chain.tail_frames(0.0), None);
     assert!(chain.set_bypassed(0, true));
     assert_eq!(chain.tail_frames(0.0), Some(0));
+}
+
+#[test]
+fn a_chased_live_chord_released_in_frame_zero_keeps_its_last_edge() {
+    let mut fx = prepare(json!([{"kind":1,"params":defaults(MidiEffectKind::Chord)}]));
+    let id = (1_u64 << 63) | 13;
+    let on = note(0, true, 62, 100, id);
+    let off = note(0, false, 62, 0, id);
+    let result = run(&mut fx, 0, 128, &[on, off]);
+    assert!(matches!(
+        result.first().map(|e| e.kind),
+        Some(MidiEventKind::NoteOn { .. })
+    ));
+    assert!(matches!(
+        result.last().map(|e| e.kind),
+        Some(MidiEventKind::NoteOff { .. })
+    ));
+    run(&mut fx, 128, 128, &[on]);
+    let result = run(&mut fx, 256, 128, &[off, on]);
+    assert!(matches!(
+        result.first().map(|e| e.kind),
+        Some(MidiEventKind::NoteOff { .. })
+    ));
+    assert!(matches!(
+        result.last().map(|e| e.kind),
+        Some(MidiEventKind::NoteOn { .. })
+    ));
 }

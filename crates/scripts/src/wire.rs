@@ -2,12 +2,15 @@
 
 use std::time::Duration;
 
-use ndms_session::{Command, TrackId};
+use ndms_session::{Command, SessionNote, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::arrangement::Arrangement;
+use crate::controller::{ControllerPoint, replacement};
 use crate::{ListenerSpec, ScriptError, StopMode, ToolDeclaration};
 
+const RETURN_BUSES: usize = 4;
 pub(crate) const MAX_SOURCE: usize = 256 * 1024;
 pub(crate) const MAX_ARGUMENTS: usize = 16 * 1024;
 pub(crate) const MAX_TRACKS: usize = 1024;
@@ -42,19 +45,23 @@ pub(crate) struct Request {
     pub arguments: Value,
     pub tracks: Vec<Track>,
     pub transport: Transport,
+    pub arrangement: Arrangement,
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Track {
     pub id: u32,
     name: String,
+    color_index: i32,
     volume: f64,
     pan: f64,
     muted: bool,
     soloed: bool,
     #[serde(rename = "type")]
     kind: String,
+    return_index: Option<usize>,
+    pub sends: [f64; RETURN_BUSES],
 }
 
 impl Track {
@@ -67,6 +74,10 @@ impl Track {
                 .chars()
                 .take(256)
                 .collect(),
+            color_index: track["colorIndex"]
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .unwrap_or(-1),
             volume: track["volume"].as_f64().unwrap_or(1.),
             pan: track["pan"].as_f64().unwrap_or(0.),
             muted: track["mute"].as_bool().unwrap_or(false),
@@ -79,6 +90,10 @@ impl Track {
                 _ => "unknown",
             }
             .into(),
+            return_index: track["returnIndex"]
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok()),
+            sends: std::array::from_fn(|bus| track["sends"][bus].as_f64().unwrap_or(0.)),
         }
     }
 }
@@ -124,28 +139,103 @@ pub(crate) struct Output {
     deny_unknown_fields
 )]
 pub(crate) enum Edit {
-    RenameTrack { track_id: u32, name: String },
-    SetTrackVolume { track_id: u32, volume: f64 },
-    SetTrackPan { track_id: u32, pan: f64 },
-    SetTrackMute { track_id: u32, mute: bool },
-    SetTrackSolo { track_id: u32, solo: bool },
-    SetTempo { bpm: f64 },
+    RenameTrack {
+        track_id: u32,
+        name: String,
+    },
+    SetTrackColor {
+        track_id: u32,
+        color_index: i32,
+    },
+    SetTrackVolume {
+        track_id: u32,
+        volume: f64,
+    },
+    SetTrackPan {
+        track_id: u32,
+        pan: f64,
+    },
+    SetTrackMute {
+        track_id: u32,
+        mute: bool,
+    },
+    SetTrackSolo {
+        track_id: u32,
+        solo: bool,
+    },
+    SetSend {
+        track_id: u32,
+        return_bus: u8,
+        level: f64,
+    },
+    SetTempo {
+        bpm: f64,
+    },
+    AddMidiClip {
+        track_id: u32,
+        start_beat: f64,
+        length_beats: f64,
+    },
+    AddNotes {
+        track_id: u32,
+        clip_index: usize,
+        #[serde(deserialize_with = "note_arguments")]
+        notes: Vec<SessionNote>,
+    },
+    SetClipController {
+        track_id: u32,
+        clip_index: usize,
+        ctl: String,
+        points: Vec<ControllerPoint<f64>>,
+    },
+    MoveClip {
+        track_id: u32,
+        clip_index: usize,
+        new_start_beat: f64,
+    },
+    TrimClip {
+        track_id: u32,
+        clip_index: usize,
+        new_start_beat: f64,
+        new_length_beats: f64,
+    },
 }
 
-pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
+pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ("rename_track", &["trackId", "name"]),
+    ("set_track_color", &["trackId", "colorIndex"]),
     ("set_track_volume", &["trackId", "volume"]),
     ("set_track_pan", &["trackId", "pan"]),
     ("set_track_mute", &["trackId", "mute"]),
     ("set_track_solo", &["trackId", "solo"]),
+    ("set_send", &["trackId", "returnBus", "level"]),
     ("set_tempo", &["bpm"]),
+    ("add_midi_clip", &["trackId", "startBeat", "lengthBeats"]),
+    ("add_notes", &["trackId", "clipIndex", "notes"]),
+    (
+        "set_clip_controller",
+        &["trackId", "clipIndex", "ctl", "points"],
+    ),
+    ("move_clip", &["trackId", "clipIndex", "newStartBeat"]),
+    (
+        "trim_clip",
+        &["trackId", "clipIndex", "newStartBeat", "newLengthBeats"],
+    ),
+];
+
+pub(crate) const READ_OPERATIONS: &[(&str, &[&str])] = &[
     ("get_overview", &[]),
     ("get_transport", &[]),
+    ("list_returns", &[]),
+    ("get_send", &["trackId", "bus"]),
+    ("get_clip_notes", &["trackId", "clipIndex"]),
+    ("get_clip_controllers", &["trackId", "clipIndex"]),
 ];
 
 pub(crate) fn operation_fields(operation: &str) -> Option<&'static [&'static str]> {
-    OPERATIONS
+    EDIT_OPERATIONS
         .iter()
+        .chain(READ_OPERATIONS)
         .find(|(name, _)| *name == operation)
         .map(|(_, fields)| *fields)
 }
@@ -162,6 +252,13 @@ impl Edit {
             Self::RenameTrack { track_id, name } => Command::RenameTrack {
                 track: track(track_id)?,
                 name,
+            },
+            Self::SetTrackColor {
+                track_id,
+                color_index,
+            } => Command::SetTrackColor {
+                track: track(track_id)?,
+                color_index,
             },
             Self::SetTrackVolume { track_id, volume } => {
                 if !(0. ..=1.).contains(&volume) {
@@ -184,7 +281,99 @@ impl Edit {
                 track: track(track_id)?,
                 value: solo,
             },
+            Self::SetSend {
+                track_id,
+                return_bus,
+                level,
+            } => Command::SetSend {
+                track: track(track_id)?,
+                bus: return_bus,
+                value: level.clamp(0., 1.),
+            },
             Self::SetTempo { bpm } => Command::SetTempo { bpm },
+            Self::AddMidiClip {
+                track_id,
+                start_beat,
+                length_beats,
+            } => Command::CreateMidiClip {
+                track: track(track_id)?,
+                start_beat: start_beat.max(0.),
+                length_beats: length_beats.max(0.25),
+            },
+            Self::AddNotes {
+                track_id,
+                clip_index,
+                notes,
+            } => Command::AppendMidiNotes {
+                track: track(track_id)?,
+                index: clip_index,
+                notes,
+            },
+            Self::SetClipController {
+                track_id,
+                clip_index,
+                ctl,
+                points,
+            } => {
+                let (controller, points) =
+                    replacement(&ctl, &points).map_err(ScriptError::Input)?;
+                Command::ReplaceMidiControllerCurve {
+                    track: track(track_id)?,
+                    index: clip_index,
+                    controller,
+                    points: points
+                        .into_iter()
+                        .map(|point| (point.beat, f64::from(point.value)))
+                        .collect(),
+                }
+            }
+            Self::MoveClip {
+                track_id,
+                clip_index,
+                new_start_beat,
+            } => Command::SetArrangementClipPlacement {
+                track: track(track_id)?,
+                index: clip_index,
+                start_beat: new_start_beat.max(0.),
+                length_beats: None,
+            },
+            Self::TrimClip {
+                track_id,
+                clip_index,
+                new_start_beat,
+                new_length_beats,
+            } => Command::SetArrangementClipPlacement {
+                track: track(track_id)?,
+                index: clip_index,
+                start_beat: new_start_beat.max(0.),
+                length_beats: Some(new_length_beats.max(0.25)),
+            },
         })
     }
+}
+
+fn note_arguments<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<SessionNote>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NoteInput {
+        pitch: u8,
+        start: f64,
+        length: f64,
+        velocity: f64,
+        #[serde(default)]
+        articulation: u32,
+    }
+
+    Ok(Vec::<NoteInput>::deserialize(deserializer)?
+        .into_iter()
+        .map(|note| SessionNote {
+            pitch: note.pitch,
+            start: note.start,
+            length: note.length,
+            velocity: note.velocity.clamp(0., 1.),
+            articulation: note.articulation,
+        })
+        .collect())
 }

@@ -9,7 +9,11 @@ use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
 use super::{BAD, add, matching_track, midi_roles::copy_text, optional_text};
 
-pub(super) const EXTERNAL_KIND: i32 = 19;
+pub(crate) const EXTERNAL_KIND: i32 = 19;
+
+pub(crate) fn unrouted_instrument() -> Value {
+    json!({"kind":EXTERNAL_KIND,"externalMidi":{"channel":1}})
+}
 
 fn settings(engine: &Engine, track: i32) -> Result<&Value, NotaResult> {
     let index = matching_track(engine, track, EXTERNAL_KIND)?;
@@ -18,12 +22,7 @@ fn settings(engine: &Engine, track: i32) -> Result<&Value, NotaResult> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_add_external_midi_track(handle: *mut NotaEngine) -> i32 {
-    access(handle, 0, 0, |engine| {
-        add(
-            engine,
-            json!({"kind":EXTERNAL_KIND,"externalMidi":{"channel":1}}),
-        )
-    })
+    access(handle, 0, 0, |engine| add(engine, unrouted_instrument()))
 }
 
 /// # Safety
@@ -117,4 +116,33 @@ pub extern "C" fn nota_external_midi_dropped(handle: *const NotaEngine, track: i
     access(handle, 0, 0, |engine| {
         settings(engine, track).map_or(0, |row| engine.runtime.external_midi.dropped(track, row))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        devices::{nota_track_instrument_kind, nota_track_set_builtin_instrument},
+        nota_engine_create, nota_engine_destroy,
+        plugin_host::device::nota_plugin_param_count,
+        track_instrument::nota_engine_add_instrument_track,
+    };
+
+    #[test]
+    fn builtin_external_midi_replaces_synth_with_no_knob_targets() {
+        let engine = nota_engine_create();
+        let track = nota_engine_add_instrument_track(engine);
+        assert!(track > 0);
+        assert!(nota_plugin_param_count(engine, track, -1) > 0);
+
+        assert_eq!(
+            nota_track_set_builtin_instrument(engine, track, EXTERNAL_KIND),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_instrument_kind(engine, track), EXTERNAL_KIND);
+        assert_eq!(nota_plugin_param_count(engine, track, -1), 0);
+        assert_eq!(nota_external_midi_channel(engine, track), 1);
+        assert_eq!(nota_external_midi_status(engine, track), 0);
+        nota_engine_destroy(engine);
+    }
 }

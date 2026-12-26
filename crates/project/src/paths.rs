@@ -7,6 +7,19 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::ProjectError;
 
+// Nota BundleContent.cs uses the first 16 digest bytes in lowercase hex.
+fn prefix(digest: &[u8; 32]) -> u128 {
+    u128::from_be_bytes(*digest.first_chunk().unwrap())
+}
+
+pub fn sample_reference(digest: &[u8; 32]) -> String {
+    format!("samples/{:032x}.wav", prefix(digest))
+}
+
+pub fn plugin_state_reference(digest: &[u8; 32]) -> String {
+    format!("plugin-states/{:032x}.bin", prefix(digest))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SearchRoot {
     supplied: PathBuf,

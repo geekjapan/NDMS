@@ -19,6 +19,7 @@ const MIDI_PITCHES: usize = 128;
 pub struct LiveMidiEvent {
     event: MidiEvent,
     addressed_controller: bool,
+    replayed: bool,
     excluded_rack_chains: u128,
 }
 
@@ -27,8 +28,13 @@ impl LiveMidiEvent {
         Self {
             event,
             addressed_controller: false,
+            replayed: false,
             excluded_rack_chains: 0,
         }
+    }
+
+    pub(super) fn replays(self, event: MidiEvent) -> bool {
+        self.replayed && self.event == event
     }
 
     pub(crate) fn excludes_rack_event(self, chain: usize, event: &MidiEvent) -> bool {
@@ -68,6 +74,7 @@ impl LiveMidiEvent {
         Self {
             event,
             addressed_controller: true,
+            replayed: false,
             excluded_rack_chains: 0,
         }
     }
@@ -602,7 +609,9 @@ impl Renderer {
         for item in events {
             if let MidiEventKind::NoteOff { note_id, .. } = item.event.kind {
                 live.pending.retain(|queued| {
-                    queued.event.track != item.event.track
+                    // A replay stands in for a press already owned by the old renderer.
+                    queued.replayed
+                        || queued.event.track != item.event.track
                         || queued.event.channel != item.event.channel
                         || !matches!(queued.event.kind, MidiEventKind::NoteOn { note_id: held, .. } if held == note_id)
                 });
@@ -668,6 +677,7 @@ impl Renderer {
             .any(|queued| queued.event == event.event)
         {
             event.excluded_rack_chains = excluded_rack_chains;
+            event.replayed = true;
             let _ = self.queue_live_midi(&[event]);
         }
     }

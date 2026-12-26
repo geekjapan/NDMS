@@ -336,6 +336,14 @@ impl Renderer {
         self.tempo.frame_to_beat(self.position, self.sample_rate)
     }
 
+    /// Carry insert tails and compensation across a gate update with unchanged routing and inserts.
+    pub fn continue_gate_audio(&mut self, previous: &mut Self) {
+        if self.sample_rate == previous.sample_rate && self.position == previous.position {
+            self.mixer.continue_delays(&mut previous.mixer);
+            self.effects.continue_unchanged(&mut previous.effects);
+        }
+    }
+
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
     pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
         self.continue_session_rows(previous, None)

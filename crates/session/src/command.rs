@@ -431,6 +431,19 @@ pub enum Command {
         length: f64,
         velocity: f64,
     },
+    /// Append authored notes to an arrangement MIDI clip in the current candidate.
+    AppendMidiNotes {
+        track: TrackId,
+        index: usize,
+        notes: Vec<SessionNote>,
+    },
+    /// Move a clip on its track by catalog index (MIDI first), or trim MIDI if length is given.
+    SetArrangementClipPlacement {
+        track: TrackId,
+        index: usize,
+        start_beat: f64,
+        length_beats: Option<f64>,
+    },
     MoveNote {
         note: NoteId,
         start: f64,
@@ -649,6 +662,13 @@ pub enum Command {
         track: Option<TrackId>,
         index: usize,
     },
+    /// Replace one channel-one curve on the addressed arrangement clip. Points are (beat, value).
+    ReplaceMidiControllerCurve {
+        track: TrackId,
+        index: usize,
+        controller: u16,
+        points: Vec<(f64, f64)>,
+    },
     SetControllerPoint {
         clip: ClipId,
         controller: u16,
@@ -689,6 +709,11 @@ pub enum Command {
     },
     EditRack {
         rack: DeviceId,
+        edit: crate::RackEdit,
+    },
+    EditNestedDrumRack {
+        rack: DeviceId,
+        outer_chain: usize,
         edit: crate::RackEdit,
     },
     #[serde(skip)]

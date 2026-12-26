@@ -6,6 +6,7 @@ use eframe::egui::{self, Button, Key, Label, Response, RichText, Stroke, Ui};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
+use crate::settings::Language;
 use crate::song::array;
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
 
@@ -171,36 +172,52 @@ impl SessionGrid {
         stamp: Stamp,
         held: &mut Option<HeldSlot>,
         edit: &mut Option<Target>,
+        language: Language,
     ) -> StudioInput {
+        let tr = |s: &'static str| language.text(s);
         let mut input = StudioInput::default();
         let launch = runtime.launch.as_ref().ok();
         theme::panel(PANEL, 10, 7).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(theme::strong("Session", 16.0));
+                ui.label(theme::strong(tr("Session"), 16.0));
                 ui.add_space(5.0);
                 ui.label(theme::secondary(if self.launch_quant == 0.0 {
-                    "Launch · immediate".to_owned()
+                    tr("Launch · immediate").to_owned()
                 } else {
-                    format!("Launch · {} beats", self.launch_quant)
+                    match language {
+                        Language::English => format!("Launch · {} beats", self.launch_quant),
+                        Language::Japanese => format!("起動 · {} 拍", self.launch_quant),
+                    }
                 }));
                 ui.label(theme::secondary(if self.follow {
-                    "Follow on"
+                    tr("Follow on")
                 } else {
-                    "Follow off"
+                    tr("Follow off")
                 }));
                 ui.add_enabled_ui(!runtime.session_recording, |ui| {
                     egui::ComboBox::from_id_salt("session-take-length")
                         .selected_text(if self.record_length > 0.0 {
-                            format!("Record · {} beats", self.record_length)
+                            match language {
+                                Language::English => {
+                                    format!("Record · {} beats", self.record_length)
+                                }
+                                Language::Japanese => format!("録音 · {} 拍", self.record_length),
+                            }
                         } else {
-                            "Record · open".into()
+                            tr("Record · open").into()
                         })
                         .show_ui(ui, |ui| {
                             for beats in [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
                                 let label = if beats == 0.0 {
-                                    "Open".into()
+                                    match language {
+                                        Language::English => "Open".into(),
+                                        Language::Japanese => "長さ未指定".into(),
+                                    }
                                 } else {
-                                    format!("{beats} beats")
+                                    match language {
+                                        Language::English => format!("{beats} beats"),
+                                        Language::Japanese => format!("{beats} 拍"),
+                                    }
                                 };
                                 if ui
                                     .selectable_label(beats == self.record_length, label)
@@ -222,7 +239,7 @@ impl SessionGrid {
                 if ui
                     .add_enabled(
                         launch.is_some(),
-                        theme::quiet_button("Return to Arrangement"),
+                        theme::quiet_button(tr("Return to Arrangement")),
                     )
                     .clicked()
                 {
@@ -231,9 +248,9 @@ impl SessionGrid {
                 if ui
                     .add_enabled(
                         launch.is_some_and(|runtime| runtime.slots.is_some()),
-                        theme::quiet_button("Stop All"),
+                        theme::quiet_button(tr("Stop All")),
                     )
-                    .on_hover_text("Queue stops for all Session tracks.")
+                    .on_hover_text(tr("Queue stops for all Session tracks."))
                     .clicked()
                 {
                     input.playback = Some(StudioPlayback::StopAll);
@@ -241,7 +258,7 @@ impl SessionGrid {
                 if ui
                     .add_enabled(
                         self.scene_count < MAX_SCENES && !runtime.session_recording,
-                        theme::quiet_button("New scene"),
+                        theme::quiet_button(tr("New scene")),
                     )
                     .clicked()
                 {
@@ -249,33 +266,39 @@ impl SessionGrid {
                         scene: self.scene_count,
                     });
                 }
-                if ui.add(theme::quiet_button("Session settings…")).clicked() {
+                if ui
+                    .add(theme::quiet_button(tr("Session settings…")))
+                    .clicked()
+                {
                     *edit = Some(Target::Settings);
                 }
-                if runtime.connectable && ui.add(theme::primary_button("Start playback")).clicked()
+                if runtime.connectable
+                    && ui
+                        .add(theme::primary_button(tr("Start playback")))
+                        .clicked()
                 {
                     input.start_playback = true;
                 }
                 if runtime.session_recording {
                     if ui
-                        .add(theme::primary_button("Stop Session recording"))
+                        .add(theme::primary_button(tr("Stop Session recording")))
                         .clicked()
                     {
                         input.stop_session_recording = true;
                     }
-                } else if ui.add(theme::quiet_button("Record Session…")).clicked() {
+                } else if ui.add(theme::quiet_button(tr("Record Session…"))).clicked() {
                     input.open_session_recording = true;
                 }
             });
             if let Err(error) = &runtime.launch {
-                ui.label(theme::secondary(error).color(WARNING));
+                ui.label(theme::secondary(language.text(error)).color(WARNING));
             } else if let Some(error) = launch.and_then(|launch| launch.scene_error.as_deref()) {
                 ui.label(theme::secondary(error).color(WARNING));
             }
         });
 
         if self.scene_count == 0 {
-            ui.label(theme::secondary("This project has no scenes."));
+            ui.label(theme::secondary(tr("This project has no scenes.")));
             return input;
         }
 
@@ -286,10 +309,12 @@ impl SessionGrid {
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         [SCENE_WIDTH, 28.0],
-                        Label::new(theme::strong("Scene", 13.0)),
+                        Label::new(theme::strong(tr("Scene"), 13.0)),
                     );
                     for track in &self.tracks {
-                        ui.push_id(track.id, |ui| show_track(ui, track, launch, &mut input));
+                        ui.push_id(track.id, |ui| {
+                            show_track(ui, track, launch, &mut input, language)
+                        });
                     }
                 });
                 ui.separator();
@@ -600,6 +625,7 @@ fn show_track(
     track: &TrackColumn,
     launch: Option<&StudioLaunch>,
     input: &mut StudioInput,
+    language: Language,
 ) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -618,7 +644,7 @@ fn show_track(
                 launch.is_some_and(|runtime| {
                     runtime.slots.is_some() && (track.midi || track.audio && runtime.audio_slots)
                 }),
-                |ui| ui.add_sized([45.0, 28.0], Button::new("Stop")),
+                |ui| ui.add_sized([45.0, 28.0], Button::new(language.text("Stop"))),
             )
             .inner
             .on_hover_text(format!("Queue a stop on {}", track.name));
@@ -626,7 +652,10 @@ fn show_track(
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 stop.enabled(),
-                format!("Stop {}", track.name),
+                match language {
+                    Language::English => format!("Stop {}", track.name),
+                    Language::Japanese => format!("{} を停止", track.name),
+                },
             )
         });
         if stop.clicked() {

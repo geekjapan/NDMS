@@ -8,7 +8,8 @@ use std::{
 };
 
 use ndms_assistant::{
-    AssistantError, Cancellation, Decision, LocalModel, Mode, propose_act, search_manual,
+    AssistantError, Cancellation, Decision, LocalModel, Mode, act_prompt, preview_model_act,
+    propose_act, search_manual,
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, SessionError};
@@ -294,27 +295,31 @@ fn rejects_redirect_to_another_loopback_listener() {
 
 #[test]
 fn model_edits_are_bounded_to_the_selected_track_and_require_confirmation() {
-    use ndms_assistant::{act_prompt, preview_model_act};
-
     let mut session = fixture();
     let original = session.document().manifest().clone();
     let first = session.stamp();
     let track = session.track_id(0).unwrap();
     let cancel = Cancellation::default();
-    let prompt = act_prompt("Rename selected track.", 120.0, "Impulse", 0.5);
-    assert!(prompt.contains(r#"{"bpm":120.0,"name":"Impulse","volume":0.5}"#));
     for invalid in [
         r#"{"name":"Replaced","track":44}"#,
         r#"{"code":"return false;"}"#,
         r#"{"path":"/do/not/read"}"#,
         r#"{"name":"one","name":"another"}"#,
         r#"{"name":"unterminated}"#,
+        r#"{"mute":"false"}"#,
+        r#"{"solo":1}"#,
+        r#"{"pan":0,"pan":1}"#,
+        r#"{"mute":true,"solo":true}"#,
     ] {
         assert!(matches!(
             preview_model_act(&session, first, track, invalid, &cancel),
             Err(AssistantError::InvalidModelResponse)
         ));
     }
+    assert!(matches!(
+        preview_model_act(&session, first, track, r#"{"pan":1.01}"#, &cancel),
+        Err(AssistantError::Session(SessionError::InvalidEdit(_)))
+    ));
     assert!(!session.can_undo());
     let output = "```json\n{\"name\":\"Copper\",\"bpm\":126}\n```";
     let preview = preview_model_act(&session, first, track, output, &cancel).unwrap();
@@ -341,6 +346,92 @@ fn model_edits_are_bounded_to_the_selected_track_and_require_confirmation() {
 }
 
 #[test]
+fn model_mix_request_discloses_only_selected_metadata_and_applies_as_one_edit() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "transport": {"bpm": 132},
+            "tracks": [
+                {"type": 0, "name": "Other fixture track"},
+                {"type": 0, "name": "Selected fixture track", "volume": 0.5,
+                 "pan": 0.25, "mute": false, "solo": true, "muteBeforeSolo": true}
+            ]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(project);
+    let original = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let track = session.track_id(1).unwrap();
+    let request = "Unsolo and unmute the selected track. Pan it halfway left.";
+    let prompt = act_prompt(request, &session, track).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model = LocalModel::openai_compatible(listener.local_addr().unwrap(), "fixture").unwrap();
+
+    let disclosed = prompt.clone();
+    let server = thread::spawn(move || {
+        for reply in ["not a draft", r#"{"solo":false,"mute":false,"pan":-0.5}"#] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let sent = read_request_at(&mut stream, "/v1/chat/completions");
+            assert_eq!(
+                sent,
+                json!({
+                    "model": "fixture", "temperature": 0, "max_tokens": 48, "stream": false,
+                    "messages": [{"role": "user", "content": disclosed}]
+                })
+            );
+            let sent_prompt = sent["messages"][0]["content"].as_str().unwrap();
+            let (instructions, payload) = sent_prompt.split_once("Current metadata: ").unwrap();
+            let (metadata, user_request) = payload.split_once("\nUser request: ").unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(metadata).unwrap(),
+                json!({
+                    "bpm": 132.0, "name": "Selected fixture track", "volume": 0.5,
+                    "pan": 0.25, "mute": false, "solo": true
+                })
+            );
+            assert_eq!(user_request, request);
+            assert!(!instructions.contains("Other fixture track"));
+            write_model_reply(
+                &mut stream,
+                &json!({"choices": [{"message": {"content": reply}}]}).to_string(),
+            );
+        }
+    });
+    let cancel = Cancellation::default();
+    let reply = model.reply(&prompt, &cancel).unwrap();
+    assert!(matches!(
+        preview_model_act(&session, stamp, track, &reply, &cancel),
+        Err(AssistantError::InvalidModelResponse)
+    ));
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+
+    let reply = model.reply(&prompt, &cancel).unwrap();
+    server.join().unwrap();
+    let preview = preview_model_act(&session, stamp, track, &reply, &cancel).unwrap();
+    let after_track = &preview.preview_manifest()["tracks"][1];
+    assert_eq!(after_track["pan"], -0.5);
+    assert_eq!(after_track["mute"], false);
+    assert_eq!(after_track["solo"], false);
+    assert_eq!(
+        preview.preview_manifest()["tracks"][0],
+        original["tracks"][0]
+    );
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+    let after = preview
+        .resolve(&mut session, Decision::Confirm, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.revision, stamp.revision + 1);
+    assert_eq!(session.document().manifest()["tracks"][1]["pan"], -0.5);
+    assert_eq!(session.document().manifest()["tracks"][1]["mute"], false);
+    assert_eq!(session.document().manifest()["tracks"][1]["solo"], false);
+    session.undo(after).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn openai_compatible_only_sends_text_to_the_approved_loopback_address() {
     assert!(matches!(
         LocalModel::openai_compatible("192.0.2.1:1".parse().unwrap(), "fixture"),
@@ -354,6 +445,15 @@ fn openai_compatible_only_sends_text_to_the_approved_loopback_address() {
     assert!(matches!(
         route.reply("Synthetic text", &cancelled),
         Err(AssistantError::Cancelled)
+    ));
+    let oversized = "あ".repeat(1_367);
+    assert!(matches!(
+        LocalModel::validate_prompt(&oversized),
+        Err(AssistantError::Limit(_))
+    ));
+    assert!(matches!(
+        route.reply(&oversized, &Cancellation::default()),
+        Err(AssistantError::Limit(_))
     ));
     listener.set_nonblocking(true).unwrap();
     assert_eq!(

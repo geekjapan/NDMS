@@ -10,6 +10,13 @@ use serde_json::Value;
 
 use crate::{MIX_FRAMES, RenderError};
 
+impl crate::Renderer {
+    /// Post-MIDI-effect sources feeding an insert's key input.
+    pub fn midi_key_sources(&self) -> impl Iterator<Item = usize> + '_ {
+        self.effects.midi_keys.sources()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MidiKeys(Vec<Key>);
 

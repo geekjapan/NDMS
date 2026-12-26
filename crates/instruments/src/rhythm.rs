@@ -4,7 +4,7 @@
 
 use std::f64::consts::TAU;
 
-use ndms_effects::{CompressorObserver, Effect, Frame, ProcessContext};
+use ndms_effects::{Effect, EffectObserver, Frame, ProcessContext};
 use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -105,7 +105,7 @@ struct State {
     values: [f32; COUNT],
     pattern: Pattern,
     samples: [bool; PADS],
-    effects: [Vec<(usize, Effect)>; PADS],
+    effects: [Vec<VoiceInsert>; PADS],
 }
 
 impl State {
@@ -217,12 +217,17 @@ impl State {
             return Err(InstrumentError::Invalid("Rhythm state trailing bytes"));
         }
         for (chain, effects) in state.effects.iter_mut().zip(pad_effects) {
-            for (slot, effect) in effects
-                .into_iter()
-                .enumerate()
-                .filter(|(_, effect)| !effect.bypassed)
-            {
-                chain.push((slot, effect.prepare(sample_rate)?));
+            for (slot, effect) in effects.into_iter().enumerate() {
+                let bypassed = effect.bypassed;
+                match effect.prepare(sample_rate) {
+                    Ok(effect) => chain.push(VoiceInsert {
+                        slot,
+                        bypassed,
+                        effect,
+                    }),
+                    Err(_) if bypassed => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(state)
@@ -234,6 +239,12 @@ struct PadEffect<'a> {
     bypassed: bool,
     values: &'a [u8],
     state: &'a [u8],
+}
+
+struct VoiceInsert {
+    slot: usize,
+    bypassed: bool,
+    effect: Effect,
 }
 
 impl PadEffect<'_> {
@@ -258,17 +269,13 @@ impl PadEffect<'_> {
                 }
             })
             .collect::<Vec<_>>();
-        let effect = Effect::prepare_with_state(
+        Effect::prepare_with_state(
             &json!({"builtinKind": self.kind, "params": params}),
             Some(self.state),
             sample_rate,
             CHUNK,
         )
-        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))?;
-        if effect.latency_frames() != 0 {
-            return Err(InstrumentError::Unsupported("Rhythm pad effect latency"));
-        }
-        Ok(effect)
+        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))
     }
 }
 
@@ -599,7 +606,7 @@ fn decay_coef(seconds: f32, sample_rate: f64) -> f32 {
 
 pub(crate) struct Rhythm {
     pads: [Pad; PADS],
-    effects: [Vec<(usize, Effect)>; PADS],
+    effects: [Vec<VoiceInsert>; PADS],
     effect_pads: [bool; PADS],
     part_buffers: [Option<[Vec<Frame>; 2]>; PADS],
     part_at: usize,
@@ -716,7 +723,9 @@ impl Rhythm {
         let glue_coeffs = [0.005, 0.150, 0.7].map(|seconds| (-1.0 / (seconds * rate as f32)).exp());
         Ok(Self {
             pads,
-            effect_pads: effects.each_ref().map(|chain| !chain.is_empty()),
+            effect_pads: effects
+                .each_ref()
+                .map(|chain| chain.iter().any(|insert| !insert.bypassed)),
             effects,
             part_buffers: Default::default(),
             part_at: 0,
@@ -978,7 +987,7 @@ impl VoiceEngine for Rhythm {
                 self.effects.iter_mut().zip(&mut pad_buffers).enumerate()
             {
                 let tap = self.part_buffers[index].as_mut();
-                if chain.is_empty() && tap.is_none() {
+                if !self.effect_pads[index] && tap.is_none() {
                     continue;
                 }
                 let write_tap = |tap: &mut [Frame], buffer: &[Frame]| {
@@ -993,8 +1002,9 @@ impl VoiceEngine for Rhythm {
                     write_tap(pre, buffer);
                     post
                 });
-                for (_, effect) in chain {
-                    effect.process(&mut buffer[..output.len()], context);
+                // Rhythm sums pads at their natural timing, including each insert's delay.
+                for insert in chain.iter_mut().filter(|insert| !insert.bypassed) {
+                    insert.effect.process(&mut buffer[..output.len()], context);
                 }
                 if let Some(post) = post {
                     write_tap(post, buffer);
@@ -1040,7 +1050,8 @@ impl VoiceEngine for Rhythm {
         self.effects
             .iter_mut()
             .flatten()
-            .for_each(|(_, effect)| effect.reset());
+            .filter(|insert| !insert.bypassed)
+            .for_each(|insert| insert.effect.reset());
         self.frame = 0;
         self.part_at = 0;
         self.beat = 0.0;
@@ -1067,7 +1078,13 @@ impl VoiceEngine for Rhythm {
                     .saturating_add(
                         effects
                             .iter()
-                            .map(|(_, effect)| effect.tail_frames())
+                            .filter(|insert| !insert.bypassed)
+                            .map(|insert| {
+                                insert
+                                    .effect
+                                    .tail_frames()
+                                    .saturating_add(insert.effect.latency_frames() as u64)
+                            })
                             .fold(0, u64::saturating_add),
                     )
             })
@@ -1075,26 +1092,23 @@ impl VoiceEngine for Rhythm {
             .unwrap_or(0)
     }
 
-    fn enable_rhythm_observation(
-        &mut self,
-        emit: &mut dyn FnMut(usize, usize, CompressorObserver),
-    ) {
+    fn enable_rhythm_observation(&mut self, emit: &mut dyn FnMut(usize, usize, EffectObserver)) {
         for (voice, chain) in self.effects.iter_mut().enumerate() {
-            for (slot, effect) in chain {
-                if let Some(observer) = effect.enable_compressor_observation() {
-                    emit(voice, *slot, observer);
+            for insert in chain {
+                if let Some(observer) = insert.effect.enable_observation() {
+                    emit(voice, insert.slot, observer);
                 }
             }
         }
     }
 
-    fn rhythm_compressor(&self, voice: usize, slot: usize) -> Option<&CompressorObserver> {
+    fn rhythm_effect_observer(&self, voice: usize, slot: usize) -> Option<&EffectObserver> {
         self.effects
             .get(voice)?
             .iter()
-            .find(|(index, _)| *index == slot)?
-            .1
-            .compressor_observer()
+            .find(|insert| insert.slot == slot)?
+            .effect
+            .observer()
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {

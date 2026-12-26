@@ -415,6 +415,9 @@ pub extern "C" fn nota_rackdev_chain_instrument_action(
         {
             return;
         }
+        if id == 1 && engine.finish_deferred_rewind().is_err() {
+            return;
+        }
         if let Some(sender) = chain_readback(engine, track, host, chain)
             .and_then(|(rack, chain)| rack.instrument_actions(chain))
         {

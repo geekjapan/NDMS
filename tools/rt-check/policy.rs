@@ -5,7 +5,61 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use super::{BLOCK, Clock, NANOS, RATE};
+use super::{BLOCK, RATE};
+
+const NANOS: u128 = 1_000_000_000;
+
+#[repr(C)]
+struct Timebase {
+    numerator: u32,
+    denominator: u32,
+}
+
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut Timebase) -> c_int;
+    fn mach_wait_until(ticks: u64) -> c_int;
+}
+
+pub(super) struct Clock(Timebase);
+
+impl Clock {
+    pub(super) fn new() -> Self {
+        let mut timebase = Timebase {
+            numerator: 0,
+            denominator: 0,
+        };
+        // SAFETY: mach_timebase_info takes a writable two-word mach_timebase_info_data_t.
+        assert_eq!(unsafe { mach_timebase_info(&mut timebase) }, 0);
+        assert!(timebase.numerator != 0 && timebase.denominator != 0);
+        Self(timebase)
+    }
+
+    pub(super) fn read(&self) -> u64 {
+        // SAFETY: No arguments or thread restrictions.
+        unsafe { mach_absolute_time() }
+    }
+
+    pub(super) fn wait(&self, deadline: u64) -> c_int {
+        // SAFETY: The deadline uses mach_absolute_time ticks. Past times return promptly.
+        unsafe { mach_wait_until(deadline) }
+    }
+
+    pub(super) fn deadline(&self, start: u64, block: usize) -> u64 {
+        let elapsed = block as u128 * BLOCK as u128 * NANOS / u128::from(RATE);
+        start + self.ticks(elapsed)
+    }
+
+    pub(super) fn ns(&self, ticks: u64) -> u128 {
+        u128::from(ticks) * u128::from(self.0.numerator) / u128::from(self.0.denominator)
+    }
+
+    pub(super) fn ticks(&self, nanos: u128) -> u64 {
+        (nanos * u128::from(self.0.denominator) / u128::from(self.0.numerator))
+            .try_into()
+            .expect("duration fits the monotonic clock")
+    }
+}
 
 const THREAD_EXTENDED_POLICY: c_int = 1;
 const THREAD_TIME_CONSTRAINT_POLICY: c_int = 2;

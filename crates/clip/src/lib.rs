@@ -9,6 +9,8 @@ mod looping;
 mod pages;
 mod retained;
 mod stretch;
+#[doc(hidden)]
+pub use stretch::{SamplerStretch, SamplerStretchInput};
 mod tempo;
 mod warp;
 

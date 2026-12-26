@@ -254,7 +254,7 @@ fn close_connection(service: &Service, connection: u64) {
     let mut core = lock(&service.core);
     if let Some(peer) = core.connections.get(&connection) {
         peer.close("bye");
-        if peer.held.is_empty() {
+        if peer.held.is_empty() && peer.pedals.is_empty() && peer.gestures.is_empty() {
             core.connections.remove(&connection);
         }
     }

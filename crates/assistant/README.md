@@ -1,8 +1,8 @@
 # Local assistant
 
-The desktop Assistant includes manual search and an optional OpenAI-compatible local model. Start an existing model server on a numeric loopback address, then enter its socket and model name under **Local model**. Enabling the connection does not send a request. **Send to local model** shows and authorizes the data sent for that request. Ask sends the entered text. Act also sends the current tempo and the selected track's name and volume. Model settings and prompts are held in memory for the open session.
+The desktop Assistant includes manual search and an optional OpenAI-compatible local model. Start an existing model server on a numeric loopback address, then enter its socket and model name under **Local model**. Enabling the connection does not send a request. Review the exact message and its destination before choosing **Send to local model**. Ask sends the entered text. Act also sends the current tempo and the selected track's name, volume, pan, mute, and solo values. Model settings and prompts are held in memory for the open session.
 
-Act previews edits to tempo, track name, and volume. Apply commits a single edit, and Undo restores the previous values. Cancel, Disconnect, closing the Assistant, and changing projects discard outstanding requests. A cancelled HTTP request can still occupy the local connection until it finishes or reaches its timeout.
+Act shows the current and proposed values for tempo, track name, volume, pan, mute, and solo. The preview includes changes caused by the mixer's mute and solo interaction. **Apply as one edit** commits the displayed changes, and Undo restores the previous values. Cancel, Disconnect, closing the Assistant, and changing projects discard outstanding requests. A cancelled HTTP request can still occupy the local connection until it finishes or reaches its timeout.
 
 Run the offline fixture tests with unchanged cached build dependencies.
 

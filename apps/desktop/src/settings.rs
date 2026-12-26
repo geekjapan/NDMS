@@ -214,6 +214,167 @@ impl Language {
             "Project" => "プロジェクト",
             "Issues" => "確認項目",
             "Unsaved" => "未保存",
+            "Stop local MCP" => "ローカル MCP を停止",
+            "Untitled" => "名称未設定",
+            "Audio output and MIDI ports" => "音声出力と MIDI ポート",
+            "Return to start" => "先頭に戻る",
+            "Play needs a supported audio arrangement" => "再生には対応する音声アレンジが必要です",
+            "Stop and rewind" => "停止して先頭に戻る",
+            "Tempo" => "テンポ",
+            "Re-enable automation" => "オートメーションを再有効化",
+            "Beat" => "拍",
+            "Add track" => "トラックを追加",
+            "Follow" => "追従",
+            "Fit" => "全体表示",
+            "Fit project to timeline" => "タイムラインにプロジェクト全体を表示",
+            "No tracks in this project" => "このプロジェクトにはトラックがありません",
+            "Open a project" => "プロジェクトを開く",
+            "Choose a Nota project bundle to view its arrangement and mix." => {
+                "Nota プロジェクトを選ぶと、アレンジとミックスを表示できます。"
+            }
+            "Recent projects" => "最近のプロジェクト",
+            "Project format" => "プロジェクト形式",
+            "Arrangement clips" => "アレンジのクリップ",
+            "Bundle" => "バンドル",
+            "Clip editor" => "クリップエディター",
+            "Close dock" => "ドックを閉じる",
+            "Pop out" => "別ウィンドウで表示",
+            "Open mixer in a separate window" => "ミキサーを別ウィンドウで開く",
+            "Dock mixer" => "ミキサーをドックに戻す",
+            "Mixer · NDMS" => "ミキサー · NDMS",
+            "Audio export is in progress" => "音声を書き出し中です",
+            "Cancel the export before leaving this project." => {
+                "このプロジェクトを閉じるには、先に書き出しをキャンセルしてください。"
+            }
+            "Keep exporting" => "書き出しを続ける",
+            "Cancel export and continue" => "書き出しを中止して続行",
+            "Save your changes?" => "変更を保存しますか？",
+            "Discard changes" => "変更を破棄",
+            "Rename track" => "トラック名を変更",
+            "Track name" => "トラック名",
+            "Rename" => "名前を変更",
+            "Recover an unsaved project" => "未保存のプロジェクトを復元",
+            "NDMS saved a recovery copy before the last session ended." => {
+                "前回の終了前に NDMS が復元用のコピーを保存しました。"
+            }
+            "Later" => "後で",
+            "Dismiss snapshot" => "復元用コピーを破棄",
+            "Recover as…" => "別名で復元…",
+            "Save recovered project" => "復元したプロジェクトを保存",
+            "Version history" => "版履歴",
+            "No saved versions. Use File → Save version as… to record one." => {
+                "保存済みの版がありません。「ファイル → 版を付けて保存…」で保存できます。"
+            }
+            "Saved version" => "保存済みの版",
+            "Open copy…" => "コピーを開く…",
+            "Close" => "閉じる",
+            "Save version as a new project" => "版を新しいプロジェクトとして保存",
+            "Export audio" => "音声を書き出す",
+            "Stereo mix" => "ステレオミックス",
+            "Track stems" => "トラック別ステム",
+            "Format" => "形式",
+            "Sample rate" => "サンプルレート",
+            "Bitrate" => "ビットレート",
+            "New folder name" => "新規フォルダー名",
+            "Range" => "範囲",
+            "Use a beat range" => "拍で範囲を指定",
+            "Start beat" => "開始拍",
+            "End beat" => "終了拍",
+            "Normalize to −1 dBTP" => "−1 dBTP にノーマライズ",
+            "Add a one-bar tail" => "末尾に 1 小節追加",
+            "Apply TPDF dither" => "TPDF ディザを適用",
+            "Choose destination…" => "保存先を選択…",
+            "Enter a valid range and folder name." => {
+                "有効な範囲とフォルダー名を指定してください。"
+            }
+            "Select a track or clip in the arrangement." => {
+                "アレンジでトラックまたはクリップを選択してください。"
+            }
+            "Open clip editor" => "クリップエディターを開く",
+            "Clip" => "クリップ",
+            "Track" => "トラック",
+            "Length" => "長さ",
+            "Audio source" => "音声ソース",
+            "MIDI notes" => "MIDI ノート",
+            "Clip deactivated" => "クリップは無効です",
+            "Gain" => "ゲイン",
+            "Pan" => "パン",
+            "Approved Audio Unit processing is active." => {
+                "承認済みの Audio Unit で処理しています。"
+            }
+            "Playback unavailable" => "再生できません",
+            "Checking media and playback compatibility…" => "メディアと再生互換性を確認中…",
+            "No problems found in this project." => {
+                "このプロジェクトに問題は見つかりませんでした。"
+            }
+            "View audio output and MIDI ports" => "音声出力と MIDI ポートを表示",
+            "Import SF2 or SFZ instrument…" => "SF2 または SFZ 音源を読み込む…",
+            "Local MCP · Running" => "ローカル MCP · 実行中",
+            "Local MCP…" => "ローカル MCP…",
+            "Remote Control · Running" => "リモート操作 · 実行中",
+            "Remote Control…" => "リモート操作…",
+            "Cancelling…" => "キャンセル中…",
+            "Cancel export" => "書き出しをキャンセル",
+            "Save a new .nota bundle" => "新しい .nota バンドルを保存",
+            "Open a .nota bundle" => ".nota バンドルを開く",
+            "A WAV export is in progress" => "WAV を書き出し中です",
+            "Export needs a supported audio arrangement" => {
+                "書き出しには対応する音声アレンジが必要です"
+            }
+            "Playback unavailable for this project" => "このプロジェクトは再生できません",
+            "Preparing the audio graph…" => "音声処理を準備中…",
+            "Playing with approved plug-ins" => "承認済みのプラグインで再生中",
+            "Checking project media…" => "プロジェクトのメディアを確認中…",
+            "Updating playback…" => "再生データを更新中…",
+            "Unsaved changes" => "未保存の変更",
+            "Ready" => "準備完了",
+            "No project open" => "プロジェクトが開かれていません",
+            "Note C4" => "ノート C4",
+            "Note C♯4" => "ノート C♯4",
+            "Note D4" => "ノート D4",
+            "Note D♯4" => "ノート D♯4",
+            "Note E4" => "ノート E4",
+            "Note F4" => "ノート F4",
+            "Note F♯4" => "ノート F♯4",
+            "Note G4" => "ノート G4",
+            "Note G♯4" => "ノート G♯4",
+            "Note A4" => "ノート A4",
+            "Note A♯4" => "ノート A♯4",
+            "Note B4" => "ノート B4",
+            "Note C5" => "ノート C5",
+            "Launch · immediate" => "起動 · 即時",
+            "Follow on" => "フォロー有効",
+            "Follow off" => "フォロー無効",
+            "Record · open" => "録音 · 長さ未指定",
+            "Return to Arrangement" => "アレンジに戻る",
+            "Stop All" => "すべて停止",
+            "Queue stops for all Session tracks." => "セッションの全トラックの停止を予約します。",
+            "New scene" => "シーンを追加",
+            "Session settings…" => "セッション設定…",
+            "Start playback" => "再生を開始",
+            "Start playback to launch Session clips." => {
+                "セッションのクリップを起動するには再生を開始してください。"
+            }
+            "Waiting for the revised audio graph." => "更新した音声処理の準備中です。",
+            "Stop Session recording" => "セッション録音を停止",
+            "Record Session…" => "セッションを録音…",
+            "This project has no scenes." => "このプロジェクトにはシーンがありません。",
+            "Scene" => "シーン",
+            "Select a track to edit its routing." => {
+                "ルーティングを編集するトラックを選択してください。"
+            }
+            "Close editor" => "エディターを閉じる",
+            "The project changed. Close this editor and reopen the current item." => {
+                "プロジェクトが変更されました。このエディターを閉じて、対象を開き直してください。"
+            }
+            "Stop Session recording before editing." => {
+                "編集するには先にセッション録音を停止してください。"
+            }
+            "Session settings" => "セッション設定",
+            "Open a Nota project" => "Nota プロジェクトを開く",
+            "Save project as" => "プロジェクトを別名で保存",
+            "Export mix" => "ミックスを書き出す",
+            "Choose a parent folder for the stems" => "ステムの保存先フォルダーを選択",
             _ => english,
         }
     }

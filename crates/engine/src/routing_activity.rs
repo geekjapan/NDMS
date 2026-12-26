@@ -68,6 +68,56 @@ impl RoutingActivityRequest {
     }
 }
 
+/// Collect post-fader peaks only while the control thread polls this graph.
+pub struct MixerPeaks {
+    request: RoutingActivityRequest,
+    tracks: Box<[[AtomicU32; 2]]>,
+}
+
+impl Renderer {
+    pub fn observe_track_peaks(&mut self) -> Arc<MixerPeaks> {
+        let peaks = Arc::new(MixerPeaks {
+            request: RoutingActivityRequest::default(),
+            tracks: self.tracks.iter().map(|_| Default::default()).collect(),
+        });
+        self.track_peaks = Some(Arc::clone(&peaks));
+        peaks
+    }
+}
+
+impl MixerPeaks {
+    pub fn take(&self) -> Vec<[f32; 2]> {
+        self.request.request();
+        self.tracks
+            .iter()
+            .map(|pair| {
+                pair.each_ref()
+                    .map(|peak| f32::from_bits(peak.swap(0, Ordering::Relaxed)))
+            })
+            .collect()
+    }
+
+    pub(crate) fn begin(&self, frames: usize, rate: u32) -> bool {
+        self.request.begin(frames, rate)
+    }
+
+    pub(crate) fn observe(&self, track: usize, frames: &[Frame]) {
+        let mut peaks = [0.0_f32; 2];
+        for frame in frames {
+            for (peak, sample) in peaks.iter_mut().zip(frame) {
+                if sample.is_finite() {
+                    *peak = peak.max(sample.abs());
+                }
+            }
+        }
+        for (slot, peak) in self.tracks[track].iter().zip(peaks) {
+            if peak > 0.0 {
+                slot.fetch_max(peak.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub struct RoutingActivityPlan {
     pub requested: Arc<RoutingActivityRequest>,
     pub master: ActivityStripPlan,

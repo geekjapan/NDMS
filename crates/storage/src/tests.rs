@@ -512,6 +512,7 @@ fn first_save_imports_only_selected_pcm16_wav_as_mono_float32() {
     let clips = &saved.manifest()["tracks"][0]["audioClips"];
     assert_eq!(clips[0]["sample"], clips[1]["sample"]);
     let name = clips[0]["sample"].as_str().unwrap();
+    assert_eq!(name, "samples/17c9e2ef7b4c962bb25f4850ab65451e.wav");
     let local = saved.resolve_sample(name).unwrap();
     assert_eq!(local, saved.root().join(name));
     assert_eq!(
@@ -574,6 +575,10 @@ fn staged_plugin_states_round_trip_through_known_and_opaque_references() {
     let original = fs::read(source_path.join("project.json")).unwrap();
     let state = b"opaque plug-in state\0\xff";
     let (document, reference) = source.with_plugin_state(state).unwrap();
+    assert_eq!(
+        reference,
+        "plugin-states/a92e0cab68f86e04dcb09945f8dc0dcb.bin"
+    );
     let (document, orphan) = document.with_plugin_state(b"unused undo state").unwrap();
     let mut manifest = document.manifest().clone();
     manifest["tracks"][0]["instrument"]["state"] = json!(reference);

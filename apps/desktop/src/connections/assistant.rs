@@ -102,19 +102,20 @@ impl AssistantPanel {
             }
         });
         ui.separator();
-        let context = if self.mode == Mode::Act && self.proposal.is_none() {
+        let action = match self.mode {
+            Mode::Ask => self.show_ask(ui),
+            Mode::Act => self.show_act(ui, session, recording),
+        };
+        ui.separator();
+        let context = if self.mode == Mode::Act && self.proposal.is_none() && action.is_none() {
             session.and_then(|session| {
-                let (track, metadata) = self.draft.selected(session)?;
+                let (track, _) = self.draft.selected(session)?;
                 Some(Context {
                     target: Target {
                         stamp: session.stamp(),
                         track,
                     },
-                    bpm: session.document().manifest()["transport"]["bpm"]
-                        .as_f64()
-                        .unwrap_or(120.0),
-                    name: metadata["name"].as_str().unwrap_or("Untitled"),
-                    volume: metadata["volume"].as_f64().unwrap_or(1.0),
+                    session,
                 })
             })
         } else {
@@ -124,6 +125,7 @@ impl AssistantPanel {
             && let Some(session) = session
         {
             self.receive_model_proposal(session, target, &reply);
+            ui.ctx().request_repaint();
         }
         if !self.local.enabled()
             && self
@@ -137,11 +139,6 @@ impl AssistantPanel {
             self.search = query;
             return Some(AssistantAction::Search);
         }
-        ui.separator();
-        let action = match self.mode {
-            Mode::Ask => self.show_ask(ui),
-            Mode::Act => self.show_act(ui, session, recording),
-        };
         if let Some(status) = &self.status {
             ui.colored_label(
                 if status.error {
@@ -165,26 +162,11 @@ impl AssistantPanel {
         );
         match result {
             Ok(edit) => {
-                let metadata = session
-                    .track_index(target.track)
-                    .and_then(|index| session.document().manifest()["tracks"].get(index));
-                let old_name = metadata
-                    .and_then(|track| track["name"].as_str())
-                    .unwrap_or("Untitled");
-                let summary = edit
-                    .commands()
-                    .iter()
-                    .filter_map(|command| match command {
-                        Command::SetTempo { bpm } => Some(format!("Tempo → {bpm} BPM")),
-                        Command::SetVolume { value, .. } => {
-                            Some(format!("{old_name:?} volume → {value}"))
-                        }
-                        Command::RenameTrack { name, .. } => {
-                            Some(format!("Track name · {old_name:?} → {name:?}"))
-                        }
-                        _ => None,
-                    })
-                    .collect();
+                let summary = model_summary(
+                    session.document().manifest(),
+                    edit.preview_manifest(),
+                    session.track_index(target.track),
+                );
                 self.proposal = Some(Proposal {
                     edit,
                     summary,
@@ -256,7 +238,7 @@ impl AssistantPanel {
             return None;
         };
         ui.label(theme::secondary(
-            "Prepare an offline edit, then review it before applying.",
+            "Choose a target for the local model or prepare a manual edit.",
         ));
         if recording {
             ui.label(theme::secondary("Act is paused while recording."));
@@ -264,7 +246,10 @@ impl AssistantPanel {
         if let Some(proposal) = &self.proposal {
             theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::strong("Review this change", 14.0));
+                ui.label(theme::strong("Review proposed changes", 14.0));
+                if proposal.summary.is_empty() {
+                    ui.label("The project already has these values.");
+                }
                 for change in &proposal.summary {
                     ui.label(change);
                 }
@@ -513,6 +498,41 @@ impl Draft {
     }
 }
 
+fn model_summary(before: &Value, after: &Value, track: Option<usize>) -> Vec<String> {
+    let mut summary = Vec::new();
+    let bpm = |manifest: &Value| manifest["transport"]["bpm"].as_f64().unwrap_or(120.0);
+    if bpm(before) != bpm(after) {
+        summary.push(format!("Tempo · {} → {} BPM", bpm(before), bpm(after)));
+    }
+    let Some(index) = track else {
+        return summary;
+    };
+    let before = &before["tracks"][index];
+    let after = &after["tracks"][index];
+    let old_name = before["name"].as_str().unwrap_or("Untitled");
+    let new_name = after["name"].as_str().unwrap_or("Untitled");
+    let track = format!("Track {} ({old_name:?})", index + 1);
+    if old_name != new_name {
+        summary.push(format!("{track} name · {old_name:?} → {new_name:?}"));
+    }
+    for (key, default) in [("volume", 1.0), ("pan", 0.0)] {
+        let old = before[key].as_f64().unwrap_or(default);
+        let new = after[key].as_f64().unwrap_or(default);
+        if old != new {
+            summary.push(format!("{track} {key} · {old} → {new}"));
+        }
+    }
+    for key in ["mute", "solo"] {
+        let old = before[key].as_bool().unwrap_or(false);
+        let new = after[key].as_bool().unwrap_or(false);
+        if old != new {
+            let state = |on| if on { "on" } else { "off" };
+            summary.push(format!("{track} {key} · {} → {}", state(old), state(new)));
+        }
+    }
+    summary
+}
+
 fn toggle<T>(ui: &mut Ui, value: &mut Option<T>, label: &str, initial: T) -> bool {
     let mut active = value.is_some();
     if ui.checkbox(&mut active, label).changed() {
@@ -610,7 +630,7 @@ mod tests {
             .with_manifest(serde_json::json!({
                 "formatVersion": 39,
                 "transport": {"bpm": 120},
-                "tracks": [{"type": 0, "name": "Calibrator", "volume": 0.5, "pan": 0}]
+                "tracks": [{"type": 0, "name": "Calibrator", "volume": 0.5, "pan": 0, "mute": true}]
             }))
             .unwrap();
         let mut session = ProjectSession::new(doc);
@@ -622,10 +642,21 @@ mod tests {
         let track = session.track_id(0).unwrap();
         let target = Target { stamp, track };
         let original = session.document().manifest().clone();
-        let output = r#"{"name":"Copper","bpm":126}"#;
+        let output = r#"{"name":"Copper","bpm":126,"pan":-0.25,"solo":true}"#;
 
         panel.receive_model_proposal(&session, target, output);
-        assert!(panel.proposal.as_ref().unwrap().model);
+        let proposal = panel.proposal.as_ref().unwrap();
+        assert!(proposal.model);
+        assert_eq!(
+            proposal.summary,
+            [
+                "Tempo · 120 → 126 BPM",
+                "Track 1 (\"Calibrator\") name · \"Calibrator\" → \"Copper\"",
+                "Track 1 (\"Calibrator\") pan · 0 → -0.25",
+                "Track 1 (\"Calibrator\") mute · on → off",
+                "Track 1 (\"Calibrator\") solo · off → on",
+            ]
+        );
         assert_eq!(session.document().manifest(), &original);
         assert!(!session.can_undo());
         panel.close_model();
@@ -634,7 +665,11 @@ mod tests {
 
         panel.receive_model_proposal(&session, target, output);
         assert!(panel.dispatch(AssistantAction::Apply(stamp), Some(&mut session), false));
-        assert_eq!(session.document().manifest()["tracks"][0]["name"], "Copper");
+        let track = &session.document().manifest()["tracks"][0];
+        assert_eq!(track["name"], "Copper");
+        assert_eq!(track["pan"], -0.25);
+        assert_eq!(track["mute"], false);
+        assert_eq!(track["solo"], true);
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &original);
         assert!(!session.can_undo());

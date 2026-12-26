@@ -35,7 +35,7 @@ impl Renderer {
             rack.readback.bind_device_telemetry(policy);
         }
         for voice in self.enable_rhythm_observers() {
-            voice.compressor.bind_device_telemetry(policy);
+            voice.observer.bind_device_telemetry(policy);
         }
     }
 

@@ -267,7 +267,7 @@ pub(crate) fn renderer(
     }
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
     let mut effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
-    let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects)?;
+    let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
     let modulation = Modulation::prepare(routed_doc, &mut effects, &prepared)?;
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     let mixer_doc = hosted_mixer_doc.as_ref().unwrap_or(routed_doc);
@@ -473,6 +473,7 @@ pub(crate) fn renderer(
         streams,
         streaming_observer,
         stereo: None,
+        track_peaks: None,
         routing_activity: None,
     };
     renderer.prime_streaming()?;

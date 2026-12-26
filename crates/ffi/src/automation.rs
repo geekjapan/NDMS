@@ -648,6 +648,49 @@ mod tests {
     };
 
     #[test]
+    fn legacy_color_mode_keeps_an_inert_lane_while_fft_is_quantized() {
+        use crate::devices::{nota_device_get_param, nota_device_set_param};
+        let engine = nota_engine_create();
+        let track = crate::nota_engine_add_audio_track(engine);
+        let insert = nota_track_add_builtin_device(engine, track, 27);
+        assert_eq!(insert, 0);
+        let lane = nota_track_add_automation_lane(engine, track, 2, insert, 24);
+        assert_eq!(lane, 0);
+        let point = NotaAutomationPoint {
+            beat: 0.0,
+            value: 1.0,
+            curve: 0.0,
+        };
+        assert_eq!(
+            unsafe { nota_track_automation_set_points(engine, track, lane, &point, 1) },
+            NotaResult::Ok
+        );
+        assert_eq!(
+            nota_device_set_param(engine, track, insert, 24, 1.0),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_device_get_param(engine, track, insert, 24), 0.0);
+        for (value, expected) in [(0.24, 0.0), (0.25, 0.5), (0.75, 1.0)] {
+            assert_eq!(
+                nota_device_set_param(engine, track, insert, 28, value),
+                NotaResult::Ok
+            );
+            assert_eq!(nota_device_get_param(engine, track, insert, 28), expected);
+        }
+        assert_eq!(crate::nota_transport_play(engine), NotaResult::Ok);
+        let mut frames = [0.0; 512];
+        assert_eq!(
+            unsafe {
+                crate::nota_engine_render_offline_at(engine, frames.as_mut_ptr(), 256, 48_000.0)
+            },
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_automation_lane_count(engine, track), 1);
+        assert_eq!(nota_device_get_param(engine, track, insert, 24), 0.0);
+        nota_engine_destroy(engine);
+    }
+
+    #[test]
     fn unbound_plugin_points_do_not_drive_an_instrument_parameter() {
         let engine = nota_engine_create();
         let track = nota_engine_add_empty_instrument_track(engine);

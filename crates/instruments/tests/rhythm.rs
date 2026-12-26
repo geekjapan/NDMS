@@ -214,3 +214,62 @@ fn reverse_sample_and_pad_insert_match_native() {
     eprintln!("Rhythm reverse sample with Utility, max {max}");
     assert!(max < 3e-4, "reverse sample with Utility max {max}");
 }
+
+#[test]
+fn color_delays_only_its_own_rhythm_pad_and_bypass_restores_the_dry_timing() {
+    let base = STATE.windows(4).position(|bytes| bytes == b"RFX1").unwrap();
+    let mut state = STATE[..base].to_vec();
+    state.extend(b"RFX1");
+    state.push(1);
+    state.extend(27_u32.to_le_bytes());
+    let bypassed = state.len();
+    state.push(0);
+    let mut params: Vec<f32> = ndms_effects::builtin_parameters(27)
+        .unwrap()
+        .iter()
+        .map(|parameter| parameter.default)
+        .collect();
+    for (parameter, value) in [(7, 0.0), (22, 1.0), (28, 1.0), (31, 1.0)] {
+        params[parameter] = value;
+    }
+    state.extend((params.len() as u32).to_le_bytes());
+    state.extend(params.into_iter().flat_map(f32::to_le_bytes));
+    state.extend([0; 7 + 4]);
+
+    const LATENCY: usize = 6144;
+    let render = |state: &[u8], pitch| {
+        let mut rhythm = new(Some(state), Value::Null, 48000).unwrap();
+        let mut frames = vec![[0.0; 2]; LATENCY + 256];
+        allocator::assert_no_heap(|| rhythm.process(&mut frames, &[note(0, pitch)]));
+        frames
+    };
+    let delayed = render(&state, 36);
+    assert!(delayed[..LATENCY].iter().all(|frame| *frame == [0.0; 2]));
+    let other_pad = render(&state, 38);
+    assert!(
+        other_pad[..256]
+            .iter()
+            .flatten()
+            .any(|sample| sample.abs() > 0.01)
+    );
+
+    state[bypassed] = 1;
+    let dry = render(&state, 36);
+    assert!(
+        dry[..256]
+            .iter()
+            .flatten()
+            .any(|sample| sample.abs() > 0.01)
+    );
+    assert!(
+        other_pad == render(&state, 38),
+        "another pad's output changed"
+    );
+    for (delayed, dry) in delayed[LATENCY..]
+        .iter()
+        .flatten()
+        .zip(dry.iter().flatten())
+    {
+        assert!((delayed - dry).abs() < 1e-6, "{delayed} != {dry}");
+    }
+}

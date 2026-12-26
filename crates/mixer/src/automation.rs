@@ -144,6 +144,7 @@ fn validate(point: Point) -> Result<(), AutomationError> {
 pub(crate) struct Control {
     pub base: f32,
     pub manual: Option<f32>,
+    pub preview: Option<f32>,
     pub curve: Automation,
 }
 
@@ -152,12 +153,13 @@ impl Control {
         Self {
             base,
             manual: None,
+            preview: None,
             curve: Automation::default(),
         }
     }
 
     pub(crate) fn at(&self, beat: f64) -> f32 {
-        self.manual.unwrap_or_else(|| {
+        self.preview.or(self.manual).unwrap_or_else(|| {
             if self.curve.is_active() {
                 self.curve.value_at(beat)
             } else {
@@ -167,7 +169,7 @@ impl Control {
     }
 
     pub(crate) fn is_automated(&self) -> bool {
-        self.manual.is_none() && self.curve.is_active()
+        self.preview.is_none() && self.manual.is_none() && self.curve.is_active()
     }
 }
 

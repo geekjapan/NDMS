@@ -968,6 +968,17 @@ mod tests {
         track: TrackId,
         click: Option<Pos2>,
     ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+        frame_at_height(ctx, editor, session, track, click, 620.0)
+    }
+
+    pub(super) fn frame_at_height(
+        ctx: &Context,
+        editor: &mut DeviceEditor,
+        session: &ProjectSession,
+        track: TrackId,
+        click: Option<Pos2>,
+        height: f32,
+    ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
         let events = click.map_or_else(Vec::new, |pos| {
             vec![
                 Event::PointerMoved(pos),
@@ -985,7 +996,7 @@ mod tests {
                 },
             ]
         });
-        frame_with_events(ctx, editor, session, track, events)
+        frame_with_events_at_height(ctx, editor, session, track, events, height)
     }
 
     pub(super) fn frame_with_events(
@@ -995,11 +1006,22 @@ mod tests {
         track: TrackId,
         events: Vec<Event>,
     ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+        frame_with_events_at_height(ctx, editor, session, track, events, 620.0)
+    }
+
+    fn frame_with_events_at_height(
+        ctx: &Context,
+        editor: &mut DeviceEditor,
+        session: &ProjectSession,
+        track: TrackId,
+        events: Vec<Event>,
+        height: f32,
+    ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
         let mut commands = Vec::new();
         editor.refresh(session, Some(track));
         let output = ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(940.0, 620.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(940.0, height))),
                 events,
                 ..Default::default()
             },

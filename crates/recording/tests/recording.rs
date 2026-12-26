@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::sync::Barrier;
 use std::thread;
 use std::time::Duration;
@@ -17,34 +15,10 @@ use ndms_session::{Command, ProjectSession, TrackKind};
 use ndms_transport::TempoMap;
 use serde_json::json;
 
-struct CallbackAllocator;
+#[path = "support/callback_allocator.rs"]
+mod callback_allocator;
 
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-#[global_allocator]
-static ALLOCATOR: CallbackAllocator = CallbackAllocator;
-
-unsafe impl GlobalAlloc for CallbackAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_heap_operation();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        count_heap_operation();
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
-
-fn count_heap_operation() {
-    let _ = ALLOCATIONS.try_with(|count| {
-        if let Some(counted) = count.get() {
-            count.set(Some(counted + 1));
-        }
-    });
-}
+use callback_allocator::count_heap_operations;
 
 fn config() -> RecordingConfig {
     RecordingConfig {
@@ -108,6 +82,10 @@ fn off(note_id: u64, pitch: u8) -> MidiEventKind {
 
 #[test]
 fn callback_operations_do_not_allocate_or_free() {
+    let (probe, allocations) = count_heap_operations(|| std::hint::black_box(Box::new(0_u8)));
+    let ((), frees) = count_heap_operations(|| drop(probe));
+    assert_eq!((allocations, frees), (1, 1));
+
     let scratch = tempfile::tempdir().unwrap();
     let mut plan = config();
     plan.midi.push(MidiRoute {
@@ -120,15 +98,16 @@ fn callback_operations_do_not_allocate_or_free() {
     let frames = [[0.25, -0.25]; 128];
     let midi = [midi(20, 1, on(1, 48))];
     let mut monitor = [[0.0; 2]; 4];
-    ALLOCATIONS.with(|count| count.set(Some(0)));
-    let audio = stream.audio[0].push_frames(7, 0, frames.len(), |index| frames[index]);
-    let midi = stream.midi.push(7, 0, &midi);
-    let slot = stream.session.change(7, 64, 1, Some(0));
-    let queued = monitor_input.push(7, &frames);
-    let monitored = monitor_output.mix(7, &mut monitor, 0.5);
-    let heap_operations = ALLOCATIONS.with(|count| count.replace(None));
-    assert_eq!((audio, midi, slot, queued, monitored), (128, 1, true, 2, 2));
-    assert_eq!(heap_operations, Some(0));
+    let (accepted, heap_operations) = count_heap_operations(|| {
+        let audio = stream.audio[0].push_frames(7, 0, frames.len(), |index| frames[index]);
+        let midi = stream.midi.push(7, 0, &midi);
+        let slot = stream.session.change(7, 64, 1, Some(0));
+        let queued = monitor_input.push(7, &frames);
+        let monitored = monitor_output.mix(7, &mut monitor, 0.5);
+        (audio, midi, slot, queued, monitored)
+    });
+    assert_eq!(accepted, (128, 1, true, 2, 2));
+    assert_eq!(heap_operations, 0);
     recorder.finish(128).unwrap();
 }
 

@@ -5,6 +5,7 @@ use ndms_session::{Command, DeviceKind, ProjectSession, TrackId, TrackOutput};
 use serde_json::Value;
 
 use crate::mixer::number;
+use crate::settings::Language;
 use crate::song::array;
 use crate::theme::{self, PANEL, WARNING};
 
@@ -21,7 +22,9 @@ pub(super) fn show(
     session: &ProjectSession,
     selected_track: Option<TrackId>,
     cue_output: Option<&str>,
+    language: Language,
 ) -> StudioInput {
+    let tr = |s: &'static str| language.text(s);
     let mut input = StudioInput::default();
     let strips = project_tracks(session)
         .iter()
@@ -40,9 +43,9 @@ pub(super) fn show(
     };
     theme::panel(PANEL, 10, 7).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::strong("Modular", 16.0));
+            ui.label(theme::strong(tr("Modular"), 16.0));
             if !strips.is_empty() {
-                let picker = ui.label(theme::secondary("Track"));
+                let picker = ui.label(theme::secondary(tr("Track")));
                 track_picker(ui, picker.id, &strips, selected, &mut input);
             }
         });
@@ -59,7 +62,7 @@ pub(super) fn show(
                     sidechain_routes(ui, session, strip, &strips, &mut input);
                 });
             } else {
-                ui.label(theme::secondary("Select a track to edit its routing."));
+                ui.label(theme::secondary(tr("Select a track to edit its routing.")));
             }
             super::cv::show(ui, session, selected.map(|strip| strip.id), &mut input);
             cue_routes(ui, session, selected, cue_output, &mut input);

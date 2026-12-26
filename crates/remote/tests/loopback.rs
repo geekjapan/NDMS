@@ -183,6 +183,75 @@ fn pinned_envelopes_permissions_and_mixer_gestures_use_shared_undo() {
 }
 
 #[test]
+fn two_phones_see_live_faders_until_release_timeout_or_revocation() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        master_volume: true,
+        ..Default::default()
+    });
+    let mut first = Socket::open(addr);
+    let owner = first.pair(&hub);
+    let id = owner["id"].as_str().unwrap();
+    assert!(hub.set_access(id, Access::Control));
+    let mut second = Socket::open(addr);
+    second.pair(&hub);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let before = session.stamp();
+    first.send(json!({"t":"vol","id":track,"ph":1,"v":0.7}));
+    first.send(json!({"t":"vol","id":track,"ph":0,"v":0.55}));
+    first.send(json!({"t":"pan","id":track,"ph":0,"v":-0.25}));
+    first.send(json!({"t":"mvol","ph":1,"v":0.8}));
+    first.received();
+    hub.set_meters(before, vec![[0.1, 0.001]], [1.0, 2.0]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    for socket in [&mut first, &mut second] {
+        let mix = socket.until(|p| p["t"] == "mix" && p["ch"][0][1] == 0.55);
+        assert_eq!(mix["ch"][0][2], -0.25);
+        assert_eq!(mix["ch"][0][6], 0.606);
+        assert_eq!(mix["ch"][0][7], 0.0);
+        assert_eq!(mix["m"][1], 0.909);
+        assert_eq!(mix["m"][2], 1.0);
+        assert_eq!(mix["ch"][0][8], "Synthetic");
+        assert_eq!(mix["ch"][0][9], owner["conn"]);
+        assert_eq!(mix["m"][0], 0.8);
+        assert_eq!(mix["m"][4], owner["conn"]);
+    }
+    assert_eq!(session.stamp(), before);
+    assert!(!session.can_undo());
+    first.send(json!({"t":"vol","id":track,"ph":2,"v":0.4}));
+    first.received();
+    hub.set_meters(before, vec![[1.0; 2]], [1.0; 2]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let released = second.until(|p| p["t"] == "mix" && p["ch"][0][1] == 0.4);
+    assert_eq!(released["ch"][0][9], 0);
+    assert_eq!(released["ch"][0][6], 0);
+    assert_eq!(released["m"][1], 0);
+    assert_eq!(released["ch"][0][2], -0.25);
+    assert!(hub.set_access(id, Access::PlayNotes));
+    hub.tick(&mut session, &mut transport, |_| {});
+    let reset = second.until(|p| p["t"] == "mix" && p["m"][4] == 0);
+    assert_eq!(reset["m"][0], 1.0);
+    assert_eq!(reset["ch"][0][2], 0.0);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+
+    assert!(hub.set_access(id, Access::Control));
+    first.send(json!({"t":"vol","id":track,"ph":1,"v":0.3}));
+    first.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    thread::sleep(Duration::from_millis(720));
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.3);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+}
+
+#[test]
 fn cancel_disconnect_reconnect_and_revoke_release_only_the_owning_peer() {
     let bundle = Bundle::new();
     let mut session = ProjectSession::new(bundle.open());
@@ -530,6 +599,187 @@ fn remote_transport_edits_persist_and_undo_once_per_gesture() {
     assert_eq!(session.document().manifest()["transport"], original);
     transport.process_block(24_000, |block| assert_eq!(block.clicks().count(), 0));
     assert_eq!(transport.song_frame(), 24_001);
+}
+
+#[test]
+fn remote_transport_uses_project_meter_and_hand_tempo_takeover() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120, "timeSigNumerator": 6, "timeSigDenominator": 8},
+            "master": {"automation": [
+                {"target": 6, "points": [{"beat": 0, "value": 90}, {"beat": 3, "value": 100}]}
+            ]},
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        transport_loop: true,
+        ..Default::default()
+    });
+
+    let mut phone = Socket::open(addr);
+    let identity = phone.pair(&hub);
+    assert!(hub.set_access(identity["id"].as_str().unwrap(), Access::Control));
+    hub.tick(&mut session, &mut transport, |_| {});
+    let initial = phone.until(|packet| packet["t"] == "tp");
+    assert_eq!(initial["loop"], false);
+    assert_eq!(initial["le"], 12.0);
+    assert_eq!(initial["bpm"], 90.0);
+
+    phone.send(json!({"t": "loop", "on": true}));
+    phone.send(json!({"t": "seek", "v": 3.0}));
+    phone.send(json!({"t": "bpm", "v": 133.126}));
+    phone.received();
+    let mut actions = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| {
+        actions.push(event.action)
+    });
+    assert_eq!(
+        actions,
+        [
+            HostAction::Loop {
+                range: Some((0.0, 12.0))
+            },
+            HostAction::Seek { beat: 3.0 },
+            HostAction::Tempo { bpm: 133.13 },
+        ]
+    );
+    assert_eq!(transport.position_beats(), 3.0);
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(8.0), 133.13);
+    phone.until(|packet| packet["t"] == "tp" && packet["bpm"] == 133.13);
+
+    // The desktop rebuilds the remote clock from the saved manifest after a revision.
+    transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    assert_eq!(transport.tempo().bpm_at(0.0), 90.0);
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(transport.tempo().bpm_at(0.0), 133.13);
+
+    phone.send(json!({"t": "undo"}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(transport.tempo().bpm_at(0.0), 120.0);
+    assert_eq!(
+        session.document().manifest()["master"]["automation"][0]["points"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    session.reenable_all_automation(session.stamp()).unwrap();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.0), 90.0);
+}
+
+#[test]
+fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
+    use ndms_session::{Command, DeviceKind, RackEdit};
+
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type":1,"instrument":{"kind":4}},
+                {"type":1,"instrument":{"kind":12}},
+                {"type":1,"instrument":{"kind":0}}
+            ]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(addr);
+    phone.pair(&hub);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let project = phone.until(|packet| packet["t"] == "proj");
+    assert_eq!(project["tracks"][0]["kind"], "drum");
+    assert_eq!(project["tracks"][0]["pads"], json!([]));
+    assert_eq!(project["tracks"][1]["kind"], "drum");
+    assert_eq!(
+        project["tracks"][1]["pads"],
+        json!([
+            [36, "Kick"],
+            [38, "Snare"],
+            [39, "Clap"],
+            [37, "Rim"],
+            [42, "Closed Hat"],
+            [46, "Open Hat"],
+            [45, "Tom"],
+            [41, "Perc"]
+        ])
+    );
+    assert_eq!(project["tracks"][2]["kind"], "inst");
+    assert!(project["tracks"][2]["pads"].is_null());
+
+    let edits = [
+        RackEdit::AddChain {
+            instrument_kind: Some(1),
+        },
+        RackEdit::SetChainTrigger { chain: 0, note: 61 },
+        RackEdit::SetChainName {
+            chain: 0,
+            name: "Brush".to_owned(),
+        },
+    ];
+    session
+        .apply(
+            session.stamp(),
+            &edits.map(|edit| Command::EditRack { rack, edit }),
+        )
+        .unwrap();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let updated =
+        phone.until(|packet| packet["t"] == "proj" && packet["rev"] == session.stamp().revision);
+    assert_eq!(updated["tracks"][0]["pads"], json!([[61, "Brush"]]));
+}
+
+#[test]
+fn remote_mixer_release_takes_over_automation_with_one_undo() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{
+                "type":1,
+                "volume":0.9,
+                "automation":[{"target":0,"points":[{"beat":0,"value":0.25}]}],
+            }],
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(addr);
+    let identity = phone.pair(&hub);
+    assert!(hub.set_access(identity["id"].as_str().unwrap(), Access::Control));
+
+    for (phase, value) in [(1, 0.7), (0, 0.6), (2, 0.5)] {
+        phone.send(json!({"t":"vol","id":track,"ph":phase,"v":value}));
+        phone.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+    }
+    let playback = session.playback_document().unwrap();
+    assert_eq!(playback.manifest()["tracks"][0]["volume"], 0.5);
+    assert_eq!(
+        playback.manifest()["tracks"][0]["automation"][0]["points"],
+        json!([])
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"][0]["points"][0]["value"],
+        0.25
+    );
+
+    phone.send(json!({"t":"undo"}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(session.document().manifest()["tracks"][0]["volume"], 0.9);
+    assert!(!session.can_undo());
 }
 
 fn controls_for(session: &ProjectSession) -> Vec<ndms_remote::TrackControls> {

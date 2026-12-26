@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ndms_engine::{NodeId, Renderer, SceneError, ScopeSample, SessionTransition};
+use ndms_engine::{MixTarget, NodeId, Renderer, SceneError, ScopeSample, SessionTransition};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{
     GraphStamp, PublishError, SessionEventKind, SessionMeter, SessionOutcome, SessionSubmitError,
@@ -873,6 +873,52 @@ fn hosted_telemetry_identifies_an_oversized_device_callback_and_graph_retirement
 }
 
 #[test]
+fn live_faders_override_a_block_and_return_to_the_prepared_mix_without_allocating() {
+    let track = MixTarget::Volume(NodeId::Track(0));
+    let pan = MixTarget::Pan(NodeId::Track(0));
+    let master = MixTarget::Volume(NodeId::Master);
+    let doc = impulse();
+    let prepare = || {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        renderer.set_mix_override(track, 0.25).unwrap();
+        renderer
+    };
+    let mut renderer = prepare();
+    let meters = renderer.observe_track_peaks();
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    let mut frames = [[0.0; 2]; 576];
+    control.play();
+    let mut process = |control: &mut ndms_realtime::Control| {
+        control.seek(0);
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        [frames[257][0], frames[513][1]]
+    };
+    let original = process(&mut control);
+    assert!(original[0] > 0.0 && original[1] < 0.0);
+    assert_eq!(meters.take(), [[0.0, 0.0]]);
+    assert!(control.preview_mix(FIRST, &[(track, 1.0), (master, 0.5)]));
+    assert_eq!(process(&mut control), original.map(|v| 2.0 * v));
+    assert_eq!(meters.take(), [original.map(|v| 4.0 * v.abs())]);
+    assert_eq!(meters.take(), [[0.0, 0.0]]);
+    assert!(control.preview_mix(FIRST, &[(pan, 1.0)]));
+    let right = process(&mut control);
+    assert!(right[0].abs() < 1e-7 && right[1] < original[1]);
+    assert!(!control.preview_mix(FIRST, &[(track, 0.0), (pan, f32::NAN)]));
+    assert!(!control.preview_mix(
+        FIRST,
+        &[(MixTarget::Volume(NodeId::Track(usize::MAX)), 1.0)]
+    ));
+    assert_eq!(process(&mut control), right);
+    assert!(control.preview_mix(FIRST, &[]));
+    assert_eq!(process(&mut control), original);
+    assert!(control.preview_mix(FIRST, &[(track, 0.0)]));
+    assert_eq!(process(&mut control), [0.0, 0.0]);
+    control.publish(revision(1), prepare()).unwrap();
+    assert!(!control.preview_mix(FIRST, &[(track, 0.0)]));
+    assert_eq!(process(&mut control), original);
+}
+
+#[test]
 fn device_block_keeps_position_and_reports_peaks() {
     let doc = impulse();
     let mut offline = Renderer::prepare(&doc, RATE).unwrap();
@@ -1315,6 +1361,40 @@ fn capture_active_slots_snapshots_at_dispatch_and_rejects_stale_requests() {
             SessionEventKind::ActiveSlotSnapshot { .. }
         ));
     }
+}
+
+#[test]
+fn muting_another_track_keeps_delayed_audio_and_its_compensation() {
+    let doc = impulse();
+    let prepare = |mute| {
+        let mut m = doc.manifest().clone();
+        let dry = m["tracks"][0].clone();
+        let mut wet = dry.clone();
+        wet["devices"] = json!([{"builtinKind":27, "params":[0,0,0,0,0,0,0,0]}]);
+        m["tracks"] = json!([dry, wet, {"type":0, "mute":mute}]);
+        Renderer::prepare(&doc.with_manifest(m).unwrap(), RATE).unwrap()
+    };
+    let mut uninterrupted = prepare(false);
+    assert_eq!(uninterrupted.main_latency(), 1024);
+    let (mut control, mut audio) = connect(prepare(false), FIRST);
+    control.play();
+    let mut peak = 0.0_f32;
+    for block in 0..8 {
+        if block == 3 {
+            control
+                .publish_session_gates(revision(1), prepare(true))
+                .unwrap();
+        }
+        let mut expected = [[0.0; 2]; 256];
+        let mut actual = [[0.0; 2]; 256];
+        uninterrupted.process(&mut expected);
+        assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+        for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+            peak = peak.max(b.abs());
+            assert_eq!(a, b, "block {block}");
+        }
+    }
+    assert!(peak > 0.1);
 }
 
 #[test]

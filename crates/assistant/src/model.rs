@@ -66,16 +66,22 @@ impl LocalModel {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Ask the service for text. Run this off the UI thread. Cancellation discards the reply;
-    /// a new request can start after the outstanding HTTP request finishes or reaches its deadline.
-    pub fn reply(&self, prompt: &str, cancel: &Cancellation) -> Result<String, AssistantError> {
-        cancel.check()?;
+    /// Validate the message shown for consent before sending it.
+    pub fn validate_prompt(prompt: &str) -> Result<(), AssistantError> {
         if prompt.trim().is_empty() {
             return Err(AssistantError::Empty);
         }
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(AssistantError::Limit("local model prompt bytes"));
         }
+        Ok(())
+    }
+
+    /// Ask the service for text. Run this off the UI thread. Cancellation discards the reply;
+    /// a new request can start after the outstanding HTTP request finishes or reaches its deadline.
+    pub fn reply(&self, prompt: &str, cancel: &Cancellation) -> Result<String, AssistantError> {
+        cancel.check()?;
+        Self::validate_prompt(prompt)?;
         if self.active.swap(true, Ordering::AcqRel) {
             return Err(AssistantError::ModelUnavailable);
         }

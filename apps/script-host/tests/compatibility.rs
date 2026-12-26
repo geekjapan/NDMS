@@ -18,7 +18,7 @@ use ndms_scripts::{
     BundleScript, BundleScriptKind, Cancellation, ScriptError, ScriptHost, ScriptInspection,
     ToolAccess, review_bundle_script,
 };
-use ndms_session::{Command, ProjectSession};
+use ndms_session::{Command, ProjectSession, TrackKind};
 use serde_json::{Value, json};
 
 fn host() -> ScriptHost {
@@ -272,6 +272,56 @@ fn listener_matches_filters_and_restores_on_stop_revoke_or_edit() {
 }
 
 #[test]
+fn listener_mixer_preview_restores_on_stop() {
+    let (_scratch, _bundle, mut session) = bundle(
+        "script",
+        r#"
+        on("transportStart", () => {
+            const {id: trackId} = nota.get_overview().tracks[0];
+            const [{bus}] = nota.list_returns();
+            nota.set_send({trackId, returnBus: bus, level: 0.5});
+            nota.set_track_color({trackId, colorIndex: 4});
+        });
+        "#,
+    );
+    let stamp = session
+        .apply(
+            session.stamp(),
+            &[
+                Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Synthetic".into(),
+                },
+                Command::CreateTrack {
+                    kind: TrackKind::Return,
+                    name: "Room".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let mut listener = host
+        .start_listeners(&session, &review, &inspect(&host, &session, &review))
+        .unwrap();
+    let run = listener
+        .prepare_event(&host, &session, "transportStart", json!({"beat": 0}))
+        .unwrap()
+        .unwrap();
+    let staged = host.execute(run, listener.cancellation()).unwrap();
+    listener.apply_event(&host, &mut session, staged).unwrap();
+    let preview = listener.preview(&session).unwrap().manifest();
+    assert_eq!(preview["tracks"][0]["sends"][0], 0.5);
+    assert_eq!(preview["tracks"][0]["colorIndex"], 4);
+    listener.stop();
+    assert!(listener.preview(&session).is_none());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest()["tracks"][0]["sends"][0], 0);
+    assert_eq!(session.document().manifest()["tracks"][0]["colorIndex"], -1);
+}
+
+#[test]
 fn stopped_or_over_budget_listener_cannot_apply_edits() {
     let (_scratch, _bundle, mut session) = bundle(
         "script",
@@ -341,4 +391,58 @@ fn imported_legacy_exchange_needs_fresh_local_approval() {
     let staged = host.execute(run, &cancel).unwrap();
     host.commit(&mut session, staged, &cancel).unwrap();
     assert_eq!(tempo(&session), 105.);
+}
+
+#[test]
+fn controller_patch_reads_its_staged_curve_through_the_allowlist() {
+    let patch = json!({
+        "format":"nota.patch", "formatVersion":1, "kind":"tool",
+        "meta":{"name":"Controller Patch"},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"overview","type":"op.get_overview"},
+            {"id":"track","type":"value.get","params":{"path":"tracks.0.id"}},
+            {"id":"set","type":"op.set_clip_controller","params":{
+                "clipIndex":0,"ctl":"aftertouch","points":[{"beat":0,"value":0.1}]
+            }},
+            {"id":"get","type":"op.get_clip_controllers","params":{"clipIndex":0}},
+            {"id":"print","type":"logic.print"}
+        ],
+        "wires":[
+            {"from":"start.fired","to":"overview.run"},
+            {"from":"overview.done","to":"set.run"},
+            {"from":"overview.result","to":"track.from"},
+            {"from":"track.out","to":"set.trackId"},
+            {"from":"set.done","to":"get.run"},
+            {"from":"track.out","to":"get.trackId"},
+            {"from":"get.done","to":"print.run"},
+            {"from":"get.result","to":"print.value"}
+        ]
+    });
+    let (_scratch, _bundle, session) = bundle("toolPatch", &patch.to_string());
+    let doc = session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"midiClips":[{"startBeat":0,"lengthBeats":4}]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let host = host();
+    let review = review_bundle_script(session.document(), 0).unwrap();
+    host.approve(review.fingerprint());
+    let cancel = Cancellation::default();
+    let run = host.prepare_bundle(&session, &review, json!({})).unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+
+    let outcome = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(outcome.log.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&outcome.log[0]).unwrap(),
+        json!([{"ctl":129,"name":"Channel pressure","points":[{"beat":0,"value":0.1}]}])
+    );
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiClips"][0]["controllers"],
+        json!([{"ctl":129,"beats":[0.0],"values":[f64::from(0.1_f32)]}])
+    );
+    session.undo(outcome.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
 }

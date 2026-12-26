@@ -90,7 +90,7 @@ fn scene_and_slot_controls_use_acknowledged_state() {
     };
 
     let (idle, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(idle.playback.is_none());
     let (scene, scene_node) = control(&tree, "Launch Intro");
@@ -103,11 +103,11 @@ fn scene_and_slot_controls_use_acknowledged_state() {
     assert!(slot_bounds.y1 < 620.0);
 
     let (clicked, _) = frame(&ctx, activate(scene), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert_eq!(clicked.playback, Some(StudioPlayback::LaunchScene(0)));
     let (clicked, _) = frame(&ctx, activate(slot), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert_eq!(
         clicked.playback,
@@ -120,17 +120,17 @@ fn scene_and_slot_controls_use_acknowledged_state() {
     launch.pending_scene_frame = Some(48_000);
     launch.slots.as_mut().unwrap().pending.push((track, 0));
     let (idle, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(idle.playback.is_none());
     let (scene_cancel, _) = control(&tree, "Cancel launch Intro");
     let (slot_cancel, _) = control(&tree, "Cancel Held note on Bass in scene 1");
     let (clicked, _) = frame(&ctx, activate(scene_cancel), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert_eq!(clicked.playback, Some(StudioPlayback::CancelScene(0)));
     let (clicked, _) = frame(&ctx, activate(slot_cancel), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert_eq!(
         clicked.playback,
@@ -138,21 +138,21 @@ fn scene_and_slot_controls_use_acknowledged_state() {
     );
 
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     let (stop_all, _) = control(&tree, "Stop All");
     let (clicked, _) = frame(&ctx, activate(stop_all), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert_eq!(clicked.playback, Some(StudioPlayback::StopAll));
     let (stop, _) = control(&tree, "Stop Bass");
     let (return_to_arrangement, _) = control(&tree, "Return to Arrangement");
     let (clicked, _) = frame(&ctx, activate(stop), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert_eq!(clicked.playback, Some(StudioPlayback::StopSlot(track)));
     let (clicked, _) = frame(&ctx, activate(return_to_arrangement), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert_eq!(clicked.playback, Some(StudioPlayback::ReturnToArrangement));
 }
@@ -174,7 +174,7 @@ fn switching_views_releases_the_original_held_slot() {
         connectable: false,
     };
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     let (_, button) = control(&tree, "Hold Gate on Bass in scene 3");
     let bounds = button.bounds().unwrap();
@@ -193,7 +193,7 @@ fn switching_views_releases_the_original_held_slot() {
                 modifiers: egui::Modifiers::NONE,
             },
         ],
-        |ui| panel.show_session(ui, &session, &runtime),
+        |ui| panel.show_session(ui, &session, &runtime, Language::English),
     );
     assert_eq!(
         press.playback,
@@ -215,11 +215,11 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
     ctx.enable_accesskit();
     let mut panel = StudioState::default();
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_modular(ui, &session, Some(track), None)
+        panel.show_modular(ui, &session, Some(track), None, Language::English)
     });
     let (cue, _) = control(&tree, "Cue this track");
     let (clicked, _) = frame(&ctx, activate(cue), |ui| {
-        panel.show_modular(ui, &session, Some(track), None)
+        panel.show_modular(ui, &session, Some(track), None, Language::English)
     });
     assert_eq!(
         clicked.commands,
@@ -228,7 +228,7 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
     session.apply(session.stamp(), &clicked.commands).unwrap();
     assert_eq!(session.document().manifest()["tracks"][0]["cue"], true);
     let (idle, _) = frame(&ctx, vec![], |ui| {
-        panel.show_modular(ui, &session, Some(track), None)
+        panel.show_modular(ui, &session, Some(track), None, Language::English)
     });
     assert!(idle.commands.is_empty());
     session.undo(session.stamp()).unwrap();
@@ -248,7 +248,7 @@ fn disconnected_session_offers_playback_and_recording_setup() {
         connectable: true,
     };
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(
         !tree
@@ -259,21 +259,21 @@ fn disconnected_session_offers_playback_and_recording_setup() {
     let (connect, _) = control(&tree, "Start playback");
     let (record, _) = control(&tree, "Record Session…");
     let (input, _) = frame(&ctx, activate(connect), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(input.start_playback);
     assert!(input.playback.is_none());
     let (input, _) = frame(&ctx, activate(record), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(input.open_session_recording);
     runtime.session_recording = true;
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     let (stop, _) = control(&tree, "Stop Session recording");
     let (input, _) = frame(&ctx, activate(stop), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(input.stop_session_recording);
     assert!(!input.open_session_recording);
@@ -315,7 +315,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
         session_recording: false,
     };
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_modular(ui, &session, Some(track), None)
+        panel.show_modular(ui, &session, Some(track), None, Language::English)
     });
     let (depth_id, before) = control(&tree, DEPTH);
     assert_eq!(before.numeric_value(), Some(0.0));
@@ -337,31 +337,31 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
                     data: Some(accesskit::ActionData::NumericValue(value)),
                 },
             )],
-            |ui| panel.show_modular(ui, &session, Some(track), None),
+            |ui| panel.show_modular(ui, &session, Some(track), None, Language::English),
         );
         assert!(
             matches!(edit.commands.as_slice(), [Command::SetCvDepth { depth, .. }] if *depth == value)
         );
         session.apply(session.stamp(), &edit.commands).unwrap();
         let (_, updated) = frame(&ctx, vec![], |ui| {
-            panel.show_modular(ui, &session, Some(track), None)
+            panel.show_modular(ui, &session, Some(track), None, Language::English)
         });
         assert_eq!(control(&updated, DEPTH).1.numeric_value(), Some(value));
         propagation[pass] = started.elapsed();
 
         let started = Instant::now();
         let (_, view) = frame(&ctx, vec![], |ui| {
-            panel.show_session(ui, &session, &runtime)
+            panel.show_session(ui, &session, &runtime, Language::English)
         });
         let (scene, scene_button) = control(&view, "Launch Scene 8");
         assert!(!scene_button.is_disabled());
         switching[pass] = started.elapsed();
         let (launch, _) = frame(&ctx, activate(scene), |ui| {
-            panel.show_session(ui, &session, &runtime)
+            panel.show_session(ui, &session, &runtime, Language::English)
         });
         assert_eq!(launch.playback, Some(StudioPlayback::LaunchScene(7)));
         let (_, _) = frame(&ctx, vec![], |ui| {
-            panel.show_modular(ui, &session, Some(track), None)
+            panel.show_modular(ui, &session, Some(track), None, Language::English)
         });
     }
     propagation.sort_unstable();
@@ -451,10 +451,12 @@ fn click_session(
     runtime: &StudioRuntime,
     label: &str,
 ) -> StudioInput {
-    let (_, tree) = frame(ctx, vec![], |ui| panel.show_session(ui, session, runtime));
+    let (_, tree) = frame(ctx, vec![], |ui| {
+        panel.show_session(ui, session, runtime, Language::English)
+    });
     let (id, _) = control(&tree, label);
     frame(ctx, activate(id), |ui| {
-        panel.show_session(ui, session, runtime)
+        panel.show_session(ui, session, runtime, Language::English)
     })
     .0
 }
@@ -495,8 +497,12 @@ fn session_scene_authoring_works_disconnected_and_undoes_each_action() {
     let mut events = keyboard(egui::Key::A, egui::Modifiers::COMMAND);
     events.push(egui::Event::Text("Reprise".into()));
     assert!(
-        frame(&ctx, events, |ui| panel
-            .show_session(ui, &session, &runtime))
+        frame(&ctx, events, |ui| panel.show_session(
+            ui,
+            &session,
+            &runtime,
+            Language::English
+        ))
         .0
         .commands
         .is_empty()
@@ -505,10 +511,10 @@ fn session_scene_authoring_works_disconnected_and_undoes_each_action() {
         frame(
             &ctx,
             keyboard(egui::Key::Tab, egui::Modifiers::NONE),
-            |ui| panel.show_session(ui, &session, &runtime),
+            |ui| panel.show_session(ui, &session, &runtime, Language::English),
         );
         frame(&ctx, vec![egui::Event::Text(text.into())], |ui| {
-            panel.show_session(ui, &session, &runtime)
+            panel.show_session(ui, &session, &runtime, Language::English)
         });
     }
     let result = click_session(&ctx, &mut panel, &session, &runtime, "Save scene");
@@ -606,10 +612,10 @@ fn session_editor_rejects_invalid_keyboard_input_and_stale_scene_targets() {
     frame(
         &ctx,
         keyboard(egui::Key::Tab, egui::Modifiers::NONE),
-        |ui| panel.show_session(ui, &session, &runtime),
+        |ui| panel.show_session(ui, &session, &runtime, Language::English),
     );
     frame(&ctx, vec![egui::Event::Text("NaN".into())], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(
         click_session(&ctx, &mut panel, &session, &runtime, "Save scene")
@@ -621,7 +627,7 @@ fn session_editor_rejects_invalid_keyboard_input_and_stale_scene_targets() {
         .apply(session.stamp(), &[Command::InsertSessionScene { scene: 0 }])
         .unwrap();
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(control(&tree, "Save scene").1.is_disabled());
     let result = click_session(&ctx, &mut panel, &session, &runtime, "Save scene");
@@ -649,12 +655,12 @@ fn session_slot_length_and_loop_are_saved_in_one_undo_step() {
     frame(
         &ctx,
         keyboard(egui::Key::Tab, egui::Modifiers::NONE),
-        |ui| panel.show_session(ui, &session, &runtime),
+        |ui| panel.show_session(ui, &session, &runtime, Language::English),
     );
     let mut events = keyboard(egui::Key::A, egui::Modifiers::COMMAND);
     events.push(egui::Event::Text("8".into()));
     frame(&ctx, events, |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     let pending = click_session(&ctx, &mut panel, &session, &runtime, "Loop clip");
     assert!(pending.commands.is_empty());
@@ -698,7 +704,7 @@ fn armed_empty_slot_exposes_record_and_cancel_actions() {
         connectable: false,
     };
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     let (record, node) = control(
         &tree,
@@ -706,13 +712,13 @@ fn armed_empty_slot_exposes_record_and_cancel_actions() {
     );
     assert!(!node.is_disabled());
     let (clicked, _) = frame(&ctx, activate(record), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert_eq!(clicked.record_slot, Some((track, 0)));
     runtime.launch.as_mut().unwrap().recording_slot = Some((track, 0, true));
     runtime.session_recording = true;
     let (_, tree) = frame(&ctx, vec![], |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     let (cancel, node) = control(
         &tree,
@@ -720,7 +726,7 @@ fn armed_empty_slot_exposes_record_and_cancel_actions() {
     );
     assert!(!node.is_disabled());
     let (clicked, _) = frame(&ctx, activate(cancel), |ui| {
-        panel.show_session(ui, &session, &runtime)
+        panel.show_session(ui, &session, &runtime, Language::English)
     });
     assert!(clicked.stop_slot_recording);
     assert!(clicked.record_slot.is_none());
@@ -753,5 +759,43 @@ fn mcp_controller_reports_the_slot_and_scene_selected_by_session_editor_events()
     assert_eq!(
         panel.mcp_selection(&session),
         json!({"kind":"scene", "track":null, "scene":0})
+    );
+}
+
+#[test]
+fn localized_session_stop_all_keeps_the_same_control_and_playback_action() {
+    let session = session();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let mut runtime = StudioRuntime {
+        launch: Ok(StudioLaunch {
+            slots: Some(StudioSlots::default()),
+            ..StudioLaunch::default()
+        }),
+        ..edit_runtime()
+    };
+    let (_, english) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime, Language::English)
+    });
+    let (_, japanese) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime, Language::Japanese)
+    });
+    let (stop, node) = control(&japanese, "すべて停止");
+    assert_eq!(stop, control(&english, "Stop All").0);
+    assert!(!node.is_disabled());
+    let (clicked, _) = frame(&ctx, activate(stop), |ui| {
+        panel.show_session(ui, &session, &runtime, Language::Japanese)
+    });
+    assert_eq!(clicked.playback, Some(StudioPlayback::StopAll));
+
+    runtime.launch = Err("Synthetic audio graph error".into());
+    let (_, fallback) = frame(&ctx, vec![], |ui| {
+        panel.show_session(ui, &session, &runtime, Language::Japanese)
+    });
+    assert!(
+        fallback
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Synthetic audio graph error"))
     );
 }

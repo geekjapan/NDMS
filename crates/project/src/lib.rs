@@ -5,6 +5,7 @@ mod midi_geometry;
 pub use midi_geometry::{MidiNoteGeometry, MidiNoteValues, NoteSpanReader};
 mod note_starts;
 mod paths;
+pub use paths::{plugin_state_reference, sample_reference};
 mod prepared_audio;
 pub use prepared_audio::{PreparedAudio, PreparedAudioInfo, StreamedAudio};
 mod project_key;

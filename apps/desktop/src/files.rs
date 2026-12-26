@@ -8,6 +8,8 @@ use eframe::egui::Context;
 use ndms_export::{ExportError, ExportOptions, ExportReport};
 use ndms_project::ProjectDocument;
 
+use crate::settings::Language;
+
 pub fn initial_path() -> Result<Option<PathBuf>, String> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
@@ -36,8 +38,8 @@ pub fn title(path: &Path) -> String {
         )
 }
 
-pub fn pick_bundle(parent: Option<&Path>) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().set_title("Open a Nota project");
+pub fn pick_bundle(parent: Option<&Path>, language: Language) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(language.text("Open a Nota project"));
     if let Some(parent) = parent {
         dialog = dialog.set_directory(parent);
     }
@@ -122,11 +124,16 @@ pub fn choose_destination(
     })
 }
 
-pub fn choose_stems_destination(name: &str, parent: Option<&Path>) -> Option<PathBuf> {
+pub fn choose_stems_destination(
+    name: &str,
+    parent: Option<&Path>,
+    language: Language,
+) -> Option<PathBuf> {
     if !valid_folder_name(name) {
         return None;
     }
-    let mut dialog = rfd::FileDialog::new().set_title("Choose a parent folder for the stems");
+    let mut dialog =
+        rfd::FileDialog::new().set_title(language.text("Choose a parent folder for the stems"));
     if let Some(parent) = parent {
         dialog = dialog.set_directory(parent);
     }

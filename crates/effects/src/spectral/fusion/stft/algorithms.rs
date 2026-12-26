@@ -7,6 +7,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 const FLOOR: f32 = 1e-10;
 
+#[derive(Clone, Copy, Default)]
 struct PhaseArc {
     start: Complex,
     delta: f32,
@@ -35,6 +36,35 @@ impl PhaseArc {
         Self { start, delta }
     }
 
+    fn pair(a: Complex, mag_a: f32, b: Complex, mag_b: f32) -> [Self; 2] {
+        if mag_a <= FLOOR || mag_b <= FLOOR {
+            let phase = Self::new(a, mag_a, b, mag_b);
+            return [phase; 2];
+        }
+        let a = a / mag_a;
+        let b = b / mag_b;
+        let relative = b * a.conj();
+        // Reversing the arc conjugates its relative phase, except for the signed-zero tie.
+        let deltas = if relative.re < -0.9995 && relative.im.abs() < 1e-3 {
+            [PI; 2]
+        } else if relative.im == 0.0 || !relative.re.is_finite() || !relative.im.is_finite() {
+            [relative.arg(), (a * b.conj()).arg()]
+        } else {
+            let delta = relative.arg();
+            [delta, -delta]
+        };
+        [
+            Self {
+                start: a,
+                delta: deltas[0],
+            },
+            Self {
+                start: b,
+                delta: deltas[1],
+            },
+        ]
+    }
+
     fn at(&self, weight: f32) -> Complex {
         self.start * Complex::from_polar(1.0, self.delta * weight.clamp(0.0, 1.0))
     }
@@ -52,6 +82,47 @@ fn bin_magnitude(bin: Complex) -> f32 {
     let real = f64::from(bin.re);
     let imag = f64::from(bin.im);
     (real * real + imag * imag).sqrt() as f32
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClearBin {
+    shares: [f32; 2],
+    phase: [PhaseArc; 2],
+    stereo: PhaseArc,
+}
+
+impl ClearBin {
+    fn pair(guide: &Analysis, carrier: &Analysis, k: usize, floor: f32, morph: f32) -> [Self; 2] {
+        let g = [guide.bins[0][k], guide.bins[1][k]];
+        let c = [carrier.bins[0][k], carrier.bins[1][k]];
+        let gm = g.map(bin_magnitude);
+        let cm = c.map(bin_magnitude);
+        let stereo_phase = |[left, right]: [Complex; 2], [l, r]: [f32; 2]| {
+            if l.min(r) > FLOOR {
+                (right / r) * (left / l).conj()
+            } else {
+                Complex::new(1.0, 0.0)
+            }
+        };
+        let [stereo, reverse_stereo] =
+            PhaseArc::pair(stereo_phase(g, gm), 1.0, stereo_phase(c, cm), 1.0);
+        let [left, reverse_left] = PhaseArc::pair(g[0], gm[0], c[0], cm[0]);
+        let [right, reverse_right] = PhaseArc::pair(g[1], gm[1], c[1], cm[1]);
+        let g_share = gm.map(|mag| mag / (guide.mag[k] + floor));
+        let c_share = cm.map(|mag| mag / (carrier.mag[k] + floor));
+        [
+            Self {
+                shares: std::array::from_fn(|ch| blend(g_share[ch], c_share[ch], morph)),
+                phase: [left, right],
+                stereo,
+            },
+            Self {
+                shares: std::array::from_fn(|ch| blend(c_share[ch], g_share[ch], morph)),
+                phase: [reverse_left, reverse_right],
+                stereo: reverse_stereo,
+            },
+        ]
+    }
 }
 
 impl Path {
@@ -322,35 +393,21 @@ impl Path {
             *phase_accumulator = (phase - (phase / period).round_ties_even() * period) as f32;
             let unit = Complex::from_polar(1.0, *phase_accumulator);
 
-            let guide_bin = [guide.bins[0][k], guide.bins[1][k]];
-            let carrier_bin = [carrier.bins[0][k], carrier.bins[1][k]];
-            let guide_mags = guide_bin.map(bin_magnitude);
-            let carrier_mags = carrier_bin.map(bin_magnitude);
-            let stereo_phase = |[left, right]: [Complex; 2], [l, r]: [f32; 2]| {
-                if l.min(r) > FLOOR {
-                    (right / r) * (left / l).conj()
-                } else {
-                    Complex::new(1.0, 0.0)
-                }
+            // Both directions use these same analysis frames for this hop.
+            let bin = if direction == 0 {
+                let [forward, reverse] = ClearBin::pair(guide, carrier, k, floor, m);
+                self.clear_reverse[k] = reverse;
+                forward
+            } else {
+                self.clear_reverse[k]
             };
-            let guide_relative = stereo_phase(guide_bin, guide_mags);
-            let carrier_relative = stereo_phase(carrier_bin, carrier_mags);
-            let relative =
-                interp_unit_phase(guide_relative, 1.0, carrier_relative, 1.0, phase_carrier);
-            let phase_bases = [unit, unit * relative];
+            let phase_bases = [unit, unit * bin.stereo.at(phase_carrier)];
 
-            for ch in 0..2 {
-                let guide_share = guide_mags[ch] / (guide.mag[k] + floor);
-                let carrier_share = carrier_mags[ch] / (carrier.mag[k] + floor);
-                let stereo_share = blend(guide_share, carrier_share, m);
-                let source_phase = PhaseArc::new(
-                    guide_bin[ch],
-                    guide_mags[ch],
-                    carrier_bin[ch],
-                    carrier_mags[ch],
-                );
+            for (ch, phase_base) in phase_bases.into_iter().enumerate() {
+                let stereo_share = bin.shares[ch];
+                let source_phase = bin.phase[ch];
                 let reference = source_phase.at(phase_carrier);
-                let tonal = interp_unit_phase(reference, 1.0, phase_bases[ch], 1.0, 0.35 * arch)
+                let tonal = interp_unit_phase(reference, 1.0, phase_base, 1.0, 0.35 * arch)
                     * (magnitude * stereo_share);
 
                 let noise = Complex::from_polar(1.0, deterministic_phase(seed, k, ch));
@@ -369,6 +426,34 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_arcs_preserve_each_direction() {
+        let cases = [
+            (Complex::new(0.3, 0.4), Complex::new(-0.6, 0.8)),
+            (Complex::new(0.7, -0.2), Complex::new(-0.4, -0.3)),
+            (Complex::new(1.0, -0.0), Complex::new(1.0, 0.0)),
+            (Complex::new(1.0, 0.0), Complex::new(-1.0, 1e-5)),
+            (Complex::new(1e-14, 0.0), Complex::new(-0.8, 0.6)),
+            (Complex::default(), Complex::default()),
+        ];
+        for (a, b) in cases {
+            let mag_a = bin_magnitude(a);
+            let mag_b = bin_magnitude(b);
+            let pair = PhaseArc::pair(a, mag_a, b, mag_b);
+            for (arc, reference) in pair.into_iter().zip([
+                PhaseArc::new(a, mag_a, b, mag_b),
+                PhaseArc::new(b, mag_b, a, mag_a),
+            ]) {
+                for weight in [0.0, 0.2, 0.5, 0.9, 1.0] {
+                    let got = arc.at(weight);
+                    let expected = reference.at(weight);
+                    assert_eq!(got.re.to_bits(), expected.re.to_bits());
+                    assert_eq!(got.im.to_bits(), expected.im.to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn phase_midpoint_handles_silence_and_antipodes() {

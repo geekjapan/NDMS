@@ -188,6 +188,7 @@ struct Core {
     generation: u64,
     catalog_revision: u64,
     catalog: snapshot::Catalog,
+    meters: Option<snapshot::Meters>,
     flags: TransportFlags,
     extras: Vec<Value>,
     presentation_generation: u64,
@@ -208,7 +209,7 @@ struct Peer {
     selection: ClientSettings,
     held: BTreeMap<u8, HeldNote>,
     pedals: BTreeSet<(TrackId, u8, u8)>,
-    gestures: HashMap<(TrackId, Fader), f64>,
+    gestures: HashMap<Fader, Touch>,
     macro_gesture: Option<MacroGesture>,
     control_cursor: controls::Cursor,
     control_gesture: Option<controls::Gesture>,
@@ -218,10 +219,34 @@ struct Peer {
     rate: (Instant, u16),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Fader {
-    Volume,
-    Pan,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fader {
+    Volume(TrackId),
+    Pan(TrackId),
+    MasterVolume,
+}
+
+struct Touch {
+    value: f64,
+    until: Instant,
+}
+
+impl Fader {
+    fn available(self, session: &ProjectSession, master: bool) -> bool {
+        match self {
+            Self::Volume(track) | Self::Pan(track) => session.track_index(track).is_some(),
+            Self::MasterVolume => master,
+        }
+    }
+
+    fn finish(self, session: &mut ProjectSession, value: f64) {
+        let command = match self {
+            Self::Volume(track) => Command::SetVolume { track, value },
+            Self::Pan(track) => Command::SetPan { track, value },
+            Self::MasterVolume => Command::SetMasterVolume { volume: value },
+        };
+        let _ = session.apply_manual(session.stamp(), &[command]);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -269,6 +294,7 @@ impl RemoteHub {
                 generation: 0,
                 catalog_revision: 0,
                 catalog: snapshot::Catalog::default(),
+                meters: None,
                 flags: TransportFlags::default(),
                 extras: Vec::new(),
                 presentation_generation: 0,
@@ -384,6 +410,20 @@ impl RemoteHub {
             .any(|peer| peer.device.is_some() && !peer.is_closed())
     }
 
+    /// Current uncommitted mixer touches after the owner thread's latest tick.
+    pub fn mix_previews(&self) -> Vec<(Fader, f64)> {
+        lock(&self.core)
+            .connections
+            .values()
+            .filter(|peer| !peer.is_closed())
+            .flat_map(|peer| {
+                peer.gestures
+                    .iter()
+                    .map(|(&fader, touch)| (fader, touch.value))
+            })
+            .collect()
+    }
+
     pub fn set_access(&self, device_id: &str, access: Access) -> bool {
         let mut core = lock(&self.core);
         let changed = core.pairing.set_access(device_id, access);
@@ -453,6 +493,15 @@ impl RemoteHub {
         lock(&self.core).selected_track = track;
     }
 
+    /// Supply peaks for the next mixer snapshot of this exact session revision.
+    pub fn set_meters(&self, stamp: Stamp, tracks: Vec<[f32; 2]>, master: [f32; 2]) {
+        lock(&self.core).meters = Some(snapshot::Meters {
+            stamp,
+            tracks,
+            master,
+        });
+    }
+
     /// Supply presentation messages the desktop already derives from the live engine.
     pub fn set_presentation(&self, generation: u64, messages: &[Value]) {
         let mut core = lock(&self.core);
@@ -500,7 +549,16 @@ impl RemoteHub {
         transport: &mut Transport,
         mut emit: impl FnMut(RemoteEvent),
     ) {
-        let events = lock(&self.core).tick(session, transport, &self.name);
+        let mut core = lock(&self.core);
+        if !core.connections.is_empty() && core.catalog.stamp != Some(session.stamp()) {
+            // Rack states may include embedded samples. Keep their decoding off the socket lock.
+            drop(core);
+            let catalog = snapshot::Catalog::from_session(session);
+            core = lock(&self.core);
+            core.catalog = catalog;
+        }
+        let events = core.tick(session, transport, &self.name);
+        drop(core);
         for event in events {
             emit(event);
         }
@@ -777,18 +835,35 @@ impl Core {
             self.queue.clear();
             return events;
         }
-        self.catalog = snapshot::Catalog::from_session(session);
+        if let Some(bpm) = session.manual_tempo_bpm()
+            && (transport.tempo().has_tempo_lane() || transport.tempo().bpm_at(0.0) != bpm)
+            && let Ok(tempo) = TempoMap::constant(bpm)
+        {
+            let _ = transport.set_tempo(tempo);
+        }
         let before = session.stamp();
+        let now = Instant::now();
         for (&connection, peer) in &mut self.connections {
             let closed = peer.is_closed();
-            let clear_pedals = closed
-                || project_changed
-                || !self.capabilities.cc
-                || peer
-                    .device
-                    .as_deref()
-                    .and_then(|id| self.pairing.device(id))
-                    .is_none_or(|d| d.access != Access::Control);
+            let can_edit = peer
+                .device
+                .as_deref()
+                .and_then(|id| self.pairing.device(id))
+                .is_some_and(|d| d.access == Access::Control);
+            let clear_pedals = closed || project_changed || !self.capabilities.cc || !can_edit;
+            peer.gestures.retain(|&fader, touch| {
+                if project_changed
+                    || !can_edit
+                    || !fader.available(session, self.capabilities.master_volume)
+                {
+                    return false;
+                }
+                if closed || touch.until <= now {
+                    fader.finish(session, touch.value);
+                    return false;
+                }
+                true
+            });
             peer.release_pedals(
                 connection,
                 previous_generation,
@@ -802,7 +877,6 @@ impl Core {
                     && session.track_index(track).is_some()
             });
             if project_changed {
-                peer.gestures.clear();
                 peer.macro_gesture = None;
                 peer.control_gesture = None;
                 peer.control_cursor = controls::Cursor::default();
@@ -847,6 +921,7 @@ impl Core {
                         peer.release(connection, &mut events, |pitch, _| held.contains(&pitch))
                     }
                     QueuedAction::Command(Action::Panic) => {
+                        peer.gestures.clear();
                         peer.control_gesture = None;
                         peer.release(connection, &mut events, |_, _| false);
                         // The issuing peer is temporarily absent from self.connections.
@@ -896,6 +971,7 @@ impl Core {
         }
         self.catalog.refresh_mixer(session);
         snapshot::push(self, session, transport, host);
+        self.meters = None;
         events
     }
 
@@ -903,6 +979,39 @@ impl Core {
         self.connections
             .values()
             .any(|peer| peer.pedals.contains(&key))
+    }
+
+    fn mixer_fader(
+        &mut self,
+        peer: &mut Peer,
+        session: &mut ProjectSession,
+        fader: Fader,
+        value: f64,
+        phase: u8,
+    ) {
+        if !fader.available(session, self.capabilities.master_volume) {
+            return;
+        }
+        // The sender is temporarily outside connections. A late release from
+        // another phone must not end the current owner's gesture.
+        if self
+            .connections
+            .values()
+            .any(|other| other.gestures.contains_key(&fader))
+        {
+            return;
+        }
+        match phase {
+            0 | 1 if peer.gestures.len() < MAX_HELD || peer.gestures.contains_key(&fader) => {
+                let until = Instant::now() + Duration::from_millis(700);
+                peer.gestures.insert(fader, Touch { value, until });
+            }
+            2 => {
+                peer.gestures.remove(&fader);
+                fader.finish(session, value);
+            }
+            _ => {}
+        }
     }
 
     fn apply(
@@ -1048,7 +1157,11 @@ impl Core {
             A::Loop { on } | A::LoopRange { on, .. } => {
                 let range = match action {
                     A::LoopRange { v, v2, .. } if v2 > v.max(0.0) && v2 <= 1e8 => v.max(0.0)..v2,
-                    A::Loop { .. } => self.flags.range.clone()?,
+                    A::Loop { .. } => self
+                        .flags
+                        .range
+                        .clone()
+                        .unwrap_or_else(|| 0.0..transport.meter().beat_at_bar(4)),
                     _ => return None,
                 };
                 let mut next = transport.clone();
@@ -1078,14 +1191,13 @@ impl Core {
                 self.flags.metronome = on;
                 return Some(HostAction::Metronome { on });
             }
-            A::Bpm { v } if (20.0..=300.0).contains(&v) && !transport.tempo().has_tempo_lane() => {
+            A::Bpm { v } if (20.0..=300.0).contains(&v) => {
                 let bpm = (v * 100.0).round_ties_even() / 100.0;
-                let preview = session
-                    .preview(session.stamp(), &[Command::SetTempo { bpm }])
-                    .ok()?;
                 let mut revised = transport.clone();
                 revised.set_tempo(TempoMap::constant(bpm).ok()?).ok()?;
-                session.commit_preview(preview).ok()?;
+                session
+                    .apply_with_manual_tempo(session.stamp(), &[Command::SetTempo { bpm }])
+                    .ok()?;
                 *transport = revised;
                 return Some(HostAction::Tempo { bpm });
             }
@@ -1095,40 +1207,31 @@ impl Core {
                 return Some(HostAction::Seek { beat });
             }
             A::Undo => {
-                let before = session.document().manifest()["transport"]["bpm"].clone();
-                if session.undo(session.stamp()).is_ok() {
-                    let manifest = session.document().manifest();
-                    self.flags = TransportFlags::from_manifest(manifest);
-                    transport.set_metronome(self.flags.metronome);
-                    transport
-                        .set_loop(self.flags.range.clone().filter(|_| self.flags.loop_on))
-                        .ok()?;
-                    if manifest["transport"]["bpm"] != before
-                        && let Ok(tempo) = TempoMap::from_manifest(manifest)
-                    {
-                        let bpm = tempo.bpm_at(transport.position_beats());
-                        if transport.set_tempo(tempo).is_ok() {
-                            return Some(HostAction::Tempo { bpm });
-                        }
+                session.undo(session.stamp()).ok()?;
+                let manifest = session.document().manifest();
+                self.flags = TransportFlags::from_manifest(manifest);
+                transport.set_metronome(self.flags.metronome);
+                transport
+                    .set_loop(self.flags.range.clone().filter(|_| self.flags.loop_on))
+                    .ok()?;
+                if let Ok(tempo) = session.playback_tempo()
+                    && transport.tempo() != &tempo
+                {
+                    let bpm = tempo.bpm_at(transport.position_beats());
+                    if transport.set_tempo(tempo).is_ok() {
+                        return Some(HostAction::Tempo { bpm });
                     }
                 }
             }
             A::Vol { id, v, ph } => {
-                mixer_fader(peer, session, id, Fader::Volume, v.clamp(0.0, 1.5), ph)
+                self.mixer_fader(peer, session, Fader::Volume(id), v.clamp(0.0, 1.5), ph)
             }
             A::Pan { id, v, ph } => {
-                mixer_fader(peer, session, id, Fader::Pan, v.clamp(-1.0, 1.0), ph)
+                self.mixer_fader(peer, session, Fader::Pan(id), v.clamp(-1.0, 1.0), ph)
             }
             A::Mvol { v, ph } if ph <= 2 => {
                 let value = v.clamp(0.0, 1.5);
-                if ph == 2 {
-                    session
-                        .apply(
-                            session.stamp(),
-                            &[Command::SetMasterVolume { volume: value }],
-                        )
-                        .ok()?;
-                }
+                self.mixer_fader(peer, session, Fader::MasterVolume, value, ph);
                 return Some(HostAction::MasterVolume { value, phase: ph });
             }
             A::Mute { id, on } => apply_edit(
@@ -1321,41 +1424,6 @@ impl TransportFlags {
             metronome: saved["metronomeOn"].as_bool().unwrap_or(false),
             range,
         }
-    }
-}
-
-fn mixer_fader(
-    peer: &mut Peer,
-    session: &mut ProjectSession,
-    track: TrackId,
-    fader: Fader,
-    value: f64,
-    phase: u8,
-) {
-    if session.track_index(track).is_none() {
-        return;
-    }
-    let key = (track, fader);
-    match phase {
-        1 if peer.gestures.len() < MAX_HELD => {
-            peer.gestures.insert(key, value);
-        }
-        0 => {
-            if let Some(previous) = peer.gestures.get_mut(&key) {
-                *previous = value;
-            }
-        }
-        2 => {
-            peer.gestures.remove(&key);
-            apply_edit(
-                session,
-                match fader {
-                    Fader::Volume => Command::SetVolume { track, value },
-                    Fader::Pan => Command::SetPan { track, value },
-                },
-            );
-        }
-        _ => {}
     }
 }
 

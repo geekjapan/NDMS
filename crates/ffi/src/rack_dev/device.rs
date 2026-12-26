@@ -348,13 +348,16 @@ pub extern "C" fn nota_rackdev_chain_device_param_get(
                 let child = child(&rack, chain, slot)?;
                 let p = index(param).ok()?;
                 let meta = effect_parameters(child).get(p)?;
-                Some(
-                    child
-                        .params
-                        .get(p)
-                        .copied()
-                        .unwrap_or_else(|| param_default(child.kind, child.params.len(), p, *meta)),
-                )
+                let value = child
+                    .params
+                    .get(p)
+                    .copied()
+                    .unwrap_or_else(|| param_default(child.kind, child.params.len(), p, *meta));
+                Some(crate::devices::audio_control_value(
+                    child.kind as u32,
+                    p,
+                    value,
+                ))
             })
             .unwrap_or(0.)
     })

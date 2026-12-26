@@ -158,6 +158,63 @@ fn scoped_import_and_geometry_are_undoable() {
 }
 
 #[test]
+fn reversed_audio_split_respects_varispeed_source_bounds() {
+    let root = Scratch::new();
+    let bundle = root.0.join("reversed.nota");
+    fs::create_dir_all(bundle.join("samples")).unwrap();
+    wav(&bundle.join("samples/source.wav"));
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(90);
+    manifest["tracks"] = json!([{"type":0, "audioClips":[{
+        "sample":"samples/source.wav", "startBeat":2.0, "sourceOffsetFrames":7_999.5,
+        "reversed":true, "pitchSemitones":12.0
+    }]}]);
+    fs::write(
+        bundle.join("project.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+
+    let before = session.stamp();
+    assert!(
+        session
+            .apply(
+                before,
+                &[Command::SplitAudioClip {
+                    clip,
+                    split_frame: 40_001
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(session.stamp(), before);
+
+    session
+        .apply(
+            before,
+            &[Command::SplitAudioClip {
+                clip,
+                split_frame: 12_000,
+            }],
+        )
+        .unwrap();
+    let halves = &session.document().manifest()["tracks"][0]["audioClips"];
+    assert_eq!(halves[0]["sourceOffsetFrames"], 36_000.5);
+    assert_eq!(halves[0]["lengthFrames"], 12_000);
+    assert_eq!(halves[1]["sourceOffsetFrames"], 7_999.5);
+    assert_eq!(halves[1]["lengthFrames"], 28_001);
+    assert_eq!(halves[0]["reversed"], true);
+    assert_eq!(halves[1]["reversed"], true);
+    assert!((halves[1]["startBeat"].as_f64().unwrap() - 2.1875).abs() < 1e-9);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.clip_id(track, ClipKind::Audio, 0), Some(clip));
+    assert!(session.clip_id(track, ClipKind::Audio, 1).is_none());
+}
+
+#[test]
 fn device_move_tracks_bound_parameters_and_routing() {
     let mut session = session(json!([
         {"type":0,"devices":[{"builtinKind":4,"future":{"mystery":42}},{"builtinKind":1}],

@@ -134,6 +134,7 @@ pub struct Playback {
     disk_observer: Option<StreamingObserver>,
     lookahead: Option<HybridCounters>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
+    track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
     settings: OutputSettings,
     pending: Option<GraphRequest>,
     hosted_permissions: Vec<Consent>,
@@ -809,6 +810,7 @@ impl Playback {
         self.peak = [0.0; 2];
         self.disk_observer = None;
         self.hybrid_observer = None;
+        self.track_peaks = None;
         self.hosted_workers.clear();
         self.snapshot = None;
         self.graph_target = None;
@@ -937,6 +939,7 @@ impl Playback {
             return;
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
+        let track_peaks = Some((target, renderer.observe_track_peaks()));
         let duration = renderer.duration_frames();
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
@@ -962,6 +965,7 @@ impl Playback {
                                 counters.invalidate();
                             }
                             self.hybrid_observer = hybrid_observer;
+                            self.track_peaks = track_peaks;
                             self.error = None;
                         }
                         Err(error) => self.setup_failed(error.to_string()),
@@ -988,6 +992,7 @@ impl Playback {
                         self.render_extent = Some((target, duration));
                         self.disk_observer = disk_observer;
                         self.hybrid_observer = hybrid_observer;
+                        self.track_peaks = track_peaks;
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
                         }

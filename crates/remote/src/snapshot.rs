@@ -7,17 +7,18 @@ use std::{
     sync::Arc,
 };
 
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{DeviceKind, ProjectSession, Stamp, TrackId};
 use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
 
-use crate::{Access, Core};
+use crate::{Access, Core, Fader};
 
 const MAX_TRACKS: usize = 128;
 const MAX_SCENES: usize = 128;
 
 #[derive(Default)]
 pub(crate) struct Catalog {
+    pub(crate) stamp: Option<Stamp>,
     tracks: Vec<Track>,
     pub(crate) scenes: usize,
 }
@@ -47,7 +48,7 @@ impl Catalog {
             .filter_map(|(index, source)| {
                 let id = session.track_id(index)?;
                 let kind = match source["type"].as_i64().unwrap_or(0) {
-                    1 if source["instrument"]["kind"].as_str() == Some("drumRack") => "drum",
+                    1 if matches!(source["instrument"]["kind"].as_i64(), Some(4 | 12)) => "drum",
                     1 => "inst",
                     2 => "return",
                     3 => "group",
@@ -68,15 +69,7 @@ impl Catalog {
                         _ => "Audio",
                     },
                 );
-                let pads = if kind == "drum" {
-                    json!(
-                        (36..52)
-                            .map(|pitch| (pitch, pitch.to_string()))
-                            .collect::<Vec<_>>()
-                    )
-                } else {
-                    Value::Null
-                };
+                let pads = drum_pads(session, id, &source["instrument"], kind);
                 let row = json!({"id":id,"name":name,"kind":kind,"color":"#5470A2","dev":device,
                     "grp":group.map_or(json!(0), |group| json!(group)),"pads":pads});
                 let mut slots = vec![(0, 0.0, 0.0); scenes];
@@ -110,7 +103,11 @@ impl Catalog {
                 })
             })
             .collect();
-        Self { tracks, scenes }
+        Self {
+            stamp: Some(session.stamp()),
+            tracks,
+            scenes,
+        }
     }
 
     pub(crate) fn refresh_mixer(&mut self, session: &ProjectSession) {
@@ -168,6 +165,39 @@ impl Catalog {
     }
 }
 
+fn drum_pads(session: &ProjectSession, track: TrackId, instrument: &Value, kind: &str) -> Value {
+    if kind != "drum" {
+        return Value::Null;
+    }
+    if instrument["kind"] == 12 {
+        // RhythmModel.MidiNotes and VoiceNames at the pinned Nota revision.
+        return json!([
+            (36, "Kick"),
+            (38, "Snare"),
+            (39, "Clap"),
+            (37, "Rim"),
+            (42, "Closed Hat"),
+            (46, "Open Hat"),
+            (45, "Tom"),
+            (41, "Perc"),
+        ]);
+    }
+    let pads: Vec<_> = session
+        .device_id(track, DeviceKind::Instrument, 0)
+        .and_then(|rack| session.rack_state(rack).ok())
+        .into_iter()
+        .flat_map(|rack| rack.chains)
+        .filter(|chain| (0..=127).contains(&chain.trigger))
+        .map(|chain| {
+            (
+                chain.trigger,
+                chain.name.chars().take(80).collect::<String>(),
+            )
+        })
+        .collect();
+    json!(pads)
+}
+
 fn mixer(id: TrackId, source: &Value) -> Value {
     let bit = |key| u8::from(source[key].as_bool().unwrap_or(false));
     json!([
@@ -194,16 +224,99 @@ fn text(value: &Value, fallback: &str) -> String {
         .collect()
 }
 
+fn short_name(name: &str) -> &str {
+    if let Some((owner, _)) = name.split_once(['\'', '’'])
+        && !owner.is_empty()
+    {
+        return owner;
+    }
+    if name.encode_utf16().count() > 12
+        && let Some((first, _)) = name.split_once(' ')
+        && !first.is_empty()
+    {
+        return first;
+    }
+    name
+}
+
+pub(crate) struct Meters {
+    pub(crate) stamp: Stamp,
+    pub(crate) tracks: Vec<[f32; 2]>,
+    pub(crate) master: [f32; 2],
+}
+
+fn meter_position(peak: f32) -> f64 {
+    if !peak.is_finite() || peak <= 1e-6 {
+        return 0.0;
+    }
+    let normalized = (20.0 * f64::from(peak).log10() + 60.0) / 66.0;
+    (normalized.clamp(0.0, 1.0) * 1000.0).round_ties_even() / 1000.0
+}
+
 pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport, host: &str) {
     let stamp = session.stamp();
     let manifest = session.document().manifest();
     let tracks: Vec<_> = core.catalog.tracks.iter().map(|track| &track.row).collect();
-    let mixer_rows: Vec<_> = core
+    let mut mixer_rows = core
         .catalog
         .tracks
         .iter()
-        .map(|track| &track.mixer)
-        .collect();
+        .map(|track| track.mixer.clone())
+        .collect::<Vec<_>>();
+    let mut master = json!([
+        manifest["transport"]["masterVolume"]
+            .as_f64()
+            .unwrap_or(1.0),
+        0,
+        0,
+        "",
+        0
+    ]);
+    if let Some(meters) = &core.meters
+        && meters.stamp == session.stamp()
+    {
+        for (row, pair) in mixer_rows.iter_mut().zip(&meters.tracks) {
+            row[6] = json!(meter_position(pair[0]));
+            row[7] = json!(meter_position(pair[1]));
+        }
+        master[1] = json!(meter_position(meters.master[0]));
+        master[2] = json!(meter_position(meters.master[1]));
+    }
+    for (&connection, peer) in &core.connections {
+        if peer.gestures.is_empty() {
+            continue;
+        }
+        let Some(device) = peer
+            .device
+            .as_deref()
+            .and_then(|id| core.pairing.device(id))
+        else {
+            continue;
+        };
+        let name = short_name(&device.name);
+        for (&target, touch) in &peer.gestures {
+            match target {
+                Fader::Volume(id) | Fader::Pan(id) => {
+                    let Some(row) = session.track_index(id).and_then(|i| mixer_rows.get_mut(i))
+                    else {
+                        continue;
+                    };
+                    if matches!(target, Fader::Volume(_)) {
+                        row[1] = json!(touch.value);
+                        row[8] = json!(name);
+                        row[9] = json!(connection);
+                    } else {
+                        row[2] = json!(touch.value);
+                    }
+                }
+                Fader::MasterVolume => {
+                    master[0] = json!(touch.value);
+                    master[3] = json!(name);
+                    master[4] = json!(connection);
+                }
+            }
+        }
+    }
     let slots: Vec<_> = core
         .catalog
         .tracks
@@ -222,14 +335,16 @@ pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport,
         .flags
         .range
         .as_ref()
-        .map_or((0.0, 16.0), |range| (range.start, range.end));
+        .map_or((0.0, transport.meter().beat_at_bar(4)), |range| {
+            (range.start, range.end)
+        });
     let playhead = transport.position_beats();
     let playing = matches!(transport.state(), PlaybackState::Playing { .. });
     let recording = transport.state() == (PlaybackState::Playing { recording: true });
     let tp = json!({"t":"tp","play":playing,"rec":recording,"loop":core.flags.loop_on,"met":core.flags.metronome,
         "pos":(playhead * 1000.0).round() / 1000.0, "bpm":(transport.tempo().bpm_at(playhead) * 100.0).round() / 100.0,
         "ls":loop_start,"le":loop_end,"can":session.can_undo()});
-    let mix = json!({"t":"mix","ch":mixer_rows,"m":[manifest["transport"]["masterVolume"].as_f64().unwrap_or(1.0),0,0,"",0]});
+    let mix = json!({"t":"mix","ch":mixer_rows,"m":master});
     let ses = json!({"t":"ses","n":core.catalog.scenes,"tr":slots,"q":[],"sel":null});
     let mut who: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for peer in core.connections.values() {
@@ -241,7 +356,7 @@ pub(crate) fn push(core: &Core, session: &ProjectSession, transport: &Transport,
         {
             who.entry(json!(track).to_string())
                 .or_default()
-                .push(&device.name);
+                .push(short_name(&device.name));
         }
     }
     let who = json!({"t":"who","p":who});

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod arrangement;
 mod bundle;
+mod controller;
 mod declaration;
 mod exchange;
 mod listeners;
@@ -30,6 +32,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use arrangement::Arrangement;
 use listeners::EventPermit;
 use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, RunMode, Track, Transport};
 
@@ -148,6 +151,7 @@ impl ScriptHost {
             source,
             arguments: serde_json::json!({}),
             tracks: Vec::new(),
+            arrangement: Arrangement::default(),
             transport: Transport::new(&Value::Null),
         };
         let result = process::evaluate(&self.executable, &request, || {
@@ -405,12 +409,19 @@ impl ScriptHost {
             ids.push((public_id, id));
             views.push(Track::new(public_id, track));
         }
+        let arrangement = Arrangement::capture(
+            views
+                .iter()
+                .zip(tracks.into_iter().flatten())
+                .map(|(view, track)| (view.id, track)),
+        );
         Ok(ScriptRun {
             request: Request {
                 mode,
                 source: code,
                 arguments,
                 tracks: views,
+                arrangement,
                 transport: Transport::new(&session.document().manifest()["transport"]),
             },
             stamp: session.stamp(),

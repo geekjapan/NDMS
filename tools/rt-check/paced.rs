@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_void};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[path = "policy.rs"]
 mod policy;
+use policy::Clock;
 
 pub const RATE: u32 = 48_000;
 pub const BLOCK: usize = 128;
@@ -15,18 +16,8 @@ pub const FRAMES: usize = 8192;
 const CYCLE_BLOCKS: usize = FRAMES / BLOCK;
 const TOLERANCE: f32 = 1e-6;
 const BLOCK_BYTES: usize = SAMPLES * size_of::<f32>();
-const NANOS: u128 = 1_000_000_000;
-
-#[repr(C)]
-struct Timebase {
-    numerator: u32,
-    denominator: u32,
-}
 
 unsafe extern "C" {
-    fn mach_absolute_time() -> u64;
-    fn mach_timebase_info(info: *mut Timebase) -> c_int;
-    fn mach_wait_until(ticks: u64) -> c_int;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
@@ -182,9 +173,9 @@ impl Probe {
                 .read_exact(&mut [0; 1])
                 .unwrap();
             std::thread::sleep(std::time::Duration::from_micros(1));
-            // SAFETY: The wait uses monotonic ticks. The pointer is freed once with its original layout.
+            assert_eq!(clock.wait(clock.read()), 0);
+            // SAFETY: The pointer is freed once with its original layout.
             unsafe {
-                assert_eq!(mach_wait_until(clock.read()), 0);
                 let pointer = std::hint::black_box(std::alloc::alloc(layout));
                 assert!(!pointer.is_null());
                 std::alloc::dealloc(pointer, layout);
@@ -208,41 +199,6 @@ impl Probe {
         run();
         unsafe { (self.leave)(&mut counts) };
         counts
-    }
-}
-
-struct Clock(Timebase);
-
-impl Clock {
-    fn new() -> Self {
-        let mut timebase = Timebase {
-            numerator: 0,
-            denominator: 0,
-        };
-        // SAFETY: mach_timebase_info takes a writable two-word mach_timebase_info_data_t.
-        assert_eq!(unsafe { mach_timebase_info(&mut timebase) }, 0);
-        assert!(timebase.numerator != 0 && timebase.denominator != 0);
-        Self(timebase)
-    }
-
-    fn read(&self) -> u64 {
-        // SAFETY: No arguments or thread restrictions.
-        unsafe { mach_absolute_time() }
-    }
-
-    fn deadline(&self, start: u64, block: usize) -> u64 {
-        let elapsed = block as u128 * BLOCK as u128 * NANOS / u128::from(RATE);
-        start + self.ticks(elapsed)
-    }
-
-    fn ns(&self, ticks: u64) -> u128 {
-        u128::from(ticks) * u128::from(self.0.numerator) / u128::from(self.0.denominator)
-    }
-
-    fn ticks(&self, nanos: u128) -> u64 {
-        (nanos * u128::from(self.0.denominator) / u128::from(self.0.numerator))
-            .try_into()
-            .expect("duration fits the monotonic clock")
     }
 }
 
@@ -423,8 +379,7 @@ pub fn run(args: &Args, mut callback: impl SoftwareCallback, probe: Option<&Prob
             expired_slot = true;
             break;
         }
-        // SAFETY: The deadline is in mach_absolute_time units. Past times return promptly.
-        wait_errors += usize::from(unsafe { mach_wait_until(slot) } != 0);
+        wait_errors += usize::from(clock.wait(slot) != 0);
 
         let mut started = 0;
         let mut finished = 0;

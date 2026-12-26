@@ -144,9 +144,13 @@ fn asset_id(engine: &Engine, sample: &Value) -> i64 {
 
 fn sampler_info(engine: &Engine, track: i32, kind: i32) -> Result<NotaSamplerInfo, NotaResult> {
     let index = matching_track(engine, track, kind)?;
-    let settings = &engine.document().manifest()["tracks"][index]["instrument"]["sampler"];
+    let instrument = &engine.document().manifest()["tracks"][index]["instrument"];
+    let settings = &instrument["sampler"];
     let root = settings["rootNote"].as_i64().unwrap_or(60).clamp(0, 127) as i32;
-    let looping = kind == SAMPLER && settings["loop"].as_bool().unwrap_or(false);
+    let looping = kind == SAMPLER
+        && ndms_instruments::read_parameter_values(engine.document(), instrument)
+            .map_err(|_| BAD)?[7]
+            >= 0.25;
     Ok(NotaSamplerInfo {
         sample_id: asset_id(engine, &settings["sample"]),
         root_note: root,

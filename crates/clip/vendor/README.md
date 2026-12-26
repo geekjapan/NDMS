@@ -10,5 +10,7 @@ The five pitch-preserving warp modes use Signalsmith Stretch 1.3.2. Nota
 
 Both upstream license files are MIT. The NDMS bridge is AGPL-3.0-only and
 compiles the vendored headers into a static library with the target C++20
-compiler. The build uses local source files. The DSP handle is owned and
-destroyed by the Rust cache builder before playback.
+compiler. The build uses local source files. Clip warp uses a cache builder that destroys its DSP handle before playback.
+The sampler uses the same static bridge with four DSP handles configured on the
+control thread and reused throughout playback. Its feed and window geometry
+follow Nota's `SamplerStretch.cpp` at the pinned commit.

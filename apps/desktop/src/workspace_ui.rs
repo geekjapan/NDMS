@@ -7,7 +7,7 @@ use eframe::egui::{
 use ndms_export::ExportFormat;
 use ndms_session::Command;
 
-use crate::settings::{Preferences, Shortcut};
+use crate::settings::{Language, Preferences, Shortcut};
 use crate::song::ClipContent;
 use crate::theme::*;
 use crate::{
@@ -251,16 +251,16 @@ impl Desktop {
                         } else {
                             "Local MCP…"
                         };
-                        menu(ui, label, "", true, Action::OpenMcp, actions);
+                        menu(ui, tr(label), "", true, Action::OpenMcp, actions);
                         if self.mcp.server.is_some() {
-                            menu(ui, "Stop local MCP", "", true, Action::StopMcp, actions);
+                            menu(ui, tr("Stop local MCP"), "", true, Action::StopMcp, actions);
                         }
                         let label = if self.remote.running() {
                             "Remote Control · Running"
                         } else {
                             "Remote Control…"
                         };
-                        menu(ui, label, "", true, Action::OpenRemote, actions);
+                        menu(ui, tr(label), "", true, Action::OpenRemote, actions);
                         menu(
                             ui,
                             tr("Assistant…"),
@@ -330,7 +330,7 @@ impl Desktop {
                         .on_hover_text(
                             workspace
                                 .path()
-                                .map_or("Untitled".into(), |path| path.to_string_lossy()),
+                                .map_or(tr("Untitled").into(), |path| path.to_string_lossy()),
                         );
                         if workspace.session.is_dirty() {
                             ui.label(RichText::new(tr("Unsaved")).size(11.0).color(AMBER));
@@ -343,7 +343,7 @@ impl Desktop {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(quiet_button(tr("Devices")))
-                            .on_hover_text("Audio output and MIDI ports")
+                            .on_hover_text(tr("Audio output and MIDI ports"))
                             .clicked()
                         {
                             actions.push(Action::DeviceWindow);
@@ -356,14 +356,14 @@ impl Desktop {
                                     "Cancel export"
                                 };
                                 if ui
-                                    .add_enabled(!export.cancelling(), quiet_button(label))
+                                    .add_enabled(!export.cancelling(), quiet_button(tr(label)))
                                     .clicked()
                                 {
                                     actions.push(Action::CancelExport);
                                 }
                             } else if ui
                                 .add_enabled(self.export_ready(), quiet_button(tr("Export audio…")))
-                                .on_disabled_hover_text(self.render_block_reason())
+                                .on_disabled_hover_text(tr(self.render_block_reason()))
                                 .clicked()
                             {
                                 actions.push(Action::Export);
@@ -439,7 +439,11 @@ impl Desktop {
                             self.settings.current.label(ctx, Shortcut::Home)
                         ));
                     rewind.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Return to start")
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            tr("Return to start"),
+                        )
                     });
                     if rewind.clicked() {
                         actions.push(Action::Seek(0.0));
@@ -460,14 +464,14 @@ impl Desktop {
                             tr("Playback"),
                             self.settings.current.label(ctx, Shortcut::Play)
                         ))
-                        .on_disabled_hover_text("Play needs a supported audio arrangement")
+                        .on_disabled_hover_text(tr("Play needs a supported audio arrangement"))
                         .clicked()
                     {
                         actions.push(Action::PlayStop);
                     }
                     if ui
                         .add_sized([52.0, 34.0], quiet_button(tr("Stop")))
-                        .on_hover_text("Stop and rewind")
+                        .on_hover_text(tr("Stop and rewind"))
                         .clicked()
                     {
                         actions.push(Action::Stop);
@@ -481,7 +485,7 @@ impl Desktop {
                         });
                     });
                     well(ui, |ui| {
-                        ui.label(secondary("Tempo"));
+                        ui.label(secondary(tr("Tempo")));
                         let bpm = if workspace.song.automated_tempo {
                             workspace.song.tempo.bpm_at(beat)
                         } else {
@@ -495,12 +499,12 @@ impl Desktop {
                         ui.label(secondary("BPM"));
                     });
                     if workspace.session.has_automation_overrides()
-                        && ui.button("Re-enable automation").clicked()
+                        && ui.button(tr("Re-enable automation")).clicked()
                     {
                         actions.push(Action::ReenableAutomation);
                     }
                     well(ui, |ui| {
-                        ui.label(secondary("Beat"));
+                        ui.label(secondary(tr("Beat")));
                         if let Some(beat) =
                             mixer::number(ui, beat + 1.0, 1.0..=1.0e9, 0.1, 2, "Playhead beat")
                         {
@@ -588,13 +592,15 @@ impl Desktop {
                             launch.recording_slot = slot;
                         }
                         runtime.connectable &= session_can_start;
-                        self.studio.show_session(ui, &workspace.session, &runtime)
+                        self.studio
+                            .show_session(ui, &workspace.session, &runtime, language)
                     } else {
                         self.studio.show_modular(
                             ui,
                             &workspace.session,
                             workspace.selected_track(),
                             None,
+                            language,
                         )
                     };
                     if let Some(track) = input.select_track {
@@ -637,7 +643,7 @@ impl Desktop {
                         ui.add_space(8.0);
                         if ui
                             .add(quiet_button(if compact {
-                                "Add track"
+                                tr("Add track")
                             } else {
                                 tr("Add audio track")
                             }))
@@ -646,10 +652,10 @@ impl Desktop {
                             actions.push(Action::AddTrack);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.toggle_value(&mut workspace.arrangement.follow, "Follow");
+                            ui.toggle_value(&mut workspace.arrangement.follow, tr("Follow"));
                             if ui
-                                .add(quiet_button("Fit"))
-                                .on_hover_text("Fit project to timeline")
+                                .add(quiet_button(tr("Fit")))
+                                .on_hover_text(tr("Fit project to timeline"))
                                 .clicked()
                             {
                                 workspace
@@ -658,7 +664,7 @@ impl Desktop {
                             }
                             if ui
                                 .add_sized([28.0, 27.0], quiet_button("+"))
-                                .on_hover_text("Zoom in  ·  =")
+                                .on_hover_text(format!("{}  ·  =", tr("Zoom in")))
                                 .clicked()
                             {
                                 workspace.arrangement.zoom_at(1.25, 0.0);
@@ -672,7 +678,7 @@ impl Desktop {
                             );
                             if ui
                                 .add_sized([28.0, 27.0], quiet_button("−"))
-                                .on_hover_text("Zoom out  ·  −")
+                                .on_hover_text(format!("{}  ·  −", tr("Zoom out")))
                                 .clicked()
                             {
                                 workspace.arrangement.zoom_at(0.8, 0.0);
@@ -709,7 +715,7 @@ impl Desktop {
                         timeline_bounds.max - vec2(28.0, 28.0),
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                        ui.label(strong("No tracks in this project", 21.0));
+                        ui.label(strong(tr("No tracks in this project"), 21.0));
                         ui.add_space(6.0);
                         if ui.add(primary_button(tr("Add audio track"))).clicked() {
                             actions.push(Action::AddTrack);
@@ -743,6 +749,8 @@ impl Desktop {
     }
 
     fn clip_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         let workspace = self
             .workspace
             .as_mut()
@@ -753,9 +761,9 @@ impl Desktop {
             .frame(panel(surface(BASE, self.settings.preview().classic), 13, 5))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(strong("Clip editor", 16.0));
+                    ui.label(strong(tr("Clip editor"), 16.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Close dock").clicked() {
+                        if ui.small_button(tr("Close dock")).clicked() {
                             self.editor_visible = false;
                         }
                     });
@@ -819,6 +827,8 @@ impl Desktop {
     }
 
     fn mixer_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         let workspace = self
             .workspace
             .as_ref()
@@ -831,7 +841,7 @@ impl Desktop {
                 ui.painter()
                     .hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
                 ui.horizontal(|ui| {
-                    ui.label(strong("Mixer", 16.0));
+                    ui.label(strong(tr("Mixer"), 16.0));
                     self.playback.show_master_hosted(
                         ui,
                         &self.device_editor,
@@ -840,8 +850,8 @@ impl Desktop {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .small_button("Pop out")
-                            .on_hover_text("Open mixer in a separate window")
+                            .small_button(tr("Pop out"))
+                            .on_hover_text(tr("Open mixer in a separate window"))
                             .clicked()
                         {
                             self.detached = true;
@@ -865,6 +875,8 @@ impl Desktop {
     }
 
     fn mixer_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         let workspace = self
             .workspace
             .as_ref()
@@ -887,7 +899,7 @@ impl Desktop {
                     digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0).color(MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    dock |= ui.add(quiet_button("Dock mixer")).clicked();
+                    dock |= ui.add(quiet_button(tr("Dock mixer"))).clicked();
                 });
             });
             take_mixer(
@@ -906,12 +918,14 @@ impl Desktop {
         ctx.show_viewport_immediate(
             id,
             ViewportBuilder::default()
-                .with_title("Mixer · NDMS")
+                .with_title(tr("Mixer · NDMS"))
                 .with_inner_size([720.0, 228.0])
                 .with_min_inner_size([440.0, 220.0]),
             |ctx, class| {
                 if class == ViewportClass::Embedded {
-                    egui::Window::new("Mixer").show(ctx, &mut content);
+                    egui::Window::new(tr("Mixer"))
+                        .id(egui::Id::new("Mixer"))
+                        .show(ctx, &mut content);
                 } else {
                     egui::CentralPanel::default()
                         .frame(panel(
@@ -982,15 +996,19 @@ impl Desktop {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         match self.inspector {
-                            Inspector::Selection => {
-                                inspect_selection(ui, workspace, actions, &self.settings.current)
-                            }
+                            Inspector::Selection => inspect_selection(
+                                ui,
+                                workspace,
+                                actions,
+                                &self.settings.current,
+                                language,
+                            ),
                             Inspector::Project => {
                                 ui.label(strong(workspace.title(), 20.0));
                                 let document = workspace.session.document();
                                 property(
                                     ui,
-                                    "Project format",
+                                    tr("Project format"),
                                     &format!("v{}", document.original_version()),
                                 );
                                 property(
@@ -1000,7 +1018,7 @@ impl Desktop {
                                 );
                                 property(
                                     ui,
-                                    "Arrangement clips",
+                                    tr("Arrangement clips"),
                                     &workspace
                                         .song
                                         .tracks
@@ -1011,7 +1029,7 @@ impl Desktop {
                                 );
                                 if let Some(path) = workspace.path() {
                                     ui.separator();
-                                    ui.label(secondary("Bundle"));
+                                    ui.label(secondary(tr("Bundle")));
                                     ui.label(
                                         RichText::new(path.to_string_lossy())
                                             .size(11.0)
@@ -1027,6 +1045,7 @@ impl Desktop {
                                 ui,
                                 workspace,
                                 self.playback.hosted_graph_ready(&workspace.session),
+                                language,
                             ),
                         }
                     });
@@ -1034,6 +1053,8 @@ impl Desktop {
     }
 
     fn footer(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         egui::TopBottomPanel::bottom("status")
             .exact_height(31.0)
             .frame(panel(
@@ -1066,34 +1087,34 @@ impl Desktop {
                     } else if let Some(error) = &self.playback.error {
                         (error.clone(), DANGER)
                     } else if unsupported {
-                        ("Playback unavailable for this project".into(), WARNING)
+                        (tr("Playback unavailable for this project").into(), WARNING)
                     } else if self.playback.preparing {
-                        ("Preparing the audio graph…".into(), MUTED)
+                        (tr("Preparing the audio graph…").into(), MUTED)
                     } else if self.playback.playing
                         && self.workspace.as_ref().is_some_and(|workspace| {
                             self.playback.hosted_graph_ready(&workspace.session)
                         })
                     {
-                        ("Playing with approved plug-ins".into(), GREEN)
+                        (tr("Playing with approved plug-ins").into(), GREEN)
                     } else if let Some(n) = &self.notice {
                         (n.message.clone(), INK)
                     } else if let Some(playing) = self.playback.keyboard_status() {
                         (playing, INK)
                     } else if let Some(ws) = &self.workspace {
                         match &ws.assets.validation {
-                            None => ("Checking project media…".into(), MUTED),
+                            None => (tr("Checking project media…").into(), MUTED),
                             Some(Err(_)) => {
-                                ("Playback unavailable for this project".into(), WARNING)
+                                (tr("Playback unavailable for this project").into(), WARNING)
                             }
                             Some(Ok(_)) if self.playback.preparing => {
-                                ("Updating playback…".into(), MUTED)
+                                (tr("Updating playback…").into(), MUTED)
                             }
-                            Some(Ok(_)) if self.dirty() => ("Unsaved changes".into(), AMBER),
-                            Some(Ok(_)) if self.playback.playing => ("Playing".into(), GREEN),
-                            Some(Ok(_)) => ("Ready".into(), MUTED),
+                            Some(Ok(_)) if self.dirty() => (tr("Unsaved changes").into(), AMBER),
+                            Some(Ok(_)) if self.playback.playing => (tr("Playing").into(), GREEN),
+                            Some(Ok(_)) => (tr("Ready").into(), MUTED),
                         }
                     } else {
-                        ("No project open".into(), MUTED)
+                        (tr("No project open").into(), MUTED)
                     };
                     let text =
                         egui::Label::new(RichText::new(&status).size(11.0).color(color)).truncate();
@@ -1104,14 +1125,19 @@ impl Desktop {
                                 Button::new(RichText::new(&end).size(11.0).color(MUTED))
                                     .frame(false),
                             )
-                            .on_hover_text("View audio output and MIDI ports")
+                            .on_hover_text(tr("View audio output and MIDI ports"))
                             .clicked()
                         {
                             actions.push(Action::DeviceWindow);
                         }
                         let issue_count = self.workspace.as_ref().map_or(0, Workspace::issue_count);
                         if issue_count > 0
-                            && ui.small_button(format!("{issue_count} issues")).clicked()
+                            && ui
+                                .small_button(match language {
+                                    Language::English => format!("{issue_count} issues"),
+                                    Language::Japanese => format!("確認項目 {issue_count} 件"),
+                                })
+                                .clicked()
                         {
                             self.inspector = Inspector::Issues;
                             self.show_inspector = true;
@@ -1152,12 +1178,12 @@ impl Desktop {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
                     mark(ui, 49.0);
                     ui.add_space(17.0);
-                    ui.label(strong("Open a project", 48.0));
+                    ui.label(strong(tr("Open a project"), 48.0));
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(
+                        RichText::new(tr(
                             "Choose a Nota project bundle to view its arrangement and mix.",
-                        )
+                        ))
                         .size(16.0)
                         .color(MUTED),
                     );
@@ -1190,7 +1216,7 @@ impl Desktop {
                         Stroke::new(1.0, LINE),
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-                        ui.label(strong("Recent projects", 19.0));
+                        ui.label(strong(tr("Recent projects"), 19.0));
                         ui.add_space(12.0);
                         egui::ScrollArea::vertical()
                             .id_salt("recent-projects")
@@ -1351,10 +1377,12 @@ impl Desktop {
         let Some(modal) = self.modal.take() else {
             return;
         };
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
         match modal {
             Modal::Export(mut draft) => {
                 let result = egui::Modal::new("export-audio".into())
-                    .show(ctx, |ui| export_form(ui, &mut draft));
+                    .show(ctx, |ui| export_form(ui, &mut draft, language));
                 match result.inner {
                     Some(true) => match self.begin_export(&draft, ctx, None) {
                         Ok(true) => {}
@@ -1376,13 +1404,15 @@ impl Desktop {
                 }
                 let result = egui::Modal::new("export-before-transition".into()).show(ctx, |ui| {
                     ui.set_width(415.0);
-                    ui.label(strong("Audio export is in progress", 21.0));
-                    ui.label(secondary("Cancel the export before leaving this project."));
+                    ui.label(strong(tr("Audio export is in progress"), 21.0));
+                    ui.label(secondary(tr(
+                        "Cancel the export before leaving this project.",
+                    )));
                     ui.horizontal(|ui| {
-                        if ui.add(quiet_button("Keep exporting")).clicked() {
+                        if ui.add(quiet_button(tr("Keep exporting"))).clicked() {
                             Some(false)
                         } else if ui
-                            .add(primary_button("Cancel export and continue"))
+                            .add(primary_button(tr("Cancel export and continue")))
                             .clicked()
                         {
                             Some(true)
@@ -1407,15 +1437,20 @@ impl Desktop {
                 }
                 let result = egui::Modal::new("unsaved-changes".into()).show(ctx, |ui| {
                     ui.set_width(386.0);
-                    ui.label(strong("Save your changes?", 21.0));
-                    ui.label(secondary(format!("{} has unsaved changes.", self.title())));
+                    ui.label(strong(tr("Save your changes?"), 21.0));
+                    ui.label(secondary(match language {
+                        Language::English => format!("{} has unsaved changes.", self.title()),
+                        Language::Japanese => {
+                            format!("{} に未保存の変更があります。", self.title())
+                        }
+                    }));
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
-                        if ui.add(quiet_button("Cancel")).clicked() {
+                        if ui.add(quiet_button(tr("Cancel"))).clicked() {
                             Some(Decision::Cancel)
-                        } else if ui.add(quiet_button("Discard changes")).clicked() {
+                        } else if ui.add(quiet_button(tr("Discard changes"))).clicked() {
                             Some(Decision::Discard)
-                        } else if ui.add(primary_button("Save as…")).clicked() {
+                        } else if ui.add(primary_button(tr("Save as…"))).clicked() {
                             Some(Decision::Save)
                         } else {
                             None
@@ -1441,8 +1476,8 @@ impl Desktop {
             } => {
                 let result = egui::Modal::new("rename-track-modal".into()).show(ctx, |ui| {
                     ui.set_width(355.0);
-                    ui.label(strong("Rename track", 21.0));
-                    let label = ui.label(secondary("Track name"));
+                    ui.label(strong(tr("Rename track"), 21.0));
+                    let label = ui.label(secondary(tr("Track name")));
                     let edit = crate::theme::text_edit(
                         ui,
                         egui::TextEdit::singleline(&mut value).desired_width(f32::INFINITY),
@@ -1457,9 +1492,11 @@ impl Desktop {
                         && edit.lost_focus()
                         && ui.input(|input| input.key_pressed(Key::Enter));
                     ui.horizontal(|ui| {
-                        if ui.add(quiet_button("Cancel")).clicked() {
+                        if ui.add(quiet_button(tr("Cancel"))).clicked() {
                             Some(false)
-                        } else if ui.add_enabled(valid, primary_button("Rename")).clicked()
+                        } else if ui
+                            .add_enabled(valid, primary_button(tr("Rename")))
+                            .clicked()
                             || (valid && enter)
                         {
                             Some(true)
@@ -1496,10 +1533,10 @@ impl Desktop {
                 }
                 let result = egui::Modal::new("project-recovery".into()).show(ctx, |ui| {
                     ui.set_width(395.0);
-                    ui.label(strong("Recover an unsaved project", 21.0));
-                    ui.label(secondary(
+                    ui.label(strong(tr("Recover an unsaved project"), 21.0));
+                    ui.label(secondary(tr(
                         "NDMS saved a recovery copy before the last session ended.",
-                    ));
+                    )));
                     if let Some(path) = &offer.original_path {
                         ui.label(
                             RichText::new(path.to_string_lossy())
@@ -1510,11 +1547,11 @@ impl Desktop {
                     ui.label(digits(&offer.saved_at, 10.0).color(MUTED));
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
-                        if ui.add(quiet_button("Later")).clicked() {
+                        if ui.add(quiet_button(tr("Later"))).clicked() {
                             Some(Decision::Later)
-                        } else if ui.add(quiet_button("Dismiss snapshot")).clicked() {
+                        } else if ui.add(quiet_button(tr("Dismiss snapshot"))).clicked() {
                             Some(Decision::Discard)
-                        } else if ui.add(primary_button("Recover as…")).clicked() {
+                        } else if ui.add(primary_button(tr("Recover as…"))).clicked() {
                             Some(Decision::Restore)
                         } else {
                             None
@@ -1529,7 +1566,7 @@ impl Desktop {
                             .as_deref()
                             .map_or_else(|| "Untitled".into(), files::title);
                         if let Some(path) = files::choose_destination(
-                            "Save recovered project",
+                            tr("Save recovered project"),
                             &format!("{name} recovered"),
                             "nota",
                             offer
@@ -1555,11 +1592,11 @@ impl Desktop {
             Modal::Versions(index) => {
                 let result = egui::Modal::new("version-history".into()).show(ctx, |ui| {
                     ui.set_width(460.0);
-                    ui.label(strong("Version history", 21.0));
+                    ui.label(strong(tr("Version history"), 21.0));
                     if index.versions.is_empty() {
-                        ui.label(secondary(
+                        ui.label(secondary(tr(
                             "No saved versions. Use File → Save version as… to record one.",
-                        ));
+                        )));
                     }
                     let mut chosen = None;
                     egui::ScrollArea::vertical()
@@ -1573,9 +1610,14 @@ impl Desktop {
                                             .label
                                             .as_deref()
                                             .or(version.note.as_deref())
-                                            .unwrap_or("Saved version");
+                                            .unwrap_or(tr("Saved version"));
                                         let label = if is_head {
-                                            format!("{name}  ·  Current")
+                                            match language {
+                                                Language::English => format!("{name}  ·  Current"),
+                                                Language::Japanese => {
+                                                    format!("{name}  ·  現在の版")
+                                                }
+                                            }
                                         } else {
                                             name.to_owned()
                                         };
@@ -1583,7 +1625,7 @@ impl Desktop {
                                         ui.label(secondary(&version.created_at));
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.add(quiet_button("Open copy…")).clicked() {
+                                        if ui.add(quiet_button(tr("Open copy…"))).clicked() {
                                             chosen = Some(version.id.clone());
                                         }
                                     });
@@ -1591,11 +1633,11 @@ impl Desktop {
                                 ui.separator();
                             }
                         });
-                    (ui.add(quiet_button("Close")).clicked(), chosen)
+                    (ui.add(quiet_button(tr("Close"))).clicked(), chosen)
                 });
                 if let Some(id) = result.inner.1 {
                     if let Some(path) = files::choose_destination(
-                        "Save version as a new project",
+                        tr("Save version as a new project"),
                         &format!("{} version", self.title()),
                         "nota",
                         self.parent(),
@@ -1635,7 +1677,8 @@ impl Desktop {
     }
 }
 
-fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
+fn export_form(ui: &mut Ui, draft: &mut ExportDraft, language: Language) -> Option<bool> {
+    let tr = |s: &'static str| language.text(s);
     let formats = [
         (ExportFormat::WavF32, "WAV 32-bit float"),
         (ExportFormat::Wav24, "WAV 24-bit PCM"),
@@ -1645,10 +1688,10 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
         (ExportFormat::Mp3, "MP3"),
     ];
     ui.set_width(438.0);
-    ui.label(strong("Export audio", 21.0));
+    ui.label(strong(tr("Export audio"), 21.0));
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut draft.mode, files::ExportMode::Mix, "Stereo mix");
-        ui.selectable_value(&mut draft.mode, files::ExportMode::Stems, "Track stems");
+        ui.selectable_value(&mut draft.mode, files::ExportMode::Mix, tr("Stereo mix"));
+        ui.selectable_value(&mut draft.mode, files::ExportMode::Stems, tr("Track stems"));
     });
     ui.separator();
     let options = &mut draft.options;
@@ -1660,7 +1703,7 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
         .num_columns(2)
         .spacing([16.0, 9.0])
         .show(ui, |ui| {
-            ui.label(secondary("Format"));
+            ui.label(secondary(tr("Format")));
             egui::ComboBox::from_id_salt("export-format")
                 .selected_text(format)
                 .width(208.0)
@@ -1679,7 +1722,7 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
             if !rates.contains(&options.sample_rate) {
                 options.sample_rate = 48_000;
             }
-            ui.label(secondary("Sample rate"));
+            ui.label(secondary(tr("Sample rate")));
             egui::ComboBox::from_id_salt("export-rate")
                 .selected_text(format!("{} Hz", options.sample_rate))
                 .width(124.0)
@@ -1690,7 +1733,7 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
                 });
             ui.end_row();
             if mp3 {
-                ui.label(secondary("Bitrate"));
+                ui.label(secondary(tr("Bitrate")));
                 egui::ComboBox::from_id_salt("export-bitrate")
                     .selected_text(format!("{} kbps", options.mp3_bitrate_kbps))
                     .width(124.0)
@@ -1706,7 +1749,7 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
                 ui.end_row();
             }
             if draft.mode == files::ExportMode::Stems {
-                let label = ui.label(secondary("New folder name"));
+                let label = ui.label(secondary(tr("New folder name")));
                 crate::theme::text_edit(
                     ui,
                     egui::TextEdit::singleline(&mut draft.stems_folder).desired_width(208.0),
@@ -1714,14 +1757,14 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
                 .labelled_by(label.id);
                 ui.end_row();
             }
-            ui.label(secondary("Range"));
+            ui.label(secondary(tr("Range")));
             let mut limited = draft.beats.is_some();
-            if ui.checkbox(&mut limited, "Use a beat range").changed() {
+            if ui.checkbox(&mut limited, tr("Use a beat range")).changed() {
                 draft.beats = limited.then_some((1.0, draft.end_beat));
             }
             ui.end_row();
             if let Some((start, end)) = &mut draft.beats {
-                let label = ui.label(secondary("Start beat"));
+                let label = ui.label(secondary(tr("Start beat")));
                 ui.add(
                     egui::DragValue::new(start)
                         .speed(0.05)
@@ -1730,7 +1773,7 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
                 )
                 .labelled_by(label.id);
                 ui.end_row();
-                let label = ui.label(secondary("End beat"));
+                let label = ui.label(secondary(tr("End beat")));
                 ui.add(
                     egui::DragValue::new(end)
                         .speed(0.05)
@@ -1742,10 +1785,10 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
             }
         });
     ui.separator();
-    ui.checkbox(&mut options.normalize, "Normalize to −1 dBTP");
-    ui.checkbox(&mut options.one_bar_tail, "Add a one-bar tail");
+    ui.checkbox(&mut options.normalize, tr("Normalize to −1 dBTP"));
+    ui.checkbox(&mut options.one_bar_tail, tr("Add a one-bar tail"));
     if matches!(options.format, ExportFormat::Wav16 | ExportFormat::Flac16) {
-        ui.checkbox(&mut options.dither, "Apply TPDF dither");
+        ui.checkbox(&mut options.dither, tr("Apply TPDF dither"));
     } else {
         options.dither = false;
     }
@@ -1756,14 +1799,14 @@ fn export_form(ui: &mut Ui, draft: &mut ExportDraft) -> Option<bool> {
         draft.mode == files::ExportMode::Mix || files::valid_folder_name(&draft.stems_folder);
     ui.add_space(7.0);
     ui.horizontal(|ui| {
-        if ui.add(quiet_button("Cancel")).clicked() {
+        if ui.add(quiet_button(tr("Cancel"))).clicked() {
             Some(false)
         } else if ui
             .add_enabled(
                 valid_range && valid_name,
-                primary_button("Choose destination…"),
+                primary_button(tr("Choose destination…")),
             )
-            .on_disabled_hover_text("Enter a valid range and folder name.")
+            .on_disabled_hover_text(tr("Enter a valid range and folder name."))
             .clicked()
         {
             Some(true)
@@ -1788,9 +1831,11 @@ fn inspect_selection(
     workspace: &Workspace,
     actions: &mut Vec<Action>,
     prefs: &Preferences,
+    language: Language,
 ) {
+    let tr = |s: &'static str| language.text(s);
     let Some(selection) = workspace.arrangement.selection else {
-        ui.label(secondary("Select a track or clip in the arrangement."));
+        ui.label(secondary(tr("Select a track or clip in the arrangement.")));
         return;
     };
     let Some(track) = workspace.song.track(selection.track) else {
@@ -1798,35 +1843,41 @@ fn inspect_selection(
     };
     let tone = track_color(track.color);
     if let Some(clip) = selection.clip.and_then(|index| track.clips.get(index)) {
-        if ui.add(quiet_button("Open clip editor")).clicked() {
+        if ui.add(quiet_button(tr("Open clip editor"))).clicked() {
             actions.push(Action::OpenClipEditor);
         }
-        ui.label(secondary("Clip"));
+        ui.label(secondary(tr("Clip")));
         ui.label(strong(&clip.title, 18.0).color(tone));
-        property(ui, "Track", &track.title);
-        property(ui, "Start beat", &format!("{:.2}", clip.start + 1.0));
+        property(ui, tr("Track"), &track.title);
+        property(ui, tr("Start beat"), &format!("{:.2}", clip.start + 1.0));
         if clip.end > clip.start {
-            property(ui, "Length", &format!("{:.2} beats", clip.end - clip.start));
+            property(
+                ui,
+                tr("Length"),
+                &format!("{:.2} beats", clip.end - clip.start),
+            );
         }
         match &clip.content {
             ClipContent::Audio { reference, .. } => {
-                ui.label(secondary("Audio source"));
+                ui.label(secondary(tr("Audio source")));
                 ui.label(RichText::new(reference).size(11.0).color(MUTED));
                 if let Some(waveform) = workspace.assets.waveforms.get(reference) {
                     match waveform {
-                        Ok(waveform) => {
-                            property(ui, "Sample rate", &format!("{} Hz", waveform.sample_rate))
-                        }
+                        Ok(waveform) => property(
+                            ui,
+                            tr("Sample rate"),
+                            &format!("{} Hz", waveform.sample_rate),
+                        ),
                         Err(error) => {
                             ui.label(RichText::new(error).color(DANGER));
                         }
                     }
                 }
             }
-            ClipContent::Midi(notes) => property(ui, "MIDI notes", &notes.len().to_string()),
+            ClipContent::Midi(notes) => property(ui, tr("MIDI notes"), &notes.len().to_string()),
         }
         if !clip.active {
-            ui.label(secondary("Clip deactivated"));
+            ui.label(secondary(tr("Clip deactivated")));
         }
         ui.separator();
     }
@@ -1836,33 +1887,34 @@ fn inspect_selection(
     )));
     ui.label(strong(&track.title, 20.0).color(tone));
     if ui
-        .add(quiet_button(prefs.language.text("Rename track…")))
+        .add(quiet_button(tr("Rename track…")))
         .on_hover_text(prefs.label(ui.ctx(), Shortcut::Rename))
         .clicked()
     {
         actions.push(Action::Rename);
     }
     ui.separator();
-    property(ui, "Arrangement clips", &track.clips.len().to_string());
-    property(ui, "Gain", &format!("{:.2} ×", track.volume));
-    property(ui, "Pan", &format!("{:.2}", track.pan));
+    property(ui, tr("Arrangement clips"), &track.clips.len().to_string());
+    property(ui, tr("Gain"), &format!("{:.2} ×", track.volume));
+    property(ui, tr("Pan"), &format!("{:.2}", track.pan));
 }
 
-fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool) {
+fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool, language: Language) {
+    let tr = |s: &'static str| language.text(s);
     match &workspace.assets.validation {
         Some(Err(_)) if hosted_ready => {
-            ui.label(secondary("Approved Audio Unit processing is active."));
+            ui.label(secondary(tr("Approved Audio Unit processing is active.")));
         }
         Some(Err(error)) => {
-            ui.label(strong("Playback unavailable", 15.0).color(WARNING));
+            ui.label(strong(tr("Playback unavailable"), 15.0).color(WARNING));
             ui.label(secondary(error));
             ui.separator();
         }
         None => {
-            ui.label(secondary("Checking media and playback compatibility…"));
+            ui.label(secondary(tr("Checking media and playback compatibility…")));
         }
         Some(Ok(_)) if workspace.issue_count() == 0 => {
-            ui.label(secondary("No problems found in this project."));
+            ui.label(secondary(tr("No problems found in this project.")));
         }
         Some(Ok(_)) => {}
     }
@@ -1935,5 +1987,125 @@ fn mark(ui: &mut Ui, size: f32) {
             [pos2(center, bottom), pos2(center, bottom - height * size)],
             Stroke::new((size * 0.09).max(1.0), AMBER),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::accesskit::{ActionRequest, NodeId, TreeUpdate};
+
+    fn frame(ctx: &Context, events: Vec<egui::Event>, draw: impl FnMut(&Context)) -> TreeUpdate {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                ..Default::default()
+            },
+            draw,
+        )
+        .platform_output
+        .accesskit_update
+        .expect("accessibility tree")
+    }
+
+    fn control(tree: &TreeUpdate, label: &str) -> NodeId {
+        tree.nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (node.label().or(node.value()).map(str::trim_end) == Some(label)).then_some(*id)
+            })
+            .unwrap_or_else(|| panic!("Missing visible control {label}"))
+    }
+
+    #[test]
+    fn desktop_language_changes_visible_labels_and_preserves_stop_action() {
+        let mut ids = Vec::new();
+        for (language, file, stop, rename, note, export) in [
+            (
+                Language::English,
+                "File",
+                "Stop",
+                "Rename",
+                "Note C4",
+                "Choose destination…",
+            ),
+            (
+                Language::Japanese,
+                "ファイル",
+                "停止",
+                "名前を変更",
+                "ノート C4",
+                "保存先を選択…",
+            ),
+        ] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let mut app = Desktop::initialize(&ctx, vec![], None, None, Preferences::default());
+            app.settings.current.language = language;
+            let document = ndms_project::ProjectDocument::new();
+            let mut manifest = document.manifest().clone();
+            manifest["tracks"] = serde_json::json!([{"type": 0, "name": "Synthetic"}]);
+            let document = document.with_manifest(manifest).expect("synthetic project");
+            app.workspace = Some(Workspace::new(document, &ctx, false));
+            let mut actions = Vec::new();
+            let bar = frame(&ctx, vec![], |ctx| {
+                app.top(ctx, &mut actions);
+                app.transport(ctx, &mut actions);
+            });
+            let stop_id = control(&bar, stop);
+            ids.push((control(&bar, file), stop_id));
+
+            frame(
+                &ctx,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target: stop_id,
+                    data: None,
+                })],
+                |ctx| {
+                    app.top(ctx, &mut actions);
+                    app.transport(ctx, &mut actions);
+                },
+            );
+            assert!(matches!(actions.as_slice(), [Action::Stop]));
+
+            #[cfg(unix)]
+            {
+                let menu = frame(&ctx, vec![], |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.file_menu(ui, &mut actions));
+                });
+                control(
+                    &menu,
+                    match language {
+                        Language::English => "Import SF2 or SFZ instrument…",
+                        Language::Japanese => "SF2 または SFZ 音源を読み込む…",
+                    },
+                );
+            }
+
+            app.settings.open();
+            let settings = frame(&ctx, vec![], |ctx| app.settings.show(ctx, true));
+            control(&settings, note);
+
+            app.modal = Some(Modal::Rename {
+                track: app.workspace.as_ref().unwrap().session.track_id(0).unwrap(),
+                value: "Synthetic".into(),
+                initial_focus: true,
+            });
+            let dialog = frame(&ctx, vec![], |ctx| app.dialog(ctx, &mut actions));
+            control(&dialog, rename);
+
+            app.modal = Some(Modal::Export(ExportDraft {
+                mode: files::ExportMode::Mix,
+                options: Default::default(),
+                beats: None,
+                end_beat: 4.0,
+                stems_folder: "Synthetic stems".into(),
+            }));
+            let dialog = frame(&ctx, vec![], |ctx| app.dialog(ctx, &mut actions));
+            control(&dialog, export);
+        }
+        assert_eq!(ids[0], ids[1]);
     }
 }

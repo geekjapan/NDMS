@@ -15,6 +15,14 @@ pub enum Policy {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Playback {
+    #[default]
+    Repitch,
+    Stretch,
+    Sync,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LoopMode {
     #[default]
     Off,
@@ -35,6 +43,11 @@ impl LoopMode {
 
 pub struct Program {
     pub sliced: bool,
+    pub playback: Playback,
+    pub source_bpm: f64,
+    pub warp_mode: usize,
+    pub formant: f32,
+    warp: Vec<[f64; 2]>,
     pub one_shot_pad: bool,
     pub policy: Policy,
     pub loop_mode: LoopMode,
@@ -49,6 +62,11 @@ impl Default for Program {
     fn default() -> Self {
         Self {
             sliced: false,
+            playback: Playback::Repitch,
+            source_bpm: 0.0,
+            warp_mode: 0,
+            formant: 0.0,
+            warp: Vec::new(),
             one_shot_pad: false,
             policy: Policy::Trigger,
             loop_mode: LoopMode::Off,
@@ -84,6 +102,7 @@ impl Program {
         let mut program = Self {
             first_note: first_note as u8,
             sliced: flags & 1 != 0,
+            source_bpm: bpm,
             ..Self::default()
         };
         let (playback, warp_count) = if header == 24 {
@@ -121,19 +140,18 @@ impl Program {
             } else {
                 voice_limit as usize
             };
+            program.warp_mode = ((flags >> 7) & 7) as usize;
+            program.formant = formant;
             program.fade_in = fade_in.into();
             program.fade_out = fade_out.into();
             ((flags >> 3) & 3, warp_count)
         };
-        match playback {
-            0 => {}
-            1 | 2 => {
-                return Err(InstrumentError::Unsupported(
-                    "sampler Stretch or Sync playback",
-                ));
-            }
+        program.playback = match playback {
+            0 => Playback::Repitch,
+            1 => Playback::Stretch,
+            2 => Playback::Sync,
             _ => return Err(InstrumentError::Invalid("sampler playback mode")),
-        }
+        };
         let warp_start = header + count * 8;
         let params_start = warp_start + warp_count * 16;
         if bytes.len() < params_start {
@@ -156,11 +174,68 @@ impl Program {
                 return Err(InstrumentError::Invalid("unordered sampler warp markers"));
             }
             (last_frame, last_beat) = (frame, beat);
+            program.warp.push([frame as f64, beat]);
         }
         Ok((
             program,
             decode_params(&bytes[params_start..], parameters, false)?,
         ))
+    }
+
+    // Bidirectional piecewise linear source warp. Extrapolate at source BPM
+    // beyond the markers, as Nota does for start/end trim and reverse playback.
+    fn warp_position(&self, value: f64, axis: usize, slope: f64) -> f64 {
+        let other = 1 - axis;
+        let index = self.warp.partition_point(|marker| marker[axis] <= value);
+        if index == 0 || index == self.warp.len() {
+            let marker = self.warp[index.saturating_sub(1)];
+            return marker[other] + (value - marker[axis]) * slope;
+        }
+        let a = self.warp[index - 1];
+        let b = self.warp[index];
+        let fraction = (value - a[axis]) / (b[axis] - a[axis]);
+        a[other] + fraction * (b[other] - a[other])
+    }
+
+    pub fn stretch_ratio(
+        &self,
+        (source_rate, output_rate): (f64, f64),
+        samples_per_beat: f64,
+        position: f64,
+        direction: f64,
+        chunk: usize,
+    ) -> f64 {
+        let bpm = if self.source_bpm > 0.0 {
+            self.source_bpm
+        } else {
+            120.0
+        };
+        let nominal_spb = output_rate * 60.0 / bpm;
+        let spb = if self.playback == Playback::Sync {
+            samples_per_beat
+        } else {
+            nominal_spb
+        };
+        if self.sliced || self.warp.len() < 2 {
+            return if self.source_bpm == 0.0 {
+                1.0
+            } else {
+                nominal_spb / spb
+            };
+        }
+        let source_frames_per_beat = if self.source_bpm > 0.0 {
+            source_rate * 60.0 / bpm
+        } else {
+            spb * source_rate / output_rate
+        };
+        let beat = self.warp_position(position, 0, source_frames_per_beat.recip());
+        let next = self.warp_position(
+            beat + direction * chunk as f64 / spb,
+            1,
+            source_frames_per_beat,
+        );
+        ((next - position) * direction / (chunk as f64 * source_rate / output_rate))
+            .clamp(0.1, 10.0)
     }
 
     pub fn region(&self, pitch: u8, range: Range<f64>, reverse: bool) -> Option<Range<f64>> {

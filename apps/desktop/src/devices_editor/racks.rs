@@ -74,7 +74,7 @@ impl RackInspector {
             .name("ndms-rack-inspector".into())
             .spawn(move || {
                 let result = ndms_racks::read_state(&doc, kind, reference.as_deref())
-                    .map(|state| RackDetails::from_state(&state, true))
+                    .map(|state| RackDetails::from_state(&state))
                     .map_err(|error| error.to_string());
                 let _ = sender.send(result);
             }) {
@@ -99,7 +99,7 @@ impl RackInspector {
             Some((_, Ok(details))) => {
                 let mut edit =
                     RackEditor::new(card.id, stamp, track, commands, &mut self.confirmation);
-                details.show(ui, Some(&mut edit));
+                details.show(ui, &mut edit);
             }
             Some((_, Err(error))) => {
                 ui.label(egui::RichText::new(error).color(theme::WARNING));
@@ -156,7 +156,6 @@ struct RackDetails {
 
 struct ChainDetails {
     name: String,
-    settings: Vec<String>,
     devices: Vec<ChildDetails>,
     controls: ChainControls,
 }
@@ -178,7 +177,7 @@ struct ChildAddress {
 }
 
 impl RackDetails {
-    fn from_state(rack: &RackState, editable: bool) -> Self {
+    fn from_state(rack: &RackState) -> Self {
         let chains = rack
             .chains
             .iter()
@@ -191,38 +190,20 @@ impl RackDetails {
                 } else {
                     format!("Chain {}", index + 1)
                 };
-                let mut settings = Vec::new();
-                if rack.kind == RackKind::Instrument {
-                    settings.push(format!("Keys {}–{}", chain.key[0], chain.key[1]));
-                    settings.push(format!(
-                        "Velocity {}–{}",
-                        chain.velocity[0], chain.velocity[1]
-                    ));
-                }
-                if chain.mute {
-                    settings.push("Muted".into());
-                }
-                if chain.solo {
-                    settings.push("Solo".into());
-                }
-
-                let mut devices =
-                    child_devices(&chain.midi, DeviceKind::Midi, editable).collect::<Vec<_>>();
+                let mut devices = child_devices(&chain.midi, DeviceKind::Midi).collect::<Vec<_>>();
                 if chain.instrument.kind >= 0 || !chain.instrument.plugin_id.is_empty() {
                     devices.push(child_device(
                         &chain.instrument,
-                        DeviceKind::Instrument,
-                        editable.then_some(ChildAddress {
+                        ChildAddress {
                             kind: DeviceKind::Instrument,
                             slot: 0,
                             count: 1,
-                        }),
+                        },
                     ));
                 }
-                devices.extend(child_devices(&chain.effects, DeviceKind::Audio, editable));
+                devices.extend(child_devices(&chain.effects, DeviceKind::Audio));
                 ChainDetails {
                     name,
-                    settings,
                     devices,
                     controls: ChainControls::from_state(chain),
                 }
@@ -230,17 +211,12 @@ impl RackDetails {
             .collect();
         Self {
             chains,
-            controls: RackControls::from_state(rack, editable),
+            controls: RackControls::from_state(rack),
         }
     }
 
-    fn show(&self, ui: &mut Ui, mut edit: Option<&mut RackEditor<'_>>) {
-        if let Some(edit) = edit.as_deref_mut() {
-            self.controls.show(ui, &self.chains, edit);
-        } else {
-            ui.label(theme::secondary("Nested rack · read-only"));
-            self.controls.show_readonly(ui);
-        }
+    fn show(&self, ui: &mut Ui, edit: &mut RackEditor<'_>) {
+        self.controls.show(ui, &self.chains, edit);
         if self.chains.is_empty() {
             ui.label(theme::secondary("No chains."));
         }
@@ -248,65 +224,44 @@ impl RackDetails {
             egui::CollapsingHeader::new(collapse_title(ui, &chain.name))
                 .id_salt(index)
                 .show(ui, |ui| {
-                    if let Some(edit) = edit.as_deref_mut() {
-                        chain.controls.show(
-                            ui,
-                            self.controls.kind,
-                            &chain.name,
-                            index,
-                            &self.chains,
-                            edit,
-                        );
-                    } else {
-                        for item in &chain.settings {
-                            ui.label(theme::secondary(item));
-                        }
-                    }
+                    chain.controls.show(
+                        ui,
+                        self.controls.kind,
+                        &chain.name,
+                        index,
+                        &self.chains,
+                        edit,
+                    );
                     for (slot, child) in chain.devices.iter().enumerate() {
                         ui.push_id(slot, |ui| {
-                            if edit.is_some() && child.address.is_some() {
-                                ui.collapsing(collapse_title(ui, &child.name), |ui| {
-                                    if let (Some(edit), Some(address)) =
-                                        (edit.as_deref_mut(), child.address)
-                                    {
-                                        if address.kind != DeviceKind::Instrument {
-                                            child_actions(ui, index, address, child, edit);
-                                        }
-                                        match &child.parameters {
-                                            Ok(params) if !params.is_empty() => {
-                                                parameter_groups(ui, params, |parameter, value| {
-                                                    edit.commands.push(
-                                                        Command::SetRackDeviceParameter {
-                                                            rack: edit.rack,
-                                                            chain: index,
-                                                            kind: address.kind,
-                                                            slot: address.slot,
-                                                            index: parameter,
-                                                            value,
-                                                        },
-                                                    );
-                                                });
-                                            }
-                                            Ok(_) => {}
-                                            Err(error) => {
-                                                ui.label(
-                                                    egui::RichText::new(error)
-                                                        .color(theme::WARNING),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    if let Some(nested) = &child.rack {
-                                        nested.show(ui, None);
-                                    }
-                                });
-                            } else if let Some(nested) = &child.rack {
-                                ui.collapsing(collapse_title(ui, &child.name), |ui| {
-                                    nested.show(ui, None)
-                                });
-                            } else {
+                            let Some(address) = child.address else {
                                 ui.add(egui::Label::new(theme::secondary(&child.name)).wrap());
-                            }
+                                return;
+                            };
+                            ui.collapsing(collapse_title(ui, &child.name), |ui| {
+                                if address.kind != DeviceKind::Instrument {
+                                    child_actions(ui, index, address, child, edit);
+                                }
+                                match &child.parameters {
+                                    Ok(params) => {
+                                        parameter_groups(ui, params, |parameter, value| {
+                                            edit.apply(RackEdit::SetDeviceParameter {
+                                                chain: index,
+                                                kind: address.kind,
+                                                slot: address.slot,
+                                                index: parameter,
+                                                value,
+                                            });
+                                        });
+                                    }
+                                    Err(error) => {
+                                        ui.label(egui::RichText::new(error).color(theme::WARNING));
+                                    }
+                                }
+                                if let Some(nested) = &child.rack {
+                                    nested.show(ui, &mut edit.nested(index));
+                                }
+                            });
                         });
                     }
                     if chain.devices.is_empty() {
@@ -364,8 +319,7 @@ fn child_actions(
                 .clicked()
                 && let Some(index) = target
             {
-                edit.commands.push(Command::MoveRackChild {
-                    rack: edit.rack,
+                edit.apply(RackEdit::MoveChild {
                     chain,
                     kind,
                     slot,
@@ -380,8 +334,7 @@ fn child_actions(
             )
             .clicked()
         {
-            edit.commands.push(Command::DuplicateRackChild {
-                rack: edit.rack,
+            edit.apply(RackEdit::DuplicateChild {
                 chain,
                 kind,
                 slot,
@@ -397,25 +350,21 @@ fn child_actions(
     });
 }
 
-fn child_devices(
-    children: &[Child],
-    kind: DeviceKind,
-    editable: bool,
-) -> impl Iterator<Item = ChildDetails> + '_ {
+fn child_devices(children: &[Child], kind: DeviceKind) -> impl Iterator<Item = ChildDetails> + '_ {
     children.iter().enumerate().map(move |(slot, child)| {
         child_device(
             child,
-            kind,
-            editable.then_some(ChildAddress {
+            ChildAddress {
                 kind,
                 slot,
                 count: children.len(),
-            }),
+            },
         )
     })
 }
 
-fn child_device(child: &Child, stage: DeviceKind, address: Option<ChildAddress>) -> ChildDetails {
+fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
+    let stage = address.kind;
     let rack = child.payload.rack();
     let mut name = if !child.plugin_id.is_empty() {
         child.plugin_id.clone()
@@ -435,17 +384,17 @@ fn child_device(child: &Child, stage: DeviceKind, address: Option<ChildAddress>)
     if child.bypassed {
         name.push_str(" · Bypassed");
     }
-    let parameters = if address.is_some() && child.plugin_id.is_empty() && rack.is_none() {
+    let parameters = if child.plugin_id.is_empty() && rack.is_none() {
         child_parameters(child, stage)
     } else {
         Ok(Vec::new())
     };
-    let address = address.filter(|address| {
-        address.kind != DeviceKind::Instrument
-            || parameters
-                .as_ref()
-                .is_ok_and(|parameters| !parameters.is_empty())
-    });
+    let address = (stage != DeviceKind::Instrument
+        || rack.is_some()
+        || parameters
+            .as_ref()
+            .is_ok_and(|parameters| !parameters.is_empty()))
+    .then_some(address);
     let may_activate = child.plugin_id.is_empty()
         && rack.is_none()
         && parameters
@@ -455,7 +404,7 @@ fn child_device(child: &Child, stage: DeviceKind, address: Option<ChildAddress>)
         name,
         bypassed: child.bypassed,
         may_activate,
-        rack: rack.map(|rack| RackDetails::from_state(rack, false)),
+        rack: rack.map(RackDetails::from_state),
         address,
         parameters,
     }

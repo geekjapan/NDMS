@@ -1672,10 +1672,16 @@ fn trim_clip(
             if available < 1.0 {
                 return None;
             }
+            let playback_frames = wave.frames.saturating_sub(offset as usize) as f64;
             let old_length = authored["lengthFrames"]
                 .as_u64()
                 .filter(|length| *length > 0)
-                .map_or(available, |length| (length as f64).min(available));
+                .map_or(playback_frames, |length| {
+                    (length as f64).min(playback_frames)
+                });
+            if old_length > available {
+                return None;
+            }
             let seconds = |beat| song.tempo.seconds_at(beat);
             let rate = f64::from(wave.sample_rate)
                 * (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
@@ -1685,11 +1691,14 @@ fn trim_clip(
                 TrimEdge::End => ((seconds(target) - anchor) * rate, *reverse),
                 TrimEdge::Start => ((old_end - seconds(target)) * rate, !*reverse),
             };
-            let maximum = if keep_source_end {
+            let mut maximum = if keep_source_end {
                 (offset + old_length).floor()
             } else {
                 available
             };
+            if edge == TrimEdge::Start {
+                maximum = maximum.min(old_length + (anchor * rate).floor());
+            }
             let length = desired_length.round().clamp(1.0, maximum);
             let new_offset = if keep_source_end {
                 offset + old_length - length
@@ -1940,6 +1949,51 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extending_a_reversed_clip_to_song_start_keeps_its_right_edge() {
+        let doc = ndms_project::ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"] = serde_json::json!([{"type": 0, "audioClips": [{
+            "startBeat": 0.6 / 24_000.0, "sourceOffsetFrames": 800,
+            "lengthFrames": 1_000, "reversed": true, "sample": "samples/source.wav"
+        }]}]);
+        let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+        let mut assets = Assets::empty(false);
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.0; 2]; 4_000],
+        };
+        let wave = crate::song::Waveform::from_audio(audio);
+        assets
+            .waveforms
+            .insert("samples/source.wav".into(), Ok(std::sync::Arc::new(wave)));
+        let song = Song::read(&session, &assets);
+        let track = &song.tracks[0];
+        let clip = &track.clips[0];
+        let id = clip_id(&session, track, 0).unwrap();
+        let trim = trim_clip(
+            id,
+            track.id,
+            clip,
+            0.0,
+            TrimEdge::Start,
+            &song,
+            &assets,
+            clip_document(&session, track, 0),
+        )
+        .unwrap();
+        assert!((trim.start - clip.start).abs() < 1e-9);
+        assert!((trim.end - clip.end).abs() < 1e-9);
+        assert_eq!(
+            trim.commands[0],
+            Command::SetAudioClipTrim {
+                clip: id,
+                source_offset_frames: 800.0,
+                length_frames: 1_000,
+            }
+        );
+    }
 
     fn linked_fixture() -> (ProjectSession, egui::Context) {
         let doc = ndms_project::ProjectDocument::new();

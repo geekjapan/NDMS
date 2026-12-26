@@ -258,13 +258,108 @@ fn rejects_unknown_instruments_and_invalid_assets() {
         Err(InstrumentError::Asset(_))
     ));
 
-    let mut stretch = SAMPLER_STATE.to_vec();
-    stretch[4] = 1 << 3;
-    fs::write(root.path().join("plugin-states/state.bin"), stretch).unwrap();
+    let mut invalid_playback = SAMPLER_STATE.to_vec();
+    invalid_playback[4] = 3 << 3;
+    fs::write(
+        root.path().join("plugin-states/state.bin"),
+        invalid_playback,
+    )
+    .unwrap();
     assert!(matches!(
         Instrument::prepare(&doc, &doc.manifest()["tracks"][0], RATE),
-        Err(InstrumentError::Unsupported(_))
+        Err(InstrumentError::Invalid(_))
     ));
+}
+
+#[test]
+fn sampler_stretches_at_fixed_duration_and_retains_voice_across_window_edit() {
+    let source: Vec<_> = (0..RATE)
+        .map(|frame| {
+            let tone = (std::f32::consts::TAU * 220.0 * frame as f32 / RATE as f32).sin();
+            if frame < RATE / 2 {
+                [tone, 0.0]
+            } else {
+                [0.0, tone]
+            }
+        })
+        .collect();
+    let mut state = SAMPLER_STATE[..48].to_vec();
+    state[4..8].copy_from_slice(&(1_u32 << 3).to_le_bytes());
+    let prepare = |state: &[u8]| {
+        Instrument::prepare_embedded_sampler(
+            Audio {
+                sample_rate: RATE,
+                frames: source.clone(),
+            },
+            60,
+            false,
+            Some(state),
+            RATE,
+        )
+        .unwrap()
+    };
+    let mut first = prepare(&state);
+    state[4..8].copy_from_slice(&((1_u32 << 3) | (1 << 7)).to_le_bytes());
+    let mut edited = prepare(&state);
+    let mut output = vec![[0.0; 2]; RATE as usize + 256];
+    let (before, after) = output.split_at_mut(28_000);
+    COUNTS.with(|counts| counts.set(Some((0, 0))));
+    first.process(before, &[note_on(0, 0, 72, 127)]);
+    let continued = edited.continue_sampler_from(&mut first);
+    edited.process(after, &[]);
+    assert_eq!(COUNTS.with(|counts| counts.replace(None)), Some((0, 0)));
+    assert!(continued);
+    let crossings = before[8_000..20_000]
+        .windows(2)
+        .filter(|pair| pair[0][0] <= 0.0 && pair[1][0] > 0.0)
+        .count();
+    assert!((108..=112).contains(&crossings), "{crossings} crossings");
+    assert!(after[..2_000].iter().any(|frame| frame[1].abs() > 0.1));
+    assert!(
+        output[47_500..48_000]
+            .iter()
+            .any(|frame| frame[1].abs() > 0.1)
+    );
+    assert!(output[48_000..].iter().all(|&frame| frame == [0.0; 2]));
+}
+
+#[test]
+fn sampler_control_edit_preserves_program_and_migrated_envelope() {
+    let mut legacy = b"SLC1".to_vec();
+    legacy.extend((1_u32 << 2).to_le_bytes());
+    legacy.extend(36_u32.to_le_bytes());
+    legacy.extend(1_u32.to_le_bytes());
+    legacy.extend(120_f64.to_le_bytes());
+    legacy.extend((-800_i64).to_le_bytes());
+    let header = legacy.clone();
+    let mut controls = REGISTRATIONS[1].parameters[..30]
+        .iter()
+        .map(|parameter| parameter.default)
+        .collect::<Vec<_>>();
+    controls[11] = 0.6;
+    legacy.extend(controls.into_iter().flat_map(f32::to_le_bytes));
+    let native = ndms_instruments::restored_sampler_state(
+        &ProjectDocument::new(),
+        &json!({"kind": 1}),
+        &legacy,
+    )
+    .unwrap();
+    assert_eq!(&native[..4], b"SLC2");
+    assert_eq!(native[4], 1 << 3);
+    assert_eq!(native[24], 16);
+    assert_eq!(&native[32..36], &0.001f32.to_le_bytes());
+    assert_eq!(&native[48..56], &(-800_i64).to_le_bytes());
+    assert_eq!(native.len(), 56 + 62 * 4);
+    assert_eq!(
+        ndms_instruments::parameter_values(1, Some(&native)).unwrap()[54],
+        0.6
+    );
+
+    let edited = ndms_instruments::with_parameter_value(1, Some(&legacy), 6, 1.0).unwrap();
+    assert_eq!(&edited[..header.len()], &header);
+    let values = ndms_instruments::parameter_values(1, Some(&edited)).unwrap();
+    assert_eq!(values[6], 1.0);
+    assert_eq!(values[54], 0.6);
 }
 
 #[test]

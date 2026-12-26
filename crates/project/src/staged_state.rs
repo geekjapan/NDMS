@@ -30,8 +30,7 @@ impl StagedState {
                 maximum: MAX_STATE_BYTES,
             });
         }
-        let hash = format!("{:x}", Sha256::digest(bytes));
-        Ok(format!("plugin-states/{}.bin", &hash[..32]))
+        Ok(crate::plugin_state_reference(&Sha256::digest(bytes).into()))
     }
 
     pub(crate) fn directory() -> Result<Arc<tempfile::TempDir>, ProjectError> {

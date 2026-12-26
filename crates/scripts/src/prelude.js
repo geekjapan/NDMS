@@ -1,19 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Tool declaration and helper conventions adapted from Nota DAW Team and contributors (2026).
-((stage, logLine, declare, register, tracks, transport, operations) => {
+(({stage, getSend, getClips, getClipData}, logLine, declare, register, tracks, transport, operations) => {
   const nota = Object.create(null);
   const create = Object.create;
   const assign = Object.assign;
   const PromiseType = Promise;
-  for (const [operation, fields] of operations) {
-    if (fields.length) nota[operation] = args => stage(operation, args);
+  const [edits, reads] = operations;
+  for (const [operation] of edits) {
+    nota[operation] = args => stage(operation, args);
   }
-  for (const track of tracks) Object.freeze(track);
+  const returns = [];
+  const overviewTracks = tracks.map(({ sends, returnIndex, ...track }) => {
+    if (track.type === 'return') {
+      returns.push(Object.freeze({ id: track.id, name: track.name, bus: returnIndex ?? returns.length }));
+    }
+    Object.defineProperty(track, 'clips', { enumerable: true, get: () => getClips(track.id) });
+    return Object.freeze(track);
+  });
   Object.freeze(transport);
-  const overview = Object.freeze({ bpm: transport.bpm, tracks: Object.freeze(tracks) });
+  const overview = Object.freeze({ bpm: transport.bpm, tracks: Object.freeze(overviewTracks) });
+  Object.freeze(returns);
   nota.get_overview = () => overview;
   nota.get_transport = () => transport;
-  nota.list = () => operations.map(([name, fields]) => ({ name, safety: fields.length ? 'change' : 'read' }));
+  nota.list_returns = () => returns;
+  nota.get_send = getSend;
+  nota.get_clip_notes = args => getClipData(args, false);
+  nota.get_clip_controllers = args => getClipData(args, true);
+  nota.list = () => [
+    ...edits.map(([name]) => ({ name, safety: 'change' })),
+    ...reads.map(([name]) => ({ name, safety: 'read' })),
+  ];
   Object.defineProperty(globalThis, 'nota', { value: Object.freeze(nota) });
   let declaration;
   globalThis.tool = item => {

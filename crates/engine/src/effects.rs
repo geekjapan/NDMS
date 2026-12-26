@@ -751,7 +751,9 @@ impl Effects {
             && !key.connected
             && automation.addressed_lanes().next().is_none()
             && self.midi_keys.at(id).next().is_none()
-            && !midi_cc.iter().any(|route| route.slot == slot)
+            && !midi_cc
+                .iter()
+                .any(|route| route.insert_child(slot).is_some())
             && strip
                 .iter()
                 .flatten()
@@ -862,8 +864,11 @@ impl Effects {
                     _ => unreachable!("validated audio CV target"),
                 }
             }
-            for route in midi_cc.iter().filter(|route| route.slot == slot) {
-                match (route.value.get(), route.child, &mut *effect) {
+            for (route, child) in midi_cc
+                .iter()
+                .filter_map(|route| Some((route, route.insert_child(slot)?)))
+            {
+                match (route.value.get(), child, &mut *effect) {
                     (Some(value), None, effect) => effect.set_parameter(route.parameter, value),
                     (Some(value), Some((chain, slot)), Insert::Rack(rack)) => {
                         rack.set_chain_parameter(chain, slot, route.parameter, value);
@@ -1245,6 +1250,13 @@ fn validate_automation(
             ));
         };
         let child = rack_path(lane)?;
+        // Color's retired Mode lane survives project round trips but drives no DSP.
+        if child.is_none()
+            && index == 24
+            && matches!(effect, Insert::Leaf(leaf) if leaf.id() == Some("color"))
+        {
+            continue;
+        }
         let supported = match (effect, child) {
             (Insert::Rack(rack), Some((chain, slot))) => {
                 rack.supports_chain_parameter(chain, slot, index)

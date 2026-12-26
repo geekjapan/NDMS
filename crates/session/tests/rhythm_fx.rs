@@ -65,6 +65,37 @@ fn read_blob(session: &ProjectSession) -> Vec<u8> {
 }
 
 #[test]
+fn rhythm_voice_authoring_commits_color_configuration_for_the_renderer() {
+    let (mut session, _) = fixture(false);
+    let track = session.track_id(0).unwrap();
+    let edit = |edit| Command::EditRhythm { track, edit };
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RhythmEdit::AddVoiceFx { voice: 0, kind: 27 }),
+                edit(RhythmEdit::SetVoiceFx {
+                    voice: 0,
+                    index: 0,
+                    values: vec![(28, 1.), (22, 1.), (31, 1.)],
+                    bypassed: None,
+                }),
+            ],
+        )
+        .unwrap();
+    let document = session.document();
+    let mut rhythm =
+        ndms_instruments::Instrument::prepare(document, &document.manifest()["tracks"][0], 48000)
+            .unwrap();
+    let mut header = [0.0; 2];
+    rhythm.enable_rhythm_observation(|voice, slot, observer| {
+        assert_eq!((voice, slot), (0, 0));
+        assert_eq!(observer.read_scope(&mut header), 2);
+    });
+    assert_eq!(header, [48000., 6144.]);
+}
+
+#[test]
 fn removing_an_unmapped_insert_reindexes_remaining_macros_and_preserves_opaque_device_bytes() {
     let (mut session, bytes) = fixture(true);
     let track = session.track_id(0).unwrap();

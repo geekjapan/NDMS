@@ -198,7 +198,13 @@ fn editable_native_states_keep_existing_bytes_and_defaults() {
         assert!(with_parameter_value(kind, Some(state), 0, f32::NAN).is_err());
         assert!(with_parameter_value(kind, Some(state), 0, -0.01).is_err());
     }
-    assert!(with_parameter_value(1, None, 0, 0.5).is_err());
+    let sampler = with_parameter_value(1, None, 0, 0.5).unwrap();
+    assert_eq!(&sampler[..4], b"SLC2");
+    let mut expected = parameter_values(1, None).unwrap();
+    expected[0] = 0.5;
+    assert_eq!(parameter_values(1, Some(&sampler)).unwrap(), expected);
+    assert!(with_parameter_value(1, None, expected.len(), 0.5).is_err());
+    assert!(with_parameter_value(i32::MAX, None, 0, 0.5).is_err());
 }
 
 #[test]

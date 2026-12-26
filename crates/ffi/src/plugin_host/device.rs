@@ -175,6 +175,9 @@ fn state_bytes(
         .and_then(|program| program.capture_state())
         .ok();
     }
+    if matches!(target, Target::Instrument(_)) && target.kind(device) == Some(1) {
+        return ndms_instruments::capture_sampler_state(document, device).ok();
+    }
     if raw.is_empty()
         && let Some(registration) = target.registration(device)
         && let Ok(params) = ndms_instruments::parameter_values(registration.kind, None)
@@ -407,6 +410,15 @@ pub unsafe extern "C" fn nota_plugin_set_state(
                 };
                 return Ok((put_blob(document, target, "state", &bytes, None)?, ()));
             }
+            let restored;
+            let bytes = if matches!(target, Target::Instrument(_)) && target.kind(device) == Some(1)
+            {
+                restored = ndms_instruments::restored_sampler_state(document, device, bytes)
+                    .map_err(|_| NotaResult::Unknown)?;
+                restored.as_slice()
+            } else {
+                bytes
+            };
             validate_state(document, target, device, bytes, rate)?;
             Ok((put_blob(document, target, "state", bytes, None)?, ()))
         })?;
@@ -920,7 +932,7 @@ fn parameter_value(
         let bytes = twin_blob(document, device)?;
         return Some(parameter::twin_value(&bytes, index).unwrap_or(parameter.default));
     }
-    if matches!(registration.kind, 1 | 10)
+    if registration.kind == 10
         && let Some(value) = device["sampler"]["params"][index].as_f64()
     {
         return Some(value as f32);
@@ -1194,10 +1206,18 @@ fn put_parameter(
     {
         let mut manifest = document.manifest().clone();
         let device = target.edit(&mut manifest).ok_or(NotaResult::InvalidArg)?;
-        let mut params = device["sampler"]["params"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let mut params = if registration.kind == 1 {
+            ndms_instruments::sampler_parameter_values(&device["sampler"])
+                .map_err(|_| NotaResult::InvalidArg)?
+                .into_iter()
+                .map(|parameter| json!(parameter))
+                .collect()
+        } else {
+            device["sampler"]["params"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
         for missing in params.len()..=index {
             params.push(json!(registration.parameters[missing].default));
         }

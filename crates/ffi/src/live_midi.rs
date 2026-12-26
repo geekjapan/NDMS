@@ -211,9 +211,42 @@ impl LiveMidi {
 
     pub(crate) fn stop_playback_notes(&mut self) {
         self.active_notes.clear();
+        // Keyboard ports keep their physical pedal state for the next take.
+        // Broadcast and track-local controls use negative, transport-owned sources.
+        self.held_pedals
+            .0
+            .retain(|&(_, _, source, _), _| source >= 0);
         self.disarmed.clear();
         self.excluded_rack_replays.clear();
         self.clear_route_replays();
+    }
+
+    pub(crate) fn restore_pedals(
+        &self,
+        engine: &Engine,
+        renderer: &mut ndms_engine::Renderer,
+        retained_tracks: &[usize],
+    ) {
+        for track in 0..engine.track_count() as usize {
+            let Some(info) = engine.track_info(track) else {
+                continue;
+            };
+            if retained_tracks.contains(&track) {
+                continue;
+            }
+            for controller in self.held_pedals.for_track(info.id) {
+                renderer.resume_live_note(LiveMidiEvent::new(MidiEvent {
+                    frame_offset: 0,
+                    track,
+                    role: 0,
+                    channel: 0,
+                    kind: MidiEventKind::ControlChange {
+                        controller,
+                        value: 127,
+                    },
+                }));
+            }
+        }
     }
 
     pub(crate) fn restore_notes(
@@ -821,6 +854,132 @@ mod tests {
         nota_engine_create, nota_engine_destroy, track_clip::nota_track_set_armed,
         track_instrument::nota_engine_add_instrument_track,
     };
+
+    #[test]
+    fn stop_preserves_hardware_pedals_until_the_last_keyboard_releases() {
+        let mut midi = LiveMidi::default();
+        let pedal = |value| MidiEventKind::ControlChange {
+            controller: 64,
+            value,
+        };
+        for source in [0, 1, -1, -2] {
+            midi.held_pedals.apply(3, source, None, 0, pedal(127));
+        }
+        midi.held_pedals.apply(4, -1, None, 0, pedal(127));
+        midi.stop_playback_notes();
+        assert!(midi.held_pedals.held(3, 64));
+        assert!(!midi.held_pedals.held(4, 64));
+        assert!(!midi.held_pedals.apply(3, 0, None, 0, pedal(0)));
+        assert!(midi.held_pedals.apply(3, 1, None, 0, pedal(0)));
+        assert!(!midi.held_pedals.held(3, 64));
+    }
+
+    #[test]
+    fn pedal_and_note_queued_after_stop_survive_the_rewind() {
+        let engine = nota_engine_create();
+        let sample_dir = tempfile::tempdir().unwrap();
+        let path = sample_dir.path().join("hold.wav");
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.4, 0.0]; 4096],
+        }
+        .write_wav(&path)
+        .unwrap();
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let track = unsafe {
+            crate::track_instrument::nota_engine_add_sampler_track(engine, path.as_ptr(), 60, 1)
+        };
+        let render = || {
+            let mut block = [[0.0f32; 2]; 4096];
+            access(engine, (), (), |engine| {
+                engine.render(&mut block, None, Some(48_000)).unwrap();
+            });
+            block
+                .into_iter()
+                .map(|frame| frame[0].abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert_eq!(
+            crate::plugin_host::device::nota_plugin_param_set(engine, track, -1, 13, 0.01),
+            NotaResult::Ok
+        );
+        assert_eq!(
+            crate::plugin_host::device::nota_plugin_param_get(engine, track, -1, 7),
+            0.5
+        );
+
+        access(engine, (), (), |engine| engine.set_playing(true));
+        assert_eq!(
+            nota_track_controller(engine, track, 64, 1.0),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_note_on(engine, track, 60, 1.0), NotaResult::Ok);
+        assert!(render() > 0.1);
+        access(engine, (), (), |engine| engine.stop_transport());
+
+        assert_eq!(
+            nota_track_controller(engine, track, 64, 1.0),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_note_on(engine, track, 60, 1.0), NotaResult::Ok);
+        assert!(render() > 0.1);
+        assert_eq!(nota_track_note_off(engine, track, 60), NotaResult::Ok);
+        assert!(render() > 0.1);
+        assert!(render() > 0.1);
+        assert_eq!(
+            nota_track_controller(engine, track, 64, 0.0),
+            NotaResult::Ok
+        );
+        render();
+        assert!(render() < 0.005);
+        let source = nota_engine_add_instrument_track(engine);
+        let route = |connected: bool| {
+            access(engine, (), (), |engine| {
+                let target = engine.track_index(track).unwrap();
+                let source = engine.track_index(source).unwrap();
+                engine
+                    .edit_manifest(|manifest| {
+                        manifest["tracks"][target]["midiFromTracks"] = if connected {
+                            serde_json::json!([source])
+                        } else {
+                            serde_json::json!([])
+                        };
+                        Ok(())
+                    })
+                    .unwrap();
+            })
+        };
+        assert_eq!(
+            nota_track_controller(engine, source, 64, 1.0),
+            NotaResult::Ok
+        );
+        render();
+        assert_eq!(nota_track_note_on(engine, track, 60, 1.0), NotaResult::Ok);
+        assert!(render() > 0.1);
+        route(true);
+        assert_eq!(nota_track_note_off(engine, track, 60), NotaResult::Ok);
+        render();
+        assert!(render() > 0.1);
+        assert_eq!(
+            nota_track_controller(engine, source, 64, 0.0),
+            NotaResult::Ok
+        );
+        render();
+        assert!(render() < 0.005);
+
+        assert_eq!(
+            nota_track_controller(engine, source, 64, 1.0),
+            NotaResult::Ok
+        );
+        render();
+        route(false);
+        assert_eq!(nota_track_note_on(engine, track, 60, 1.0), NotaResult::Ok);
+        assert!(render() > 0.1);
+        assert_eq!(nota_track_note_off(engine, track, 60), NotaResult::Ok);
+        render();
+        assert!(render() < 0.005);
+        nota_engine_destroy(engine);
+    }
 
     #[test]
     fn bypass_retains_release_ownership_without_replaying_the_press() {

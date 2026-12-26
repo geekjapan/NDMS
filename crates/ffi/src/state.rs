@@ -2691,6 +2691,9 @@ impl Engine {
             if let Some((mut previous, id, change)) = self.insert_continuation.take() {
                 retained_tracks.extend(renderer.continue_insert_from(&mut previous, id, change));
             }
+            if let Some(RendererHandoff::Session(previous)) = &mut self.gate_renderer {
+                renderer.continue_gate_audio(previous);
+            }
             renderer.enable_midi_effect_observation();
             renderer
                 .observe_instruments()
@@ -2719,6 +2722,17 @@ impl Engine {
                     renderer.continue_session_rows(&mut previous, inserted);
                 }
             }
+            if self.playing && self.live_midi.has_active_notes() {
+                for source in renderer.midi_key_sources() {
+                    if let Some(track) = self.track_id(source)
+                        && let Some(identity) = self.routing_identities.query(track, -1, -1, 0, -1)
+                    {
+                        self.live_midi.mark_route_replay(track, identity);
+                    }
+                }
+            }
+            self.live_midi
+                .restore_pedals(self, &mut renderer, &retained_tracks);
             self.live_midi
                 .restore_notes(self, &mut renderer, &retained_tracks, self.playing);
             self.live_midi.clear_route_replays();
@@ -2804,21 +2818,21 @@ impl Engine {
             .active_voices(track)
     }
 
-    pub(crate) fn rhythm_compressor(
+    pub(crate) fn rhythm_effect_observer(
         &mut self,
         track: i32,
         voice: i32,
         slot: i32,
-    ) -> Option<&ndms_effects::CompressorObserver> {
+    ) -> Option<&ndms_effects::EffectObserver> {
         let track = self.track_index(track)?;
         let voice = usize::try_from(voice).ok()?;
         let slot = usize::try_from(slot).ok()?;
         if self.runtime.running() {
-            self.runtime.rhythm_compressor(track, voice, slot)
+            self.runtime.rhythm_effect_observer(track, voice, slot)
         } else {
             self.session_renderer()
                 .ok()?
-                .rhythm_compressor(track, voice, slot)
+                .rhythm_effect_observer(track, voice, slot)
         }
     }
 
@@ -2915,6 +2929,7 @@ impl Engine {
         if let Some(result) = self.runtime.route_live_midi(events) {
             return result;
         }
+        self.finish_deferred_rewind()?;
         self.session_renderer()?
             .queue_live_midi(events)
             .map_err(|_| NotaResult::InvalidArg)
@@ -2967,6 +2982,24 @@ impl Engine {
         result
     }
 
+    pub(crate) fn finish_deferred_rewind(&mut self) -> Result<(), NotaResult> {
+        if self.rewind_at_render {
+            if self.has_pending_sound_edit() {
+                self.ensure_renderer()?;
+            }
+            self.position = self.stop_anchor;
+            self.continued_scope_history = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.stop_with_session_changes(self.position.frame(), |_| {});
+            }
+            self.gate_renderer = None;
+            self.insert_continuation = None;
+            self.transport_runtime.discontinuity();
+            self.rewind_at_render = false;
+        }
+        Ok(())
+    }
+
     pub(crate) fn render(
         &mut self,
         out: &mut [[f32; 2]],
@@ -2978,20 +3011,7 @@ impl Engine {
         }
         if !out.is_empty() {
             self.pending_seek = false;
-            if self.rewind_at_render {
-                if self.has_pending_sound_edit() {
-                    self.ensure_renderer()?;
-                }
-                self.position = self.stop_anchor;
-                self.continued_scope_history = None;
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.stop_with_session_changes(self.position.frame(), |_| {});
-                }
-                self.gate_renderer = None;
-                self.insert_continuation = None;
-                self.transport_runtime.discontinuity();
-                self.rewind_at_render = false;
-            }
+            self.finish_deferred_rewind()?;
             crate::live_midi::flush_disarms(self)?;
         }
         if !out.is_empty()
@@ -3230,7 +3250,8 @@ fn sound_edit(before: &Value, after: &Value) -> Option<SoundEdit> {
         if left != right {
             if matches!(edit, Some(SoundEdit::Instrument(_)))
                 || !(equal_except(left, right, &["bypassed"])
-                    || left["kind"] == 12 && equal_except(left, right, &["voiceSamples"]))
+                    || left["kind"] == 12 && equal_except(left, right, &["voiceSamples"])
+                    || left["kind"] == 1 && equal_except(left, right, &["state"]))
             {
                 return None;
             }

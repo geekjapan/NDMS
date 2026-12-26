@@ -4,6 +4,7 @@ use eframe::egui;
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
+use crate::settings::Language;
 use crate::song::array;
 
 mod authoring;
@@ -100,6 +101,7 @@ impl StudioState {
         ui: &mut egui::Ui,
         session: &ProjectSession,
         runtime: &StudioRuntime,
+        language: Language,
     ) -> StudioInput {
         let stamp = session.stamp();
         if self
@@ -119,7 +121,7 @@ impl StudioState {
         let mut edit = None;
         let mut input = ui
             .push_id(("session", stamp.generation), |ui| {
-                grid.show(ui, runtime, stamp, &mut self.held, &mut edit)
+                grid.show(ui, runtime, stamp, &mut self.held, &mut edit, language)
             })
             .inner;
         if let Some(target) = input
@@ -136,6 +138,7 @@ impl StudioState {
             ui.ctx(),
             session,
             runtime.session_recording,
+            language,
             &mut input.commands,
         );
         if release.is_some() {
@@ -163,10 +166,11 @@ impl StudioState {
         session: &ProjectSession,
         selected_track: Option<TrackId>,
         cue_output: Option<&str>,
+        language: Language,
     ) -> StudioInput {
         let stamp = session.stamp();
         ui.push_id(("modular", stamp.generation), |ui| {
-            routing::show(ui, session, selected_track, cue_output)
+            routing::show(ui, session, selected_track, cue_output, language)
         })
         .inner
     }

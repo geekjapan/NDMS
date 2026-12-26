@@ -1130,10 +1130,11 @@ impl MidiRender {
         rate: u32,
         track: usize,
         (start, playing): (u64, bool),
-        (frames, keys, activity): (
+        (frames, keys, activity, cc): (
             &mut [Frame],
             InstrumentKeys<'_>,
             Option<crate::routing_activity::ActivityBlock<'_>>,
+            &[crate::midi_effects::CcRoute],
         ),
     ) -> Option<&[MidiEvent]> {
         let events = if let Some((pcm, events)) = keys.prepared {
@@ -1151,7 +1152,7 @@ impl MidiRender {
                 let routes = self.routes.as_mut()?;
                 let capture_controllers =
                     self.routed_capture.enabled() && routes.is_receiver(track);
-                let events = routes.gather(track)?;
+                let events = routes.gather(track, self.live.pending_at(start))?;
                 if capture_controllers {
                     for &event in events.iter().filter(|event| {
                         matches!(
@@ -1192,6 +1193,7 @@ impl MidiRender {
                 }
             }
         };
+        crate::midi_effects::update_cc(cc, instrument);
         let keys = InstrumentKeys {
             rack_replays: self.live.pending_at(start),
             stopped: self.live.preview,

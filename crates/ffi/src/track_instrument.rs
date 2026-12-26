@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 // C ABI and instrument track semantics follow Nota ea4778c2.
 
-mod external_midi;
+pub(crate) mod external_midi;
 mod midi_roles;
 pub(crate) mod mosaic;
 mod parts;
@@ -189,7 +189,12 @@ pub unsafe extern "C" fn nota_track_instrument_set_state_undoable(
                 });
             }
             let restored;
-            let bytes = if kind == 18 {
+            let bytes = if kind == SAMPLER {
+                restored =
+                    ndms_instruments::restored_sampler_state(engine.document(), instrument, bytes)
+                        .map_err(|_| BAD)?;
+                restored.as_slice()
+            } else if kind == 18 {
                 let Some(state) = ndms_instruments::twin_authoring::TwinProgram::from_instrument(
                     engine.document(),
                     instrument,

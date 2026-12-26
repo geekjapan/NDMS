@@ -320,3 +320,149 @@ unsafe extern "C" {
         output_size: i32,
     ) -> bool;
 }
+
+/// Preconfigured split-computation Signalsmith processor for a single sampler voice.
+pub struct SamplerStretch {
+    stretch: Stretch,
+    consumed: f64,
+    fed: i64,
+}
+
+#[repr(C)]
+struct NativeSamplerInput {
+    frames: *const [f32; 2],
+    start: f64,
+    end: f64,
+    step: f64,
+    offset: i64,
+    reverse: bool,
+}
+
+pub struct SamplerStretchInput<'a> {
+    pub frames: &'a [[f32; 2]],
+    pub region: std::ops::Range<f64>,
+    pub source_step: f64,
+    pub reverse: bool,
+    pub ratio: f32,
+    pub pitch: f32,
+    pub formant: f32,
+}
+
+impl SamplerStretch {
+    pub fn new(window: i32, hop: i32) -> Result<Self, ClipError> {
+        if !(512..=16_384).contains(&window) || !(128..=window / 2).contains(&hop) {
+            return Err(invalid("invalid sampler stretch window"));
+        }
+        // SAFETY: The bounded configuration returns a uniquely owned handle.
+        let pointer = unsafe { ndms_sampler_stretch_create(window, hop) };
+        Ok(Self {
+            stretch: Stretch(
+                NonNull::new(pointer)
+                    .ok_or_else(|| invalid("unable to configure sampler stretch"))?,
+            ),
+            consumed: 0.0,
+            fed: 0,
+        })
+    }
+
+    pub fn render(
+        &mut self,
+        input: SamplerStretchInput<'_>,
+        restart_at: Option<f64>,
+        output: &mut [[f32; 2]],
+    ) {
+        if output.is_empty()
+            || restart_at.is_some_and(|cursor| !cursor.is_finite())
+            || output.len() > 16
+            || !(0.0..input.region.end).contains(&input.region.start)
+            || !(1.0..=input.frames.len() as f64).contains(&input.region.end)
+            || !(0.001..=1000.0).contains(&input.source_step)
+            || !(0.0..=100.0).contains(&input.ratio)
+            || !(0.0625..=16.0).contains(&input.pitch)
+            || !(0.0..=2.0).contains(&input.formant)
+        {
+            output.fill([0.0; 2]);
+            return;
+        }
+        if let Some(cursor) = restart_at {
+            self.consumed =
+                cursor.clamp(0.0, input.region.end - input.region.start) / input.source_step;
+            self.fed = self.consumed.round() as i64;
+        }
+        let source = NativeSamplerInput {
+            frames: input.frames.as_ptr(),
+            start: input.region.start,
+            end: input.region.end,
+            step: input.source_step,
+            offset: 0,
+            reverse: input.reverse,
+        };
+        // SAFETY: All frame reads are bounded by the validated region. The processor
+        // has exclusive ownership and writes only the supplied output frames.
+        if !unsafe {
+            ndms_sampler_stretch_process(
+                self.stretch.0.as_ptr(),
+                source,
+                &mut self.consumed,
+                &mut self.fed,
+                input.ratio,
+                input.pitch,
+                input.formant,
+                restart_at.is_some(),
+                output.as_mut_ptr(),
+                output.len() as i32,
+            )
+        } {
+            output.fill([0.0; 2]);
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn ndms_sampler_stretch_create(window: i32, hop: i32) -> *mut c_void;
+    fn ndms_sampler_stretch_process(
+        stretch: *mut c_void,
+        input: NativeSamplerInput,
+        consumed: *mut f64,
+        fed: *mut i64,
+        ratio: f32,
+        pitch: f32,
+        formant: f32,
+        prime: bool,
+        output: *mut [f32; 2],
+        output_size: i32,
+    ) -> bool;
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    #[test]
+    fn stretch_rejects_non_finite_restart() {
+        let mut stretch = SamplerStretch::new(2048, 512).unwrap();
+        let frames = vec![[0.4, 0.0]; 8192];
+        let mut output = [[0.0; 2]; 16];
+        for restart in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0] {
+            output.fill([1.0; 2]);
+            stretch.render(
+                SamplerStretchInput {
+                    frames: &frames,
+                    region: 0.0..frames.len() as f64,
+                    source_step: 1.0,
+                    reverse: false,
+                    ratio: 1.0,
+                    pitch: 1.0,
+                    formant: 0.0,
+                },
+                Some(restart),
+                &mut output,
+            );
+            if restart.is_finite() {
+                assert!(output.iter().any(|frame| frame[0].abs() > 0.1));
+            } else {
+                assert!(output.iter().all(|&frame| frame == [0.0; 2]));
+            }
+        }
+    }
+}

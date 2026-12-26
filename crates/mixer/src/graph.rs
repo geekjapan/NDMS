@@ -328,6 +328,15 @@ impl Key {
         }
     }
 
+    fn continue_from(&mut self, previous: &mut Self) {
+        if self.from == previous.from && self.enabled && previous.enabled {
+            self.delay.continue_from(&mut previous.delay);
+            if self.previous.is_some() && previous.previous.is_some() {
+                mem::swap(&mut self.previous, &mut previous.previous);
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
         self.delay.reset();
         if let Some(previous) = &mut self.previous {
@@ -393,6 +402,12 @@ impl Delay {
             frames: zeroed(frames)?,
             cursor: 0,
         })
+    }
+
+    fn continue_from(&mut self, previous: &mut Self) {
+        if self.frames.len() == previous.frames.len() {
+            mem::swap(self, previous);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -546,6 +561,26 @@ fn muted(strip: &Strip) -> bool {
 }
 
 impl Graph {
+    pub(crate) fn continue_delays(&mut self, previous: &mut Self) {
+        for (stage, old) in self.stages.iter_mut().zip(&mut previous.stages) {
+            stage.own_delay.continue_from(&mut old.own_delay);
+            for (input, old) in stage.inputs.iter_mut().zip(&mut old.inputs) {
+                if input.from == old.from && input.enabled && old.enabled {
+                    input.delay.continue_from(&mut old.delay);
+                }
+            }
+            if let (Some(key), Some(old)) = (&mut stage.key, &mut old.key) {
+                key.continue_from(old);
+            }
+            for ((path, key), (old_path, old)) in stage.rack_keys.iter_mut().zip(&mut old.rack_keys)
+            {
+                if path == old_path {
+                    key.continue_from(old);
+                }
+            }
+        }
+    }
+
     pub fn build(
         doc: &Value,
         block: usize,
