@@ -515,6 +515,13 @@ impl MidiChain {
         self.held.as_ref()?.get(boundary)?.single_notes_by_pitch()
     }
 
+    /// Reuse playback state for an unchanged chain, retaining its prepared observers.
+    pub fn continue_midi_routing_from(&mut self, previous: &mut Self) {
+        for slot in 0..self.devices.len() {
+            self.continue_processor(slot, previous, slot);
+        }
+    }
+
     /// Move a processor's runtime state into a prepared slot for the same authored device.
     pub fn continue_processor(&mut self, slot: usize, previous: &mut Self, old_slot: usize) {
         let (Some(next), Some(old)) = (

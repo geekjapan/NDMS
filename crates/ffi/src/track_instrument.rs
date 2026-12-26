@@ -182,6 +182,9 @@ pub unsafe extern "C" fn nota_track_instrument_set_state_undoable(
             if !REGISTRATIONS.iter().any(|device| device.kind == kind) {
                 return Err(BAD);
             }
+            if kind == 17 {
+                return crate::instruments::mosaic::restore_state(engine, track, index, bytes);
+            }
             if kind == 5 {
                 return engine.edit_document(true, |document| {
                     let edited = crate::instruments::aurora::apply_state(document, index, bytes)?;

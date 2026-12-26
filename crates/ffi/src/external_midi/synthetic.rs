@@ -125,6 +125,7 @@ impl Outputs {
                     endpoint.release(self.ports.get(&endpoint.route.uid), now);
                 }
                 if let Some(next) = next {
+                    endpoint.wire.fan_in = next.sources.len() > 1;
                     if old.sources != next.sources
                         && let Some(port) = self
                             .ports
@@ -158,7 +159,7 @@ impl Outputs {
                 .iter()
                 .any(|entry| Arc::ptr_eq(&next.route, &entry.route))
             {
-                self.endpoints.push(Endpoint::new(Arc::clone(&next.route)));
+                self.endpoints.push(Endpoint::new(next));
             }
         }
         self.bindings = prepared.0;
@@ -296,11 +297,12 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(route: Arc<Route>) -> Self {
+    fn new(binding: &Binding) -> Self {
+        let route = &binding.route;
         Self {
             epoch: route.epoch.load(Acquire),
-            wire: WireState::new(route.channel),
-            route,
+            wire: WireState::new(route.channel, binding.sources.len() > 1),
+            route: Arc::clone(route),
             pending: None,
             recover: false,
         }
@@ -378,6 +380,11 @@ mod tests {
             bytes: *const u8,
             len: i32,
         ) -> crate::NotaResult;
+        fn nota_track_sounding_notes(
+            handle: *const NotaEngine,
+            track: i32,
+            output: *mut u64,
+        ) -> i32;
         fn nota_track_set_midi_sources(
             handle: *mut NotaEngine,
             track: i32,
@@ -442,7 +449,7 @@ mod tests {
         }
 
         fn read(&self) -> Vec<(u64, [u8; 3])> {
-            let mut bytes = [[0; 3]; 16];
+            let mut bytes = [0; 48];
             let mut due = [0; 16];
             let mut lengths = [0; 16];
             let count = unsafe {
@@ -456,8 +463,19 @@ mod tests {
                     16,
                 )
             } as usize;
-            assert!(lengths[..count].iter().all(|&length| length == 3));
-            due.into_iter().zip(bytes).take(count).collect()
+            let mut offset = 0;
+            due.into_iter()
+                .zip(lengths)
+                .take(count)
+                .map(|(due, len)| {
+                    assert!((1..=3).contains(&len));
+                    let length = len as usize;
+                    let mut packet = [0; 3];
+                    packet[..length].copy_from_slice(&bytes[offset..offset + length]);
+                    offset += length;
+                    (due, packet)
+                })
+                .collect()
         }
     }
 
@@ -643,6 +661,134 @@ mod tests {
     }
 
     #[test]
+    fn device_block_fan_in_chases_default_chord_and_releases_it_on_disconnect() {
+        for mode in [0, 1] {
+            let engine = Engine::new();
+            assert_eq!(
+                crate::diagnostics::nota_engine_set_render_threads(engine.0, 4),
+                Ok
+            );
+            assert_eq!(
+                crate::hybrid::nota_engine_set_hybrid_buffering(engine.0, mode),
+                Ok
+            );
+            let source = access(engine.0, 0, 0, |engine| {
+                engine
+                    .add_track_row(json!({
+                        "type":1, "name":"source", "instrument":{"kind":6},
+                        "midiClips":[{
+                            "startBeat":0.0, "lengthBeats":8.0, "active":true,
+                            "notes":[{"pitch":60,"start":0.0,"length":2.0,"velocity":0.8,
+                                      "mpe":{"pressure":[0.0,0.5]}}],
+                            "controllers":[{"ctl":64,"beats":[0.0,4.0],"values":[1.0,0.0]}]
+                        }]
+                    }))
+                    .unwrap()
+            });
+            assert!(source > 0);
+            assert_eq!(
+                crate::devices::midi::nota_track_add_midi_effect(engine.0, source, 1),
+                0
+            );
+            engine.add();
+            let receiver = engine.track(3, json!([]));
+            assert_eq!(
+                crate::track_clip::nota_track_set_armed(engine.0, receiver, 1),
+                Ok
+            );
+            let mut pcm = [0.0; 256];
+            assert_eq!(
+                unsafe { nota_engine_render_offline_at(engine.0, pcm.as_mut_ptr(), 128, 48_000.0) },
+                Ok
+            );
+            assert_eq!(crate::nota_transport_seek(engine.0, 0.0), Ok);
+            assert_eq!(nota_transport_play(engine.0), Ok);
+            let mut render = |blocks| {
+                for _ in 0..blocks {
+                    assert_eq!(
+                        unsafe {
+                            crate::nota_engine_render_device_block(engine.0, pcm.as_mut_ptr(), 128)
+                        },
+                        Ok
+                    );
+                    assert_eq!(crate::nota_engine_poll(engine.0), Ok);
+                }
+                engine
+                    .read()
+                    .into_iter()
+                    .map(|(_, bytes)| bytes)
+                    .collect::<Vec<_>>()
+            };
+            let sounding = || {
+                let mut bits = [0; 2];
+                unsafe { nota_track_sounding_notes(engine.0, source, bits.as_mut_ptr()) };
+                bits
+            };
+            let chord_bits = [1 << 60, (1 << 0) | (1 << 3) | (1 << 7)];
+            assert!(render(36).is_empty());
+            assert_eq!(sounding(), chord_bits);
+            if mode == 1 {
+                let mut stats = crate::hybrid::NotaHybridBufferStats::default();
+                assert_eq!(
+                    unsafe { crate::hybrid::nota_engine_hybrid_stats(engine.0, &mut stats) },
+                    Ok
+                );
+                assert_eq!((stats.anticipative_tracks, stats.cache_hits), (0, 0));
+            }
+            assert_eq!(
+                unsafe { nota_track_set_midi_sources(engine.0, receiver, [source].as_ptr(), 1) },
+                Ok
+            );
+            let connected = render(12);
+            assert_eq!(sounding(), chord_bits);
+            let mut pitches: Vec<_> = connected
+                .iter()
+                .filter_map(|&[status, pitch, velocity]| {
+                    (status == 0x92 && velocity != 0).then_some(pitch)
+                })
+                .collect();
+            pitches.sort_unstable();
+            assert_eq!(pitches, [60, 64, 67, 71], "mode {mode}, MIDI {connected:?}");
+            assert!(
+                connected.contains(&[0xa2, 60, 64]),
+                "mode {mode}, MIDI {connected:?}"
+            );
+            assert_eq!(
+                connected
+                    .iter()
+                    .filter(|&&bytes| bytes == [0xb2, 64, 127])
+                    .count(),
+                1
+            );
+            assert_eq!(
+                unsafe { nota_track_set_midi_sources(engine.0, receiver, null(), 0) },
+                Ok
+            );
+            let disconnected = render(12);
+            for pitch in pitches {
+                assert_eq!(
+                    disconnected
+                        .iter()
+                        .filter(|&&bytes| bytes == [0x82, pitch, 0])
+                        .count(),
+                    1
+                );
+            }
+            assert_eq!(
+                disconnected
+                    .iter()
+                    .filter(|&&bytes| bytes == [0xb2, 64, 0])
+                    .count(),
+                1
+            );
+            assert_eq!(sounding(), chord_bits);
+            // The source note ends at beat 2 (48,000 frames); render through that edge.
+            assert!(render(316).is_empty());
+            assert_eq!(sounding(), [0; 2]);
+        }
+    }
+
+    #[test]
     fn external_fan_in_reorder_keeps_held_voices_without_replaying_them() {
         let (engine, a, b, receiver) = fan_in();
         hold_fan_in(&engine, a, b);
@@ -718,12 +864,287 @@ mod tests {
         assert_eq!(wires(engine.read()), [[0x82, 60, 0]; 2]);
     }
     #[test]
-    fn external_fan_in_replay_preserves_velocity_fx_and_delayed_chord_voice_ownership() {
-        replay_releases_strummed_chord(false);
-        replay_releases_strummed_chord(true);
+    fn rolling_external_fan_in_restores_pressure_when_the_current_source_disconnects() {
+        for (local_survivor, pressure) in [(false, Some(0.25)), (false, None), (true, Some(0.25))] {
+            let (engine, a, b, receiver) = fan_in();
+            if local_survivor {
+                assert_eq!(
+                    unsafe { nota_track_set_midi_sources(engine.0, receiver, null(), 0) },
+                    Ok
+                );
+            }
+            let survivor = if local_survivor { receiver } else { a };
+            assert_eq!(nota_transport_play(engine.0), Ok);
+            let wires = || {
+                engine
+                    .read()
+                    .into_iter()
+                    .map(|(_, bytes)| bytes)
+                    .collect::<Vec<_>>()
+            };
+            for (source, pressure) in [(survivor, pressure), (b, Some(0.5))] {
+                assert_eq!(live_midi::nota_track_note_on(engine.0, source, 60, 1.0), Ok);
+                let mut expected = vec![[0x92, 60, 127]];
+                if let Some(pressure) = pressure {
+                    assert_eq!(
+                        live_midi::nota_track_note_expression(engine.0, source, 60, 1, pressure),
+                        Ok
+                    );
+                    expected.push([0xa2, 60, (pressure * 127.0).round() as u8]);
+                }
+                engine.render();
+                if local_survivor && source == b {
+                    assert!(wires().is_empty());
+                    assert_eq!(
+                        unsafe { nota_track_set_midi_sources(engine.0, receiver, [b].as_ptr(), 1) },
+                        Ok
+                    );
+                    engine.render();
+                }
+                assert_eq!(wires(), expected);
+            }
+            let remaining = [survivor];
+            assert_eq!(
+                unsafe {
+                    nota_track_set_midi_sources(
+                        engine.0,
+                        receiver,
+                        remaining.as_ptr(),
+                        i32::from(!local_survivor),
+                    )
+                },
+                Ok
+            );
+            engine.render();
+            assert_eq!(
+                wires(),
+                [[0xa2, 60, (pressure.unwrap_or(0.0) * 127.0).round() as u8]]
+            );
+            assert_eq!(live_midi::nota_track_note_off(engine.0, survivor, 60), Ok);
+            engine.render();
+            assert_eq!(wires(), [[0x82, 60, 0]; 2]);
+        }
     }
 
-    fn replay_releases_strummed_chord(grouped: bool) {
+    #[test]
+    fn direct_external_arrangement_voices_release_at_their_own_note_ends() {
+        let engine = Engine::new();
+        engine.add();
+        engine.track(
+            3,
+            json!([{
+                "startBeat":0,"lengthBeats":1,"active":true,
+                "notes":[{"pitch":60,"start":0,"length":0.03,"velocity":1.0},
+                         {"pitch":60,"start":0.01,"length":0.05,"velocity":1.0}]
+            }]),
+        );
+        assert_eq!(nota_transport_play(engine.0), Ok);
+        let wires = || {
+            engine
+                .read()
+                .into_iter()
+                .map(|(_, bytes)| bytes)
+                .collect::<Vec<_>>()
+        };
+        engine.render();
+        assert_eq!(wires(), [[0x92, 60, 127]; 2]);
+        for _ in 0..2 {
+            engine.render();
+            assert_eq!(wires(), [[0x82, 60, 0]]);
+        }
+    }
+
+    #[test]
+    fn unmatched_live_note_off_does_not_release_an_external_arrangement_note() {
+        let engine = Engine::new();
+        engine.add();
+        let source = access(engine.0, 0, 0, |engine| {
+            engine
+                .add_track_row(json!({
+                    "type":1, "instrument":{"kind":6}, "mute":true,
+                    "midiClips":[{"startBeat":0,"lengthBeats":1,"active":true,
+                        "notes":[{"pitch":60,"start":0,"length":0.05,"velocity":1.0}]}]
+                }))
+                .unwrap()
+        });
+        let receiver = engine.track(3, json!([]));
+        assert_eq!(
+            unsafe { nota_track_set_midi_sources(engine.0, receiver, [source].as_ptr(), 1) },
+            Ok
+        );
+        assert_eq!(nota_transport_play(engine.0), Ok);
+        let wires = || {
+            engine
+                .read()
+                .into_iter()
+                .map(|(_, bytes)| bytes)
+                .collect::<Vec<_>>()
+        };
+        engine.render();
+        assert_eq!(wires(), [[0x92, 60, 127]]);
+        assert_eq!(live_midi::nota_track_note_off(engine.0, source, 60), Ok);
+        engine.render();
+        assert!(wires().is_empty());
+        engine.render();
+        assert_eq!(wires(), [[0x82, 60, 0]]);
+    }
+
+    #[test]
+    fn rolling_external_fan_in_detach_releases_overlapped_notes_already_lifted() {
+        for local_released in [false, true] {
+            let (engine, a, b, receiver) = fan_in();
+            if local_released {
+                assert_eq!(
+                    unsafe { nota_track_set_midi_sources(engine.0, receiver, [b].as_ptr(), 1) },
+                    Ok
+                );
+            }
+            let released = if local_released { receiver } else { a };
+            assert_eq!(nota_transport_play(engine.0), Ok);
+            let wires = || {
+                engine
+                    .read()
+                    .into_iter()
+                    .map(|(_, bytes)| bytes)
+                    .collect::<Vec<_>>()
+            };
+            for source in [released, b] {
+                assert_eq!(live_midi::nota_track_note_on(engine.0, source, 60, 1.0), Ok);
+            }
+            engine.render();
+            assert_eq!(wires(), [[0x92, 60, 127]; 2]);
+            assert_eq!(live_midi::nota_track_note_off(engine.0, released, 60), Ok);
+            engine.render();
+            assert!(wires().is_empty());
+            let retained = [a];
+            assert_eq!(
+                unsafe {
+                    nota_track_set_midi_sources(
+                        engine.0,
+                        receiver,
+                        retained.as_ptr(),
+                        i32::from(!local_released),
+                    )
+                },
+                Ok
+            );
+            engine.render();
+            assert_eq!(wires(), [[0x82, 60, 0]; 2]);
+            engine.render();
+            assert!(wires().is_empty());
+        }
+    }
+
+    #[test]
+    fn rolling_external_fan_in_clears_pressure_from_a_removed_noncurrent_source() {
+        let (engine, a, b, receiver) = fan_in();
+        let c = crate::track_instrument::nota_engine_add_instrument_track(engine.0);
+        assert_eq!(crate::nota_track_set_mute(engine.0, c, 1), Ok);
+        assert_eq!(
+            unsafe { nota_track_set_midi_sources(engine.0, receiver, [a, b, c].as_ptr(), 3) },
+            Ok
+        );
+        assert_eq!(nota_transport_play(engine.0), Ok);
+        let wires = || {
+            engine
+                .read()
+                .into_iter()
+                .map(|(_, bytes)| bytes)
+                .collect::<Vec<_>>()
+        };
+        for source in [a, b, c] {
+            assert_eq!(live_midi::nota_track_note_on(engine.0, source, 60, 1.0), Ok);
+            if source == b {
+                assert_eq!(
+                    live_midi::nota_track_note_expression(engine.0, source, 60, 1, 0.5),
+                    Ok
+                );
+            }
+            engine.render();
+            let expected = if source == b {
+                vec![[0x92, 60, 127], [0xa2, 60, 64]]
+            } else {
+                vec![[0x92, 60, 127]]
+            };
+            assert_eq!(wires(), expected);
+        }
+        assert_eq!(
+            unsafe { nota_track_set_midi_sources(engine.0, receiver, [a, c].as_ptr(), 2) },
+            Ok
+        );
+        engine.render();
+        assert_eq!(wires(), [[0xa2, 60, 0]]);
+        assert_eq!(live_midi::nota_track_note_off(engine.0, a, 60), Ok);
+        engine.render();
+        assert!(wires().is_empty());
+        assert_eq!(live_midi::nota_track_note_off(engine.0, c, 60), Ok);
+        engine.render();
+        assert_eq!(wires(), [[0x82, 60, 0]; 3]);
+    }
+
+    #[test]
+    fn rolling_mpe_fan_in_restores_neutral_expression_on_the_surviving_member() {
+        let (engine, a, b, receiver) = fan_in();
+        assert_eq!(
+            unsafe {
+                nota_external_midi_set(
+                    engine.0,
+                    receiver,
+                    c"test:capture".as_ptr(),
+                    null(),
+                    null(),
+                    0,
+                )
+            },
+            Ok
+        );
+        assert_eq!(nota_transport_play(engine.0), Ok);
+        assert_eq!(live_midi::nota_track_note_on(engine.0, a, 60, 1.0), Ok);
+        engine.render();
+        let initial = engine.read();
+        assert_eq!(initial.last().unwrap().1, [0x91, 60, 127]);
+        assert_eq!(live_midi::nota_track_note_on(engine.0, b, 60, 1.0), Ok);
+        for (dimension, value) in [(0, 12.0), (1, 0.5), (2, 0.75)] {
+            assert_eq!(
+                live_midi::nota_track_note_expression(engine.0, b, 60, dimension, value),
+                Ok
+            );
+        }
+        engine.render();
+        let wires = || {
+            engine
+                .read()
+                .into_iter()
+                .map(|(_, bytes)| bytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            wires(),
+            [
+                [0x91, 60, 127],
+                [0xe1, 127, 79],
+                [0xd1, 64, 0],
+                [0xb1, 74, 95]
+            ]
+        );
+        assert_eq!(
+            unsafe { nota_track_set_midi_sources(engine.0, receiver, [a].as_ptr(), 1) },
+            Ok
+        );
+        engine.render();
+        assert_eq!(wires(), [[0xe1, 0, 64], [0xd1, 0, 0], [0xb1, 74, 64]]);
+    }
+
+    #[test]
+    fn external_fan_in_replay_preserves_velocity_fx_and_delayed_chord_voice_ownership() {
+        for playing in [false, true] {
+            for grouped in [false, true] {
+                replay_releases_strummed_chord(grouped, playing);
+            }
+        }
+    }
+
+    fn replay_releases_strummed_chord(grouped: bool, playing: bool) {
         use crate::devices::midi::{nota_midi_effect_set_param, nota_track_add_midi_effect};
         let (engine, a, b, receiver) = fan_in();
         assert_eq!(nota_track_add_midi_effect(engine.0, a, 4), 0);
@@ -738,6 +1159,9 @@ mod tests {
             assert_eq!(rack(), ndms_racks::grouping::MIDI_BASE);
             assert_eq!(rack(), -4);
             crate::midi_rack::nota_midirack_set_chain_transpose(engine.0, b, 0, 0, 12);
+        }
+        if playing {
+            assert_eq!(nota_transport_play(engine.0), Ok);
         }
         assert_eq!(live_midi::nota_track_note_on(engine.0, a, 48, 1.0), Ok);
         assert_eq!(live_midi::nota_track_note_on(engine.0, b, 60, 1.0), Ok);

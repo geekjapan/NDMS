@@ -195,6 +195,10 @@ impl ExternalMidiOutput for Producer {
         true
     }
 
+    fn manages_note_releases(&self) -> bool {
+        true
+    }
+
     fn suppress_note_replays(&self) -> bool {
         self.suppress_replays
     }
@@ -519,7 +523,7 @@ impl<P> Endpoint<P> {
             retry_at: now,
             epoch: route.epoch.load(Acquire),
             pending: None,
-            wire: WireState::new(route.channel),
+            wire: WireState::new(route.channel, binding.sources.len() > 1),
             disconnected: false,
             sources_changed: false,
         }
@@ -675,6 +679,7 @@ impl<P> Dispatch<P> {
             {
                 if endpoint.sources != binding.sources {
                     endpoint.sources = Arc::clone(&binding.sources);
+                    endpoint.wire.fan_in = binding.sources.len() > 1;
                     endpoint.sources_changed = true;
                 }
                 return true;
@@ -1014,7 +1019,7 @@ mod tests {
             let Payload::Event(event) = first.payload else {
                 panic!("expected note event")
             };
-            let mut wire = WireState::new(route.channel);
+            let mut wire = WireState::new(route.channel, false);
             let mut sent = Vec::new();
             wire.event(event, |message| {
                 sent.push(message);
@@ -1086,7 +1091,7 @@ mod tests {
             );
         }
         let mut sent = Vec::new();
-        let mut wire = WireState::new(route.channel);
+        let mut wire = WireState::new(route.channel, false);
         while let Some(message) = route.queue.pop() {
             let Payload::Event(event) = message.payload else {
                 panic!("expected controller event")

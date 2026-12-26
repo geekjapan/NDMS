@@ -469,7 +469,7 @@ impl Report<'_> {
 
     fn bundle_asset(&mut self, location: &str, reference: Option<&str>) {
         if let Some(reference) = reference.filter(|reference| !reference.is_empty())
-            && let Err(error) = self.document.resolve_bundle_file(reference)
+            && let Err(error) = self.document.validate_bundle_file(reference)
         {
             self.warnings
                 .push(format!("{location} {reference:?}: {error}"));

@@ -126,7 +126,11 @@ struct WaveLayout {
 }
 
 impl WaveLayout {
-    fn read(input: &mut (impl Read + Seek), file_size: u64) -> Result<Self, MediaError> {
+    fn read(
+        input: &mut (impl Read + Seek),
+        file_size: u64,
+        has_suffix: bool,
+    ) -> Result<Self, MediaError> {
         input.seek(SeekFrom::Start(0))?;
         let header = read_bytes::<12>(input)?;
         if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
@@ -135,7 +139,12 @@ impl WaveLayout {
             ));
         }
         let riff_end = 8 + u64::from(le_u32(&header[4..8]));
-        if riff_end < 12 || riff_end != file_size {
+        let length_matches = if has_suffix {
+            riff_end < file_size
+        } else {
+            riff_end == file_size
+        };
+        if riff_end < 12 || !length_matches {
             return Err(MediaError::InvalidWav("inconsistent RIFF length"));
         }
 
@@ -236,7 +245,16 @@ impl WavReader {
             return Err(MediaError::TooLarge);
         }
         let mut input = BufReader::new(file);
-        let layout = WaveLayout::read(&mut input, file_size)?;
+        let layout = WaveLayout::read(&mut input, file_size, false)?;
+        Ok(Self { input, layout })
+    }
+
+    /// Decode a complete RIFF/WAVE prefix followed by extra bytes.
+    /// Use for sample analysis. Project assets require an exact extent.
+    pub fn open_with_riff_suffix(file: File) -> Result<Self, MediaError> {
+        let file_size = file.metadata()?.len();
+        let mut input = BufReader::new(file);
+        let layout = WaveLayout::read(&mut input, file_size, true)?;
         Ok(Self { input, layout })
     }
 
@@ -326,7 +344,7 @@ impl Audio {
     ) -> Result<(Self, u16), MediaError> {
         let file_size = file.metadata()?.len();
         let mut input = BufReader::new(file);
-        let layout = WaveLayout::read(&mut input, file_size)?;
+        let layout = WaveLayout::read(&mut input, file_size, false)?;
         let channels = layout.format.channels;
         let decoded_bytes = layout.frames as u64 * u64::from(channels) * size_of::<f32>() as u64;
         if limit.is_some_and(|limit| decoded_bytes > limit) {

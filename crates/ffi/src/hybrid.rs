@@ -260,6 +260,234 @@ mod tests {
         assert!(!observer.stats(true).active);
     }
 
+    // Adapted from Nota MidiFanInTests.HybridOwnershipHandback at ea4778c2.
+    // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+    #[test]
+    fn simulated_hybrid_hands_a_held_instrument_back_to_live_midi_routing() {
+        use crate::{
+            automation::NotaAutomationPoint,
+            diagnostics::nota_engine_set_render_threads,
+            nota_engine_create, nota_engine_destroy, nota_engine_poll,
+            nota_engine_render_device_block, nota_engine_render_offline_at, nota_transport_play,
+            nota_transport_seek, nota_transport_set_bpm,
+            track_clip::{NotaExprPoint, NotaNoteData, nota_track_set_armed},
+            track_instrument::{
+                external_midi::{nota_engine_add_external_midi_track, nota_external_midi_set},
+                nota_engine_add_volt_synth_track,
+            },
+        };
+        use std::{ffi::c_char, ptr, thread, time::Duration};
+
+        unsafe extern "C" {
+            fn nota_transport_set_metronome(handle: *mut NotaEngine, enabled: i32) -> NotaResult;
+            fn nota_track_add_midi_clip(
+                handle: *mut NotaEngine,
+                track: i32,
+                start: f64,
+                length: f64,
+            ) -> i32;
+            fn nota_note_expr_create(
+                handle: *mut NotaEngine,
+                points: *const NotaExprPoint,
+                count: i32,
+            ) -> i32;
+            fn nota_clip_set_notes(
+                handle: *mut NotaEngine,
+                track: i32,
+                clip: i32,
+                notes: *const NotaNoteData,
+                count: i32,
+            ) -> NotaResult;
+            fn nota_midi_clip_ctl_set(
+                handle: *mut NotaEngine,
+                track: i32,
+                clip: i32,
+                ctl: i32,
+                points: *const NotaAutomationPoint,
+                count: i32,
+            ) -> NotaResult;
+            fn nota_midi_test_port_add(handle: *mut NotaEngine, name: *const c_char) -> i32;
+            fn nota_midi_test_output_read(
+                handle: *mut NotaEngine,
+                name: *const c_char,
+                bytes: *mut u8,
+                capacity: i32,
+                due: *mut u64,
+                lengths: *mut i32,
+                max_messages: i32,
+            ) -> i32;
+            fn nota_track_set_midi_sources(
+                handle: *mut NotaEngine,
+                track: i32,
+                sources: *const i32,
+                count: i32,
+            ) -> NotaResult;
+        }
+
+        struct Handle(*mut NotaEngine);
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                nota_engine_destroy(self.0);
+            }
+        }
+
+        let handle = Handle(nota_engine_create());
+        let engine = handle.0;
+        let ok = NotaResult::Ok;
+        assert_eq!(nota_engine_set_render_threads(engine, 4), ok);
+        assert_eq!(
+            nota_engine_set_hybrid_buffering(engine, Mode::Auto as i32),
+            ok
+        );
+        assert_eq!(nota_transport_set_bpm(engine, 120.0), ok);
+        assert_eq!(unsafe { nota_transport_set_metronome(engine, 0) }, ok);
+        let source = nota_engine_add_volt_synth_track(engine);
+        let clip = unsafe { nota_track_add_midi_clip(engine, source, 0.0, 8.0) };
+        let pressure = NotaExprPoint {
+            dim: 1,
+            beat: 0.0,
+            value: 0.5,
+        };
+        let expr_id = unsafe { nota_note_expr_create(engine, &pressure, 1) };
+        assert!(expr_id > 0);
+        let note = NotaNoteData {
+            pitch: 60,
+            start_beat: 0.0,
+            length_beats: 2.0,
+            velocity: 0.8,
+            expr_id,
+            articulation_id: 0,
+            muted: 0,
+        };
+        assert_eq!(
+            unsafe { nota_clip_set_notes(engine, source, clip, &note, 1) },
+            ok
+        );
+        let pedal = [
+            NotaAutomationPoint {
+                beat: 0.0,
+                value: 1.0,
+                curve: 0.0,
+            },
+            NotaAutomationPoint {
+                beat: 4.0,
+                value: 0.0,
+                curve: 0.0,
+            },
+        ];
+        assert_eq!(
+            unsafe { nota_midi_clip_ctl_set(engine, source, clip, 64, pedal.as_ptr(), 2) },
+            ok
+        );
+        assert!(unsafe { nota_midi_test_port_add(engine, c"fanin".as_ptr()) } >= 0);
+        let destination = nota_engine_add_external_midi_track(engine);
+        assert_eq!(
+            unsafe {
+                nota_external_midi_set(
+                    engine,
+                    destination,
+                    c"test:fanin".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    3,
+                )
+            },
+            ok
+        );
+        assert_eq!(nota_track_set_armed(engine, destination, 1), ok);
+
+        let mut pcm = [0.0; 256];
+        assert_eq!(
+            unsafe { nota_engine_render_offline_at(engine, pcm.as_mut_ptr(), 128, 48_000.0) },
+            ok
+        );
+        assert_eq!(nota_transport_seek(engine, 0.0), ok);
+        assert_eq!(nota_transport_play(engine), ok);
+        let mut render = |blocks| {
+            for i in 0..blocks {
+                assert_eq!(
+                    unsafe { nota_engine_render_device_block(engine, pcm.as_mut_ptr(), 128) },
+                    ok
+                );
+                assert_eq!(nota_engine_poll(engine), ok);
+                if i % 4 == 0 {
+                    thread::sleep(Duration::from_millis(if i == 0 { 25 } else { 4 }));
+                }
+            }
+        };
+        let stats = || {
+            let mut stats = NotaHybridBufferStats::default();
+            assert_eq!(unsafe { nota_engine_hybrid_stats(engine, &mut stats) }, ok);
+            stats
+        };
+        let drain = || {
+            let mut bytes = [[0_u8; 3]; 16];
+            let mut lengths = [0; 16];
+            let count = unsafe {
+                nota_midi_test_output_read(
+                    engine,
+                    c"fanin".as_ptr(),
+                    bytes.as_mut_ptr().cast(),
+                    48,
+                    ptr::null_mut(),
+                    lengths.as_mut_ptr(),
+                    16,
+                )
+            } as usize;
+            assert!(lengths[..count].iter().all(|&length| length == 3));
+            bytes[..count].to_vec()
+        };
+
+        render(36);
+        let before = stats();
+        drain();
+        assert_eq!(
+            unsafe { nota_track_set_midi_sources(engine, destination, &source, 1) },
+            ok
+        );
+        render(12);
+        let connected = drain();
+        assert_eq!(
+            connected.iter().filter(|m| m[0] == 0x92).count(),
+            1,
+            "{connected:?}, {before:?}"
+        );
+        assert!(connected.contains(&[0x92, 60, 102]), "{connected:?}");
+        assert!(connected.contains(&[0xa2, 60, 64]), "{connected:?}");
+        assert_eq!(
+            connected.iter().filter(|&&m| m == [0xb2, 64, 127]).count(),
+            1
+        );
+        let routed = stats();
+        assert_eq!(
+            unsafe { nota_track_set_midi_sources(engine, destination, ptr::null(), 0) },
+            ok
+        );
+        render(12);
+        let disconnected = drain();
+        assert_eq!(
+            disconnected.iter().filter(|&&m| m == [0x82, 60, 0]).count(),
+            1
+        );
+        assert_eq!(
+            disconnected.iter().filter(|&&m| m == [0xb2, 64, 0]).count(),
+            1
+        );
+
+        println!(
+            "before route: {} cached tracks, {} hits; routed: {} cached tracks, {} hits",
+            before.anticipative_tracks,
+            before.cache_hits,
+            routed.anticipative_tracks,
+            routed.cache_hits
+        );
+        assert_eq!(before.anticipative_tracks, 1, "{before:?}");
+        assert!(before.cache_hits > 0, "{before:?}");
+        assert_eq!(routed.anticipative_tracks, 0, "{routed:?}");
+        assert_eq!(routed.cache_hits, before.cache_hits);
+        assert_eq!(stats().anticipative_tracks, 1);
+    }
+
     #[test]
     fn tempo_lanes_remain_serial_and_a_rejected_graph_releases_its_workers() {
         let doc = fixture();

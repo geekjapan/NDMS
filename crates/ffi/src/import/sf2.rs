@@ -1,20 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota Sf2Reader.cpp and Sf2Inspect.cpp, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use ndms_project::ImportedSoundFont;
 use std::ffi::{CStr, c_char};
 use std::fs::{self, File};
+use std::path::PathBuf;
 use std::ptr;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use ndms_instruments::soundfont::{import_sf2_tsv, inspect_sf2};
 
 use crate::guarded;
+
+// A managed project can reopen in a fresh engine. Its opaque state alone cannot grant file access.
+static IMPORTS: LazyLock<Mutex<Arc<[ImportedSoundFont]>>> = LazyLock::new(Default::default);
+
+pub(crate) fn forget_imports() {
+    if let Ok(mut imports) = IMPORTS.lock() {
+        *imports = Arc::default();
+    }
+}
+
+pub(crate) fn imports() -> Arc<[ImportedSoundFont]> {
+    IMPORTS
+        .lock()
+        .map(|list| Arc::clone(&list))
+        .unwrap_or_default()
+}
 
 enum PathError {
     Missing,
     Invalid,
 }
 
-fn open_path(path: *const c_char) -> Result<File, PathError> {
+fn open_path(path: *const c_char) -> Result<(File, PathBuf), PathError> {
     if path.is_null() {
         return Err(PathError::Missing);
     }
@@ -25,7 +44,9 @@ fn open_path(path: *const c_char) -> Result<File, PathError> {
     if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return Err(PathError::Missing);
     }
-    File::open(path).map_err(|_| PathError::Missing)
+    File::open(path)
+        .map(|file| (file, PathBuf::from(path)))
+        .map_err(|_| PathError::Missing)
 }
 
 fn output(text: &str, out: *mut c_char, cap: i32) -> i32 {
@@ -49,7 +70,7 @@ fn output(text: &str, out: *mut c_char, cap: i32) -> i32 {
 pub unsafe extern "C" fn nota_sf2_inspect(path: *const c_char, out: *mut c_char, cap: i32) -> i32 {
     guarded(0, || {
         let text = match open_path(path) {
-            Ok(file) => inspect_sf2(file),
+            Ok((file, _)) => inspect_sf2(file),
             Err(PathError::Missing) => "status 3\t\n".into(),
             Err(PathError::Invalid) => "status 2\t\n".into(),
         };
@@ -88,8 +109,27 @@ pub unsafe extern "C" fn nota_sf2_import_preset(
     cap: i32,
 ) -> i32 {
     guarded(0, || {
+        let generation = crate::data_dir_generation();
         let text = match open_path(path) {
-            Ok(file) => import_sf2_tsv(file, bank, program, index),
+            Ok((file, path)) => {
+                let selected = ImportedSoundFont::capture(path, &file);
+                let text = import_sf2_tsv(&file, bank, program, index);
+                if text.starts_with("meta ")
+                    && let Some(source) = selected
+                    && let Ok(mut imports) = IMPORTS.lock()
+                    && generation == crate::data_dir_generation()
+                {
+                    let previous = imports.iter().filter(|entry| {
+                        entry.spelling().as_os_str() != source.spelling().as_os_str()
+                    });
+                    *imports = std::iter::once(&source)
+                        .chain(previous)
+                        .take(256)
+                        .cloned()
+                        .collect();
+                }
+                text
+            }
             Err(PathError::Missing) if path.is_null() => {
                 "error missing\tmissing file path\n".into()
             }
@@ -100,8 +140,76 @@ pub unsafe extern "C" fn nota_sf2_import_preset(
     })
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../../mcp/tests/support/synthetic_sf2.rs"]
+mod fixture;
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn mosaic_state_reopens_only_a_previously_imported_unchanged_soundfont() {
+        use crate::track_instrument::{
+            mosaic::nota_track_mosaic_status, nota_engine_add_mosaic_track,
+        };
+        use crate::{
+            nota_engine_create, nota_engine_destroy, plugin_host::device::nota_plugin_set_state,
+        };
+        use std::{ffi::CString, mem::MaybeUninit};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("Tone.sf2");
+        let data = fixture::synthetic_sf2();
+        fs::write(&path, &data).unwrap();
+        let program = format!(
+            "mosaic 1\nfile {} sf2=0\nzone f=0 root=60\n",
+            path.to_str()
+                .unwrap()
+                .replace('%', "%25")
+                .replace(' ', "%20")
+        );
+        let bytes = ndms_instruments::with_mosaic_program(None, &program).unwrap();
+        let handle = nota_engine_create();
+        let id = nota_engine_add_mosaic_track(handle);
+        let missing = |bytes: &[u8]| {
+            let mut status = MaybeUninit::uninit();
+            unsafe {
+                assert_eq!(
+                    nota_plugin_set_state(handle, id, -1, bytes.as_ptr(), bytes.len() as i32),
+                    crate::NotaResult::Ok
+                );
+                assert_eq!(nota_track_mosaic_status(handle, id, status.as_mut_ptr()), 1);
+                status.assume_init().missing
+            }
+        };
+        assert_eq!(missing(&bytes), 1);
+        let alias = directory.path().join("Alias.sf2");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let file = CString::new(alias.to_str().unwrap()).unwrap();
+        let mut result = [0; 128];
+        unsafe {
+            nota_sf2_import_preset(file.as_ptr(), 0, 5, -1, result.as_mut_ptr(), 128);
+        }
+        let alias_state =
+            ndms_instruments::with_mosaic_program(None, &program.replace("Tone.sf2", "Alias.sf2"))
+                .unwrap();
+        let audio =
+            ndms_instruments::with_mosaic_program(None, &program.replace("sf2=0", "sf2=-1 sf2=0"))
+                .unwrap();
+        assert_eq!(missing(&alias_state), 0);
+        let canonical = CString::new(path.to_str().unwrap()).unwrap();
+        unsafe {
+            nota_sf2_import_preset(canonical.as_ptr(), 0, 5, -1, result.as_mut_ptr(), 128);
+        }
+        assert_eq!(missing(&alias_state), 0);
+        assert_eq!(missing(&audio), 1);
+        assert_eq!(missing(&bytes), 0);
+        fs::rename(&path, directory.path().join("old.sf2")).unwrap();
+        fs::write(&path, data).unwrap();
+        assert_eq!(missing(&bytes), 1);
+        assert_eq!(missing(&alias_state), 1);
+        nota_engine_destroy(handle);
+    }
     use super::*;
 
     #[test]

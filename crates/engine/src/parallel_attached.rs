@@ -225,10 +225,9 @@ impl Renderer {
             || self.session_clock_conflict
             || self.tempo.has_tempo_lane()
             || self.modulation.is_some()
-            || tracks.iter().any(|track| {
-                track["instrument"]["kind"].as_i64() == Some(19)
-                    || track["monitor"].as_bool() == Some(true)
-            })
+            || tracks
+                .iter()
+                .any(|track| track["monitor"].as_bool() == Some(true))
         {
             return Ok(None);
         }
@@ -256,7 +255,12 @@ impl Renderer {
                     && track["armed"].as_bool() != Some(true)
                     && (matches!(source, TrackSource::Clips(clips) if !clips.is_empty()
                         && clips.iter().all(ndms_clip::Clip::supports_lookahead))
-                        || instrument_eligible(source, track))
+                        // Keep MIDI route sources live so the receiver follows current events.
+                        || (instrument_eligible(source, track)
+                            && !self
+                                .midi
+                                .as_ref()
+                                .is_some_and(|midi| midi.feeds(index, |_| true))))
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();

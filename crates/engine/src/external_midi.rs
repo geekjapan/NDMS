@@ -49,6 +49,11 @@ pub trait ExternalMidiOutput: Send {
         false
     }
 
+    /// Whether this output tracks physical releases for overlapping source voices.
+    fn manages_note_releases(&self) -> bool {
+        false
+    }
+
     fn suppress_note_replays(&self) -> bool {
         false
     }

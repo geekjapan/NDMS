@@ -49,6 +49,45 @@ fn staged_state_survives_version_and_recovery_roundtrips() {
             fs::read(output.resolve_bundle_file(&state).unwrap()).unwrap(),
             bytes
         );
-        assert!(output.staged_plugin_state(&state).is_none());
+        assert!(output.staged_plugin_state(&state).unwrap().is_none());
     }
+}
+
+#[test]
+fn recovery_materializes_retained_instrument_state() {
+    let root = tempfile::tempdir().unwrap();
+    let bytes = b"retained Twin state";
+    let doc = ProjectDocument::new()
+        .with_replaced_plugin_state(None, bytes, |manifest, reference| {
+            manifest["tracks"] =
+                json!([{"type": 1, "instrument": {"kind": 18, "state": reference}}]);
+        })
+        .unwrap();
+    let reference = doc.manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let storage = RecoveryStore::new(&root.path().join("recovery"));
+    assert!(
+        storage
+            .begin_session()
+            .unwrap()
+            .autosave(&doc, None)
+            .unwrap()
+    );
+    drop(doc);
+    let restored = storage
+        .discover()
+        .unwrap()
+        .unwrap()
+        .restore(&root.path().join("recovered.nota"))
+        .unwrap();
+    assert_eq!(
+        restored.manifest()["tracks"][0]["instrument"]["state"],
+        reference
+    );
+    assert_eq!(
+        fs::read(restored.resolve_bundle_file(&reference).unwrap()).unwrap(),
+        bytes
+    );
 }

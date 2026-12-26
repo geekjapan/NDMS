@@ -66,6 +66,20 @@ impl LiveMidiEvent {
                 (MidiEventKind::NoteOn { note_id: a, .. }, MidiEventKind::NoteOn { note_id: b, .. }) if a == b)
     }
 
+    /// Whether dropping this event could leave a note or pedal held.
+    pub fn releases_hold(self) -> bool {
+        matches!(
+            self.event.kind,
+            MidiEventKind::NoteOff { .. }
+                | MidiEventKind::NoteOn { velocity: 0, .. }
+                | MidiEventKind::ControlChange {
+                    controller: 64..=67,
+                    value: 0..=63
+                }
+                | MidiEventKind::AllNotesOff
+        )
+    }
+
     fn is_valid_wire(self) -> bool {
         if self.addressed_controller
             && !matches!(self.event.kind, MidiEventKind::ControlChange { .. })

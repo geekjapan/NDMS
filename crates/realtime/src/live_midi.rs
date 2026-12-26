@@ -101,6 +101,7 @@ impl LiveAudio {
         &mut self,
         active: GraphStamp,
         desired: GraphStamp,
+        external_routes_from: Option<GraphStamp>,
         seek: u64,
         mut count: usize,
         renderer: &mut Renderer,
@@ -109,7 +110,13 @@ impl LiveAudio {
             let Ok(message) = self.pending.peek().copied() else {
                 break;
             };
-            if message.size > count || (message.stamp == desired && active < desired) {
+            // A queued graph can wait for retirement space. Decide compatibility only
+            // after its incoming MIDI state has either moved to the active graph or reset.
+            let awaiting_graph = active < desired
+                && message.seek == seek
+                && message.stamp.generation == desired.generation
+                && (active..=desired).contains(&message.stamp);
+            if message.size > count || awaiting_graph {
                 break;
             }
             let received = self
@@ -117,17 +124,29 @@ impl LiveAudio {
                 .read_chunk(message.size)
                 .expect("atomic MIDI batch");
             count -= message.size;
-            if message.stamp != desired || message.stamp != active || message.seek != seek {
+            let current = message.stamp == active && message.stamp == desired;
+            let continued = active.generation == desired.generation
+                && external_routes_from.is_some_and(|first| {
+                    message.stamp.generation == first.generation
+                        && (first..=active).contains(&message.stamp)
+                });
+            if message.seek != seek || !(current || continued) {
                 received.into_iter().for_each(drop);
                 self.loss.stale.fetch_add(1, Relaxed);
                 continue;
             }
-            let batch = &mut self.batch[..message.size];
-            for (event, entry) in batch.iter_mut().zip(received) {
-                *event = entry.event;
+            let mut accepted = 0;
+            for entry in received {
+                if current || entry.event.releases_hold() {
+                    self.batch[accepted] = entry.event;
+                    accepted += 1;
+                }
+            }
+            if accepted < message.size {
+                self.loss.stale.fetch_add(1, Relaxed);
             }
             if let Err(LiveMidiError::Destination | LiveMidiError::Full) =
-                renderer.queue_live_midi(batch)
+                renderer.queue_live_midi(&self.batch[..accepted])
             {
                 self.loss.rejected.fetch_add(1, Relaxed);
             }

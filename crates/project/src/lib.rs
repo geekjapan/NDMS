@@ -12,6 +12,8 @@ mod project_key;
 mod projection;
 pub use project_key::ProjectKey;
 mod scripting;
+mod soundfont;
+pub use soundfont::ImportedSoundFont;
 mod staged_state;
 
 pub use note_starts::{NoteStartValue, NoteStarts};
@@ -25,7 +27,7 @@ use std::sync::Arc;
 use ndms_media::{Audio, DiskAudio};
 use paths::{SearchRoot, is_missing, reference_path};
 use serde_json::{Map, Value, json};
-use staged_state::{StagedState, verify_contents};
+use staged_state::{StagedPluginState, StagedState, verify_contents};
 use thiserror::Error;
 
 const CURRENT_VERSION: u32 = 39;
@@ -94,8 +96,9 @@ pub struct ProjectDocument {
     bundle: Option<SearchRoot>,
     sample_roots: Vec<SearchRoot>,
     sample_files: Vec<SampleFile>,
+    soundfonts: Arc<[ImportedSoundFont]>,
     prepared_audio: BTreeMap<PathBuf, PreparedAudio>,
-    staged_states: BTreeMap<String, StagedState>,
+    staged_states: BTreeMap<String, StagedPluginState>,
     state_directory: Option<Arc<tempfile::TempDir>>,
     staged_scripts: BTreeMap<String, StagedState>,
     removed_script_items: BTreeSet<String>,
@@ -146,6 +149,7 @@ impl ProjectDocument {
             bundle: Some(bundle),
             sample_roots,
             sample_files: Vec::new(),
+            soundfonts: Arc::default(),
             prepared_audio: BTreeMap::new(),
             staged_states: BTreeMap::new(),
             state_directory: None,
@@ -178,6 +182,18 @@ impl ProjectDocument {
         document.sample_roots = sample_roots;
         document.validate()?;
         Ok(document)
+    }
+
+    /// Attach the host's current SoundFont permissions to this in-memory snapshot.
+    pub fn with_imported_soundfonts(&self, soundfonts: Arc<[ImportedSoundFont]>) -> Self {
+        Self {
+            soundfonts,
+            ..self.clone()
+        }
+    }
+
+    pub fn imported_soundfont(&self, name: &Path) -> Option<&ImportedSoundFont> {
+        self.soundfonts.iter().find(|source| source.matches(name))
     }
 
     /// Approves only the canonical absolute name of a regular file beneath the given root.
@@ -312,7 +328,10 @@ impl ProjectDocument {
         }
         let mut document = self.clone();
         if let Some(state) = document.staged_states.get(&reference) {
-            verify_contents(&state.resolve()?, bytes, bytes.len() as u64, &reference)?;
+            state.verify_input(bytes, &reference)?;
+            if !retain_bytes {
+                state.staged_file()?;
+            }
         } else {
             let directory = match &document.state_directory {
                 Some(directory) => Arc::clone(directory),
@@ -322,10 +341,7 @@ impl ProjectDocument {
                     directory
                 }
             };
-            let mut staged = StagedState::new_in(bytes, directory)?;
-            if retain_bytes && bytes.len() <= 64 * 1024 {
-                staged.bytes = Some(Arc::from(bytes));
-            }
+            let staged = StagedPluginState::new(bytes, directory, retain_bytes)?;
             document.staged_states.insert(reference.clone(), staged);
         }
         Ok((document, reference))
@@ -340,20 +356,26 @@ impl ProjectDocument {
         }
     }
 
-    /// Returns the private path only for an exact staged state reference.
-    pub fn staged_plugin_state(&self, reference: &str) -> Option<&Path> {
-        self.staged_states.get(reference).map(StagedState::path)
+    /// Returns the private path for a staged reference. Only missing entries return Ok(None).
+    pub fn staged_plugin_state(&self, reference: &str) -> Result<Option<&Path>, ProjectError> {
+        self.staged_states
+            .get(reference)
+            .map(|state| state.staged_file().map(StagedState::path))
+            .transpose()
     }
 
     /// Returns the immutable input for a small staged replacement when retained.
     pub fn staged_plugin_bytes(&self, reference: &str) -> Option<&[u8]> {
-        self.staged_states.get(reference)?.bytes.as_deref()
+        self.staged_states.get(reference)?.bytes()
     }
 
-    pub fn staged_plugin_states(&self) -> impl Iterator<Item = (&str, &Path)> {
+    /// Yields one result per reference, including failures to write a retained state.
+    pub fn staged_plugin_states(
+        &self,
+    ) -> impl Iterator<Item = Result<(&str, &Path), ProjectError>> {
         self.staged_states
             .iter()
-            .map(|(reference, state)| (reference.as_str(), state.path()))
+            .map(|(reference, state)| Ok((reference.as_str(), state.staged_file()?.path())))
     }
 
     /// Replaces exact sample grants and shares plugin state from another snapshot.
@@ -483,6 +505,7 @@ impl ProjectDocument {
             bundle: self.bundle.clone(),
             sample_roots: self.sample_roots.clone(),
             sample_files: self.sample_files.clone(),
+            soundfonts: Arc::clone(&self.soundfonts),
             prepared_audio: self.prepared_audio.clone(),
             staged_states: self.staged_states.clone(),
             state_directory: self.state_directory.clone(),
@@ -504,6 +527,7 @@ impl ProjectDocument {
             bundle: None,
             sample_roots: Vec::new(),
             sample_files: Vec::new(),
+            soundfonts: Arc::default(),
             prepared_audio: BTreeMap::new(),
             staged_states: BTreeMap::new(),
             state_directory: None,
@@ -534,10 +558,17 @@ impl ProjectDocument {
         Ok(())
     }
 
+    fn validate_bundle_file(&self, reference: &str) -> Result<(), ProjectError> {
+        if let Some(state) = self.staged_states.get(reference) {
+            return state.validate();
+        }
+        self.resolve_bundle_file(reference).map(drop)
+    }
+
     /// Resolves an exact staged state or a bundle file without consulting sample grants.
     pub fn resolve_bundle_file(&self, reference: &str) -> Result<PathBuf, ProjectError> {
         if let Some(state) = self.staged_states.get(reference) {
-            return state.resolve();
+            return state.staged_file()?.resolve();
         }
         if let Some(script) = self.staged_scripts.get(reference) {
             return script.resolve();

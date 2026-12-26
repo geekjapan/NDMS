@@ -243,7 +243,7 @@ impl Assets<'_, '_> {
                 path.truncate(length);
             }
             Value::String(value) => {
-                if self.document.staged_plugin_state(value).is_some() {
+                if self.document.staged_plugin_state(value)?.is_some() {
                     self.normalize(Asset::State, value)?;
                 }
                 self.validate_opaque_path(path, value)?;
@@ -262,7 +262,7 @@ impl Assets<'_, '_> {
         let normalized = reference.replace('\\', "/");
         let is_sample = kind != Asset::State;
         let staged = if kind == Asset::State {
-            self.document.staged_plugin_state(reference)
+            self.document.staged_plugin_state(reference)?
         } else {
             None
         };

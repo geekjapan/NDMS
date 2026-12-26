@@ -2,7 +2,7 @@
 // Adapted from Nota audio import and analysis, Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod analysis;
-mod sf2;
+pub(crate) mod sf2;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use ndms_import::{AudioMetadata, Preview, detect_tempo};
+use ndms_import::{AudioMetadata, InputFormat, Preview, detect_tempo};
 use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, StreamedAudio};
 use serde_json::json;
@@ -635,19 +635,21 @@ pub unsafe extern "C" fn nota_audio_import_analyze(
     })
 }
 
+fn frame_limit(sample_rate: u32, seconds: f64) -> usize {
+    if seconds > 0.0 {
+        (seconds * f64::from(sample_rate)).max(1.0) as usize
+    } else {
+        usize::MAX
+    }
+}
+
 fn head(path: &Path, seconds: f64) -> Option<(Audio, AudioMetadata, usize)> {
     let mut preview = Preview::open(path).ok()?;
     let metadata = preview.metadata();
-    let count_for = |total: usize| {
-        if seconds > 0.0 {
-            total.min((seconds * f64::from(metadata.sample_rate)).max(1.0) as usize)
-        } else {
-            total
-        }
-    };
+    let limit = frame_limit(metadata.sample_rate, seconds);
     if let Some(total) = metadata.frames {
         let total = usize::try_from(total).ok()?;
-        let count = count_for(total);
+        let count = total.min(limit);
         if count == 0 || count > MAX_FRAMES {
             return None;
         }
@@ -663,13 +665,46 @@ fn head(path: &Path, seconds: f64) -> Option<(Audio, AudioMetadata, usize)> {
     } else {
         let mut decoded = ndms_import::decode_with_metadata(path).ok()?;
         let total = decoded.audio.frames.len();
-        let count = count_for(total);
+        let count = total.min(limit);
         if count > MAX_FRAMES {
             return None;
         }
         decoded.audio.frames.truncate(count);
         Some((decoded.audio, decoded.metadata, total))
     }
+}
+
+fn wav_prefix_head(path: &Path, seconds: f64) -> Option<(Audio, AudioMetadata, usize)> {
+    if !path.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut wav = WavReader::open_with_riff_suffix(File::open(path).ok()?).ok()?;
+    let total = wav.len();
+    let sample_rate = wav.sample_rate();
+    let count = total.min(frame_limit(sample_rate, seconds));
+    if count == 0 || count > MAX_FRAMES {
+        return None;
+    }
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(count).ok()?;
+    frames.resize(count, [0.0; 2]);
+    wav.read_frames(0, &mut frames).ok()?;
+    let metadata = AudioMetadata {
+        format: InputFormat::Wav,
+        sample_rate,
+        channels: wav.channels(),
+        frames: Some(total as u64),
+        delay_frames: None,
+        padding_frames: None,
+    };
+    Some((
+        Audio {
+            sample_rate,
+            frames,
+        },
+        metadata,
+        total,
+    ))
 }
 
 /// # Safety
@@ -687,7 +722,10 @@ pub unsafe extern "C" fn nota_sample_analyze_file(
         let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
             return NotaResult::InvalidArg;
         };
-        let Some((audio, metadata, total)) = head(Path::new(path), max_seconds) else {
+        let path = Path::new(path);
+        let Some((audio, metadata, total)) =
+            head(path, max_seconds).or_else(|| wav_prefix_head(path, max_seconds))
+        else {
             return NotaResult::Unknown;
         };
         let Some(result) = analyze(&audio.frames, metadata, total) else {
@@ -806,4 +844,70 @@ pub unsafe extern "C" fn nota_file_decode_mono(
         }
         count as i64
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::mem::MaybeUninit;
+
+    use super::*;
+
+    #[test]
+    fn sample_analysis_reopens_wav_with_appended_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tops.wav");
+        let sample_rate = 24_000;
+        let audio = Audio {
+            sample_rate,
+            frames: (0..180_000)
+                .map(|i| {
+                    let offset = (i % 11_250) as f32;
+                    let sample = if offset < 300.0 {
+                        (1.0 - offset / 300.0) * if i % 2 == 0 { 0.6 } else { -0.6 }
+                    } else {
+                        0.0
+                    };
+                    [sample; 2]
+                })
+                .collect(),
+        };
+        audio.write_wav_with_channels(&path, 1).unwrap();
+        let wav = fs::read(&path).unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let analyze = || {
+            let mut out = MaybeUninit::uninit();
+            let status =
+                unsafe { nota_sample_analyze_file(c_path.as_ptr(), 60.0, out.as_mut_ptr()) };
+            (status == NotaResult::Ok).then(|| unsafe { out.assume_init() })
+        };
+
+        let before = analyze().expect("analyze the original WAV");
+        assert_eq!(before.duration_sec, 7.5);
+        assert_eq!(before.bpm.round(), 128.0);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        let after = analyze().expect("reanalyze after bytes are appended outside RIFF");
+        assert_eq!(after.duration_sec, before.duration_sec);
+        assert_eq!(after.bpm, before.bpm);
+        assert_eq!(after.timbre, before.timbre);
+        assert!(ndms_import::decode(&path).is_err());
+        assert!(WavReader::open(File::open(&path).unwrap()).is_err());
+
+        fs::write(&path, &wav[..wav.len() - 1]).unwrap();
+        assert!(analyze().is_none(), "truncated RIFF payload");
+
+        let mut bad_chunk = wav;
+        let data_size = u32::from_le_bytes(bad_chunk[40..44].try_into().unwrap());
+        bad_chunk[40..44].copy_from_slice(&(data_size + 4).to_le_bytes());
+        bad_chunk.extend_from_slice(b"xxxx");
+        fs::write(&path, bad_chunk).unwrap();
+        assert!(analyze().is_none(), "data chunk extends outside RIFF");
+    }
 }

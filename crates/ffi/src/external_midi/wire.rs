@@ -14,13 +14,14 @@ pub(super) struct WireState {
     mpe: Option<MpeChannels>,
     pedals: [PedalRoutes; 4],
     pedal_holds: BTreeSet<(u8, u8, bool, i32)>,
-    notes: BTreeMap<(i32, u8, u8), u16>,
+    notes: BTreeMap<(i32, u8, u8, u64), u16>,
     detached: [u16; 128],
     configured: bool,
+    pub(super) fan_in: bool,
 }
 
 impl WireState {
-    pub(super) fn new(channel: u8) -> Self {
+    pub(super) fn new(channel: u8, fan_in: bool) -> Self {
         Self {
             channel: channel.saturating_sub(1),
             book: ReleaseBook::default(),
@@ -30,6 +31,7 @@ impl WireState {
             notes: BTreeMap::new(),
             detached: [0; 128],
             configured: false,
+            fan_in,
         }
     }
 
@@ -53,11 +55,13 @@ impl WireState {
         };
         match event.kind {
             MidiEventKind::NoteOn {
-                pitch, velocity, ..
+                note_id,
+                pitch,
+                velocity,
             } if velocity > 0 => {
                 let held = self
                     .notes
-                    .entry((source, event.channel, pitch))
+                    .entry((source, event.channel, pitch, note_id))
                     .or_default();
                 if replayed && *held != 0 {
                     return true;
@@ -66,7 +70,7 @@ impl WireState {
             }
             MidiEventKind::NoteOff { note_id, pitch, .. }
             | MidiEventKind::NoteOn { note_id, pitch, .. } => {
-                let address = (source, event.channel, pitch);
+                let address = (source, event.channel, pitch, note_id);
                 let Some(held) = self.notes.get_mut(&address) else {
                     // Keep a release addressed to an idle pitch on the wire without
                     // lifting a note that belongs to another input.
@@ -82,7 +86,7 @@ impl WireState {
                 if self
                     .notes
                     .keys()
-                    .any(|key| key.0 != source && key.2 == pitch)
+                    .any(|key| key.2 == pitch && (self.fan_in || key.0 != source))
                 {
                     let debt = &mut self.detached[usize::from(pitch)];
                     *debt = debt.saturating_add(1);
@@ -193,7 +197,7 @@ impl WireState {
         mut send: impl FnMut(u32) -> bool,
     ) -> bool {
         let mut ended_notes = [false; 128];
-        self.notes.retain(|&(source, _, pitch), count| {
+        self.notes.retain(|&(source, _, pitch, _), count| {
             let keep = sources.contains(&source);
             if !keep {
                 let pitch = usize::from(pitch);

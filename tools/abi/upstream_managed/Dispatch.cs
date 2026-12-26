@@ -8,6 +8,13 @@ using Nota.Engine;
 if (args.Length != 2)
     throw new ArgumentException("Expected one pinned test method and a native data directory.");
 
+if (args[0] == "SoundFontMosaicTests.Run")
+{
+    string music = Path.GetFullPath(Path.Combine(args[1], "..", "home", "Music"));
+    if (Environment.GetFolderPath(Environment.SpecialFolder.MyMusic) != music || !Directory.Exists(music))
+        throw new InvalidOperationException("The sample browser requires an isolated Music folder.");
+}
+
 Engine.SetDataDirectory(args[1]);
 Console.WriteLine($"engine {Engine.Version}");
 string[] method = args[0].Split('.');
@@ -32,7 +39,13 @@ int count = 0;
 int failures = 0;
 try
 {
-    var results = (IEnumerable<(bool Ok, string Label)>)entry.Invoke(null, slices ? [false] : null)!;
+    var result = entry.Invoke(null, slices ? [false] : null);
+    IEnumerable<(bool Ok, string Label)> results = result switch
+    {
+        ValueTuple<bool, string> single => [single],
+        IEnumerable<(bool, string)> sequence => sequence,
+        _ => throw new InvalidOperationException($"Unsupported test result from {args[0]}.")
+    };
     foreach (var (ok, label) in results)
     {
         var data = JsonSerializer.Serialize(new { index = ++count, ok, label });

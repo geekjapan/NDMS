@@ -157,6 +157,33 @@ fn unescape(reference: &str) -> Result<String, NotaResult> {
     String::from_utf8(output).map_err(|_| INVALID)
 }
 
+pub(crate) fn restore_state(
+    engine: &mut crate::state::Engine,
+    track: i32,
+    index: usize,
+    bytes: &[u8],
+) -> Result<(), NotaResult> {
+    let rate = engine.sample_rate();
+    engine.edit_document(true, |document| {
+        let resolved = document.with_imported_soundfonts(crate::import::sf2::imports());
+        let mut active = instrument_at(&resolved, index, 17)?.clone();
+        active["bypassed"] = false.into();
+        Instrument::prepare_with_state(&resolved, &active, Some(bytes), rate)
+            .map_err(|_| INVALID)?;
+        let edited = put_state(&resolved, index, bytes, |instrument| {
+            instrument
+                .as_object_mut()
+                .expect("Mosaic object")
+                .remove("mosaicProgramText");
+        })?;
+        Ok((edited, ()))
+    })?;
+    if let Some(owner) = engine.routing_identities.query(track, -1, -1, 0, -1) {
+        engine.mosaic_status.invalidate(owner);
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_program(
     document: &ProjectDocument,
     old: &[u8],

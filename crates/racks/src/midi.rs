@@ -145,6 +145,20 @@ impl MidiRack {
         }
     }
 
+    /// Keep sounding branches without replacing their prepared rack and MIDI observers.
+    pub fn continue_midi_routing_from(&mut self, previous: &mut Self) {
+        self.selector = previous.selector;
+        self.rendered_bypass = previous.rendered_bypass;
+        self.routing = previous.routing;
+        self.dry = previous.dry;
+        self.held = previous.held;
+        std::mem::swap(&mut self.sounding, &mut previous.sounding);
+        for (next, old) in self.branches.iter_mut().zip(&mut previous.branches) {
+            next.output = old.output;
+            next.effects.continue_midi_routing_from(&mut old.effects);
+        }
+    }
+
     pub fn grouped_midi_chain_mut(&mut self) -> Option<&mut MidiChain> {
         let [branch] = self.branches.as_mut_slice() else {
             return None;

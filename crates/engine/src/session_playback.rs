@@ -383,6 +383,59 @@ impl Renderer {
         }
     }
 
+    /// Rebind an External MIDI cable edit on the same track layout and sample clock.
+    pub fn continue_external_routes_from(&mut self, previous: &mut Self) -> bool {
+        use crate::rack::TrackInstrument;
+
+        if self.sample_rate != previous.sample_rate
+            || self.tracks.len() != previous.tracks.len()
+            || previous.tracks.iter().any(|track| {
+                matches!(track, TrackSource::Instrument(source)
+                if !source.chain.is_native()
+                    || !match &source.instrument {
+                        TrackInstrument::Leaf(leaf) => leaf.can_continue_midi_routing(),
+                        TrackInstrument::ExternalMidi(_) => true,
+                        _ => false,
+                    })
+            })
+        {
+            return false;
+        }
+        let (Some(next_midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) else {
+            return false;
+        };
+        if !next_midi.continue_external_routes(old_midi, &previous.tracks) {
+            return false;
+        }
+        self.position = previous.position;
+        self.loop_armed = previous.loop_armed;
+        self.arrangement_running = previous.arrangement_running;
+        std::mem::swap(&mut self.metronome, &mut previous.metronome);
+        self.continue_live_preview(previous);
+        for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
+            if let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old) {
+                next.chain.continue_midi_routing_from(&mut old.chain);
+                if let (TrackInstrument::Leaf(next), TrackInstrument::Leaf(old)) =
+                    (&mut next.instrument, &mut old.instrument)
+                {
+                    next.continue_midi_routing_from(old);
+                }
+                std::mem::swap(&mut next.wire, &mut old.wire);
+                if let (Some(next_midi), Some(old_midi)) = (&mut self.midi, &mut previous.midi) {
+                    if matches!(next.instrument, TrackInstrument::ExternalMidi(_))
+                        && let Some(wire) = &mut next.wire
+                    {
+                        next_midi.stage_local_expression(old_midi, track, wire);
+                    }
+                    next_midi
+                        .live
+                        .continue_observation_from(&mut old_midi.live, track);
+                }
+            }
+        }
+        true
+    }
+
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
     pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
         self.continue_session_rows(previous, None)

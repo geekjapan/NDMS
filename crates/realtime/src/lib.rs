@@ -81,6 +81,7 @@ struct Graph {
     stamp: GraphStamp,
     renderer: Renderer,
     position: GraphPosition,
+    external_routes_from: Option<GraphStamp>,
     previews: Arc<mix::Previews>,
 }
 
@@ -90,6 +91,7 @@ enum GraphPosition {
     Beat,
     Session,
     Routing,
+    ExternalRoutes,
     Sound(Option<usize>),
     InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
@@ -400,6 +402,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         stamp,
         renderer,
         position: GraphPosition::Sample,
+        external_routes_from: None,
         previews,
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
@@ -514,6 +517,15 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Routing)
     }
 
+    /// Publish an External MIDI source-list edit without restarting post-effect wires.
+    pub fn publish_external_routes(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::ExternalRoutes)
+    }
+
     /// Publish a clip or instrument bypass edit with the same strip layout and inserts.
     pub fn publish_sound_edit(
         &mut self,
@@ -553,6 +565,7 @@ impl Control {
                 stamp,
                 renderer,
                 position,
+                external_routes_from: None,
                 previews,
             })]);
             self.mix = mix;
@@ -1114,6 +1127,19 @@ impl AudioEndpoint {
                             }
                         })),
                     ),
+                    GraphPosition::ExternalRoutes => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            if graph
+                                .renderer
+                                .continue_external_routes_from(&mut current.renderer)
+                            {
+                                graph.external_routes_from =
+                                    current.external_routes_from.or(Some(current.stamp));
+                            } else {
+                                graph.renderer.seek_for_graph_install(position);
+                            }
+                        }),
+                    )),
                     GraphPosition::Sound(instrument) => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);
@@ -1239,6 +1265,7 @@ impl AudioEndpoint {
             self.live.drain(
                 active,
                 intent.stamp,
+                graph.external_routes_from,
                 intent.seek_version,
                 live_count,
                 &mut graph.renderer,

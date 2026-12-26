@@ -333,21 +333,43 @@ impl Program {
                 )
             } else {
                 let absolute = Path::new(reference);
-                let path = match doc.resolve_sample(reference) {
-                    Ok(path) => path,
-                    Err(ProjectError::MissingSample(_) | ProjectError::UnsafeReference(_))
-                        if absolute.is_absolute()
-                            && !reference.contains(['\\', '\0'])
-                            && !absolute
-                                .components()
-                                .any(|part| part == std::path::Component::ParentDir) =>
+                let imported = (index >= 0)
+                    .then(|| doc.imported_soundfont(absolute))
+                    .flatten();
+                let path = match (doc.resolve_sample(reference), imported) {
+                    (Ok(path), _) => path,
+                    (Err(_), Some(font)) => {
+                        let canonical = font.path().to_owned();
+                        if !fonts.contains_key(&canonical) {
+                            let Some(file) = font.reopen(absolute) else {
+                                files.push(None);
+                                continue;
+                            };
+                            fonts.insert(canonical.clone(), SoundFont::read(file)?);
+                        }
+                        canonical
+                    }
+                    (
+                        Err(ProjectError::MissingSample(_) | ProjectError::UnsafeReference(_)),
+                        None,
+                    ) if absolute.is_absolute()
+                        && !reference.contains(['\\', '\0'])
+                        && !absolute
+                            .components()
+                            .any(|part| part == std::path::Component::ParentDir) =>
                     {
                         files.push(None);
                         continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    (Err(error), None) => return Err(error.into()),
                 };
-                let metadata = std::fs::metadata(&path)?;
+                let metadata = if index >= 0
+                    && let Some(font) = fonts.get(&path)
+                {
+                    font.metadata()?
+                } else {
+                    std::fs::metadata(&path)?
+                };
                 (path, metadata.len(), metadata.modified().ok())
             };
             let key = MosaicSourceKey {
@@ -371,7 +393,10 @@ impl Program {
                         (Arc::new(sample), channels)
                     } else {
                         if !fonts.contains_key(&path) {
-                            fonts.insert(path.clone(), SoundFont::open(&path)?);
+                            fonts.insert(
+                                path.clone(),
+                                SoundFont::read(std::fs::File::open(&path)?)?,
+                            );
                         }
                         (
                             Arc::new(fonts.get_mut(&path).unwrap().sample(

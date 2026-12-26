@@ -129,6 +129,9 @@ PROJECT_SUITES = {
         "MixUndoTests.McpTrackOperations",
         "ParamSectionUndoTests.Sources",
         "HistoryTests.RunMcp",
+        "ScriptingTests.UndoCancel",
+        "ScriptingTests.RunHistorySuspend",
+        "LanguageProjectTests.Run",
     ),
     "project_time": (
         "MasterTempoLaneTests.Run",
@@ -227,8 +230,12 @@ PROJECT_SUITES = {
         "DeviceInterfaceTests.Run",
         "PaletteTests.EngineChecks",
         "AssistantToolTests.DeviceGuideChecks",
+        "AssistantToolTests.PendingPluginEdit",
+        "AssistantToolTests.PendingStemEdit",
+        "PluginPreviewTests.Run",
     ),
     "project_audio_io": (
+        "SmartSampleTests.EngineAndIndex",
         "DiskStreamingAndHybridBufferTests.Run",
         "PreviewMasterTests.Run",
         "TrackMonitorTests.Run",
@@ -261,6 +268,7 @@ PROJECT_SUITES = {
         "InstrumentChainTests.Run",
         "KeysTests.Run",
         "MosaicTests.Run",
+        "SoundFontMosaicTests.Run",
         "PresetInitTests.Run",
         "PresetStateTests.Run",
         "RcEnvSustainTests.Run",
@@ -272,6 +280,8 @@ PROJECT_SUITES = {
         "DeviceXlTests.Run",
     ),
     "project_custom_compilers": (
+        "CustomDeviceTests.SelfTests",
+        "CustomDeviceTests.Golden",
         "CustomDeviceTests.Compiler",
         "CustomMidiDeviceTests.Compiler",
         "CustomInstrumentTests.Compiler",
@@ -280,6 +290,7 @@ PROJECT_SUITES = {
     "project_scope": (
         "ScopeViewTests.History",
         "ScopeViewTests.Settings",
+        "ScopeViewTests.Trace",
     ),
     "project_milestone_0602": (
         "Milestone0602Tests.EditorKeys",
@@ -345,9 +356,17 @@ PROJECT_SUITES = {
         "MidiFanInTests.RemoteChannels",
         "MidiFanInTests.RemoteSharedChannelPedal",
         "MidiFanInTests.Session",
+        "MidiFanInTests.HybridOwnershipHandback",
         "ExternalMidiReleaseTests.Run",
     ),
+    "project_midi_overview": (
+        "MidiRoutingTests.MultipleSourceOverview",
+        "MidiRoutingTests.RoutesOverview",
+    ),
     "project_controllers": (
+        "ControllerTests.MackieEndToEnd",
+        "ControllerTests.ShippedEndToEnd",
+        "ControllerTests.DevicePages",
         "ControllerTests.SurfaceLayer",
         "ControllerTests.FocusStepping",
         "ControllerTests.KnobFocus",
@@ -401,13 +420,10 @@ NOT_RUN = {
 PROJECT_NOT_RUN = {
     "CueOutputTests.CueBuses": "enables microphone monitoring before injecting test audio",
     "MidiInputFilterTests.Run": "aggregator repeats the selected input methods",
-    "MidiFanInTests.Run": "aggregator repeats selected methods and includes a worker scheduling check",
-    "MidiRoutingTests.Run": "aggregator includes the device inventory queries",
-    "MidiRoutingTests.RoutesOverview": "queries the platform MIDI output inventory",
-    "MidiRoutingTests.MultipleSourceOverview": "queries the platform MIDI output inventory",
+    "MidiFanInTests.Run": "aggregator repeats selected methods",
+    "MidiRoutingTests.Run": "aggregator repeats selected methods, including device inventory queries",
     "RemoteTests.Run": "aggregator starts a network server",
     "RenderPoolTests.Run": "includes host plug-in loading",
-    "SoundFontMosaicTests.Run": "also scans the system music directory",
     "LiveRecordTests.SessionAudioTake": NOT_RUN["LiveRecordTests.SessionAudioTake"],
     "GlobalRoutingTests.Run": EXTENDED_NOT_RUN["routing"]["GlobalRoutingTests.Run"],
     "Nota.SmokeTest.Program": NOT_RUN["Nota.SmokeTest.Program"],
@@ -438,6 +454,7 @@ def isolated_env(root):
     for directory in set(directories.values()):
         directory.mkdir()
     return {key: str(value) for key, value in directories.items()} | {
+        "CFFIXED_USER_HOME": str(directories["HOME"]),
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
         "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
@@ -579,6 +596,7 @@ def build_project(source, managed, output, packages):
                 contract.PIN,
                 "--",
                 "VERSION",
+                "Nota.sln",
                 "Directory.Build.props",
                 "assets/manual/manual-index.json.gz",
                 "src/managed",
@@ -699,6 +717,8 @@ def assertion_status(ok, label):
 def run_case(case, client, host, library, native, root, entry="Nota.SmokeTest.dll"):
     root.mkdir()
     env = isolated_env(root)
+    if case == "SoundFontMosaicTests.Run":
+        (root / "home" / "Music").mkdir()
     env.update(DYLD_PRINT_LIBRARIES="1", NOTA_DATA_DIR=str(root / "engine"))
     (root / "engine").mkdir()
     stdout, stderr = root / "stdout.log", root / "stderr.log"
@@ -814,7 +834,9 @@ def run(
     for side, library in (("original", native), ("rust", rust)):
         root = output / side
         root.mkdir()
-        client = client_files(root, artifacts, library, side == "original")
+        # Fixture discovery walks up from AppContext.BaseDirectory to Nota.sln.
+        client_root = root if packages is None else output / "nota" / side
+        client = client_files(client_root, artifacts, library, side == "original")
         results[side] = {
             suite: [
                 run_case(

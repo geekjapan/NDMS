@@ -5,7 +5,6 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::path::Path;
 
 use ndms_media::Audio;
 
@@ -23,8 +22,11 @@ pub(super) struct SoundFont {
 }
 
 impl SoundFont {
-    pub fn open(path: &Path) -> Result<Self, InstrumentError> {
-        let mut file = File::open(path)?;
+    pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
+    pub fn read(mut file: File) -> Result<Self, InstrumentError> {
         let mut header = [0; 12];
         file.read_exact(&mut header)?;
         if &header[..4] != b"RIFF" || &header[8..] != b"sfbk" {

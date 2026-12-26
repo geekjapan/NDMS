@@ -4,7 +4,7 @@
 
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 
-use crate::{LiveMidiEvent, RenderError};
+use crate::{LiveMidiEvent, RenderError, TrackSource};
 
 use super::{MAX_MIDI_SOURCES, allocated, push_bounded};
 
@@ -109,9 +109,116 @@ impl MidiRoutes {
         std::mem::swap(next, old);
     }
 
+    pub(super) fn continue_external_routes(
+        &mut self,
+        previous: Option<&Self>,
+        tracks: &[TrackSource],
+    ) -> bool {
+        for (receiver, inputs) in self.inputs.iter().enumerate() {
+            let Some(owners) = &mut self.notes[receiver] else {
+                continue;
+            };
+            let old_inputs = previous
+                .as_ref()
+                .map_or(&[][..], |old| &old.inputs[receiver]);
+            // The destination already owns its local presses before a new cable is heard.
+            let seeded = std::iter::once(&receiver)
+                .chain(inputs.iter().filter(|&&source| source != receiver))
+                .filter(|source| !old_inputs.contains(source))
+                .filter_map(|&source| match &tracks[source] {
+                    TrackSource::Instrument(track) => track.wire.as_ref(),
+                    _ => None,
+                });
+            for wire in seeded {
+                if !wire.chase(&mut owners.opening) {
+                    return false;
+                }
+            }
+            if let Some(old) = previous
+                .as_ref()
+                .and_then(|old| old.notes[receiver].as_ref())
+            {
+                owners.next = old.next;
+                for &event in old
+                    .opening
+                    .iter()
+                    .filter(|event| inputs.contains(&event.track))
+                {
+                    if !push_bounded(&mut owners.opening, event) {
+                        return false;
+                    }
+                }
+                owners.disconnected_pitches = old.disconnected_pitches;
+                owners.disconnected_dimensions = old.disconnected_dimensions;
+                let mut newest = [None; 128];
+                for &note in &old.held {
+                    let retained = inputs.contains(&note.source);
+                    if note.held {
+                        newest[usize::from(note.pitch)] = Some(retained);
+                    }
+                    if retained && !push_bounded(&mut owners.held, note) {
+                        return false;
+                    }
+                }
+                for (pitch, retained) in newest.into_iter().enumerate() {
+                    let dimensions =
+                        old.published_dimensions(pitch as u8, |source| !inputs.contains(&source));
+                    if retained == Some(false) || dimensions != 0 {
+                        owners.disconnected_pitches |= 1_u128 << pitch;
+                        owners.disconnected_dimensions[pitch] |= dimensions;
+                    }
+                    owners.published[pitch] = old.published[pitch]
+                        .map(|source| source.filter(|source| inputs.contains(source)));
+                }
+                owners.pedals.extend(
+                    old.pedals
+                        .iter()
+                        .filter(|(source, _)| inputs.contains(source))
+                        .copied(),
+                );
+            }
+            if owners.held.len()
+                + owners
+                    .opening
+                    .iter()
+                    .filter(|event| matches!(event.kind, MidiEventKind::NoteOn { .. }))
+                    .count()
+                > owners.held.capacity()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn restore_local_expression(&self, track: usize, wire: &mut SourceWire) {
+        let Some(owners) = &self.notes[track] else {
+            return;
+        };
+        for pitch in 0..128 {
+            let Some(current) = owners.current(pitch) else {
+                continue;
+            };
+            let current = owners.held[current];
+            let dimensions = owners.published_dimensions(pitch, |source| source != track);
+            if (current.source != track || dimensions != 0)
+                && let Some(own) = owners
+                    .held
+                    .iter()
+                    .rfind(|note| note.source == track && note.pitch == pitch && note.held)
+            {
+                own.emit_expression(0, (dimensions, 0), &mut wire.local_restores);
+            }
+        }
+    }
+
     pub(super) fn reset(&mut self, preserve_live: bool) {
         for owner in self.notes.iter_mut().flatten() {
             owner.pedals.clear();
+            owner.opening.clear();
+            owner.disconnected_pitches = 0;
+            owner.disconnected_dimensions.fill(0);
+            owner.published.fill([None; 3]);
             owner
                 .held
                 .retain(|note| preserve_live && note.raw_id & LIVE_NOTE_ID != 0);
@@ -123,7 +230,7 @@ impl MidiRoutes {
         track: usize,
         live: &[LiveMidiEvent],
         suppress_note_replays: bool,
-        external: bool,
+        (external, wire_note_releases): (bool, bool),
     ) -> Option<&mut Vec<MidiEvent>> {
         self.merged.clear();
         let inputs = &self.inputs[track];
@@ -141,6 +248,43 @@ impl MidiRoutes {
         // a different order and reciprocal MIDI sends need no topological sort.
         let owners = self.notes[track].as_mut()?;
         owners.external = external;
+        owners.wire_note_releases = wire_note_releases;
+        let mut opening = std::mem::take(&mut owners.opening);
+        let mut valid = true;
+        let mut emitted_dimensions = [0_u8; 128];
+        for event in opening.drain(..) {
+            let heard = self.merged.len();
+            valid &= owners.apply(event.track, event, &mut self.merged);
+            if event.track == track {
+                // The output already heard its own track before it gained a source.
+                self.merged.truncate(heard);
+            } else if self.merged.len() != heard
+                && let MidiEventKind::Expression {
+                    pitch, dimension, ..
+                } = event.kind
+            {
+                emitted_dimensions[usize::from(pitch)] |= 1 << dimension as u8;
+            }
+        }
+        owners.opening = opening;
+        let mut disconnected = std::mem::take(&mut owners.disconnected_pitches);
+        while disconnected != 0 {
+            let pitch = disconnected.trailing_zeros() as u8;
+            disconnected &= disconnected - 1;
+            let dimensions =
+                std::mem::take(&mut owners.disconnected_dimensions[usize::from(pitch)]);
+            if let Some(index) = owners.current(pitch) {
+                valid &= owners.emit_expression(
+                    index,
+                    0,
+                    (dimensions, emitted_dimensions[usize::from(pitch)]),
+                    &mut self.merged,
+                );
+            }
+        }
+        if !valid {
+            return None;
+        }
         let mut cursors = [0; MAX_MIDI_SOURCES + 1];
         loop {
             let next = inputs
@@ -186,6 +330,147 @@ fn priority(event: MidiEvent, replayed: &[LiveMidiEvent]) -> u8 {
 
 const LIVE_NOTE_ID: u64 = 1 << 63;
 
+const EXPRESSION_DIMENSIONS: [ExpressionDimension; 3] = [
+    ExpressionDimension::Pitch,
+    ExpressionDimension::Pressure,
+    ExpressionDimension::Timbre,
+];
+
+pub(crate) struct SourceWire {
+    notes: Vec<(MidiEvent, [Option<f32>; 3])>,
+    controls: Vec<MidiEvent>,
+    pub(super) local_restores: Vec<MidiEvent>,
+    overflowed: bool,
+}
+
+impl SourceWire {
+    pub(crate) fn new(external_receiver: bool) -> Result<Self, RenderError> {
+        Ok(Self {
+            notes: allocated(ndms_midi_effects::MAX_BLOCK_NOTES)?,
+            controls: allocated(130)?,
+            local_restores: allocated(if external_receiver { 3 * 128 } else { 0 })?,
+            overflowed: false,
+        })
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.notes.clear();
+        self.controls.clear();
+        self.local_restores.clear();
+        self.overflowed = false;
+    }
+
+    pub(super) fn remember(&mut self, events: &[MidiEvent], live: &[LiveMidiEvent]) {
+        for &event in events {
+            // Channel-addressed Remote CC does not become a default-channel hold.
+            if matches!(event.kind, MidiEventKind::ControlChange { .. })
+                && live.iter().any(|queued| queued.addresses(event))
+            {
+                continue;
+            }
+            let event = MidiEvent {
+                frame_offset: 0,
+                ..event
+            };
+            let matches = |held: MidiEvent, note_id, pitch| {
+                held.role == event.role
+                    && held.channel == event.channel
+                    && matches!(held.kind, MidiEventKind::NoteOn { note_id: id, pitch: key, .. }
+                        if note_id == id && pitch == key)
+            };
+            match event.kind {
+                MidiEventKind::NoteOn { velocity: 1.., .. } => {
+                    self.overflowed |= !push_bounded(&mut self.notes, (event, [None; 3]));
+                }
+                MidiEventKind::NoteOn { note_id, pitch, .. }
+                | MidiEventKind::NoteOff { note_id, pitch, .. } => {
+                    if let Some(index) = self
+                        .notes
+                        .iter()
+                        .position(|&(held, _)| matches(held, note_id, pitch))
+                    {
+                        self.notes.remove(index);
+                    }
+                }
+                MidiEventKind::Expression {
+                    note_id,
+                    pitch,
+                    dimension,
+                    value,
+                } => {
+                    if let Some((_, expression)) = self
+                        .notes
+                        .iter_mut()
+                        .rfind(|(held, _)| matches(*held, note_id, pitch))
+                    {
+                        expression[dimension as usize] = Some(value);
+                    }
+                }
+                MidiEventKind::ControlChange { .. }
+                | MidiEventKind::PitchBend { .. }
+                | MidiEventKind::ChannelPressure { .. } => {
+                    if let Some(last) =
+                        self.controls
+                            .iter_mut()
+                            .find(|last| match (event.kind, last.kind) {
+                                (
+                                    MidiEventKind::ControlChange { controller: a, .. },
+                                    MidiEventKind::ControlChange { controller: b, .. },
+                                ) => a == b,
+                                (
+                                    MidiEventKind::PitchBend { .. },
+                                    MidiEventKind::PitchBend { .. },
+                                )
+                                | (
+                                    MidiEventKind::ChannelPressure { .. },
+                                    MidiEventKind::ChannelPressure { .. },
+                                ) => true,
+                                _ => false,
+                            })
+                    {
+                        *last = event;
+                    } else {
+                        self.overflowed |= !push_bounded(&mut self.controls, event);
+                    }
+                }
+                MidiEventKind::AllNotesOff => self.clear(),
+                _ => {}
+            }
+        }
+    }
+
+    // The destination buffer was allocated when the replacement route was prepared.
+    fn chase(&self, output: &mut Vec<MidiEvent>) -> bool {
+        if self.overflowed
+            || output.capacity() - output.len() < self.controls.len() + 4 * self.notes.len()
+        {
+            return false;
+        }
+        output.extend_from_slice(&self.controls);
+        for &(event, expressions) in &self.notes {
+            output.push(event);
+            let MidiEventKind::NoteOn { note_id, pitch, .. } = event.kind else {
+                unreachable!()
+            };
+            for (dimension, value) in EXPRESSION_DIMENSIONS.into_iter().zip(expressions) {
+                if let Some(value) = value {
+                    output.push(MidiEvent {
+                        kind: MidiEventKind::Expression {
+                            note_id,
+                            pitch,
+                            dimension,
+                            value,
+                        },
+                        ..event
+                    });
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
 struct RoutedNote {
     source: usize,
     raw_id: u64,
@@ -197,20 +482,68 @@ struct RoutedNote {
     expression: [Option<f32>; 3],
 }
 
+impl RoutedNote {
+    fn emit_expression(
+        &self,
+        frame_offset: u32,
+        (reset, emitted): (u8, u8),
+        output: &mut Vec<MidiEvent>,
+    ) -> bool {
+        // Nota ExpressionTypes.h uses zero for pitch and pressure and center for timbre.
+        let neutral = [0.0, 0.0, 0.5];
+        EXPRESSION_DIMENSIONS
+            .into_iter()
+            .zip(self.expression)
+            .zip(neutral)
+            .all(|((dimension, value), neutral)| {
+                let bit = 1 << dimension as u8;
+                let value = value.or_else(|| (reset & bit != 0).then_some(neutral));
+                emitted & bit != 0
+                    || value.is_none_or(|value| {
+                        push_bounded(
+                            output,
+                            MidiEvent {
+                                frame_offset,
+                                track: self.source,
+                                channel: self.channel,
+                                role: self.role,
+                                kind: MidiEventKind::Expression {
+                                    note_id: self.voice_id,
+                                    pitch: self.pitch,
+                                    dimension,
+                                    value,
+                                },
+                            },
+                        )
+                    })
+            })
+    }
+}
+
 struct NoteOwners {
+    opening: Vec<MidiEvent>,
+    disconnected_pitches: u128,
+    disconnected_dimensions: [u8; 128],
+    published: [[Option<usize>; 3]; 128],
     held: Vec<RoutedNote>,
     pedals: Vec<(usize, u8)>,
     next: u64,
     external: bool,
+    wire_note_releases: bool,
 }
 
 impl NoteOwners {
     fn new(capacity: usize, sources: usize) -> Result<Self, RenderError> {
         Ok(Self {
+            opening: allocated(capacity)?,
+            disconnected_pitches: 0,
+            disconnected_dimensions: [0; 128],
+            published: [[None; 3]; 128],
             held: allocated(capacity)?,
             pedals: allocated(sources * 3)?,
             next: 1,
             external: false,
+            wire_note_releases: false,
         })
     }
 
@@ -263,12 +596,26 @@ impl NoteOwners {
                         && note.role == event.role
                 }) {
                     let was_current = self.current(pitch) == Some(index);
-                    self.held[index].held = false;
-                    self.release(pitch, event, velocity, was_current, merged)
+                    if self.wire_note_releases {
+                        // The output wire owns per-source release debt, including detaches.
+                        self.held.remove(index);
+                        push_bounded(merged, event)
+                            && self.restore_external_expression(
+                                source,
+                                pitch,
+                                event.frame_offset,
+                                was_current,
+                                merged,
+                            )
+                    } else {
+                        self.held[index].held = false;
+                        self.release(pitch, event, velocity, was_current, merged)
+                    }
                 } else if self.external && note_id & LIVE_NOTE_ID != 0 {
-                    // Replay-derived Note Offs can close an already heard delayed chord
-                    // voice even though the replacement processor never re-emitted it.
-                    if self.current(pitch).is_some() {
+                    // An old strum may have sounded before its graph replay rebuilt this owner.
+                    if self.wire_note_releases || self.current(pitch).is_none() {
+                        push_bounded(merged, event)
+                    } else {
                         push_bounded(
                             &mut self.held,
                             RoutedNote {
@@ -282,8 +629,6 @@ impl NoteOwners {
                                 expression: [None; 3],
                             },
                         )
-                    } else {
-                        push_bounded(merged, event)
                     }
                 } else {
                     true
@@ -314,11 +659,18 @@ impl NoteOwners {
             }
             MidiEventKind::AllNotesOff => {
                 let mut pitches = [false; 128];
+                let mut released = true;
                 for note in &mut self.held {
                     if note.source == source && note.held {
                         note.held = false;
                         pitches[note.pitch as usize] = true;
+                        if self.wire_note_releases {
+                            released &= Self::emit_off(note, event.frame_offset, 0, merged);
+                        }
                     }
+                }
+                if self.wire_note_releases {
+                    self.held.retain(|note| note.held);
                 }
                 for controller in [64, 66, 67] {
                     let Some(index) = self
@@ -344,9 +696,22 @@ impl NoteOwners {
                         return false;
                     }
                 }
-                pitches.into_iter().enumerate().all(|(pitch, release)| {
-                    !release || self.release(pitch as u8, event, 0, true, merged)
-                })
+                released
+                    && pitches.into_iter().enumerate().all(|(pitch, release)| {
+                        let pitch = pitch as u8;
+                        !release
+                            || if self.wire_note_releases {
+                                self.restore_external_expression(
+                                    source,
+                                    pitch,
+                                    event.frame_offset,
+                                    false,
+                                    merged,
+                                )
+                            } else {
+                                self.release(pitch, event, 0, true, merged)
+                            }
+                    })
             }
             MidiEventKind::Expression {
                 note_id,
@@ -375,6 +740,7 @@ impl NoteOwners {
                         value,
                     };
                     if self.current(pitch) == Some(index) {
+                        self.published[usize::from(pitch)][dimension as usize] = Some(source);
                         return push_bounded(merged, event);
                     }
                 }
@@ -382,6 +748,72 @@ impl NoteOwners {
             }
             _ => push_bounded(merged, event),
         }
+    }
+
+    fn published_dimensions(&self, pitch: u8, matches: impl Fn(usize) -> bool) -> u8 {
+        self.published[usize::from(pitch)]
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (index, source)| {
+                mask | (u8::from(source.is_some_and(&matches)) << index)
+            })
+    }
+
+    fn emit_expression(
+        &mut self,
+        index: usize,
+        frame_offset: u32,
+        dimensions: (u8, u8),
+        merged: &mut Vec<MidiEvent>,
+    ) -> bool {
+        let first = merged.len();
+        let note = self.held[index];
+        let complete = note.emit_expression(frame_offset, dimensions, merged);
+        for event in &merged[first..] {
+            if let MidiEventKind::Expression { dimension, .. } = event.kind {
+                self.published[usize::from(note.pitch)][dimension as usize] = Some(note.source);
+            }
+        }
+        complete
+    }
+
+    fn restore_external_expression(
+        &mut self,
+        source: usize,
+        pitch: u8,
+        frame_offset: u32,
+        latest_released: bool,
+        merged: &mut Vec<MidiEvent>,
+    ) -> bool {
+        if let Some(index) = self.current(pitch) {
+            let reset = self.published_dimensions(pitch, |owner| owner == source);
+            return !(latest_released || reset != 0)
+                || self.emit_expression(index, frame_offset, (reset, 0), merged);
+        }
+        self.published[usize::from(pitch)] = [None; 3];
+        true
+    }
+
+    fn emit_off(
+        note: &RoutedNote,
+        frame_offset: u32,
+        velocity: u8,
+        merged: &mut Vec<MidiEvent>,
+    ) -> bool {
+        push_bounded(
+            merged,
+            MidiEvent {
+                frame_offset,
+                track: note.source,
+                channel: note.channel,
+                role: note.role,
+                kind: MidiEventKind::NoteOff {
+                    note_id: note.voice_id,
+                    pitch: note.pitch,
+                    velocity,
+                },
+            },
+        )
     }
 
     fn current(&self, pitch: u8) -> Option<usize> {
@@ -399,34 +831,7 @@ impl NoteOwners {
         merged: &mut Vec<MidiEvent>,
     ) -> bool {
         if let Some(index) = self.current(pitch) {
-            let note = &self.held[index];
-            return !restore
-                || [
-                    ExpressionDimension::Pitch,
-                    ExpressionDimension::Pressure,
-                    ExpressionDimension::Timbre,
-                ]
-                .into_iter()
-                .zip(note.expression)
-                .all(|(dimension, value)| {
-                    value.is_none_or(|value| {
-                        push_bounded(
-                            merged,
-                            MidiEvent {
-                                track: note.source,
-                                channel: note.channel,
-                                role: note.role,
-                                kind: MidiEventKind::Expression {
-                                    note_id: note.voice_id,
-                                    pitch,
-                                    dimension,
-                                    value,
-                                },
-                                ..event
-                            },
-                        )
-                    })
-                });
+            return !restore || self.emit_expression(index, event.frame_offset, (0, 0), merged);
         }
 
         // Each onset reaches the instrument. When the pitch's last owner lifts,
@@ -436,20 +841,7 @@ impl NoteOwners {
             if note.pitch != pitch {
                 return true;
             }
-            complete &= push_bounded(
-                merged,
-                MidiEvent {
-                    track: note.source,
-                    channel: note.channel,
-                    role: note.role,
-                    kind: MidiEventKind::NoteOff {
-                        note_id: note.voice_id,
-                        pitch,
-                        velocity,
-                    },
-                    ..event
-                },
-            );
+            complete &= Self::emit_off(note, event.frame_offset, velocity, merged);
             false
         });
         complete

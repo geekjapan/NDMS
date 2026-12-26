@@ -644,7 +644,7 @@ fn staged_plugin_states_round_trip_through_known_and_opaque_references() {
     );
 
     let reopened = ProjectDocument::open(saved.root()).unwrap();
-    assert!(reopened.staged_plugin_state(&reference).is_none());
+    assert!(reopened.staged_plugin_state(&reference).unwrap().is_none());
     let again = save_as(&reopened, &root.path().join("again.nota")).unwrap();
     assert_eq!(again.manifest(), reopened.manifest());
     assert_eq!(
@@ -703,7 +703,11 @@ fn a_missing_or_modified_staged_blob_cannot_fall_back_to_sample_roots() {
     let (document, reference) = ProjectDocument::new()
         .with_plugin_state(b"valid bytes")
         .unwrap();
-    let staged = document.staged_plugin_state(&reference).unwrap().to_owned();
+    let staged = document
+        .staged_plugin_state(&reference)
+        .unwrap()
+        .unwrap()
+        .to_owned();
     add_asset(&input, &reference, b"valid bytes");
     let mut manifest = document.manifest().clone();
     manifest["master"]["devices"] =
@@ -735,7 +739,11 @@ fn staged_plugin_state_symlinks_are_rejected() {
     let root = tempdir().unwrap();
     let state = b"state bytes";
     let (document, reference) = ProjectDocument::new().with_plugin_state(state).unwrap();
-    let staged = document.staged_plugin_state(&reference).unwrap().to_owned();
+    let staged = document
+        .staged_plugin_state(&reference)
+        .unwrap()
+        .unwrap()
+        .to_owned();
     let external = root.path().join("outside");
     fs::write(&external, state).unwrap();
     fs::remove_file(&staged).unwrap();

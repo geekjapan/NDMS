@@ -157,6 +157,14 @@ fn state_bytes(
     device: &Value,
     previews: bool,
 ) -> Option<Vec<u8>> {
+    if matches!(target, Target::Instrument(_)) && target.kind(device) == Some(18) {
+        let raw = twin_blob(document, device)?;
+        return ndms_instruments::twin_authoring::TwinProgram::read(
+            (!raw.is_empty()).then_some(raw.as_ref()),
+        )
+        .and_then(|program| program.capture_state())
+        .ok();
+    }
     let raw = read_blob(document, device, "state", BLOB_MAX)?;
     if let Some(kind) = target.kind(device).and_then(|kind| target.rack(kind)) {
         if raw.is_empty() {
@@ -167,13 +175,6 @@ fn state_bytes(
             strip_previews(&mut parsed);
             return parsed.encode().ok();
         }
-    }
-    if matches!(target, Target::Instrument(_)) && target.kind(device) == Some(18) {
-        return ndms_instruments::twin_authoring::TwinProgram::read(
-            (!raw.is_empty()).then_some(raw.as_slice()),
-        )
-        .and_then(|program| program.capture_state())
-        .ok();
     }
     if matches!(target, Target::Instrument(_)) && target.kind(device) == Some(1) {
         return ndms_instruments::capture_sampler_state(document, device).ok();
@@ -382,6 +383,17 @@ pub unsafe extern "C" fn nota_plugin_set_state(
             if let Some(result) = runtime::restore_state(engine, track, device, bytes) {
                 return result;
             }
+        }
+        if let Target::Instrument(index) = target
+            && size > 0
+            && target
+                .read(engine.document().manifest())
+                .and_then(|device| target.kind(device))
+                == Some(17)
+        {
+            let bytes = unsafe { std::slice::from_raw_parts(data, size) };
+            return crate::instruments::mosaic::restore_state(engine, track, index, bytes)
+                .map_err(|_| NotaResult::Unknown);
         }
         let rate = engine.sample_rate();
         engine.edit_document(true, |document| {
@@ -1253,4 +1265,138 @@ pub extern "C" fn nota_plugin_param_index_from_v1(
         }
         Some(parameter::twin_index(index as usize) as i32)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{nota_engine_redo, nota_engine_undo};
+    use crate::track_instrument::{
+        nota_engine_add_twin_track, nota_track_instrument_set_state_undoable,
+    };
+    use ndms_instruments::twin_authoring::{TwinProgram, TwinStep};
+
+    fn twin_state(engine: *mut NotaEngine, track: i32) -> Vec<u8> {
+        let size = unsafe { nota_plugin_get_state(engine, track, -1, ptr::null_mut(), 0) };
+        assert!(size > 0);
+        let mut bytes = vec![0; size as usize];
+        assert_eq!(
+            unsafe { nota_plugin_get_state(engine, track, -1, bytes.as_mut_ptr(), size) },
+            size
+        );
+        bytes
+    }
+
+    #[test]
+    fn twin_presets_apply_in_place_and_preserve_patterns_across_save_and_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = crate::nota_engine_create();
+        assert!(!engine.is_null());
+        let track = nota_engine_add_twin_track(engine);
+        assert!(track > 0);
+        let count = nota_plugin_param_count(engine, track, -1);
+        assert!(count >= 965);
+        let defaults = TwinProgram::read(Some(&twin_state(engine, track)))
+            .unwrap()
+            .parameters()
+            .unwrap();
+        let mut pattern = TwinProgram::read(None).unwrap();
+        let steps = [TwinStep {
+            notes: vec![60, 64, 67],
+            velocity: 100,
+            gate: 80,
+        }];
+        pattern.replace_pattern(0, &steps, false).unwrap();
+        let capture = pattern.capture_state().unwrap();
+        let parameter_end = 8 + 4 * count as usize;
+        let mut pattern_only = b"TWN1\0\0\0\0".to_vec();
+        pattern_only.extend_from_slice(&capture[parameter_end..]);
+
+        let mut audio = [0.0; 512];
+        for value in [0.25, 0.75] {
+            assert_eq!(
+                crate::live_midi::nota_track_note_on(engine, track, 57, 0.8),
+                NotaResult::Ok
+            );
+            assert_eq!(
+                unsafe { crate::nota_engine_render_offline(engine, audio.as_mut_ptr(), 256) },
+                NotaResult::Ok
+            );
+            let mut expected = defaults.clone();
+            for index in 0..count {
+                let id = nota_plugin_param_id(engine, track, -1, index);
+                assert!(
+                    !unsafe { std::ffi::CStr::from_ptr(id) }
+                        .to_bytes()
+                        .is_empty()
+                );
+                let param = if index >= 21 && index % 11 == 1 {
+                    value
+                } else {
+                    nota_plugin_param_default(engine, track, -1, index)
+                };
+                expected[index as usize] = param;
+                assert_eq!(
+                    nota_plugin_param_set(engine, track, -1, index, param),
+                    NotaResult::Ok
+                );
+            }
+            let raw = twin_state(engine, track);
+            let parameters = TwinProgram::read(Some(&raw)).unwrap().parameters().unwrap();
+            assert_eq!(parameters, expected);
+            if value == 0.25 {
+                assert_eq!(
+                    unsafe {
+                        nota_track_instrument_set_state_undoable(
+                            engine,
+                            track,
+                            pattern_only.as_ptr(),
+                            pattern_only.len() as i32,
+                        )
+                    },
+                    1
+                );
+                let changed = twin_state(engine, track);
+                assert_eq!(&changed[..parameter_end], &raw[..parameter_end]);
+                assert_ne!(&changed[parameter_end..], &raw[parameter_end..]);
+                assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+                assert_eq!(twin_state(engine, track), raw);
+                assert_eq!(nota_engine_redo(engine), NotaResult::Ok);
+                assert_eq!(twin_state(engine, track), changed);
+            } else {
+                assert_eq!(&raw[parameter_end..], &pattern_only[8..]);
+                assert_eq!(
+                    nota_plugin_param_set(engine, track, -1, count, 0.5),
+                    NotaResult::InvalidArg
+                );
+                assert_eq!(
+                    nota_plugin_param_set(engine, track, -1, 21, f32::NAN),
+                    NotaResult::InvalidArg
+                );
+                assert_eq!(twin_state(engine, track), raw);
+                let destination = temp.path().join("preset.nota");
+                assert!(access(engine, false, false, |engine| {
+                    ndms_storage::save_as(engine.document(), &destination).is_ok()
+                }));
+                let reopened = ProjectDocument::open(&destination).unwrap();
+                let reference = reopened.manifest()["tracks"][0]["instrument"]["state"]
+                    .as_str()
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read(reopened.resolve_bundle_file(reference).unwrap()).unwrap(),
+                    raw
+                );
+            }
+            assert_eq!(
+                unsafe { crate::nota_engine_render_offline(engine, audio.as_mut_ptr(), 256) },
+                NotaResult::Ok
+            );
+            assert!(audio.iter().all(|sample| sample.is_finite()));
+            assert_eq!(
+                crate::live_midi::nota_track_note_off(engine, track, 57),
+                NotaResult::Ok
+            );
+        }
+        crate::nota_engine_destroy(engine);
+    }
 }

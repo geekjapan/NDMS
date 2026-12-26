@@ -43,6 +43,7 @@ pub(crate) struct ClockPoint {
 pub(crate) struct PlayedInstrument {
     pub instrument: TrackInstrument,
     pub chain: TrackMidi,
+    pub(crate) wire: Option<SourceWire>,
     pub dynamic_clock: bool,
     pub bypassed: bool,
     bypass_fade: Option<Range<usize>>,
@@ -112,6 +113,7 @@ impl PlayedInstrument {
         Self {
             instrument,
             chain,
+            wire: None,
             dynamic_clock,
             bypassed,
             bypass_fade: None,
@@ -200,6 +202,9 @@ impl PlayedInstrument {
     pub(crate) fn release_for_playback_seek(&mut self) {
         self.bypass_fade = None;
         self.chain.reset();
+        if let Some(wire) = &mut self.wire {
+            wire.clear();
+        }
         match &mut self.instrument {
             TrackInstrument::Leaf(device) => device.release_for_playback_seek(),
             other => other.reset(),
@@ -209,6 +214,9 @@ impl PlayedInstrument {
     pub fn reset(&mut self) {
         self.bypass_fade = None;
         self.chain.reset();
+        if let Some(wire) = &mut self.wire {
+            wire.clear();
+        }
         self.instrument.reset();
     }
 
@@ -216,6 +224,9 @@ impl PlayedInstrument {
         if let TrackInstrument::ExternalMidi(Some(output)) = &mut self.instrument {
             self.bypass_fade = None;
             self.chain.reset();
+            if let Some(wire) = &mut self.wire {
+                wire.clear();
+            }
             output.flush_at_loop_boundary();
         } else {
             self.reset();
@@ -320,6 +331,7 @@ pub(crate) struct SessionClip {
 mod midi_routes;
 pub(crate) mod offline;
 use midi_routes::MidiRoutes;
+pub(crate) use midi_routes::SourceWire;
 
 #[derive(Clone, Copy)]
 pub struct RoutedMidiEvent {
@@ -879,6 +891,48 @@ impl MidiRender {
         self.continue_track_notes(previous, track);
     }
 
+    pub(crate) fn continue_external_routes(
+        &mut self,
+        previous: &mut Self,
+        tracks: &[crate::TrackSource],
+    ) -> bool {
+        if !self
+            .routes
+            .as_mut()
+            .is_none_or(|routes| routes.continue_external_routes(previous.routes.as_ref(), tracks))
+        {
+            return false;
+        }
+        if !previous.uses_player() {
+            self.mode = Schedule::Indexed;
+        } else if !self.continue_session_from(previous) {
+            return false;
+        }
+        self.dispatched_stops = previous.dispatched_stops;
+        self.release_at_seam = previous.release_at_seam;
+        true
+    }
+
+    pub(crate) fn stage_local_expression(
+        &self,
+        previous: &Self,
+        track: usize,
+        wire: &mut SourceWire,
+    ) {
+        if self
+            .routes
+            .as_ref()
+            .is_some_and(|routes| routes.is_receiver(track))
+        {
+            wire.local_restores.clear();
+        } else if let Some(routes) = &previous.routes
+            && routes.is_receiver(track)
+        {
+            wire.local_restores.clear();
+            routes.restore_local_expression(track, wire);
+        }
+    }
+
     pub(crate) fn continue_track_notes(&mut self, previous: &mut Self, track: usize) {
         if let (Some(next), Some(old)) = (&mut self.routes, &mut previous.routes) {
             next.continue_notes_from(old, track);
@@ -1063,6 +1117,9 @@ impl MidiRender {
             activity.midi(track, false);
         }
         if instrument.chain.is_empty() {
+            if let Some(wire) = &mut instrument.wire {
+                wire.remember(&self.input, self.live.pending_at(start));
+            }
             return Some(&mut self.input);
         }
         self.output.clear();
@@ -1073,17 +1130,20 @@ impl MidiRender {
         } else {
             Sampling::SongGrid
         };
-        instrument
-            .chain
-            .process(
-                &self.timeline,
-                AutomationClock::Song { tempo, rate },
-                start,
-                (frames as u32, track, activity, sampling),
-                (&mut self.input, &self.live.replayed_notes),
-                (&mut self.output, &mut self.intermediate),
-            )
-            .then_some(&mut self.output)
+        if !instrument.chain.process(
+            &self.timeline,
+            AutomationClock::Song { tempo, rate },
+            start,
+            (frames as u32, track, activity, sampling),
+            (&mut self.input, &self.live.replayed_notes),
+            (&mut self.output, &mut self.intermediate),
+        ) {
+            return None;
+        }
+        if let Some(wire) = &mut instrument.wire {
+            wire.remember(&self.output, self.live.pending_at(start));
+        }
+        Some(&mut self.output)
     }
 
     pub(crate) fn prepare_routed_events(
@@ -1172,9 +1232,12 @@ impl MidiRender {
                     track,
                     self.live.pending_at(start),
                     instrument.instrument.suppress_midi_note_replays(),
-                    matches!(
-                        instrument.instrument,
-                        TrackInstrument::ExternalMidi(Some(_))
+                    (
+                        matches!(
+                            instrument.instrument,
+                            TrackInstrument::ExternalMidi(Some(_))
+                        ),
+                        instrument.instrument.output_manages_note_releases(),
                     ),
                 )?;
                 if capture_controllers {
@@ -1223,6 +1286,16 @@ impl MidiRender {
                 events
             }
         };
+        if let Some(wire) = &mut instrument.wire
+            && !wire.local_restores.is_empty()
+        {
+            let count = wire.local_restores.len();
+            if events.capacity() - events.len() < count {
+                return None;
+            }
+            events.append(&mut wire.local_restores);
+            events.rotate_right(count);
+        }
         crate::midi_effects::update_cc(cc, instrument);
         let keys = InstrumentKeys {
             rack_replays: self.live.pending_at(start),

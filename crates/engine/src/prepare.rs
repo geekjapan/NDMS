@@ -54,6 +54,7 @@ pub(crate) fn renderer(
     let tempo = TempoMap::from_manifest(manifest)?;
     let loop_window = loop_window(transport, &tempo, sample_rate)?;
     let tracks = list(manifest, "tracks")?;
+    let chases_external_routes = tracks.iter().any(|track| track["instrument"]["kind"] == 19);
     let mixer_doc = (!frozen.is_empty())
         .then(|| without_frozen_inserts(doc, &frozen))
         .transpose()?;
@@ -156,14 +157,21 @@ pub(crate) fn renderer(
             staged_midi |= chain.uses_intermediate();
             let dynamic_clock = tempo.has_tempo_lane()
                 && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.follows_tempo());
-            prepared.push(TrackSource::Instrument(Box::new(PlayedInstrument::new(
+            let mut instrument = PlayedInstrument::new(
                 instrument,
                 chain,
                 dynamic_clock,
                 track["instrument"]["bypassed"].as_bool() == Some(true),
                 automation,
                 prepare_midi_clip_volume(track, &tempo, sample_rate)?,
-            ))));
+            );
+            if chases_external_routes {
+                instrument.wire = Some(crate::instrument::SourceWire::new(matches!(
+                    instrument.instrument,
+                    TrackInstrument::ExternalMidi(_)
+                ))?);
+            }
+            prepared.push(TrackSource::Instrument(Box::new(instrument)));
             continue;
         }
         reject(

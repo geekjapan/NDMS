@@ -29,6 +29,7 @@ pub(crate) enum GraphClock {
     Beat,
     SessionGates,
     Routing,
+    ExternalRoutes,
     Sound(Option<usize>),
     InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
@@ -692,6 +693,7 @@ impl Runtime {
             GraphClock::Beat => control.publish_preserving_beat(stamp, renderer),
             GraphClock::SessionGates => control.publish_session_gates(stamp, renderer),
             GraphClock::Routing => control.publish_routing_edit(stamp, renderer),
+            GraphClock::ExternalRoutes => control.publish_external_routes(stamp, renderer),
             GraphClock::Sound(instrument) => {
                 control.publish_sound_edit(stamp, renderer, instrument)
             }

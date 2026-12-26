@@ -29,7 +29,7 @@ use crate::{
     automation::write::WriteState,
     cv_identity::CvIdentities,
     gestures::{Key as MixKey, Values as MixValues},
-    history::History,
+    history::{Cancel, History},
     mixer::Meters,
     runtime::GraphClock,
     tracks::identity::RoutingIdentities,
@@ -175,6 +175,7 @@ pub(crate) struct Snapshot {
 
 enum RendererHandoff {
     Session(Renderer),
+    ExternalRoutes(Renderer),
     SceneInserted(Renderer, usize),
     SampleRate(Renderer),
     Sound(Renderer, SoundEdit),
@@ -331,7 +332,6 @@ impl Engine {
         let Some(revision) = self.revision.checked_add(1) else {
             return;
         };
-        let next = self.next_track_id;
         let next_take = self.next_take_id;
         let next_cv = self.next_cv_id;
         let next_mix_gesture = self.next_mix_gesture;
@@ -355,7 +355,7 @@ impl Engine {
         fresh.document = crate::transport::preserve_loop(fresh.document, &self.document);
         *self = fresh;
         self.revision = revision;
-        self.next_track_id = next;
+        // A fresh project restarts track IDs. Routing identities and managed generations do not.
         self.next_take_id = next_take;
         self.next_cv_id = next_cv;
         self.next_mix_gesture = next_mix_gesture;
@@ -2132,11 +2132,15 @@ impl Engine {
     }
 
     pub(crate) fn cancel_group(&mut self) -> bool {
-        let Some(target) = self.history.cancel_target().cloned() else {
-            return false;
-        };
-        if self.restore(target, &mut SendChanges::new()).is_err() {
-            return false;
+        match self.history.cancel_target() {
+            Cancel::NotOuter => return false,
+            Cancel::Empty => {}
+            Cancel::Restore(target) => {
+                let target = target.clone();
+                if self.restore(target, &mut SendChanges::new()).is_err() {
+                    return false;
+                }
+            }
         }
         self.history.finish_cancel();
         true
@@ -2163,7 +2167,10 @@ impl Engine {
         previous_grains: Arc<crate::rack::grain::Bindings>,
         pending: Option<PendingEdit<'_>>,
     ) -> Result<(), NotaResult> {
-        if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..))) {
+        if matches!(
+            &self.gate_renderer,
+            Some(RendererHandoff::Sound(..) | RendererHandoff::ExternalRoutes(_))
+        ) {
             self.ensure_renderer()?;
         }
         let revision = self.revision.checked_add(1).ok_or(NotaResult::Unknown)?;
@@ -2199,6 +2206,10 @@ impl Engine {
                 (same_tracks.then(|| sound_edit(old, new)).flatten(), None)
             }
         };
+        let external_routes = same_tracks
+            && self.playing
+            && !self.recording.monitor.enabled()
+            && only_external_midi_sources_changed(old, new);
         let route_replays = if self.playing && same_tracks {
             old["tracks"]
                 .as_array()
@@ -2281,6 +2292,8 @@ impl Engine {
                     SoundEdit::Instrument(track) => GraphClock::Sound(Some(track)),
                     SoundEdit::InstrumentParameter(edit) => GraphClock::InstrumentParameter(edit),
                 }
+            } else if external_routes {
+                GraphClock::ExternalRoutes
             } else if session_gates {
                 GraphClock::SessionGates
             } else if same_tracks && only_audio_routing_fields_changed(old, new) {
@@ -2329,6 +2342,10 @@ impl Engine {
         if let Some(sound_edit) = sound_edit {
             if let Some(renderer) = self.renderer.take() {
                 self.gate_renderer = Some(RendererHandoff::Sound(renderer, sound_edit));
+            }
+        } else if external_routes {
+            if let Some(renderer) = self.renderer.take() {
+                self.gate_renderer = Some(RendererHandoff::ExternalRoutes(renderer));
             }
         } else if session_gates {
             if let Some(renderer) = self.renderer.take() {
@@ -2700,10 +2717,25 @@ impl Engine {
             if let Some(RendererHandoff::Session(previous)) = &mut self.gate_renderer {
                 renderer.continue_gate_audio(previous);
             }
-            renderer.enable_midi_effect_observation();
             renderer
                 .observe_instruments()
                 .map_err(|_| NotaResult::Unknown)?;
+            if matches!(
+                &self.gate_renderer,
+                Some(RendererHandoff::ExternalRoutes(_))
+            ) && let Some(RendererHandoff::ExternalRoutes(mut previous)) =
+                self.gate_renderer.take()
+            {
+                let frame = renderer.position();
+                if previous.position() == frame
+                    && renderer.continue_external_routes_from(&mut previous)
+                {
+                    retained_tracks.extend(0..self.tracks.len());
+                } else {
+                    renderer.seek(frame);
+                }
+            }
+            renderer.enable_midi_effect_observation();
             crate::track_instrument::twin::replay_motion_arms(self, &renderer);
             renderer.enable_device_telemetry(self.runtime.device_telemetry_policy());
             renderer
@@ -2714,8 +2746,8 @@ impl Engine {
                 let (mut previous, inserted) = match handoff {
                     RendererHandoff::Session(previous) => (previous, None),
                     RendererHandoff::SceneInserted(previous, at) => (previous, Some(at)),
-                    RendererHandoff::Sound(..) => {
-                        unreachable!("sound state transferred before observation")
+                    RendererHandoff::Sound(..) | RendererHandoff::ExternalRoutes(_) => {
+                        unreachable!("state transferred before observation")
                     }
                     RendererHandoff::SampleRate(mut previous) => {
                         renderer
@@ -2780,6 +2812,7 @@ impl Engine {
         self.renderer.as_ref().or(match &self.gate_renderer {
             Some(
                 RendererHandoff::Session(renderer)
+                | RendererHandoff::ExternalRoutes(renderer)
                 | RendererHandoff::SampleRate(renderer)
                 | RendererHandoff::SceneInserted(renderer, _)
                 | RendererHandoff::Sound(renderer, _),
@@ -3250,6 +3283,22 @@ fn equal_except(left: &Value, right: &Value, excluded: &[&str]) -> bool {
         .eq(right
             .iter()
             .filter(|(key, _)| !excluded.contains(&key.as_str())))
+}
+
+fn only_external_midi_sources_changed(before: &Value, after: &Value) -> bool {
+    if before == after || !equal_except(before, after, &["tracks"]) {
+        return false;
+    }
+    let (Some(before), Some(after)) = (before["tracks"].as_array(), after["tracks"].as_array())
+    else {
+        return false;
+    };
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(old, new)| {
+            old == new
+                || old["instrument"]["kind"] == 19
+                    && equal_except(old, new, &["midiFrom", "midiFromTracks"])
+        })
 }
 
 fn only_audio_routing_fields_changed(before: &Value, after: &Value) -> bool {

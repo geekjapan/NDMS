@@ -74,6 +74,13 @@ static void history(NotaEngine *engine, int32_t track, const char *name) {
     nota_engine_undo_group_begin(engine);
     assert(nota_track_set_name(engine, track, "cancel") == NOTA_OK);
     assert(!nota_engine_can_redo(engine) && nota_engine_undo_group_cancel(engine));
+    uint64_t unchanged = nota_engine_edit_count(engine);
+    nota_engine_undo_group_begin(engine);
+    nota_engine_undo_group_begin(engine);
+    assert(nota_engine_undo_group_cancel(engine) == 0);
+    assert(nota_engine_undo_group_cancel(engine) == 1);
+    assert(nota_engine_undo_group_cancel(engine) == 0);
+    assert(nota_engine_edit_count(engine) == unchanged && !nota_engine_can_undo(engine));
     assert(nota_engine_can_redo(engine) && nota_engine_redo(engine) == NOTA_OK);
     nota_track_get_name(engine, track, current, sizeof current);
     assert(strcmp(current, "second") == 0 && !nota_engine_can_redo(engine));

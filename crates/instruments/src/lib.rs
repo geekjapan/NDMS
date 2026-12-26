@@ -531,6 +531,23 @@ impl Instrument {
         true
     }
 
+    /// Whether the voice engine can move without moving device-owned readback handles.
+    pub fn can_continue_midi_routing(&self) -> bool {
+        self.device.as_ref().is_none_or(|device| {
+            device.mosaic_readback().is_none()
+                && !matches!(device.synth_scope(), Some(SynthScope::Rhythm(_)))
+        })
+    }
+
+    /// Move voices while leaving the replacement graph's scope and action readers attached.
+    pub fn continue_midi_routing_from(&mut self, previous: &mut Self) {
+        if let (Some(device), Some(actions)) = (&mut previous.device, &mut previous.actions) {
+            actions.drain(|action| device.apply_action(action));
+        }
+        std::mem::swap(&mut self.device, &mut previous.device);
+        std::mem::swap(&mut self.pedals, &mut previous.pedals);
+    }
+
     /// Update a control that was validated for built-in instrument automation.
     pub fn set_automated_parameter(&mut self, index: usize, value: f32) {
         if value.is_finite()

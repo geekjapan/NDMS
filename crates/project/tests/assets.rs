@@ -105,13 +105,14 @@ fn plugin_state_is_content_named_and_only_its_exact_reference_accesses_the_copy(
     let original = ProjectDocument::open(&bundle).unwrap();
     let (document, reference) = original.with_plugin_state(b"abc").unwrap();
     assert_eq!(reference, STATE_NAME);
-    assert!(original.staged_plugin_state(&reference).is_none());
+    assert!(original.staged_plugin_state(&reference).unwrap().is_none());
     assert!(!bundle.join(&reference).exists());
-    let staged = document.staged_plugin_state(&reference).unwrap();
+    let staged = document.staged_plugin_state(&reference).unwrap().unwrap();
     assert_eq!(fs::read(staged).unwrap(), b"abc");
     assert!(
         document
             .staged_plugin_states()
+            .map(Result::unwrap)
             .eq([(reference.as_str(), staged)])
     );
     #[cfg(unix)]
@@ -123,14 +124,17 @@ fn plugin_state_is_content_named_and_only_its_exact_reference_accesses_the_copy(
         &reference.replace('/', "\\"),
         "plugin-states/../state.bin",
     ] {
-        assert!(document.staged_plugin_state(invalid).is_none());
+        assert!(document.staged_plugin_state(invalid).unwrap().is_none());
         assert!(document.resolve_bundle_file(invalid).is_err());
     }
     assert!(document.resolve_sample(&reference).is_err());
     assert_eq!(document.resolve_bundle_file(&reference).unwrap(), staged);
     let (duplicate, duplicate_name) = document.with_plugin_state(b"abc").unwrap();
     assert_eq!(duplicate_name, reference);
-    assert_eq!(duplicate.staged_plugin_state(&reference), Some(staged));
+    assert_eq!(
+        duplicate.staged_plugin_state(&reference).unwrap(),
+        Some(staged)
+    );
 }
 
 #[test]
@@ -139,6 +143,7 @@ fn copying_plugin_state_preserves_snapshot_lifetime_and_refreshes_asset_warnings
     let (staged, reference) = source.with_plugin_state(b"abc").unwrap();
     let temporary = staged
         .staged_plugin_state(&reference)
+        .unwrap()
         .unwrap()
         .to_path_buf();
     let manifest = json!({
@@ -215,7 +220,7 @@ fn staged_state_resolution_rejects_a_replacement_symlink() {
     let outside = tempfile::NamedTempFile::new().unwrap();
     fs::write(outside.path(), b"abc").unwrap();
     let (document, reference) = ProjectDocument::new().with_plugin_state(b"abc").unwrap();
-    let staged = document.staged_plugin_state(&reference).unwrap();
+    let staged = document.staged_plugin_state(&reference).unwrap().unwrap();
     fs::remove_file(staged).unwrap();
     symlink(outside.path(), staged).unwrap();
     assert!(matches!(
@@ -247,7 +252,7 @@ fn replacing_a_shared_plugin_state_preserves_the_duplicate_and_undo_snapshot() {
             manifest["tracks"][1]["instrument"]["state"] = json!(next);
         })
         .unwrap();
-    assert!(detached.staged_plugin_state(&reference).is_none());
+    assert!(detached.staged_plugin_state(&reference).unwrap().is_none());
     let first = detached.manifest()["tracks"][0]["instrument"]["state"]
         .as_str()
         .unwrap();

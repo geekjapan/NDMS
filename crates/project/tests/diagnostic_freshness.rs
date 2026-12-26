@@ -114,7 +114,11 @@ fn note_moves_recheck_staged_file_and_keep_warning_order() {
     assert_eq!(expected.len(), 2);
     assert!(expected[0].starts_with("tracks[0].audioClips[0].sample"));
     assert!(expected[1].starts_with("tracks[0].audioClips[0].loop"));
-    let staged = document.staged_plugin_state(&reference).unwrap().to_owned();
+    let staged = document
+        .staged_plugin_state(&reference)
+        .unwrap()
+        .unwrap()
+        .to_owned();
     fs::remove_file(&staged).unwrap();
     fs::write(&staged, b"modified").unwrap();
     assert!(matches!(

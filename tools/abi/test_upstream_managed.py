@@ -20,22 +20,26 @@ class ProjectMethodsTest(unittest.TestCase):
         self.assertTrue(offline.isdisjoint(project))
         self.assertTrue(set(PROJECT_NOT_RUN).isdisjoint(project))
         self.assertIn("MultiInputRecordTests.Run", project)
+        self.assertIn("SoundFontMosaicTests.Run", project)
         self.assertNotIn("LiveRecordTests.SessionAudioTake", project)
         self.assertNotIn("GlobalRoutingTests.Run", project)
         self.assertFalse(any(case.startswith("Program.") for case in project))
 
-    def test_synthetic_output_keeps_inventory_queries_out_of_the_allowlist(self):
+    def test_synthetic_outputs_and_read_only_route_queries_are_separate(self):
         output = PROJECT_SUITES["project_midi_outputs"]
         self.assertIn("MidiRoutingTests.ArpSessionClipToChannel5", output)
         self.assertIn("MidiRoutingTests.OutputRoleRebind", output)
         self.assertIn("MidiFanInTests.Session", output)
         self.assertIn("ExternalMidiReleaseTests.Run", output)
 
+        self.assertIn("MidiFanInTests.HybridOwnershipHandback", output)
+        self.assertEqual(
+            set(PROJECT_SUITES["project_midi_overview"]),
+            {"MidiRoutingTests.RoutesOverview", "MidiRoutingTests.MultipleSourceOverview"},
+        )
         selected = {case for cases in PROJECT_SUITES.values() for case in cases}
         for method in (
             "MidiRoutingTests.Run",
-            "MidiRoutingTests.RoutesOverview",
-            "MidiRoutingTests.MultipleSourceOverview",
             "MidiFanInTests.Run",
             "RemoteTests.Run",
         ):

@@ -1863,3 +1863,187 @@ fn a_routing_edit_moves_an_already_held_session_voice_and_its_meter() {
     assert_eq!(control.snapshot().active_scene, None);
     assert_eq!(control.snapshot().peak, [0.0; 2]);
 }
+
+#[test]
+fn an_external_midi_cable_edit_chases_sounded_voices_and_keeps_pending_strum_time() {
+    use ndms_engine::{
+        ExternalMidiEvent as MidiEvent, ExternalMidiLive, ExternalMidiOutput, MidiEventKind,
+    };
+
+    struct NoteOns(rtrb::Producer<(u64, u8)>);
+
+    impl ExternalMidiOutput for NoteOns {
+        fn submit(&mut self, _: &[MidiEvent], _: u32) {}
+        fn flush(&mut self) {}
+
+        fn submit_at(&mut self, events: &[MidiEvent], _: u32, start: u64, _: ExternalMidiLive<'_>) {
+            for event in events {
+                if let MidiEventKind::NoteOn {
+                    pitch,
+                    velocity: 1..,
+                    ..
+                } = event.kind
+                {
+                    self.0
+                        .push((start + u64::from(event.frame_offset), pitch))
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    let prepare = |sources: &[usize]| {
+        let document = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"type":1, "instrument":{"kind":18}, "midiEffects":[{"kind":1, "params":[4,7,11,0,0,0,30,1,0,0,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0]}],
+                 "midiClips":[{"startBeat":0,"lengthBeats":8,"active":true,
+                               "notes":[{"pitch":60,"start":0,"length":2,"velocity":0.8}]}]},
+                {"type":1, "instrument":{"kind":0}},
+                {"type":1, "instrument":{"kind":19}, "midiFromTracks":sources}
+            ]
+        })).unwrap();
+        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+        let (tx, rx) = rtrb::RingBuffer::new(16);
+        assert!(renderer.connect_external_midi(2, Box::new(NoteOns(tx))));
+        let instruments = renderer.observe_instruments().unwrap().unwrap();
+        (renderer, rx, instruments)
+    };
+
+    let (before, mut silent, _) = prepare(&[]);
+    let (mut control, mut audio) = connect(before, FIRST);
+    let mut frames = [[0.0; 2]; 128];
+    control.play();
+    for _ in 0..16 {
+        audio.process(&mut frames);
+    }
+    assert!(silent.pop().is_err());
+
+    let (connected, mut notes, instruments) = prepare(&[0, 1]);
+    control
+        .publish_external_routes(revision(1), connected)
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    let mut scope = [0.0; 32];
+    assert!(instruments.scope(0, &mut scope) > 23);
+    assert!(
+        scope[23] > -100.0,
+        "the replacement Twin scope still receives audio"
+    );
+    assert_eq!(notes.pop().unwrap(), (2048, 60));
+    assert_eq!(notes.pop().unwrap(), (2048, 64));
+    assert!(notes.pop().is_err());
+
+    let (reordered, mut notes, _) = prepare(&[1, 0]);
+    control
+        .publish_external_routes(revision(2), reordered)
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    for _ in 0..18 {
+        audio.process(&mut frames);
+    }
+    assert_eq!(notes.pop().unwrap(), (2880, 67));
+    assert_eq!(notes.pop().unwrap(), (4320, 71));
+    assert!(notes.pop().is_err());
+}
+
+#[test]
+fn external_route_edits_keep_accepted_note_and_pedal_releases_from_continued_graphs() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let prepare = |sources: [usize; 2]| {
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "tracks":[
+                    {"type":1, "instrument":{"kind":6}},
+                    {"type":1, "instrument":{"kind":6}},
+                    {"type":1, "instrument":{"kind":19}, "midiFromTracks":sources}
+                ]
+            }))
+            .unwrap();
+        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+        let readback = renderer.observe_instruments().unwrap().unwrap();
+        (renderer, readback)
+    };
+    let wire = |track, kind| {
+        LiveMidiEvent::new(MidiWireEvent {
+            track,
+            kind,
+            frame_offset: 0,
+            role: 0,
+            channel: 0,
+        })
+    };
+    let (first, _) = prepare([0, 1]);
+    let (mut control, mut audio) = connect(first, FIRST);
+    control.play();
+    for revision in (1..4).map(revision) {
+        let (graph, _) = prepare([0, 1]);
+        control.publish(revision, graph).unwrap();
+    }
+    let (last, readback) = prepare([0, 1]);
+    control.publish(revision(4), last).unwrap();
+    let mut frames = [[0.0; 2]; 128];
+    audio.process(&mut frames);
+    assert_eq!(control.snapshot().stamp, revision(4));
+    let note_on = |track, pitch| {
+        wire(
+            track,
+            LiveMidiKind::NoteOn {
+                note_id: (1 << 63) | u64::from(pitch),
+                pitch,
+                velocity: 100,
+            },
+        )
+    };
+    let note_off = |track, pitch| {
+        wire(
+            track,
+            LiveMidiKind::NoteOff {
+                note_id: (1 << 63) | u64::from(pitch),
+                pitch,
+                velocity: 0,
+            },
+        )
+    };
+    let pedal = |value| {
+        wire(
+            1,
+            LiveMidiKind::ControlChange {
+                controller: 64,
+                value,
+            },
+        )
+    };
+    control
+        .enqueue_live_midi(revision(4), &[note_on(0, 60), note_on(1, 64), pedal(127)])
+        .unwrap();
+    audio.process(&mut frames);
+    assert_eq!(readback.sounding_notes(0), Some([1 << 60, 0]));
+    assert_eq!(readback.sounding_notes(1), Some([0, 1]));
+    assert_eq!(control.delivered_controller(1, 64), Some(1.0));
+
+    control
+        .enqueue_live_midi(revision(4), &[note_off(0, 60)])
+        .unwrap();
+    let (second, _) = prepare([1, 0]);
+    control
+        .publish_external_routes(revision(5), second)
+        .unwrap();
+    control
+        .enqueue_live_midi(revision(5), &[note_off(1, 64), pedal(0), note_on(1, 65)])
+        .unwrap();
+    let (third, readback) = prepare([0, 1]);
+    control.publish_external_routes(revision(6), third).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert_eq!(control.snapshot().stamp, revision(4));
+    assert_eq!(control.live_midi_stats().stale_batches, 0);
+    assert_eq!(control.reclaim(), 4);
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert_eq!(control.snapshot().stamp, revision(6));
+    assert_eq!(readback.sounding_notes(0), Some([0; 2]));
+    assert_eq!(readback.sounding_notes(1), Some([0; 2]));
+    assert_eq!(control.delivered_controller(1, 64), Some(0.0));
+    assert_eq!(control.live_midi_stats().stale_batches, 1);
+}

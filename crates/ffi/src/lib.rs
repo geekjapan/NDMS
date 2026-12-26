@@ -134,6 +134,11 @@ struct EngineSlot {
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
 static ENGINES: LazyLock<Mutex<HashMap<usize, Arc<EngineSlot>>>> = LazyLock::new(Mutex::default);
 static DATA_DIR: Mutex<Option<CString>> = Mutex::new(None);
+static DATA_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn data_dir_generation() -> usize {
+    DATA_GENERATION.load(Ordering::Acquire)
+}
 thread_local! {
     static DATA_DIR_RETURN: RefCell<CString> = RefCell::new(CString::default());
 }
@@ -265,14 +270,19 @@ pub unsafe extern "C" fn nota_set_data_dir(path: *const c_char) -> NotaResult {
             Ok(dir) => dir,
             Err(_) => return NotaResult::Unknown,
         };
-        if path.is_null() {
-            *dir = None;
+        let next = if path.is_null() {
+            None
         } else {
             let path = unsafe { CStr::from_ptr(path) };
             if path.to_str().is_err() {
                 return NotaResult::InvalidArg;
             }
-            *dir = (!path.is_empty()).then(|| path.to_owned());
+            (!path.is_empty()).then(|| path.to_owned())
+        };
+        if *dir != next {
+            *dir = next;
+            DATA_GENERATION.fetch_add(1, Ordering::Release);
+            import::sf2::forget_imports();
         }
         NotaResult::Ok
     })

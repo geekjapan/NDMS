@@ -157,6 +157,7 @@ fn open_file(_path: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 mod windows {
+    use super::{Component, Path};
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io;
@@ -165,7 +166,7 @@ mod windows {
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     };
-    use std::path::{Component, Path, Prefix};
+    use std::path::Prefix;
     use std::ptr::null_mut;
 
     use windows_sys::Wdk::{

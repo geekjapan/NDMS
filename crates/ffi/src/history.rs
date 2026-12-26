@@ -12,6 +12,12 @@ struct Group<T> {
     prior_redo: Vec<T>,
 }
 
+pub(crate) enum Cancel<T> {
+    NotOuter,
+    Empty,
+    Restore(T),
+}
+
 pub(crate) struct History<T> {
     undo: VecDeque<T>,
     redo: Vec<T>,
@@ -169,19 +175,25 @@ impl<T: Clone> History<T> {
         }
     }
 
-    pub(crate) fn cancel_target(&mut self) -> Option<&T> {
-        let group = self.group.as_ref()?;
-        if group.depth == 1 && group.recorded {
-            self.undo.back()
-        } else {
+    pub(crate) fn cancel_target(&mut self) -> Cancel<&T> {
+        let Some(group) = &self.group else {
+            return Cancel::NotOuter;
+        };
+        if group.depth > 1 {
             self.end_group();
-            None
+            return Cancel::NotOuter;
         }
+        if !group.recorded {
+            return Cancel::Empty;
+        }
+        self.undo.back().map_or(Cancel::NotOuter, Cancel::Restore)
     }
 
     pub(crate) fn finish_cancel(&mut self) {
         if let Some(group) = self.group.take() {
-            self.undo.pop_back();
+            if group.recorded {
+                self.undo.pop_back();
+            }
             self.redo = group.prior_redo;
         }
     }

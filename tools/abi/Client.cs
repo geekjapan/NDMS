@@ -83,6 +83,10 @@ var stale = engine.Tracks.AddAudio();
 engine.Reset();
 var current = engine.Tracks.AddAudio();
 Require(!stale.IsAvailable && current.IsAvailable && current.Id != stale.Id);
+engine.Reset();
+var replacement = engine.Tracks.AddAudio();
+Require(replacement.Id == current.Id && !current.IsAvailable && replacement.IsAvailable);
+Require(!current.TryGetSnapshot(out _) && !engine.Tracks.Contains(current));
 engine.Dispose();
 Require(engine.IsDisposed);
 

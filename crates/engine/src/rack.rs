@@ -95,6 +95,10 @@ impl TrackInstrument {
         matches!(self, Self::ExternalMidi(Some(output)) if output.preserve_live_edges())
     }
 
+    pub(crate) fn output_manages_note_releases(&self) -> bool {
+        matches!(self, Self::ExternalMidi(Some(output)) if output.manages_note_releases())
+    }
+
     pub(crate) fn suppress_midi_note_replays(&self) -> bool {
         matches!(self, Self::ExternalMidi(Some(output)) if output.suppress_note_replays())
     }
@@ -414,6 +418,20 @@ impl TrackMidi {
         self.stages
             .iter()
             .all(|stage| !matches!(stage, MidiStage::Custom(_)))
+    }
+
+    pub(crate) fn continue_midi_routing_from(&mut self, previous: &mut Self) {
+        for (next, old) in self.stages.iter_mut().zip(&mut previous.stages) {
+            match (next, old) {
+                (MidiStage::Leaf(_, next), MidiStage::Leaf(_, old)) => {
+                    next.continue_midi_routing_from(old);
+                }
+                (MidiStage::Rack(_, next), MidiStage::Rack(_, old)) => {
+                    next.continue_midi_routing_from(old);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn capture_held_boundaries(&mut self) {

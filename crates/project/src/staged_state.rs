@@ -5,7 +5,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -19,7 +19,6 @@ pub(crate) struct StagedState {
     _directory: Arc<tempfile::TempDir>,
     path: PathBuf,
     size: u64,
-    pub(crate) bytes: Option<Arc<[u8]>>,
 }
 
 impl StagedState {
@@ -74,7 +73,6 @@ impl StagedState {
             _directory: directory,
             path,
             size: bytes.len() as u64,
-            bytes: None,
         })
     }
 
@@ -102,6 +100,97 @@ impl StagedState {
         let path = self.resolve()?;
         let file = File::open(&path).map_err(|source| ProjectError::io(&path, source))?;
         verify_contents(other, file, self.size, reference)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum StagedPluginState {
+    File(StagedState),
+    Retained(Arc<RetainedState>),
+}
+
+#[derive(Debug)]
+pub(crate) struct RetainedState {
+    bytes: Box<[u8]>,
+    directory: Arc<tempfile::TempDir>,
+    file: OnceLock<StagedState>,
+}
+
+impl StagedPluginState {
+    pub(crate) fn new(
+        bytes: &[u8],
+        directory: Arc<tempfile::TempDir>,
+        retain_bytes: bool,
+    ) -> Result<Self, ProjectError> {
+        if retain_bytes && bytes.len() <= 64 * 1024 {
+            // Consecutive Twin edits supersede most revisions before anything needs a file.
+            Ok(Self::Retained(Arc::new(RetainedState {
+                bytes: bytes.into(),
+                directory,
+                file: OnceLock::new(),
+            })))
+        } else {
+            StagedState::new_in(bytes, directory).map(Self::File)
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::File(_) => None,
+            Self::Retained(state) => Some(&state.bytes),
+        }
+    }
+
+    pub(crate) fn staged_file(&self) -> Result<&StagedState, ProjectError> {
+        match self {
+            Self::File(file) => Ok(file),
+            Self::Retained(state) => {
+                if let Some(file) = state.file.get() {
+                    return Ok(file);
+                }
+                let file = StagedState::new_in(&state.bytes, Arc::clone(&state.directory))?;
+                Ok(state.file.get_or_init(|| file))
+            }
+        }
+    }
+
+    pub(crate) fn verify_input(&self, bytes: &[u8], reference: &str) -> Result<(), ProjectError> {
+        match self {
+            Self::Retained(state) if state.file.get().is_none() => {
+                if state.bytes.as_ref() != bytes {
+                    return Err(ProjectError::PluginStateCollision(reference.to_owned()));
+                }
+                Ok(())
+            }
+            _ => verify_contents(
+                &self.staged_file()?.resolve()?,
+                bytes,
+                bytes.len() as u64,
+                reference,
+            ),
+        }
+    }
+
+    pub(crate) fn verify_against(&self, path: &Path, reference: &str) -> Result<(), ProjectError> {
+        match self {
+            Self::Retained(state) if state.file.get().is_none() => verify_contents(
+                path,
+                state.bytes.as_ref(),
+                state.bytes.len() as u64,
+                reference,
+            ),
+            _ => self.staged_file()?.verify_against(path, reference),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ProjectError> {
+        match self {
+            Self::File(file) => file.resolve().map(drop),
+            Self::Retained(state) => state
+                .file
+                .get()
+                .map_or(Ok(()), |file| file.resolve().map(drop)),
+        }
     }
 }
 
@@ -136,4 +225,43 @@ fn contents_match(path: &Path, mut expected: impl Read, mut size: u64) -> io::Re
         size -= length as u64;
     }
     Ok(file.read(&mut actual[..1])? == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_plugin_state_retries_materialization_after_io_failure() {
+        let (document, reference) = crate::ProjectDocument::new()
+            .stage_plugin_state(b"synthetic state", true)
+            .unwrap();
+        let directory = document.state_directory.as_ref().unwrap();
+        fs::remove_dir(directory.path()).unwrap();
+        assert!(document.staged_plugin_state("missing").unwrap().is_none());
+        assert!(document.staged_plugin_state(&reference).is_err());
+        let mut entries = document.staged_plugin_states();
+        assert!(entries.next().unwrap().is_err());
+        assert!(entries.next().is_none());
+        drop(entries);
+        assert_eq!(
+            document.staged_plugin_bytes(&reference),
+            Some(b"synthetic state".as_slice())
+        );
+
+        fs::create_dir(directory.path()).unwrap();
+        let snapshot = document.clone();
+        let path = document
+            .staged_plugin_state(&reference)
+            .unwrap()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            snapshot.staged_plugin_states().next().unwrap().unwrap(),
+            (reference.as_str(), path.as_path())
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"synthetic state");
+        drop(document);
+        assert_eq!(fs::read(path).unwrap(), b"synthetic state");
+    }
 }
