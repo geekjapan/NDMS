@@ -199,18 +199,14 @@ impl Desktop {
         let output = self.playback.output.as_mut().map(|output| output.control());
         let Some(control) = output else {
             self.playback.typing = Typing::default();
-            #[cfg(target_os = "macos")]
             self.device_editor.editor_input(ctx, None);
             return;
         };
         typing.bind(control, ready.map(|w| &w.session), keys);
         let enabled = !typing.armed.is_empty();
-        #[cfg(target_os = "macos")]
         let editor = self
             .device_editor
             .editor_input(ctx, enabled.then_some(&keys));
-        #[cfg(not(target_os = "macos"))]
-        let editor: Option<Vec<ndms_plugins::EditorKeyEvent>> = None;
         if !enabled {
             return;
         }

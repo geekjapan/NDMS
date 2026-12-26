@@ -28,12 +28,10 @@ impl Grants {
                 &mut self.permissions.saved_state,
                 "Share and restore saved plug-in state",
             );
-            if cfg!(target_os = "macos") {
-                ui.checkbox(
-                    &mut self.permissions.editors,
-                    "Review native plug-in editor requests",
-                );
-            }
+            ui.checkbox(
+                &mut self.permissions.editors,
+                "Review native plug-in editor requests",
+            );
         });
     }
 

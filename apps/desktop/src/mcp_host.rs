@@ -562,6 +562,7 @@ impl Desktop {
             &self.analysis,
             &mut workspace.session,
             self.recording.busy(),
+            #[cfg(unix)]
             &mut self.mcp.host.mosaic,
         );
         if showed {

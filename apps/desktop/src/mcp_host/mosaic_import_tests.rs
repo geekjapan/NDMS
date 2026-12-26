@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 use ndms_engine::Renderer;
@@ -13,6 +14,7 @@ use super::*;
 #[path = "../../../../crates/mcp/tests/support/synthetic_sf2.rs"]
 mod soundfont_fixture;
 
+#[cfg(unix)]
 #[test]
 fn mosaic_import_file_authority_rejects_links_and_unselected_dependencies() {
     let root = tempfile::tempdir().unwrap();
@@ -34,7 +36,15 @@ fn mosaic_import_file_authority_rejects_links_and_unselected_dependencies() {
         dependencies: BTreeMap::new(),
     };
     assert!(inputs.add_dependencies(vec![outside]).is_err());
-    assert!(inputs.open_dependency("selected.wav").unwrap().is_none());
+    assert!(
+        inputs
+            .open()
+            .unwrap()
+            .1
+            .open("selected.wav")
+            .unwrap()
+            .is_none()
+    );
     assert!(
         inputs
             .add_dependencies(vec![pack.join("../unapproved.wav")])
@@ -43,10 +53,50 @@ fn mosaic_import_file_authority_rejects_links_and_unselected_dependencies() {
     inputs
         .add_dependencies(vec![sample, pack.join("link.wav")])
         .unwrap();
-    assert!(inputs.open_dependency("selected.wav").unwrap().is_some());
-    assert!(inputs.open_dependency("link.wav").is_err());
+    let (_, dependencies) = inputs.open().unwrap();
+    assert!(dependencies.open("selected.wav").unwrap().is_some());
+    assert!(dependencies.open("link.wav").is_err());
     assert!(open_file(&base.join("link-dir/selected.wav")).is_err());
     assert!(open_file(&pack).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn mosaic_import_windows_rejects_unapproved_and_linked_files() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(fixture.path()).unwrap();
+    let pack = base.join("pack");
+    fs::create_dir(&pack).unwrap();
+    let source = pack.join("entry.sfz");
+    let outside = base.join("unapproved.wav");
+    let linked = pack.join("linked.wav");
+    fs::write(&source, "").unwrap();
+    fs::write(&outside, "").unwrap();
+    fs::hard_link(&outside, &linked).unwrap();
+
+    let mut inputs = Inputs {
+        source,
+        format: MosaicImportFormat::Sfz,
+        dependencies: BTreeMap::new(),
+    };
+    assert!(inputs.add_dependencies(vec![outside]).is_err());
+    assert!(
+        inputs
+            .add_dependencies(vec![pack.join("..\\unapproved.wav")])
+            .is_err()
+    );
+    assert!(
+        inputs
+            .add_dependencies(vec![pack.join("entry.sfz:hidden")])
+            .is_err()
+    );
+    inputs.add_dependencies(vec![linked.clone()]).unwrap();
+    let (_, dependencies) = inputs.open().unwrap();
+    assert!(dependencies.open("unapproved.wav").unwrap().is_none());
+    assert!(dependencies.open("../unapproved.wav").unwrap().is_none());
+    assert!(dependencies.open("linked.wav").is_err());
+    inputs.source = linked;
+    assert!(inputs.open().is_err());
 }
 
 #[test]
@@ -70,8 +120,10 @@ fn mosaic_import_saved_projects_reopen_and_render_without_source_files() {
                 MosaicImportOptions::Sf2("Synthetic".into())
             }
             MosaicImportFormat::Sfz => {
-                fs::write(&inputs.source, "<region> sample=original.wav key=60").unwrap();
-                let wav = root.join("original.wav");
+                fs::write(&inputs.source, "<region> sample=layers/original.wav key=60").unwrap();
+                let layers = root.join("layers");
+                fs::create_dir(&layers).unwrap();
+                let wav = layers.join("original.wav");
                 Audio {
                     sample_rate: 48_000,
                     frames: (0..4800)
@@ -97,14 +149,17 @@ fn mosaic_import_saved_projects_reopen_and_render_without_source_files() {
         let target = session
             .prepare_mosaic_program(session.stamp(), session.track_id(0))
             .unwrap();
-        let edit = prepare_local_mosaic_import(
-            target,
-            &options,
-            open_file(&inputs.source).unwrap(),
-            |name| inputs.open_dependency(name),
-            || false,
-        )
-        .unwrap();
+        let edit = {
+            let (source, dependencies) = inputs.open().unwrap();
+            prepare_local_mosaic_import(
+                target,
+                &options,
+                source,
+                |name| dependencies.open(name),
+                || false,
+            )
+            .unwrap()
+        };
         edit.commit(&mut session).unwrap();
         let render = |document: &ProjectDocument| {
             Renderer::prepare(document, 48_000)

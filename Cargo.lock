@@ -3008,6 +3008,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-normalization",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3256,6 +3257,8 @@ dependencies = [
  "serde_json",
  "vst",
  "windows-sys 0.61.2",
+ "winit",
+ "x11rb",
 ]
 
 [[package]]

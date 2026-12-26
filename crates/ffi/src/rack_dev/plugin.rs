@@ -546,7 +546,7 @@ pub extern "C" fn nota_rackdev_open_chain_device_editor(
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rack_open_chain_instrument_editor(
     e: *mut NotaEngine,
@@ -564,7 +564,7 @@ pub extern "C" fn nota_rack_open_chain_instrument_editor(
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_rackdev_open_chain_instrument_editor(
     e: *mut NotaEngine,

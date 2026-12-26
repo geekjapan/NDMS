@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{NotaEngine, access, guarded};
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_timed_events_selftest(handle: *mut NotaEngine) -> i32 {
     if !access(handle, false, false, |_| true) {
@@ -20,7 +20,7 @@ pub extern "C" fn nota_engine_timed_events_selftest(handle: *mut NotaEngine) -> 
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_articulation_selftest(handle: *mut NotaEngine) -> i32 {
     if !access(handle, false, false, |_| true) {

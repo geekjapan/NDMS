@@ -35,7 +35,7 @@ pub(super) struct PluginInspector {
     #[cfg(target_os = "macos")]
     catalog: Option<Result<Vec<PluginDescriptor>, String>>,
     editor: Option<ActiveEditor>,
-    pending_open: Option<Target>,
+    pending_open: Option<(Target, bool)>,
     approval: Option<HostedApproval>,
     allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
@@ -49,7 +49,6 @@ struct ActiveEditor {
     phase: Phase,
     mcp: Option<HostRequest>,
     parameters: Vec<(ParameterInfo, f32)>,
-    #[cfg(target_os = "macos")]
     claims: Vec<i32>,
     claim_version: u64,
     keys: Vec<ndms_plugins::EditorKeyEvent>,
@@ -83,13 +82,9 @@ enum NativeWindow {
 }
 
 enum HostCommand {
-    #[cfg(target_os = "macos")]
     Claims(u64, Vec<i32>),
     Reopen,
-    SetParameter {
-        id: u32,
-        value: f32,
-    },
+    SetParameter { id: u32, value: f32 },
     Save,
     Close,
 }
@@ -118,7 +113,6 @@ enum HostEvent {
 }
 
 impl super::DeviceEditor {
-    #[cfg(target_os = "macos")]
     pub(crate) fn editor_input(
         &mut self,
         ctx: &Context,
@@ -215,12 +209,12 @@ impl PluginInspector {
             }
         }
 
-        if let Some(target) = self.pending_open.take()
+        if let Some((target, native_first)) = self.pending_open.take()
             && self.editor.is_none()
             && let Some(session) = session.filter(|session| target.matches(session, &self.binaries))
         {
             let device = target.device;
-            match start_editor(session, target, false) {
+            match start_editor(session, target, native_first) {
                 Ok(editor) => {
                     self.editor = Some(editor);
                     self.notice = None;
@@ -278,7 +272,7 @@ impl PluginInspector {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 if !matches!(editor.phase, Phase::Saving | Phase::Closing) {
-                    editor.phase = if editor.target.binary.is_some() {
+                    editor.phase = if !editor.parameters.is_empty() {
                         Phase::Parameters(if open {
                             NativeWindow::Open
                         } else {
@@ -300,6 +294,9 @@ impl PluginInspector {
                 editor.parameters = values;
                 editor.phase = if let Some(error) = native_error {
                     self.notice = Some((device, error));
+                    Phase::Parameters(NativeWindow::Unavailable)
+                } else if cfg!(target_os = "linux") {
+                    // Parameter-only workers never receive access to the X display.
                     Phase::Parameters(NativeWindow::Unavailable)
                 } else {
                     Phase::Parameters(NativeWindow::Closed)
@@ -496,7 +493,7 @@ impl PluginInspector {
                     }));
                 }
                 Phase::EditorOpen | Phase::EditorClosed | Phase::Parameters(_) => {
-                    let can_open_window = cfg!(target_os = "macos")
+                    let can_open_window = supports_native_editor(plugin)
                         && matches!(
                             editor.phase,
                             Phase::EditorClosed | Phase::Parameters(NativeWindow::Closed)
@@ -547,23 +544,38 @@ impl PluginInspector {
                     }
                 }
             }
-        } else if ui
-            .button(if plugin == APPROVED {
-                "Open Apple Lowpass editor"
-            } else {
-                "Edit plug-in parameters"
-            })
-            .clicked()
-        {
+        } else {
+            let parameters = ui
+                .button(if plugin == APPROVED {
+                    "Open Apple Lowpass editor"
+                } else {
+                    "Edit plug-in parameters"
+                })
+                .clicked();
+            let native = cfg!(target_os = "linux")
+                && supports_native_editor(plugin)
+                && ui
+                    .button("Open native window")
+                    .on_hover_text(
+                        "Allow this plug-in to access your X11 display for this editor session.",
+                    )
+                    .clicked();
+            if !parameters && !native {
+                return;
+            }
             match Target::from_card(session, track, card, plugin, binary) {
                 Ok(target) => {
-                    self.pending_open = Some(target);
+                    self.pending_open = Some((target, native));
                     ui.ctx().request_repaint();
                 }
                 Err(error) => self.notice = Some((card.id, error)),
             }
         }
     }
+}
+
+fn supports_native_editor(plugin: PluginId) -> bool {
+    cfg!(target_os = "macos") || plugin.binary_format().is_some()
 }
 
 pub(super) fn supported(card: Card<'_>) -> bool {
@@ -673,7 +685,6 @@ fn start_editor(
         phase: Phase::Opening,
         mcp: None,
         parameters: Vec::new(),
-        #[cfg(target_os = "macos")]
         claims: Vec::new(),
         claim_version: 0,
         keys: Vec::new(),
@@ -729,6 +740,9 @@ fn run_editor(
     }
     let worker = worker("ndms-plugin-host")?;
     let mut host = match binary {
+        Some(binary) if native_first => {
+            PluginHost::open_binary_for_editor(&worker, plugin, binary, 48_000, WORKER_TIMEOUT)
+        }
         Some(binary) => PluginHost::open_binary(&worker, plugin, binary, 48_000, WORKER_TIMEOUT),
         None if plugin == APPROVED => PluginHost::open(&worker, plugin, 48_000, WORKER_TIMEOUT),
         None => {
@@ -774,10 +788,7 @@ fn run_editor(
     if event.send(initial_event).is_err() {
         return host.close().map_err(|error| error.to_string());
     }
-    #[cfg(target_os = "macos")]
     let (mut claimed, mut version) = (Vec::new(), 0);
-    #[cfg(not(target_os = "macos"))]
-    let (claimed, version) = (Vec::new(), 0);
     loop {
         let delay = if open && !claimed.is_empty() {
             Duration::from_millis(12)
@@ -785,7 +796,6 @@ fn run_editor(
             POLL
         };
         match commands.recv_timeout(delay) {
-            #[cfg(target_os = "macos")]
             Ok(HostCommand::Claims(next, tokens)) => {
                 version = next;
                 claimed = tokens;

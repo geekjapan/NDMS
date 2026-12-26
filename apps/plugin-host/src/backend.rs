@@ -40,7 +40,6 @@ pub trait PluginBackend {
     fn processing_status(&self) -> Option<ndms_plugins::ProcessingStatus> {
         None
     }
-    #[cfg(target_os = "macos")]
     fn set_editor_visible(&mut self, _visible: bool) {}
     fn state(&mut self) -> Result<PluginState, PluginError>;
     fn restore(&mut self, state: &PluginState) -> Result<(), PluginError>;
@@ -56,15 +55,18 @@ pub trait PluginBackend {
             "this backend does not expose an editor window".into(),
         ))
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "macos"))]
+    fn attach_editor(&mut self, _parent: &crate::editor::Parent) -> Result<(), PluginError> {
+        Err(PluginError::Rejected(
+            "this backend does not expose an editor window".into(),
+        ))
+    }
     fn detach_editor(&mut self) {}
-    #[cfg(target_os = "macos")]
     fn idle_editor(&mut self) {}
     #[cfg(target_os = "macos")]
     fn editor_target(&self) -> Option<objc2_audio_toolbox::AudioUnit> {
         None
     }
-    #[cfg(target_os = "macos")]
     fn notify_editor(&self, _id: Option<u32>) -> Result<(), PluginError> {
         Ok(())
     }

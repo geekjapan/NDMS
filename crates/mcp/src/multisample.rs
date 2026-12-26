@@ -62,6 +62,9 @@ pub(crate) fn parse(
     let dry_run = args["dryRun"].as_bool().unwrap_or(true);
     let save_presets = !dry_run && args["savePresets"] == true;
     if save_presets && !allow_save {
+        if cfg!(windows) {
+            return Err("Saving Mosaic presets from multisamples is unsupported on Windows".into());
+        }
         return Err("Mosaic preset saving requires the owner to share the selected Samples and Mosaic Packs folders".into());
     }
     let instrument = args["instrument"]

@@ -55,7 +55,7 @@ mod stereo_measure;
 pub use stereo_measure::{StereoMaster, StereoMeasure, StereoReadback};
 mod streaming;
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub mod release_diagnostics;
 pub use streaming::{
     MAX_STREAMED_CLIPS, StreamingCancellation, StreamingObserver, StreamingPolicy, StreamingStats,

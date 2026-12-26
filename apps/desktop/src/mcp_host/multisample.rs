@@ -8,6 +8,7 @@ use ndms_session::ProjectSession;
 
 use crate::analysis::AnalysisPanel;
 
+#[cfg(unix)]
 use super::mosaic_packs::{
     self,
     generated::{Destination, GeneratedWrite},
@@ -21,8 +22,15 @@ pub(super) struct Reviews {
 
 struct Staging {
     references: Vec<String>,
+    #[cfg(unix)]
     destination: Option<Destination>,
-    result: mpsc::Receiver<(PreparedMultisample, Option<GeneratedWrite>)>,
+    result: mpsc::Receiver<Staged>,
+}
+
+struct Staged {
+    edit: PreparedMultisample,
+    #[cfg(unix)]
+    files: Option<GeneratedWrite>,
 }
 
 impl Reviews {
@@ -40,7 +48,7 @@ impl Reviews {
         analysis: &AnalysisPanel,
         session: &mut ProjectSession,
         recording_busy: bool,
-        library: &mut mosaic_packs::Reviews,
+        #[cfg(unix)] library: &mut mosaic_packs::Reviews,
     ) -> (bool, bool) {
         let stamp = session.stamp();
         let authorized = |references: &[String]| {
@@ -50,26 +58,28 @@ impl Reviews {
                     .all(|reference| analysis.mcp_sample_candidate(reference).is_some())
         };
         if let Some(job) = self.staging.take() {
-            let allowed = authorized(&job.references)
+            let allowed = authorized(&job.references);
+            #[cfg(unix)]
+            let allowed = allowed
                 && job
                     .destination
                     .as_ref()
                     .is_none_or(|destination| destination.still_approved(library));
             return match job.result.try_recv() {
-                Ok((edit, files)) if allowed => {
-                    let result = if let Some(files) = files {
-                        let result = edit.commit_with_presets(session, || files.publish());
+                Ok(staged) if allowed => {
+                    #[cfg(unix)]
+                    if let Some(files) = staged.files {
+                        let result = staged.edit.commit_with_presets(session, || files.publish());
                         if result.is_ok() {
                             library.refresh_generated(ctx);
                         }
-                        result
-                    } else {
-                        edit.commit(session)
-                    };
+                        return (true, result.is_ok_and(|new_stamp| new_stamp != stamp));
+                    }
+                    let result = staged.edit.commit(session);
                     (true, result.is_ok_and(|new_stamp| new_stamp != stamp))
                 }
-                Ok((edit, _)) => {
-                    edit.reject(HostRequestError::Disconnected);
+                Ok(staged) => {
+                    staged.edit.reject(HostRequestError::Disconnected);
                     (true, false)
                 }
                 Err(mpsc::TryRecvError::Empty) if allowed => {
@@ -93,6 +103,12 @@ impl Reviews {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return (true, false);
         }
+        #[cfg(not(unix))]
+        if spec.save_presets {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return (true, false);
+        }
+        #[cfg(unix)]
         let destination = if spec.save_presets {
             let Some(destination) = library.save_destination() else {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -136,6 +152,7 @@ impl Reviews {
                     ui.label("Add a Mosaic track to the current project.");
                 }
             }
+            #[cfg(unix)]
             if let Some(destination) = &destination {
                 ui.label("Save presets and copies of their samples in new library folders.");
                 ui.label(format!(
@@ -177,26 +194,33 @@ impl Reviews {
                 if let Ok(work) = request.prepare_multisample(session) {
                     let (sender, result) = mpsc::channel();
                     let ctx = ctx.clone();
+                    #[cfg(unix)]
                     let approved_destination = destination.clone();
                     if std::thread::Builder::new()
                         .name("ndms-mcp-multisample".into())
                         .spawn(move || {
-                            if let Ok(prepared) = work.prepare(sources) {
-                                let staged = approved_destination
+                            if let Ok(edit) = work.prepare(sources) {
+                                #[cfg(unix)]
+                                let files = approved_destination
                                     .map(|destination| {
                                         GeneratedWrite::stage(
                                             destination,
-                                            prepared.generated_presets(),
-                                            || prepared.is_cancelled(),
+                                            edit.generated_presets(),
+                                            || edit.is_cancelled(),
                                         )
                                     })
                                     .transpose();
-                                match staged {
-                                    Ok(files) => {
-                                        let _ = sender.send((prepared, files));
-                                    }
-                                    Err(_) => prepared.reject(HostRequestError::Failed),
-                                }
+                                #[cfg(unix)]
+                                let Ok(files) = files else {
+                                    edit.reject(HostRequestError::Failed);
+                                    ctx.request_repaint();
+                                    return;
+                                };
+                                let _ = sender.send(Staged {
+                                    edit,
+                                    #[cfg(unix)]
+                                    files,
+                                });
                             }
                             ctx.request_repaint();
                         })
@@ -204,6 +228,7 @@ impl Reviews {
                     {
                         self.staging = Some(Staging {
                             references,
+                            #[cfg(unix)]
                             destination,
                             result,
                         });

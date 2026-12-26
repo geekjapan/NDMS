@@ -56,13 +56,14 @@ impl Permission {
         id: PluginId,
         rate: u32,
         bytes: &[u8],
+        editor: bool,
     ) -> Result<PluginHost, NotaResult> {
         let approved = self
             .approved
             .as_ref()
             .filter(|grant| grant.id == id)
             .ok_or(NotaResult::InvalidArg)?;
-        approved.open(rate, bytes)
+        approved.open(rate, bytes, editor)
     }
 
     fn stage(
@@ -114,7 +115,7 @@ impl Permission {
             binary: pending.binary.approve(),
             worker: pending.worker,
         };
-        let host = approved.open(rate, &[])?;
+        let host = approved.open(rate, &[], false)?;
         if !host.info().instrument {
             return Err(NotaResult::InvalidArg);
         }
@@ -126,10 +127,10 @@ impl Permission {
 }
 
 impl Approved {
-    fn open(&self, rate: u32, bytes: &[u8]) -> Result<PluginHost, NotaResult> {
+    fn open(&self, rate: u32, bytes: &[u8], editor: bool) -> Result<PluginHost, NotaResult> {
         let mut host = self
             .worker
-            .open_binary(self.id, &self.binary, rate, TIMEOUT)
+            .open_binary(self.id, &self.binary, rate, TIMEOUT, editor)
             .map_err(|_| NotaResult::InvalidArg)?;
         if !host.info().instrument {
             return Err(NotaResult::InvalidArg);

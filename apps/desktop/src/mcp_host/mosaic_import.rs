@@ -76,12 +76,14 @@ impl Inputs {
             }
             let name = relative
                 .to_str()
-                .ok_or("Dependency names must use UTF-8.")?;
+                .ok_or("Dependency names must use UTF-8.")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
             if name.len() > 1024 || name.contains(['\\', ':']) || name.chars().any(char::is_control)
             {
                 return Err("A dependency name is outside the SFZ path limits.");
             }
-            let name = name.replace(std::path::MAIN_SEPARATOR, "/");
+            #[cfg(windows)]
+            let path = relative.to_owned();
             dependencies.insert(name, path);
         }
         if dependencies.len() > MAX_DEPENDENCIES {
@@ -91,11 +93,35 @@ impl Inputs {
         Ok(())
     }
 
-    fn open_dependency(&self, name: &str) -> io::Result<Option<File>> {
-        self.dependencies
-            .get(name)
-            .map(|path| open_file(path))
-            .transpose()
+    fn open(&self) -> io::Result<(File, Dependencies<'_>)> {
+        #[cfg(windows)]
+        let (source, root) = windows::open_source(&self.source)?;
+        #[cfg(not(windows))]
+        let source = open_file(&self.source)?;
+        Ok((
+            source,
+            Dependencies {
+                selected: &self.dependencies,
+                #[cfg(windows)]
+                root,
+            },
+        ))
+    }
+}
+
+struct Dependencies<'a> {
+    selected: &'a BTreeMap<String, PathBuf>,
+    #[cfg(windows)]
+    root: File,
+}
+
+impl Dependencies<'_> {
+    fn open(&self, name: &str) -> io::Result<Option<File>> {
+        #[cfg(windows)]
+        let open = |path: &PathBuf| windows::open_dependency(&self.root, path);
+        #[cfg(not(windows))]
+        let open = |path: &PathBuf| open_file(path);
+        self.selected.get(name).map(open).transpose()
     }
 }
 
@@ -124,9 +150,175 @@ fn open_file(path: &Path) -> io::Result<File> {
     Err(io::ErrorKind::InvalidInput.into())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_file(_path: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
+    use std::path::{Component, Path, Prefix};
+    use std::ptr::null_mut;
+
+    use windows_sys::Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+        },
+    };
+    use windows_sys::Win32::{
+        Foundation::{
+            OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+        },
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, GetDriveTypeW,
+            GetFileInformationByHandle, SYNCHRONIZE,
+        },
+        System::{
+            IO::IO_STATUS_BLOCK,
+            WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
+        },
+    };
+
+    const DIRECTORY_ACCESS: u32 = SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
+
+    fn invalid() -> io::Error {
+        io::ErrorKind::InvalidInput.into()
+    }
+
+    fn check_handle(file: &File, directory: bool) -> io::Result<()> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the live handle and writable BY_HANDLE_FILE_INFORMATION match the API.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+            || (!directory && info.nNumberOfLinks != 1)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+        let name = name.to_str().ok_or_else(invalid)?;
+        if name.is_empty()
+            || name.ends_with(['.', ' '])
+            || name.chars().any(|ch| {
+                ch.is_control()
+                    || matches!(ch, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|')
+            })
+        {
+            return Err(invalid());
+        }
+        let mut wide: Vec<_> = name.encode_utf16().collect();
+        let length = u16::try_from(wide.len() * size_of::<u16>()).map_err(|_| invalid())?;
+        let name = UNICODE_STRING {
+            Length: length,
+            MaximumLength: length,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle(),
+            ObjectName: &name,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            ..Default::default()
+        };
+        let mut status = IO_STATUS_BLOCK::default();
+        let mut handle = null_mut();
+        let (access, kind) = if directory {
+            (DIRECTORY_ACCESS, FILE_DIRECTORY_FILE)
+        } else {
+            (FILE_GENERIC_READ, FILE_NON_DIRECTORY_FILE)
+        };
+        // SAFETY: all buffers and the parent handle live through this synchronous relative open.
+        let result = unsafe {
+            NtOpenFile(
+                &mut handle,
+                access,
+                &attributes,
+                &mut status,
+                FILE_SHARE_READ,
+                kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            )
+        };
+        if result < 0 {
+            // SAFETY: any NTSTATUS can be translated to a Win32 error.
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(result) } as i32,
+            ));
+        }
+        if handle.is_null() {
+            return Err(invalid());
+        }
+        // SAFETY: a successful NtOpenFile returned a new handle owned by this caller.
+        let file = unsafe { File::from_raw_handle(handle) };
+        check_handle(&file, directory)?;
+        Ok(file)
+    }
+
+    pub(super) fn open_source(path: &Path) -> io::Result<(File, File)> {
+        let parent = path.parent().ok_or_else(invalid)?;
+        let mut parts = parent.components();
+        let Some(Component::Prefix(prefix)) = parts.next() else {
+            return Err(invalid());
+        };
+        let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+            return Err(invalid());
+        };
+        if parts.next() != Some(Component::RootDir) {
+            return Err(invalid());
+        }
+        let drive = format!("{}:\\", char::from(drive));
+        let wide: Vec<_> = OsStr::new(&drive).encode_wide().chain([0]).collect();
+        // SAFETY: the drive-letter root is terminated and the buffer stays live.
+        if !matches!(
+            unsafe { GetDriveTypeW(wide.as_ptr()) },
+            DRIVE_FIXED | DRIVE_REMOVABLE
+        ) {
+            return Err(invalid());
+        }
+        let mut root = File::options()
+            .access_mode(DIRECTORY_ACCESS)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(drive)?;
+        check_handle(&root, true)?;
+        for part in parts {
+            let Component::Normal(name) = part else {
+                return Err(invalid());
+            };
+            root = child(&root, name, true)?;
+        }
+        let source = child(&root, path.file_name().ok_or_else(invalid)?, false)?;
+        Ok((source, root))
+    }
+
+    pub(super) fn open_dependency(root: &File, path: &Path) -> io::Result<File> {
+        let mut parts = path.components().peekable();
+        let mut directory = None;
+        while let Some(Component::Normal(name)) = parts.next() {
+            let parent = directory.as_ref().unwrap_or(root);
+            if parts.peek().is_none() {
+                return child(parent, name, false);
+            }
+            directory = Some(child(parent, name, true)?);
+        }
+        Err(invalid())
+    }
 }
 
 enum Purpose {
@@ -422,14 +614,15 @@ impl Imports {
             let result = if cancel() {
                 Err("The instrument import was cancelled.")
             } else {
-                open_file(&inputs.source)
+                inputs
+                    .open()
                     .map_err(|_| "Could not open the selected instrument file.")
-                    .and_then(|file| {
+                    .and_then(|(file, dependencies)| {
                         prepare_local_mosaic_import(
                             target,
                             &options,
                             file,
-                            |name| inputs.open_dependency(name),
+                            |name| dependencies.open(name),
                             cancel,
                         )
                     })
@@ -499,9 +692,9 @@ impl Imports {
                         work.reject(HostRequestError::Disconnected);
                         Err(HostRequestError::Disconnected)
                     } else {
-                        match open_file(&inputs.source) {
-                            Ok(source) => {
-                                work.prepare(source, |name| inputs.open_dependency(name), cancel)
+                        match inputs.open() {
+                            Ok((source, dependencies)) => {
+                                work.prepare(source, |name| dependencies.open(name), cancel)
                             }
                             Err(_) => {
                                 work.reject(HostRequestError::Failed);
@@ -585,6 +778,6 @@ impl Desktop {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 #[path = "mosaic_import_tests.rs"]
 mod tests;

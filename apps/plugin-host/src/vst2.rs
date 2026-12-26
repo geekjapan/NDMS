@@ -22,7 +22,6 @@ use vst::{
     plugin::OpCode,
 };
 
-#[cfg(target_os = "macos")]
 mod editor;
 
 const MAX_PARAMETERS: i32 = 1024;
@@ -80,7 +79,6 @@ extern "C" fn host_callback(
         return 2400;
     }
     let opcode = HostOp::try_from(opcode);
-    #[cfg(target_os = "macos")]
     if matches!(opcode, Ok(HostOp::SizeWindow)) {
         let control = HOST.with(|host| unsafe {
             host.get()
@@ -89,12 +87,9 @@ extern "C" fn host_callback(
         });
         return isize::from(control && editor::resize(effect, index, value));
     }
-    #[cfg(target_os = "macos")]
     if matches!(opcode, Ok(HostOp::CanDo)) {
         return isize::from(editor::can_resize(data));
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (effect, index, value, data);
     HOST.with(|host| {
         // Foreign callbacks on other threads cannot use the worker's control state.
         let Some(host) = (unsafe { host.get().as_ref() }) else {
@@ -117,7 +112,6 @@ struct Effect {
     host: Box<HostContext>,
     _library: Library,
     processing: bool,
-    #[cfg(target_os = "macos")]
     editor: Option<editor::Attachment>,
 }
 
@@ -155,7 +149,6 @@ impl Effect {
             host,
             _library: library,
             processing: false,
-            #[cfg(target_os = "macos")]
             editor: None,
         };
         if plugin.dispatch(OpCode::GetApiVersion, 0, 0, ptr::null_mut(), 0.0) < 2400 {
@@ -228,7 +221,6 @@ impl Effect {
 
 impl Drop for Effect {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
         self.close_editor();
         self.stop();
         self.dispatch(OpCode::Shutdown, 0, 0, ptr::null_mut(), 0.0);
@@ -568,15 +560,18 @@ impl PluginBackend for Vst2Unit {
         &mut self,
         view: &objc2::rc::Retained<objc2_app_kit::NSView>,
     ) -> Result<(u32, u32), PluginError> {
-        self.plugin.open_editor(view)
+        self.plugin.open_cocoa_editor(view)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "macos"))]
+    fn attach_editor(&mut self, parent: &crate::editor::Parent) -> Result<(), PluginError> {
+        self.plugin.open_portable_editor(parent)
+    }
+
     fn idle_editor(&mut self) {
         self.plugin.idle_editor();
     }
 
-    #[cfg(target_os = "macos")]
     fn detach_editor(&mut self) {
         self.plugin.close_editor();
     }

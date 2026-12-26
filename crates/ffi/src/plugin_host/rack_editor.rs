@@ -138,7 +138,10 @@ fn open_editor(engine: &mut Engine, target: Target) -> Result<(), NotaResult> {
     let mut host = if target.slot.is_some() {
         engine.hosted.open_stock_rack(rate, &authored)?
     } else {
-        engine.hosted.open_rack_instrument(id, rate, &authored)?
+        engine
+            .hosted
+            .rack_instrument
+            .open(id, rate, &authored, true)?
     };
     let observed = host.save_state().map_err(|_| NotaResult::Unknown)?;
     let (_, events) = host
@@ -263,10 +266,12 @@ fn service_editor(
     visible
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin_host::{rack_instrument, runtime};
+    use crate::plugin_host::rack_instrument;
+    #[cfg(target_os = "macos")]
+    use crate::plugin_host::runtime;
     use crate::rack_dev::plugin;
     use ndms_racks::{Chain, RackKind, RackState};
     use serde_json::json;
@@ -344,6 +349,7 @@ mod tests {
         assert!(service(engine) > 0 && !engine.hosted.rack_editors.0.contains_key(&id));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "opens only the explicitly selected AULowpass worker's owned window"]
     fn stock_rack_device_editor_routes_actual_window_and_state() {

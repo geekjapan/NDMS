@@ -7,10 +7,22 @@ use vst::{
     plugin::{Category, OpCode},
 };
 
-#[cfg(all(feature = "editor", target_os = "macos"))]
+#[cfg(all(
+    feature = "editor",
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+#[cfg_attr(not(target_os = "macos"), path = "portable_editor.rs")]
 mod editor;
 
-const EDITOR: bool = cfg!(all(feature = "editor", target_os = "macos"));
+const EDITOR: bool = cfg!(all(
+    feature = "editor",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    )
+));
+const PROBE: bool = cfg!(all(feature = "editor", target_os = "macos"));
 
 const ID: i32 = i32::from_be_bytes(*b"NDG2");
 const FRAMES: i32 = 64;
@@ -22,7 +34,10 @@ struct Gain {
     ready: bool,
     rate: f32,
     block: isize,
-    #[cfg(all(feature = "editor", target_os = "macos"))]
+    #[cfg(all(
+        feature = "editor",
+        any(target_os = "macos", target_os = "windows", target_os = "linux")
+    ))]
     editor: editor::FixtureEditor,
 }
 
@@ -45,7 +60,10 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
         ready: false,
         rate: 0.0,
         block: 0,
-        #[cfg(all(feature = "editor", target_os = "macos"))]
+        #[cfg(all(
+            feature = "editor",
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        ))]
         editor: editor::FixtureEditor::default(),
     });
     Box::into_raw(Box::new(AEffect {
@@ -55,7 +73,7 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
         setParameter: set_parameter,
         getParameter: parameter,
         numPrograms: 1,
-        numParams: if EDITOR { 2 } else { 1 },
+        numParams: if PROBE { 2 } else { 1 },
         numInputs: 2,
         numOutputs: 2,
         flags: (PluginFlags::CAN_REPLACING
@@ -107,12 +125,18 @@ extern "C" fn dispatch(
         Ok(OpCode::GetParameterName) if index == 0 => text(data, b"Gain\0"),
         #[cfg(all(feature = "editor", target_os = "macos"))]
         Ok(OpCode::GetParameterName) if index == 1 => text(data, b"Probe\0"),
-        #[cfg(all(feature = "editor", target_os = "macos"))]
+        #[cfg(all(
+            feature = "editor",
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        ))]
         Ok(
-            OpCode::EditorGetRect | OpCode::EditorOpen | OpCode::EditorClose | OpCode::EditorIdle,
+            op @ (OpCode::EditorGetRect
+            | OpCode::EditorOpen
+            | OpCode::EditorClose
+            | OpCode::EditorIdle),
         ) => gain
             .editor
-            .dispatch(gain.host, effect, OpCode::try_from(opcode).unwrap(), data),
+            .dispatch(gain.host, effect, op, data, &mut gain.bytes),
         Ok(OpCode::SetSampleRate) => {
             gain.rate = number;
             1
@@ -168,7 +192,7 @@ extern "C" fn parameter(effect: *mut AEffect, index: i32) -> f32 {
     let gain = unsafe { &*(*effect).object.cast::<Gain>() };
     if index == 0 {
         f32::from_le_bytes(gain.bytes)
-    } else if EDITOR && index == 1 {
+    } else if PROBE && index == 1 {
         #[cfg(all(feature = "editor", target_os = "macos"))]
         return gain.editor.status;
         #[cfg(not(all(feature = "editor", target_os = "macos")))]

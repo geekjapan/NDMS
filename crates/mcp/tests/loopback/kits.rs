@@ -328,11 +328,27 @@ fn kit_tools_multisample_reviews_dry_run_and_commits_one_real_program() {
     for args in [
         json!({"folder":"/private/music"}),
         json!({"folder":"https://example.invalid"}),
-        json!({"folder":"published-samples","dryRun":false,"savePresets":true}),
     ] {
         assert_eq!(
             client.tool("create_multisample", args, None)["result"]["isError"],
             true
+        );
+    }
+    let save_without_library = client.tool(
+        "create_multisample",
+        json!({"folder":"published-samples","dryRun":false,"savePresets":true}),
+        None,
+    );
+    assert_eq!(save_without_library["result"]["isError"], true);
+    let reason = save_without_library["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    if cfg!(windows) {
+        assert!(reason.contains("unsupported on Windows"), "{reason}");
+    } else {
+        assert!(
+            reason.contains("share the selected Samples and Mosaic Packs folders"),
+            "{reason}"
         );
     }
     let pcm: Vec<_> = fixture

@@ -49,6 +49,7 @@ impl FixtureEditor {
         effect: *mut AEffect,
         op: OpCode,
         data: *mut c_void,
+        _: &mut [u8; 4],
     ) -> isize {
         match op {
             OpCode::EditorGetRect if !data.is_null() => {

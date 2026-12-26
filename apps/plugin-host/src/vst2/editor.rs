@@ -6,8 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
-use objc2_app_kit::{NSView, NSWindow};
+#[cfg(target_os = "macos")]
+use objc2_app_kit::NSView;
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSSize;
 
 use super::*;
@@ -25,8 +28,7 @@ struct Rect {
 
 struct OwnedEditor {
     effect: NonNull<AEffect>,
-    view: Retained<NSView>,
-    window: Retained<NSWindow>,
+    resize: Box<dyn Fn(u32, u32) -> bool>,
     requested: Cell<Option<(u32, u32)>>,
     resizing: Cell<bool>,
 }
@@ -41,18 +43,17 @@ pub(super) struct Attachment {
 }
 
 impl Attachment {
-    fn acquire(effect: NonNull<AEffect>, view: &Retained<NSView>) -> Result<Self, PluginError> {
-        let window = view
-            .window()
-            .ok_or(PluginError::Protocol("VST2 parent has no owned window"))?;
+    fn acquire(
+        effect: NonNull<AEffect>,
+        resize: impl Fn(u32, u32) -> bool + 'static,
+    ) -> Result<Self, PluginError> {
         ACTIVE.with_borrow_mut(|active| {
             if active.is_some() {
                 return Err(PluginError::Protocol("VST2 editor already attached"));
             }
             let owned = Rc::new(OwnedEditor {
                 effect,
-                view: view.clone(),
-                window,
+                resize: Box::new(resize),
                 requested: Cell::new(None),
                 resizing: Cell::new(false),
             });
@@ -79,7 +80,8 @@ impl Drop for Attachment {
 }
 
 impl Effect {
-    pub(super) fn open_editor(
+    #[cfg(target_os = "macos")]
+    pub(super) fn open_cocoa_editor(
         &mut self,
         view: &Retained<NSView>,
     ) -> Result<(u32, u32), PluginError> {
@@ -88,6 +90,63 @@ impl Effect {
                 "VST2 Cocoa editor requires the main thread",
             ));
         }
+        let window = view
+            .window()
+            .ok_or(PluginError::Protocol("VST2 parent has no owned window"))?;
+        self.open_editor(
+            Retained::as_ptr(view).cast_mut().cast(),
+            0,
+            {
+                let view = view.clone();
+                move |width, height| {
+                    let Some(current) = view.window() else {
+                        return false;
+                    };
+                    if Retained::as_ptr(&current) != Retained::as_ptr(&window) {
+                        return false;
+                    }
+                    let size = NSSize::new(f64::from(width), f64::from(height));
+                    window.setContentSize(size);
+                    view.frame().size == size
+                }
+            },
+            // Some Cocoa editors attach a child successfully and return zero.
+            |opened| opened > 0 || (opened == 0 && !view.subviews().is_empty()),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn open_portable_editor(
+        &mut self,
+        parent: &crate::editor::Parent,
+    ) -> Result<(), PluginError> {
+        #[cfg(target_os = "linux")]
+        let value = parent.x11_display()?;
+        #[cfg(windows)]
+        let value = 0;
+        let retained = parent.clone();
+        let (width, height) = self.open_editor(
+            parent.handle(),
+            value,
+            move |width, height| retained.resize(width, height),
+            |opened| opened > 0,
+        )?;
+        if !parent.resize(width, height) {
+            self.close_editor();
+            return Err(PluginError::Rejected(
+                "VST2 editor supplied invalid dimensions".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn open_editor(
+        &mut self,
+        handle: *mut c_void,
+        value: isize,
+        resize: impl Fn(u32, u32) -> bool + 'static,
+        did_attach: impl FnOnce(isize) -> bool,
+    ) -> Result<(u32, u32), PluginError> {
         let raw = self.effect.as_ptr();
         let flags = PluginFlags::from_bits_truncate(unsafe { addr_of!((*raw).flags).read() });
         if !flags.contains(PluginFlags::HAS_EDITOR) {
@@ -96,19 +155,12 @@ impl Effect {
             ));
         }
         let before = self.editor_size()?;
-        self.editor = Some(Attachment::acquire(self.effect, view)?);
-        let opened = self.dispatch(
-            OpCode::EditorOpen,
-            0,
-            0,
-            Retained::as_ptr(view).cast_mut().cast(),
-            0.0,
-        );
+        self.editor = Some(Attachment::acquire(self.effect, resize)?);
+        let opened = self.dispatch(OpCode::EditorOpen, 0, value, handle, 0.0);
         let result = self.editor_size().and_then(|after| {
-            // Some Cocoa VST2 editors attach a child successfully and return zero.
-            if opened <= 0 && (opened < 0 || view.subviews().is_empty()) {
+            if !did_attach(opened) {
                 return Err(PluginError::Rejected(
-                    "VST2 Cocoa editor did not attach".into(),
+                    "VST2 native editor did not attach".into(),
                 ));
             }
             self.dispatch(OpCode::GetCurrentPresetNum, 0, 0, ptr::null_mut(), 0.0);
@@ -159,16 +211,16 @@ impl Effect {
 
     pub(super) fn close_editor(&mut self) {
         if let Some(editor) = self.editor.take() {
-            self.dispatch(OpCode::EditorClose, 0, 0, ptr::null_mut(), 0.0);
+            // Revoke callbacks before close while retaining the native parent for the dispatcher.
+            let parent = editor.owned.clone();
             drop(editor);
+            self.dispatch(OpCode::EditorClose, 0, 0, ptr::null_mut(), 0.0);
+            drop(parent);
         }
     }
 }
 
 pub(super) fn resize(effect: *mut AEffect, width: i32, height: isize) -> bool {
-    if MainThreadMarker::new().is_none() {
-        return false;
-    }
     let Some((width, height)) = bounded_size(width, height) else {
         return false;
     };
@@ -182,14 +234,7 @@ pub(super) fn resize(effect: *mut AEffect, width: i32, height: isize) -> bool {
     if owned.resizing.replace(true) {
         return false;
     }
-    let applied = owned.view.window().is_some_and(|current| {
-        if Retained::as_ptr(&current) != Retained::as_ptr(&owned.window) {
-            return false;
-        }
-        let size = NSSize::new(f64::from(width), f64::from(height));
-        owned.window.setContentSize(size);
-        owned.view.frame().size == size
-    });
+    let applied = (owned.resize)(width, height);
     owned.resizing.set(false);
     if applied {
         owned.requested.set(Some((width, height)));
@@ -200,16 +245,87 @@ pub(super) fn resize(effect: *mut AEffect, width: i32, height: isize) -> bool {
 fn bounded_size(width: i32, height: isize) -> Option<(u32, u32)> {
     let width = u32::try_from(width).ok()?;
     let height = u32::try_from(height).ok()?;
-    let size = NSSize::new(f64::from(width), f64::from(height));
-    crate::editor::valid_size(size).then_some((width, height))
+    ((1..=4096).contains(&width) && (1..=4096).contains(&height)).then_some((width, height))
 }
 
 pub(super) fn can_resize(data: *const c_void) -> bool {
-    if MainThreadMarker::new().is_none() || data.is_null() {
+    #[cfg(target_os = "macos")]
+    let worker = MainThreadMarker::new().is_some();
+    #[cfg(not(target_os = "macos"))]
+    let worker = HOST.with(|host| !host.get().is_null()) || ACTIVE.with_borrow(Option::is_some);
+    if !worker || data.is_null() {
         return false;
     }
     b"sizeWindow\0".iter().enumerate().all(|(index, expected)| {
         // The VST2 CanDo request points to a NUL-terminated feature name.
         unsafe { data.cast::<u8>().add(index).read() == *expected }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(effect: *mut AEffect, width: i32, height: isize) -> isize {
+        host_callback(
+            effect,
+            HostOp::SizeWindow as i32,
+            width,
+            height,
+            ptr::null_mut(),
+            0.0,
+        )
+    }
+
+    #[test]
+    fn size_window_only_resizes_the_current_control_thread_attachment() {
+        let effect = NonNull::<AEffect>::dangling();
+        let first_size = Rc::new(Cell::new(None));
+        let first = Attachment::acquire(effect, {
+            let size = first_size.clone();
+            move |width, height| {
+                assert_eq!(request(effect.as_ptr(), 10, 10), 0);
+                size.set(Some((width, height)));
+                true
+            }
+        })
+        .unwrap();
+
+        let active = effect.as_ptr();
+        for (width, height) in [(0, 20), (20, -1), (4097, 20), (20, isize::MAX)] {
+            assert_eq!(request(active, width, height), 0);
+        }
+        assert_eq!(request(ptr::null_mut(), 320, 180), 0);
+        let address = active as usize;
+        assert_eq!(
+            std::thread::spawn(move || request(address as *mut AEffect, 320, 180))
+                .join()
+                .unwrap(),
+            0
+        );
+        let host = HostContext::new(None, 48_000);
+        for level in [ProcessLevel::Realtime, ProcessLevel::Offline] {
+            host.level.set(level as i32);
+            assert_eq!(host.invoke(|| request(active, 320, 180)), 0);
+        }
+        assert_eq!(first_size.get(), None);
+
+        assert_eq!(request(active, 4096, 1), 1);
+        assert_eq!(first_size.get(), Some((4096, 1)));
+        drop(first);
+        assert_eq!(request(active, 320, 180), 0);
+
+        let second_size = Rc::new(Cell::new(None));
+        let _second = Attachment::acquire(effect, {
+            let size = second_size.clone();
+            move |width, height| {
+                size.set(Some((width, height)));
+                true
+            }
+        })
+        .unwrap();
+        assert_eq!(request(active, 320, 180), 1);
+        assert_eq!(second_size.get(), Some((320, 180)));
+        assert_eq!(first_size.get(), Some((4096, 1)));
+    }
 }

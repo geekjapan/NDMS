@@ -23,7 +23,6 @@ use plughost_formats::{
     vst3::{Module, Plugin},
 };
 
-#[cfg(target_os = "macos")]
 use plughost_formats::EditorView;
 
 use crate::backend::PluginBackend;
@@ -366,13 +365,31 @@ impl PluginBackend for Vst3Unit {
         ))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "macos"))]
+    fn attach_editor(&mut self, parent: &crate::editor::Parent) -> Result<(), PluginError> {
+        let handle = parent.handle();
+        let view = parent.clone();
+        let resize = Box::new(move |width, height| view.resize(width, height));
+        // The worker detaches the plug view before letting go of its HWND or X11 parent.
+        let result = unsafe { HostedPlugin::open_editor(&mut self.plugin, handle, resize) }
+            .map_err(native_error)?;
+        match result {
+            EditorView::Embedded { width, height } if parent.resize(width, height) => Ok(()),
+            _ => Err(PluginError::Rejected(
+                "Invalid embedded VST3 editor size".into(),
+            )),
+        }
+    }
+
+    fn idle_editor(&mut self) {
+        self.plugin.idle();
+    }
+
     fn detach_editor(&mut self) {
         self.plugin.close_editor();
     }
 
     fn close(mut self: Box<Self>) -> Result<(), PluginError> {
-        #[cfg(target_os = "macos")]
         self.detach_editor();
         self.plugin.unprepare();
         Ok(())

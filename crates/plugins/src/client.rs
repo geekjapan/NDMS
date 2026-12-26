@@ -61,7 +61,7 @@ pub fn scan_binary(
     timeout: Duration,
 ) -> Result<Vec<PluginDescriptor>, PluginError> {
     let format = approval.format();
-    let (mut process, path) = Worker::spawn_binary(worker, approval, timeout)?;
+    let (mut process, path) = Worker::spawn_binary(worker, approval, timeout, false)?;
     let Reply::Catalog(catalog) = process.request(&Request::ScanBinary { format, path })? else {
         return Err(PluginError::Protocol("expected a catalog"));
     };
@@ -86,7 +86,7 @@ pub fn probe_binary(
     timeout: Duration,
 ) -> Result<PluginInfo, PluginError> {
     check_format(id, approval)?;
-    let (mut process, path) = Worker::spawn_binary(worker, approval, timeout)?;
+    let (mut process, path) = Worker::spawn_binary(worker, approval, timeout, false)?;
     let Reply::Info(info) = process.request(&Request::ProbeBinary { id, path })? else {
         return Err(PluginError::Protocol("expected plugin information"));
     };
@@ -159,8 +159,30 @@ impl PluginHost {
         sample_rate: u32,
         timeout: Duration,
     ) -> Result<Self, PluginError> {
+        Self::open_approved(worker, id, approval, sample_rate, timeout, false)
+    }
+
+    /// Use only for an explicitly requested editor. On Linux this grants X11 access.
+    pub fn open_binary_for_editor(
+        worker: &Path,
+        id: PluginId,
+        approval: &ApprovedBinary,
+        sample_rate: u32,
+        timeout: Duration,
+    ) -> Result<Self, PluginError> {
+        Self::open_approved(worker, id, approval, sample_rate, timeout, true)
+    }
+
+    fn open_approved(
+        worker: &Path,
+        id: PluginId,
+        approval: &ApprovedBinary,
+        sample_rate: u32,
+        timeout: Duration,
+        editor: bool,
+    ) -> Result<Self, PluginError> {
         check_format(id, approval)?;
-        let (process, path) = Worker::spawn_binary(worker, approval, timeout)?;
+        let (process, path) = Worker::spawn_binary(worker, approval, timeout, editor)?;
         Self::open_request(
             process,
             id,
@@ -422,13 +444,18 @@ impl Worker {
         let pinned = crate::WorkerExecutable::new(&std::path::absolute(executable)?)?;
         #[cfg(windows)]
         let executable = pinned.path();
-        Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), timeout)
+        Self::launch(
+            Command::new(executable).arg(WORKER_ARGUMENT),
+            timeout,
+            false,
+        )
     }
 
     fn spawn_binary(
         executable: &Path,
         approval: &ApprovedBinary,
         timeout: Duration,
+        editor: bool,
     ) -> Result<(Self, PathBuf), PluginError> {
         #[cfg(unix)]
         let executable = executable.canonicalize()?;
@@ -440,7 +467,11 @@ impl Worker {
         let path = approval.validate_for_launch()?.to_owned();
         #[cfg(windows)]
         let (path, artifact_lock) = approval.lock_for_launch()?;
-        let mut worker = Self::launch(Command::new(executable).arg(WORKER_ARGUMENT), timeout)?;
+        let mut worker = Self::launch(
+            Command::new(executable).arg(WORKER_ARGUMENT),
+            timeout,
+            editor,
+        )?;
         #[cfg(windows)]
         {
             worker.artifact_lock = Some(artifact_lock);
@@ -449,12 +480,16 @@ impl Worker {
         Ok((worker, path))
     }
 
-    fn launch(command: &mut Command, timeout: Duration) -> Result<Self, PluginError> {
+    fn launch(
+        command: &mut Command,
+        timeout: Duration,
+        _editor: bool,
+    ) -> Result<Self, PluginError> {
         if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
             return Err(PluginError::InvalidRequest("invalid worker timeout"));
         }
         #[cfg(unix)]
-        let (socket, child) = launch_unix(command)?;
+        let (socket, child) = launch_unix(command, _editor)?;
         #[cfg(windows)]
         let (socket, child) = windows::Pipe::launch(command)?;
         Ok(Self {
@@ -557,13 +592,21 @@ impl Drop for Worker {
 }
 
 #[cfg(unix)]
-fn launch_unix(command: &mut Command) -> io::Result<(UnixStream, Child)> {
+fn launch_unix(command: &mut Command, _editor: bool) -> io::Result<(UnixStream, Child)> {
+    command.env_clear();
+    #[cfg(target_os = "linux")]
+    if _editor {
+        for key in ["DISPLAY", "XAUTHORITY"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
     let (socket, worker_socket) = UnixStream::pair()?;
     socket.set_nonblocking(true)?;
     let stdin = Stdio::from(OwnedFd::from(worker_socket.try_clone()?));
     let stdout = Stdio::from(OwnedFd::from(worker_socket));
     let child = command
-        .env_clear()
         .current_dir("/")
         .stdin(stdin)
         .stdout(stdout)
@@ -651,7 +694,8 @@ mod tests {
     #[test]
     fn unresponsive_worker_is_terminated_and_reaped() {
         let mut sleeper = Command::new("/bin/sleep");
-        let mut worker = Worker::launch(sleeper.arg("30"), Duration::from_millis(120)).unwrap();
+        let mut worker =
+            Worker::launch(sleeper.arg("30"), Duration::from_millis(120), false).unwrap();
         assert!(matches!(
             worker.request(&Request::Scan),
             Err(PluginError::Timeout)
@@ -677,8 +721,12 @@ mod tests {
     #[test]
     fn worker_failure_is_reported() {
         let mut failure = Command::new("/bin/sh");
-        let mut worker =
-            Worker::launch(failure.args(["-c", "exit 17"]), Duration::from_secs(1)).unwrap();
+        let mut worker = Worker::launch(
+            failure.args(["-c", "exit 17"]),
+            Duration::from_secs(1),
+            false,
+        )
+        .unwrap();
         assert!(matches!(
             worker.request(&Request::Scan),
             Err(PluginError::WorkerExit(status)) if status.code() == Some(17)

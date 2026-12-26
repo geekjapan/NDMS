@@ -117,20 +117,26 @@ impl TrustedWorker {
         approval: &ndms_plugins::ApprovedBinary,
         rate: u32,
         timeout: Duration,
+        editor: bool,
     ) -> Result<PluginHost, PluginError> {
         #[cfg(unix)]
-        {
+        let path = {
             if !self.check() {
                 return Err(PluginError::InvalidRequest(
                     "approved host executable changed",
                 ));
             }
-            PluginHost::open_binary(&self.path, id, approval, rate, timeout)
-        }
+            &self.path
+        };
         #[cfg(windows)]
-        {
+        let path = {
             self.executable.check()?;
-            PluginHost::open_binary(self.executable.path(), id, approval, rate, timeout)
+            self.executable.path()
+        };
+        if editor {
+            PluginHost::open_binary_for_editor(path, id, approval, rate, timeout)
+        } else {
+            PluginHost::open_binary(path, id, approval, rate, timeout)
         }
     }
 
@@ -385,7 +391,7 @@ impl Runtime {
         rate: u32,
         state: &[u8],
     ) -> Result<PluginHost, NotaResult> {
-        self.rack_instrument.open(id, rate, state)
+        self.rack_instrument.open(id, rate, state, false)
     }
 
     pub(crate) fn rack_instrument_control(

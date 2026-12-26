@@ -21,7 +21,6 @@ use thiserror::Error;
 
 use crate::{RenderError, Renderer, StreamingPolicy, custom::CustomPrograms};
 
-#[cfg(unix)]
 pub(crate) mod diagnostics;
 
 const MAX_HOSTED_LATENCY: usize = 1_048_576;
@@ -561,7 +560,6 @@ impl OfflineHost {
 enum Host {
     Realtime(Box<RealtimeHost>),
     Offline(Box<OfflineHost>),
-    #[cfg(unix)]
     Trace(diagnostics::TraceSink),
 }
 
@@ -570,7 +568,6 @@ impl Host {
         match self {
             Self::Realtime(host) => host.endpoint.info(),
             Self::Offline(host) => Some(host.host.info()),
-            #[cfg(unix)]
             Self::Trace(_) => None,
         }
     }
@@ -599,7 +596,6 @@ impl HostedProcessor {
         automation: automation::AutomationLanes,
     ) -> Result<Self, HostedInsertError> {
         let instrument = match &host {
-            #[cfg(unix)]
             Host::Trace(_) => true,
             _ => host.info().is_some_and(|info| info.instrument),
         };
@@ -647,7 +643,6 @@ impl HostedProcessor {
                     host.fail(error);
                 }
             }
-            #[cfg(unix)]
             Host::Trace(_) => {}
         }
     }
@@ -658,7 +653,6 @@ impl HostedProcessor {
                 self.wet = match &mut self.host {
                     Host::Realtime(host) => host.endpoint.take_previous_wet(),
                     Host::Offline(host) => host.output.take(),
-                    #[cfg(unix)]
                     Host::Trace(_) => None,
                 };
             }
@@ -754,9 +748,7 @@ impl HostedProcessor {
                 }
             }
             Host::Offline(_) => {}
-            #[cfg(unix)]
             Host::Trace(sink) if !self.invalid_tile => sink.submit(midi),
-            #[cfg(unix)]
             Host::Trace(_) => self.dropped_events = true,
         }
         if let Some(midi) = &mut self.midi {

@@ -14,6 +14,15 @@ mod backend;
 #[cfg(target_os = "macos")]
 mod editor;
 #[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[path = "portable_editor.rs"]
+mod editor;
+#[cfg(any(
     target_os = "macos",
     all(windows, target_arch = "x86_64"),
     all(
@@ -45,7 +54,6 @@ mod windows;
 mod hosted {
     use std::{env, io, path::Path, sync::mpsc, thread, time::Duration};
 
-    #[cfg(target_os = "macos")]
     use std::time::Instant;
 
     use ndms_plugins::{
@@ -55,11 +63,8 @@ mod hosted {
     };
 
     #[cfg(target_os = "macos")]
-    use crate::{
-        au::{self, Unit},
-        editor::Editor,
-    };
-    use crate::{backend::PluginBackend, vst2, vst3};
+    use crate::au::{self, Unit};
+    use crate::{backend::PluginBackend, editor::Editor, vst2, vst3};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const SAMPLE_RATE: u32 = 48_000;
@@ -256,16 +261,10 @@ mod hosted {
             }
         };
         send(&mut output, Ok(Reply::Info(unit.info().clone())))?;
-        #[cfg(target_os = "macos")]
-        let close = {
-            let mut editor = Editor::default();
-            let close = host_requests(unit.as_mut(), &mut editor, requests, &mut output);
-            // Detach the native view before releasing its window on every exit path.
-            editor.close(unit.as_mut());
-            close
-        };
-        #[cfg(not(target_os = "macos"))]
-        let close = host_requests(unit.as_mut(), requests, &mut output);
+        let mut editor = Editor::default();
+        let close = host_requests(unit.as_mut(), &mut editor, requests, &mut output);
+        // Detach the native view before releasing its window on every exit path.
+        editor.close(unit.as_mut());
         if close? {
             send(&mut output, unit.close().map(|()| Reply::Done))?;
         }
@@ -274,19 +273,15 @@ mod hosted {
 
     fn host_requests(
         unit: &mut dyn PluginBackend,
-        #[cfg(target_os = "macos")] editor: &mut Editor,
+        editor: &mut Editor,
         requests: mpsc::Receiver<Result<Option<Request>, PluginError>>,
         output: &mut impl io::Write,
     ) -> Result<bool, PluginError> {
-        // Run AppKit at display cadence, not once per 64-frame audio request.
-        #[cfg(target_os = "macos")]
+        // Pump native window events at display cadence, independent of audio requests.
         const FRAME: Duration = Duration::from_millis(16);
-        #[cfg(target_os = "macos")]
         let mut refresh = Instant::now();
-        #[cfg(target_os = "macos")]
         let mut editor_hold = false;
         loop {
-            #[cfg(target_os = "macos")]
             let request = if editor.has_window() {
                 match requests.recv_timeout(refresh.saturating_duration_since(Instant::now())) {
                     Ok(request) => request?,
@@ -300,14 +295,10 @@ mod hosted {
             } else {
                 requests.recv().ok().transpose()?.flatten()
             };
-            #[cfg(not(target_os = "macos"))]
-            let request = requests.recv().ok().transpose()?.flatten();
             let Some(request) = request else {
                 return Ok(false);
             };
-            #[cfg(target_os = "macos")]
             unit.set_editor_visible(editor_hold || editor.has_window());
-            #[cfg(target_os = "macos")]
             let serviced = matches!(request, Request::OpenEditor | Request::ServiceEditor { .. });
             let result = match request {
                 Request::Process {
@@ -327,27 +318,28 @@ mod hosted {
                 }
                 Request::SetParameter { id, value } => {
                     let result = unit.set_parameter(id, value);
-                    #[cfg(target_os = "macos")]
                     let result = result.and_then(|()| notify_editor(unit, editor, Some(id)));
                     result.map(|()| Reply::Done)
                 }
                 Request::SaveState => unit.state().map(Reply::State),
                 Request::RestoreState(state) => {
                     let result = unit.restore(&state);
-                    #[cfg(target_os = "macos")]
                     let result = result.and_then(|()| notify_editor(unit, editor, None));
                     result.map(|()| Reply::Done)
                 }
                 Request::Reset => unit.reset().map(|()| Reply::Done),
                 Request::SetOffline { offline } => unit.set_offline(offline).map(|()| Reply::Done),
-                #[cfg(target_os = "macos")]
-                Request::OpenEditor => match objc2::rc::autoreleasepool(|_| editor.open(unit)) {
-                    Ok(info) => Ok(Reply::Editor(Some(info))),
-                    Err(error) => Ok(Reply::Rejected(error.to_string())),
-                },
-                #[cfg(target_os = "macos")]
+                Request::OpenEditor => {
+                    #[cfg(target_os = "macos")]
+                    let opened = objc2::rc::autoreleasepool(|_| editor.open(unit));
+                    #[cfg(not(target_os = "macos"))]
+                    let opened = editor.open(unit);
+                    match opened {
+                        Ok(info) => Ok(Reply::Editor(Some(info))),
+                        Err(error) => Ok(Reply::Rejected(error.to_string())),
+                    }
+                }
                 Request::EditorStatus => Ok(Reply::Editor(editor.status())),
-                #[cfg(target_os = "macos")]
                 Request::SetEditorHold { held } => {
                     if unit.processing_status().is_none() {
                         Err(PluginError::InvalidRequest(
@@ -364,7 +356,6 @@ mod hosted {
                         PluginError::InvalidRequest("backend has no processing status"),
                     )
                 }
-                #[cfg(target_os = "macos")]
                 Request::ServiceEditor { claimed } => {
                     if claimed.len() > ndms_plugins::MAX_EDITOR_KEYS {
                         Err(PluginError::InvalidRequest("too many editor key claims"))
@@ -373,21 +364,10 @@ mod hosted {
                         Ok(Reply::EditorEvents { window, events })
                     }
                 }
-                #[cfg(target_os = "macos")]
                 Request::CloseEditor => {
                     editor.close(unit);
                     Ok(Reply::Done)
                 }
-                #[cfg(not(target_os = "macos"))]
-                Request::OpenEditor
-                | Request::ServiceEditor { .. }
-                | Request::SetEditorHold { .. } => Err(PluginError::Rejected(
-                    "native VST editor windows require macOS".into(),
-                )),
-                #[cfg(not(target_os = "macos"))]
-                Request::EditorStatus => Ok(Reply::Editor(None)),
-                #[cfg(not(target_os = "macos"))]
-                Request::CloseEditor => Ok(Reply::Done),
                 Request::Close => return Ok(true),
                 _ => Err(PluginError::Protocol("unexpected host request")),
             };
@@ -395,7 +375,6 @@ mod hosted {
                 // A failed native call may have changed the instance. Require a fresh worker.
                 return Ok(false);
             }
-            #[cfg(target_os = "macos")]
             if serviced {
                 refresh = Instant::now() + FRAME;
             } else if editor.has_window() && Instant::now() >= refresh {
@@ -405,7 +384,6 @@ mod hosted {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn notify_editor(
         unit: &dyn PluginBackend,
         editor: &Editor,

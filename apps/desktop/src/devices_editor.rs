@@ -105,6 +105,14 @@ struct Card<'a> {
 impl DeviceEditor {
     pub(crate) const MCP_PLUGINS_AVAILABLE: bool = false;
 
+    pub(crate) fn editor_input(
+        &mut self,
+        _ctx: &egui::Context,
+        _layout: Option<&[egui::Key; 17]>,
+    ) -> Option<Vec<ndms_plugins::EditorKeyEvent>> {
+        None
+    }
+
     pub(crate) fn mcp_plugin_catalog(&self, _generation: u64) -> Vec<ndms_mcp::ApprovedPlugin> {
         Vec::new()
     }

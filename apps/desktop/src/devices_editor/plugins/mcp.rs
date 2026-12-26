@@ -58,9 +58,10 @@ impl PluginInspector {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return;
         }
-        let target = cfg!(target_os = "macos")
-            .then(|| action.address.resolve(session))
-            .flatten()
+        let target = action
+            .address
+            .resolve(session)
+            .filter(|(_, plugin, _)| supports_native_editor(*plugin))
             .and_then(|(device, plugin, node)| {
                 let target = Target {
                     track: action.address.track,
@@ -85,7 +86,8 @@ impl PluginInspector {
                 return;
             }
             let command = match (&editor.phase, action.open) {
-                (Phase::Opening | Phase::Closing | Phase::Saving, _) => {
+                (Phase::Opening | Phase::Closing | Phase::Saving, _)
+                | (Phase::Parameters(NativeWindow::Unavailable), true) => {
                     request.finish(Err(HostRequestError::Unavailable), stamp);
                     return;
                 }

@@ -16,6 +16,14 @@ use vst3::{
 #[cfg(all(feature = "editor", target_os = "macos"))]
 mod editor;
 
+#[cfg(all(feature = "editor", any(target_os = "linux", target_os = "windows")))]
+mod portable_editor;
+
+#[cfg(all(feature = "editor", any(target_os = "linux", target_os = "windows")))]
+type ControllerGain = std::sync::Arc<AtomicU64>;
+#[cfg(not(all(feature = "editor", any(target_os = "linux", target_os = "windows"))))]
+type ControllerGain = AtomicU64;
+
 const INSTRUMENT: bool = cfg!(feature = "instrument");
 const CLASS_ID: TUID = if INSTRUMENT {
     uid(0x4e444d53, 0x54455354, 0x4e4f5445, 0x56335431)
@@ -46,22 +54,26 @@ fn utf16(output: &mut [TChar], value: &str) {
 
 struct Gain {
     processor_gain: AtomicU64,
-    controller_gain: AtomicU64,
+    controller_gain: ControllerGain,
     mode: AtomicI32,
     key: AtomicI32,
     #[cfg(all(feature = "editor", target_os = "macos"))]
     editor: editor::Controller,
+    #[cfg(all(feature = "editor", any(target_os = "linux", target_os = "windows")))]
+    editor: portable_editor::Controller,
 }
 
 impl Gain {
     fn new() -> Self {
         Self {
             processor_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
-            controller_gain: AtomicU64::new(DEFAULT_GAIN.to_bits()),
+            controller_gain: ControllerGain::new(DEFAULT_GAIN.to_bits().into()),
             mode: AtomicI32::new(ProcessModes_::kRealtime as i32),
             key: AtomicI32::new(-1),
             #[cfg(all(feature = "editor", target_os = "macos"))]
             editor: editor::Controller::default(),
+            #[cfg(all(feature = "editor", any(target_os = "linux", target_os = "windows")))]
+            editor: portable_editor::Controller::default(),
         }
     }
 
@@ -308,9 +320,7 @@ impl IAudioProcessorTrait for Gain {
                         NOTE_ON => {
                             key = unsafe { event.__field0.noteOn.noteId };
                         }
-                        NOTE_OFF
-                            if key == unsafe { event.__field0.noteOff.noteId } =>
-                        {
+                        NOTE_OFF if key == unsafe { event.__field0.noteOff.noteId } => {
                             key = -1;
                         }
                         _ => {}
@@ -405,13 +415,22 @@ impl IEditControllerTrait for Gain {
             .store(value.to_bits(), Ordering::Relaxed);
         kResultOk
     }
-    unsafe fn setComponentHandler(&self, _: *mut IComponentHandler) -> tresult {
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        #[cfg(all(feature = "editor", any(target_os = "linux", target_os = "windows")))]
+        unsafe {
+            self.editor.set_handler(handler)
+        };
+        let _ = handler;
         kResultOk
     }
     unsafe fn createView(&self, name: FIDString) -> *mut IPlugView {
         #[cfg(all(feature = "editor", target_os = "macos"))]
         if !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) } == c"editor" {
             return self.editor.create();
+        }
+        #[cfg(all(feature = "editor", any(target_os = "linux", target_os = "windows")))]
+        if !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) } == c"editor" {
+            return self.editor.create(self.controller_gain.clone());
         }
         let _ = name;
         ptr::null_mut()
