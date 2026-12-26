@@ -45,6 +45,27 @@ python3 tools/package/package.py build x86_64-unknown-linux-gnu target/x86_64-un
 python3 tools/package/package.py verify x86_64-unknown-linux-gnu "$scratch/linux-x64/NDMS.AppDir" --smoke
 ```
 
+## ローカル更新と切り戻しを試す
+
+新しい試験ディレクトリと、同じターゲット向けに `package.py stage` で作った 2 版を用意する。各版の `package.json` の SHA-256 を、別途信頼できる経路で入手する。macOS では `NDMS.app/Contents/Resources/package.json`、Windows では `NDMS/licenses/package.json`、Linux では `NDMS.AppDir/usr/share/ndms/package.json` が対象となる。
+
+```sh
+scratch=$(mktemp -d)
+python3 tools/package/update.py init "$scratch/update" aarch64-apple-darwin "$old_stage" "$old_manifest_sha256"
+python3 tools/package/update.py stage "$scratch/update" "$new_stage" "$new_manifest_sha256"
+python3 tools/package/update.py status "$scratch/update"
+python3 tools/package/update.py apply "$scratch/update" --after-exit --check-versions
+python3 tools/package/update.py rollback "$scratch/update"
+```
+
+`stage` はマニフェスト、全収録ファイル、実行形式、ネイティブ依存を照合し、現行版より新しい候補をコピーする。`status` は現行版と保留版を表示する。アプリの終了を確認してから `--after-exit` を指定する。更新版と同じ OS・CPU で `--check-versions` を指定すると、切り替えの確定前に信頼済みのデスクトップと CLI を `--version` で起動し、両方の版番号を照合する。どちらかが 10 秒以内に応答しなければ切り替えを中止する。終了時に適用するだけなら省略する。起動後に問題が見つかった場合は `rollback` で旧版に戻す。
+
+更新ツールは、試験ディレクトリ内の `io.github.geekjapan.ndms` に版ごとのファイルを保持し、適用直前に候補を再検査する。検査または更新トランザクションが失敗した場合は旧版を維持する。試験対象は展開済みパッケージと版の切り替えで、GUI の再起動、署名、公証、ネットワーク配布、インストーラー適用は別途確認する。NDMS と Nota の設定、プロジェクトは更新ツールの作業領域外に置く。
+
+```sh
+python3 -B -m unittest discover -s tools/package -v
+```
+
 ## Nix
 
 対象に対応する固定版の Nixpkgs を用意し、必要な Rust の版を確認する。ビルド結果には 5 本の実行ファイルとデスクトップエントリーを配置する。開発シェルは同じネイティブライブラリを使う。依存告知の全件確認と各 Linux CPU でのビルド、起動は別途記録する。[Nixpkgs の Rust パッケージ手順](https://nixos.org/manual/nixpkgs/stable/#rust)

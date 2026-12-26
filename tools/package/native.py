@@ -6,12 +6,12 @@ import subprocess
 import sys
 
 
-def command(*args, cwd=None, env=None):
-    return subprocess.run(args, cwd=cwd, env=env, check=True, stdout=subprocess.PIPE).stdout
+def command(*args, cwd=None, env=None, timeout=None):
+    return subprocess.run(args, cwd=cwd, env=env, check=True, stdout=subprocess.PIPE, timeout=timeout).stdout
 
 
-def text(*args, cwd=None, env=None):
-    return command(*args, cwd=cwd, env={**(env or os.environ), "LC_ALL": "C"}).decode("utf-8")
+def text(*args, cwd=None, env=None, timeout=None):
+    return command(*args, cwd=cwd, timeout=timeout, env={**(env or os.environ), "LC_ALL": "C"}).decode("utf-8")
 
 
 def inspect(executable, target):

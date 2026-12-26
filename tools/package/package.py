@@ -30,6 +30,7 @@ TARGETS = {
 }
 BUNDLE_ID = "io.github.geekjapan.ndms"
 MANIFEST = "package.json"
+STAGE_NAMES = {"macos": "NDMS.app", "windows": "NDMS", "linux": "NDMS.AppDir"}
 
 
 def layout(stage, kind):
@@ -177,7 +178,7 @@ def smoke_versions(triple, stage, document):
     with tempfile.TemporaryDirectory(prefix="ndms-package-smoke-") as scratch:
         for file, label in zip(file_names(kind)[:2], ("ndms-desktop", "ndms-cli"), strict=True):
             reported = text(
-                executable_dir.resolve() / file, "--version", cwd=scratch,
+                executable_dir.resolve() / file, "--version", cwd=scratch, timeout=10,
                 env={**os.environ, "NDMS_DESKTOP_STATE_DIR": scratch},
             ).strip()
             expected = f"{label} {document['version']}"
@@ -248,9 +249,8 @@ def container(triple, stage, artifact, runtime, document):
 
 def assemble(args):
     kind, _ = TARGETS[args.target]
-    names = {"macos": ("NDMS.app", ".dmg"), "windows": ("NDMS", "-Setup.exe"),
-             "linux": ("NDMS.AppDir", ".AppImage")}
-    stage_name, extension = names[kind]
+    stage_name = STAGE_NAMES[kind]
+    extension = {"macos": ".dmg", "windows": "-Setup.exe", "linux": ".AppImage"}[kind]
     output = args.output.resolve()
     output.mkdir()
     try:
@@ -301,7 +301,7 @@ def main():
             print(f"PASS contents: {document['version']} {args.target} ({len(document['files'])} files)")
         else:
             assemble(args)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"ndms package: {error}", file=sys.stderr)
         return 1
     return 0
