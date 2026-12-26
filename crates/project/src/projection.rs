@@ -183,6 +183,20 @@ struct ScriptFile<'a> {
     file: Option<&'a str>,
 }
 
+// Nota's ProjectService restores a missing slot as zero on nested Arp CC and automation paths.
+fn default_rack_slot(rows: &mut [Value], chain: &str, slot: &str) {
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        if row
+            .get(chain)
+            .and_then(Value::as_u64)
+            .is_some_and(|index| i32::try_from(index).is_ok())
+            && row.get(slot).is_none_or(Value::is_null)
+        {
+            row.insert(slot.into(), json!(0));
+        }
+    }
+}
+
 pub(crate) fn add_defaults(root: &mut Map<String, Value>) {
     let transport = root.entry("transport").or_insert_with(|| json!({}));
     if let Some(transport) = transport.as_object_mut() {
@@ -193,9 +207,14 @@ pub(crate) fn add_defaults(root: &mut Map<String, Value>) {
             transport.entry(key).or_insert_with(|| default.clone());
         }
     }
+    if let Some(master) = root.get_mut("master") {
+        default_rack_slot(array_mut(master, "automation"), "chain", "slot");
+    }
     let tracks = root.entry("tracks").or_insert_with(|| json!([]));
     if let Some(tracks) = tracks.as_array_mut() {
         for track in tracks {
+            default_rack_slot(array_mut(track, "midiEffects"), "ccDestChain", "ccDestSlot");
+            default_rack_slot(array_mut(track, "automation"), "chain", "slot");
             for clip in array_mut(track, "midiClips") {
                 if let Some(clip) = clip.as_object_mut() {
                     clip.entry("active").or_insert(json!(true));
