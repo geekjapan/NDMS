@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Render pool limits follow Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
-use super::{Block, Job, ParallelCancellation, ParallelRenderError, Renderer, TrackSource, Worker};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use super::{Block, Job, ParallelRenderError, Renderer, TrackSource};
+use crate::instrument::offline::OfflinePool;
+use rayon_core::ThreadPoolBuilder;
 
-/// Reusable synchronous workers for the engine's offline and simulated-device
-/// calls. The hardware callback uses the separate, nonblocking hybrid path.
+/// One private pool for synchronous renders. The hardware callback uses the
+/// separate, nonblocking hybrid path.
 #[derive(Default)]
 pub struct RenderWorkers {
-    lanes: Vec<Worker>,
+    pool: Option<Box<OfflinePool>>,
+    jobs: Vec<Job>,
 }
 
 impl RenderWorkers {
@@ -21,24 +20,38 @@ impl RenderWorkers {
         } else {
             (count as usize).min(64)
         };
-        let cancel = ParallelCancellation(Arc::new(AtomicBool::new(false)));
-        let lanes = (0..count)
-            .map(|i| Worker::start(i, Vec::new(), cancel.clone()))
-            .collect::<Result<_, _>>()?;
-        Ok(Self { lanes })
+        if count == 0 {
+            return Ok(Self::default());
+        }
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(count)
+            .thread_name(|i| format!("ndms-render-{i}"))
+            .build()
+            .map_err(|error| ParallelRenderError::Spawn(std::io::Error::other(error)))?;
+        Ok(Self {
+            pool: Some(Box::new(OfflinePool::new(pool))),
+            jobs: Vec::new(),
+        })
     }
 
-    pub fn cpu_seconds(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
-        self.lanes.iter().map(
-            |lane| match lane.progress.cpu_nanos.load(Ordering::Relaxed) {
-                u64::MAX => f64::NAN,
-                nanos => nanos as f64 * 1e-9,
-            },
-        )
+    pub fn thread_count(&self) -> usize {
+        self.pool
+            .as_ref()
+            .map_or(0, |pool| pool.threads.current_num_threads())
     }
 
-    /// Render independent, resident arrangement sources before the ordinary
-    /// mixer pull. Only ordered graph operations remain on the caller.
+    pub fn cpu_seconds(&self) -> impl ExactSizeIterator<Item = f64> {
+        self.pool
+            .as_ref()
+            .map(|pool| {
+                pool.threads.broadcast(|_| {
+                    crate::thread_cpu_nanos().map_or(f64::NAN, |nanos| nanos as f64 * 1e-9)
+                })
+            })
+            .unwrap_or_default()
+            .into_iter()
+    }
+
     pub fn process_offline_observed(
         &mut self,
         renderer: &mut Renderer,
@@ -49,7 +62,7 @@ impl RenderWorkers {
     ) -> Result<(), crate::RenderError> {
         let frames = main.len();
         let mix = |r: &mut Renderer| r.process_offline_observed(main, cue, meter, session);
-        if self.lanes.is_empty()
+        if self.pool.is_none()
             || frames == 0
             || !renderer.arrangement_running
             || renderer.loop_armed
@@ -58,89 +71,86 @@ impl RenderWorkers {
         {
             return mix(renderer);
         }
-        let mut sources = renderer
+        let start = renderer.position();
+        let mut active = Active {
+            renderer,
+            workers: self,
+            count: 0,
+        };
+        std::mem::swap(&mut active.renderer.offline_pool, &mut active.workers.pool);
+        let pool = active
+            .renderer
+            .offline_pool
+            .as_ref()
+            .expect("attached pool");
+        let sources = active
+            .renderer
             .tracks
             .iter_mut()
             .enumerate()
             .filter(|(_, source)| {
                 matches!(source, TrackSource::Clips(clips) if !clips.is_empty())
                     || matches!(source, TrackSource::Frozen { .. })
-            })
-            .peekable();
-        let Some(first) = sources.next() else {
-            return mix(renderer);
-        };
-        if sources.peek().is_none() {
-            return mix(renderer);
-        }
-        // The mixer cannot pull its first track until all dispatches complete.
-        // Render that track concurrently with its peers instead of after the join.
-        let mut next = 0;
-        for (index, source) in std::iter::once(first).chain(sources) {
-            let width = self.lanes.len();
-            let lane = &mut self.lanes[next % width];
-            let jobs = lane.scratch.as_mut().expect("synchronous render lane");
-            let row = next / width;
-            if row == jobs.len() {
-                jobs.push(Job {
-                    track: index,
-                    source: TrackSource::ParallelAudio(Block::zeroed(frames)),
-                    block: Block::zeroed(frames),
-                });
-            }
-            let job = &mut jobs[row];
-            job.track = index;
-            if job.block.pcm.len() < frames {
-                job.block = Block::zeroed(frames);
-            }
-            std::mem::swap(&mut job.source, source);
-            next += 1;
-        }
-        let width = self.lanes.len();
-        let active = &mut self.lanes[..next.min(width)];
-        let start = renderer.position();
-        let ready = active
-            .iter_mut()
-            .enumerate()
-            .try_for_each(|(i, lane)| {
-                let count = (next - i).div_ceil(width);
-                lane.scratch
-                    .as_mut()
-                    .expect("idle render lane")
-                    .truncate(count);
-                lane.dispatch(start, frames)
-            })
-            .and_then(|()| {
-                active
-                    .iter_mut()
-                    .try_for_each(|lane| lane.collect(&mut renderer.tracks))
             });
-        if let Err(error) = ready {
-            // A disconnected worker can own the only copy of a source.
-            renderer.faulted = true;
-            self.lanes.clear();
-            return Err(error.into());
+        let mut sources = sources.peekable();
+        if let Some(first) = sources.next()
+            && sources.peek().is_some()
+        {
+            let jobs = &mut active.workers.jobs;
+            for (track, source) in std::iter::once(first).chain(sources) {
+                if active.count == jobs.len() {
+                    jobs.push(Job {
+                        track,
+                        source: TrackSource::ParallelAudio(Block::new()),
+                        block: Block::zeroed(frames),
+                    });
+                }
+                let job = &mut jobs[active.count];
+                job.track = track;
+                if job.block.pcm.len() < frames {
+                    job.block = Block::zeroed(frames);
+                }
+                std::mem::swap(&mut job.source, source);
+                active.count += 1;
+            }
+            let jobs = &mut jobs[..active.count];
+            pool.threads.install(|| render_audio(jobs, start, frames));
+            for job in jobs {
+                let TrackSource::ParallelAudio(output) = &mut active.renderer.tracks[job.track]
+                else {
+                    unreachable!("prepared output")
+                };
+                std::mem::swap(output, &mut job.block);
+            }
         }
-        let batch = Active {
-            renderer,
-            lanes: active,
-        };
-        mix(batch.renderer)
+        mix(active.renderer)
     }
 }
 
-// Even a panicking meter observer must return every source to the graph.
+fn render_audio(jobs: &mut [Job], start: u64, frames: usize) {
+    if let [job] = jobs {
+        job.render(start, frames);
+    } else {
+        let (left, right) = jobs.split_at_mut(jobs.len() / 2);
+        rayon_core::join(
+            || render_audio(left, start, frames),
+            || render_audio(right, start, frames),
+        );
+    }
+}
+
+// A panicking worker or meter observer must leave the graph usable.
 struct Active<'a> {
     renderer: &'a mut Renderer,
-    lanes: &'a mut [Worker],
+    workers: &'a mut RenderWorkers,
+    count: usize,
 }
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        for lane in &mut *self.lanes {
-            for job in lane.scratch.as_mut().expect("completed render lane") {
-                std::mem::swap(&mut job.source, &mut self.renderer.tracks[job.track]);
-            }
+        std::mem::swap(&mut self.renderer.offline_pool, &mut self.workers.pool);
+        for job in &mut self.workers.jobs[..self.count] {
+            std::mem::swap(&mut job.source, &mut self.renderer.tracks[job.track]);
         }
     }
 }

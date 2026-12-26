@@ -92,7 +92,7 @@ pub extern "C" fn nota_engine_set_render_threads(
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_render_threads(handle: *const NotaEngine) -> i32 {
     access(handle, 0, 0, |engine| {
-        engine.render_workers.cpu_seconds().len() as i32
+        engine.render_workers.thread_count() as i32
     })
 }
 

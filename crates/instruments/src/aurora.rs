@@ -3,6 +3,7 @@
 // DSP adapted from instruments/wavetable/WavetableSynth.{cpp,h} at Nota ea4778c2.
 
 mod fx;
+mod parallel;
 mod params;
 mod table;
 pub(crate) use table::split_parameter_state;
@@ -540,6 +541,82 @@ impl Aurora {
         }
     }
 
+    fn begin_render(&mut self, frames: usize) -> Option<[f64; 2]> {
+        let spb = self.transport.samples_per_beat;
+        let beat = self.transport.beat;
+        if spb > 0.0 {
+            self.transport.beat += frames as f64 / spb;
+        }
+        if self.quiet_frames == IDLE_SAMPLES {
+            self.transport.reanchor |= self.transport.playing;
+            return None;
+        }
+        let increment = self
+            .lfo
+            .map(|lfo| lfo.increment(self.patch.sample_rate, spb));
+        for (lfo, increment) in self.lfo.iter_mut().zip(increment) {
+            if self.transport.playing && lfo.beats > 0.0 {
+                lfo.anchor(beat / lfo.beats);
+            } else if self.transport.reanchor {
+                lfo.anchor(increment * beat * spb);
+            }
+        }
+        if self.transport.reanchor {
+            self.effects.anchor(beat * spb);
+            self.transport.reanchor = false;
+        }
+        Some(increment)
+    }
+
+    fn render_linear(&mut self, output: &mut [[f32; 2]], increment: [f64; 2]) {
+        for frame in output {
+            let lfo = self.tick_lfos(increment);
+            let mut mix = [0.0; 2];
+            let mut active = false;
+            for voice in &mut self.voices {
+                if voice.envelope[0].stage != Stage::Off {
+                    let sample = self.patch.voice_sample(
+                        voice,
+                        lfo,
+                        self.global,
+                        self.mod_wheel,
+                        self.tables,
+                    );
+                    mix[0] += sample[0];
+                    mix[1] += sample[1];
+                    active |= voice.envelope[0].stage != Stage::Off;
+                }
+            }
+            if !self.mix_frame(frame, mix, active) {
+                break;
+            }
+        }
+    }
+
+    fn tick_lfos(&mut self, increment: [f64; 2]) -> [f64; 2] {
+        [
+            self.lfo[0].tick(increment[0]),
+            self.lfo[1].tick(increment[1]),
+        ]
+    }
+
+    fn mix_frame(&mut self, frame: &mut [f32; 2], mix: [f32; 2], active: bool) -> bool {
+        let signal = self.effects.tick(mix);
+        for (out, signal) in frame.iter_mut().zip(signal) {
+            *out += signal;
+        }
+        if active || signal[0].abs().max(signal[1].abs()) > 1e-5 {
+            self.quiet_frames = 0;
+        } else {
+            self.quiet_frames += 1;
+            if self.quiet_frames == IDLE_SAMPLES {
+                self.transport.reanchor |= self.transport.playing;
+                return false;
+            }
+        }
+        true
+    }
+
     fn stop_notes(&mut self) {
         self.held = Held::default();
         self.sustain = crate::dsp::Sustain::default();
@@ -768,63 +845,23 @@ impl VoiceEngine for Aurora {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
-        let spb = self.transport.samples_per_beat;
-        let beat = self.transport.beat;
-        if spb > 0.0 {
-            self.transport.beat += output.len() as f64 / spb;
+        if let Some(increment) = self.begin_render(output.len()) {
+            self.render_linear(output, increment);
         }
-        if self.quiet_frames == IDLE_SAMPLES {
-            self.transport.reanchor |= self.transport.playing;
-            return;
-        }
-        let increment = self
-            .lfo
-            .map(|lfo| lfo.increment(self.patch.sample_rate, spb));
-        for (lfo, increment) in self.lfo.iter_mut().zip(increment) {
-            if self.transport.playing && lfo.beats > 0.0 {
-                lfo.anchor(beat / lfo.beats);
-            } else if self.transport.reanchor {
-                lfo.anchor(increment * beat * spb);
+    }
+
+    fn render_offline(
+        &mut self,
+        output: &mut [[f32; 2]],
+        _: Option<&[[f32; 2]]>,
+        pool: &rayon_core::ThreadPool,
+    ) {
+        if self.can_render_parallel(output.len()) {
+            if let Some(increment) = self.begin_render(output.len()) {
+                self.render_parallel(output, increment, pool);
             }
-        }
-        if self.transport.reanchor {
-            self.effects.anchor(beat * spb);
-            self.transport.reanchor = false;
-        }
-        for frame in output {
-            let lfo = [
-                self.lfo[0].tick(increment[0]),
-                self.lfo[1].tick(increment[1]),
-            ];
-            let mut mix = [0.0; 2];
-            let mut active = false;
-            for voice in &mut self.voices {
-                if voice.envelope[0].stage != Stage::Off {
-                    let sample = self.patch.voice_sample(
-                        voice,
-                        lfo,
-                        self.global,
-                        self.mod_wheel,
-                        self.tables,
-                    );
-                    mix[0] += sample[0];
-                    mix[1] += sample[1];
-                    active |= voice.envelope[0].stage != Stage::Off;
-                }
-            }
-            let signal = self.effects.tick(mix);
-            for (out, signal) in frame.iter_mut().zip(signal) {
-                *out += signal;
-            }
-            if active || signal[0].abs().max(signal[1].abs()) > 1e-5 {
-                self.quiet_frames = 0;
-            } else {
-                self.quiet_frames += 1;
-                if self.quiet_frames == IDLE_SAMPLES {
-                    self.transport.reanchor |= self.transport.playing;
-                    break;
-                }
-            }
+        } else {
+            self.render(output);
         }
     }
 

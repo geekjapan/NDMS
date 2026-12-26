@@ -307,6 +307,21 @@ impl Mixer {
         );
     }
 
+    /// Sources with no incoming instrument keys. Insert keys are resolved later.
+    pub fn independent_sources(&self) -> impl Iterator<Item = usize> + '_ {
+        self.graph
+            .stages
+            .iter()
+            .filter_map(|stage| match stage.operation {
+                graph::Operation::Source(Some(track), _)
+                    if stage.key.is_none() && stage.rack_keys.is_empty() =>
+                {
+                    Some(track)
+                }
+                _ => None,
+            })
+    }
+
     /// Whether the prepared graph has a track or return routed to Cue.
     pub fn has_cue_input(&self) -> bool {
         !self.graph.stages[self.graph.cue].inputs.is_empty()
@@ -729,6 +744,10 @@ pub struct RackKeyPart {
 }
 
 impl<'a> RackKeyBlock<'a> {
+    pub fn is_empty(self) -> bool {
+        self.keys.is_empty()
+    }
+
     pub fn get(self, path: RackKeyPath) -> Option<(Sidechain<'a>, Option<RackKeyPart>)> {
         let (_, key) = self.keys.iter().find(|(address, _)| *address == path)?;
         Some((key.sidechain(self.frames), key.part()))

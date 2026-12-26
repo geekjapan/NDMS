@@ -308,6 +308,7 @@ pub(crate) struct SessionClip {
 
 #[path = "midi_routes.rs"]
 mod midi_routes;
+pub(crate) mod offline;
 use midi_routes::MidiRoutes;
 
 pub(crate) struct MidiRender {
@@ -1023,60 +1024,71 @@ impl MidiRender {
             Option<crate::routing_activity::ActivityBlock<'_>>,
         ),
     ) -> Option<&[MidiEvent]> {
-        instrument.begin_part_block();
-        let events = if self
-            .routes
-            .as_ref()
-            .is_some_and(|routes| routes.participates(track))
-        {
-            self.routes.as_mut()?.gather(track)?
+        let events = if let Some((pcm, events)) = keys.prepared {
+            frames.copy_from_slice(pcm);
+            self.input.clear();
+            self.input.extend_from_slice(events);
+            &mut self.input
         } else {
-            let use_input = instrument.chain.is_empty();
-            self.prepare_events(
-                instrument,
-                tempo,
-                rate,
-                track,
-                start,
-                (frames.len(), activity),
-            )?;
-            if use_input {
-                &mut self.input
+            instrument.begin_part_block();
+            if self
+                .routes
+                .as_ref()
+                .is_some_and(|routes| routes.participates(track))
+            {
+                self.routes.as_mut()?.gather(track)?
             } else {
-                &mut self.output
+                let use_input = instrument.chain.is_empty();
+                self.prepare_events(
+                    instrument,
+                    tempo,
+                    rate,
+                    track,
+                    start,
+                    (frames.len(), activity),
+                )?;
+                if use_input {
+                    &mut self.input
+                } else {
+                    &mut self.output
+                }
             }
         };
         let keys = InstrumentKeys {
             rack_replays: self.live.pending_at(start),
             ..keys
         };
-        if instrument.bypassed {
-            if let Some(mut fade) = instrument.bypass_fade.take() {
-                instrument.render(tempo, rate, start, (frames, keys), &mut []);
-                for frame in frames.iter_mut() {
-                    fade.start = (fade.start + 1).min(fade.end);
-                    let gain = (fade.end - fade.start) as f32 / fade.end as f32;
-                    frame[0] *= gain;
-                    frame[1] *= gain;
+        if keys.prepared.is_none() {
+            if instrument.bypassed {
+                if let Some(mut fade) = instrument.bypass_fade.take() {
+                    instrument.render(tempo, rate, start, (frames, keys), &mut []);
+                    for frame in frames.iter_mut() {
+                        fade.start = (fade.start + 1).min(fade.end);
+                        let gain = (fade.end - fade.start) as f32 / fade.end as f32;
+                        frame[0] *= gain;
+                        frame[1] *= gain;
+                    }
+                    if fade.start == fade.end {
+                        instrument.instrument.reset();
+                    } else {
+                        instrument.bypass_fade = Some(fade);
+                    }
                 }
-                if fade.start == fade.end {
-                    instrument.instrument.reset();
-                } else {
-                    instrument.bypass_fade = Some(fade);
-                }
+            } else if !self.live.preview
+                && self.mode == Schedule::Session
+                && !instrument.dynamic_clock
+            {
+                render_session(
+                    instrument,
+                    &self.clocks,
+                    rate,
+                    start,
+                    (frames, keys),
+                    events,
+                );
+            } else {
+                instrument.render(tempo, rate, start, (frames, keys), events);
             }
-        } else if !self.live.preview && self.mode == Schedule::Session && !instrument.dynamic_clock
-        {
-            render_session(
-                instrument,
-                &self.clocks,
-                rate,
-                start,
-                (frames, keys),
-                events,
-            );
-        } else {
-            instrument.render(tempo, rate, start, (frames, keys), events);
         }
         if playing && !self.live.preview {
             for volume in &instrument.clip_volume {

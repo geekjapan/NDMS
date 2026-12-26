@@ -18,6 +18,7 @@ ndms-media = { path = "../media" }
 ndms-project = { path = "../project" }
 ndms-transport = { path = "../transport" }
 serde = "1"
+rayon-core = "1.13"
 serde_json = "1"
 thiserror = "2"
 

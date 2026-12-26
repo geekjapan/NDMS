@@ -39,6 +39,7 @@ use ndms_effects::{ActionQueue, ActionSender, CompressorObserver, DeviceAction};
 use ndms_media::{Audio, MediaError};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
+use rayon_core::ThreadPool;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -100,6 +101,14 @@ pub(crate) trait VoiceEngine: Send {
     fn render(&mut self, output: &mut [[f32; 2]]);
     fn render_with_key(&mut self, output: &mut [[f32; 2]], _: Option<&[[f32; 2]]>) {
         self.render(output);
+    }
+    fn render_offline(
+        &mut self,
+        output: &mut [[f32; 2]],
+        key: Option<&[[f32; 2]]>,
+        _: &ThreadPool,
+    ) {
+        self.render_with_key(output, key);
     }
     fn reset(&mut self);
     fn release_for_playback_seek(&mut self) {
@@ -360,10 +369,27 @@ impl Instrument {
         events: &[MidiEvent],
         key: Option<&[[f32; 2]]>,
     ) {
+        self.process_with_key_offline(output, events, key, None);
+    }
+
+    /// Renders an offline block with an optional pool supplied by the caller.
+    pub fn process_with_key_offline(
+        &mut self,
+        output: &mut [[f32; 2]],
+        events: &[MidiEvent],
+        key: Option<&[[f32; 2]]>,
+        pool: Option<&ThreadPool>,
+    ) {
         output.fill([0.0; 2]);
-        let key_range = |start: usize, end: usize| {
-            key.map(|frames| &frames[start.min(frames.len())..end.min(frames.len())])
-        };
+        let render =
+            |device: &mut dyn VoiceEngine, output: &mut [[f32; 2]], start: usize, end: usize| {
+                let key = key.map(|frames| &frames[start.min(frames.len())..end.min(frames.len())]);
+                if let Some(pool) = pool {
+                    device.render_offline(&mut output[start..end], key, pool);
+                } else {
+                    device.render_with_key(&mut output[start..end], key);
+                }
+            };
         let Some(device) = &mut self.device else {
             return;
         };
@@ -386,7 +412,7 @@ impl Instrument {
                 continue;
             };
             if offset > cursor {
-                device.render_with_key(&mut output[cursor..offset], key_range(cursor, offset));
+                render(device.as_mut(), output, cursor, offset);
                 cursor = offset;
             }
             device.event(&MidiEvent {
@@ -396,7 +422,7 @@ impl Instrument {
         }
         if cursor < output.len() {
             let end = output.len();
-            device.render_with_key(&mut output[cursor..], key_range(cursor, end));
+            render(device.as_mut(), output, cursor, end);
         }
         if let Some(scope) = &self.scope
             && !output.is_empty()

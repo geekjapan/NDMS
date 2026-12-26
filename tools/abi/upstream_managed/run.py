@@ -179,6 +179,7 @@ PROJECT_SUITES = {
         "ReturnDeleteTests.Run",
         "TrackMeterAndTelemetryTests.Run",
         "StereoMeasureTests.Run",
+        "RenderDagParallelTests.Run",
     ),
     "project_arrangement": (
         "DeviceFoldTests.Run",

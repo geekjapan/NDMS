@@ -316,7 +316,7 @@ impl TrackInstrument {
             Self::Hosted(hosted) => hosted.process(frames, start, events),
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, f64::from(rate) * 60.0 / bpm, true);
-                leaf.process_with_key(frames, events, keys.direct);
+                leaf.process_with_key_offline(frames, events, keys.direct, keys.pool);
             }
             Self::Custom(custom) => {
                 let _ = custom.process_instrument(
@@ -332,7 +332,7 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
-                rack.process_routed(
+                rack.process_routed_offline(
                     frames,
                     events,
                     ProcessContext {
@@ -349,6 +349,7 @@ impl TrackInstrument {
                             .iter()
                             .any(|replay| replay.excludes_rack_event(chain, event))
                     },
+                    keys.pool,
                 );
             }
         }

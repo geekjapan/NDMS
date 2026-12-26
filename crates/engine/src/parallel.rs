@@ -334,6 +334,16 @@ struct Job {
     block: Block,
 }
 
+impl Job {
+    fn render(&mut self, start: u64, frames: usize) {
+        let pcm = &mut self.block.pcm[..frames];
+        pcm.fill([0.0; 2]);
+        self.source.process_audio(start, pcm);
+        self.block.start = start;
+        self.block.len = frames;
+    }
+}
+
 type TrackBlocks = Vec<Job>;
 
 struct Batch {
@@ -344,7 +354,6 @@ struct Batch {
 
 #[derive(Default)]
 struct Progress {
-    cpu_nanos: AtomicU64,
     blocks: AtomicU64,
     tracks: AtomicU64,
 }
@@ -383,22 +392,14 @@ impl Worker {
                     if cancellation.cancelled() {
                         break;
                     }
-                    for Job { source, block, .. } in &mut batch.blocks {
+                    for job in &mut batch.blocks {
                         if cancellation.cancelled() {
                             return;
                         }
-                        let pcm = &mut block.pcm[..batch.frames];
-                        pcm.fill([0.0; 2]);
-                        source.process_audio(batch.start, pcm);
-                        block.start = batch.start;
-                        block.len = batch.frames;
+                        job.render(batch.start, batch.frames);
                         worker_progress.tracks.fetch_add(1, Ordering::Relaxed);
                     }
                     worker_progress.blocks.fetch_add(1, Ordering::Relaxed);
-                    worker_progress.cpu_nanos.store(
-                        crate::thread_cpu_nanos().unwrap_or(u64::MAX),
-                        Ordering::Relaxed,
-                    );
                     if send_reply.send(batch.blocks).is_err() {
                         break;
                     }

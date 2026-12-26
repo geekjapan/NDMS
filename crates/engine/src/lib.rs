@@ -210,6 +210,7 @@ pub struct Renderer {
     loop_window: Option<Range<u64>>,
     loop_armed: bool,
     arrangement_running: bool,
+    offline_pool: Option<Box<instrument::offline::OfflinePool>>,
     session_audio: Option<Vec<Vec<SessionClip>>>,
     blocked_audio_session: bool,
     session_clock_conflict: bool,
@@ -788,12 +789,23 @@ impl Renderer {
                 faulted,
                 custom_fault,
                 arrangement_running,
+                offline_pool,
                 session_audio,
                 routing_activity,
                 ..
             } = self;
             let activity = routing_activity.as_ref().map(|activity| activity.block());
             let mut insert_fault = false;
+            if let Some(pool) = offline_pool.as_mut() {
+                let eligible =
+                    !preview && monitor.is_none() && hybrid.is_none() && modulation.is_none();
+                pool.begin(
+                    mixer.independent_sources(),
+                    tracks,
+                    midi_cc,
+                    midi.as_ref().filter(|_| eligible),
+                );
+            }
             let (mut levels, mut midi_signals) =
                 modulation.as_mut().map_or((None, None), |modulation| {
                     (Some(&mut modulation.level), Some(&mut modulation.midi))
@@ -828,8 +840,25 @@ impl Renderer {
                 (
                     tracks.as_mut_slice(),
                     |tracks, index, start, frames, instrument_key, rack_keys| {
-                        let (track, keys) =
+                        if let (Some(pool), Some(midi)) = (offline_pool.as_mut(), midi.as_mut()) {
+                            *faulted |= !pool.stage(
+                                tracks,
+                                midi,
+                                tempo,
+                                *sample_rate,
+                                start,
+                                (frames.len(), activity),
+                            );
+                        }
+                        let (track, mut keys) =
                             keyed_source(tracks, index, instrument_key, rack_keys, start);
+                        if keys.direct.is_none()
+                            && rack_keys.is_empty()
+                            && let Some(pool) = offline_pool.as_ref()
+                        {
+                            keys.pool = Some(&pool.threads);
+                            keys.prepared = pool.prepared(index, start);
+                        }
                         if monitor
                             .as_deref_mut()
                             .is_some_and(|replace| replace(index, start, frames))
@@ -1746,8 +1775,10 @@ impl TrackSource {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct InstrumentKeys<'a> {
+    pub pool: Option<&'a rayon_core::ThreadPool>,
+    pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
     pub rack_replays: &'a [LiveMidiEvent],
     pub direct: Option<&'a [Frame]>,
     rack: ndms_mixer::RackKeyBlock<'a>,
@@ -1848,6 +1879,8 @@ fn keyed_source<'a>(
     (
         target_track,
         InstrumentKeys {
+            pool: None,
+            prepared: None,
             rack_replays: &[],
             direct,
             rack,

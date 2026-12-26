@@ -458,6 +458,7 @@ pub(crate) fn renderer(
         loop_armed: loop_window.is_some(),
         loop_window,
         arrangement_running: true,
+        offline_pool: None,
         session_audio,
         blocked_audio_session: has_audio_slots && !allow_audio_session,
         session_clock_conflict,

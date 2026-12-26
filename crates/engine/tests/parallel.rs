@@ -497,3 +497,66 @@ fn anticipative_workers_prime_exact_pcm_then_follow_ready_playback_and_seek() {
     assert_eq!(sought, [[0.0; 2]; 512]);
     assert_eq!(playback.position(), last);
 }
+
+#[test]
+fn synchronous_pool_preserves_instrument_events_and_source_order_across_edits() {
+    let mut workers = ndms_engine::RenderWorkers::new(4).unwrap();
+    for count in [6, 1, 3] {
+        let tracks = (0..count)
+            .map(|index| {
+                json!({
+                    "type":1, "volume":0.15, "pan": -0.4 + 0.1 * index as f64,
+                    "instrument":{"kind":0},
+                    "midiClips":[{"startBeat":0,"lengthBeats":2,"notes":[
+                        {"pitch":48+index,"start":0,"length":0.012, "velocity":0.8},
+                        {"pitch":60+index,"start":0.003,"length":0.03,"velocity":0.4}
+                    ]}]
+                })
+            })
+            .collect::<Vec<_>>();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"transport":{"bpm":120},"tracks":tracks
+            }))
+            .unwrap();
+        let mut serial = Renderer::prepare(&doc, RATE).unwrap();
+        let mut pooled = Renderer::prepare(&doc, RATE).unwrap();
+        let mut peak = 0.0_f32;
+        for len in [128, 53, 501, 65, 63, 1024, 1, 256] {
+            let mut expected = vec![[0.0; 2]; len];
+            let mut actual = expected.clone();
+            let mut serial_meters = Vec::new();
+            let mut parallel_meters = Vec::new();
+            serial
+                .process_offline_observed(
+                    &mut expected,
+                    None,
+                    |node, start, pcm| serial_meters.push((node, start, pcm.to_vec())),
+                    |_| {},
+                )
+                .unwrap();
+            workers
+                .process_offline_observed(
+                    &mut pooled,
+                    &mut actual,
+                    None,
+                    |node, start, pcm| parallel_meters.push((node, start, pcm.to_vec())),
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(serial_meters, parallel_meters);
+            assert_eq!(serial.position(), pooled.position());
+            peak = actual.iter().flatten().fold(peak, |p, s| p.max(s.abs()));
+        }
+        assert!(peak > 0.001);
+    }
+    assert_eq!(workers.thread_count(), 4);
+    assert_eq!(
+        ndms_engine::RenderWorkers::new(0)
+            .unwrap()
+            .cpu_seconds()
+            .len(),
+        0
+    );
+}

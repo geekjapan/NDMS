@@ -9,6 +9,7 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain};
 use ndms_project::{ProjectDocument, RackGrainAddress};
 use ndms_transport::TempoMap;
+use rayon_core::ThreadPool;
 use serde_json::json;
 
 use crate::audio::AudioChild;
@@ -17,6 +18,8 @@ use crate::{
     Chain, Child, HostedEffectAddress, HostedInstrument, HostedInstrumentAddress, MacroMapping,
     RackError, RackHosts, RackKind, RackReadback, RackState,
 };
+
+mod offline;
 
 const MAX_BLOCK: usize = 16_384;
 const EVENT_CAPACITY: usize = MAX_BLOCK_NOTES * 4 + 1;
@@ -126,6 +129,7 @@ impl Branch {
 pub struct InstrumentRack {
     branches: Vec<Branch>,
     scratch: Vec<Frame>,
+    offline: Vec<offline::BranchBuffers>,
     pad_groups: [u128; 128],
     volume: f32,
     macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
@@ -472,6 +476,7 @@ impl InstrumentRack {
         Ok(Self {
             branches,
             scratch: vec![[0.0; 2]; max_block],
+            offline: Vec::new(),
             pad_groups,
             volume: state.volume.clamp(0.0, 4.0),
             macros,
@@ -691,12 +696,26 @@ impl InstrumentRack {
         output: &mut [Frame],
         events: &[MidiEvent],
         context: ProcessContext<'a>,
+        sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+        admit: impl Fn(usize, &MidiEvent) -> bool,
+    ) {
+        self.process_routed_offline(output, events, context, sidechain, admit, None);
+    }
+
+    /// Renders independent native chains on a caller-owned offline pool.
+    /// Admission and insert-key callbacks run in chain order before parallel DSP.
+    pub fn process_routed_offline<'a>(
+        &mut self,
+        output: &mut [Frame],
+        events: &[MidiEvent],
+        context: ProcessContext<'a>,
         mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
         admit: impl Fn(usize, &MidiEvent) -> bool,
+        pool: Option<&ThreadPool>,
     ) {
         let cap = self.scratch.len();
         if output.len() <= cap {
-            self.block(output, events, context, &mut sidechain, &admit);
+            self.block(output, events, context, &mut sidechain, &admit, pool);
             return;
         }
         let mut remaining = events;
@@ -739,6 +758,7 @@ impl InstrumentRack {
                     })
                 },
                 &admit,
+                pool,
             );
             staged.clear();
             self.timed_events = staged;
@@ -755,6 +775,7 @@ impl InstrumentRack {
         context: ProcessContext<'a>,
         sidechain: &mut SidechainResolver<'a, '_>,
         admit: &dyn Fn(usize, &MidiEvent) -> bool,
+        pool: Option<&ThreadPool>,
     ) {
         output.fill([0.0; 2]);
         self.part_frames = output.len();
@@ -778,118 +799,210 @@ impl InstrumentRack {
         } else {
             events
         };
-        let scratch = &mut self.scratch[..output.len()];
-        let pads = &self.pad_groups;
         let groups: [i32; 128] = std::array::from_fn(|index| {
             self.branches
                 .get(index)
                 .and_then(|branch| branch.pad.as_ref())
                 .map_or(0, |pad| pad.group)
         });
+        let routing = BlockRouting {
+            events,
+            plain_events,
+            pads: &self.pad_groups,
+            groups: &groups,
+            admit,
+            drum: self.drum_time.is_some(),
+        };
+        let dsp = BlockDsp {
+            context,
+            samples_per_beat: spb,
+            readback: self.readback.as_ref(),
+        };
+        if let Some(pool) = pool.filter(|pool| {
+            output.len() >= 128
+                && pool.current_num_threads() > 1
+                && self.branches.len() > 1
+                && self.branches.iter().all(|branch| {
+                    matches!(branch.source, Some(Source::Instrument(_))) && branch.is_builtin()
+                })
+        }) {
+            let keys = offline::stage(
+                &mut self.branches,
+                &mut self.offline,
+                (&mut self.routed, &mut self.played),
+                &routing,
+                dsp,
+                sidechain,
+                output.len(),
+            );
+            pool.install(|| offline::render(&mut self.branches, &mut self.offline, 0, dsp, &keys));
+            // Preserve the serial accumulation order and floating-point rounding.
+            for (branch, buffers) in self.branches.iter().zip(&self.offline) {
+                branch.mix(&buffers.frames, output, self.volume);
+            }
+            return;
+        }
+        let scratch = &mut self.scratch[..output.len()];
         for (index, branch) in self.branches.iter_mut().enumerate() {
-            if let Some(readback) = &self.readback {
+            if let Some(readback) = dsp.readback {
                 readback.set(index, 0.0);
             }
-            let Some(source) = &mut branch.source else {
+            if branch.source.is_none() {
                 continue;
-            };
-            self.routed.clear();
-            if let Some(pad) = &branch.pad {
-                route_pad(
-                    pad,
-                    pads,
-                    &groups,
-                    events,
-                    &mut self.routed,
-                    matches!(source, Source::Hosted(_)),
-                );
-            } else if self.drum_time.is_none() {
-                let incoming = if branch.midi.is_some() {
-                    events
-                } else {
-                    plain_events
-                };
-                self.routed.extend(
-                    incoming
-                        .iter()
-                        .filter(|event| {
-                            admit(index, event)
-                                && note_on(event).is_none_or(|(pitch, velocity)| {
-                                    contains(branch.key, pitch)
-                                        && contains(branch.velocity, velocity)
-                                })
-                        })
-                        .take(EVENT_CAPACITY)
-                        .copied(),
-                );
             }
-            let events = if let Some(midi) = &mut branch.midi {
-                self.played.clear();
-                midi.process(
-                    context.start_frame,
-                    output.len() as u32,
-                    &self.routed,
-                    |event| {
-                        if self.played.len() < EVENT_CAPACITY {
-                            self.played.push(event);
-                        }
-                    },
-                );
-                &self.played
+            let events = routing.route(
+                index,
+                branch,
+                dsp.context.start_frame,
+                scratch.len(),
+                &mut self.routed,
+                &mut self.played,
+            );
+            branch.render(index, scratch, events, dsp, sidechain);
+            branch.mix(scratch, output, self.volume);
+        }
+    }
+}
+
+struct BlockRouting<'a> {
+    events: &'a [MidiEvent],
+    plain_events: &'a [MidiEvent],
+    pads: &'a [u128; 128],
+    groups: &'a [i32; 128],
+    admit: &'a dyn Fn(usize, &MidiEvent) -> bool,
+    drum: bool,
+}
+
+impl BlockRouting<'_> {
+    fn route<'a>(
+        &self,
+        index: usize,
+        branch: &mut Branch,
+        start_frame: u64,
+        frames: usize,
+        routed: &'a mut Vec<MidiEvent>,
+        played: &'a mut Vec<MidiEvent>,
+    ) -> &'a [MidiEvent] {
+        routed.clear();
+        if let Some(pad) = &branch.pad {
+            route_pad(
+                pad,
+                self.pads,
+                self.groups,
+                self.events,
+                routed,
+                matches!(branch.source, Some(Source::Hosted(_))),
+            );
+        } else if !self.drum {
+            let incoming = if branch.midi.is_some() {
+                self.events
             } else {
-                &self.routed
+                self.plain_events
             };
-            match source {
-                Source::Instrument(leaf) => {
-                    leaf.set_transport(context.beat, spb, true);
-                    leaf.process(scratch, events);
-                    if let Some(readback) = &self.readback {
-                        readback.update_voices(index, leaf, branch.sampler);
-                    }
+            routed.extend(
+                incoming
+                    .iter()
+                    .filter(|event| {
+                        (self.admit)(index, event)
+                            && note_on(event).is_none_or(|(pitch, velocity)| {
+                                contains(branch.key, pitch) && contains(branch.velocity, velocity)
+                            })
+                    })
+                    .take(EVENT_CAPACITY)
+                    .copied(),
+            );
+        }
+        if let Some(midi) = &mut branch.midi {
+            played.clear();
+            midi.process(start_frame, frames as u32, routed, |event| {
+                if played.len() < EVENT_CAPACITY {
+                    played.push(event);
                 }
-                Source::Drum(nested) => {
-                    nested.process_with_sidechains(scratch, events, context, |path| match path {
-                        &[pad] => sidechain(&[(index, 0), pad]),
-                        _ => None,
-                    });
-                }
-                Source::Hosted(host) => {
-                    scratch.fill([0.0; 2]);
-                    host.process(scratch, events, context);
+            });
+            played
+        } else {
+            routed
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BlockDsp<'audio, 'rack> {
+    context: ProcessContext<'audio>,
+    samples_per_beat: f64,
+    readback: Option<&'rack RackReadback>,
+}
+
+impl Branch {
+    fn processes_inserts(&self) -> bool {
+        self.active || self.part.is_some() || self.pad.is_some()
+    }
+
+    fn render<'a>(
+        &mut self,
+        index: usize,
+        scratch: &mut [Frame],
+        events: &[MidiEvent],
+        dsp: BlockDsp<'a, '_>,
+        sidechain: &mut SidechainResolver<'a, '_>,
+    ) {
+        let context = dsp.context;
+        match &mut self.source {
+            Some(Source::Instrument(leaf)) => {
+                leaf.set_transport(context.beat, dsp.samples_per_beat, true);
+                leaf.process(scratch, events);
+                if let Some(readback) = dsp.readback {
+                    readback.update_voices(index, leaf, self.sampler);
                 }
             }
-            if let Some(part) = &mut branch.part {
-                part.pre[..scratch.len()].copy_from_slice(scratch);
+            Some(Source::Drum(nested)) => {
+                nested.process_with_sidechains(scratch, events, context, |path| match path {
+                    &[pad] => sidechain(&[(index, 0), pad]),
+                    _ => None,
+                });
             }
-            if !branch.active && branch.part.is_none() && branch.pad.is_none() {
-                continue;
+            Some(Source::Hosted(host)) => {
+                scratch.fill([0.0; 2]);
+                host.process(scratch, events, context);
             }
-            for (slot, effect) in branch.effects.iter_mut().enumerate() {
-                effect.process(
-                    scratch,
-                    ProcessContext {
-                        sidechain: sidechain(&[(index, slot)]),
-                        ..context
-                    },
-                );
+            None => return,
+        }
+        if let Some(part) = &mut self.part {
+            part.pre[..scratch.len()].copy_from_slice(scratch);
+        }
+        if !self.processes_inserts() {
+            return;
+        }
+        for (slot, effect) in self.effects.iter_mut().enumerate() {
+            effect.process(
+                scratch,
+                ProcessContext {
+                    sidechain: sidechain(&[(index, slot)]),
+                    ..context
+                },
+            );
+        }
+        if let Some(pad) = &mut self.pad {
+            apply_decay(pad, events, scratch);
+        }
+        if let Some(part) = &mut self.part {
+            for (out, input) in part.post.iter_mut().zip(scratch.iter()) {
+                *out = [input[0] * self.gains[0], input[1] * self.gains[1]];
             }
-            if let Some(pad) = &mut branch.pad {
-                apply_decay(pad, events, scratch);
-            }
-            if let Some(part) = &mut branch.part {
-                for (out, input) in part.post.iter_mut().zip(scratch.iter()) {
-                    *out = [input[0] * branch.gains[0], input[1] * branch.gains[1]];
-                }
-            }
-            if branch.active {
-                if let Some(readback) = &self.readback {
-                    readback.peak(index, scratch, [branch.gain; 2]);
-                }
-                let gains = branch.gains.map(|gain| gain * self.volume);
-                for (out, input) in output.iter_mut().zip(scratch.iter()) {
-                    out[0] += input[0] * gains[0];
-                    out[1] += input[1] * gains[1];
-                }
+        }
+        if self.active
+            && let Some(readback) = dsp.readback
+        {
+            readback.peak(index, scratch, [self.gain; 2]);
+        }
+    }
+
+    fn mix(&self, scratch: &[Frame], output: &mut [Frame], volume: f32) {
+        if self.active {
+            let gains = self.gains.map(|gain| gain * volume);
+            for (out, input) in output.iter_mut().zip(scratch.iter()) {
+                out[0] += input[0] * gains[0];
+                out[1] += input[1] * gains[1];
             }
         }
     }
