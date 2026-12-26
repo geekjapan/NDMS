@@ -14,6 +14,8 @@ using var engine = new Engine();
 var store = new ProjectStore(new ProjectReset(engine.Reset), engine.Tracks, engine.Transport,
     engine.Mixer, engine.Midi, engine.Session, engine.Audio, new SampleProvenance(engine.Tracks));
 
+var history = new ProjectHistory(typeof(Engine).Assembly.GetName().Version!.ToString());
+
 switch (args)
 {
     case ["author", var authorVersion, var wav, var bundle, var pcm]:
@@ -36,8 +38,23 @@ switch (args)
     case ["render", var bundle, var pcm, var volume]:
         RenderBundle(bundle, pcm, float.Parse(volume));
         break;
+    case ["history-read", var bundle]:
+        Console.WriteLine(JsonSerializer.Serialize(history.Read(bundle),
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+        break;
+    case ["history-checkout", var bundle, var version, var pcm, var volume]:
+        history.Checkout(bundle, version);
+        RenderBundle(bundle, pcm, float.Parse(volume));
+        break;
+    case ["history-commit", var bundle, var note, var volume]:
+        var loaded = store.Load(bundle);
+        Require(loaded.Warnings.Count == 0 && engine.Tracks.Count == 1, "Cannot load parent for Nota commit.");
+        engine.Tracks.At(0)!.SetVolume(float.Parse(volume));
+        Require(store.Save(loaded.Transport, bundle).Count == 0, "Nota branch save returned warnings.");
+        Require(history.Commit(bundle, note) is not null, "Nota branch did not record a new version.");
+        break;
     default:
-        throw new InvalidOperationException("Expected author VERSION WAV BUNDLE PCM or render BUNDLE PCM VOLUME.");
+        throw new InvalidOperationException("Expected author, render, history-read, history-checkout or history-commit.");
 }
 
 void RenderBundle(string bundle, string pcmFile, float expectedVolume)

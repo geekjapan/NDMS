@@ -10,6 +10,7 @@ use crate::theme;
 pub enum Shortcut {
     New,
     Open,
+    Save,
     SaveAs,
     Export,
     Quit,
@@ -67,7 +68,7 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
     )
 }
 
-const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 12] = [
+const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 13] = [
     (
         New,
         "New project",
@@ -79,9 +80,14 @@ const COMMANDS: [(Shortcut, &str, KeyboardShortcut); 12] = [
         KeyboardShortcut::new(Modifiers::COMMAND, Key::O),
     ),
     (
+        Save,
+        "Save",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::S),
+    ),
+    (
         SaveAs,
         "Save as…",
-        KeyboardShortcut::new(Modifiers::COMMAND, Key::S),
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S),
     ),
     (
         Export,
@@ -172,6 +178,7 @@ impl Language {
             "Open…" => "開く…",
             "Open recent" => "最近の項目",
             "Import audio…" => "音声を読み込む…",
+            "Save" => "保存",
             "Save as…" => "別名で保存…",
             "Save version as…" => "版を付けて保存…",
             "Version history…" => "版履歴…",
@@ -395,6 +402,29 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
+        // Older profiles used Cmd+S for Save As and could assign either new default.
+        for id in [Save, SaveAs] {
+            if !prefs.shortcuts.contains_key(&id)
+                && prefs
+                    .shortcuts
+                    .values()
+                    .any(|&key| key == prefs.binding(id))
+            {
+                let alternate = prefs.binding(id).modifiers.plus(Modifiers::ALT);
+                let fallback = std::iter::once(KeyboardShortcut::new(alternate, Key::S))
+                    .chain(
+                        Key::ALL
+                            .iter()
+                            .map(|&key| KeyboardShortcut::new(Modifiers::NONE, key)),
+                    )
+                    .find(|&key| {
+                        valid_replacement(id, key)
+                            && commands().all(|(other, ..)| prefs.binding(other) != key)
+                    })
+                    .expect("there are more function keys than other assignable commands");
+                prefs.shortcuts.insert(id, fallback);
+            }
+        }
         if prefs.conflict().is_some() {
             prefs.shortcuts.clear();
         }
@@ -696,6 +726,37 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_save_shortcuts_preserve_existing_assignments() {
+        #[derive(Default)]
+        struct Store(String);
+
+        impl eframe::Storage for Store {
+            fn get_string(&self, _: &str) -> Option<String> {
+                Some(self.0.clone())
+            }
+            fn set_string(&mut self, _: &str, value: String) {
+                self.0 = value;
+            }
+            fn flush(&mut self) {}
+        }
+
+        let mut store = Store::default();
+        let defaults = Preferences::default();
+        for (action, key) in [(Export, SaveAs), (SaveAs, Save)] {
+            let mut old = Preferences::default();
+            old.shortcuts.insert(action, defaults.binding(key));
+            old.shortcuts
+                .insert(Rename, KeyboardShortcut::new(Modifiers::NONE, Key::F5));
+            eframe::set_value(&mut store, "preferences", &old);
+            let loaded = Preferences::load(Some(&store));
+            assert_eq!(loaded.conflict(), None);
+            assert_eq!(loaded.binding(action), defaults.binding(key));
+            assert_eq!(loaded.binding(Rename), old.binding(Rename));
+            assert_ne!(loaded.binding(key), defaults.binding(key));
+        }
+    }
 
     #[test]
     fn mcp_theme_preview_applies_actual_egui_colours_and_restores_on_revert() {

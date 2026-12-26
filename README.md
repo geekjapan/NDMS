@@ -12,7 +12,11 @@
 cargo run --locked --release -p ndms-desktop -- tests/reference/source.nota
 ```
 
-引数を省くと新規作成や最近使った曲を選べます。トラック名やミキサーの Gain、Pan、Mute、Solo、テンポを変更し、Undo と Redo で編集を確認できます。「Save as…」は新しい `.nota` に保存します。「Export audio…」でミックスやステムを書き出せます。再生は「Play」で開始します。
+引数を省くと新規作成や最近使った曲を選べます。トラック名やミキサーの Gain、Pan、Mute、Solo、テンポを変更し、Undo と Redo で編集を確認できます。「Play」で再生し、「Export audio…」でミックスやステムを書き出せます。
+
+初回の「Save」（⌘S、Windows・Linux では Ctrl+S）は新しい `.nota` の保存先を尋ねます。macOS と Linux では、そのまま編集を続けると次の「Save」から同じ複製に版を記録します。他のアプリによる変更を検出した場合は保存を中止します。別の場所に保存するには「Save as…」（⇧⌘S または Ctrl+Shift+S）を使います。開き直した曲と Windows では、新しい保存先を選びます。
+
+**空き容量に注意してください。** 同じ複製を更新するたびに、直前のバンドル全体を隣の `.ndms-previous-*/project.nota` に残します。自動削除はありません。30 秒ごとの復旧用スナップショットは別に管理し、異常終了後に新しい場所へ復元できます。
 
 macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。実験用の最近使った曲や復旧情報は `NDMS_DESKTOP_STATE_DIR` で隔離できます。
 

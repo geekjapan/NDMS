@@ -219,6 +219,32 @@ fn real_tcp_publication_annotation_save_and_reload_keep_source_and_privacy() {
     );
     assert!(app.mcp.server.is_none());
     assert_eq!(app.path().unwrap(), target.canonicalize().unwrap());
+    assert!(app.workspace.as_ref().unwrap().working_copy.is_some());
+    start(&mut app, &ctx, true, true);
+    let edited = result(call(
+        &mut app,
+        &ctx,
+        "annotate_version",
+        json!({"versionId":b_id,"label":"Tracked"}),
+        Decision::Apply(None),
+    ));
+    assert_eq!(edited["label"], "Tracked");
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        crate::Action::Commands(vec![Command::SetVolume {
+            track,
+            value: 0.375,
+        }]),
+        &ctx,
+    );
+    assert!(
+        app.save_current(&ctx),
+        "{}",
+        app.notice.as_ref().unwrap().message
+    );
+    let index = ndms_history::read_history(&target).unwrap();
+    assert_eq!(index.versions.len(), 3);
+    assert_eq!(index.versions[1].label.as_deref(), Some("Tracked"));
     assert_eq!(
         fs::read(source.join("project.json")).unwrap(),
         source_manifest

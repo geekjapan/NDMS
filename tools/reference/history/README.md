@@ -22,4 +22,6 @@ python3 -B tools/reference/history/run.py \
 
 両版の `ProjectStore.Save` で、同じ合成インパルス WAV を2回配置した `.nota` を新規作成する。NDMS で名前変更と音量変更を別々に保存し、固定版の `ProjectStore.Load` と NDMS の出力を48 kHz・8,192ステレオフレームで照合する。原本のハッシュ、UID、WAV の重複排除とバイト一致、再読込の警告も検査する。
 
+履歴の相互運用も同じ合成 WAV で検証する。NDMS で A を保存し、A を親とする B と C を記録する。固定版 Nota の `ProjectHistory.Read` が親と HEAD を読めることを確認し、別々の複製で `ProjectHistory.Checkout` を実行する。B と C の復元結果はマニフェスト・付随 JSON・WAV のバイト、および 8,192 ステレオフレームの Float32 PCM で照合する。逆方向は Nota で B を親とする D を作成し、C を作業状態にしてから NDMS で D を復元する。Nota が履歴の変更要約を補完した場合は、複製上で書き換わったファイルを記録する。
+
 `result.json` に固定コミット、ソースアーカイブ・アセンブリ・ネイティブライブラリ・CLI の SHA-256、PCM の比較結果を記録する。`--ndms-ref` はビルド元として渡されたコミットを記録し、CLI の実行前後の SHA-256 はその場で計算する。ログと生成物は `--output` に残る。

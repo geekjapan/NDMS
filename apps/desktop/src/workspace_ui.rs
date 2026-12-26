@@ -151,6 +151,14 @@ impl Desktop {
         }
         menu(
             ui,
+            tr("Save"),
+            &self.settings.current.label(ctx, Shortcut::Save),
+            self.workspace.is_some(),
+            Action::Save,
+            actions,
+        );
+        menu(
+            ui,
             tr("Save as…"),
             &self.settings.current.label(ctx, Shortcut::SaveAs),
             self.workspace.is_some(),

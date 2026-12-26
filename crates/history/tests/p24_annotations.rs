@@ -4,7 +4,9 @@
 
 use std::fs;
 
-use ndms_history::{HistoryError, VersionAnnotation, annotate_version, read_history, save_version};
+use ndms_history::{
+    HistoryError, VersionAnnotation, WorkingCopy, annotate_version, read_history, save_version,
+};
 use ndms_project::ProjectDocument;
 
 #[test]
@@ -34,4 +36,31 @@ fn version_annotation_checks_the_reviewed_index_and_keeps_the_bundle_payload() {
     ));
     assert_eq!(read_history(&path).unwrap(), annotated);
     assert_eq!(fs::read(path.join("project.json")).unwrap(), before);
+}
+
+#[test]
+fn tracked_annotation_keeps_imported_bundles_saveable_without_a_legacy_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("project.nota");
+    let doc = save_version(&ProjectDocument::new(), &path, None).unwrap();
+    let legacy = path.join(".history/.ndms-lock");
+    fs::remove_file(&legacy).unwrap();
+    let mut target = WorkingCopy::from_saved(&doc).unwrap();
+    let history = read_history(&path).unwrap();
+    let id = history.head.as_deref().unwrap();
+    let annotated = target
+        .annotate(
+            &history,
+            id,
+            &VersionAnnotation {
+                starred: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!legacy.exists());
+    let (saved, previous) = target.save(&doc).unwrap();
+    assert!(annotated.versions[0].starred);
+    assert_eq!(read_history(saved.root()).unwrap(), annotated);
+    assert_eq!(read_history(&previous).unwrap(), annotated);
 }

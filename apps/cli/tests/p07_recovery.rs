@@ -126,6 +126,18 @@ fn version_branches_render_exact_pcm_and_keep_history_only_assets() {
     assert_eq!(run(ndms("history").arg(&c)), graph);
 
     fs::write(unchanged.join(".history/versions.json"), b"{torn").unwrap();
+    let inspection = run(ndms("inspect").arg(&unchanged));
+    assert!(
+        inspection["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| { warning.as_str().unwrap().contains("invalid history index") })
+    );
+    assert_eq!(
+        fs::read(unchanged.join(".history/versions.json")).unwrap(),
+        b"{torn"
+    );
     let failure = ndms("history").arg(&unchanged).output().unwrap();
     assert!(!failure.status.success());
     assert!(String::from_utf8_lossy(&failure.stderr).contains("invalid history index"));

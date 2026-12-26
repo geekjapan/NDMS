@@ -3,12 +3,16 @@
 mod fs;
 mod recovery;
 mod versions;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod working_copy;
 
 pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
 pub use versions::{
     HistoryIndex, Version, VersionAnnotation, annotate_version, checkout_version, commit_version,
     read_history, save_version,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use working_copy::WorkingCopy;
 
 use std::io;
 use std::path::PathBuf;
@@ -37,6 +41,17 @@ pub enum HistoryError {
     Busy(PathBuf),
     #[error("history changed while the operation was preparing: {0}")]
     Changed(PathBuf),
+    #[error("project changed on disk. Save to a new destination to keep both copies: {0}")]
+    ChangedProject(PathBuf),
+    #[error(
+        "project was exchanged but could not be verified. Check {path} and the retained copy at {previous}: {source}"
+    )]
+    SaveUnverified {
+        path: PathBuf,
+        previous: PathBuf,
+        #[source]
+        source: Box<HistoryError>,
+    },
     #[error("version annotation is unsupported on this platform: {0}")]
     UnsupportedAnnotation(PathBuf),
     #[error("invalid recovery state: {0}")]

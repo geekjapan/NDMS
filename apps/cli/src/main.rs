@@ -174,12 +174,18 @@ fn inspect(doc: &ProjectDocument, include_manifest: bool) -> Value {
             })
         })
         .collect();
+    let mut warnings = doc.warnings().to_vec();
+    if !doc.root().as_os_str().is_empty()
+        && let Err(error) = ndms_history::read_history(doc.root())
+    {
+        warnings.push(format!("Could not read version history. {error}"));
+    }
     let mut result = json!({
         "original_version":doc.original_version(),
         "format_version":manifest["formatVersion"],
         "bpm":manifest["transport"]["bpm"],
         "track_count":tracks.len(), "tracks":tracks,
-        "warnings":doc.warnings(),
+        "warnings":warnings,
     });
     if include_manifest {
         result["manifest"] = manifest.clone();

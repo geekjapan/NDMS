@@ -69,6 +69,8 @@ fn main() -> eframe::Result {
 
 struct Workspace {
     session: ProjectSession,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    working_copy: Option<ndms_history::WorkingCopy>,
     song: Song,
     assets: Assets,
     arrangement: Arrangement,
@@ -86,6 +88,8 @@ impl Workspace {
         }
         Self {
             session,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            working_copy: None,
             song,
             assets,
             arrangement,
@@ -169,6 +173,7 @@ enum Modal {
 enum Action {
     Transition(Transition),
     OpenPicker,
+    Save,
     SaveAs {
         version: bool,
     },
@@ -629,7 +634,12 @@ impl Desktop {
             Transition::Open(path) => match ProjectDocument::open(&path) {
                 Ok(document) => {
                     self.replace(document, ctx);
-                    self.status(format!("Opened {}", files::title(&path)));
+                    match ndms_history::read_history(&path) {
+                        Ok(_) => self.status(format!("Opened {}", files::title(&path))),
+                        Err(error) => {
+                            self.error("Opened project, but could not read version history", error)
+                        }
+                    }
                 }
                 Err(error) => self.error("Could not open project", error),
             },
@@ -688,6 +698,49 @@ impl Desktop {
         }
     }
 
+    fn save_current(&mut self, ctx: &Context) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(workspace) = &self.workspace
+            && let Some(target) = &workspace.working_copy
+        {
+            if !workspace.session.is_dirty() {
+                self.status("No unsaved changes");
+                return true;
+            }
+            let (saved, backup) = match target.save(workspace.session.document()) {
+                Ok(saved) => saved,
+                Err(error) => {
+                    self.error("Could not save working copy", error);
+                    return false;
+                }
+            };
+            return self.adopt_saved_copy(ctx, saved, Some(&backup));
+        }
+        self.save_as(ctx, false)
+    }
+
+    fn update_save_location(&mut self, new_location: bool) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let workspace = self.workspace.as_mut().expect("successful save");
+            workspace.working_copy = None;
+            match ndms_history::WorkingCopy::from_saved(workspace.session.document()) {
+                Ok(copy) => workspace.working_copy = Some(copy),
+                Err(error) => self.error("Saved. Use Save as for the next edit", error),
+            }
+        }
+        self.autosave_at = None;
+        if !new_location {
+            self.clear_snapshot();
+        } else if self.recovery_offer.is_none()
+            && let Some(recovery) = &mut self.recovery
+            && let Some(workspace) = &self.workspace
+            && let Err(error) = recovery.autosave(workspace.session.document(), workspace.path())
+        {
+            self.error("Saved, but could not update crash recovery", error);
+        }
+    }
+
     fn save_as(&mut self, ctx: &Context, version: bool) -> bool {
         let Some(workspace) = &self.workspace else {
             return false;
@@ -729,18 +782,25 @@ impl Desktop {
                 return false;
             }
         };
-        self.adopt_saved_copy(ctx, destination, document)
+        self.adopt_saved_copy(ctx, document, None)
     }
 
     fn adopt_saved_copy(
         &mut self,
         ctx: &Context,
-        destination: &Path,
         document: ProjectDocument,
+        previous: Option<&Path>,
     ) -> bool {
         let path = document.root().to_path_buf();
         let workspace = self.workspace.as_mut().expect("workspace already checked");
-        match workspace.session.mark_saved_as(document) {
+        let new_location = workspace.path() != Some(path.as_path());
+        let adopted = match previous {
+            Some(backup) => workspace
+                .session
+                .mark_saved_after_exchange(document, backup),
+            None => workspace.session.mark_saved_as(document),
+        };
+        match adopted {
             Ok(()) => {
                 self.browser.cancel_or_reset();
                 #[cfg(target_os = "macos")]
@@ -749,9 +809,13 @@ impl Desktop {
                 workspace.refresh();
                 self.playback.update_graph(ctx, &workspace.session);
                 self.reset_connections();
+                let title = files::title(&path);
                 self.remember(path);
-                self.clear_snapshot();
-                self.status(format!("Saved {}", files::title(destination)));
+                self.status(match previous {
+                    Some(backup) => format!("Saved {title}. Previous copy in {}", backup.display()),
+                    None => format!("Saved {title}"),
+                });
+                self.update_save_location(new_location);
                 true
             }
             Err(error) => {
@@ -1146,6 +1210,7 @@ impl Desktop {
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
                     | Action::Connect(_)
+                    | Action::Save
                     | Action::SaveAs { .. }
                     | Action::PlayStop
                     | Action::Stop
@@ -1171,6 +1236,9 @@ impl Desktop {
                 {
                     self.request_transition(Transition::Open(path), ctx);
                 }
+            }
+            Action::Save => {
+                self.save_current(ctx);
             }
             Action::SaveAs { version } => {
                 self.save_as(ctx, version);
@@ -1713,6 +1781,7 @@ impl Desktop {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
                 (Open, Action::OpenPicker),
+                (Save, Action::Save),
                 (SaveAs, Action::SaveAs { version: false }),
                 (Export, Action::Export),
                 (Quit, Action::Transition(Transition::Quit)),
@@ -1910,6 +1979,8 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod recovery;
 
     fn project_at(root: &Path) -> std::io::Result<PathBuf> {
         let path = root.join("Current.nota");

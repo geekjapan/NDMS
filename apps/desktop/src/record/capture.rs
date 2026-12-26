@@ -939,6 +939,8 @@ mod tests {
         let ctx = Context::default();
         let mut app =
             crate::Desktop::initialize(&ctx, vec![], Some(path), None, Default::default());
+        let prior = root.path().join("before-recording.nota");
+        assert!(app.save_to(&ctx, &prior, false));
         let session = &app.workspace.as_ref().unwrap().session;
         let stamp = session.stamp();
         let origin = Origin::from_session(session);
@@ -1014,6 +1016,44 @@ mod tests {
         assert_eq!(review.recording.takes().len(), 1);
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
         assert!(journal.join("stop.json").is_file());
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use super::super::{Phase, Saved};
+            let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
+                unreachable!()
+            };
+            let destination = root.path().join("take.nota");
+            let snapshot = ProjectSession::new(review.origin.document.clone());
+            let document = review
+                .recording
+                .commit(&snapshot, snapshot.stamp(), &destination);
+            assert!(document.is_ok(), "{:?}", document.err());
+            app.finish_recording_save(&ctx, Saved { review, document });
+            assert_eq!(app.path(), Some(destination.as_path()));
+            let workspace = app.workspace.as_mut().unwrap();
+            assert!(workspace.working_copy.is_some());
+            workspace.session.undo(workspace.session.stamp()).unwrap();
+            assert!(
+                app.save_current(&ctx),
+                "{}",
+                app.notice.as_ref().unwrap().message
+            );
+            assert!(!app.dirty());
+            assert!(
+                ndms_history::read_history(&prior)
+                    .unwrap()
+                    .versions
+                    .is_empty()
+            );
+            assert_eq!(
+                ndms_history::read_history(&destination)
+                    .unwrap()
+                    .versions
+                    .len(),
+                1
+            );
+        }
     }
 
     #[test]

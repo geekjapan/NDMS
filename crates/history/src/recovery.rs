@@ -318,7 +318,7 @@ fn nota_candidate(root: &Path) -> Result<Option<StoredRecovery>, HistoryError> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct FileStamp {
+pub(super) struct FileStamp {
     length: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -369,7 +369,7 @@ fn stamp_files(document: &ProjectDocument) -> Result<BTreeMap<PathBuf, FileStamp
     Ok(files)
 }
 
-fn stamp_directory(
+pub(super) fn stamp_directory(
     directory: &Path,
     files: &mut BTreeMap<PathBuf, FileStamp>,
     depth: usize,
@@ -382,6 +382,7 @@ fn stamp_directory(
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path).map_err(|e| io::io_at(&path, e))?;
         if metadata.is_dir() {
+            files.insert(path.clone(), FileStamp::read(&path, &metadata)?);
             stamp_directory(&path, files, depth + 1)?;
         } else if metadata.is_file() {
             let stamp = FileStamp::read(&path, &metadata)?;

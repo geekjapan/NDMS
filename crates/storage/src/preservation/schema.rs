@@ -134,7 +134,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             _ => Opaque,
         },
         "ControllerCurveDto" => match key {
-            "ctl" | "beats" | "values" | "curves" => Leaf,
+            "ctl" | "beats" | "values" | "curves" | "channel" => Leaf,
             _ => Opaque,
         },
         "PresetTagDto" => match key {
@@ -246,6 +246,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             "velocityEnvelope" => Array("AutomationPointDto"),
             "volumeEnvelope" => Array("AutomationPointDto"),
             "controllers" => Array("ControllerCurveDto"),
+            "events" => Array("MidiEvent"),
             _ => Opaque,
         },
         "SessionDto" => match key {
@@ -272,11 +273,19 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             | "followBeats" | "jumpScene" | "followBypass" => Leaf,
             "notes" => Array("NoteDto"),
             "controllers" => Array("ControllerCurveDto"),
+            "events" => Array("MidiEvent"),
             "audio" => Object("AudioClipDto"),
             _ => Opaque,
         },
+        // NDMS records these fields in the v39 extension data and reads them during playback.
+        "MidiEvent" => match key {
+            "beat" | "channel" | "controller" | "value" | "program" | "pitch" | "pressure"
+            | "channelPressure" | "pitchBend" => Leaf,
+            _ => Opaque,
+        },
         "NoteDto" => match key {
-            "pitch" | "start" | "length" | "velocity" | "articulation" | "muted" => Leaf,
+            "pitch" | "start" | "length" | "velocity" | "articulation" | "muted" | "channel"
+            | "releaseVelocity" => Leaf,
             "mpe" => Object("NoteMpeDto"),
             _ => Opaque,
         },

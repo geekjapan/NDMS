@@ -173,6 +173,48 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), HistoryError> {
         .map_err(|e| io_at(path, e))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn open_directory(path: &Path) -> Result<File, HistoryError> {
+    use rustix::fs::{Mode, OFlags, open};
+    open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|e| io_at(path, e.into()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn verify_opened(file: &File, path: &Path) -> Result<(), HistoryError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let opened = file.metadata().map_err(|e| io_at(path, e))?;
+    match fs::symlink_metadata(path) {
+        Ok(current) if opened.dev() == current.dev() && opened.ino() == current.ino() => Ok(()),
+        Ok(_) => Err(HistoryError::Changed(path.to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(HistoryError::Changed(path.to_owned()))
+        }
+        Err(e) => Err(io_at(path, e)),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn lock_directory(path: &Path) -> Result<File, HistoryError> {
+    let directory = open_directory(path)?;
+    try_lock(&directory, path)?;
+    verify_opened(&directory, path)?;
+    Ok(directory)
+}
+
+pub(crate) fn try_lock(file: &File, path: &Path) -> Result<(), HistoryError> {
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => HistoryError::Busy(path.to_owned()),
+        std::fs::TryLockError::Error(error) => io_at(path, error),
+    })
+}
+
 pub(crate) fn lock_file(root: &Path, name: &str) -> Result<File, HistoryError> {
     let relative = Path::new(name);
     let path = root.join(relative);
@@ -201,10 +243,7 @@ pub(crate) fn lock_file(root: &Path, name: &str) -> Result<File, HistoryError> {
     if !file.metadata().map_err(|e| io_at(&path, e))?.is_file() {
         return Err(HistoryError::UnsafePath(path));
     }
-    file.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => HistoryError::Busy(path),
-        std::fs::TryLockError::Error(error) => io_at(&path, error),
-    })?;
+    try_lock(&file, &path)?;
     Ok(file)
 }
 

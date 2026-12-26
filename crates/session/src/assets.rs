@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ndms_project::{ProjectDocument, ProjectError, StreamedAudio};
 use serde_json::Value;
@@ -144,7 +144,11 @@ impl Rebase {
         Ok(Self { base, paths })
     }
 
-    pub fn apply(&self, document: &ProjectDocument) -> Result<ProjectDocument, SessionError> {
+    pub fn apply(
+        &self,
+        document: &ProjectDocument,
+        previous: Option<&Path>,
+    ) -> Result<ProjectDocument, SessionError> {
         let mut manifest = document.manifest().clone();
         if let Some(uid) = self.base.manifest().get("uid") {
             manifest["uid"] = uid.clone();
@@ -154,10 +158,13 @@ impl Rebase {
                 path.clone_from(next);
             }
         });
-        Ok(self
-            .base
-            .with_ephemeral_assets_from(document)?
-            .with_manifest(manifest)?)
+        let rebased = match previous {
+            Some(previous) if document.root() == self.base.root() => self
+                .base
+                .with_ephemeral_assets_from_previous_bundle(document, previous)?,
+            _ => self.base.with_ephemeral_assets_from(document)?,
+        };
+        Ok(rebased.with_manifest(manifest)?)
     }
 
     pub fn finish(self) -> ProjectDocument {

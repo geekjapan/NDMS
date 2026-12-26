@@ -231,6 +231,8 @@ fn sample_desktop(classic: bool, surface: ThemePreviewSurface) -> Desktop {
     });
     desktop.workspace = Some(Workspace {
         session,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        working_copy: None,
         song,
         assets,
         arrangement,

@@ -481,11 +481,32 @@ impl ProjectSession {
 
     /// Rebase retained revisions after a successful Save As of the current project.
     pub fn mark_saved_as(&mut self, document: ProjectDocument) -> Result<(), SessionError> {
+        self.adopt_saved_document(document, None)
+    }
+
+    /// Adopt an in-place save whose former bundle is now at `previous`.
+    pub fn mark_saved_after_exchange(
+        &mut self,
+        document: ProjectDocument,
+        previous: &Path,
+    ) -> Result<(), SessionError> {
+        let previous = previous.canonicalize()?;
+        if document.root() != self.document().root() || document.root() == previous {
+            return Err(SessionError::SavedDocumentMismatch);
+        }
+        self.adopt_saved_document(document, Some(&previous))
+    }
+
+    fn adopt_saved_document(
+        &mut self,
+        document: ProjectDocument,
+        previous: Option<&Path>,
+    ) -> Result<(), SessionError> {
         let revision = self.next_revision()?;
         let rebase = assets::Rebase::new(self.document(), document)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::Snapshot(Snapshot {
-                document: Arc::new(rebase.apply(&snapshot.document)?),
+                document: Arc::new(rebase.apply(&snapshot.document, previous)?),
                 ids: snapshot.ids.clone(),
             }))
         };
@@ -511,7 +532,7 @@ impl ProjectSession {
         let rebase = assets::Rebase::from_baseline(self.document(), document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::Snapshot(Snapshot {
-                document: Arc::new(rebase.apply(&snapshot.document)?),
+                document: Arc::new(rebase.apply(&snapshot.document, None)?),
                 ids: snapshot.ids.clone(),
             }))
         };

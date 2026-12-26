@@ -590,8 +590,7 @@ impl Desktop {
         self.remember(path.clone());
         self.recording.message = Some(match adopted {
             Ok(()) => {
-                self.autosave_at = None;
-                self.clear_snapshot();
+                self.update_save_location(true);
                 format!("Saved recording to {}", path.display())
             }
             Err(error) => format!("Saved a separate project at {}. {error}", path.display()),

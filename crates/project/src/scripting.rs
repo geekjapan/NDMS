@@ -2,9 +2,12 @@
 // Bundle sidecar names follow Nota ProjectStore.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+
+use serde_json::Value;
 
 use crate::{ProjectDocument, ProjectError, StagedState, is_missing};
 
@@ -108,6 +111,33 @@ impl ProjectDocument {
         Ok(())
     }
 
+    pub(super) fn reconcile_script_edits(
+        &mut self,
+        saved: &Self,
+        snapshot: &Self,
+    ) -> Result<(), ProjectError> {
+        // A saved deletion has no pending removal until that item returns to disk.
+        let snapshot_ids: BTreeSet<_> = script_item_ids(snapshot.manifest()).collect();
+        self.removed_script_items = script_item_ids(saved.manifest())
+            .filter(|id| !snapshot_ids.contains(id))
+            .map(str::to_owned)
+            .collect();
+
+        let mut unchanged = Vec::new();
+        for reference in self.staged_scripts.keys() {
+            let (limit, _) = sidecar_limit(reference)?;
+            if self.read_script_sidecar(reference, limit)?
+                == saved.read_script_sidecar(reference, limit)?
+            {
+                unchanged.push(reference.clone());
+            }
+        }
+        for reference in unchanged {
+            self.staged_scripts.remove(&reference);
+        }
+        Ok(())
+    }
+
     fn read_script_sidecar(
         &self,
         reference: &str,
@@ -132,6 +162,15 @@ impl ProjectDocument {
         }
         Ok(Some(bytes))
     }
+}
+
+fn script_item_ids(manifest: &Value) -> impl Iterator<Item = &str> {
+    manifest["scripting"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["id"].as_str())
+        .filter(|id| is_script_uuid(id))
 }
 
 fn sidecar_limit(reference: &str) -> Result<(usize, bool), ProjectError> {

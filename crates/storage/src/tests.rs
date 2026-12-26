@@ -346,6 +346,47 @@ fn reordered_nested_records_keep_their_opaque_metadata() {
 }
 
 #[test]
+fn undo_of_a_recording_recognizes_midi_extensions_but_protects_other_fields() {
+    let root = tempdir().unwrap();
+    let clip = json!({
+        "startBeat": 0, "lengthBeats": 1,
+        "notes": [{"channel": 5, "releaseVelocity": 0.25, "pitch": 64, "length": 1, "start": 0}],
+        "controllers": [{"channel": 5, "ctl": 1, "beats": [0], "values": [0.3]}],
+        "events": [{"channel": 5, "beat": 0, "pitch": 64, "pressure": 53}]
+    });
+    for (index, key) in ["", "notes", "controllers", "events"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut clip = clip.clone();
+        if !key.is_empty() {
+            clip[key][0]["extraProbe"] = json!(7);
+        }
+        let source = project(
+            &root.path().join(format!("{index}.nota")),
+            json!({"tracks":[{"type":1,"midiClips":[clip]}]}),
+        );
+        let mut earlier = source.manifest().clone();
+        earlier["tracks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("midiClips");
+        let destination = root.path().join(format!("saved-{index}.nota"));
+        let result = save_as(&source.with_manifest(earlier).unwrap(), &destination);
+        if key.is_empty() {
+            assert!(
+                result.unwrap().manifest()["tracks"][0]
+                    .get("midiClips")
+                    .is_none()
+            );
+        } else {
+            assert!(matches!(result, Err(SaveError::Metadata(_))));
+            assert!(!destination.exists());
+        }
+    }
+}
+
+#[test]
 fn edits_that_lose_or_swap_nested_opaque_metadata_are_rejected() {
     let root = tempdir().unwrap();
     let source = project(

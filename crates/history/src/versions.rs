@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -91,9 +93,31 @@ pub fn annotate_version(
     annotation: &VersionAnnotation,
 ) -> Result<HistoryIndex, HistoryError> {
     let root = io::real_dir(bundle)?;
-    if !expected.versions.iter().any(|version| version.id == id) {
-        return Err(HistoryError::UnknownVersion(id.into()));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let bundle = io::lock_directory(&root)?;
+        annotate_locked(&root, &bundle, expected, id, annotation, |_| Ok(()))
+            .map(|(index, ())| index)
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = annotation;
+        if !expected.versions.iter().any(|version| version.id == id) {
+            return Err(HistoryError::UnknownVersion(id.into()));
+        }
+        Err(HistoryError::UnsupportedAnnotation(root))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn annotate_locked<T>(
+    root: &Path,
+    bundle: &File,
+    expected: &HistoryIndex,
+    id: &str,
+    annotation: &VersionAnnotation,
+    after: impl FnOnce(bool) -> Result<T, HistoryError>,
+) -> Result<(HistoryIndex, T), HistoryError> {
     let mut index = expected.clone();
     let version = index
         .versions
@@ -110,24 +134,30 @@ pub fn annotate_version(
     if let Some(starred) = annotation.starred {
         version.starred = starred;
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let target = annotation::Index::open(&root)?;
-        let previous = target.read()?;
-        if &parse_index(Some(&previous))? != expected {
-            return Err(HistoryError::Changed(root.join(INDEX)));
-        }
-        if &index != expected {
-            write_index(&root, &index, |_, bytes| target.publish(&previous, bytes))?;
-        }
+    let target = annotation::Index::open(root, bundle, false)?;
+    #[cfg(test)]
+    crate::working_copy::tests::pause("annotation-locked", root);
+    let previous = target.read()?;
+    if &parse_index(previous.as_deref())? != expected {
+        return Err(HistoryError::Changed(root.join(INDEX)));
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = &index;
-        return Err(HistoryError::UnsupportedAnnotation(root));
+    let mut published = previous;
+    let changed = &index != expected;
+    if changed {
+        write_index(root, &index, |_, bytes| {
+            target.publish(published.as_deref(), bytes)?;
+            published = Some(bytes.to_vec());
+            Ok(())
+        })?;
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Ok(index)
+    #[cfg(test)]
+    crate::working_copy::tests::pause("annotation-published", root);
+    let result = after(changed)?;
+    if target.read()? != published {
+        return Err(HistoryError::Changed(root.join(INDEX)));
+    }
+    target.verify()?;
+    Ok((index, result))
 }
 
 /// Records the saved state of an isolated bundle. A byte-identical HEAD adds no version.
@@ -137,11 +167,21 @@ pub fn annotate_version(
 pub fn commit_version(bundle: &Path, note: Option<&str>) -> Result<Option<Version>, HistoryError> {
     let root = io::real_dir(bundle)?;
     let history = Path::new(".history");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let bundle = io::lock_directory(&root)?;
     let original = read_index_bytes(&root)?;
     parse_index(original.as_deref())?;
     ProjectDocument::open(&root)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    io::verify_opened(&bundle, &root)?;
     io::create_dir(&root, history)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let target = annotation::Index::open(&root, &bundle, true)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let original = target.read()?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _lock = io::lock_file(&root.join(history), ".ndms-lock")?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let original = read_index_bytes(&root)?;
     let mut index = parse_index(original.as_deref())?;
     let snapshot = capture(&root)?;
@@ -158,6 +198,13 @@ pub fn commit_version(bundle: &Path, note: Option<&str>) -> Result<Option<Versio
     }) {
         for hash in snapshot.contents.keys() {
             read_object(&root, hash, MAX_OBJECT)?;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            if target.read()? != original {
+                return Err(HistoryError::Changed(root.join(INDEX)));
+            }
+            target.verify()?;
         }
         return Ok(None);
     }
@@ -214,10 +261,17 @@ pub fn commit_version(bundle: &Path, note: Option<&str>) -> Result<Option<Versio
     };
     index.head = Some(version.id.clone());
     index.versions.push(version.clone());
-    if read_index_bytes(&root)? != original {
-        return Err(HistoryError::Changed(root.join(INDEX)));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    write_index(&root, &index, |_, bytes| {
+        target.publish(original.as_deref(), bytes)
+    })?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        if read_index_bytes(&root)? != original {
+            return Err(HistoryError::Changed(root.join(INDEX)));
+        }
+        write_index(&root, &index, io::atomic_write)?;
     }
-    write_index(&root, &index, io::atomic_write)?;
     Ok(Some(version))
 }
 
@@ -246,7 +300,11 @@ pub fn save_version(
             write_index(&prepared, &index, io::atomic_write)?;
         }
     }
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    crate::working_copy::tests::pause("before-version", &prepared);
     io::publish_bundle(&prepared, &destination)?;
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    crate::working_copy::tests::pause("after-version", &destination);
     Ok(ProjectDocument::open(&destination)?)
 }
 

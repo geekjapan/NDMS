@@ -222,6 +222,79 @@ fn v38_script_bytes_draft_and_history_survive_save_as() {
 }
 
 #[test]
+fn exchanged_save_restores_script_bytes_and_removals_across_history() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("Working.nota");
+    let reference = format!("scripting/{ID}.js");
+    let original = "throw new Error('inert');\r\n";
+    let updated = "throw new Error('inert');\n";
+    let put = |source: &str| Command::PutScript {
+        asset: ScriptAsset {
+            id: ID.into(),
+            kind: ScriptAssetKind::Tool,
+            name: "Script".into(),
+            source: source.into(),
+            version: 1,
+            enabled: true,
+            author: None,
+            description: None,
+        },
+    };
+    let mut initial = ProjectSession::new(ProjectDocument::new());
+    apply(&mut initial, &[put(original)]);
+    let original_document = ndms_storage::save_as(initial.document(), &root).unwrap();
+    let mut session = ProjectSession::new(original_document);
+
+    let save = |session: &mut ProjectSession, generation: usize| {
+        let staged = scratch.path().join("prepared.nota");
+        let previous = scratch.path().join(format!("previous-{generation}.nota"));
+        ndms_storage::save_as(session.document(), &staged).unwrap();
+        fs::rename(&root, &previous).unwrap();
+        fs::rename(&staged, &root).unwrap();
+        session
+            .mark_saved_after_exchange(ProjectDocument::open(&root).unwrap(), &previous)
+            .unwrap();
+        assert!(!session.is_dirty());
+    };
+    let body = |session: &ProjectSession| raw_sidecar(session.document(), &reference);
+
+    apply(&mut session, &[put(updated)]);
+    save(&mut session, 1);
+    assert_eq!(fs::read_to_string(root.join(&reference)).unwrap(), updated);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(body(&session), original);
+    assert!(session.is_dirty());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(body(&session), updated);
+    assert!(!session.is_dirty());
+
+    apply(&mut session, &[Command::RemoveScript { id: ID.into() }]);
+    save(&mut session, 2);
+    assert!(!root.join(&reference).exists());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(body(&session), updated);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(body(&session), original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(body(&session), updated);
+
+    save(&mut session, 3);
+    assert_eq!(fs::read_to_string(root.join(&reference)).unwrap(), updated);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["scripting"]["items"],
+        json!([])
+    );
+    assert!(session.is_dirty());
+    save(&mut session, 4);
+    assert!(!root.join(&reference).exists());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(body(&session), updated);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(body(&session), original);
+}
+
+#[test]
 fn sample_sidecar_and_state_survive_save_and_undo() {
     let mut session = new_session();
     let device = insert(&mut session, DeviceKind::Instrument, 20);

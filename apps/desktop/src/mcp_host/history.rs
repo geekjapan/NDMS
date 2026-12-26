@@ -308,7 +308,7 @@ impl Desktop {
                 .ok_or(HostRequestError::Unavailable)?;
             let workspace = self
                 .workspace
-                .as_ref()
+                .as_mut()
                 .ok_or(HostRequestError::Unavailable)?;
             let path = workspace.session.document().root();
             if reviewed.path != path || path.as_os_str().is_empty() {
@@ -335,17 +335,21 @@ impl Desktop {
                 starred,
             } = action
             {
-                let updated = ndms_history::annotate_version(
-                    path,
-                    expected,
-                    &version_id,
-                    &VersionAnnotation {
-                        label,
-                        note,
-                        starred,
-                    },
-                )
-                .map_err(|_| HostRequestError::Failed)?;
+                let annotation = VersionAnnotation {
+                    label,
+                    note,
+                    starred,
+                };
+                let annotate =
+                    || ndms_history::annotate_version(path, expected, &version_id, &annotation);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let update = match &mut workspace.working_copy {
+                    Some(copy) => copy.annotate(expected, &version_id, &annotation),
+                    None => annotate(),
+                };
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let update = annotate();
+                let updated = update.map_err(|_| HostRequestError::Failed)?;
                 self.mcp.host.history.source = None;
                 self.status("Updated version annotation");
                 return Ok((version_summary(&updated, &version_id)?, stamp));
@@ -376,7 +380,7 @@ impl Desktop {
             let receipt = current_summary(&index)?;
             retired = self.mcp.server.take();
             if save {
-                if !self.adopt_saved_copy(ctx, destination, document) {
+                if !self.adopt_saved_copy(ctx, document, None) {
                     self.mcp.server = retired.take();
                     return Err(HostRequestError::Failed);
                 }

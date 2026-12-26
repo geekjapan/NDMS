@@ -373,6 +373,19 @@ impl ProjectDocument {
         Ok(document)
     }
 
+    /// Rebase a snapshot whose bundle was moved to `previous` by an in-place save.
+    pub fn with_ephemeral_assets_from_previous_bundle(
+        &self,
+        source: &Self,
+        previous: &Path,
+    ) -> Result<Self, ProjectError> {
+        let mut source = source.clone();
+        source.bundle = Some(SearchRoot::new(previous)?);
+        let mut document = self.with_ephemeral_assets_from(&source)?;
+        document.reconcile_script_edits(self, &source)?;
+        Ok(document)
+    }
+
     /// Attaches in-memory samples to a playback copy. Native project and rack
     /// formats carry no external Grain sample field for these leaves.
     pub fn set_rack_grain_sources(&mut self, sources: BTreeMap<RackGrainAddress, RackGrainSource>) {
