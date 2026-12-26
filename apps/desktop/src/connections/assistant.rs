@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::theme;
 
 mod local;
+mod semantic;
 use local::{Context, LocalPanel, Target};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub(crate) struct AssistantPanel {
     mode: Mode,
     search: String,
     search_results: Option<Vec<ManualHit>>,
+    semantic: Option<semantic::Worker>,
     draft: Draft,
     proposal: Option<Proposal>,
     status: Option<Status>,
@@ -58,13 +60,23 @@ struct Status {
 
 impl AssistantPanel {
     pub(crate) fn reset(&mut self) {
+        self.semantic = None;
+        self.search.clear();
+        self.search_results = None;
         self.proposal = None;
         self.local.reset();
         self.draft = Draft::default();
         self.status = None;
     }
 
+    pub(crate) fn sync_manual_search(&mut self, recording: bool) {
+        if recording || self.mode != Mode::Ask {
+            self.semantic = None;
+        }
+    }
+
     pub(crate) fn close_model(&mut self) {
+        self.semantic = None;
         self.local.cancel();
         if self
             .proposal
@@ -102,10 +114,16 @@ impl AssistantPanel {
             }
         });
         ui.separator();
+        if !recording && self.mode == Mode::Ask {
+            self.manual_model_controls(ui);
+        }
         let action = match self.mode {
             Mode::Ask => self.show_ask(ui),
             Mode::Act => self.show_act(ui, session, recording),
         };
+        if matches!(action, Some(AssistantAction::Search)) {
+            ui.ctx().request_repaint();
+        }
         ui.separator();
         let context = if self.mode == Mode::Act && self.proposal.is_none() && action.is_none() {
             session.and_then(|session| {
@@ -137,6 +155,7 @@ impl AssistantPanel {
         }
         if let Some(query) = self.local.take_manual_query() {
             self.search = query;
+            ui.ctx().request_repaint();
             return Some(AssistantAction::Search);
         }
         if let Some(status) = &self.status {
@@ -194,6 +213,9 @@ impl AssistantPanel {
                         .char_limit(256)
                         .desired_width((ui.available_width() - 94.0).max(90.0)),
                 );
+                if input.changed() {
+                    self.search_results = None;
+                }
                 let clicked = ui
                     .add_enabled(
                         !self.search.trim().is_empty(),
@@ -320,9 +342,18 @@ impl AssistantPanel {
         match action {
             AssistantAction::Search if self.mode == Mode::Ask => {
                 self.search_results = None;
-                self.search_results = Some(
-                    search_manual(&self.search, 12, &cancel).map_err(|error| error.to_string())?,
-                );
+                let query = ndms_assistant::manual_query_prefix(&self.search);
+                self.search_results =
+                    Some(search_manual(query, 12, &cancel).map_err(|error| error.to_string())?);
+                if let Some(worker) = &mut self.semantic {
+                    worker.submit(query);
+                }
+                if query.len() < self.search.len() {
+                    self.status = Some(Status {
+                        text: "Searching the first part of the request. The full question is unchanged.".into(),
+                        error: false,
+                    });
+                }
                 Ok(false)
             }
             AssistantAction::Preview(stamp) if self.mode == Mode::Act => {

@@ -1529,6 +1529,9 @@ impl Desktop {
     }
 
     fn poll_panels(&mut self, ctx: &Context) {
+        // A collapsed Assistant skips its egui body when recording starts.
+        self.assistant
+            .sync_manual_search(self.recording.capturing());
         #[cfg(target_os = "macos")]
         if !self.scripts_visible
             || self.modal.is_some()

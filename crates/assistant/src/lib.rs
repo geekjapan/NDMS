@@ -11,7 +11,10 @@ use std::sync::{
 };
 
 pub use act::{ActProposal, Decision, Mode, propose_act};
-pub use manual::{ManualHit, search_manual};
+pub use manual::{
+    ManualHit, manual_passages, manual_query_prefix, search_manual, search_manual_in_language,
+    search_manual_with_vectors,
+};
 pub use model::LocalModel;
 pub use model_act::{act_prompt, preview_model_act};
 

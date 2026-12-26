@@ -112,7 +112,7 @@ impl LocalPanel {
                         .add(theme::quiet_button("Search manual with this request"))
                         .clicked()
                 {
-                    self.manual_query = Some(self.question.chars().take(256).collect());
+                    self.manual_query = Some(self.question.clone());
                 }
                 if let Some(status) = self.status {
                     ui.label(theme::secondary(status));

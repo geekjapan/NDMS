@@ -38,6 +38,20 @@ pub struct Pin<'a> {
     pub sha256: &'a str,
 }
 
+#[cfg(feature = "onnx")]
+pub(crate) const E5_MODEL: Pin<'static> = Pin {
+    name: "model_quantized.onnx",
+    bytes: 118_308_185,
+    sha256: "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+};
+
+#[cfg(feature = "onnx")]
+pub(crate) const E5_TOKENIZER: Pin<'static> = Pin {
+    name: "tokenizer.json",
+    bytes: 17_082_730,
+    sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimePin {
     pub version: &'static str,

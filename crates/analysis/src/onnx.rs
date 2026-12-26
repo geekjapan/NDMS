@@ -96,6 +96,17 @@ impl OnnxRuntime {
         threads: usize,
         cancellation: &Cancellation,
     ) -> Result<OnnxSession, AnalysisError> {
+        Ok(OnnxSession {
+            session: self.session_from_bytes(bytes, threads, cancellation)?,
+        })
+    }
+
+    pub(crate) fn session_from_bytes(
+        &self,
+        bytes: &[u8],
+        threads: usize,
+        cancellation: &Cancellation,
+    ) -> Result<Session, AnalysisError> {
         cancellation.check()?;
         let backend = |_| AnalysisError::Backend("session creation");
         let mut builder = Session::builder()
@@ -109,7 +120,7 @@ impl OnnxRuntime {
         }
         let session = builder.commit_from_memory(bytes).map_err(backend)?;
         cancellation.check()?;
-        Ok(OnnxSession { session })
+        Ok(session)
     }
 }
 
@@ -140,6 +151,14 @@ impl ActiveRuns {
     }
 }
 
+pub(crate) fn run_options(cancellation: &Cancellation) -> Result<Arc<RunOptions>, AnalysisError> {
+    let options =
+        Arc::new(RunOptions::new().map_err(|_| AnalysisError::Backend("run configuration"))?);
+    cancellation.runs.register(&options)?;
+    cancellation.check()?;
+    Ok(options)
+}
+
 impl TensorRunner for OnnxSession {
     fn first_input_name(&self) -> Option<&str> {
         self.session.inputs().first().map(|input| input.name())
@@ -161,10 +180,7 @@ impl TensorRunner for OnnxSession {
                 .map_err(|_| AnalysisError::Backend("input creation"))?;
             values.push((input.name, SessionInputValue::from(view)));
         }
-        let options =
-            Arc::new(RunOptions::new().map_err(|_| AnalysisError::Backend("run configuration"))?);
-        cancellation.runs.register(&options)?;
-        cancellation.check()?;
+        let options = run_options(cancellation)?;
         let outputs = self.session.run_with_options(values, &options);
         cancellation.check()?;
         let outputs = outputs.map_err(|_| AnalysisError::Backend("inference"))?;

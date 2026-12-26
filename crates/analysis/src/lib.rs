@@ -11,6 +11,8 @@ mod output;
 mod pitch;
 mod similarity;
 mod stems;
+#[cfg(feature = "onnx")]
+pub mod text;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
