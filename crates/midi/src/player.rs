@@ -726,17 +726,30 @@ impl MidiPlayer {
     }
 
     pub fn cancel_slot(&mut self, track: usize) -> bool {
-        if self.pending_slot(track).is_none() {
-            return false;
+        self.pending_slot(track)
+            .is_some_and(|scene| self.cancel_slots_if_pending(scene, [track]))
+    }
+
+    pub fn cancel_slots_if_pending(
+        &mut self,
+        scene: usize,
+        tracks: impl IntoIterator<Item = usize>,
+    ) -> bool {
+        let mut cancelled = false;
+        let mut scene_changed = false;
+        for track in tracks {
+            if self.pending_slot(track) == Some(scene) {
+                scene_changed |= self.launches[track]
+                    .take()
+                    .is_some_and(|launch| launch.origin == LaunchOrigin::Scene);
+                self.repeats[track] = None;
+                cancelled = true;
+            }
         }
-        let Some(launch) = self.launches[track].take() else {
-            return self.repeats[track].take().is_some();
-        };
-        if launch.origin == LaunchOrigin::Scene {
+        if scene_changed {
             self.refresh_pending_scene();
         }
-        self.repeats[track] = None;
-        true
+        cancelled
     }
 
     pub fn queue_scene(&mut self, timeline: &MidiTimeline, scene: usize) -> Result<u64, MidiError> {

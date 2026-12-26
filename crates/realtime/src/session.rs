@@ -469,8 +469,7 @@ impl SessionAudio {
             }
             Command::CancelSlotIfPending { track, scene } => SessionOutcome::SlotCanceled {
                 track,
-                was_pending: renderer.pending_slot(track) == Some(scene)
-                    && renderer.cancel_slot(track),
+                was_pending: renderer.cancel_slot_if_pending(track, scene),
             },
             Command::ReleaseSlot { track, scene } => match renderer.release_slot(track, scene) {
                 Ok(frame) => SessionOutcome::SlotReleased {

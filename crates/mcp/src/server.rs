@@ -1217,10 +1217,9 @@ fn valid_session_action(session: &ProjectSession, action: SessionAction) -> bool
     let manifest = session.document().manifest();
     let track_ok = track.is_none_or(|track| {
         session.track_index(track).is_some_and(|index| {
-            matches!(
-                manifest["tracks"][index]["type"].as_u64().unwrap_or(0),
-                0 | 1
-            )
+            let track_kind = manifest["tracks"][index]["type"].as_u64().unwrap_or(0);
+            matches!(track_kind, 0 | 1)
+                || (track_kind == 3 && matches!(action, SessionAction::CancelSlot { .. }))
         })
     });
     track_ok && scene.is_none_or(|scene| tools::launcher::scene_exists(manifest, scene))
@@ -1528,4 +1527,39 @@ fn empty(status: StatusCode) -> Reply {
         .status(status)
         .body(Full::default())
         .expect("valid HTTP status")
+}
+
+#[cfg(test)]
+mod session_action_tests {
+    use super::*;
+
+    #[test]
+    fn group_is_a_valid_slot_cancel_target_only_for_an_existing_row() {
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39, "sceneCount": 2, "tracks": [
+                    {"type": 3}, {"type": 1, "groupId": 0}, {"type": 2, "returnIndex": 0}
+                ]
+            }))
+            .unwrap();
+        let session = ProjectSession::new(document);
+        let group = session.track_id(0).unwrap();
+        let child = session.track_id(1).unwrap();
+        let return_track = session.track_id(2).unwrap();
+        let valid_cancel = |track, scene| {
+            valid_session_action(&session, SessionAction::CancelSlot { track, scene })
+        };
+        assert!(valid_cancel(group, 1));
+        assert!(valid_cancel(child, 1));
+        assert!(!valid_cancel(group, 2));
+        assert!(!valid_cancel(return_track, 1));
+        assert!(!valid_session_action(
+            &session,
+            SessionAction::LaunchSlot {
+                track: group,
+                scene: 1,
+                velocity: 1.0
+            }
+        ));
+    }
 }

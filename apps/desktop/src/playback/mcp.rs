@@ -226,10 +226,10 @@ mod tests {
             .with_manifest(serde_json::json!({
                 "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2,
                 "session":{"launchQuant":0.01},
-                "tracks":[{"type":1, "instrument":{"kind":0}, "sessionSlots":[
+                "tracks":[{"type":1, "groupId":1, "instrument":{"kind":0}, "sessionSlots":[
                     {"scene":0, "lengthBeats":1, "notes":[{"pitch":60, "length":0.5}]},
                     {"scene":1, "lengthBeats":1, "notes":[{"pitch":66, "length":0.5}]}
-                ]}]
+                ]}, {"type":3}]
             }))
             .unwrap();
         let mut session = ProjectSession::new(doc);
@@ -290,6 +290,24 @@ mod tests {
             (track, 0, SessionSlotState::Playing)
         );
         assert_eq!(view.position_beats, 0.01);
+        let group = session.track_id(1).unwrap();
+        let group_cancel = SessionAction::CancelSlot {
+            track: group,
+            scene: 1,
+        };
+        control.queue_slot(stamp(&session), 0, 1).unwrap();
+        let cancelled = enqueue(&mut control, &session, group_cancel).unwrap();
+        audio.process(&mut []);
+        assert!(control.poll_session_receipt().is_some());
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, cancelled);
+        assert_eq!(
+            receipt.outcome,
+            SessionOutcome::SlotCanceled {
+                track: 1,
+                was_pending: true
+            }
+        );
         session
             .apply(session.stamp(), &[Command::SetVolume { track, value: 0.4 }])
             .unwrap();

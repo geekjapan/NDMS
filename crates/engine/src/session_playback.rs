@@ -319,6 +319,15 @@ impl Renderer {
         midi.player.cancel_slot(track)
     }
 
+    /// Withdraw queued launches on this track or its group descendants for the named row.
+    pub fn cancel_slot_if_pending(&mut self, track: usize, scene: usize) -> bool {
+        let tracks =
+            std::iter::once(track).chain(self.mixer.group_descendants(track).iter().copied());
+        self.midi
+            .as_mut()
+            .is_some_and(|midi| midi.player.cancel_slots_if_pending(scene, tracks))
+    }
+
     pub fn pending_slot(&self, track: usize) -> Option<usize> {
         self.midi.as_ref()?.player.pending_slot(track)
     }

@@ -1944,16 +1944,54 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
-        self.ime_input = false;
-        if !input.focused {
-            self.ime_active = false;
+        if input.viewport_id != egui::ViewportId::ROOT {
+            return;
         }
-        for event in &input.events {
-            if let Event::Ime(event) = event {
-                self.ime_input = true;
-                self.ime_active =
-                    matches!(event, ImeEvent::Preedit(preedit) if !preedit.is_empty());
+        self.ime_input = self.ime_active
+            || input
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Ime(_)));
+        if !self.ime_input {
+            return;
+        }
+
+        // egui handles focus keys before drawing widgets. Keep conversion keys out of that pass.
+        for event in std::mem::take(&mut input.events) {
+            match &event {
+                Event::Key {
+                    key: egui::Key::Enter | egui::Key::Escape | egui::Key::Space | egui::Key::Tab,
+                    pressed: true,
+                    ..
+                } => continue,
+                Event::Key { pressed: true, .. }
+                | Event::Text(_)
+                | Event::Copy
+                | Event::Cut
+                | Event::Paste(_)
+                    if self.ime_active =>
+                {
+                    continue;
+                }
+                Event::Ime(ImeEvent::Preedit(text)) => self.ime_active = !text.is_empty(),
+                Event::Ime(ImeEvent::Commit(_)) => self.ime_active = false,
+                Event::Ime(ImeEvent::Disabled) if self.ime_active => {
+                    // egui-winit can send Disabled without an empty preedit to clear marked text.
+                    input
+                        .events
+                        .push(Event::Ime(ImeEvent::Preedit(String::new())));
+                    self.ime_active = false;
+                }
+                _ => {}
             }
+            input.events.push(event);
+        }
+        if !input.focused && self.ime_active {
+            input.events.extend([
+                Event::Ime(ImeEvent::Preedit(String::new())),
+                Event::Ime(ImeEvent::Disabled),
+            ]);
+            self.ime_active = false;
         }
     }
 

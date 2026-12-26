@@ -594,7 +594,7 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("stop_slot", ["session"], HostChange, "Stop the track's active Session slot.", "trackId":"integer"),
     tool!("cancel_scene_launch", ["session"], HostChange, "Cancel the specified queued scene before launch and return whether it was cancelled.", "scene":"integer"),
-    tool!("cancel_slot_launch", ["session"], HostChange, "Cancel the specified queued slot before launch and return whether it was cancelled.", "trackId":"integer","scene":"integer"),
+    tool!("cancel_slot_launch", ["session"], HostChange, "Cancel queued launches in the specified scene on this track and its group descendants. Return whether any launch was cancelled.", "trackId":"integer","scene":"integer"),
     tool!("back_to_arrangement", ["session"], HostChange, "Return Session playback to Arrangement through the owner. A per-track return requires owner support.", "trackId":"integer?"),
     tool!("get_session_notes", ["session"], Read, "Read the notes in a Session MIDI slot.", "trackId":"integer","scene":"integer"),
     tool!("group_tracks", ["arrangement"], Change, "Group the selected tracks under a new group and return its id.", "trackIds":"group_track_ids"),

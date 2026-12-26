@@ -1268,7 +1268,7 @@ impl Core {
                 return Some(HostAction::StopSlot { track: id });
             }
             A::StopAll => return Some(HostAction::StopAll),
-            A::Cancel { id, i } if i < self.catalog.scenes && self.catalog.playable(id) => {
+            A::Cancel { id, i } if i < self.catalog.scenes && self.catalog.can_cancel_slot(id) => {
                 return Some(HostAction::Cancel {
                     track: id,
                     scene: i,

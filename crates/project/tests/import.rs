@@ -112,6 +112,53 @@ fn accepts_all_supported_versions_and_missing_version_matches_v1() {
 }
 
 #[test]
+fn v5_warped_clip_keeps_its_sample_and_legacy_fields() {
+    let temp = TestDirectory::new();
+    let path = temp.bundle(
+        "uniform-warp",
+        json!({
+            "formatVersion": 5,
+            "transport": { "bpm": 104 },
+            "tracks": [{
+                "type": 0,
+                "audioClips": [{
+                    "sample": "samples/impulse.wav", "startBeat": 4,
+                    "pitchSemitones": -3, "warpEnabled": 1, "warpMode": 3, "warpBeats": 2
+                }]
+            }]
+        }),
+    );
+    let samples = path.join("samples");
+    fs::create_dir(&samples).unwrap();
+    let sample = samples.join("impulse.wav");
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.5, -0.5], [0.0, 0.0]],
+    }
+    .write_wav(&sample)
+    .unwrap();
+    let before = snapshot(&path);
+
+    let document = ProjectDocument::open(&path).unwrap();
+    assert_eq!(document.original_version(), 5);
+    let clip = &document.manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["active"], true);
+    assert_eq!(clip["pitchSemitones"], -3);
+    assert_eq!(clip["warpEnabled"], 1);
+    assert_eq!(clip["warpMode"], 3);
+    assert_eq!(clip["warpBeats"], 2);
+    assert!(clip.get("warpMarkers").is_none());
+    assert_eq!(
+        document
+            .resolve_sample(clip["sample"].as_str().unwrap())
+            .unwrap(),
+        sample.canonicalize().unwrap()
+    );
+    assert!(document.warnings().is_empty(), "{:?}", document.warnings());
+    assert_eq!(snapshot(&path), before);
+}
+
+#[test]
 fn v20_supplies_legacy_balance_only_if_mixer_is_missing() {
     let temp = TestDirectory::new();
     let path = temp.bundle("implicit", json!({ "formatVersion": 20 }));
@@ -196,6 +243,58 @@ fn v33_retains_unknown_tempo_point_data_and_reports_clamping() {
             .iter()
             .any(|warning| warning.contains("limited"))
     );
+}
+
+#[test]
+fn v33_tempo_with_null_master_survives_manifest_round_trip() {
+    let temp = TestDirectory::new();
+    let path = temp.bundle(
+        "null-master",
+        json!({
+            "formatVersion": 33,
+            "transport": { "bpm": 97, "timeSigNumerator": 7, "timeSigDenominator": 8 },
+            "master": null,
+            "tempoPoints": [
+                { "beat": 0, "bpm": 100, "shape": 1 },
+                { "beat": 4, "bpm": 140, "incomingBpm": 120 }
+            ],
+            "extraProbe": { "keep": true }
+        }),
+    );
+    let before = snapshot(&path);
+    let document = ProjectDocument::open(&path).unwrap();
+    let manifest = document.manifest();
+    assert_eq!(document.original_version(), 33);
+    assert_eq!(manifest["transport"]["bpm"].as_f64(), Some(100.0));
+    assert_eq!(manifest["transport"]["timeSigNumerator"], 7);
+    assert_eq!(manifest["transport"]["timeSigDenominator"], 8);
+    assert_eq!(manifest["extraProbe"], json!({ "keep": true }));
+    assert!(manifest.get("tempoPoints").is_none());
+    let lane = &manifest["master"]["automation"][0];
+    assert_eq!(lane["target"], 6);
+    let points: Vec<_> = lane["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            (
+                point["beat"].as_f64().unwrap(),
+                point["value"].as_f64().unwrap(),
+                point["curve"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        points,
+        [(0.0, 100.0, 0.0), (4.0, 120.0, 0.0), (4.0, 140.0, 0.0)]
+    );
+    assert!(document.warnings().is_empty(), "{:?}", document.warnings());
+
+    let copy = temp.bundle("migrated", manifest.clone());
+    let reopened = ProjectDocument::open(&copy).unwrap();
+    assert_eq!(reopened.original_version(), 39);
+    assert_eq!(reopened.manifest(), manifest);
+    assert_eq!(snapshot(&path), before);
 }
 
 #[test]

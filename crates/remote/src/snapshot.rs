@@ -125,6 +125,12 @@ impl Catalog {
             .any(|track| track.id == id && Self::plays(track))
     }
 
+    pub(crate) fn can_cancel_slot(&self, id: TrackId) -> bool {
+        self.tracks
+            .iter()
+            .any(|track| track.id == id && (Self::plays(track) || track.kind == "group"))
+    }
+
     pub(crate) fn choose_track(
         &self,
         current: Option<TrackId>,

@@ -748,7 +748,8 @@ impl Control {
         self.submit_session(stamp, SessionCommand::CancelSlot(track))
     }
 
-    /// Cancel only if this track still has the named slot pending at dispatch.
+    /// Cancel launches still pending for the named row on this track and its group descendants.
+    /// The callback applies the cancellation as a single request with one receipt.
     pub fn cancel_slot_if_pending(
         &mut self,
         stamp: GraphStamp,

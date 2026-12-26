@@ -2160,3 +2160,7 @@ mod tests {
         assert_eq!(ids[0], ids[1]);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/ime.rs"]
+mod ime_tests;

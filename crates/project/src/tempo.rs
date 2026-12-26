@@ -133,6 +133,9 @@ pub(crate) fn migrate(
         root.remove("tempoPoints");
     }
     let master = root.entry("master").or_insert_with(|| json!({}));
+    if master.is_null() {
+        *master = json!({});
+    }
     let master = master
         .as_object_mut()
         .ok_or_else(|| ProjectError::InvalidManifest("master must be an object".into()))?;

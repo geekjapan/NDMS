@@ -1860,6 +1860,59 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
 }
 
 #[test]
+fn legacy_scene_zero_reads_and_clears_as_one_undoable_edit() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "sceneCount": 2, "tracks": [{
+                "type": 1, "sessionSlots": [{
+                    "lengthBeats": 4, "notes": [{"pitch": 60, "start": 0, "length": 1, "velocity": 0.75}]
+                }]
+            }]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    server
+        .set_session_runtime(Some(ndms_mcp::SessionRuntimeView {
+            stamp: session.stamp(),
+            position_beats: 0.,
+            active_slots: vec![],
+        }))
+        .unwrap();
+
+    owner(&mut server, &mut session, |client| {
+        let args = |scene| json!({"trackId":track,"scene":scene});
+        let notes = || result(&client.tool("get_session_notes", args(0), None));
+        let before = client.tool("get_overview", json!({}), None);
+        let empty = client.tool("clear_session_slot", args(1), None);
+        assert_eq!(result(&empty), false);
+        assert_eq!(recent(&empty), recent(&before));
+        let invalid = client.tool("clear_session_slot", args(2), None);
+        assert_eq!(invalid["result"]["isError"], true);
+        assert_eq!(recent(&invalid), recent(&before));
+
+        let grid = result(&client.tool("get_session", json!({}), None));
+        assert_eq!(grid["filledSlots"][0]["trackId"], json!(track));
+        assert_eq!(grid["filledSlots"][0]["scene"], 0);
+        let original = notes();
+        assert_eq!(original[0]["pitch"], 60);
+
+        let cleared = client.tool("clear_session_slot", args(0), None);
+        assert_eq!(result(&cleared), true);
+        assert_eq!(notes(), json!([]));
+        let repeated = client.tool("clear_session_slot", args(0), None);
+        assert_eq!(result(&repeated), false);
+        assert_eq!(recent(&repeated), recent(&cleared));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(notes(), original);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), false);
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        assert_eq!(notes(), json!([]));
+    });
+}
+
+#[test]
 fn grouping_and_scene_authoring_keep_track_and_slot_identity() {
     use ndms_mcp::SessionRuntimeView;
 
@@ -3715,3 +3768,126 @@ mod mosaic_packs;
 mod patch_blocks;
 #[path = "loopback/theme_preview.rs"]
 mod theme_preview;
+
+#[test]
+fn cancelling_session_launches_preserves_playing_slot_and_clock() {
+    use ndms_mcp::{HostAction, HostOutcome, SessionAction, SessionActionKind};
+
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "sceneCount": 2, "transport": {"bpm": 120},
+            "session": {"launchQuant": 1, "scenes": [{"index": 1, "tempo": 90, "sigNum": 3, "sigDen": 4}]},
+            "tracks": [{"type": 1, "sessionSlots": [
+                {"scene": 0, "lengthBeats": 1, "loop": true,
+                 "notes": [{"pitch": 60, "start": 0, "length": 0.5, "velocity": 0.75}]},
+                {"scene": 1, "lengthBeats": 1, "loop": true,
+                 "notes": [{"pitch": 72, "start": 0, "length": 0.5, "velocity": 0.75}]}
+            ]}]
+        }))
+        .unwrap();
+    let mut renderer = ndms_engine::Renderer::prepare(&project, 48_000).unwrap();
+    renderer.queue_slot_immediate(0, 0).unwrap();
+    renderer.process(&mut [[0.; 2]; 64]);
+    assert_eq!(renderer.active_slot(0), Some(0));
+
+    let mut session = ProjectSession::new(project);
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    server.set_session_actions(&[
+        SessionActionKind::LaunchScene,
+        SessionActionKind::LaunchSlot,
+        SessionActionKind::CancelScene,
+        SessionActionKind::CancelSlot,
+    ]);
+    server.poll(&mut session);
+    let client = Client(server.local_addr());
+    thread::scope(|scope| {
+        let calls = scope.spawn(move || {
+            let call = |name, args| {
+                let reply = client.tool(name, args, None);
+                assert_eq!(recent(&reply), &json!(stamp));
+                result(&reply)
+            };
+            assert_eq!(call("launch_scene", json!({"scene":1})), Value::Null);
+            assert_eq!(call("cancel_scene_launch", json!({"scene":0})), false);
+            assert_eq!(call("cancel_scene_launch", json!({"scene":1})), true);
+            assert_eq!(call("cancel_scene_launch", json!({"scene":1})), false);
+            assert_eq!(
+                call("launch_slot", json!({"trackId":track,"scene":1})),
+                Value::Null
+            );
+            assert_eq!(
+                call("cancel_slot_launch", json!({"trackId":track,"scene":0})),
+                false
+            );
+            assert_eq!(
+                call("cancel_slot_launch", json!({"trackId":track,"scene":1})),
+                true
+            );
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !calls.is_finished() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView {
+                    playing: true,
+                    position_beats: renderer.session_beat(),
+                },
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    let HostAction::Session(action) = request.action() else {
+                        panic!("expected a Session action");
+                    };
+                    let outcome = match *action {
+                        SessionAction::LaunchScene { scene } => {
+                            assert_eq!(renderer.queue_scene(scene).unwrap(), 24_000);
+                            HostOutcome::SessionDone
+                        }
+                        SessionAction::LaunchSlot {
+                            track,
+                            scene,
+                            velocity,
+                        } => {
+                            let index = session.track_index(track).unwrap();
+                            assert_eq!(
+                                renderer
+                                    .queue_slot_with_velocity(index, scene, velocity, true)
+                                    .unwrap(),
+                                24_000
+                            );
+                            HostOutcome::SessionDone
+                        }
+                        SessionAction::CancelScene { scene } => {
+                            HostOutcome::SessionCancelled(renderer.cancel_scene_row(scene))
+                        }
+                        SessionAction::CancelSlot { track, scene } => {
+                            let index = session.track_index(track).unwrap();
+                            let cancelled = renderer.pending_slot(index) == Some(scene)
+                                && renderer.cancel_slot(index);
+                            HostOutcome::SessionCancelled(cancelled)
+                        }
+                        _ => panic!("unexpected Session action"),
+                    };
+                    request.finish(Ok(outcome), session.stamp());
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        calls.join().unwrap();
+    });
+
+    let mut transitions = Vec::new();
+    for _ in 0..100 {
+        renderer.process_with_session_changes(&mut [[0.; 2]; 256], |change| {
+            transitions.push(change);
+        });
+    }
+    assert!(transitions.is_empty(), "{transitions:?}");
+    assert_eq!(renderer.active_slot(0), Some(0));
+    assert_eq!(renderer.active_scene(), None);
+    assert_eq!(renderer.session_bpm(), 120.);
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+}

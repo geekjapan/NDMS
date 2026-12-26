@@ -38,7 +38,7 @@ def git(repo, *args):
 
 def git_environment():
     return {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0",
-            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
+            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ""}
 
 
 def checked(command, directory, log, env=None):
@@ -49,9 +49,9 @@ def checked(command, directory, log, env=None):
         raise ValueError(f"{command[0]} exited {result.returncode}. See {log}")
 
 
-def extract_sources(repo, commit, directory):
+def extract_sources(repo, commit, directory, source_paths=SOURCE_PATHS, suffixes=None):
     files = []
-    for entry in git(repo, "ls-tree", "-rz", commit, "--", *SOURCE_PATHS).split(b"\0"):
+    for entry in git(repo, "ls-tree", "-rz", commit, "--", *source_paths).split(b"\0"):
         if not entry:
             continue
         metadata, raw_name = entry.split(b"\t", 1)
@@ -59,6 +59,8 @@ def extract_sources(repo, commit, directory):
         name = os.fsdecode(raw_name)
         path = Path(name)
         if path.suffix.lower() in MEDIA_SUFFIXES or name.startswith(f"{NATIVE}/tests/"):
+            continue
+        if suffixes is not None and name not in source_paths and path.suffix not in suffixes:
             continue
         if path.is_absolute() or ".." in path.parts or object_type != b"blob" or mode not in (b"100644", b"100755"):
             raise ValueError(f"Unexpected reference source entry: {name}")

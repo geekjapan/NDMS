@@ -26,6 +26,7 @@ pub(crate) struct Graph {
     pub main_input: usize,
     pub cue: usize,
     tracks: Vec<usize>,
+    pub group_descendants: Vec<Vec<usize>>,
     feedback_keys: Vec<FeedbackKey>,
     capture: Option<CaptureRoutes>,
 }
@@ -760,6 +761,12 @@ impl Graph {
         let tracks = taps.iter().map(|tap| tap.post).collect();
         let mut graph = builder.finish((main, main_input), cue, tracks, automated, law)?;
         graph.monitors = monitor::TrackMonitor::prepare(doc, &strips, &connections)?;
+        graph.group_descendants = vec![Vec::new(); master_index];
+        for (track, ancestors) in connections.ancestors.into_iter().enumerate() {
+            for group in ancestors {
+                graph.group_descendants[group].push(track);
+            }
+        }
         Ok(graph)
     }
 
@@ -995,6 +1002,7 @@ impl Builder {
             main_input: positions[main_input],
             cue: positions[cue],
             tracks: tracks.iter().map(|&i| positions[i]).collect(),
+            group_descendants: Vec::new(),
             feedback_keys: feedback_keys
                 .into_iter()
                 .map(|key| FeedbackKey {

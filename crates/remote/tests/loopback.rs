@@ -931,6 +931,45 @@ fn wire_macros_and_xy_use_peer_selection_and_one_shared_undo() {
 }
 
 #[test]
+fn group_slot_cancel_requires_control_and_an_existing_scene() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "sceneCount": 2,
+            "tracks": [{"type": 3}, {"type": 1, "groupId": 0}]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let group = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let mut client = Socket::open(start(&mut hub, &mut session, &mut transport));
+    let welcome = client.pair(&hub);
+    let id = welcome["id"].as_str().unwrap();
+
+    let cancel = json!({"t":"cancel","id":group,"i":1});
+    client.send(cancel.clone());
+    client.received();
+    let mut actions = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| {
+        actions.push(event.action)
+    });
+    assert!(actions.is_empty());
+
+    assert!(hub.set_access(id, Access::Control));
+    client.send(json!({"t":"cancel","id":group,"i":2}));
+    client.send(json!({"t":"launch","id":group,"i":1}));
+    client.send(cancel);
+    client.received();
+    hub.tick(&mut session, &mut transport, |event| {
+        actions.push(event.action)
+    });
+    assert!(matches!(
+        actions.as_slice(),
+        [HostAction::Cancel { track, scene: 1 }] if *track == group
+    ));
+}
+
+#[test]
 fn pending_device_controls_and_scene_actions_expire_on_owner_changes() {
     let (mut session, mut transport) = presentation_session();
     let track = session.track_id(0).unwrap();

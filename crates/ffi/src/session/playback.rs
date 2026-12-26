@@ -91,22 +91,11 @@ pub extern "C" fn nota_session_cancel_slot_launch(
         if engine.cached_session_renderer().is_none() {
             return Err(NotaResult::Unknown);
         }
-        let targets: Vec<_> = rows(engine.document().manifest(), "tracks")
-            .iter()
-            .enumerate()
-            .filter_map(|(track, _)| {
-                let tracks = rows(engine.document().manifest(), "tracks");
-                belongs_to_group(tracks, track, index).then_some(track)
-            })
-            .collect();
-        let renderer = engine.session_renderer()?;
-        let mut cancelled = false;
-        for target in targets {
-            if renderer.pending_slot(target) == Some(scene as usize) {
-                cancelled |= renderer.cancel_slot(target);
-            }
-        }
-        cancelled.then_some(()).ok_or(NotaResult::Unknown)
+        engine
+            .session_renderer()?
+            .cancel_slot_if_pending(index, scene as usize)
+            .then_some(())
+            .ok_or(NotaResult::Unknown)
     })
 }
 

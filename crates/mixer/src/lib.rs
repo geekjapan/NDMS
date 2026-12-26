@@ -94,6 +94,14 @@ pub enum InstrumentKey<'a> {
 }
 
 impl Mixer {
+    /// Return the group's nested tracks in document order, independent of audio output routing.
+    pub fn group_descendants(&self, group: usize) -> &[usize] {
+        self.graph
+            .group_descendants
+            .get(group)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Prepare routing around a single processor per track and Master.
     /// Keyed multi-insert chains must use prepare_inserts and process_inserts.
     pub fn prepare(

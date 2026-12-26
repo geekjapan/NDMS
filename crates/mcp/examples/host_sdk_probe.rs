@@ -330,7 +330,7 @@ fn playback(
         SessionAction::CancelSlot { track, scene } => {
             let track = index(track)?;
             return Ok(HostOutcome::SessionCancelled(
-                renderer.pending_slot(track) == Some(scene) && renderer.cancel_slot(track),
+                renderer.cancel_slot_if_pending(track, scene),
             ));
         }
         SessionAction::BackToArrangement { track: Some(track) } => {

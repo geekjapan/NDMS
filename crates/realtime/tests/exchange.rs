@@ -409,6 +409,134 @@ fn conditional_cancellation_checks_the_pending_launch_at_dispatch() {
 }
 
 #[test]
+fn group_slot_cancel_withdraws_only_the_matching_descendants_at_dispatch() {
+    let slots = [0, 1].map(|scene| {
+        json!({
+            "scene": scene, "lengthBeats": 1, "notes": [{"pitch": 60, "length": 0.25}]
+        })
+    });
+    let leaf = |group| json!({"type": 1, "groupId": group, "instrument": {"kind": 0}, "sessionSlots": slots});
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "sceneCount": 2, "session": {"launchQuant": 1},
+            "tracks": [
+                {"type": 3}, {"type": 3, "groupId": 0},
+                leaf(0), leaf(1), leaf(1), leaf(1),
+                { "type": 3 }, leaf(6), leaf(-1)
+            ]
+        }))
+        .unwrap();
+    let prepare = |doc| Renderer::prepare(doc, RATE).unwrap();
+    let (mut control, mut audio) = connect(prepare(&document), FIRST);
+    control.play();
+    control.queue_slot_immediate(FIRST, 5, 0).unwrap();
+    audio.process(&mut [[0.0; 2]; 64]);
+    assert!(control.poll_session_receipt().is_some());
+    assert!(control.poll_session_event().is_some());
+
+    control.queue_scene(FIRST, 0).unwrap();
+    control.queue_slot(FIRST, 4, 1).unwrap();
+    control.stop_slot(FIRST, 5).unwrap();
+    audio.process(&mut []);
+    for _ in 0..3 {
+        assert!(control.poll_session_receipt().is_some());
+    }
+    assert_eq!(control.snapshot().pending_scene, Some(0));
+
+    let exact = control.cancel_slot_if_pending(FIRST, 0, 0).unwrap();
+    let repeated = control.cancel_slot_if_pending(FIRST, 0, 0).unwrap();
+    let leaf = control.cancel_slot_if_pending(FIRST, 8, 0).unwrap();
+    for track in [2, 3, 4, 7, 8] {
+        control.read_slot(FIRST, track).unwrap();
+    }
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    for (id, track, was_pending) in [(exact, 0, true), (repeated, 0, false), (leaf, 8, true)] {
+        let receipt = control.poll_session_receipt().unwrap();
+        assert_eq!(receipt.id, id);
+        assert_eq!(receipt.stamp, FIRST);
+        assert_eq!(
+            receipt.outcome,
+            SessionOutcome::SlotCanceled { track, was_pending }
+        );
+    }
+    for (track, pending, active) in [
+        (2, None, None),
+        (3, None, None),
+        (4, Some(1), None),
+        (7, Some(0), None),
+        (8, None, None),
+    ] {
+        assert!(matches!(
+            control.poll_session_receipt().unwrap().outcome,
+            SessionOutcome::SlotState { track: actual, pending: queued, active: playing, .. }
+                if actual == track && queued == pending && playing == active
+        ));
+    }
+    assert!(control.poll_session_receipt().is_none());
+    assert!(control.poll_session_event().is_none());
+    assert_eq!(control.snapshot().pending_scene, Some(0));
+    let mut block = [[0.0; 2]; 512];
+    for _ in 0..48 {
+        audio.process(&mut block);
+    }
+    assert!(
+        std::iter::from_fn(|| control.poll_session_event()).any(|event| matches!(
+            event.kind,
+            SessionEventKind::Transition(SessionTransition {
+                track: 5,
+                scene: 0,
+                started: false,
+                ..
+            })
+        ))
+    );
+
+    let queued = control.queue_slot(FIRST, 7, 1).unwrap();
+    audio.process(&mut []);
+    assert_eq!(control.poll_session_receipt().unwrap().id, queued);
+    let stale = control.cancel_slot_if_pending(FIRST, 0, 1).unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][7]["groupId"] = json!(0);
+    let changed = document.with_manifest(manifest).unwrap();
+    let next = revision(1);
+    control
+        .publish_routing_edit(next, prepare(&changed))
+        .unwrap();
+    control.read_slot(next, 7).unwrap();
+    let current = control.cancel_slot_if_pending(next, 0, 1).unwrap();
+    control.read_slot(next, 7).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, stale);
+    assert_eq!(receipt.outcome, SessionOutcome::Stale);
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotState {
+            track: 7,
+            pending: Some(1),
+            ..
+        }
+    ));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, current);
+    assert_eq!(
+        receipt.outcome,
+        SessionOutcome::SlotCanceled {
+            track: 0,
+            was_pending: true
+        }
+    );
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotState {
+            track: 7,
+            pending: None,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn return_track_at_dispatch_emits_only_its_transition_and_respects_stamps() {
     let track = json!({
         "type": 1,

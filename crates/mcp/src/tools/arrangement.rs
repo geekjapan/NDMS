@@ -107,9 +107,7 @@ pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Resul
         }
         "get_session_notes" => {
             let scene = super::index(args, "scene")?;
-            let slot = items(&node["sessionSlots"])
-                .iter()
-                .find(|slot| slot["scene"] == scene);
+            let slot = super::launcher::row_at(node, scene);
             Ok(json!(slot.map_or(&[][..], |slot| items(&slot["notes"])).iter().map(|note| json!({
                 "pitch":note["pitch"],"start":note["start"],"length":note["length"],
                 "velocity":note["velocity"],"articulation":note["articulation"].as_u64().unwrap_or(0)

@@ -252,6 +252,35 @@ static void scene_clock_probe(const char* folder) {
     assert(!remove(path));
 }
 
+static void group_slot_cancel(void) {
+    NotaEngine* e = nota_engine_create();
+    assert(e && nota_engine_set_offline_render(e, 1, 48000) == NOTA_OK);
+    const int outer = nota_engine_add_group_track(e);
+    const int inner = nota_engine_add_group_track(e);
+    const int direct = nota_engine_add_instrument_track(e);
+    const int nested = nota_engine_add_instrument_track(e);
+    const int outside = nota_engine_add_instrument_track(e);
+    assert(outer > 0 && inner > 0 && direct > 0 && nested > 0 && outside > 0);
+    assert(nota_engine_set_track_group(e, inner, outer) == NOTA_OK);
+    assert(nota_engine_set_track_group(e, direct, outer) == NOTA_OK);
+    assert(nota_engine_set_track_group(e, nested, inner) == NOTA_OK);
+    assert(nota_session_add_midi_clip(e, direct, 0, 1.0) == NOTA_OK);
+    assert(nota_session_add_midi_clip(e, nested, 0, 1.0) == NOTA_OK);
+    assert(nota_session_add_midi_clip(e, outside, 0, 1.0) == NOTA_OK);
+    assert(nota_session_launch_slot(e, direct, 0) == NOTA_OK);
+    assert(nota_session_launch_slot(e, nested, 0) == NOTA_OK);
+    assert(nota_session_launch_slot(e, outside, 0) == NOTA_OK);
+    assert(nota_session_slot_launch_queued(e, outer, 0));
+    assert(nota_session_slot_launch_queued(e, inner, 0));
+    assert(nota_session_cancel_slot_launch(e, outer, 1) == NOTA_ERR_UNKNOWN);
+    assert(nota_session_cancel_slot_launch(e, outer, 0) == NOTA_OK);
+    assert(!nota_session_slot_launch_queued(e, direct, 0));
+    assert(!nota_session_slot_launch_queued(e, nested, 0));
+    assert(nota_session_slot_launch_queued(e, outside, 0));
+    assert(nota_session_cancel_slot_launch(e, outer, 0) == NOTA_ERR_UNKNOWN);
+    nota_engine_destroy(e);
+}
+
 int main(int argc, char** argv) {
     assert(argc == 2 || (argc == 3 && !strcmp(argv[2], "--clock-only")));
     assert(nota_set_data_dir(argv[1]) == NOTA_OK);
@@ -260,6 +289,7 @@ int main(int argc, char** argv) {
     capture();
     scene_tempo();
     midi_take();
+    group_slot_cancel();
     NotaEngine* e = nota_engine_create();
     assert(e);
     assert(nota_session_scene_count(e) == 8 && nota_session_scene_count(NULL) == 0);

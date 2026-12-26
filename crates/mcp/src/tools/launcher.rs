@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use ndms_session::{
-    Command, ProjectSession, SessionScenePatch, SessionSlotPatch, SessionTimeSignature, Stamp,
-    TrackId,
+    Command, ProjectSession, SessionError, SessionScenePatch, SessionSlotPatch,
+    SessionTimeSignature, Stamp, TrackId,
 };
 use ndms_transport::MeterMap;
 use serde_json::{Value, json};
@@ -87,10 +87,15 @@ fn scene_index(value: &Value) -> Option<usize> {
     value.as_u64().and_then(|scene| usize::try_from(scene).ok())
 }
 
-fn row_at(track: &Value, scene: usize) -> Option<&Value> {
+fn slot_scene_index(slot: &Value) -> Option<usize> {
+    scene_index(&slot["scene"])
+        .or_else(|| (slot.is_object() && slot["scene"].is_null()).then_some(0))
+}
+
+pub(super) fn row_at(track: &Value, scene: usize) -> Option<&Value> {
     items(&track["sessionSlots"])
         .iter()
-        .find(|slot| scene_index(&slot["scene"]) == Some(scene))
+        .find(|slot| slot_scene_index(slot) == Some(scene))
 }
 
 fn label(value: &Value) -> &str {
@@ -173,7 +178,7 @@ pub(crate) fn snapshot(
         };
         let mut slots = BTreeMap::new();
         for slot in items(&track["sessionSlots"]) {
-            let Some(scene) = scene_index(&slot["scene"]).filter(|scene| *scene < count) else {
+            let Some(scene) = slot_scene_index(slot).filter(|scene| *scene < count) else {
                 continue;
             };
             slots.insert(scene, slot);
@@ -484,10 +489,7 @@ pub(super) fn edit(
                     },
                     Value::Null,
                 ),
-                "clear_session_slot" => (
-                    Command::ClearSessionSlot { track, scene },
-                    json!(row_at(node, scene).is_some()),
-                ),
+                "clear_session_slot" => (Command::ClearSessionSlot { track, scene }, json!(true)),
                 "set_session_notes" => {
                     let notes =
                         parse_notes(&args["notes"]).map_err(|_| "Invalid Session note fields")?;
@@ -537,6 +539,13 @@ pub(super) fn edit(
             }
         }
     };
-    session.apply(stamp, &[command]).map_err(session_error)?;
-    Ok(result)
+    match session.apply(stamp, std::slice::from_ref(&command)) {
+        Ok(_) => Ok(result),
+        Err(SessionError::InvalidEdit("session slot is empty"))
+            if matches!(command, Command::ClearSessionSlot { .. }) =>
+        {
+            Ok(json!(false))
+        }
+        Err(error) => Err(session_error(error)),
+    }
 }
