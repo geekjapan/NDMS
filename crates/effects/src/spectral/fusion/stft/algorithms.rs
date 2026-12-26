@@ -358,6 +358,17 @@ impl Path {
         }
     }
 
+    pub(super) fn stage_clear_noise(&mut self, bins: std::ops::Range<usize>, hop_sample: u64) {
+        for (direction, spectrum) in self.phase_memory.iter_mut().enumerate() {
+            let seed = hop_sample.wrapping_add(direction as u64 * 17);
+            for (ch, channel) in spectrum.iter_mut().enumerate() {
+                for k in bins.clone() {
+                    channel[k] = Complex::from_polar(1.0, deterministic_phase(seed, k, ch));
+                }
+            }
+        }
+    }
+
     pub(super) fn synthesize_clear(
         &mut self,
         direction: usize,
@@ -376,7 +387,6 @@ impl Path {
         let phases = &mut self.synth_phase[direction];
         let arch = (PI * m).sin();
         let phase_carrier = smoothstep(m);
-        let seed = self.sample.wrapping_add(direction as u64 * 17);
         let period = f64::from(TAU);
         for (k, phase_accumulator) in phases[..self.bins].iter_mut().enumerate().skip(1) {
             let target_env = self.glide_env[k];
@@ -410,7 +420,7 @@ impl Path {
                 let tonal = interp_unit_phase(reference, 1.0, phase_base, 1.0, 0.35 * arch)
                     * (magnitude * stereo_share);
 
-                let noise = Complex::from_polar(1.0, deterministic_phase(seed, k, ch));
+                let noise = self.phase_memory[direction][ch][k];
                 let source_air = source_phase.at(m);
                 let stochastic = interp_unit_phase(source_air, 1.0, noise, 1.0, 0.55 * arch)
                     * (target_env * stereo_share * 0.88);

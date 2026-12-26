@@ -149,7 +149,7 @@ impl Path {
             | Algorithm::Voice
             | Algorithm::Fracture
             | Algorithm::Transplant
-            | Algorithm::Lattice => self.detect_partials(frame),
+            | Algorithm::Lattice => self.detect_partials(frame, ctl.algorithm != Algorithm::Clear),
             _ => frame.fundamental = 0.0,
         }
 

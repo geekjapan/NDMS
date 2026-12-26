@@ -910,7 +910,7 @@ static TOOLS: &[Tool] = &[
     tool!("add_midi_clip", ["arrangement"], Change, "Add a MIDI clip and return its index.", "trackId":"integer", "startBeat":"number", "lengthBeats":"number"),
     tool!("get_clip_notes", ["arrangement"], Read, "Read the notes in a MIDI clip.", "trackId":"integer", "clipIndex":"integer"),
     tool!("move_clip", ["arrangement"], Change, "Move a clip to a new start beat.", "trackId":"integer", "clipIndex":"integer", "newStartBeat":"number"),
-    tool!("trim_clip", ["arrangement"], Change, "Resize a MIDI clip to a new start and length in beats.", "trackId":"integer", "clipIndex":"integer", "newStartBeat":"number", "newLengthBeats":"number"),
+    tool!("trim_clip", ["arrangement"], Change, "Resize a clip to a new start and length in beats.", "trackId":"integer", "clipIndex":"integer", "newStartBeat":"number", "newLengthBeats":"number"),
     tool!("add_notes", ["arrangement"], Change, "Append notes to a MIDI clip in one undo step.", "trackId":"integer", "clipIndex":"integer", "notes":"notes"),
     tool!("set_clip_notes", ["arrangement"], Destroy, "Replace notes in a MIDI clip in one undo step.", "trackId":"integer", "clipIndex":"integer", "notes":"notes"),
     tool!("clear_notes", ["arrangement"], Destroy, "Remove notes from a MIDI clip.", "trackId":"integer", "clipIndex":"integer"),
@@ -1240,31 +1240,31 @@ pub(crate) fn edit(
             Ok(json!(index))
         }
         "move_clip" | "trim_clip" => {
-            let (track, value) = track_at(session, args)?;
-            let (kind, index, _) = clip_at(value, args)?;
-            let clip = session
-                .clip_id(track, kind, index)
-                .ok_or("Unknown clip index")?;
-            let start_beat = number(&args["newStartBeat"], f64::NAN);
-            let commands = if name == "trim_clip" {
-                if kind != ClipKind::Midi {
-                    return Err("Audio clip trimming by beat is unavailable".into());
-                }
-                vec![
-                    Command::TrimMidiClipStart { clip, start_beat },
-                    Command::ResizeMidiClip {
-                        clip,
-                        length_beats: number(&args["newLengthBeats"], f64::NAN),
-                    },
-                ]
+            if name == "trim_clip" {
+                apply(
+                    session,
+                    &[Command::SetArrangementClipPlacement {
+                        track: track_id(args)?,
+                        index: index(args, "clipIndex")?,
+                        start_beat: number(&args["newStartBeat"], f64::NAN),
+                        length_beats: Some(number(&args["newLengthBeats"], f64::NAN)),
+                    }],
+                )?;
             } else {
-                vec![Command::MoveClip {
-                    clip,
-                    track,
-                    start_beat,
-                }]
-            };
-            apply(session, &commands)?;
+                let (track, value) = track_at(session, args)?;
+                let (kind, index, _) = clip_at(value, args)?;
+                let clip = session
+                    .clip_id(track, kind, index)
+                    .ok_or("Unknown clip index")?;
+                apply(
+                    session,
+                    &[Command::MoveClip {
+                        clip,
+                        track,
+                        start_beat: number(&args["newStartBeat"], f64::NAN),
+                    }],
+                )?;
+            }
             Ok(Value::Null)
         }
         "remove_track" => {

@@ -348,20 +348,7 @@ impl<'a> Candidate<'a> {
                     .ok_or(SessionError::InvalidEdit("unknown clip index"))?;
                 let clip = clip.id;
                 if let Some(length_beats) = length_beats {
-                    crate::clip_edit::apply(
-                        self,
-                        &TrimMidiClipStart {
-                            clip,
-                            start_beat: *start_beat,
-                        },
-                    )?;
-                    crate::clip_edit::apply(
-                        self,
-                        &ResizeMidiClip {
-                            clip,
-                            length_beats: *length_beats,
-                        },
-                    )?;
+                    crate::clip_edit::trim_arrangement(self, clip, *start_beat, *length_beats)?;
                 } else {
                     self.move_clip(clip, *track, *start_beat)?;
                 }

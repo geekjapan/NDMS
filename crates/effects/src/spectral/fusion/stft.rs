@@ -320,8 +320,10 @@ struct Path {
     harmonic_mask: [Vec<f32>; 2],
     synth_phase: [Vec<f32>; 2],
     clear_reverse: Vec<algorithms::ClearBin>,
+    clear_noise_missing: usize,
     freeze_freq: [Vec<f32>; 2],
-    freeze_spec: [Spectrum; 2],
+    // Fracture retains frozen spectra here. Clear stages the next hop's noise.
+    phase_memory: [Spectrum; 2],
     freeze_hold: [[f32; MAX_ATOMS]; 2],
     fracture_seed: [u32; 2],
     peak_phase_rot: [Vec<Complex>; 2],
@@ -381,8 +383,9 @@ impl Path {
             harmonic_mask: scalar_pair(),
             synth_phase: scalar_pair(),
             clear_reverse: Vec::new(),
+            clear_noise_missing: 0,
             freeze_freq: scalar_pair(),
-            freeze_spec: [spectrum(bins), spectrum(bins)],
+            phase_memory: [spectrum(bins), spectrum(bins)],
             freeze_hold: [[0.0; MAX_ATOMS]; 2],
             fracture_seed: [0x9E37_79B9, 0x85EB_CA6B],
             peak_phase_rot: std::array::from_fn(|_| vec![Complex::new(1.0, 0.0); bins]),
@@ -400,6 +403,7 @@ impl Path {
 
     fn reset(&mut self, sample: u64) {
         self.sample = sample;
+        self.clear_noise_missing = 2 * (sample as usize % self.hop);
         self.beat_pulse_this_hop = false;
         self.last_beat_sixteenth = None;
         for band in 0..2 {
@@ -408,7 +412,7 @@ impl Path {
             self.synth_phase[band].fill(0.0);
             self.freeze_freq[band].fill(0.0);
             self.freeze_hold[band].fill(0.0);
-            for spectrum in &mut self.freeze_spec[band] {
+            for spectrum in &mut self.phase_memory[band] {
                 spectrum.fill(Complex::default());
             }
             self.peak_phase_rot[band].fill(Complex::new(1.0, 0.0));
@@ -666,8 +670,24 @@ impl Stft {
             .output
             .each_mut()
             .map(|ring| std::mem::take(&mut ring[output_slot]));
+        if ctl.algorithm == Algorithm::Clear {
+            // The seed depends only on the next hop, so two bins can be prepared per sample.
+            let offset = sample % self.path.hop;
+            let next_hop = self
+                .path
+                .sample
+                .wrapping_add((self.path.hop - offset) as u64);
+            self.path
+                .stage_clear_noise((2 * offset).max(1)..2 * offset + 2, next_hop);
+        }
         self.path.sample += 1;
         if (self.path.sample as usize).is_multiple_of(self.path.hop) {
+            if ctl.algorithm == Algorithm::Clear && self.path.clear_noise_missing > 1 {
+                // A reset can occur after part of the current hop has already elapsed.
+                self.path
+                    .stage_clear_noise(1..self.path.clear_noise_missing, self.path.sample);
+                self.path.clear_noise_missing = 0;
+            }
             for (frame, input) in self.analysed.iter_mut().zip(&self.inputs) {
                 self.path.record_hop(frame, input, ctl);
             }
@@ -717,6 +737,48 @@ impl Stft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_noise_uses_the_hop_sample_after_unaligned_reset() {
+        let controls = Controls {
+            algorithm: Algorithm::Clear,
+            morph: 0.65,
+            direction: 0.5,
+            detail: 0.0,
+            gamma: 0.5,
+            crest: 0.5,
+            bleed: 0.0,
+            bleed_release_ms: 0.0,
+            ring: 0.0,
+            formant_on: false,
+            formant_semitones: 0.0,
+            transport_playing: false,
+            beat_pos: 0.0,
+            samples_per_beat: 24_000.0,
+        };
+        let mut stft = Stft::new(Algorithm::Clear, 48_000.0, 1_024);
+        let hop = stft.path.hop as u64;
+        for reset in [0, hop * 3 - 1, hop * 5 + 13] {
+            stft.reset(reset);
+            let first_hop = (reset / hop + 1) * hop;
+            for hop_sample in [first_hop, first_hop + hop] {
+                while stft.path.sample < hop_sample {
+                    stft.process([0.25, -0.125], [-0.5, 0.0625], &controls, None);
+                }
+                for (direction, spectrum) in stft.path.phase_memory.iter().enumerate() {
+                    for (ch, channel) in spectrum.iter().enumerate() {
+                        for (k, phasor) in channel.iter().enumerate().skip(1) {
+                            let seed = hop_sample + direction as u64 * 17;
+                            let expected =
+                                Complex::from_polar(1.0, deterministic_phase(seed, k, ch));
+                            // The compiler can pair or split sine and cosine in either evaluation.
+                            assert!((phasor - expected).norm() <= 2.0 * f32::EPSILON);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn packed_fft_preserves_dc_and_nyquist_at_both_sizes() {

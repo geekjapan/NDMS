@@ -1001,7 +1001,112 @@ fn clip_trim_is_one_revision_and_invalid_trim_changes_nothing() {
         assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(read()["startBeat"], 1.0);
         assert_eq!(read()["lengthBeats"], 4.0);
+
+        let beyond_right =
+            json!({"trackId":track,"clipIndex":0,"newStartBeat":6,"newLengthBeats":2});
+        result(&client.tool("trim_clip", beyond_right, None));
+        assert_eq!(read()["startBeat"], 6.0);
+        assert_eq!(read()["lengthBeats"], 2.0);
+        let notes = result(&client.tool(
+            "get_clip_notes",
+            json!({"trackId":track,"clipIndex":0}),
+            None,
+        ));
+        assert_eq!(notes[0]["start"], -2.75);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(read()["startBeat"], 1.0);
+        assert_eq!(read()["lengthBeats"], 4.0);
     });
+}
+
+#[test]
+fn audio_clip_trim_keeps_source_alignment_and_one_undo() {
+    use ndms_project::PreparedAudio;
+    use std::sync::Arc;
+
+    let asset = PreparedAudio::stage(
+        Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 96_000],
+        }),
+        1,
+    )
+    .unwrap();
+    let sample = asset.path().to_str().unwrap().to_owned();
+    let document = ProjectDocument::new()
+        .with_prepared_audio_asset(asset)
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    let source = json!({
+        "sample":sample,"startBeat":1,"sourceOffsetFrames":12000,"lengthFrames":48000,
+        "futureAutomation":[{"beat":0.5,"value":0.25}]
+    });
+    let mut reversed = source.clone();
+    reversed["reversed"] = json!(true);
+    let mut warped = reversed.clone();
+    warped["warpEnabled"] = json!(1);
+    warped["warpBeats"] = json!(4);
+    warped["warpPlayStart"] = json!(1);
+    warped["warpPlayEnd"] = json!(3);
+    warped["warpMarkers"] = json!([
+        {"beat":0,"src":12000},{"beat":1,"src":20000,"extension":true},{"beat":4,"src":60000}
+    ]);
+    manifest["tracks"] = json!([{"type":0,"audioClips":[source,reversed,warped]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let originals = session.document().manifest()["tracks"][0]["audioClips"].clone();
+    let mut server = McpServer::start(0).unwrap();
+    for (index, expected) in [json!(24000.), json!(36000.), json!(12000)]
+        .into_iter()
+        .enumerate()
+    {
+        let before = session.stamp();
+        owner(&mut server, &mut session, |client| {
+            let trim = |start, length| {
+                json!({
+                    "trackId":track,"clipIndex":index,"newStartBeat":start,"newLengthBeats":length
+                })
+            };
+            let overview = || client.tool("get_overview", json!({}), None);
+            let original_stamp = recent(&overview()).clone();
+            assert_eq!(
+                client.tool("trim_clip", trim(1.5, 10.), None)["result"]["isError"],
+                true
+            );
+            assert_eq!(recent(&overview()), &original_stamp);
+            result(&client.tool("trim_clip", trim(1.5, 0.5), None));
+            assert_eq!(
+                result(&overview())["tracks"][0]["clips"][index]["startBeat"],
+                1.5
+            );
+            assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+            assert_eq!(
+                result(&overview())["tracks"][0]["clips"][index]["startBeat"],
+                1.0
+            );
+            assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        });
+        assert_ne!(session.stamp(), before);
+        let edited = &session.document().manifest()["tracks"][0]["audioClips"][index];
+        assert_eq!(edited["sourceOffsetFrames"], expected);
+        assert_eq!(
+            edited["futureAutomation"],
+            originals[index]["futureAutomation"]
+        );
+        if index == 2 {
+            assert_eq!(edited["lengthFrames"], 48000);
+            assert_eq!(edited["warpPlayStart"], 2.0);
+            assert_eq!(edited["warpPlayEnd"], 2.5);
+            assert_eq!(edited["warpMarkers"], originals[index]["warpMarkers"]);
+        } else {
+            assert_eq!(edited["lengthFrames"], 12000);
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["audioClips"],
+            originals
+        );
+    }
 }
 
 #[test]

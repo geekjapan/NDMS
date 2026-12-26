@@ -65,11 +65,13 @@ impl Path {
         }
     }
 
-    pub(super) fn detect_partials(&mut self, frame: &mut Analysis) {
+    pub(super) fn detect_partials(&mut self, frame: &mut Analysis, for_transport: bool) {
         let bins = self.bins;
         let mag = &frame.mag;
         let old_count = frame.peak_count;
-        std::mem::swap(&mut frame.peaks, &mut frame.history);
+        if for_transport {
+            std::mem::swap(&mut frame.peaks, &mut frame.history);
+        }
         frame.peak_count = 0;
 
         let threshold = (frame.energy.sqrt() * 0.0045).max(FLOOR);
@@ -98,16 +100,21 @@ impl Path {
                 shift: 0.0,
                 rotation: Complex::new(1.0, 0.0),
             };
-            while old + 1 < old_count
-                && (frame.history[old + 1].frequency - frequency).abs()
-                    < (frame.history[old].frequency - frequency).abs()
-            {
-                old += 1;
-            }
-            if stable && old < old_count && (frame.history[old].frequency - frequency).abs() < 1.8 {
-                peak.rotation = frame.history[old].rotation;
-                peak.shift = frame.history[old].shift;
-                old += 1;
+            if for_transport {
+                while old + 1 < old_count
+                    && (frame.history[old + 1].frequency - frequency).abs()
+                        < (frame.history[old].frequency - frequency).abs()
+                {
+                    old += 1;
+                }
+                if stable
+                    && old < old_count
+                    && (frame.history[old].frequency - frequency).abs() < 1.8
+                {
+                    peak.rotation = frame.history[old].rotation;
+                    peak.shift = frame.history[old].shift;
+                    old += 1;
+                }
             }
             frame.peaks[frame.peak_count] = peak;
             frame.peak_count += 1;
@@ -133,12 +140,14 @@ impl Path {
             };
             let left = left.clamp(1, center);
             let right = right.clamp(center + 1, bins);
-            let mass = partial_mass(&mag[left..right], &frame.tonality[left..right]);
             peaks[i].left = left as i32;
             peaks[i].right = right as i32;
-            peaks[i].mass = mass;
             prev_right = Some(right);
-            total_mass += mass;
+            if for_transport {
+                let mass = partial_mass(&mag[left..right], &frame.tonality[left..right]);
+                peaks[i].mass = mass;
+                total_mass += mass;
+            }
         }
         if total_mass > FLOOR {
             let inverse = 1.0 / total_mass;

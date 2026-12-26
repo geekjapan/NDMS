@@ -48,21 +48,12 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Midi)?;
             let clip = edit.clip_mut(pos)?;
             validate_span(clip["startBeat"].as_f64().unwrap_or(0.), *length_beats)?;
-            if clip["loop"].is_null()
-                && items(&clip["notes"]).iter().any(|note| {
-                    note["start"].as_f64().unwrap_or(0.) + note["length"].as_f64().unwrap_or(0.)
-                        > *length_beats
-                })
-            {
-                return Err(SessionError::InvalidEdit(
-                    "new clip length would conceal notes",
-                ));
-            }
+            validate_midi_right_edge(clip, *length_beats)?;
             set_number(clip, "lengthBeats", *length_beats, 0.)?;
         }
         TrimMidiClipStart { clip, start_beat } => {
             let pos = position(edit, *clip, ClipKind::Midi)?;
-            trim_midi_start(edit.clip_mut(pos)?, *start_beat)?;
+            trim_midi(edit.clip_mut(pos)?, *start_beat, None)?;
         }
         MakeMidiLoopOccurrenceUnique { clip, at_beat } => {
             make_midi_occurrence_unique(edit, *clip, *at_beat)?;
@@ -122,30 +113,53 @@ fn position(
     Ok(pos)
 }
 
-fn trim_midi_start(clip: &mut Value, start: f64) -> Result<(), SessionError> {
+pub(crate) fn trim_arrangement(
+    edit: &mut Candidate<'_>,
+    clip: ClipId,
+    start: f64,
+    length: f64,
+) -> Result<(), SessionError> {
+    validate_span(start, length)?;
+    let pos = edit.clip_position(clip)?;
+    match pos.kind {
+        ClipKind::Midi => trim_midi(edit.clip_mut(pos)?, start, Some(length)),
+        ClipKind::Audio => trim_audio(edit, pos, start, length),
+    }
+}
+
+fn validate_midi_right_edge(clip: &Value, length: f64) -> Result<(), SessionError> {
+    if clip["loop"].is_null()
+        && items(&clip["notes"]).iter().any(|note| {
+            note["start"].as_f64().unwrap_or(0.) + note["length"].as_f64().unwrap_or(0.) > length
+        })
+    {
+        return Err(SessionError::InvalidEdit(
+            "new clip length would conceal notes",
+        ));
+    }
+    Ok(())
+}
+
+fn trim_midi(clip: &mut Value, start: f64, new_length: Option<f64>) -> Result<(), SessionError> {
     let previous_start = beat(clip, "startBeat", 0.)?;
     let previous_length = beat(clip, "lengthBeats", 0.)?;
     let delta = start - previous_start;
-    let length = previous_length - delta;
+    let length = new_length.unwrap_or(previous_length - delta);
     validate_span(start, length)?;
     if length < 0.0001 {
         return Err(SessionError::InvalidEdit(
             "trim must leave at least 0.0001 beat",
         ));
     }
-    if delta == 0. {
+    if delta == 0. && new_length.is_none() {
         return Ok(());
     }
     if let Some(region) = clip.get_mut("loop").filter(|region| !region.is_null()) {
-        let offset = beat(region, "offset", 0.)? + delta;
-        if !offset.is_finite() {
-            return Err(SessionError::InvalidEdit("midi loop offset is not finite"));
-        }
-        set_number(region, "offset", offset, 0.)?;
+        shift_loop_offset(region, delta)?;
         if !region["duration"].is_null() {
             set_number(region, "duration", length, 0.)?;
         }
-    } else {
+    } else if delta != 0. {
         for (key, time) in [
             ("notes", "start"),
             ("velocityEnvelope", "beat"),
@@ -192,9 +206,128 @@ fn trim_midi_start(clip: &mut Value, start: f64) -> Result<(), SessionError> {
         }
         object(clip, "midi clip")?.remove("clipSourceId");
     }
+    if new_length.is_some() {
+        validate_midi_right_edge(clip, length)?;
+    }
     set_number(clip, "startBeat", start, 0.)?;
     set_number(clip, "lengthBeats", length, 0.)?;
     Ok(())
+}
+
+fn shift_loop_offset(region: &mut Value, delta: f64) -> Result<(), SessionError> {
+    let offset = beat(region, "offset", 0.)? + delta;
+    if !offset.is_finite() {
+        return Err(SessionError::InvalidEdit("clip loop offset is not finite"));
+    }
+    set_number(region, "offset", offset, 0.)
+}
+
+fn trim_audio(
+    edit: &mut Candidate<'_>,
+    pos: ClipPosition,
+    start: f64,
+    length: f64,
+) -> Result<(), SessionError> {
+    let clip = edit.clip(pos);
+    ensure_simple(clip, &["retainedTiming", "takeId"])?;
+    let previous_start = beat(clip, "startBeat", 0.)?;
+    let delta = start - previous_start;
+
+    if !clip["loop"].is_null() {
+        let region = &clip["loop"];
+        let begin = beat(region, "begin", 0.)?;
+        validate_span(begin, beat(region, "end", 0.)? - begin)?;
+        let clip = edit.clip_mut(pos)?;
+        shift_loop_offset(&mut clip["loop"], delta)?;
+        if !clip["loopTiming"].is_null() {
+            shift_loop_offset(&mut clip["loopTiming"], delta)?;
+        }
+        set_number(&mut clip["loop"], "duration", length, 0.)?;
+    } else {
+        ensure_simple(
+            clip,
+            &[
+                "loopTiming",
+                "volumeEnvelope",
+                "panEnvelope",
+                "adsr",
+                "warpSourceWindow",
+            ],
+        )?;
+        let geometry = audio_geometry(&edit.document, clip)?;
+        let (offset, frames) = source_region(clip, geometry.frames)?;
+        let reversed = match &clip["reversed"] {
+            Value::Null => false,
+            Value::Bool(reversed) => *reversed,
+            _ => return Err(SessionError::MalformedField("reversed")),
+        };
+        let warped = match &clip["warpEnabled"] {
+            Value::Null => false,
+            Value::Number(enabled) if enabled.is_i64() => enabled.as_i64() != Some(0),
+            _ => return Err(SessionError::MalformedField("warpEnabled")),
+        };
+        if warped {
+            let (begin, end, total) =
+                crate::session_slots::warped_audio_window(clip, Some(geometry.frames))?;
+            let (begin, end) = if reversed {
+                let end = end - delta;
+                (end - length, end)
+            } else {
+                let begin = begin + delta;
+                (begin, begin + length)
+            };
+            validate_span(begin, end - begin)?;
+            if end > total || end - begin < total.min(1e-4) {
+                return Err(SessionError::InvalidEdit(
+                    "trim must stay within the warp span",
+                ));
+            }
+            let clip = edit.clip_mut(pos)?;
+            set_number(clip, "warpPlayStart", begin, 0.)?;
+            set_number(clip, "warpPlayEnd", end, 0.)?;
+        } else {
+            let tempo = TempoMap::from_manifest(&edit.manifest)?;
+            let rate =
+                f64::from(geometry.sample_rate) * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2();
+            let from = tempo.seconds_at(start);
+            let change = (from - tempo.seconds_at(previous_start)) * rate;
+            let wanted = ((tempo.seconds_at(start + length) - from) * rate).round();
+            if !wanted.is_finite() || wanted < 1. {
+                return Err(SessionError::InvalidEdit(
+                    "trim must span at least one source frame",
+                ));
+            }
+            // The audible head of a reversed clip is the end of its source region.
+            let offset = if reversed {
+                offset + frames as f64 - change - wanted
+            } else {
+                offset + change
+            };
+            check_region(offset, wanted as u64, geometry.frames)?;
+            let clip = edit.clip_mut(pos)?;
+            set_number(clip, "sourceOffsetFrames", offset, 0.)?;
+            set_length(clip, wanted as u64)?;
+        }
+    }
+    set_number(edit.clip_mut(pos)?, "startBeat", start, 0.)
+}
+
+fn source_region(clip: &Value, available: u64) -> Result<(f64, u64), SessionError> {
+    let offset = beat(clip, "sourceOffsetFrames", 0.)?;
+    let length = match &clip["lengthFrames"] {
+        Value::Null => 0,
+        value => value
+            .as_i64()
+            .ok_or(SessionError::MalformedField("lengthFrames"))?
+            .max(0) as u64,
+    };
+    check_region(offset.floor(), length, available)?;
+    let length = if length == 0 {
+        available - offset as u64
+    } else {
+        length
+    };
+    Ok((offset, length))
 }
 
 fn beat(value: &Value, field: &'static str, default: f64) -> Result<f64, SessionError> {

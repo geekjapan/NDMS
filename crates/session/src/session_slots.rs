@@ -565,6 +565,14 @@ fn audio_clip_length(
 
 /// Resolve the saved warp marker span and trim window in beats.
 pub fn warped_audio_length(clip: &Value, source_frames: Option<u64>) -> Result<f64, SessionError> {
+    let (begin, end, _) = warped_audio_window(clip, source_frames)?;
+    Ok(end - begin)
+}
+
+pub(crate) fn warped_audio_window(
+    clip: &Value,
+    source_frames: Option<u64>,
+) -> Result<(f64, f64, f64), SessionError> {
     if !(0..=5).contains(&integer(clip, "warpMode", 0)?) {
         return Err(SessionError::MalformedField("warpMode"));
     }
@@ -602,11 +610,11 @@ pub fn warped_audio_length(clip: &Value, source_frames: Option<u64>) -> Result<f
     )?;
     let end = number(clip, "warpPlayEnd", 0.)?;
     if end <= 0. {
-        return Ok(total);
+        return Ok((0., total, total));
     }
     let minimum = total.min(1e-4);
     let begin = number(clip, "warpPlayStart", 0.)?.clamp(0., total - minimum);
-    Ok(end.clamp((begin + minimum).min(total), total) - begin)
+    Ok((begin, end.clamp((begin + minimum).min(total), total), total))
 }
 
 fn integer(node: &Value, key: &'static str, default: i32) -> Result<i32, SessionError> {

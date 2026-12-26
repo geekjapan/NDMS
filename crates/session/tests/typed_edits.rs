@@ -572,6 +572,121 @@ fn left_trim_of_looped_clip_preserves_source_and_adjusts_phase() {
 }
 
 #[test]
+fn joint_midi_trim_preserves_authored_data_and_updates_loop_duration() {
+    let source = json!({
+        "startBeat":4,"lengthBeats":4,"clipSourceId":13,
+        "notes":[{"start":0.5,"length":2,"pitch":60,"extension":{"pressure":[0,0.25]}}],
+        "controllers":[{"ctl":64,"beats":[0,2],"values":[1,0],"extension":true}],
+        "events":[{"beat":2,"channel":1,"program":2}],
+        "volumeEnvelope":[{"beat":1,"value":0.5,"extension":true}],
+        "futureAutomation":{"retain":[0,0.2]}
+    });
+    let mut looped = source.clone();
+    looped["loop"] = json!({"begin":0,"end":4,"offset":1,"duration":4,"extension":true});
+    let mut session = session(json!([{"type":1,"midiClips":[source,looped]}]));
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let note = session.note_id(clip, 0).unwrap();
+    let baseline = session.document().manifest().clone();
+    let original_stamp = session.stamp();
+    let trim = |index, start_beat, length| Command::SetArrangementClipPlacement {
+        track,
+        index,
+        start_beat,
+        length_beats: Some(length),
+    };
+
+    assert!(session.apply(original_stamp, &[trim(0, 4.5, 1.)]).is_err());
+    assert_eq!(session.stamp(), original_stamp);
+    assert_eq!(session.document().manifest(), &baseline);
+
+    session.apply(original_stamp, &[trim(0, 9., 3.)]).unwrap();
+    let clips = &session.document().manifest()["tracks"][0]["midiClips"];
+    let mut expected = baseline["tracks"][0]["midiClips"][0].clone();
+    expected["startBeat"] = json!(9.);
+    expected["lengthBeats"] = json!(3.);
+    expected.as_object_mut().unwrap().remove("clipSourceId");
+    expected["notes"][0]["start"] = json!(-4.5);
+    expected["controllers"][0]["beats"] = json!([-5., -3.]);
+    expected["events"][0]["beat"] = json!(-3.);
+    expected["volumeEnvelope"][0]["beat"] = json!(-4.);
+    assert_eq!(clips[0], expected);
+    assert_eq!(clips[1], baseline["tracks"][0]["midiClips"][1]);
+    assert_eq!(session.note_id(clip, 0), Some(note));
+
+    session.apply(session.stamp(), &[trim(1, 9., 2.)]).unwrap();
+    let edited = &session.document().manifest()["tracks"][0]["midiClips"][1];
+    let mut looped = baseline["tracks"][0]["midiClips"][1].clone();
+    looped["startBeat"] = json!(9.);
+    looped["lengthBeats"] = json!(2.);
+    looped["loop"]["offset"] = json!(6.);
+    looped["loop"]["duration"] = json!(2.);
+    assert_eq!(edited, &looped);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &baseline);
+}
+
+#[test]
+fn joint_audio_trim_uses_project_tempo_and_pitch_and_preserves_loop_timing() {
+    let root = Scratch::new();
+    let selected = root.0.join("trim.wav");
+    wav(&selected);
+    let mut session = session(json!([{"type":0}]));
+    let track = session.track_id(0).unwrap();
+    session
+        .import_audio_named(session.stamp(), track, 0.5, &root.0, &selected, "Recording")
+        .unwrap();
+    let mut manifest = session.document().manifest().clone();
+    manifest["master"]["automation"] = json!([{"target":6,"points":[
+        {"beat":0,"value":120},{"beat":1,"value":120},{"beat":1,"value":240}
+    ]}]);
+    let audio = &mut manifest["tracks"][0]["audioClips"][0];
+    audio["sourceOffsetFrames"] = json!(4000.);
+    audio["lengthFrames"] = json!(42000);
+    audio["pitchSemitones"] = json!(12);
+    let mut looped = audio.clone();
+    looped["loop"] = json!({"begin":0,"end":0.5,"offset":0.125,"duration":2,"unknown":true});
+    looped["loopTiming"] = json!({"offset":0.25,"duration":3,"fades":1,"extension":19});
+    let mut retained = audio.clone();
+    retained["retainedTiming"] = json!({"startSeconds":0.25,"endSeconds":0.75});
+    manifest["tracks"][0]["audioClips"]
+        .as_array_mut()
+        .unwrap()
+        .extend([looped.clone(), retained]);
+    session.replace(session.document().with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let baseline = session.document().manifest().clone();
+    let trim = |index, start_beat, length| Command::SetArrangementClipPlacement {
+        track,
+        index,
+        start_beat,
+        length_beats: Some(length),
+    };
+    let initial = session.stamp();
+    assert!(session.apply(initial, &[trim(0, 0., 1.)]).is_err());
+    assert!(session.apply(initial, &[trim(2, 0.75, 0.5)]).is_err());
+    assert_eq!(session.stamp(), initial);
+    assert_eq!(session.document().manifest(), &baseline);
+
+    session
+        .apply(initial, &[trim(0, 0.75, 0.5), trim(1, 0.75, 1.)])
+        .unwrap();
+    let edited = &session.document().manifest()["tracks"][0]["audioClips"];
+    // 0.25 beats at 120 BPM = 0.125 s, followed by 0.25 beats at 240 BPM = 0.0625 s.
+    // The octave pitch shift advances the source at 96,000 frames/s.
+    assert_eq!(edited[0]["sourceOffsetFrames"], 16000.0);
+    assert_eq!(edited[0]["lengthFrames"], 18000);
+    looped["startBeat"] = json!(0.75);
+    looped["loop"]["offset"] = json!(0.375);
+    looped["loop"]["duration"] = json!(1.);
+    looped["loopTiming"]["offset"] = json!(0.5);
+    assert_eq!(edited[1], looped);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &baseline);
+}
+
+#[test]
 fn a_bad_tail_cannot_publish_an_import_or_a_history_entry() {
     let root = Scratch::new();
     let selected = root.0.join("tail.wav");

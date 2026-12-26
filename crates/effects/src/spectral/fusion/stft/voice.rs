@@ -329,7 +329,7 @@ impl Path {
         }
         let seed = self.fracture_seed[direction];
         let hold = &mut self.freeze_hold[direction];
-        let frozen = &mut self.freeze_spec[direction];
+        let frozen = &mut self.phase_memory[direction];
         let freq = &mut self.freeze_freq[direction];
         let mut latched = [false; MAX_ATOMS];
         for (a, latch) in latched[..atom_count].iter_mut().enumerate() {

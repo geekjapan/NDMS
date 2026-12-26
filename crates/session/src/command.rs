@@ -495,7 +495,7 @@ pub enum Command {
         index: usize,
         notes: Vec<SessionNote>,
     },
-    /// Move a clip on its track by catalog index (MIDI first), or trim MIDI if length is given.
+    /// Move a clip on its track by catalog index (MIDI first), or trim both edges if length is given.
     SetArrangementClipPlacement {
         track: TrackId,
         index: usize,
