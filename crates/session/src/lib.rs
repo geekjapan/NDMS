@@ -8,7 +8,12 @@ mod clipboard;
 mod command;
 mod curves;
 mod device;
+pub mod device_patch;
 mod edit;
+mod factory_kit;
+pub use factory_kit::{
+    FactoryKitDestination, FactoryKitPreview, FactoryKitWork, rendered_factory_kit,
+};
 mod hosted;
 mod identity;
 mod midi_input;
@@ -17,12 +22,18 @@ mod midi_output_role;
 pub use midi_output_role::{
     ExternalMidiDestination, MidiOutputRoleEdit, external_midi_role, external_midi_route,
 };
+mod mosaic_authoring;
+pub use mosaic_authoring::PreparedMosaicPresetProgram;
+pub use mosaic_authoring::{
+    MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicZoneEdit, PreparedMosaicProgram,
+};
 mod note_journal;
 mod prepared_sample;
 pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
 mod program_authoring;
 mod properties;
 mod rack_edit;
+mod rack_grouping;
 mod rack_transactions;
 mod session_take;
 pub use session_take::{SessionTakeFollow, SessionTakeKind, SessionTakeMaterial, SessionTakePlan};
@@ -41,14 +52,17 @@ pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;
 pub use command::{
     AutomationPoint, AutomationTarget, ClipKind, ClipLoop, ClipWarp, Command, DeviceKind,
-    ExpressionDimension, RecordInput, SessionNote, TrackKind, TrackOutput, WarpMarker,
+    ExpressionDimension, HostedEffect, RecordInput, SessionNote, TrackKind, TrackOutput,
+    WarpMarker,
 };
 pub use device::preset;
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
     RhythmState, RhythmStep,
 };
+pub use hosted::{read_hosted_plugin_state, validate_hosted_automation};
 pub use identity::{ClipId, DeviceId, NoteId, TrackId};
+pub use ndms_plugins::PluginId;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind};
 pub use properties::Section;
 pub use rack_transactions::{RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
@@ -130,6 +144,7 @@ pub struct ProjectSession {
     undo: VecDeque<History>,
     redo: Vec<History>,
     piano_folds: HashMap<TrackId, bool>,
+    manual_automation: std::collections::HashSet<curves::overrides::ManualTarget>,
 }
 
 #[derive(Clone, Debug)]
@@ -174,7 +189,7 @@ pub struct EditPreview {
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
-    prepared_sample: Option<PreparedAudio>,
+    prepared_samples: Vec<PreparedAudio>,
 }
 
 /// An immutable sample assignment request to prepare on the import worker.
@@ -205,7 +220,7 @@ impl PreparedSampleAssignment {
             },
             false,
         )?;
-        preview.prepared_sample = Some(asset);
+        preview.prepared_samples.push(asset);
         Ok((
             preview,
             track.expect("successful assignment has a destination track"),
@@ -301,6 +316,7 @@ impl ProjectSession {
             undo: VecDeque::new(),
             redo: Vec::new(),
             piano_folds: HashMap::new(),
+            manual_automation: Default::default(),
         }
     }
 
@@ -502,6 +518,7 @@ impl ProjectSession {
         };
         self.undo = undo;
         self.redo.clear();
+        self.prune_manual_automation();
         self.mark_saved();
         self.stamp.revision = revision;
         Ok(self.stamp)
@@ -660,7 +677,7 @@ impl ProjectSession {
 
     pub fn commit_preview(&mut self, preview: EditPreview) -> Result<Stamp, SessionError> {
         self.check_stamp(preview.stamp)?;
-        if let Some(asset) = &preview.prepared_sample {
+        for asset in &preview.prepared_samples {
             asset.check_backing()?;
         }
         if Arc::ptr_eq(&preview.snapshot.document, &self.current.document) {
@@ -680,6 +697,7 @@ impl ProjectSession {
             self.redo.clear();
         }
         self.piano_folds.extend(preview.piano_folds);
+        self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
     }
@@ -764,6 +782,7 @@ impl ProjectSession {
             return Err(error);
         }
         self.redo.push(entry);
+        self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
     }
@@ -777,6 +796,7 @@ impl ProjectSession {
             return Err(error);
         }
         self.undo.push_back(entry);
+        self.prune_manual_automation();
         self.stamp.revision = revision;
         Ok(self.stamp)
     }
@@ -876,7 +896,7 @@ impl Snapshot {
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,
-            prepared_sample: None,
+            prepared_samples: Vec::new(),
         })
     }
 }

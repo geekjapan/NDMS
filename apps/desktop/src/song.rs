@@ -71,7 +71,7 @@ impl Song {
         let document = session.document();
         let data = document.manifest();
         let mut warnings = document.warnings().to_vec();
-        let tempo = TempoMap::from_manifest(data).unwrap_or_else(|error| {
+        let tempo = session.playback_tempo().unwrap_or_else(|error| {
             warnings.push(format!("Tempo map: {error}"));
             TempoMap::constant(120.0).expect("120 BPM is valid")
         });
@@ -205,9 +205,10 @@ impl Song {
                 })
             })
             .collect();
-        let automated_tempo = array(&data["master"]["automation"])
-            .iter()
-            .any(|lane| lane["target"].as_i64() == Some(6) && !array(&lane["points"]).is_empty());
+        let automated_tempo = !session.tempo_overridden()
+            && array(&data["master"]["automation"]).iter().any(|lane| {
+                lane["target"].as_i64() == Some(6) && !array(&lane["points"]).is_empty()
+            });
         Self {
             tracks,
             tempo,
@@ -257,7 +258,7 @@ impl Waveform {
         }
     }
 
-    fn from_audio(audio: Audio) -> Self {
+    pub(super) fn from_audio(audio: Audio) -> Self {
         let mut wave = Self::empty(audio.sample_rate, audio.frames.len());
         wave.add_frames(0, &audio.frames);
         wave
@@ -330,16 +331,20 @@ impl Assets {
         ctx: &Context,
         enabled: bool,
     ) -> Self {
+        let mut assets = Self::empty(enabled);
+        assets.refresh(document, ctx);
+        assets
+    }
+
+    pub(super) fn empty(streaming: bool) -> Self {
         let (_, incoming) = mpsc::channel();
-        let mut assets = Self {
+        Self {
             waveforms: HashMap::new(),
             validation: None,
             incoming,
             cancelled: Arc::new(AtomicBool::new(false)),
-            streaming: enabled,
-        };
-        assets.refresh(document, ctx);
-        assets
+            streaming,
+        }
     }
 
     #[cfg(test)]

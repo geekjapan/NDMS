@@ -462,6 +462,11 @@ impl<'a> Candidate<'a> {
             | DuplicateRackChild { .. }
             | SetRackDeviceParameter { .. } => crate::rack_edit::apply(self, command)?,
             EditRack { rack, edit } => crate::rack_transactions::apply(self, *rack, edit)?,
+            CreateHostedInstrumentTrack { name, plugin_id } => {
+                self.create_track(crate::TrackKind::Instrument, name)?;
+                let track = self.ids.0.last().expect("new instrument track identity").id;
+                crate::hosted::insert_instrument(self, track, *plugin_id)?;
+            }
             InsertHostedInstrument { track, plugin_id } => {
                 crate::hosted::insert_instrument(self, *track, *plugin_id)?;
             }

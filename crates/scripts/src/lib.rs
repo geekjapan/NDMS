@@ -5,6 +5,7 @@ mod declaration;
 mod exchange;
 mod listeners;
 mod patch;
+pub use patch::validate_tool_patch;
 mod process;
 pub use bundle::{
     BundleScript, BundleScriptKind, new_script_id, review_bundle_script, review_session_script,
@@ -31,6 +32,14 @@ use thiserror::Error;
 
 use listeners::EventPermit;
 use wire::{MAX_ARGUMENTS, MAX_EDITS, MAX_SOURCE, MAX_TRACKS, Request, RunMode, Track, Transport};
+
+pub struct CheckedJavaScript(String);
+
+impl CheckedJavaScript {
+    pub fn into_source(self) -> String {
+        self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Fingerprint([u8; 32]);
@@ -122,6 +131,43 @@ impl ScriptHost {
     /// offering execution. The probe carries no project data or script approval.
     pub fn verify_sandbox(&self) -> Result<(), ScriptError> {
         process::probe_sandbox(&self.executable)
+    }
+
+    /// Compile JavaScript in the sandbox without evaluating it or granting approval.
+    pub fn check_javascript(
+        &self,
+        source: String,
+        cancel: &Cancellation,
+    ) -> Result<CheckedJavaScript, ScriptError> {
+        Fingerprint::of(&source)?;
+        if cancel.is_cancelled() {
+            return Err(ScriptError::Cancelled);
+        }
+        let request = Request {
+            mode: RunMode::CheckSyntax,
+            source,
+            arguments: serde_json::json!({}),
+            tracks: Vec::new(),
+            transport: Transport::new(&Value::Null),
+        };
+        let result = process::evaluate(&self.executable, &request, || {
+            if cancel.is_cancelled() {
+                Err(ScriptError::Cancelled)
+            } else {
+                Ok(())
+            }
+        })?;
+        let output = result.map_err(ScriptError::Rejected)?;
+        if !output.result.is_null()
+            || !output.edits.is_empty()
+            || !output.log.is_empty()
+            || output.declaration.is_some()
+            || !output.listeners.is_empty()
+            || output.stop_mode.is_some()
+        {
+            return Err(ScriptError::Input("expected a syntax-only worker response"));
+        }
+        Ok(CheckedJavaScript(request.source))
     }
 
     /// Call only from a local control surface after the user reviews these exact bytes.

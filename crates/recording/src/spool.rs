@@ -298,8 +298,24 @@ pub(crate) struct Stop {
     pub stats: CaptureStats,
 }
 
+#[derive(Deserialize, Serialize)]
+struct JournalConfig {
+    #[serde(flatten)]
+    capture: RecordingConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_bpm: Option<f64>,
+}
+
+fn validate_manual_bpm(bpm: Option<f64>) -> Result<(), RecordingError> {
+    if bpm.is_some_and(|bpm| !(20.0..=300.0).contains(&bpm)) {
+        return Err(RecordingError::Config);
+    }
+    Ok(())
+}
+
 pub struct Recording {
     pub(crate) config: RecordingConfig,
+    pub(crate) manual_bpm: Option<f64>,
     pub(crate) events: Vec<Event>,
     directory: PathBuf,
     pub(crate) assets: PathBuf,
@@ -363,14 +379,25 @@ pub(crate) struct Spool {
 }
 
 impl Spool {
-    pub fn open(recovery_parent: &Path, config: &RecordingConfig) -> Result<Self, RecordingError> {
+    pub fn open(
+        recovery_parent: &Path,
+        config: &RecordingConfig,
+        manual_bpm: Option<f64>,
+    ) -> Result<Self, RecordingError> {
+        validate_manual_bpm(manual_bpm)?;
         let parent = at(recovery_parent, recovery_parent.canonicalize())?;
         let directory = parent.join(format!("recording-{}", Uuid::new_v4()));
         at(&directory, fs::create_dir(&directory))?;
         let lock_path = directory.join("lock");
         let lock = new_file(&lock_path)?;
         at(&lock_path, lock.lock())?;
-        write_json(&directory.join("config.json"), config)?;
+        write_json(
+            &directory.join("config.json"),
+            &JournalConfig {
+                capture: config.clone(),
+                manual_bpm,
+            },
+        )?;
         let audio_dir = stream::audio_dir(&directory);
         at(&audio_dir, fs::create_dir(&audio_dir))?;
         let audio = (0..config.audio.len())
@@ -464,8 +491,12 @@ pub fn recover(directory: &Path) -> Result<Recording, RecordingError> {
 }
 
 fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, RecordingError> {
-    let config: RecordingConfig = read_json(&directory.join("config.json"))?;
+    let JournalConfig {
+        capture: config,
+        manual_bpm,
+    } = read_json(&directory.join("config.json"))?;
     config.validate()?;
+    validate_manual_bpm(manual_bpm)?;
     let stats = stop.map_or(CaptureStats::default(), |stop| stop.stats);
     if stats.dropped_midi_events > 0 || stats.dropped_session_events > 0 {
         return Err(RecordingError::EventLoss(stats));
@@ -516,6 +547,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     {
         return Ok(Recording {
             config,
+            manual_bpm,
             events,
             directory: directory.to_owned(),
             assets: directory.to_owned(),
@@ -585,6 +617,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
 
     Ok(Recording {
         config,
+        manual_bpm,
         events,
         directory: directory.to_owned(),
         assets,

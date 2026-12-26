@@ -226,7 +226,14 @@ pub extern "C" fn nota_rackdev_set_chain_instrument(
                 if kind < 0 {
                     return Err(INVALID);
                 }
-                let instrument = chain_instrument(rack, host, kind)?;
+                let instrument = if rack.kind == RackKind::Audio {
+                    if matches!(kind, 3 | 4 | 19 | 20) {
+                        return Err(INVALID);
+                    }
+                    child_instrument(kind)?
+                } else {
+                    chain_instrument(rack, host, kind)?
+                };
                 let c = at_mut(&mut rack.chains, chain)?;
                 if c.instrument.payload.rack().is_some() {
                     return Err(INVALID);

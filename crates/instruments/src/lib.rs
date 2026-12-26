@@ -5,6 +5,8 @@ mod bass;
 mod consort;
 pub mod diagnostics;
 mod dsp;
+pub mod factory_kits;
+pub mod factory_mosaic;
 mod flux;
 mod grain;
 mod keys;
@@ -16,6 +18,7 @@ mod pendulum;
 mod pentad;
 mod physical;
 mod rhythm;
+pub use rhythm::render_rhythm_voice;
 mod sampler;
 mod sampler_program;
 mod synth;
@@ -23,13 +26,18 @@ mod twin;
 pub use twin::authoring as twin_authoring;
 
 mod scope;
+pub mod soundfont;
 mod volt;
 
 pub use scope::InstrumentScope;
 use scope::{ScopeTiming, SynthScope};
 
 pub use grain::GRAIN_SCOPE_VALUES;
-pub use mosaic::{MosaicReadback, MosaicSourceKey, MosaicZoneAsset, read_mosaic_program};
+pub use mosaic::sfz as mosaic_sfz;
+pub use mosaic::{
+    MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicZoneAsset, mosaic_program_summary,
+    mosaic_program_text, read_mosaic_program, with_mosaic_program,
+};
 
 use std::fs::File;
 use std::io::{self, Read};

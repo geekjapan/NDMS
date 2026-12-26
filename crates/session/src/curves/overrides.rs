@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Manual automation takeover adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::borrow::Cow;
+
+use ndms_project::ProjectDocument;
+use ndms_transport::{TempoMap, TimeError};
+use serde_json::Value;
+
+use super::automation_owner;
+use crate::{
+    Command, DeviceId, DeviceKind, ProjectSession, SessionError, Snapshot, Stamp, TrackId,
+    identity::items,
+};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ManualTarget {
+    Volume(TrackId),
+    Pan(TrackId),
+    Parameter(DeviceId, usize),
+    HostedParameter(DeviceId, crate::PluginId, u32),
+    Tempo,
+}
+
+impl ManualTarget {
+    fn from_command(command: &Command) -> Option<Self> {
+        match *command {
+            Command::SetVolume { track, .. } => Some(Self::Volume(track)),
+            Command::SetPan { track, .. } => Some(Self::Pan(track)),
+            Command::SetDeviceParameter { device, index, .. } => {
+                Some(Self::Parameter(device, index))
+            }
+            Command::SetTempo { .. } => Some(Self::Tempo),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn locate(self, snapshot: &Snapshot) -> Option<(Option<usize>, usize)> {
+        let mut plugin_parameter = None;
+        let (track, target, device, parameter) = match self {
+            Self::Volume(track) => (Some(snapshot.ids.track_index(track)?), 0, -1, -1),
+            Self::Pan(track) => (Some(snapshot.ids.track_index(track)?), 1, -1, -1),
+            Self::Tempo => (None, 6, -1, -1),
+            Self::HostedParameter(device, plugin, parameter) => {
+                let pos = snapshot.ids.device_position(device)?;
+                let node = crate::device::node(snapshot.document.manifest(), pos);
+                if crate::hosted::id(node).ok()?? != plugin {
+                    return None;
+                }
+                let index = match pos.kind {
+                    DeviceKind::Audio => pos.index as i64,
+                    DeviceKind::Instrument => -1,
+                    DeviceKind::Midi => return None,
+                };
+                plugin_parameter = Some((plugin, parameter));
+                (Some(pos.track), 3, index, -1)
+            }
+            Self::Parameter(device, parameter) => {
+                let pos = snapshot.ids.device_position(device)?;
+                let (target, device) = match pos.kind {
+                    DeviceKind::Audio => (2, pos.index as i64),
+                    DeviceKind::Midi => (4, pos.index as i64),
+                    DeviceKind::Instrument => (2, -1),
+                };
+                (Some(pos.track), target, device, parameter as i64)
+            }
+        };
+        let owner = automation_owner(snapshot.document.manifest(), track);
+        let lane = items(&owner["automation"])
+            .iter()
+            .enumerate()
+            .find(|(_, lane)| {
+                lane.is_object()
+                    && lane["target"].as_i64().unwrap_or(0) == target
+                    && lane["deviceIndex"].as_i64().unwrap_or(-1) == device
+                    && lane["chain"].is_null()
+                    && lane["slot"].is_null()
+                    && if let Some((plugin, id)) = plugin_parameter {
+                        lane["pluginParamId"]
+                            .as_str()
+                            .and_then(|id| plugin.automation_parameter_number(id))
+                            == Some(id)
+                    } else {
+                        lane["paramIndex"].as_i64().unwrap_or(-1) == parameter
+                    }
+            })?;
+        (!items(&lane.1["points"]).is_empty()).then_some((track, lane.0))
+    }
+}
+
+impl ProjectSession {
+    /// A manual control move takes over an existing curve until explicitly re-enabled.
+    pub fn apply_manual(
+        &mut self,
+        expected: Stamp,
+        commands: &[Command],
+    ) -> Result<Stamp, SessionError> {
+        self.apply_with_overrides(
+            expected,
+            commands,
+            commands.iter().filter_map(ManualTarget::from_command),
+        )
+    }
+
+    pub fn apply_with_manual_tempo(
+        &mut self,
+        expected: Stamp,
+        commands: &[Command],
+    ) -> Result<Stamp, SessionError> {
+        let targets = commands
+            .iter()
+            .filter(|command| matches!(command, Command::SetTempo { .. }))
+            .map(|_| ManualTarget::Tempo);
+        self.apply_with_overrides(expected, commands, targets)
+    }
+
+    pub fn apply_manual_hosted_state(
+        &mut self,
+        expected: Stamp,
+        state: &Command,
+        plugin: crate::PluginId,
+        parameters: &[u32],
+    ) -> Result<Stamp, SessionError> {
+        let Command::SetHostedPluginState { device, .. } = *state else {
+            return Err(SessionError::InvalidEdit(
+                "expected a manual hosted state edit",
+            ));
+        };
+        if self.plugin_id(device)? != Some(plugin) {
+            return Err(SessionError::InvalidEdit("hosted device identity changed"));
+        }
+        let targets = parameters
+            .iter()
+            .map(|&id| ManualTarget::HostedParameter(device, plugin, id));
+        self.apply_with_overrides(expected, std::slice::from_ref(state), targets)
+    }
+
+    fn apply_with_overrides(
+        &mut self,
+        expected: Stamp,
+        commands: &[Command],
+        targets: impl Iterator<Item = ManualTarget>,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        let targets: Vec<_> = targets
+            .filter(|target| {
+                !self.manual_automation.contains(target) && target.locate(&self.current).is_some()
+            })
+            .collect();
+        let next = (!targets.is_empty())
+            .then(|| self.next_revision())
+            .transpose()?;
+        self.apply(expected, commands)?;
+        if let Some(next) = next {
+            self.manual_automation.extend(
+                targets
+                    .into_iter()
+                    .filter(|target| target.locate(&self.current).is_some()),
+            );
+            self.stamp.revision = next;
+        }
+        Ok(self.stamp)
+    }
+
+    pub fn overridden_automation(
+        &self,
+        track: Option<TrackId>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let track_index = track.map(|track| self.track_index(track));
+        self.manual_automation.iter().filter_map(move |target| {
+            let (owner, lane) = target.locate(&self.current)?;
+            (track_index == owner.map(Some)).then_some(lane)
+        })
+    }
+
+    /// Resume one lane or all lanes for the owner. None selects the master track.
+    pub fn reenable_automation(
+        &mut self,
+        expected: Stamp,
+        track: Option<TrackId>,
+        lane: Option<usize>,
+    ) -> Result<usize, SessionError> {
+        self.check_stamp(expected)?;
+        let track_index = track.map(|track| self.track_index(track));
+        let resumed: Vec<_> = self
+            .manual_automation
+            .iter()
+            .copied()
+            .filter(|target| {
+                target.locate(&self.current).is_some_and(|(owner, index)| {
+                    track_index == owner.map(Some) && lane.is_none_or(|lane| lane == index)
+                })
+            })
+            .collect();
+        if !resumed.is_empty() {
+            self.stamp.revision = self.next_revision()?;
+            self.manual_automation
+                .retain(|target| !resumed.contains(target));
+        }
+        Ok(resumed.len())
+    }
+
+    pub fn has_automation_overrides(&self) -> bool {
+        !self.manual_automation.is_empty()
+    }
+
+    pub fn reenable_all_automation(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        if !self.manual_automation.is_empty() {
+            self.stamp.revision = self.next_revision()?;
+            self.manual_automation.clear();
+        }
+        Ok(self.stamp)
+    }
+
+    pub fn tempo_overridden(&self) -> bool {
+        self.manual_automation.contains(&ManualTarget::Tempo)
+    }
+
+    pub fn manual_tempo_bpm(&self) -> Option<f64> {
+        self.tempo_overridden().then(|| {
+            self.document().manifest()["transport"]["bpm"]
+                .as_f64()
+                .unwrap_or(120.0)
+        })
+    }
+
+    pub fn playback_tempo(&self) -> Result<TempoMap, TimeError> {
+        match self.manual_tempo_bpm() {
+            Some(bpm) => TempoMap::constant(bpm),
+            None => TempoMap::from_manifest(self.document().manifest()),
+        }
+    }
+
+    pub fn playback_document(&self) -> Result<Cow<'_, ProjectDocument>, SessionError> {
+        let document = self.document();
+        if self.manual_automation.is_empty() {
+            return Ok(Cow::Borrowed(document));
+        }
+        let mut manifest = document.manifest().clone();
+        for (owner, lane) in self
+            .manual_automation
+            .iter()
+            .filter_map(|target| target.locate(&self.current))
+        {
+            let owner = match owner {
+                Some(index) => &mut manifest["tracks"][index],
+                None => &mut manifest["master"],
+            };
+            owner["automation"][lane]["points"] = Value::Array(Vec::new());
+        }
+        Ok(Cow::Owned(document.with_manifest(manifest)?))
+    }
+
+    pub(crate) fn prune_manual_automation(&mut self) {
+        self.manual_automation
+            .retain(|target| target.locate(&self.current).is_some());
+    }
+}

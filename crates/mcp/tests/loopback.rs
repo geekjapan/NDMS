@@ -10,6 +10,17 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, TrackKind};
 use serde_json::{Value, json};
 
+#[path = "loopback/automation_controls.rs"]
+mod automation_controls;
+
+#[path = "loopback/kits.rs"]
+mod kit_tools;
+
+#[path = "loopback/device_actions.rs"]
+mod device_actions;
+#[path = "loopback/mosaic_import.rs"]
+mod mosaic_import;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
@@ -3586,3 +3597,25 @@ mod external_midi;
 
 #[path = "loopback/presets.rs"]
 mod library_presets;
+
+#[path = "loopback/device_ops.rs"]
+mod device_ops;
+
+#[path = "loopback/script_tools.rs"]
+mod script_tools;
+
+#[path = "loopback/plugins.rs"]
+mod plugins;
+
+#[path = "loopback/preview.rs"]
+mod preview;
+
+#[path = "loopback/controllers.rs"]
+mod controllers;
+
+#[path = "loopback/mosaic_packs.rs"]
+mod mosaic_packs;
+#[path = "loopback/patch_blocks.rs"]
+mod patch_blocks;
+#[path = "loopback/theme_preview.rs"]
+mod theme_preview;

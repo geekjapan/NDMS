@@ -4,11 +4,14 @@
 
 mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
+mod builtin_actions;
+pub use builtin_actions::{LevelMeasurement, accepts_builtin_action, builtin_actions};
 mod auto_pan;
 mod color;
 #[path = "dynamics/compressor/observer.rs"]
 mod compressor_observer;
 mod delay;
+pub use delay::encode_chamber_ir;
 mod device_text;
 mod dynamics;
 mod eq;
@@ -155,6 +158,10 @@ pub trait Processor: Send {
     }
 
     fn observed_layers(&self) -> Option<LayerWaves> {
+        None
+    }
+
+    fn level_measurement(&self) -> Option<LevelMeasurement> {
         None
     }
 
@@ -421,6 +428,10 @@ impl Effect {
                 observation.update(processor);
             }
         }
+    }
+
+    pub fn level_measurement(&self) -> Option<LevelMeasurement> {
+        self.processor.as_deref()?.level_measurement()
     }
 
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {

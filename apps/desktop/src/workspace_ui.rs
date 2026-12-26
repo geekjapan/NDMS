@@ -14,6 +14,10 @@ use crate::{
     Action, Desktop, ExportDraft, Inspector, Modal, Transition, View, Workspace, files, mixer,
 };
 
+#[path = "theme/offscreen.rs"]
+mod theme_offscreen;
+pub(crate) use theme_offscreen::render_theme;
+
 impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.top(ctx, actions);
@@ -69,7 +73,7 @@ impl Desktop {
                 self.stop_mcp();
                 self.mcp.error = Some(error.to_string());
             }
-            if !self.settings.is_open() {
+            if !self.settings.is_open() && !self.mosaic_import_window(ctx) {
                 self.mcp_reviews(ctx);
             }
             #[cfg(target_os = "macos")]
@@ -93,6 +97,109 @@ impl Desktop {
         self.dialog(ctx, actions);
     }
 
+    fn file_menu(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let ctx = &ui.ctx().clone();
+        let language = self.settings.preview().language;
+        let tr = |s: &'static str| language.text(s);
+        menu(
+            ui,
+            tr("New project"),
+            &self.settings.current.label(ctx, Shortcut::New),
+            true,
+            Action::Transition(Transition::New),
+            actions,
+        );
+        menu(
+            ui,
+            tr("Open project…"),
+            &self.settings.current.label(ctx, Shortcut::Open),
+            true,
+            Action::OpenPicker,
+            actions,
+        );
+        if !self.recent.is_empty() {
+            ui.menu_button(tr("Open recent"), |ui| {
+                for path in &self.recent {
+                    if ui
+                        .button(files::title(path))
+                        .on_hover_text(path.to_string_lossy())
+                        .clicked()
+                    {
+                        actions.push(Action::Transition(Transition::Open(path.clone())));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        menu(
+            ui,
+            tr("Import audio…"),
+            "",
+            self.workspace.is_some(),
+            Action::ImportAudio,
+            actions,
+        );
+        if cfg!(unix) {
+            menu(
+                ui,
+                tr("Import SF2 or SFZ instrument…"),
+                "",
+                self.workspace.is_some() && !self.recording.busy(),
+                Action::ImportMosaic,
+                actions,
+            );
+        }
+        menu(
+            ui,
+            tr("Save as…"),
+            &self.settings.current.label(ctx, Shortcut::SaveAs),
+            self.workspace.is_some(),
+            Action::SaveAs { version: false },
+            actions,
+        );
+        menu(
+            ui,
+            tr("Save version as…"),
+            "",
+            self.workspace.is_some(),
+            Action::SaveAs { version: true },
+            actions,
+        );
+        menu(
+            ui,
+            tr("Version history…"),
+            "",
+            self.path().is_some(),
+            Action::History,
+            actions,
+        );
+        ui.separator();
+        menu(
+            ui,
+            tr("Export audio…"),
+            &self.settings.current.label(ctx, Shortcut::Export),
+            self.export_ready(),
+            Action::Export,
+            actions,
+        );
+        menu(
+            ui,
+            tr("Crash recovery…"),
+            "",
+            self.recovery_offer.is_some(),
+            Action::Recovery,
+            actions,
+        );
+        menu(
+            ui,
+            tr("Quit NDMS"),
+            &self.settings.current.label(ctx, Shortcut::Quit),
+            true,
+            Action::Transition(Transition::Quit),
+            actions,
+        );
+    }
+
     fn top(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let mut open_settings = false;
         let language = self.settings.preview().language;
@@ -112,97 +219,7 @@ impl Desktop {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(3.0);
-                    ui.menu_button(tr("File"), |ui| {
-                        menu(
-                            ui,
-                            tr("New project"),
-                            &self.settings.current.label(ctx, Shortcut::New),
-                            true,
-                            Action::Transition(Transition::New),
-                            actions,
-                        );
-                        menu(
-                            ui,
-                            tr("Open project…"),
-                            &self.settings.current.label(ctx, Shortcut::Open),
-                            true,
-                            Action::OpenPicker,
-                            actions,
-                        );
-                        if !self.recent.is_empty() {
-                            ui.menu_button(tr("Open recent"), |ui| {
-                                for path in &self.recent {
-                                    if ui
-                                        .button(files::title(path))
-                                        .on_hover_text(path.to_string_lossy())
-                                        .clicked()
-                                    {
-                                        actions.push(Action::Transition(Transition::Open(
-                                            path.clone(),
-                                        )));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        }
-                        menu(
-                            ui,
-                            tr("Import audio…"),
-                            "",
-                            self.workspace.is_some(),
-                            Action::ImportAudio,
-                            actions,
-                        );
-                        menu(
-                            ui,
-                            tr("Save as…"),
-                            &self.settings.current.label(ctx, Shortcut::SaveAs),
-                            self.workspace.is_some(),
-                            Action::SaveAs { version: false },
-                            actions,
-                        );
-                        menu(
-                            ui,
-                            tr("Save version as…"),
-                            "",
-                            self.workspace.is_some(),
-                            Action::SaveAs { version: true },
-                            actions,
-                        );
-                        menu(
-                            ui,
-                            tr("Version history…"),
-                            "",
-                            self.path().is_some(),
-                            Action::History,
-                            actions,
-                        );
-                        ui.separator();
-                        menu(
-                            ui,
-                            tr("Export audio…"),
-                            &self.settings.current.label(ctx, Shortcut::Export),
-                            self.export_ready(),
-                            Action::Export,
-                            actions,
-                        );
-                        menu(
-                            ui,
-                            tr("Crash recovery…"),
-                            "",
-                            self.recovery_offer.is_some(),
-                            Action::Recovery,
-                            actions,
-                        );
-                        menu(
-                            ui,
-                            tr("Quit NDMS"),
-                            &self.settings.current.label(ctx, Shortcut::Quit),
-                            true,
-                            Action::Transition(Transition::Quit),
-                            actions,
-                        );
-                    });
+                    ui.menu_button(tr("File"), |ui| self.file_menu(ui, actions));
                     ui.menu_button(tr("Tools"), |ui| {
                         if ui.button(tr("Settings…")).clicked() {
                             open_settings = true;
@@ -465,24 +482,23 @@ impl Desktop {
                     });
                     well(ui, |ui| {
                         ui.label(secondary("Tempo"));
-                        if workspace.song.automated_tempo {
-                            ui.label(digits(
-                                format!("{:.1}", workspace.song.tempo.bpm_at(beat)),
-                                12.0,
-                            ))
-                            .on_hover_text("Tempo follows the project's automation lane");
-                        } else if let Some(bpm) = mixer::number(
-                            ui,
-                            workspace.song.base_bpm,
-                            20.0..=300.0,
-                            0.1,
-                            1,
-                            "Tempo in BPM",
-                        ) {
+                        let bpm = if workspace.song.automated_tempo {
+                            workspace.song.tempo.bpm_at(beat)
+                        } else {
+                            workspace.song.base_bpm
+                        };
+                        if let Some(bpm) =
+                            mixer::number(ui, bpm, 20.0..=300.0, 0.1, 1, "Tempo in BPM")
+                        {
                             actions.push(Action::Commands(vec![Command::SetTempo { bpm }]));
                         }
                         ui.label(secondary("BPM"));
                     });
+                    if workspace.session.has_automation_overrides()
+                        && ui.button("Re-enable automation").clicked()
+                    {
+                        actions.push(Action::ReenableAutomation);
+                    }
                     well(ui, |ui| {
                         ui.label(secondary("Beat"));
                         if let Some(beat) =
@@ -816,6 +832,12 @@ impl Desktop {
                     .hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
                 ui.horizontal(|ui| {
                     ui.label(strong("Mixer", 16.0));
+                    self.playback.show_master_hosted(
+                        ui,
+                        &self.device_editor,
+                        &workspace.session,
+                        actions,
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .small_button("Pop out")
@@ -855,6 +877,12 @@ impl Desktop {
         let mut content = |ui: &mut Ui| {
             ui.horizontal(|ui| {
                 ui.label(strong(workspace.title(), 16.0));
+                self.playback.show_master_hosted(
+                    ui,
+                    &self.device_editor,
+                    &workspace.session,
+                    actions,
+                );
                 ui.label(
                     digits(format!("{:.2} beat", self.playback.beat + 1.0), 11.0).color(MUTED),
                 );
@@ -1263,6 +1291,12 @@ impl Desktop {
                     ui.separator();
                     ui.strong("Optional access for this connection");
                     self.mcp.host.show(ui, server);
+                    if server.has_toolset("instruments") {
+                        self.mosaic_import.grant_controls(
+                            ui,
+                            self.workspace.as_ref().map(|ws| ws.session.stamp()),
+                        );
+                    }
                     self.analysis.mcp_sharing(ui, server);
                     self.downloads.mcp_sharing(ui, server);
                 } else {

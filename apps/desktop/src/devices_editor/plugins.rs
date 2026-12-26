@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{self, Context, Ui};
+use ndms_mcp::{HostRequest, HostRequestError};
 #[cfg(target_os = "macos")]
 use ndms_plugins::PluginDescriptor;
 use ndms_plugins::{
@@ -13,10 +14,11 @@ use ndms_plugins::{
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, TrackId};
 
-use super::{BinarySelection, Card, HostedApproval, read_hosted_state};
+use super::{BinarySelection, Card, DeviceEditorEdit, HostedApproval, read_hosted_state};
 use crate::{mixer, playback::installed_worker as worker, theme};
 
 mod binaries;
+mod mcp;
 
 use binaries::BinaryInspector;
 
@@ -45,6 +47,7 @@ struct ActiveEditor {
     request: SyncSender<HostCommand>,
     events: Receiver<HostEvent>,
     phase: Phase,
+    mcp: Option<HostRequest>,
     parameters: Vec<(ParameterInfo, f32)>,
     #[cfg(target_os = "macos")]
     claims: Vec<i32>,
@@ -107,6 +110,7 @@ enum HostEvent {
     EditorUnavailable(String),
     Saved {
         bytes: Vec<u8>,
+        changed: Vec<u32>,
         close_warning: Option<String>,
     },
     Closed,
@@ -189,7 +193,7 @@ impl PluginInspector {
         &mut self,
         ctx: &Context,
         session: Option<&ProjectSession>,
-    ) -> Option<Command> {
+    ) -> Option<DeviceEditorEdit> {
         self.binaries.poll(ctx, session);
         let generation = session.map(|session| session.stamp().generation);
         self.allowed
@@ -216,7 +220,7 @@ impl PluginInspector {
             && let Some(session) = session.filter(|session| target.matches(session, &self.binaries))
         {
             let device = target.device;
-            match start_editor(session.document(), target) {
+            match start_editor(session, target, false) {
                 Ok(editor) => {
                     self.editor = Some(editor);
                     self.notice = None;
@@ -241,7 +245,12 @@ impl PluginInspector {
         }
 
         let editor = self.editor.as_mut()?;
-        if !session.is_some_and(|session| editor.target.matches(session, &self.binaries)) {
+        if !session.is_some_and(|session| editor.target.matches(session, &self.binaries))
+            || editor.mcp.as_ref().is_some_and(HostRequest::is_cancelled)
+        {
+            if let Some(session) = session {
+                editor.finish_mcp(Err(HostRequestError::Disconnected), session.stamp());
+            }
             self.notice = Some((
                 editor.target.device,
                 "The project or saved device state changed. Plug-in editing ended.".into(),
@@ -251,7 +260,12 @@ impl PluginInspector {
         }
 
         let device = editor.target.device;
-        match editor.events.try_recv() {
+        let stamp = session.expect("editor target requires a session").stamp();
+        let event = editor.events.try_recv();
+        if let Ok(event) = &event {
+            editor.finish_mcp_event(event, stamp);
+        }
+        match event {
             Ok(HostEvent::Keys(version, keys)) => {
                 if editor.claim_version == version {
                     editor.keys = keys;
@@ -310,18 +324,24 @@ impl PluginInspector {
             }
             Ok(HostEvent::Saved {
                 bytes,
+                changed,
                 close_warning,
             }) => {
                 let expected_state = editor.target.reference.clone();
+                let plugin = editor.target.plugin;
                 if let Some(error) = close_warning {
                     self.notice = Some((device, error));
                 }
                 self.editor = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                Some(Command::SetHostedPluginState {
-                    device,
-                    expected_state,
-                    bytes,
+                Some(DeviceEditorEdit::HostedState {
+                    command: Command::SetHostedPluginState {
+                        device,
+                        expected_state,
+                        bytes,
+                    },
+                    plugin,
+                    changed,
                 })
             }
             Ok(HostEvent::Closed) => {
@@ -340,6 +360,7 @@ impl PluginInspector {
                 None
             }
             Err(TryRecvError::Disconnected) => {
+                editor.finish_mcp(Err(HostRequestError::Failed), stamp);
                 self.notice = Some((device, "The plug-in editor stopped.".into()));
                 self.editor = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -625,24 +646,22 @@ fn scan_plugins() -> Result<Receiver<Result<Vec<PluginDescriptor>, String>>, Str
     Ok(receiver)
 }
 
-fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, String> {
-    let doc = doc.clone();
-    let initial = target.reference.clone();
-    let plugin = target.plugin;
-    let binary = target.binary.clone();
+fn start_editor(
+    session: &ProjectSession,
+    target: Target,
+    native_first: bool,
+) -> Result<ActiveEditor, String> {
+    let parameters = automation_parameters(session, &target);
+    let doc = session.document().clone();
+    let launch = target.clone();
     let (request, requests) = mpsc::sync_channel(1);
     let (event, events) = mpsc::sync_channel(16);
     std::thread::Builder::new()
         .name("ndms-plugin-editor-ui".into())
         .spawn(move || {
-            if let Err(error) = run_editor(
-                &doc,
-                initial.as_deref(),
-                plugin,
-                binary.as_ref(),
-                requests,
-                &event,
-            ) {
+            if let Err(error) =
+                run_editor(&doc, &launch, native_first, &parameters, requests, &event)
+            {
                 let _ = event.send(HostEvent::Failed(error));
             }
         })
@@ -652,6 +671,7 @@ fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, S
         request,
         events,
         phase: Phase::Opening,
+        mcp: None,
         parameters: Vec::new(),
         #[cfg(target_os = "macos")]
         claims: Vec::new(),
@@ -660,15 +680,47 @@ fn start_editor(doc: &ProjectDocument, target: Target) -> Result<ActiveEditor, S
     })
 }
 
+fn automation_parameters(session: &ProjectSession, target: &Target) -> Vec<u32> {
+    let Some(track) = session.track_index(target.track) else {
+        return Vec::new();
+    };
+    let Some((slot, _)) = session.hosted_device(target.track, target.device, target.plugin) else {
+        return Vec::new();
+    };
+    let slot = slot.map_or(-1, |slot| slot as i64);
+    crate::song::array(&session.document().manifest()["tracks"][track]["automation"])
+        .iter()
+        .filter(|lane| {
+            lane["target"] == 3
+                && lane["deviceIndex"].as_i64().unwrap_or(-1) == slot
+                && lane["chain"].is_null()
+                && lane["slot"].is_null()
+                && !crate::song::array(&lane["points"]).is_empty()
+        })
+        .filter_map(|lane| {
+            target
+                .plugin
+                .automation_parameter_number(lane["pluginParamId"].as_str()?)
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(ndms_plugins::wire::MAX_EVENTS)
+        .collect()
+}
+
 fn run_editor(
     doc: &ProjectDocument,
-    reference: Option<&str>,
-    plugin: PluginId,
-    binary: Option<&ApprovedBinary>,
+    target: &Target,
+    native_first: bool,
+    automated_parameters: &[u32],
     commands: Receiver<HostCommand>,
     event: &SyncSender<HostEvent>,
 ) -> Result<(), String> {
-    let initial = reference
+    let plugin = target.plugin;
+    let binary = target.binary.as_ref();
+    let initial = target
+        .reference
+        .as_deref()
         .map(|reference| read_hosted_state(doc, plugin, reference))
         .transpose()?;
     if open_cancelled(&commands) {
@@ -693,8 +745,15 @@ fn run_editor(
         let _ = event.send(HostEvent::Closed);
         return Ok(());
     }
+    let before: Vec<_> = automated_parameters
+        .iter()
+        .filter_map(|&id| {
+            let value = host.parameter(id).ok()?;
+            Some((id, value))
+        })
+        .collect();
     let mut open = false;
-    let initial_event = if binary.is_some() {
+    let initial_event = if binary.is_some() && !native_first {
         HostEvent::Parameters {
             values: read_parameters(&mut host)?,
             native_error: None,
@@ -756,9 +815,19 @@ fn run_editor(
             }
             Ok(HostCommand::Save) => {
                 let state = host.save_state().map_err(|error| error.to_string())?;
+                let changed = before
+                    .iter()
+                    .filter_map(|&(id, original)| {
+                        host.parameter(id)
+                            .ok()
+                            .filter(|current| *current != original)
+                            .map(|_| id)
+                    })
+                    .collect();
                 let close_warning = host.close().err().map(|error| error.to_string());
                 let _ = event.send(HostEvent::Saved {
                     bytes: state.as_bytes().to_vec(),
+                    changed,
                     close_warning,
                 });
                 return Ok(());

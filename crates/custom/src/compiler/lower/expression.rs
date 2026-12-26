@@ -411,7 +411,7 @@ impl Compiler<'_> {
                 self.emit(Op::Send, base, 0, 0, 0)?;
                 return Ok(base);
             }
-            "smooth" => {
+            "smooth" if args.len() == 1 => {
                 one_result(at, wanted)?;
                 let [
                     Expr {

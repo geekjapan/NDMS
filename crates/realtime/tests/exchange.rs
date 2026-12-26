@@ -14,6 +14,9 @@ use ndms_realtime::{
 };
 use serde_json::json;
 
+#[path = "exchange/device_actions.rs"]
+mod device_actions;
+
 const RATE: u32 = 48_000;
 const FIRST: GraphStamp = GraphStamp {
     generation: 1,

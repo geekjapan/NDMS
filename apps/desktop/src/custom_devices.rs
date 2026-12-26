@@ -287,7 +287,7 @@ impl Review {
         let (source, slots) = bundle::unpack(stored.source);
         let expected = kind(device.stage, row).expect("resolved custom kind");
         let mut bytes = Vec::new();
-        let validation = ndms_custom::compiler::compile_with_slots(&source, &slots)
+        let validation = ndms_session::device_patch::compile(&source, &slots)
             .map_err(|error| error.to_string())
             .and_then(|compiled| {
                 let metadata =

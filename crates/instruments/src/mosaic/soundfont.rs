@@ -10,10 +10,10 @@ use std::path::Path;
 use ndms_media::Audio;
 
 use crate::InstrumentError;
+use crate::soundfont::{MAX_SAMPLE_FRAMES, decode_sample};
 
 const INVALID: InstrumentError = InstrumentError::Invalid("Mosaic SoundFont sample data");
 const HEADER_SIZE: u64 = 46;
-const MAX_FRAMES: u64 = 16_777_216;
 
 pub(super) struct SoundFont {
     file: File,
@@ -106,36 +106,18 @@ impl SoundFont {
             return Err(INVALID);
         }
         let count = last - first;
-        if count > MAX_FRAMES {
+        if count > MAX_SAMPLE_FRAMES {
             return Err(InstrumentError::Invalid(
                 "Mosaic SoundFont sample exceeds frame limit",
             ));
         }
-        let mut hi = vec![0; count as usize * 2];
-        self.file
-            .seek(SeekFrom::Start(self.samples.start + first * 2))?;
-        self.file.read_exact(&mut hi)?;
-        let lo = if let Some(bytes) = &self.low_bytes {
-            let mut lo = vec![0; count as usize];
-            self.file.seek(SeekFrom::Start(bytes.start + first))?;
-            self.file.read_exact(&mut lo)?;
-            lo
-        } else {
-            Vec::new()
-        };
-        let frames = hi
-            .chunks_exact(2)
-            .enumerate()
-            .map(|(i, bytes)| {
-                let high = i32::from(i16::from_le_bytes([bytes[0], bytes[1]]));
-                let value = high * 256 + i32::from(lo.get(i).copied().unwrap_or_default());
-                [value as f32 / 8_388_608.0; 2]
-            })
-            .collect();
-        Ok(Audio {
-            sample_rate: rate,
-            frames,
-        })
+        Ok(decode_sample(
+            &mut self.file,
+            self.samples.start + first * 2,
+            self.low_bytes.as_ref().map(|bytes| bytes.start + first),
+            count as usize,
+            rate,
+        )?)
     }
 }
 

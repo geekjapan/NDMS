@@ -202,6 +202,7 @@ pub enum ThemeAction {
     TryOn(crate::ThemeDraft),
     Revert,
     Save(crate::ThemeDraft),
+    Render(crate::ThemePreview),
 }
 
 impl ThemeAction {
@@ -247,6 +248,10 @@ impl HostRequest {
             self.finish(Err(HostRequestError::Unavailable), stamp);
             return Err(HostRequestError::Unavailable);
         };
+        if matches!(action, ThemeAction::Render(_)) {
+            self.finish(Err(HostRequestError::Unavailable), stamp);
+            return Err(HostRequestError::Unavailable);
+        }
         let mut publications = self.publications.lock().expect("MCP catalog lock");
         let owner_stamp = self.owner_stamp.lock().expect("MCP stamp lock");
         let outcome = if stamp != self.stamp
@@ -262,6 +267,7 @@ impl HostRequest {
                 match action {
                     ThemeAction::TryOn(draft) => json!({"validation":draft.validation(),"wearing":receipt.preview.is_some()}),
                     ThemeAction::Revert => json!({"worn":receipt.worn.theme_id()}),
+                    ThemeAction::Render(_) => unreachable!("render uses its own receipt"),
                     ThemeAction::Save(draft) => json!({"validation":draft.validation(),"saved":receipt.saved,
                         "file":receipt.saved.then(|| format!("{}.json",draft.id())),
                         "reason":(!receipt.saved).then_some("the desktop could not save a new theme file")}),

@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod controller_focus;
 mod custom;
 mod parameters;
 #[cfg(any(
@@ -86,14 +88,66 @@ struct Card<'a> {
     value: &'a Value,
 }
 
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(windows, target_arch = "x86_64")
+)))]
+impl DeviceEditor {
+    pub(crate) const MCP_PLUGINS_AVAILABLE: bool = false;
+
+    pub(crate) fn mcp_plugin_catalog(&self, _generation: u64) -> Vec<ndms_mcp::ApprovedPlugin> {
+        Vec::new()
+    }
+
+    pub(crate) fn mcp_plugin_editor(
+        &mut self,
+        request: ndms_mcp::HostRequest,
+        session: &ProjectSession,
+    ) {
+        request.finish(
+            Err(ndms_mcp::HostRequestError::Unavailable),
+            session.stamp(),
+        );
+    }
+}
+
+pub(crate) enum DeviceEditorEdit {
+    Local(Command),
+    HostedState {
+        command: Command,
+        plugin: ndms_session::PluginId,
+        changed: Vec<u32>,
+    },
+}
+
+impl DeviceEditorEdit {
+    pub(crate) fn apply(
+        self,
+        session: &mut ProjectSession,
+    ) -> Result<Stamp, ndms_session::SessionError> {
+        match self {
+            Self::Local(command) => session.apply_manual(session.stamp(), &[command]),
+            Self::HostedState {
+                command,
+                plugin,
+                changed,
+            } => session.apply_manual_hosted_state(session.stamp(), &command, plugin, &changed),
+        }
+    }
+}
+
 impl DeviceEditor {
     pub(crate) fn poll_plugin(
         &mut self,
         ctx: &egui::Context,
         session: Option<&ProjectSession>,
-    ) -> Option<Command> {
+    ) -> Option<DeviceEditorEdit> {
         if let Some(command) = self.custom.take_command(session) {
-            return Some(command);
+            return Some(DeviceEditorEdit::Local(command));
         }
         #[cfg(any(
             target_os = "macos",
@@ -116,6 +170,23 @@ impl DeviceEditor {
             let _ = (ctx, session);
             None
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stage_mcp_device_draft(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        slot: usize,
+        source: &str,
+        request: &str,
+    ) -> Result<(), String> {
+        self.custom
+            .stage_mcp_draft(session, track, slot, source, request)
+    }
+
+    pub(crate) fn clear_mcp_device_draft_if_stale(&mut self, stamp: Option<ndms_session::Stamp>) {
+        self.custom.clear_mcp_draft_if_stale(stamp);
     }
 
     pub(crate) fn poll_custom_action(&mut self) -> Option<crate::custom_devices::Action> {
@@ -880,19 +951,7 @@ pub(crate) fn read_hosted_state(
     id: ndms_plugins::PluginId,
     reference: &str,
 ) -> Result<ndms_plugins::PluginState, String> {
-    use std::{fs::File, io::Read};
-
-    if !reference.starts_with("plugin-states/") {
-        return Err("Invalid saved plug-in state reference.".into());
-    }
-    let path = doc
-        .resolve_bundle_file(reference)
-        .map_err(|error| error.to_string())?;
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(32 * 1024 + 1).read_to_end(&mut bytes))
-        .map_err(|error| error.to_string())?;
-    ndms_plugins::PluginState::from_bytes(id, bytes).map_err(|error| error.to_string())
+    ndms_session::read_hosted_plugin_state(doc, id, reference).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod asio_format;
+mod audition;
 #[cfg(target_os = "macos")]
 mod core_audio;
 #[cfg(not(target_os = "macos"))]
@@ -317,6 +318,7 @@ pub struct Output {
     stream: Option<audio::Stream>,
     control: Control,
     monitor: MonitorControl,
+    audition: audition::Control,
     config: OutputConfig,
     counters: Arc<Counters>,
 }
@@ -361,7 +363,7 @@ impl OutputNegotiation {
     ) -> Result<Output, IoError> {
         let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
         let counters = Arc::new(Counters::default());
-        let (monitor, mut monitor_endpoint) = monitor::connect();
+        let (monitor, audition, mut monitor_endpoint) = monitor::connect();
         monitor_endpoint.mix = mix;
         let (stream, config) = self.device.start(
             self.config,
@@ -373,6 +375,7 @@ impl OutputNegotiation {
             stream: Some(stream),
             control,
             monitor,
+            audition,
             config,
             counters,
         })
@@ -445,6 +448,18 @@ impl Output {
             ));
         }
         self.monitor.set(monitor)
+    }
+
+    /// Mix owner-approved stereo frames through this already-open output, starting at frame zero.
+    pub fn play_sample_preview(&mut self, samples: audition::Frames, sample_rate: u32) -> bool {
+        !self.status().needs_reconnect
+            && self.is_available()
+            && self.audition.play(samples, sample_rate)
+    }
+
+    /// Stop this output's sample preview without changing its transport or input monitor.
+    pub fn stop_sample_preview(&mut self) {
+        self.audition.stop();
     }
 
     pub fn control(&mut self) -> &mut Control {
@@ -577,7 +592,8 @@ fn write_output<T: Copy>(
     let started = Instant::now();
     let cpu_start = thread_cpu_nanos();
     monitor.refresh();
-    if monitor.active.is_some() || monitor.mix.is_some() {
+    let audition = monitor.audition.refresh();
+    if audition || monitor.active.is_some() || monitor.mix.is_some() {
         endpoint.process_interleaved_with_monitor(
             output,
             channels,
@@ -585,6 +601,9 @@ fn write_output<T: Copy>(
             |_, _, _, frames| {
                 if let Some(active) = &mut monitor.active {
                     active.sink.mix(active.generation, frames, active.gain);
+                }
+                if audition {
+                    monitor.audition.render(frames, config.sample_rate);
                 }
                 if let Some(mix) = &mut monitor.mix {
                     mix(frames);
@@ -686,7 +705,7 @@ mod tests {
             revision: 0,
         };
         let (control, mut endpoint) = ndms_realtime::connect(renderer, stamp);
-        let (_, mut monitor) = monitor::connect();
+        let (_, _, mut monitor) = monitor::connect();
         let counters = Counters::default();
         let config = OutputConfig {
             device_id: "synthetic".into(),

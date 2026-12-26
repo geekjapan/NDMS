@@ -21,10 +21,11 @@ TOOLS = re.compile(
 GROUPS = re.compile(r'\["([^"]+)"\]\s*=\s*\[([^\]]+)\]')
 OVERRIDES = re.compile(r'((?:"[^"]+"\s*(?:or\s*)?)+)\s*=>\s*([^,]+),')
 RESOURCE = re.compile(r'McpServerResource\(UriTemplate\s*=\s*"([^"]+)",\s*Name\s*=\s*"([^"]+)",\s*MimeType\s*=\s*"([^"]+)"\)')
-SUBSETS = ("mixer,arrangement", "devices,instruments,plugins", "settings,scripting", "library,ai", "library,instruments", "library,session", "CoRe,MiXeR")
+SUBSETS = ("mixer,arrangement", "devices,instruments,plugins", "settings,scripting", "settings,library", "library,ai", "library,instruments", "library,devices", "library,session", "CoRe,MiXeR")
 
 SAMPLE_LOAD_TOOLS = {
-    "add_session_audio_file",
+    "add_session_audio_file", "preview_file", "stop_preview",
+    "create_multisample", "load_device_file", "load_rhythm_voice_sample",
     "add_sampler_track", "load_sampler_sample", "add_grain_track", "load_grain_sample", "load_chain_sample",
 }
 

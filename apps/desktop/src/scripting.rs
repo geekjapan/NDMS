@@ -26,6 +26,7 @@ pub(crate) struct ScriptPanel {
     pending: Option<Pending>,
     feedback: Option<Result<Completion, String>>,
     draft: Option<authoring::Draft>,
+    mcp_draft: Option<authoring::McpDraft>,
     authoring_notice: Option<&'static str>,
     last_polled: Option<Stamp>,
 }
@@ -38,6 +39,8 @@ pub(crate) struct ScriptAction {
 enum Intent {
     New,
     Edit(usize),
+    ReviewMcpDraft,
+    DiscardMcpDraft,
     DiscardDraft,
     SaveDraft,
     RemoveDraft,
@@ -47,6 +50,7 @@ enum Intent {
     Inspect,
     Publish,
     Unpublish,
+    ToggleSourceShare,
     Run,
     Cancel,
 }
@@ -59,6 +63,14 @@ struct Review {
     approval: Option<ScriptHost>,
     inspection: Option<ScriptInspection>,
     publication: Option<Arc<ScriptPublication>>,
+    share_source: bool,
+}
+
+pub(crate) struct SourceShare<'a> {
+    pub(crate) bundle: &'a BundleScript,
+    pub(crate) declaration: &'a ToolDeclaration,
+    pub(crate) id: &'a str,
+    pub(crate) has_draft: bool,
 }
 
 pub(crate) struct ScriptPublication {
@@ -140,7 +152,18 @@ impl Review {
             approval: None,
             inspection: None,
             publication: None,
+            share_source: false,
         })
+    }
+
+    fn shareable_declaration(&self) -> Option<&ToolDeclaration> {
+        let declaration = self.inspection.as_ref()?.tool.as_ref()?;
+        (declaration.can != ToolAccess::Destroy
+            && self
+                .approval
+                .as_ref()?
+                .is_approved(self.bundle.fingerprint()))
+        .then_some(declaration)
     }
 
     fn verify(&self, session: &ProjectSession) -> Result<(), String> {
@@ -152,6 +175,7 @@ impl Review {
     fn revoke(&mut self) {
         self.inspection = None;
         self.publication = None;
+        self.share_source = false;
         if let Some(host) = self.approval.take() {
             host.revoke(self.bundle.fingerprint());
         }
@@ -172,12 +196,12 @@ impl Review {
 }
 
 #[cfg(windows)]
-fn installed_worker() -> Result<PathBuf, String> {
+pub(crate) fn installed_worker() -> Result<PathBuf, String> {
     Err("Script execution is unavailable on Windows because no script sandbox is supported.".into())
 }
 
 #[cfg(not(windows))]
-fn installed_worker() -> Result<PathBuf, String> {
+pub(crate) fn installed_worker() -> Result<PathBuf, String> {
     let executable = std::env::current_exe()
         .map_err(|error| error.to_string())?
         .with_file_name("ndms-script-host");
@@ -227,6 +251,29 @@ impl ScriptPanel {
         self.review.as_ref()?.publication.clone()
     }
 
+    pub(crate) fn mcp_source_share<'a>(
+        &'a self,
+        session: &'a ProjectSession,
+    ) -> Option<SourceShare<'a>> {
+        let review = self.review.as_ref().filter(|review| review.share_source)?;
+        let entry = entries(session.document())
+            .get(review.bundle.index())
+            .filter(|entry| authoring::has_editable_id(entry))?;
+        let id = entry["id"].as_str()?;
+        Some(SourceShare {
+            bundle: &review.bundle,
+            declaration: review.shareable_declaration()?,
+            id,
+            has_draft: self.has_mcp_draft(id),
+        })
+    }
+
+    pub(crate) fn clear_mcp_source_share(&mut self) {
+        if let Some(review) = &mut self.review {
+            review.share_source = false;
+        }
+    }
+
     pub(crate) fn clear_mcp_publication(&mut self) {
         if let Some(review) = &mut self.review {
             review.publication = None;
@@ -261,6 +308,7 @@ impl ScriptPanel {
         }
         let mut intent = None;
         let scripts = entries(session.document());
+        self.show_mcp_draft(ui, session, &mut intent);
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -478,6 +526,23 @@ impl ScriptPanel {
                     }
                 });
             }
+            if review.shareable_declaration().is_some()
+                && scripts
+                    .get(review.bundle.index())
+                    .is_some_and(authoring::has_editable_id)
+            {
+                let source_action = if review.share_source {
+                    "Stop sharing source"
+                } else {
+                    "Share source with MCP"
+                };
+                if ui
+                    .add_enabled(mcp_scripting_available, theme::quiet_button(source_action))
+                    .clicked()
+                {
+                    intent = Some(Intent::ToggleSourceShare);
+                }
+            }
             if let Some(publication) = &review.publication {
                 ui.label(theme::secondary(format!(
                     "Available on local MCP as {}",
@@ -602,6 +667,8 @@ impl ScriptPanel {
         match intent {
             Intent::New
             | Intent::Edit(_)
+            | Intent::ReviewMcpDraft
+            | Intent::DiscardMcpDraft
             | Intent::DiscardDraft
             | Intent::SaveDraft
             | Intent::RemoveDraft => {
@@ -623,6 +690,13 @@ impl ScriptPanel {
                 }
             }
             Intent::Unpublish => self.clear_mcp_publication(),
+            Intent::ToggleSourceShare => {
+                let review = self.verified_review(session)?;
+                if review.shareable_declaration().is_none() {
+                    return Err("Approve the source and inspect its tool declaration first.".into());
+                }
+                review.share_source = !review.share_source;
+            }
             Intent::Publish => {
                 let review = self.verified_review(session)?;
                 let declaration = review
@@ -657,6 +731,7 @@ impl ScriptPanel {
                     let run = if inspect {
                         review.inspection = None;
                         review.publication = None;
+                        review.share_source = false;
                         host.prepare_bundle_inspection(session, &review.bundle)
                     } else {
                         let arguments = serde_json::from_str(&review.arguments)
@@ -761,3 +836,5 @@ mod tests;
 
 #[cfg(test)]
 mod mcp_tests;
+#[cfg(test)]
+pub(crate) use mcp_tests::http as mcp_test_http;

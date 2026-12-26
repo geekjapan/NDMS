@@ -5,8 +5,6 @@ use ndms_plugins::{BLOCK_FRAMES, ParameterEvent, ParameterTiming, PluginInfo, wi
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
-const MAX_POINTS: usize = 65_536;
-
 /// Compiled curves and their breakpoint frames use the same absolute clock as the mixer.
 pub(super) struct AutomationLanes {
     lanes: Vec<Lane>,
@@ -45,73 +43,34 @@ impl AutomationLanes {
         info: &PluginInfo,
         tempo: &TempoMap,
     ) -> Option<Self> {
-        let mut lanes: Vec<Lane> = Vec::new();
-        let mut all_breakpoints = Vec::new();
-        for lane in owner["automation"].as_array().into_iter().flatten() {
-            let index = lane["deviceIndex"].as_i64().unwrap_or(-1);
-            let addressed = match slot {
-                Some(slot) => index == slot as i64,
-                None => index == -1,
-            };
-            if !addressed || !matches!(lane["target"].as_i64(), Some(2 | 3)) {
-                continue;
-            }
-            let points = lane["points"].as_array()?;
-            if points.is_empty() {
-                continue;
-            }
-            if lane["target"].as_i64() != Some(3)
-                || !lane["chain"].is_null()
-                || !lane["slot"].is_null()
-                || lanes.len() >= MAX_EVENTS
-                || all_breakpoints.len().checked_add(points.len())? > MAX_POINTS
-            {
-                return None;
-            }
-            let id: u32 = lane["pluginParamId"].as_str()?.parse().ok()?;
-            let parameter = info
-                .parameters
-                .iter()
-                .find(|parameter| parameter.id == id)?;
-            if lanes.iter().any(|lane| lane.id == id) {
-                return None;
-            }
-            let points: Vec<Point> = serde_json::from_value(lane["points"].clone()).ok()?;
-            if points.iter().any(|point| {
-                point.beat < 0.0
-                    || !(0.0..=1.0).contains(&point.value)
-                    || !tempo.sample_at(point.beat, info.sample_rate).is_finite()
-            }) || points.windows(2).any(|pair| pair[0].beat >= pair[1].beat)
-            {
-                return None;
-            }
-            let curve = Automation::new(points).ok()?;
-            let mut points: Vec<_> = curve
-                .points()
-                .iter()
-                .map(|point| (tempo.sample_at(point.beat, info.sample_rate) - 1e-7).ceil() as u64)
+        let parameter = |id| info.parameters.iter().find(|parameter| parameter.id == id);
+        let curves = ndms_plugins::automation::compile(
+            owner,
+            slot,
+            info.descriptor.id,
+            info.parameter_timing == ParameterTiming::SampleOffset,
+            |id| parameter(id).is_some(),
+            |beat| tempo.sample_at(beat, info.sample_rate),
+        )?;
+        let mut lanes = Vec::with_capacity(curves.len());
+        for curve in curves {
+            let parameter = parameter(curve.id)?;
+            let points = curve
+                .points
+                .into_iter()
+                .map(|point| Point {
+                    beat: point.beat,
+                    value: point.value,
+                    curve: point.curve,
+                })
                 .collect();
-            points.dedup();
-            all_breakpoints.extend_from_slice(&points);
             lanes.push(Lane {
-                id,
-                points,
-                curve,
+                id: curve.id,
+                points: curve.breakpoints,
+                curve: Automation::new(points).ok()?,
                 min: f64::from(parameter.min),
                 span: f64::from(parameter.max) - f64::from(parameter.min),
             });
-        }
-        if info.parameter_timing == ParameterTiming::SampleOffset {
-            all_breakpoints.sort_unstable();
-            let mut first = 0;
-            for (last, frame) in all_breakpoints.iter().enumerate() {
-                while frame - all_breakpoints[first] >= BLOCK_FRAMES as u64 {
-                    first += 1;
-                }
-                if 2 * lanes.len() + last + 1 - first > MAX_EVENTS {
-                    return None;
-                }
-            }
         }
         Some(Self {
             lanes,
@@ -150,5 +109,73 @@ impl AutomationLanes {
             *count += 1;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_plugins::{ParameterInfo, PluginDescriptor, PluginId};
+    use serde_json::json;
+
+    #[test]
+    fn hosted_automation_compiles_stable_ids_into_normalized_sample_offset_events() {
+        let mut info = PluginInfo {
+            descriptor: PluginDescriptor {
+                id: PluginId::Vst2(77),
+                name: "Synthetic EQ".into(),
+                version: 1,
+                instrument: false,
+            },
+            sample_rate: 48_000,
+            latency_frames: 0,
+            parameter_timing: ParameterTiming::SampleOffset,
+            instrument: false,
+            parameters: vec![
+                ParameterInfo {
+                    id: 41,
+                    name: "Cutoff".into(),
+                    min: 100.0,
+                    max: 500.0,
+                    default: 200.0,
+                },
+                ParameterInfo {
+                    id: 9,
+                    name: "Resonance".into(),
+                    min: -2.0,
+                    max: 5.0,
+                    default: 0.0,
+                },
+            ],
+        };
+        let owner = json!({"automation":[
+            {"target":3,"deviceIndex":2,"paramIndex":-1,"pluginParamId":"vst2-p41","points":[
+                {"beat":0.0,"value":0.25},{"beat":0.5,"value":0.75}
+            ]},
+            {"target":3,"deviceIndex":3,"paramIndex":-1,"pluginParamId":"9","points":[
+                {"beat":0.0,"value":0.5}
+            ]}
+        ]});
+        let tempo = TempoMap::constant(120.0).unwrap();
+        info.parameters.reverse();
+        let lane = AutomationLanes::bind(&owner, Some(2), &info, &tempo).unwrap();
+        let mut events = [ParameterEvent::default(); MAX_EVENTS];
+        let mut count = 0;
+        assert!(lane.append(&tempo, 0, 0, &mut events, &mut count));
+        assert!(lane.append(&tempo, 12_000, 32, &mut events, &mut count));
+        assert_eq!(count, 2);
+        assert_eq!(
+            (events[0].id, events[0].frame_offset, events[0].value),
+            (41, 0, 200.0)
+        );
+        assert_eq!(
+            (events[1].id, events[1].frame_offset, events[1].value),
+            (41, 32, 400.0)
+        );
+        let legacy = AutomationLanes::bind(&owner, Some(3), &info, &tempo).unwrap();
+        assert!(legacy.append(&tempo, 0, 0, &mut events, &mut count));
+        assert_eq!(events[2].id, 9);
+        info.parameters.retain(|parameter| parameter.id != 41);
+        assert!(AutomationLanes::bind(&owner, Some(2), &info, &tempo).is_none());
     }
 }

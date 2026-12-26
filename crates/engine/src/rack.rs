@@ -479,7 +479,7 @@ impl TrackMidi {
         })
     }
 
-    fn leaf_mut_at(&mut self, index: usize) -> Option<(&mut MidiChain, usize)> {
+    pub(crate) fn leaf_mut_at(&mut self, index: usize) -> Option<(&mut MidiChain, usize)> {
         self.stages.iter_mut().find_map(|stage| {
             if let MidiStage::Leaf(first, chain) = stage {
                 let offset = index.checked_sub(*first)?;

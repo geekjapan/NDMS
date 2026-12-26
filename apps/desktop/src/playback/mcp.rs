@@ -10,6 +10,38 @@ use ndms_session::{ProjectSession, TrackId};
 use std::collections::BTreeMap;
 
 impl Playback {
+    pub(crate) fn can_mcp_audition(&self) -> bool {
+        !self.preparing
+            && self
+                .output
+                .as_ref()
+                .is_some_and(ndms_io::Output::is_available)
+    }
+
+    pub(crate) fn play_mcp_audition(
+        &mut self,
+        sample: std::sync::Arc<crate::analysis::SampleCandidate>,
+    ) -> bool {
+        let rate = sample.audio.sample_rate;
+        self.play_mcp_preview_frames(sample, rate)
+    }
+
+    pub(crate) fn play_mcp_preview_frames(
+        &mut self,
+        frames: std::sync::Arc<dyn AsRef<[[f32; 2]]> + Send + Sync>,
+        rate: u32,
+    ) -> bool {
+        self.output
+            .as_mut()
+            .is_some_and(|output| output.play_sample_preview(frames, rate))
+    }
+
+    pub(crate) fn stop_mcp_audition(&mut self) {
+        if let Some(output) = &mut self.output {
+            output.stop_sample_preview();
+        }
+    }
+
     pub(crate) fn session_view(&self, session: &ProjectSession) -> Option<SessionRuntimeView> {
         let snapshot = if self.output.is_some() {
             if !self.studio_ready(session) {
@@ -243,8 +275,9 @@ mod tests {
         let mut slots = BTreeMap::new();
         super::super::poll_studio(
             &mut control,
-            &session,
+            &mut session,
             &mut Default::default(),
+            &mut None,
             &mut None,
             &mut slots,
             &mut None,

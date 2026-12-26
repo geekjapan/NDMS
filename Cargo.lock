@@ -3000,6 +3000,7 @@ dependencies = [
  "ndms-transport",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "png",
  "rfd",
  "rustix 1.1.7",
  "serde",

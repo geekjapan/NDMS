@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod overrides;
+
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_number, validate_number, validate_position};
@@ -13,12 +15,14 @@ struct LaneAddress {
     kind: i64,
     device: i64,
     param: i64,
+    plugin_parameter: Option<(crate::PluginId, u32)>,
     range: (f64, f64),
 }
 
 impl LaneAddress {
     fn read(edit: &Candidate<'_>, target: AutomationTarget) -> Result<Self, SessionError> {
         use AutomationTarget::*;
+        let mut plugin_parameter = None;
         let (track, kind, device, param, range) = match target {
             MasterVolume => {
                 return Err(SessionError::InvalidEdit(
@@ -61,6 +65,25 @@ impl LaneAddress {
                 let range = device::parameter_range(node, DeviceKind::Audio, param)?;
                 (None, 2, index as i64, param as i64, range)
             }
+            HostedEffect {
+                effect,
+                plugin,
+                parameter,
+            } => {
+                let (track, index, node) =
+                    crate::hosted::effect_at(&edit.manifest, &edit.ids, effect, plugin)
+                        .ok_or(SessionError::InvalidEdit("hosted effect identity changed"))?;
+                if node["sidechainSource"]
+                    .as_i64()
+                    .is_some_and(|source| source >= 0)
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "hosted effect sidechain is unsupported",
+                    ));
+                }
+                plugin_parameter = Some((plugin, parameter));
+                (track, 3, index as i64, -1, (0.0, 1.0))
+            }
             Device { device, param } => {
                 let pos = device::position(edit, device)?;
                 let range = device::parameter_range(device::get(edit, pos), pos.kind, param)?;
@@ -77,6 +100,7 @@ impl LaneAddress {
             kind,
             device,
             param,
+            plugin_parameter,
             range,
         })
     }
@@ -91,7 +115,14 @@ impl LaneAddress {
                     && lane["slot"].is_null()
                     && lane["target"].as_i64().unwrap_or(0) == self.kind
                     && lane["deviceIndex"].as_i64().unwrap_or(-1) == self.device
-                    && lane["paramIndex"].as_i64().unwrap_or(-1) == self.param
+                    && if let Some((plugin, parameter)) = self.plugin_parameter {
+                        lane["pluginParamId"]
+                            .as_str()
+                            .and_then(|id| plugin.automation_parameter_number(id))
+                            == Some(parameter)
+                    } else {
+                        lane["paramIndex"].as_i64().unwrap_or(-1) == self.param
+                    }
             });
         let first = matches.next().map(|(index, _)| index);
         if matches.next().is_some() {
@@ -103,7 +134,11 @@ impl LaneAddress {
     }
 
     fn new_row(&self) -> Value {
-        json!({"target":self.kind, "deviceIndex":self.device, "paramIndex":self.param, "points":[]})
+        let mut row = json!({"target":self.kind, "deviceIndex":self.device, "paramIndex":self.param, "points":[]});
+        if let Some((plugin, parameter)) = self.plugin_parameter {
+            row["pluginParamId"] = json!(plugin.automation_parameter_id(parameter));
+        }
+        row
     }
 }
 

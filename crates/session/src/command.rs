@@ -144,16 +144,49 @@ pub struct AutomationPoint {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "owner",
+    content = "device",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum HostedEffect {
+    Track(DeviceId),
+    Master(usize),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AutomationTarget {
-    Volume { track: TrackId },
-    Pan { track: TrackId },
-    Send { track: TrackId, bus: u8 },
-    Device { device: DeviceId, param: usize },
+    Volume {
+        track: TrackId,
+    },
+    Pan {
+        track: TrackId,
+    },
+    Send {
+        track: TrackId,
+        bus: u8,
+    },
+    Device {
+        device: DeviceId,
+        param: usize,
+    },
     MasterVolume,
     MasterPan,
-    MasterDevice { index: usize, param: usize },
-    MidiController { track: TrackId, controller: u16 },
+    MasterDevice {
+        index: usize,
+        param: usize,
+    },
+    HostedEffect {
+        effect: HostedEffect,
+        plugin: crate::PluginId,
+        parameter: u32,
+    },
+    MidiController {
+        track: TrackId,
+        controller: u16,
+    },
     Tempo,
 }
 
@@ -657,6 +690,11 @@ pub enum Command {
     EditRack {
         rack: DeviceId,
         edit: crate::RackEdit,
+    },
+    #[serde(skip)]
+    CreateHostedInstrumentTrack {
+        name: String,
+        plugin_id: ndms_plugins::PluginId,
     },
     InsertHostedInstrument {
         track: TrackId,

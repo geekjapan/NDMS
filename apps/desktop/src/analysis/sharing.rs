@@ -51,6 +51,12 @@ pub(crate) struct SampleCandidate {
     pub(crate) detected_root: Option<u8>,
 }
 
+impl AsRef<[[f32; 2]]> for SampleCandidate {
+    fn as_ref(&self) -> &[[f32; 2]] {
+        &self.audio.frames
+    }
+}
+
 pub(super) fn detect_root(file_name: &str) -> Option<u8> {
     let name = std::path::Path::new(file_name).file_stem()?.to_str()?;
     let mut result = None;
@@ -312,7 +318,22 @@ impl AnalysisPanel {
 
 impl AnalysisPanel {
     pub(crate) fn mcp_sample_candidate(&self, reference: &str) -> Option<Arc<SampleCandidate>> {
-        if self.sharing.samples != Grant::Published || !self.sharing.sample_requests {
+        if !self.sharing.sample_requests {
+            return None;
+        }
+        self.mcp_audition_candidate(reference)
+    }
+
+    pub(crate) fn mcp_audition_references(&self) -> Vec<String> {
+        if self.sharing.samples == Grant::Published {
+            self.sharing.candidates.keys().cloned().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn mcp_audition_candidate(&self, reference: &str) -> Option<Arc<SampleCandidate>> {
+        if self.sharing.samples != Grant::Published {
             return None;
         }
         self.sharing.candidates.get(reference).cloned()

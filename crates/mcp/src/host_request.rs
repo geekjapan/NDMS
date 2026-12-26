@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -297,16 +297,26 @@ pub struct DownloadResult {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostAction {
+    DeviceAction(crate::DeviceActionRequest),
     Analysis(crate::AnalysisAction),
     Session(SessionAction),
     Recorder(RecorderAction),
     Export(ExportRequest),
     Downloads(DownloadRequest),
     SampleLoad(crate::SampleLoadRequest),
+    Multisample(crate::MultisampleRequest),
+    MosaicImport(crate::MosaicImportRequest),
+    FactoryKit(crate::FactoryKitRequest),
     ProjectHistory(crate::ProjectHistoryAction),
     Appearance(crate::AppearanceAction),
     Theme(crate::ThemeAction),
+    FilePreview(crate::FilePreviewAction),
+    RhythmAudition(crate::RhythmAudition),
     SavePreset(crate::PresetSave),
+    MosaicPack(crate::MosaicPackAction),
+    ScriptDraft(crate::ScriptDraft),
+    PluginEditor(crate::PluginEditorAction),
+    Controller(crate::ControllerAction),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -321,6 +331,7 @@ pub enum TakeRetryResult {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostOutcome {
     SessionDone,
+    PluginEditorDone,
     SessionCancelled(bool),
     RecorderDone,
     RecorderTrack(Option<TrackId>),
@@ -328,6 +339,12 @@ pub enum HostOutcome {
     ExportedMaster { receipt: String },
     ExportedStems { count: u32 },
     Downloads(Vec<DownloadResult>),
+    UserToolDrafted(String),
+    ToolPatchDrafted(String),
+    DeviceDrafted,
+    MosaicChainMissing,
+    ScriptDraftRejected(String),
+    Controller(Value),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -338,6 +355,7 @@ pub enum HostRequestError {
     UnsavedChanges,
     StaleHistory,
     NoAnalysisNotes,
+    NoLevelMeasurement,
     PresetLibraryFull,
     Failed,
 }
@@ -353,6 +371,7 @@ impl HostRequestError {
                 "Project history changed after publication. Refresh history and retry."
             }
             Self::NoAnalysisNotes => "No notes were found in that audio clip",
+            Self::NoLevelMeasurement => "Nota Level has no measurement to match yet",
             Self::PresetLibraryFull => "The shared Browser preset library is full",
             Self::Failed => "The project owner could not complete the request",
         }
@@ -362,6 +381,8 @@ impl HostRequestError {
 #[derive(Clone, Default)]
 pub(crate) struct HostPublications {
     pub version: u64,
+    pub controllers: crate::ControllerGrants,
+    pub device_actions_generation: Option<u64>,
     pub session: BTreeSet<SessionActionKind>,
     pub analysis_generation: Option<u64>,
     pub models: Option<crate::ApprovedModelInventory>,
@@ -373,8 +394,16 @@ pub(crate) struct HostPublications {
     pub theme_templates: Option<Arc<crate::ThemeTemplates>>,
     pub theme_preview: Option<String>,
     pub theme_save: bool,
+    pub rhythm_audition_generation: Option<u64>,
+    pub theme_render: bool,
+    pub file_preview: Option<Arc<crate::preview::FilePreviewAssets>>,
+    pub system_fonts: Option<Arc<[String]>>,
     pub preset_save: bool,
+    pub mosaic_presets: Option<crate::mosaic_packs::Publication>,
+    pub script_drafts: bool,
     pub user_presets: Option<Arc<crate::presets::UserPresets>>,
+    pub mosaic_imports: BTreeMap<crate::MosaicImportFormat, (u64, crate::MosaicImportGrant)>,
+    pub factory_kit_requests: bool,
     pub sample_generation: Option<u64>,
     pub sample_info: bool,
     pub sample_loads: std::collections::BTreeMap<String, String>,
@@ -384,10 +413,16 @@ pub(crate) struct HostPublications {
     pub download_remove: bool,
     pub catalog: Option<Arc<DownloadCatalog>>,
     pub project_history: Option<Arc<crate::ProjectHistoryView>>,
+    pub plugins: Option<Arc<crate::plugin_tools::PluginPublication>>,
+    pub next_plugin_index: i32,
+    pub automation: Option<Arc<crate::automation_controls::AutomationPublication>>,
 }
 
 impl HostPublications {
     pub(crate) fn enabled(&self, name: &str) -> bool {
+        if crate::ControllerAction::is_tool(name) {
+            return self.controllers.enabled(name);
+        }
         if let Some(kind) = SessionActionKind::from_tool(name) {
             return self.session.contains(&kind);
         }
@@ -408,7 +443,13 @@ impl HostPublications {
         if RecorderAction::tool(name) {
             return self.recorder;
         }
-        if crate::sample_load::load_tool(name) {
+        if crate::factory_kit::is_edit(name) {
+            return self.factory_kit_requests;
+        }
+        if let Some(format) = crate::MosaicImportFormat::tool(name) {
+            return self.mosaic_imports.contains_key(&format);
+        }
+        if name == "create_multisample" || crate::sample_load::load_tool(name) {
             return !self.sample_loads.is_empty();
         }
         if crate::project_history::is_history_tool(name) {
@@ -418,6 +459,7 @@ impl HostPublications {
                 .is_some_and(|view| view.enabled(name));
         }
         match name {
+            "run_device_action" => self.device_actions_generation.is_some(),
             "get_sampler_info" | "get_grain_info" => self.sample_info,
             "export_master" | "export_stems" => self.export,
             "set_look" | "apply_theme" => self.appearance_changes,
@@ -425,12 +467,25 @@ impl HostPublications {
             "get_theme" => self.appearance_view.is_some() && self.theme_templates.is_some(),
             "try_on_theme" | "revert_try_on" => self.appearance_changes,
             "save_theme" => self.theme_save,
+            "audition_rhythm_voice" => self.rhythm_audition_generation.is_some(),
+            "preview_theme" => self.theme_render,
+            "preview_file" | "stop_preview" => self.file_preview.is_some(),
+            "list_system_fonts" => self.system_fonts.is_some(),
             "save_preset" => self.preset_save,
+            "draft_user_tool" | "draft_tool_patch" | "draft_custom_device" => self.script_drafts,
+            "list_mosaic_presets" | "load_mosaic_preset" => self.mosaic_presets.is_some(),
+            "scan_sample_packs" => self
+                .mosaic_presets
+                .as_ref()
+                .is_some_and(|view| view.allow_scan),
             "list_user_presets" | "apply_user_preset" => self.user_presets.is_some(),
             "install_downloads" => self.download_install && self.catalog.is_some(),
             "remove_downloads" => self.download_remove && self.catalog.is_some(),
             "list_downloads" => self.catalog.is_some(),
-            _ => false,
+            _ => self
+                .plugins
+                .as_ref()
+                .is_some_and(|plugins| plugins.enabled(name)),
         }
     }
 
@@ -511,6 +566,9 @@ pub(crate) fn parse(
     toolsets: &crate::Toolsets,
     published: &HostPublications,
 ) -> Result<HostAction, String> {
+    if name == "run_device_action" {
+        return crate::DeviceActionRequest::parse(args).map(HostAction::DeviceAction);
+    }
     if let Some(kind) = SessionActionKind::from_tool(name) {
         return session_action(
             kind,
@@ -533,8 +591,44 @@ pub(crate) fn parse(
     if matches!(name, "set_look" | "apply_theme") {
         return crate::AppearanceAction::parse(name, args).map(HostAction::Appearance);
     }
+    if matches!(
+        name,
+        "draft_user_tool" | "draft_tool_patch" | "draft_custom_device"
+    ) {
+        return crate::ScriptDraft::parse(name, args).map(HostAction::ScriptDraft);
+    }
+    if matches!(name, "open_plugin_editor" | "close_plugin_editor") {
+        return crate::PluginEditorAction::parse(name, args).map(HostAction::PluginEditor);
+    }
+    if matches!(name, "preview_file" | "stop_preview") {
+        return crate::FilePreviewAction::parse(name, args, published).map(HostAction::FilePreview);
+    }
     if name == "save_preset" {
         return crate::PresetSave::parse(args).map(HostAction::SavePreset);
+    }
+    if name == "audition_rhythm_voice" {
+        return crate::RhythmAudition::parse(args).map(HostAction::RhythmAudition);
+    }
+    if name == "create_multisample" {
+        return crate::multisample::parse(
+            args,
+            &published.sample_loads,
+            published
+                .mosaic_presets
+                .as_ref()
+                .is_some_and(|publication| publication.allow_scan),
+        )
+        .map(HostAction::Multisample);
+    }
+    if let Some(format) = crate::MosaicImportFormat::tool(name) {
+        let (_, grant) = published
+            .mosaic_imports
+            .get(&format)
+            .ok_or("Mosaic import is not approved")?;
+        return crate::mosaic_import::parse(args, grant).map(HostAction::MosaicImport);
+    }
+    if crate::factory_kit::is_edit(name) {
+        return crate::factory_kit::parse(name, args).map(HostAction::FactoryKit);
     }
     if crate::sample_load::load_tool(name) {
         return crate::sample_load::parse(name, args, &published.sample_loads)
@@ -547,6 +641,9 @@ pub(crate) fn parse(
             .ok_or("Project history is not shared")?
             .parse(name, args)
             .map(HostAction::ProjectHistory);
+    }
+    if crate::ControllerAction::is_tool(name) {
+        return crate::ControllerAction::parse(name, args).map(HostAction::Controller);
     }
     let source = DownloadSource::parse(args)?;
     if !toolsets.includes(source.group()) {
@@ -695,6 +792,33 @@ fn export_action(name: &str, args: &Value) -> Result<ExportRequest, String> {
 fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, String> {
     match (action, outcome) {
         (
+            HostAction::MosaicPack(crate::MosaicPackAction::Load { chain: Some(_), .. }),
+            HostOutcome::MosaicChainMissing,
+        ) => Ok(json!(-1)),
+        (
+            HostAction::ScriptDraft(crate::ScriptDraft::JavaScript { id, .. }),
+            HostOutcome::UserToolDrafted(receipt),
+        )
+        | (
+            HostAction::ScriptDraft(crate::ScriptDraft::ToolPatch { id, .. }),
+            HostOutcome::ToolPatchDrafted(receipt),
+        ) if crate::script_tools::item_id(&receipt)
+            && id.as_ref().is_none_or(|id| *id == receipt) =>
+        {
+            Ok(json!(receipt))
+        }
+        (
+            HostAction::ScriptDraft(crate::ScriptDraft::Device { .. }),
+            HostOutcome::DeviceDrafted,
+        ) => Ok(json!(
+            "Draft saved: the user reviews and applies it in the device's editor."
+        )),
+        (HostAction::ScriptDraft(_), HostOutcome::ScriptDraftRejected(message))
+            if message.len() <= 512 =>
+        {
+            Err(message)
+        }
+        (
             HostAction::Session(
                 SessionAction::CancelScene { .. } | SessionAction::CancelSlot { .. },
             ),
@@ -722,7 +846,8 @@ fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, St
         (HostAction::Recorder(RecorderAction::RetryTake), HostOutcome::TakeRetried(result)) => {
             Ok(json!({ "result": result }))
         }
-        (HostAction::Session(_), HostOutcome::SessionDone) => Ok(Value::Null),
+        (HostAction::Session(_), HostOutcome::SessionDone)
+        | (HostAction::PluginEditor(_), HostOutcome::PluginEditorDone) => Ok(Value::Null),
         (
             HostAction::Export(ExportRequest {
                 kind: ExportKind::Master,
@@ -756,6 +881,7 @@ fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, St
         {
             Ok(json!(results))
         }
+        (HostAction::Controller(_), HostOutcome::Controller(value)) => Ok(value),
         _ => Err("The project owner returned an invalid operation receipt".into()),
     }
 }

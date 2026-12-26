@@ -4,11 +4,12 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
-use ndms_mcp::{McpServer, UserTool, UserToolInvocation};
+use ndms_mcp::{ApprovedUserToolSource, McpServer, UserTool, UserToolInvocation};
 use ndms_scripts::{Cancellation, ScriptError, StagedRun, ToolAccess};
-use ndms_session::ProjectSession;
+use ndms_session::{ProjectSession, Stamp};
+use serde_json::json;
 
-use crate::scripting::ScriptPublication;
+use crate::scripting::{ScriptPublication, SourceShare};
 
 const REVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -16,7 +17,16 @@ const REVIEW_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) struct McpScripts {
     published: Option<Arc<ScriptPublication>>,
     verify_at: Option<Instant>,
+    source_view: Option<SourceView>,
     run: Option<Pending>,
+}
+
+struct SourceView {
+    stamp: Stamp,
+    id: String,
+    fingerprint: ndms_scripts::Fingerprint,
+    has_draft: bool,
+    verify_at: Instant,
 }
 
 type ToolResult = mpsc::Receiver<Result<StagedRun, ScriptError>>;
@@ -42,6 +52,84 @@ impl McpScripts {
                 .publish_user_tools(Vec::new())
                 .map_err(|error| error.to_string())?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn withdraw_source(&mut self, server: &mut McpServer) -> Result<(), String> {
+        if self.source_view.take().is_some() {
+            server
+                .publish_script_source(None)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync_source(
+        &mut self,
+        server: &mut McpServer,
+        session: &ProjectSession,
+        share: Option<SourceShare<'_>>,
+    ) -> Result<(), String> {
+        let Some(SourceShare {
+            bundle,
+            declaration,
+            id,
+            has_draft,
+        }) = share
+        else {
+            return self.withdraw_source(server);
+        };
+        let now = Instant::now();
+        let same = self.source_view.as_ref().is_some_and(|view| {
+            view.stamp == session.stamp()
+                && view.id == id
+                && view.fingerprint == bundle.fingerprint()
+                && view.has_draft == has_draft
+        });
+        if same
+            && self
+                .source_view
+                .as_ref()
+                .is_some_and(|view| view.verify_at > now)
+        {
+            return Ok(());
+        }
+        bundle
+            .verify_session(session)
+            .map_err(|error| error.to_string())?;
+        if same {
+            self.source_view
+                .as_mut()
+                .expect("current source view")
+                .verify_at = now + REVIEW_INTERVAL;
+            return Ok(());
+        }
+        let declaration_json = json!({
+            "name": declaration.name, "description": declaration.description,
+            "can": declaration.can, "schema": declaration.input_schema(),
+        })
+        .to_string();
+        let operation = declaration.mcp_name();
+        server
+            .publish_script_source(Some(ApprovedUserToolSource {
+                stamp: session.stamp(),
+                id: id.to_owned(),
+                name: bundle.name().to_owned(),
+                slug: operation["user_".len()..].to_owned(),
+                patch: bundle.kind() == ndms_scripts::BundleScriptKind::ToolPatch,
+                has_draft,
+                read_only: declaration.can == ToolAccess::Read,
+                source: bundle.source().to_owned(),
+                declaration_json,
+            }))
+            .map_err(|error| error.to_string())?;
+        self.source_view = Some(SourceView {
+            stamp: session.stamp(),
+            id: id.to_owned(),
+            fingerprint: bundle.fingerprint(),
+            has_draft,
+            verify_at: now + REVIEW_INTERVAL,
+        });
         Ok(())
     }
 

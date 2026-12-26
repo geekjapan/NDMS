@@ -345,7 +345,8 @@ async def run_host_requests(endpoint):
                 "stop_slot", "stop_scene", "stop_all_session", "release_slot", "back_to_arrangement", "export_master",
                 "export_stems", "list_downloads", "install_downloads", "remove_downloads",
                 "add_sampler_track", "load_sampler_sample", "get_sampler_info", "add_grain_track",
-                "load_grain_sample", "get_grain_info", "load_chain_sample",
+                "load_grain_sample", "get_grain_info", "load_chain_sample", "load_device_file",
+                    "list_system_fonts", "preview_file", "stop_preview",
             }
             assert required <= names
 
@@ -403,6 +404,22 @@ async def run_host_requests(endpoint):
             samples = await call("search_samples", {})
             references = {sample["name"]: sample["path"] for sample in samples["samples"]}
             path = references["Sample 1"]
+            chamber_track = await call("add_audio_track")
+            chamber = await call("add_device", {"trackId": chamber_track, "kind": 20})
+            for invalid in ["/tmp/external.wav", "https://example.invalid/asset.wav", references["Sample 2"]]:
+                assert (await client.call_tool("load_device_file", {
+                    "trackId": chamber_track, "deviceIndex": chamber, "path": invalid
+                })).isError
+            assert await call("load_device_file", {
+                "trackId": chamber_track, "deviceIndex": chamber, "path": path
+            }) is True
+            assert await call("list_system_fonts") == ["Synthetic Font"]
+            for invalid in ["/tmp/external.wav", "https://example.invalid/asset.wav", references["Sample 2"]]:
+                rejected = await client.call_tool("preview_file", {"path": invalid})
+                assert rejected.isError and "approved sample reference" in rejected.content[0].text
+            for name, args in [("preview_file", {"path": path}), ("stop_preview", {})]:
+                denied = await client.call_tool(name, args)
+                assert denied.isError and "declined" in denied.content[0].text
             for invalid in ["/tmp/external.wav", "https://example.invalid/asset.wav", references["Sample 2"]]:
                 assert (await client.call_tool("add_sampler_track", {"path": invalid})).isError
             assert (await client.call_tool("add_sampler_track", {"path": path, "rootNote": 61})).isError
@@ -442,7 +459,7 @@ async def run_host_requests(endpoint):
                     }
                     for tool in tools if tool.annotations
                 },
-                "validation": "real Session launch with velocity, cancel, stop scene/all, return to Arrangement; real WAV mix and stems; no download installed; invalid path/unknown ids denied; approved Sampler, Grain and rack assignment with stable sample receipt",
+                "validation": "real Session launch with velocity, cancel, stop scene/all, return to Arrangement; real WAV mix and stems; no download installed; invalid path/unknown ids denied; approved Sampler, Grain, rack and Chamber sample assignment",
             }
 
 

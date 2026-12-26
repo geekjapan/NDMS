@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Adapted from MosaicProgram.cpp and MosaicProgram.h at ea4778c2d0b1048340542d955fdaec28642636e7.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
+use serde_json::Value;
 
 use crate::InstrumentError;
 
@@ -114,8 +115,17 @@ impl MosaicReadback {
     }
 }
 
+struct Reference {
+    reference: String,
+    index: i32,
+    pre: u64,
+    post: u64,
+}
+
+pub const MOSAIC_SAMPLE_PREFIX: &str = "bundleSample:";
+
 impl Program {
-    pub fn read(doc: &ProjectDocument, text: &str) -> Result<Self, InstrumentError> {
+    fn parse(text: &str) -> Result<(Self, Vec<Reference>), InstrumentError> {
         let mut program = Self::default();
         let mut references = Vec::new();
         for line in text.lines() {
@@ -162,12 +172,12 @@ impl Program {
                         .next()
                         .ok_or(InstrumentError::Invalid("Mosaic sample reference"))?;
                     let sample = int("sf2", -1.0)?;
-                    references.push((
-                        unescape(reference)?,
-                        sample,
-                        values("pre", 0.0)?.max(0.0) as u64,
-                        values("post", 0.0)?.max(0.0) as u64,
-                    ));
+                    references.push(Reference {
+                        reference: unescape(reference)?,
+                        index: sample,
+                        pre: values("pre", 0.0)?.max(0.0) as u64,
+                        post: values("post", 0.0)?.max(0.0) as u64,
+                    });
                 }
                 "group" => program.groups.push(Group {
                     gain_db: float("gain", 0.0)?,
@@ -246,21 +256,88 @@ impl Program {
                 return Err(InstrumentError::Invalid("Mosaic zone gain or tuning"));
             }
         }
+        Ok((program, references))
+    }
+
+    pub(super) fn summary(text: &str) -> Result<String, InstrumentError> {
+        let (program, _) = Self::parse(text)?;
+        if program.zones.is_empty() {
+            return Ok("no zones".into());
+        }
+        let held = program.zones.iter().filter(|zone| !zone.release);
+        let roots: BTreeSet<_> = held.clone().map(|zone| zone.root).collect();
+        let layers: BTreeSet<_> = held.map(|zone| zone.velocities).collect();
+        let release = program.zones.iter().filter(|zone| zone.release).count();
+        let steps = program
+            .groups
+            .iter()
+            .map(|group| group.steps)
+            .max()
+            .unwrap_or(1);
+        let count = roots.len();
+        let mut summary = format!("{count} {}", if count == 1 { "root" } else { "roots" });
+        if layers.len() > 1 {
+            summary.push_str(&format!(" × {} velocity layers", layers.len()));
+        }
+        if steps > 1 {
+            summary.push_str(&format!(" · rr {steps}"));
+        }
+        if release > 0 {
+            summary.push_str(&format!(" · release {release}"));
+        }
+        Ok(summary)
+    }
+
+    pub fn read(
+        doc: &ProjectDocument,
+        text: &str,
+        sample_references: &Value,
+    ) -> Result<Self, InstrumentError> {
+        let (mut program, references) = Self::parse(text)?;
         let mut sources = BTreeMap::<MosaicSourceKey, (Arc<Audio>, u16)>::new();
         let mut fonts = BTreeMap::new();
         let mut files = Vec::with_capacity(references.len());
         let mut shares = BTreeMap::new();
-        for (reference, index, pre, post) in references {
-            let path =
-                doc.resolve_sample(reference.strip_prefix("samples:").unwrap_or(&reference))?;
-            let metadata = std::fs::metadata(&path)?;
+        for Reference {
+            reference,
+            index,
+            pre,
+            post,
+        } in references
+        {
+            let reference = if let Some(slot) = reference.strip_prefix(MOSAIC_SAMPLE_PREFIX) {
+                let slot: usize = slot
+                    .parse()
+                    .map_err(|_| InstrumentError::Invalid("Mosaic bundle sample index"))?;
+                sample_references
+                    .get(slot)
+                    .and_then(|sample| sample["sample"].as_str())
+                    .ok_or(InstrumentError::Invalid("Mosaic bundle sample reference"))?
+            } else {
+                reference.strip_prefix("samples:").unwrap_or(&reference)
+            };
+            let staged = (index < 0)
+                .then(|| doc.prepared_audio(Path::new(reference)))
+                .flatten();
+            let (path, disk_bytes, modified) = if let Some(asset) = staged {
+                let info = asset.info();
+                (
+                    asset.path().to_path_buf(),
+                    44 + info.frames as u64 * u64::from(info.channels) * 4,
+                    None,
+                )
+            } else {
+                let path = doc.resolve_sample(reference)?;
+                let metadata = std::fs::metadata(&path)?;
+                (path, metadata.len(), metadata.modified().ok())
+            };
             let key = MosaicSourceKey {
                 canonical_path: path.clone(),
                 font_sample: index,
                 pre_frames: pre,
                 post_frames: post,
-                disk_bytes: metadata.len(),
-                modified: metadata.modified().ok(),
+                disk_bytes,
+                modified,
             };
             if index >= 0 {
                 *shares.entry(path.clone()).or_insert(0_u64) += 1;
@@ -268,24 +345,28 @@ impl Program {
             let (audio, channels) = match sources.entry(key.clone()) {
                 std::collections::btree_map::Entry::Occupied(existing) => existing.get().clone(),
                 std::collections::btree_map::Entry::Vacant(empty) => {
-                    let (sample, channels) = if index < 0 {
-                        Audio::read_with_channels(&path)?
+                    let (sample, channels) = if let Some(asset) = staged {
+                        (Arc::clone(asset.audio()), asset.channels())
+                    } else if index < 0 {
+                        let (sample, channels) = Audio::read_with_channels(&path)?;
+                        (Arc::new(sample), channels)
                     } else {
                         if !fonts.contains_key(&path) {
                             fonts.insert(path.clone(), SoundFont::open(&path)?);
                         }
                         (
-                            fonts
-                                .get_mut(&path)
-                                .unwrap()
-                                .sample(index as u64, pre, post)?,
+                            Arc::new(fonts.get_mut(&path).unwrap().sample(
+                                index as u64,
+                                pre,
+                                post,
+                            )?),
                             1,
                         )
                     };
                     if sample.frames.is_empty() {
                         return Err(InstrumentError::Invalid("Mosaic sample is empty"));
                     }
-                    empty.insert((Arc::new(sample), channels)).clone()
+                    empty.insert((sample, channels)).clone()
                 }
             };
             files.push(MosaicZoneAsset {

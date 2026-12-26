@@ -343,8 +343,17 @@ pub fn open(
     recovery_parent: &Path,
     config: RecordingConfig,
 ) -> Result<(CaptureStream, Recorder), RecordingError> {
+    open_with_manual_tempo(recovery_parent, config, None)
+}
+
+/// Freeze a fixed manual playback tempo for frame-to-beat placement and recovery.
+pub fn open_with_manual_tempo(
+    recovery_parent: &Path,
+    config: RecordingConfig,
+    manual_bpm: Option<f64>,
+) -> Result<(CaptureStream, Recorder), RecordingError> {
     config.validate()?;
-    let mut spool = Spool::open(recovery_parent, &config)?;
+    let mut spool = Spool::open(recovery_parent, &config, manual_bpm)?;
     let directory = spool.directory().to_owned();
     let shared = Arc::new(Shared::new(&config));
     let mut consumers = Vec::with_capacity(config.audio.len());

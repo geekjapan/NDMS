@@ -17,6 +17,13 @@ use crate::spool::{Event, Recording, Take};
 use crate::{MidiMode, RecordingError, SessionSpan};
 
 impl Recording {
+    fn take_tempo(&self, document: &ProjectDocument) -> Result<TempoMap, RecordingError> {
+        Ok(match self.manual_bpm {
+            Some(bpm) => TempoMap::constant(bpm)?,
+            None => TempoMap::from_manifest(document.manifest())?,
+        })
+    }
+
     /// Lands a single take in its original Session slot without saving another bundle.
     pub fn commit_session_slot(
         &self,
@@ -32,7 +39,7 @@ impl Recording {
             return Err(RecordingError::Data("Session take timing"));
         }
         let timeline = Timeline {
-            map: TempoMap::from_manifest(session.document().manifest())?,
+            map: self.take_tempo(session.document())?,
             rate: plan.rate,
         };
         let stop = selected.start_frame.saturating_add(selected.frame_count);
@@ -108,7 +115,7 @@ impl Recording {
         let document = snapshot.document();
         let selected = self.takes.get(self.selected).ok_or(RecordingError::Empty)?;
         let timeline = Timeline {
-            map: TempoMap::from_manifest(document.manifest())?,
+            map: self.take_tempo(document)?,
             rate: self.config.sample_rate,
         };
         let mut manifest = document.manifest().clone();

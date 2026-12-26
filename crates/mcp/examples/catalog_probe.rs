@@ -15,6 +15,10 @@ use ndms_project::ProjectDocument;
 use ndms_session::{DeviceKind, ProjectSession};
 use serde_json::json;
 
+#[path = "support/automation.rs"]
+mod automation;
+#[path = "support/plugins.rs"]
+mod plugins;
 #[path = "support/theme.rs"]
 mod theme;
 
@@ -30,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let document = ProjectDocument::new().with_manifest(json!({
         "formatVersion":39,
+        "master":{"devices":[{"builtinKind":-1,"pluginId":automation::PLUGIN}]},
         "tracks":[{"type":0,"name":"Synthetic catalog scope","devices":[{"builtinKind":28}]}]
     }))?;
     let mut session = ProjectSession::new(document);
@@ -68,6 +73,17 @@ fn publish(
     let stamp = session.stamp();
     let track = session.track_id(0).ok_or("Missing fixture track")?;
     server.enable_transport_commands(true);
+    plugins::publish(server, session);
+    automation::publish(server, session);
+    if server.has_toolset("controllers") {
+        server.set_controller_grants(ndms_mcp::ControllerGrants {
+            share: true,
+            change: true,
+            remove: true,
+            simulate: true,
+            reload_scope: Some(1),
+        });
+    }
     if server.has_toolset("project") {
         let version = ndms_mcp::ProjectVersion::from_metadata(ndms_mcp::VersionMetadata {
             id: "fixture-1",
@@ -102,6 +118,7 @@ fn publish(
             allow_role_delete: true,
         }));
     }
+    server.set_device_actions_generation(Some(stamp.generation));
     if server.has_toolset("core") || server.has_toolset("session") {
         server.set_recorder_requests_enabled(true);
     }
@@ -150,6 +167,8 @@ fn publish(
         server.set_appearance_requests_enabled(true);
         server.set_theme_templates(Some(theme::templates()), None);
         server.set_theme_save_enabled(true);
+        server.set_theme_render_enabled(true);
+        server.set_system_fonts(Some(vec!["Synthetic Font".into()].into()))?;
         server.set_engine_diagnostics(Some(EngineDiagnosticsView {
             stamp,
             sample_rate: 48_000,
@@ -162,6 +181,20 @@ fn publish(
         }))?;
     }
     if server.has_toolset("scripting") {
+        server.set_script_drafts_enabled(true);
+        server.publish_script_source(Some(ndms_mcp::ApprovedUserToolSource {
+            stamp,
+            id: "5c88e6e8-fd2c-49c6-b5a5-3a0a87eeb769".into(),
+            name: "Inventory fixture".into(),
+            slug: "inventory_fixture".into(),
+            patch: false,
+            has_draft: false,
+            read_only: true,
+            source: "tool({name:'Inventory fixture', run(){ return 1; }});".into(),
+            declaration_json:
+                r#"{"name":"Inventory fixture","can":"read","schema":{"type":"object"}}"#.into(),
+        }))?;
+
         let device = session
             .device_id(track, DeviceKind::Audio, 0)
             .ok_or("Missing fixture device")?;
@@ -194,9 +227,31 @@ fn publish(
             }],
             0,
         )?))?;
+        if server.has_toolset("settings") {
+            server.set_file_preview_assets(stamp, &["ndms-sample:inventory-audio".into()])?;
+        }
     }
     let instruments = server.has_toolset("instruments");
-    if instruments || server.has_toolset("session") {
+    server.set_factory_kit_requests_enabled(instruments);
+    if instruments {
+        server.set_rhythm_audition(Some(stamp.generation));
+        use ndms_mcp::{MosaicImportFormat, MosaicImportGrant};
+        server.set_mosaic_import_publication(
+            stamp,
+            &[
+                MosaicImportGrant {
+                    format: MosaicImportFormat::Sf2,
+                    reference: "ndms-mosaic:catalog-sf2".into(),
+                },
+                MosaicImportGrant {
+                    format: MosaicImportFormat::Sfz,
+                    reference: "ndms-mosaic:catalog-sfz".into(),
+                },
+            ],
+        )?;
+        server.set_mosaic_preset_publication(Some((0, &[])), true)?;
+    }
+    if instruments || server.has_toolset("session") || server.has_toolset("devices") {
         let references = if server.has_toolset("library") {
             vec!["ndms-sample:inventory-audio".into()]
         } else {

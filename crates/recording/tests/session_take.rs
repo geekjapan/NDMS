@@ -205,3 +205,73 @@ fn fixed_slot_length_uses_current_meter_and_overrides_global_length() {
     assert_eq!(plan.clip_length(&tempo, START + 15 * 24_000), Some(15.0));
     assert_eq!(plan.clip_length(&tempo, START + 9 * 24_000), Some(8.0));
 }
+
+#[test]
+fn manual_tempo_is_used_for_session_quantization_and_note_placement() {
+    let base = project(1);
+    let mut manifest = base.document().manifest().clone();
+    let lane = json!({"target":6,"points":[{"beat":0.0,"value":120.0}]});
+    manifest["master"]["automation"] = json!([lane]);
+    let mut session = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    session
+        .apply_manual(
+            session.stamp(),
+            &[ndms_session::Command::SetTempo { bpm: 180.0 }],
+        )
+        .unwrap();
+    let plan =
+        SessionTakePlan::new(&session, session.track_id(0).unwrap(), 0, RATE, 63_900).unwrap();
+    assert_eq!((plan.start_frame, plan.stop_frame), (64_000, Some(66_000)));
+    let mut config = configuration(&plan);
+    config.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (mut capture, recorder) = ndms_recording::open_with_manual_tempo(
+        directory.path(),
+        config,
+        session.manual_tempo_bpm(),
+    )
+    .unwrap();
+    assert_eq!(
+        capture.midi.push(
+            plan.stamp.generation,
+            64_000,
+            &[
+                MidiEvent {
+                    frame_offset: 160,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind: MidiEventKind::NoteOn {
+                        note_id: 1,
+                        pitch: 60,
+                        velocity: 80
+                    }
+                },
+                MidiEvent {
+                    frame_offset: 640,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind: MidiEventKind::NoteOff {
+                        note_id: 1,
+                        pitch: 60,
+                        velocity: 0
+                    }
+                },
+            ]
+        ),
+        2
+    );
+    let take = recorder.finish(66_000).unwrap();
+    take.commit_session_slot(&mut session, &plan).unwrap();
+    let note = &session.document().manifest()["tracks"][0]["sessionSlots"][0]["notes"][0];
+    assert!((note["start"].as_f64().unwrap() - 0.01).abs() < 1e-12);
+    assert!((note["length"].as_f64().unwrap() - 0.03).abs() < 1e-12);
+    assert_eq!(
+        session.document().manifest()["master"]["automation"][0],
+        lane
+    );
+}

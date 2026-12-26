@@ -35,12 +35,23 @@ fn destination(session: &ProjectSession, target: SampleDestination) -> String {
             .unwrap_or("Unknown track")
     };
     match target {
+        SampleDestination::Chamber { track, index } => format!(
+            "Chamber impulse response on {} · device {}",
+            track_name(track),
+            index.saturating_add(1)
+        ),
         SampleDestination::SessionAudioSlot { track, scene } => {
             format!("{} · Session scene {}", track_name(track), scene + 1)
         }
         SampleDestination::NewTrack(kind) => format!("New {} track", instrument_name(kind)),
         SampleDestination::Instrument { track, kind } => {
             format!("{} on {}", instrument_name(kind), track_name(track))
+        }
+        SampleDestination::MosaicZone { track, .. } => {
+            format!("New Mosaic zone on {}", track_name(track))
+        }
+        SampleDestination::RhythmVoice { track, voice } => {
+            format!("Rhythm voice {} on {}", voice + 1, track_name(track))
         }
         SampleDestination::RackChain { track, chain } => {
             format!(
@@ -134,6 +145,9 @@ impl Reviews {
                 ui.label(format!("{} · {:.3} s", action.display_name, seconds));
                 ui.label(target);
                 ui.small("If the slot already contains audio, this replaces its source.");
+            } else if matches!(action.destination, SampleDestination::Chamber { .. }) {
+                ui.label(target);
+                ui.small("This selects the sample as the Chamber impulse response.");
             } else {
                 ui.label(format!("{target} · MIDI root {root}"));
             }

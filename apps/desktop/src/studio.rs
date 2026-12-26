@@ -18,6 +18,7 @@ pub(crate) struct StudioState {
     grid: Option<(Stamp, launcher::SessionGrid)>,
     held: Option<launcher::HeldSlot>,
     authoring: authoring::Editor,
+    selection: Option<(Stamp, authoring::Target)>,
 }
 
 #[derive(Default)]
@@ -30,6 +31,7 @@ pub(crate) struct StudioInput {
     pub(crate) open_session_recording: bool,
     pub(crate) stop_session_recording: bool,
     pub(crate) start_playback: bool,
+    selection: Option<authoring::Target>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +75,26 @@ pub(crate) struct StudioSlots {
 }
 
 impl StudioState {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn mcp_selection(&self, session: &ProjectSession) -> Value {
+        if let Some((stamp, target)) = self.selection
+            && stamp == session.stamp()
+        {
+            match target {
+                authoring::Target::Scene(scene) => {
+                    return serde_json::json!({"kind":"scene","track":null,"scene":scene});
+                }
+                authoring::Target::Slot { track, scene } => {
+                    if session.track_index(track).is_some() {
+                        return serde_json::json!({"kind":"slot","track":track,"scene":scene});
+                    }
+                }
+                authoring::Target::Settings => {}
+            }
+        }
+        serde_json::json!({"kind":"none","track":null,"scene":null})
+    }
+
     pub(crate) fn show_session(
         &mut self,
         ui: &mut egui::Ui,
@@ -100,6 +122,13 @@ impl StudioState {
                 grid.show(ui, runtime, stamp, &mut self.held, &mut edit)
             })
             .inner;
+        if let Some(target) = input
+            .selection
+            .or(edit)
+            .filter(|target| !matches!(target, authoring::Target::Settings))
+        {
+            self.selection = Some((stamp, target));
+        }
         if let Some(target) = edit {
             self.authoring.open(session, target);
         }

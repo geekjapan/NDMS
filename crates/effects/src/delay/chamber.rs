@@ -4,6 +4,7 @@
 
 mod algo;
 mod ir;
+pub use ir::encode_user as encode_chamber_ir;
 mod kernel;
 
 use std::sync::Arc;

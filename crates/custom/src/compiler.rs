@@ -11,6 +11,8 @@ mod tests;
 
 use std::fmt;
 
+pub use syntax::{FormulaEdit, LoweredFormula, lower_formula};
+
 use crate::{Error, format::MAX_PARAMETERS};
 
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +59,23 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Diagnostic> {
 
 /// Compiles a replacement while preserving prior parameter IDs at their automation addresses.
 pub fn compile_with_slots(source: &str, prior_slots: &[u32]) -> Result<Vec<u8>, Diagnostic> {
+    compile_program(source, prior_slots, None)
+}
+
+/// Compiles a graph's lowered source and binds its fingerprint to the original editable document.
+pub fn compile_patch(
+    source: &str,
+    prior_slots: &[u32],
+    patch: &str,
+) -> Result<Vec<u8>, Diagnostic> {
+    compile_program(source, prior_slots, Some(patch))
+}
+
+fn compile_program(
+    source: &str,
+    prior_slots: &[u32],
+    patch: Option<&str>,
+) -> Result<Vec<u8>, Diagnostic> {
     if prior_slots.len() > MAX_PARAMETERS
         || prior_slots
             .iter()
@@ -67,7 +86,7 @@ pub fn compile_with_slots(source: &str, prior_slots: &[u32]) -> Result<Vec<u8>, 
     }
     let syntax = syntax::parse(source)?;
     let lowered = lower::build(&syntax, prior_slots)?;
-    let bytes = wire::encode(&lowered);
+    let bytes = wire::encode(&lowered, patch);
     let checked = crate::validate_bytes(&bytes);
     if let Err(error) = checked {
         let at = match error {

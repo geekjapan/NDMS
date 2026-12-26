@@ -54,6 +54,24 @@ struct Graph<'a> {
 }
 
 pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
+    lower(source).map(|(script, _)| script)
+}
+
+/// Check and name an inert tool patch without loading or evaluating JavaScript.
+pub fn validate_tool_patch(source: &str) -> Result<String, ScriptError> {
+    crate::Fingerprint::of(source)?;
+    let (_, meta) = lower(source)?;
+    let name = meta.name.trim();
+    if name.encode_utf16().count() > 48
+        || name.chars().any(char::is_control)
+        || meta.description.chars().count() > 400
+    {
+        return Err(ScriptError::Input("invalid patch name or description"));
+    }
+    Ok(if name.is_empty() { "Patch tool" } else { name }.to_owned())
+}
+
+fn lower(source: &str) -> Result<(String, Meta), ScriptError> {
     let patch: Patch = serde_json::from_str(source)?;
     if patch.format != "nota.patch" || patch.format_version != 1 || patch.kind != "tool" {
         return Err(ScriptError::Input("expected a Nota v1 tool patch"));
@@ -159,7 +177,7 @@ pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
     if output.len() > MAX_SOURCE {
         return Err(ScriptError::Input("compiled source exceeds its size limit"));
     }
-    Ok(output)
+    Ok((output, patch.meta))
 }
 
 impl<'a> Graph<'a> {

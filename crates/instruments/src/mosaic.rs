@@ -3,6 +3,7 @@
 // Adapted from Mosaic.cpp and Mosaic.h at ea4778c2d0b1048340542d955fdaec28642636e7.
 
 mod program;
+pub mod sfz;
 mod soundfont;
 
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
@@ -18,13 +19,42 @@ use crate::dsp::{
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 use self::program::{LoopMode, Program};
-pub use self::program::{MosaicReadback, MosaicSourceKey, MosaicZoneAsset};
+pub use self::program::{MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicZoneAsset};
 
 pub fn read_mosaic_program(
     document: &ProjectDocument,
     text: &str,
 ) -> Result<MosaicReadback, InstrumentError> {
-    Ok(Program::read(document, text)?.readback)
+    Ok(Program::read(document, text, &Value::Null)?.readback)
+}
+
+pub fn mosaic_program_summary(text: &str) -> Result<String, InstrumentError> {
+    Program::summary(text)
+}
+
+pub fn mosaic_program_text(state: Option<&[u8]>) -> Result<&str, InstrumentError> {
+    Ok(mosaic_state(state)?.1)
+}
+
+pub fn with_mosaic_program(state: Option<&[u8]>, text: &str) -> Result<Vec<u8>, InstrumentError> {
+    let (params, _) = mosaic_state(state)?;
+    let size = u32::try_from(text.len())
+        .ok()
+        .filter(|size| *size <= 8 * 1024 * 1024)
+        .ok_or(InstrumentError::Invalid("Mosaic program is too large"))?;
+    let mut bytes = b"MOSC\x01\x00\x00\x00".to_vec();
+    bytes.extend((params.len() as u32 / 4).to_le_bytes());
+    bytes.extend_from_slice(params);
+    bytes.extend(size.to_le_bytes());
+    bytes.extend_from_slice(text.as_bytes());
+    Ok(bytes)
+}
+
+fn mosaic_state(state: Option<&[u8]>) -> Result<(&[u8], &str), InstrumentError> {
+    match state.filter(|state| !state.is_empty()) {
+        Some(state) => read_state(state),
+        None => Ok((&[], "")),
+    }
 }
 
 pub(crate) const REGISTRATION: Registration = Registration {
@@ -407,7 +437,7 @@ pub(crate) struct Mosaic {
 impl Mosaic {
     pub(crate) fn prepare(
         doc: &ProjectDocument,
-        _: &Value,
+        instrument: &Value,
         state: Option<&[u8]>,
         sample_rate: u32,
     ) -> Result<Self, InstrumentError> {
@@ -415,7 +445,7 @@ impl Mosaic {
         let program = if let Some(state) = state {
             let (parameters, text) = read_state(state)?;
             decode_params(parameters, &mut params, true)?;
-            Program::read(doc, text)?
+            Program::read(doc, text, &instrument["mosaicSamples"])?
         } else {
             Program::default()
         };

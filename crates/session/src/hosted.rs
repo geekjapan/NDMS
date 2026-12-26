@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::device;
 use crate::edit::{Candidate, list, object};
-use crate::{DeviceId, DeviceKind, SessionError, TrackId};
+use crate::{DeviceId, DeviceKind, HostedEffect, SessionError, TrackId, identity::Identities};
 
 pub(crate) fn id(node: &Value) -> Result<Option<PluginId>, SessionError> {
     match node.get("pluginId").filter(|value| !value.is_null()) {
@@ -47,7 +47,42 @@ fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
     }
 }
 
+/// Resolve a root hosted effect and require the plug-in identity expected by its owner.
+pub(crate) fn effect_at<'a>(
+    manifest: &'a Value,
+    ids: &Identities,
+    effect: HostedEffect,
+    plugin: PluginId,
+) -> Option<(Option<usize>, usize, &'a Value)> {
+    let (track, index, node) = match effect {
+        HostedEffect::Track(device) => {
+            let pos = ids.device_position(device)?;
+            if pos.kind != DeviceKind::Audio {
+                return None;
+            }
+            (Some(pos.track), pos.index, device::node(manifest, pos))
+        }
+        HostedEffect::Master(index) => (None, index, manifest["master"]["devices"].get(index)?),
+    };
+    (supports(node, DeviceKind::Audio, plugin) && id(node).ok()?? == plugin)
+        .then_some((track, index, node))
+}
+
 impl crate::ProjectSession {
+    pub fn hosted_effect(
+        &self,
+        effect: HostedEffect,
+        plugin: PluginId,
+    ) -> Option<(Option<TrackId>, usize, &Value)> {
+        let (track, index, node) = effect_at(
+            self.document().manifest(),
+            &self.current.ids,
+            effect,
+            plugin,
+        )?;
+        Some((track.and_then(|track| self.track_id(track)), index, node))
+    }
+
     /// Resolve a live hosted device. Instruments have no audio insert slot.
     pub fn hosted_device(
         &self,
@@ -92,6 +127,23 @@ pub(crate) fn insert(
         .device_chain_mut(DeviceKind::Audio)
         .insert(index, DeviceId::new());
     Ok(())
+}
+
+/// Read a bounded, bundle-relative hosted device state without contacting its binary.
+pub fn read_hosted_plugin_state(
+    document: &ndms_project::ProjectDocument,
+    plugin: PluginId,
+    reference: &str,
+) -> Result<PluginState, SessionError> {
+    if !reference.starts_with("plugin-states/") {
+        return Err(SessionError::InvalidEdit("invalid plugin state reference"));
+    }
+    let path = document.resolve_bundle_file(reference)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(32 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(PluginState::from_bytes(plugin, bytes)?)
 }
 
 pub(crate) fn set_state(
@@ -141,5 +193,32 @@ pub(crate) fn set_state(
     edit.document = Cow::Owned(document);
     object(device::get_mut(edit, position)?, "plugin device")?
         .insert("state".into(), json!(reference));
+    Ok(())
+}
+
+/// Check a prepared hosted effect edit against the approved worker and engine limits.
+pub fn validate_hosted_automation(
+    document: &ndms_project::ProjectDocument,
+    track: Option<usize>,
+    slot: usize,
+    plugin: PluginId,
+    sample_rate: u32,
+    sample_offsets: bool,
+    known_parameter: impl Fn(u32) -> bool,
+) -> Result<(), SessionError> {
+    let manifest = document.manifest();
+    let owner = track.map_or(&manifest["master"], |track| &manifest["tracks"][track]);
+    let tempo = ndms_transport::TempoMap::from_manifest(manifest)?;
+    ndms_plugins::automation::compile(
+        owner,
+        Some(slot),
+        plugin,
+        sample_offsets,
+        known_parameter,
+        |beat| tempo.sample_at(beat, sample_rate),
+    )
+    .ok_or(SessionError::InvalidEdit(
+        "hosted automation cannot be played by the approved worker",
+    ))?;
     Ok(())
 }

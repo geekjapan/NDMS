@@ -2,6 +2,8 @@
 
 mod mosaic {
     pub mod fixtures;
+    mod sf2_import;
+    mod sfz;
 }
 
 use std::fs;

@@ -927,6 +927,67 @@ fn loop_record_mode_applies_on_next_pass_and_survives_recovery() {
     assert_saved(recording, "before-boundary.nota", &[&[36, 48, 49], &[50]]);
 }
 
+#[test]
+fn manual_tempo_places_live_and_recovered_arrangement_takes_without_rewriting_the_lane() {
+    const START: u64 = 48_000;
+    let scratch = tempfile::tempdir().unwrap();
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    let lane = json!({"target":6,"points":[{"beat":0.0,"value":90.0}]});
+    manifest["master"]["automation"] = json!([lane]);
+    manifest["tracks"] = json!([{"type":0}]);
+    let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 180.0 }])
+        .unwrap();
+    let bpm = session.manual_tempo_bpm();
+    assert_eq!(bpm, Some(180.0));
+    let mut plan = config();
+    plan.start_frame = START;
+    let (mut stream, recorder) =
+        ndms_recording::open_with_manual_tempo(scratch.path(), plan.clone(), bpm).unwrap();
+    assert_eq!(
+        stream.audio[0].push(plan.generation, START, &[[0.25; 2]; 256]),
+        256
+    );
+    let journal = recorder.directory().to_owned();
+    let take = recorder.finish(START + 256).unwrap();
+
+    let commit = |take: &ndms_recording::Recording, label, expected_beat| {
+        // Recovery can open the authored document without the live override state.
+        let reopened = ProjectSession::new(session.document().clone());
+        assert_eq!(reopened.manual_tempo_bpm(), None);
+        let saved = take
+            .commit(&reopened, reopened.stamp(), &scratch.path().join(label))
+            .unwrap();
+        assert_eq!(
+            saved.manifest()["tracks"][0]["audioClips"][0]["startBeat"],
+            expected_beat
+        );
+        assert_eq!(saved.manifest()["master"]["automation"][0], lane);
+        assert_eq!(
+            TempoMap::from_manifest(saved.manifest())
+                .unwrap()
+                .bpm_at(0.0),
+            90.0
+        );
+    };
+    commit(&take, "live.nota", 3.0);
+    std::fs::remove_file(journal.join("stop.json")).unwrap();
+    let recovered = recover(&journal).unwrap();
+    assert!(recovered.interrupted());
+    commit(&recovered, "recovered.nota", 3.0);
+
+    let (mut stream, recorder) = open(scratch.path(), plan.clone()).unwrap();
+    assert_eq!(
+        stream.audio[0].push(plan.generation, START, &[[0.25; 2]; 256]),
+        256
+    );
+    let take = recorder.finish(START + 256).unwrap();
+    commit(&take, "legacy-clock.nota", 1.5);
+    assert!(ndms_recording::open_with_manual_tempo(scratch.path(), plan, Some(f64::NAN)).is_err());
+}
+
 fn project_loop_recording(cue: u64) -> RecordingConfig {
     let mut plan = config();
     plan.sample_rate = 100;

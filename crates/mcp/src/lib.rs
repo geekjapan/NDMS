@@ -4,15 +4,43 @@
 
 mod appearance;
 mod audio_analysis;
+mod controllers;
+pub use controllers::{ControllerAction, ControllerGrants};
+mod automation_controls;
 mod host_request;
 mod local_catalog;
+mod plugin_tools;
+pub use automation_controls::ApprovedHostedAutomation;
 mod presets;
 pub use presets::{PresetSave, USER_PRESET_LIMIT, UserPreset};
+mod preview;
+pub use preview::FilePreviewAction;
+mod mosaic_import;
 mod project_history;
 mod protocol;
+mod rhythm_audition;
 mod sample_load;
+pub use rhythm_audition::RhythmAudition;
+mod multisample;
+pub use multisample::{
+    GeneratedMultisamplePreset, MultisampleRequest, MultisampleSource, MultisampleWork,
+    PreparedMultisample,
+};
+mod factory_kit;
+pub use factory_kit::{FactoryKitLoad, FactoryKitRequest, PreparedFactoryKitLoad};
+mod mosaic_packs;
+pub use mosaic_packs::{
+    MosaicPackAction, MosaicPresetDocument, MosaicPresetKind, MosaicPresetLoadWork,
+    MosaicPresetPlan, MosaicPresetRow, MosaicPresetSelection, PreparedMosaicPreset, mosaic_escape,
+    mosaic_pack_folders, prepare_mosaic_factory, valid_mosaic_label, valid_mosaic_sample_path,
+    valid_mosaic_storage_directory,
+};
 mod scene_capture;
+mod script_tools;
+pub use script_tools::{ApprovedUserToolSource, ScriptDraft};
 mod server;
+mod theme_preview;
+pub use theme_preview::{ThemePreview, ThemePreviewSurface};
 mod theme_validation;
 mod tools;
 mod user_tool;
@@ -31,12 +59,18 @@ pub use local_catalog::{
     ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
     TempoSource, Timbre,
 };
+pub use mosaic_import::{
+    MosaicImportEdit, MosaicImportFormat, MosaicImportGrant, MosaicImportOptions,
+    MosaicImportRequest, MosaicImportWork, PreparedMosaicImport, prepare_local_mosaic_import,
+};
+pub use plugin_tools::{ApprovedPlugin, PluginAddress, PluginEditorAction, PluginPermissions};
 pub use project_history::{
     ProjectHistoryAction, ProjectHistoryView, ProjectVersion, VersionMetadata,
 };
 pub use sample_load::{PreparedSampleLoad, SampleDestination, SampleLoadRequest, SampleLoadWork};
 pub use server::McpServer;
 pub use theme_validation::{ThemeDraft, theme_template};
+pub use tools::device::{DeviceActionReadback, DeviceActionRequest, DeviceActionTarget};
 pub use tools::midi_routes::{MidiRouteView, SelectedMidiInput, SelectedMidiOutput};
 pub use tools::{
     ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,

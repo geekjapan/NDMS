@@ -725,3 +725,33 @@ fn armed_empty_slot_exposes_record_and_cancel_actions() {
     assert!(clicked.stop_slot_recording);
     assert!(clicked.record_slot.is_none());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[test]
+fn mcp_controller_reports_the_slot_and_scene_selected_by_session_editor_events() {
+    let session = session();
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    let runtime = edit_runtime();
+    assert_eq!(panel.mcp_selection(&session)["kind"], "none");
+    click_session(
+        &ctx,
+        &mut panel,
+        &session,
+        &runtime,
+        "Edit slot on Bass in scene 4",
+    );
+    assert_eq!(
+        panel.mcp_selection(&session),
+        json!({
+            "kind":"slot", "track":session.track_id(0).unwrap(), "scene":3,
+        })
+    );
+    let ctx = edit_context();
+    let mut panel = StudioState::default();
+    click_session(&ctx, &mut panel, &session, &runtime, "Edit scene 1");
+    assert_eq!(
+        panel.mcp_selection(&session),
+        json!({"kind":"scene", "track":null, "scene":0})
+    );
+}

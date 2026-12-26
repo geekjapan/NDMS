@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Device grouping wire names adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_racks::{RackKind, grouping::Family};
+use ndms_session::{Command, DeviceKind, ProjectSession, RackEdit, Stamp};
+use serde_json::{Value, json};
+
+use super::{index, session_error, track_id};
+
+pub(super) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let track = if args["trackId"].as_u64() == Some(0) {
+        None
+    } else {
+        Some(track_id(args)?)
+    };
+    let integer = |field: &str, default: i32| {
+        if args[field].is_null() {
+            Ok(default)
+        } else {
+            args[field]
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| format!("Invalid {field}"))
+        }
+    };
+    if name == "group_devices" {
+        let (kind, index) = session
+            .group_devices(
+                stamp,
+                track,
+                (integer("midiFirst", -1)?, integer("midiCount", 0)?),
+                args["withInstrument"] == true,
+                (integer("fxFirst", -1)?, integer("fxCount", 0)?),
+            )
+            .map_err(session_error)?;
+        return Ok(match kind {
+            RackKind::Instrument => json!({"rackType":"instrument","index":-1}),
+            RackKind::Audio => json!({"rackType":"audio","index":index}),
+            RackKind::Midi => json!({"rackType":"midi","index":index}),
+            RackKind::Drum => unreachable!("grouping cannot produce a Drum Rack"),
+        });
+    }
+
+    if name == "set_effect_rack_chain_instrument" {
+        let kind = integer("instrumentKind", -1)?;
+        let slot = index(args, "deviceIndex")?;
+        let chain = index(args, "chain")?;
+        let Some(rack) = track.and_then(|track| session.device_id(track, DeviceKind::Audio, slot))
+        else {
+            return Ok(json!(false));
+        };
+        let Ok(state) = session.rack_state(rack) else {
+            return Ok(json!(false));
+        };
+        if state.kind != RackKind::Audio
+            || state.chains.get(chain).is_none()
+            || matches!(kind, 3 | 4 | 19 | 20)
+            || !ndms_instruments::REGISTRATIONS
+                .iter()
+                .any(|instrument| instrument.kind == kind)
+        {
+            return Ok(json!(false));
+        }
+        session
+            .apply(
+                stamp,
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetChainInstrument {
+                        chain,
+                        instrument_kind: kind,
+                    },
+                }],
+            )
+            .map_err(session_error)?;
+        return Ok(json!(true));
+    }
+
+    let family = match args["chain"].as_str() {
+        Some("audio") => Family::Effect,
+        Some("midi") => Family::Midi,
+        Some("instrument") => Family::Instrument,
+        _ => return Err("chain must be 'audio', 'midi' or 'instrument'".into()),
+    };
+    let index = if family == Family::Instrument {
+        0
+    } else {
+        usize::try_from(integer("index", 0)?).map_err(|_| "Invalid rack index")?
+    };
+    let result = session
+        .ungroup_rack(stamp, track, family, index)
+        .map_err(session_error)?;
+    Ok(json!({
+        "restored": result.restored,
+        "macrosDropped": result.macros_dropped,
+        "chainMixDropped": result.chain_mix_dropped,
+    }))
+}

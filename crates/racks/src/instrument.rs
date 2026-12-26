@@ -1074,9 +1074,16 @@ fn prepare_source(
         )?)));
     }
     if *kind != 1 {
+        let mut instrument = json!({"kind": kind});
+        if *kind == 17
+            && let Some(address) = address
+        {
+            instrument["mosaicSamples"] =
+                doc.manifest()["tracks"][address.track]["instrument"]["mosaicSamples"].clone();
+        }
         return Ok(Some(Source::Instrument(Instrument::prepare_with_state(
             doc,
-            &json!({"kind": kind}),
+            &instrument,
             state,
             spec.sample_rate,
         )?)));

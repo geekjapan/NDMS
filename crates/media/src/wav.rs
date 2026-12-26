@@ -219,7 +219,14 @@ pub struct WavReader {
 
 impl WavReader {
     pub fn open(file: File) -> Result<Self, MediaError> {
+        Self::open_bounded(file, u64::MAX)
+    }
+
+    pub fn open_bounded(file: File, max_bytes: u64) -> Result<Self, MediaError> {
         let file_size = file.metadata()?.len();
+        if file_size > max_bytes {
+            return Err(MediaError::TooLarge);
+        }
         let mut input = BufReader::new(file);
         let layout = WaveLayout::read(&mut input, file_size)?;
         Ok(Self { input, layout })

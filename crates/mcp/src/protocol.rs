@@ -39,6 +39,10 @@ pub(crate) struct Call {
 
 pub(crate) enum Target {
     Builtin(&'static Tool),
+    Automation(
+        &'static Tool,
+        std::sync::Arc<crate::automation_controls::AutomationPublication>,
+    ),
     Host {
         tool: &'static Tool,
         action: HostAction,
@@ -99,6 +103,7 @@ pub(crate) fn dispatch(
             Access::Models => catalogs.models_visible(),
             Access::SessionView => catalogs.session.is_some(),
             Access::DspSource => !catalogs.dsp_sources.is_empty(),
+            Access::ScriptView => catalogs.script_source.is_some(),
             Access::Meters => catalogs.meters.is_some(),
             Access::AudioInputs => catalogs.audio_inputs.is_some(),
             Access::MidiRoutes => catalogs.midi_routes.is_some(),
@@ -127,14 +132,23 @@ pub(crate) fn dispatch(
                 .diagnostics
                 .is_some_and(|view| view.cpu_load.is_some()),
             Access::MonitorControl => catalogs.monitor_control,
+            Access::AutomationChange => catalogs
+                .host
+                .automation
+                .as_ref()
+                .is_some_and(|grant| grant.enabled(tool.name)),
             Access::HostChange
             | Access::HostDestroy
+            | Access::ControllerView
             | Access::DownloadCatalog
             | Access::AppearanceView
             | Access::SampleInstrumentInfo
             | Access::ProjectHistory
             | Access::UserPresetView
-            | Access::UserPresetChange => catalogs.host.enabled(tool.name),
+            | Access::MosaicPresetView
+            | Access::UserPresetChange
+            | Access::PluginRead
+            | Access::PluginChange => catalogs.host.enabled(tool.name),
             _ => true,
         })
     };
@@ -231,8 +245,34 @@ pub(crate) fn dispatch(
                     .ok_or_else(|| "User presets are not shared".into());
                 return Dispatch::Reply(tool_response(id, result, None));
             }
+            if tool.name == "preview_theme" {
+                return match crate::ThemePreview::parse(&arguments) {
+                    Ok(Ok(preview)) => Dispatch::Project(Call {
+                        id,
+                        target: Target::Host {
+                            tool,
+                            action: HostAction::Theme(crate::ThemeAction::Render(preview)),
+                            version: catalogs.host.version,
+                        },
+                        arguments,
+                        expected,
+                        toolsets: *toolsets,
+                    }),
+                    Ok(Err(validation)) => Dispatch::Reply(tool_response(id, Ok(validation), None)),
+                    Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
+                };
+            }
             if tool.access == Access::AppearanceView {
-                let result = if tool.name == "get_theme" {
+                let result = if tool.name == "list_system_fonts" {
+                    catalogs
+                        .host
+                        .system_fonts
+                        .as_deref()
+                        .map(|names| json!(names))
+                        .ok_or_else(|| {
+                            "The owner has not shared installed font families".to_owned()
+                        })
+                } else if tool.name == "get_theme" {
                     catalogs
                         .host
                         .theme_templates
@@ -254,6 +294,34 @@ pub(crate) fn dispatch(
                         .ok_or_else(|| "The owner has not published the desktop appearance".into())
                 };
                 return Dispatch::Reply(tool_response(id, result, None));
+            }
+            if matches!(
+                tool.name,
+                "list_mosaic_presets" | "load_mosaic_preset" | "scan_sample_packs"
+            ) {
+                let library = catalogs
+                    .host
+                    .mosaic_presets
+                    .as_ref()
+                    .expect("enabled Mosaic library");
+                if tool.access == Access::MosaicPresetView {
+                    return Dispatch::Reply(tool_response(id, Ok(library.query()), None));
+                }
+                return match crate::mosaic_packs::parse(tool.name, &arguments, library) {
+                    Ok(Some(action)) => Dispatch::Project(Call {
+                        id,
+                        target: Target::Host {
+                            tool,
+                            action: HostAction::MosaicPack(action),
+                            version: catalogs.host.version,
+                        },
+                        arguments,
+                        expected,
+                        toolsets: *toolsets,
+                    }),
+                    Ok(None) => Dispatch::Reply(tool_response(id, Ok(json!(-1)), None)),
+                    Err(message) => Dispatch::Reply(tool_response(id, Err(message.into()), None)),
+                };
             }
             if tool.access == Access::DownloadCatalog {
                 let result = catalogs
@@ -280,7 +348,11 @@ pub(crate) fn dispatch(
                     Err(result) => Dispatch::Reply(tool_response(id, Ok(result), None)),
                 };
             }
-            if matches!(tool.access, Access::HostChange | Access::HostDestroy) {
+            if matches!(
+                tool.access,
+                Access::ControllerView | Access::HostChange | Access::HostDestroy
+            ) || (tool.name == "set_mosaic_zone" && arguments["sampleFile"].is_string())
+            {
                 return match host_request::parse(tool.name, &arguments, toolsets, &catalogs.host) {
                     Ok(action) => Dispatch::Project(Call {
                         id,
@@ -310,6 +382,14 @@ pub(crate) fn dispatch(
                     arguments,
                 };
             }
+            let target = if (tool.access == Access::AutomationChange
+                || matches!(tool.name, "describe_device" | "set_automation_points"))
+                && let Some(grant) = &catalogs.host.automation
+            {
+                Target::Automation(tool, grant.clone())
+            } else {
+                target
+            };
             return Dispatch::Project(Call {
                 id,
                 target,
@@ -332,10 +412,31 @@ impl Call {
         published: &LocalCatalogs,
         mut owner: impl FnMut(&ProjectSession, TransportCommand) -> Result<TransportView, String>,
     ) -> Value {
-        let Target::Builtin(tool) = self.target else {
-            unreachable!("user tools dispatch through the owner approval")
+        let (tool, automation) = match &self.target {
+            Target::Builtin(tool) => (*tool, None),
+            Target::Automation(tool, grant) => (
+                *tool,
+                published
+                    .host
+                    .automation
+                    .as_ref()
+                    .filter(|owner| std::sync::Arc::ptr_eq(grant, owner))
+                    .map(AsRef::as_ref),
+            ),
+            _ => unreachable!("user tools dispatch through the owner approval"),
         };
         let result = match tool.access {
+            Access::Read if tool.name == "describe_device" => automation
+                .and_then(|grant| grant.describe(&self.arguments, session))
+                .unwrap_or_else(|| {
+                    tools::query(
+                        tool.name,
+                        &self.arguments,
+                        session,
+                        *transport,
+                        published.loop_record_replace,
+                    )
+                }),
             Access::Read => tools::query(
                 tool.name,
                 &self.arguments,
@@ -343,6 +444,21 @@ impl Call {
                 *transport,
                 published.loop_record_replace,
             ),
+            Access::AutomationChange if self.expected.or(observed) != Some(session.stamp()) => {
+                Err("Stale project generation or revision. Read get_overview and retry.".into())
+            }
+            Access::AutomationChange => automation
+                .ok_or_else(|| "The owner has not shared this automation operation".into())
+                .and_then(|grant| grant.run(tool.name, &self.arguments, session, session.stamp())),
+            Access::PluginChange if self.expected.or(observed) != Some(session.stamp()) => {
+                Err("Stale project generation or revision. Read get_overview and retry.".into())
+            }
+            Access::PluginRead | Access::PluginChange => published
+                .host
+                .plugins
+                .as_ref()
+                .ok_or_else(|| "The owner has not shared the plug-in catalog".into())
+                .and_then(|plugins| plugins.run(tool.name, &self.arguments, session)),
             Access::UserPresetChange if self.expected.or(observed) != Some(session.stamp()) => {
                 Err("Stale project generation or revision. Read get_overview and retry.".into())
             }
@@ -357,6 +473,11 @@ impl Call {
             }
             Access::Change | Access::Destroy | Access::MonitorControl => {
                 match self.expected.or(observed) {
+                    Some(stamp)
+                        if stamp == session.stamp() && tool.name == "set_automation_points" =>
+                    {
+                        tools::automation::set_points(&self.arguments, session, stamp, automation)
+                    }
                     Some(stamp) if stamp == session.stamp() => tools::edit(
                         tool.name,
                         &self.arguments,
@@ -427,6 +548,11 @@ impl Call {
                 crate::sample_load::info(tool.name, &self.arguments, session, &published.host)
             }
             Access::SampleInstrumentInfo => Err("Sample instrument metadata is not shared".into()),
+            Access::ScriptView => published
+                .script_source
+                .as_ref()
+                .ok_or_else(|| "User tool source is not shared".into())
+                .and_then(|view| view.query(tool.name, &self.arguments, session.stamp())),
             Access::DspSource => {
                 tools::dsp_source::read(&self.arguments, session, &published.dsp_sources)
             }
@@ -447,9 +573,11 @@ impl Call {
             }
             Access::HostChange
             | Access::HostDestroy
+            | Access::ControllerView
             | Access::DownloadCatalog
             | Access::AppearanceView
             | Access::UserPresetView
+            | Access::MosaicPresetView
             | Access::Reference
             | Access::Samples
             | Access::Models => {
@@ -489,6 +617,45 @@ fn tool_result(result: Result<Value, String>, stamp: Option<Stamp>) -> Value {
     let mut result = json!({"content": [{"type": "text", "text": text}], "isError": is_error});
     if let Some(stamp) = stamp {
         result["_meta"] = json!({(STAMP_KEY): stamp});
+    }
+    result
+}
+
+pub(crate) fn content_response(
+    id: Value,
+    result: Result<Vec<Value>, crate::HostRequestError>,
+    stamp: Stamp,
+) -> Value {
+    match result {
+        Ok(content) => success(
+            id,
+            json!({
+                "content":content, "isError":false, "_meta":{(STAMP_KEY):stamp},
+            }),
+        ),
+        Err(error) => tool_response(id, Err(error.message().into()), Some(stamp)),
+    }
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or_default();
+        let c = chunk.get(2).copied().unwrap_or_default();
+        result.push(DIGITS[(a >> 2) as usize] as char);
+        result.push(DIGITS[((a & 3) << 4 | b >> 4) as usize] as char);
+        result.push(if chunk.len() > 1 {
+            DIGITS[((b & 15) << 2 | c >> 6) as usize] as char
+        } else {
+            '='
+        });
+        result.push(if chunk.len() > 2 {
+            DIGITS[(c & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     result
 }

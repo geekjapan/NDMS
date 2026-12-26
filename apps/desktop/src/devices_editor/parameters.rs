@@ -21,6 +21,17 @@ pub(super) struct Parameter {
 }
 
 impl Parameter {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) fn normalized(&self) -> Option<f64> {
+        (self.value.is_finite() && self.high > self.low)
+            .then(|| ((self.value - self.low) / (self.high - self.low)).clamp(0.0, 1.0))
+    }
+
     fn show(&self, ui: &mut Ui, changed: impl FnOnce(usize, f64)) {
         let label = if self.unit.is_empty() {
             Cow::Borrowed(self.name.as_ref())

@@ -100,10 +100,20 @@ pub fn primary_button(label: impl Into<String>) -> Button<'static> {
         .min_size(Vec2::new(0.0, 30.0))
 }
 
-pub fn install(ctx: &egui::Context) {
+fn builtin_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let proportional = fonts.families[&FontFamily::Proportional].clone();
     fonts.families.insert(display_family(), proportional);
+    fonts
+}
+
+pub(crate) fn install_offscreen(ctx: &egui::Context, classic: bool) {
+    ctx.set_fonts(builtin_fonts());
+    apply(ctx, classic);
+}
+
+pub fn install(ctx: &egui::Context) {
+    let mut fonts = builtin_fonts();
 
     #[cfg(target_os = "macos")]
     {

@@ -619,6 +619,45 @@ pub(crate) struct Rhythm {
     rng: u32,
 }
 
+pub fn render_rhythm_voice(
+    document: &ProjectDocument,
+    track: &Value,
+    voice: u8,
+    velocity: f32,
+) -> Result<Audio, InstrumentError> {
+    const RATE: u32 = 48_000;
+    const FRAMES: usize = RATE as usize * 6;
+    let instrument = &track["instrument"];
+    let index = usize::from(voice);
+    if track["type"].as_i64() != Some(1)
+        || instrument["kind"].as_i64() != Some(12)
+        || instrument["pluginId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        || instrument["bypassed"] == true
+        || index >= PADS
+        || !(0.0..=1.0).contains(&velocity)
+    {
+        return Err(InstrumentError::Invalid("Rhythm audition target"));
+    }
+    let state = crate::load_state(document, instrument)?;
+    let mut rhythm = Rhythm::prepare(document, instrument, state.as_deref(), RATE)?;
+    if velocity > 0.0 {
+        rhythm.trigger(index, velocity);
+    }
+    let mut frames = vec![[0.0; 2]; FRAMES];
+    rhythm.render(&mut frames);
+    let last = frames
+        .iter()
+        .rposition(|frame| frame[0].abs().max(frame[1].abs()) > 1e-5)
+        .unwrap_or(0);
+    frames.truncate((last + RATE as usize / 40).min(FRAMES));
+    Ok(Audio {
+        sample_rate: RATE,
+        frames,
+    })
+}
+
 impl Rhythm {
     pub(crate) fn prepare(
         doc: &ProjectDocument,
@@ -647,7 +686,7 @@ impl Rhythm {
                     .ok_or(InstrumentError::Invalid("Rhythm pad sample path"))?;
                 samples[index] = !optional(item, "synth", Value::as_bool)?.unwrap_or(false);
                 if samples[index] {
-                    let audio = Audio::read(&doc.resolve_sample(reference)?)?;
+                    let audio = crate::sample_audio(doc, reference)?.as_ref().clone();
                     if audio.frames.is_empty() || audio.sample_rate == 0 {
                         return Err(InstrumentError::Invalid("empty Rhythm pad sample"));
                     }

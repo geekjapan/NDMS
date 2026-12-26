@@ -232,10 +232,7 @@ mod tests {
         let mut app = Desktop::initialize(&ctx, vec![], Some(path), None, Default::default());
         let session = &app.workspace.as_ref().unwrap().session;
         let stamp = session.stamp();
-        let origin = super::super::Origin {
-            stamp,
-            document: session.document().clone(),
-        };
+        let origin = super::super::Origin::from_session(session);
         let plan = RecordingConfig {
             generation: stamp.generation,
             sample_rate: 48_000,
@@ -273,10 +270,7 @@ mod tests {
         let event_log = journal.join("events.jsonl");
         let preserved_events = std::fs::read(&event_log).unwrap();
         assert!(!preserved_events.is_empty());
-        let replacement_origin = super::super::Origin {
-            stamp,
-            document: origin.document.clone(),
-        };
+        let replacement_origin = super::super::Origin::from_session(session);
         let finished = Finished {
             origin,
             recording,

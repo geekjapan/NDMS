@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Format and matching adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
+// The bundled X-Touch Mini profile comes from Nota ea4778c, src/managed/Nota.App/Controllers/Profiles.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::mapping::{Control, Kind};
+
+mod runtime;
+pub(super) use runtime::Runtime;
+
+pub(super) const MIXER_ID: &str = "midi-mixer";
+pub(super) const MIXER_NAME: &str = "MIDI Mixer";
+const MAX_FILES: usize = 16;
+const MAX_BYTES: u64 = 64 * 1024;
+const MAX_CONTROLS: usize = 128;
+const MAX_PATTERNS: usize = 16;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Mode {
+    #[default]
+    Device,
+    Volume,
+    Pan,
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Fader(usize),
+    Knob(usize),
+    MasterFader,
+    Bank(isize),
+    Mode(Mode),
+    Free,
+}
+
+#[derive(Clone, Copy)]
+enum Encoder {
+    Absolute,
+    Twos,
+    SignBit,
+    Offset,
+    OffsetDirection,
+}
+
+#[derive(Clone, Copy)]
+struct Declaration {
+    role: Role,
+    encoder: Encoder,
+}
+
+struct PortPattern {
+    text: String,
+    start: bool,
+    end: bool,
+}
+
+impl PortPattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let start = pattern.starts_with('^');
+        let text = pattern.strip_prefix('^').unwrap_or(pattern);
+        let end = text.ends_with('$');
+        let text = text.strip_suffix('$').unwrap_or(text);
+        // shortcut: only literal names and anchors, extend when a bounded regex engine is approved
+        if text.is_empty()
+            || text.len() > 128
+            || !text
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b" -_:".contains(&ch))
+        {
+            return None;
+        }
+        Some(Self {
+            text: text.to_ascii_lowercase(),
+            start,
+            end,
+        })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        match (self.start, self.end) {
+            (true, true) => name == self.text,
+            (true, false) => name.starts_with(&self.text),
+            (false, true) => name.ends_with(&self.text),
+            (false, false) => name.contains(&self.text),
+        }
+    }
+}
+
+pub(super) struct Profile {
+    pub id: String,
+    pub name: String,
+    source: String,
+    user: bool,
+    pickup: bool,
+    patterns: Vec<PortPattern>,
+    controls: BTreeMap<Control, Declaration>,
+}
+
+#[derive(Default)]
+pub(super) struct ProfileFiles {
+    revision: u64,
+    files: Vec<SelectedFile>,
+    selection_warnings: Vec<String>,
+}
+
+impl ProfileFiles {
+    pub fn select(&mut self, mut paths: Vec<PathBuf>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.files.clear();
+        self.selection_warnings.clear();
+        paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+        paths.dedup();
+        if paths.len() > MAX_FILES {
+            self.selection_warnings
+                .push(format!("Choose at most {MAX_FILES} profile files."));
+            return;
+        }
+        for path in paths {
+            match SelectedFile::new(&path) {
+                Ok(file) => self.files.push(file),
+                Err(error) => self
+                    .selection_warnings
+                    .push(format!("{}: {error}", file_label(&path))),
+            }
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn scope(&self) -> Option<u64> {
+        (!self.files.is_empty()).then_some(self.revision)
+    }
+}
+
+struct SelectedFile {
+    name: OsString,
+    #[cfg(unix)]
+    parent: std::os::fd::OwnedFd,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| {
+            name.to_string_lossy()
+                .chars()
+                .take(128)
+                .filter(|ch| !ch.is_control())
+                .collect()
+        })
+        .unwrap_or_else(|| "Profile".into())
+}
+
+impl SelectedFile {
+    fn new(path: &Path) -> Result<Self, &'static str> {
+        let name = path
+            .file_name()
+            .filter(|_| path.is_absolute())
+            .map(std::ffi::OsStr::to_os_string)
+            .ok_or("Choose a JSON profile file.")?;
+        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        let label = name.to_string_lossy();
+        if !extension.eq_ignore_ascii_case("json")
+            || label.eq_ignore_ascii_case("pages.json")
+            || label.eq_ignore_ascii_case("overrides.json")
+        {
+            return Err("Expected a controller profile JSON file.");
+        }
+        #[cfg(unix)]
+        let parent = {
+            use rustix::fs::{Mode, OFlags, open};
+            open(
+                path.parent().ok_or("Choose a JSON profile file.")?,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| "Profile folder is unavailable.")?
+        };
+        Ok(Self {
+            name,
+            #[cfg(unix)]
+            parent,
+            #[cfg(not(unix))]
+            path: path.to_owned(),
+        })
+    }
+
+    fn open(&self) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            openat(
+                &self.parent,
+                self.name.as_os_str(),
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY
+                    | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map(File::from)
+            .map_err(Into::into)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            if !std::fs::symlink_metadata(&self.path)?.is_file() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.path)
+        }
+    }
+
+    fn read(&self) -> Result<Vec<u8>, &'static str> {
+        let file = self.open().map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => "Profile file is missing.",
+            _ => "Profile file could not be opened as a regular file.",
+        })?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| "Cannot inspect profile file.")?;
+        if !metadata.is_file() {
+            return Err("Expected a regular file.");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err("Expected a regular file.");
+            }
+        }
+        if metadata.len() > MAX_BYTES {
+            return Err("Profile exceeds 64 KiB.");
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Cannot read profile file.")?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("Profile exceeds 64 KiB.");
+        }
+        Ok(bytes)
+    }
+}
+
+pub(super) struct Catalog {
+    profiles: Vec<Arc<Profile>>,
+    pub warnings: Vec<String>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self::load(&ProfileFiles::default())
+    }
+}
+
+impl Catalog {
+    pub fn load(files: &ProfileFiles) -> Self {
+        let mut catalog = Self {
+            profiles: Vec::new(),
+            warnings: files.selection_warnings.clone(),
+        };
+        for file in &files.files {
+            let label = file_label(Path::new(&file.name));
+            match file.read() {
+                Ok(bytes) => catalog.add(&bytes, &label, true),
+                Err(error) => catalog.warnings.push(format!("{label}: {error}")),
+            }
+        }
+        catalog.add(
+            include_bytes!("profiles/behringer.x-touch-mini.json"),
+            "behringer.x-touch-mini.json",
+            false,
+        );
+        catalog
+    }
+
+    fn add(&mut self, bytes: &[u8], label: &str, user: bool) {
+        let mut warn = |warning: &str| self.warnings.push(format!("{label}: {warning}"));
+        let profile = match parse(bytes, user, &mut warn) {
+            Ok(profile) => profile,
+            Err(error) => return warn(error),
+        };
+        if self
+            .profiles
+            .iter()
+            .any(|existing| existing.id == profile.id)
+        {
+            if user {
+                warn("Duplicate profile ID.");
+            }
+            return;
+        }
+        self.profiles.push(Arc::new(profile));
+    }
+
+    pub fn explicit(&self, id: &str) -> Option<&Arc<Profile>> {
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    pub fn matched(&self, name: &str) -> Option<&Arc<Profile>> {
+        let name = name.to_ascii_lowercase();
+        self.profiles.iter().find(|profile| {
+            profile
+                .patterns
+                .iter()
+                .any(|pattern| pattern.matches(&name))
+        })
+    }
+
+    pub fn show_assignment(&self, ui: &mut eframe::egui::Ui, runtime: &mut Runtime) {
+        ui.horizontal_wrapped(|ui| {
+            let active = runtime.active.as_ref().map(|profile| profile.name.as_str());
+            let label = match runtime.choice.as_deref() {
+                None => active.map_or_else(|| "Auto".into(), |name| format!("Auto · {name}")),
+                Some("none") => "Plain MIDI".into(),
+                Some(MIXER_ID) => MIXER_NAME.into(),
+                Some(_) => active.unwrap_or("Profile unavailable").into(),
+            };
+            eframe::egui::ComboBox::from_id_salt("controller-profile")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut runtime.choice, None, "Auto");
+                    ui.selectable_value(&mut runtime.choice, Some("none".into()), "Plain MIDI");
+                    ui.selectable_value(&mut runtime.choice, Some(MIXER_ID.into()), MIXER_NAME);
+                    for profile in &self.profiles {
+                        ui.selectable_value(
+                            &mut runtime.choice,
+                            Some(profile.id.clone()),
+                            &profile.name,
+                        );
+                    }
+                });
+            runtime.show_knob_mode(ui);
+        });
+    }
+
+    pub fn response(&self) -> Value {
+        let mut profiles = vec![json!({
+            "id": MIXER_ID, "name": MIXER_NAME, "origin": "shipped", "protocol": "generic", "source": "",
+        })];
+        profiles.extend(self.profiles.iter().map(|profile| {
+            json!({
+                "id": profile.id, "name": profile.name,
+                "origin": if profile.user { "user" } else { "shipped" },
+                "protocol": "generic", "source": profile.source,
+            })
+        }));
+        json!({"profiles": profiles, "warnings": self.warnings})
+    }
+}
+
+fn parse(bytes: &[u8], user: bool, warn: &mut impl FnMut(&str)) -> Result<Profile, &'static str> {
+    let root: Value = serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+        .map_err(|_| "Invalid profile JSON.")?;
+    if root["format"].as_u64() != Some(1) {
+        return Err("Expected profile format 1.");
+    }
+    let id = root["id"]
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 80
+                && !id.starts_with('.')
+                && id.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte)
+                })
+                && !matches!(*id, "auto" | "none" | MIXER_ID)
+        })
+        .ok_or("Invalid or reserved profile ID.")?;
+    let name = text(&root["name"], 128).ok_or("Expected a profile name.")?;
+    let source = text(&root["source"], 512);
+    if !user && source.is_none() {
+        return Err("Shipped profiles require a source.");
+    }
+    if root
+        .get("protocol")
+        .is_some_and(|protocol| protocol != "generic")
+    {
+        return Err("Only the generic protocol is supported.");
+    }
+    let patterns = root["match"]["portNames"]
+        .as_array()
+        .ok_or("Expected match.portNames.")?;
+    if patterns.len() > MAX_PATTERNS {
+        return Err("Too many port-name patterns.");
+    }
+    let patterns: Vec<_> = patterns
+        .iter()
+        .filter_map(|pattern| {
+            let pattern = pattern.as_str().and_then(PortPattern::parse);
+            if pattern.is_none() {
+                warn("Skipped port pattern. Use a literal name with optional ^ or $ anchors.");
+            }
+            pattern
+        })
+        .collect();
+    if patterns.is_empty() {
+        return Err("No supported port-name pattern.");
+    }
+    for key in ["init", "release", "claimAll"] {
+        if root.get(key).is_some() {
+            warn(&format!("Ignored unsupported {key} field."));
+        }
+    }
+    if root["match"].get("identity").is_some() {
+        warn("Ignored MIDI identity matching.");
+    }
+    let mut controls = BTreeMap::new();
+    if let Some(entries) = root["controls"].as_array() {
+        if entries.len() > MAX_CONTROLS {
+            return Err("Too many profile controls.");
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            match declaration(entry) {
+                Ok((control, decl)) => {
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        controls.entry(control)
+                    {
+                        slot.insert(decl);
+                    } else {
+                        warn(&format!("Control {}: duplicate MIDI address.", index + 1));
+                    }
+                    if ["feedback", "motorised"]
+                        .iter()
+                        .any(|key| entry.get(key).is_some())
+                    {
+                        warn(&format!(
+                            "Control {}: ignored feedback or motorisation.",
+                            index + 1
+                        ));
+                    }
+                }
+                Err(error) => warn(&format!("Control {}: {error}", index + 1)),
+            }
+        }
+    } else if root.get("controls").is_some() {
+        return Err("Expected an array of controls.");
+    }
+    if !controls.values().any(|decl| {
+        matches!(
+            decl.role,
+            Role::Fader(_) | Role::Knob(_) | Role::MasterFader
+        )
+    }) {
+        return Err("Profile has no supported mixer controls.");
+    }
+    Ok(Profile {
+        id: id.into(),
+        name: name.into(),
+        source: source.unwrap_or_default().into(),
+        user,
+        pickup: root["pickup"] != false,
+        patterns,
+        controls,
+    })
+}
+
+fn text(value: &Value, max: usize) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
+}
+
+fn declaration(entry: &Value) -> Result<(Control, Declaration), &'static str> {
+    let index = |max| {
+        entry["index"]
+            .as_u64()
+            .filter(|i| (1..=max).contains(i))
+            .map(|i| i as usize - 1)
+            .ok_or("Invalid one-based role index.")
+    };
+    if entry.get("roleLeft").is_some()
+        || entry.get("command").is_some()
+        || entry.get("commandLeft").is_some()
+    {
+        return Err("Two-way and command roles are unsupported.");
+    }
+    let role = match entry["role"].as_str() {
+        Some("fader") => Role::Fader(index(8)?),
+        Some("knob") => Role::Knob(index(8)?),
+        Some("master-fader") => Role::MasterFader,
+        Some("bank-next") => Role::Bank(8),
+        Some("bank-prev") => Role::Bank(-8),
+        Some("mode-device") => Role::Mode(Mode::Device),
+        Some("mode-volume") => Role::Mode(Mode::Volume),
+        Some("mode-pan") => Role::Mode(Mode::Pan),
+        Some("button" | "pad") => {
+            index(128)?;
+            Role::Free
+        }
+        _ => return Err("Unsupported mixer role."),
+    };
+    let (kind, limit) = match entry["message"].as_str() {
+        Some("cc") => (Kind::Cc, 120),
+        Some("note") => (Kind::Note, 128),
+        _ => return Err("Only CC and note messages are supported."),
+    };
+    let number = entry["number"]
+        .as_u64()
+        .filter(|n| *n < limit)
+        .ok_or("Invalid MIDI number.")? as u8;
+    let channel = entry["channel"]
+        .as_u64()
+        .filter(|c| (1..=16).contains(c))
+        .ok_or("Invalid MIDI channel.")? as u8
+        - 1;
+    let encoder = match entry.get("encoder").map(Value::as_str) {
+        None | Some(Some("absolute")) => Encoder::Absolute,
+        Some(Some("relative-twos")) if kind == Kind::Cc => Encoder::Twos,
+        Some(Some("relative-signbit")) if kind == Kind::Cc => Encoder::SignBit,
+        Some(Some("relative-offset")) if kind == Kind::Cc => Encoder::Offset,
+        Some(Some("relative-offset-direction")) if kind == Kind::Cc => Encoder::OffsetDirection,
+        _ => return Err("Unsupported encoder mode."),
+    };
+    Ok((
+        Control {
+            kind,
+            channel,
+            number,
+        },
+        Declaration { role, encoder },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_loader_orders_first_user_match_then_shipped_fallback() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let new_profile = |id, name, pattern, number| {
+            json!({
+                "format":1, "id":id, "name":name, "match":{"portNames":[pattern]},
+                "controls":[{"role":"fader","index":1,"message":"cc","channel":1,"number":number}]
+            })
+        };
+        let first = directory.path().join("a.json");
+        let later = directory.path().join("z.json");
+        std::fs::write(
+            &first,
+            new_profile("behringer.x-touch-mini", "Local", "^X-Touch Mini", 3).to_string(),
+        )?;
+        std::fs::write(
+            &later,
+            new_profile("fixture.overlap", "Overlap", "mini$", 6).to_string(),
+        )?;
+        let mut files = ProfileFiles::default();
+        files.select(vec![later, first.clone()]);
+        let catalog = Catalog::load(&files);
+        assert!(catalog.warnings.is_empty());
+        assert_eq!(catalog.matched("x-TOUCH mini").unwrap().name, "Local");
+        assert_eq!(catalog.matched("Other Mini").unwrap().name, "Overlap");
+        assert_eq!(catalog.response()["profiles"].as_array().unwrap().len(), 3);
+        files.select(vec![]);
+        let catalog = Catalog::load(&files);
+        assert_eq!(
+            catalog.matched("x-touch mini").unwrap().name,
+            "Behringer X-Touch Mini"
+        );
+        assert!(catalog.matched("Other Mini").is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_loader_refuses_replacement_links_and_oversized_files() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let approved = directory.path().join("approved.json");
+        let adjacent = directory.path().join("unselected.json");
+        std::fs::write(&adjacent, b"{}")?;
+        let mut files = ProfileFiles::default();
+        files.select(vec![approved.clone()]);
+        std::os::unix::fs::symlink(&adjacent, &approved)?;
+        assert_eq!(
+            Catalog::load(&files).warnings,
+            ["approved.json: Profile file could not be opened as a regular file."],
+        );
+        std::fs::remove_file(&approved)?;
+        let large = File::create(approved)?;
+        large.set_len(MAX_BYTES + 1)?;
+        assert_eq!(
+            Catalog::load(&files).warnings,
+            ["approved.json: Profile exceeds 64 KiB."]
+        );
+        Ok(())
+    }
+}

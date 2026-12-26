@@ -5,13 +5,13 @@
 use std::fs::File;
 use std::io::Read;
 
-use ndms_custom::{Kind, Parameter, ProgramDigest, SavedState, compiler, inspect_bytes};
+use ndms_custom::{Kind, Parameter, ProgramDigest, SavedState, inspect_bytes};
 use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object};
-use crate::{Command, DeviceId, DeviceKind, SessionError, device};
+use crate::{Command, DeviceId, DeviceKind, SessionError, device, device_patch};
 
 const SCRIPT_LIMIT: usize = 256 * 1024;
 const STATE_LIMIT: usize = 1024;
@@ -162,7 +162,7 @@ fn set_device_source(
     let prior = if let Some(old_state) = &old_state {
         let previous = source_file(&edit.document, &edit.manifest, old_state)?;
         let (previous_source, slots) = split_slots(&previous)?;
-        let old_program = inspect_bytes(&compiler::compile_with_slots(previous_source, &slots)?)?;
+        let old_program = inspect_bytes(&device_patch::compile(previous_source, &slots)?)?;
         if old_program.kind != kind {
             return Err(SessionError::InvalidEdit(
                 "saved custom program differs from the device kind",
@@ -172,7 +172,7 @@ fn set_device_source(
     } else {
         Vec::new()
     };
-    let program = inspect_bytes(&compiler::compile_with_slots(source, &prior)?)?;
+    let program = inspect_bytes(&device_patch::compile(source, &prior)?)?;
     if program.kind != kind {
         return Err(SessionError::InvalidEdit(
             "custom program kind differs from the device kind",
@@ -264,7 +264,7 @@ fn set_device_parameter(
     ))?;
     let source = source_file(&edit.document, &edit.manifest, &saved)?;
     let (source, slots) = split_slots(&source)?;
-    let program = inspect_bytes(&compiler::compile_with_slots(source, &slots)?)?;
+    let program = inspect_bytes(&device_patch::compile(source, &slots)?)?;
     if program.kind != kind {
         return Err(SessionError::InvalidEdit(
             "saved custom program differs from the device kind",

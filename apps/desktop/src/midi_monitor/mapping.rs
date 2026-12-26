@@ -194,7 +194,7 @@ fn project_path(session: &ProjectSession) -> Option<&str> {
         .filter(|path| !path.is_empty())
 }
 
-fn tracks(session: &ProjectSession) -> &[Value] {
+pub(super) fn tracks(session: &ProjectSession) -> &[Value] {
     crate::song::array(&session.document().manifest()["tracks"])
 }
 
@@ -244,6 +244,41 @@ pub(super) struct Binding {
     pub control: Control,
     parameter: Parameter,
     scope: Scope,
+    #[serde(default)]
+    pub range: MappingRange,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) struct MappingRange {
+    pub min: f64,
+    pub max: f64,
+    pub invert: bool,
+}
+
+impl Default for MappingRange {
+    fn default() -> Self {
+        Self {
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        }
+    }
+}
+
+impl MappingRange {
+    fn apply(self, value: f64) -> f64 {
+        let value = if self.invert { 1.0 - value } else { value };
+        self.min + value * (self.max - self.min)
+    }
+
+    fn unapply(self, value: f64) -> f64 {
+        let span = self.max - self.min;
+        if span == 0.0 {
+            return 0.0;
+        }
+        let value = ((value - self.min) / span).clamp(0.0, 1.0);
+        if self.invert { 1.0 - value } else { value }
+    }
 }
 
 impl Binding {
@@ -301,7 +336,12 @@ pub(super) struct Preferences {
 
 impl Preferences {
     pub fn validate(&mut self) {
-        self.bindings.retain(|binding| {
+        self.bindings.retain_mut(|binding| {
+            let normalized = 0.0..=1.0;
+            if !normalized.contains(&binding.range.min) || !normalized.contains(&binding.range.max)
+            {
+                binding.range = MappingRange::default();
+            }
             binding.control.is_valid()
                 && !matches!(binding.scope, Scope::Fixed { location: None, .. })
         });
@@ -361,7 +401,35 @@ impl Preferences {
             control,
             parameter,
             scope,
+            range: MappingRange::default(),
         });
+    }
+
+    pub fn binding(
+        &self,
+        port: &Port,
+        control: Control,
+        session: &ProjectSession,
+    ) -> Option<&Binding> {
+        self.bindings
+            .iter()
+            .rev()
+            .find(|binding| binding.control == control && binding.belongs_to(port, Some(session)))
+    }
+
+    pub fn has_target(
+        &self,
+        port: &Port,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+        track: TrackId,
+        parameter: Parameter,
+    ) -> bool {
+        self.bindings.iter().any(|binding| {
+            binding.belongs_to(port, Some(session))
+                && binding.parameter == parameter
+                && binding.track(selected) == Some(track)
+        })
     }
 
     fn route(
@@ -370,34 +438,27 @@ impl Preferences {
         control: Control,
         session: &ProjectSession,
         selected: Option<TrackId>,
-    ) -> Option<(TrackId, Parameter)> {
-        if let Some(binding) =
-            self.bindings.iter().rev().find(|binding| {
-                binding.control == control && binding.belongs_to(port, Some(session))
-            })
-        {
-            return Some((binding.track(selected)?, binding.parameter));
+        auto_mixer: bool,
+    ) -> Option<(TrackId, Parameter, MappingRange)> {
+        if let Some(binding) = self.binding(port, control, session) {
+            return Some((binding.track(selected)?, binding.parameter, binding.range));
         }
         let parameter = match control {
             Control {
                 kind: Kind::Cc,
                 channel: 0,
                 number: 7,
-            } if self.auto_mixer => Parameter::Gain,
+            } if auto_mixer => Parameter::Gain,
             Control {
                 kind: Kind::Cc,
                 channel: 0,
                 number: 10,
-            } if self.auto_mixer => Parameter::Pan,
+            } if auto_mixer => Parameter::Pan,
             _ => return None,
         };
         let track = selected?;
-        let replaced = self.bindings.iter().any(|binding| {
-            binding.belongs_to(port, Some(session))
-                && binding.parameter == parameter
-                && binding.track(selected) == Some(track)
-        });
-        (!replaced).then_some((track, parameter))
+        let replaced = self.has_target(port, session, selected, track, parameter);
+        (!replaced).then_some((track, parameter, MappingRange::default()))
     }
 
     pub fn feedback(
@@ -405,6 +466,7 @@ impl Preferences {
         port: &Port,
         session: &ProjectSession,
         selected: Option<TrackId>,
+        auto_mixer: bool,
     ) -> BTreeMap<Control, u8> {
         let mapped = self.bindings.iter().filter_map(|binding| {
             binding
@@ -419,13 +481,15 @@ impl Preferences {
         mapped
             .chain(auto)
             .filter_map(|control| {
-                let (track, parameter) = self.route(port, control, session, selected)?;
-                let value = current(session, track, parameter)?;
+                let (track, parameter, range) =
+                    self.route(port, control, session, selected, auto_mixer)?;
+                let value = range.unapply(current(session, track, parameter)?);
                 Some((control, Signal { control, value }.feedback_value()))
             })
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         port: &Port,
@@ -433,41 +497,60 @@ impl Preferences {
         session: &ProjectSession,
         selected: Option<TrackId>,
         was_pressed: bool,
+        auto_mixer: bool,
         edits: &mut Edits,
     ) {
-        let Some((track, parameter)) = self.route(port, signal.control, session, selected) else {
+        let Some((track, parameter, range)) =
+            self.route(port, signal.control, session, selected, auto_mixer)
+        else {
             return;
         };
         let Some(current) = current(session, track, parameter) else {
             return;
         };
         if parameter.is_button() {
-            if signal.pressed() && !was_pressed {
+            let active_at_start = range.apply(if was_pressed { 1.0 } else { 0.0 }) >= 0.5;
+            let active_now = range.apply(if signal.pressed() { 1.0 } else { 0.0 }) >= 0.5;
+            if active_now && !active_at_start {
                 let position = edits
-                    .0
+                    .tracks
                     .entry((track, parameter))
                     .or_insert((current, current));
                 position.1 = 1.0 - position.1;
             }
         } else if signal.learnable() {
-            edits.0.insert((track, parameter), (current, signal.value));
+            edits
+                .tracks
+                .insert((track, parameter), (current, range.apply(signal.value)));
         }
     }
 }
 
-fn current(session: &ProjectSession, track: TrackId, parameter: Parameter) -> Option<f64> {
+pub(super) fn current(
+    session: &ProjectSession,
+    track: TrackId,
+    parameter: Parameter,
+) -> Option<f64> {
     Some(parameter.value(tracks(session).get(session.track_index(track)?)?))
 }
 
 #[derive(Default)]
-pub(super) struct Edits(BTreeMap<(TrackId, Parameter), (f64, f64)>);
+pub(super) struct Edits {
+    pub tracks: BTreeMap<(TrackId, Parameter), (f64, f64)>,
+    pub master: Option<(f64, f64)>,
+}
 
 impl Edits {
     pub fn commands(self) -> Vec<Command> {
-        self.0
+        self.tracks
             .into_iter()
             .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
             .map(|((track, parameter), (_, new))| parameter.command(track, new))
+            .chain(
+                self.master
+                    .filter(|(old, new)| (old - new).abs() > f64::EPSILON)
+                    .map(|(_, new)| Command::SetMasterVolume { volume: new * 1.5 }),
+            )
             .collect()
     }
 }

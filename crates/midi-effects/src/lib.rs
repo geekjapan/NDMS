@@ -246,6 +246,7 @@ struct Device {
     settings: Settings,
     effect: Effect,
     observer: Option<MidiEffectObserver>,
+    restart_pending: bool,
 }
 
 impl Device {
@@ -254,6 +255,7 @@ impl Device {
             effect: Effect::new(settings.kind),
             settings,
             observer: None,
+            restart_pending: false,
         }
     }
 
@@ -273,9 +275,12 @@ impl Device {
 
     fn process(&mut self, block: Block, input: impl Iterator<Item = Note>, out: &mut Output<'_>) {
         if let Effect::Arp(arp) = &mut self.effect
-            && let Some(observer) = &self.observer
             && !self.settings.bypassed
-            && observer.take_restart()
+            && (std::mem::take(&mut self.restart_pending)
+                | self
+                    .observer
+                    .as_ref()
+                    .is_some_and(MidiEffectObserver::take_restart))
         {
             arp.restart(block.beat);
         }
@@ -547,6 +552,18 @@ impl MidiChain {
             .clone();
         device.publish();
         Some(observer)
+    }
+
+    /// Re-anchor the Arp to the first beat of its next processing block.
+    pub fn restart_arp(&mut self, index: usize) -> bool {
+        let Some(device) = self.devices.get_mut(index) else {
+            return false;
+        };
+        if device.settings.bypassed || device.settings.kind != MidiEffectKind::Arpeggiator {
+            return false;
+        }
+        device.restart_pending = true;
+        true
     }
 
     pub fn observer(&self, index: usize) -> Option<&MidiEffectObserver> {

@@ -49,6 +49,17 @@ enum Phase {
 struct Origin {
     stamp: Stamp,
     document: ProjectDocument,
+    manual_bpm: Option<f64>,
+}
+
+impl Origin {
+    fn from_session(session: &ndms_session::ProjectSession) -> Self {
+        Self {
+            stamp: session.stamp(),
+            document: session.document().clone(),
+            manual_bpm: session.manual_tempo_bpm(),
+        }
+    }
 }
 
 struct Review {
@@ -336,10 +347,7 @@ impl Desktop {
             .recovery_root
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
-        let origin = Origin {
-            stamp: workspace.session.stamp(),
-            document: workspace.session.document().clone(),
-        };
+        let origin = Origin::from_session(&workspace.session);
         let capture = if self.recording.settings.session_slots {
             if !self.playback.playing {
                 return Err("Start playback before recording Session launches.".into());

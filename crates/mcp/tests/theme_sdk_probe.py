@@ -19,8 +19,9 @@ async def baseline(address):
         async with ClientSession(read, write) as client:
             await client.initialize()
             discovered = {tool.name for tool in (await client.list_tools()).tools}
-            assert not (discovered & GATED)
-            for name in GATED:
+            disabled = GATED | {"preview_theme"}
+            assert not (discovered & disabled)
+            for name in disabled:
                 args = {"id":"ndms-studio"} if name == "get_theme" else ({"theme":"{}"} if name != "revert_try_on" else {})
                 try:
                     await client.call_tool(name, args)
@@ -28,13 +29,15 @@ async def baseline(address):
                     assert str(error) == "Unknown or disabled tool"
                 else:
                     raise AssertionError(f"Accepted disabled tool {name}")
-            return sorted(GATED)
+            return sorted(disabled)
 
 async def approved(address):
     async with streamable_http_client(f"http://{address}/") as (read, write, _):
         async with ClientSession(read, write) as client:
             protocol = (await client.initialize()).protocolVersion
-            assert GATED <= {tool.name for tool in (await client.list_tools()).tools}
+            discovered = {tool.name for tool in (await client.list_tools()).tools}
+            assert GATED <= discovered
+            assert "preview_theme" not in discovered
             async def call(name, **args):
                 return tool_result(await client.call_tool(name, args))
             initial = await call("list_themes")

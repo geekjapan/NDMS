@@ -10,7 +10,7 @@ use serde_json::json;
 use super::*;
 use crate::mcp_scripts::McpScripts;
 
-pub(super) fn http(endpoint: SocketAddr, request: Value) -> Value {
+pub(crate) fn http(endpoint: SocketAddr, request: Value) -> Value {
     let body = request.to_string();
     let mut stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).unwrap();
     stream

@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui::{self, Context};
+use ndms_mcp::{HostAction, HostRequest, HostRequestError, McpServer, PluginPermissions};
+use ndms_session::{ProjectSession, Stamp};
+
+use crate::devices_editor::DeviceEditor;
+
+#[derive(Default)]
+pub(super) struct Grants {
+    share_catalog: bool,
+    permissions: PluginPermissions,
+    editor_request: Option<HostRequest>,
+}
+
+impl Grants {
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(
+            &mut self.share_catalog,
+            "Share the approved plug-in catalog",
+        );
+        ui.add_enabled_ui(self.share_catalog, |ui| {
+            ui.checkbox(
+                &mut self.permissions.edit_project,
+                "Allow catalog plug-in inserts and replacement",
+            );
+            ui.checkbox(
+                &mut self.permissions.saved_state,
+                "Share and restore saved plug-in state",
+            );
+            if cfg!(target_os = "macos") {
+                ui.checkbox(
+                    &mut self.permissions.editors,
+                    "Review native plug-in editor requests",
+                );
+            }
+        });
+    }
+
+    pub(super) fn sync(&self, server: &mut McpServer, editor: &DeviceEditor, stamp: Stamp) {
+        server.set_plugin_catalog(
+            stamp.generation,
+            (self.share_catalog && server.has_toolset("plugins"))
+                .then(|| editor.mcp_plugin_catalog(stamp.generation)),
+            self.permissions,
+        );
+    }
+
+    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp) {
+        if self.editor_request.is_some() || request.is_cancelled() {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+        } else {
+            self.editor_request = Some(request);
+        }
+    }
+
+    pub(super) fn review(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        editor: &mut DeviceEditor,
+        busy: bool,
+    ) -> bool {
+        let Some(request) = self.editor_request.take() else {
+            return false;
+        };
+        let stamp = session.stamp();
+        if request.is_cancelled() || request.expected_stamp() != stamp {
+            request.finish(Err(HostRequestError::Disconnected), stamp);
+            return false;
+        }
+        let HostAction::PluginEditor(action) = *request.action() else {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return false;
+        };
+        let Some((_, plugin, _)) = action.address.resolve(session) else {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return false;
+        };
+        let mut decision = None;
+        egui::Window::new("Review local MCP plug-in request")
+            .id(egui::Id::new("mcp-plugin-editor-review"))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(if action.open {
+                    format!("Open the native editor for {plugin}?")
+                } else {
+                    format!("Close the native editor for {plugin} without saving?")
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Approve"))
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                    if ui.button("Decline").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        match decision {
+            Some(true) => editor.mcp_plugin_editor(request, session),
+            Some(false) => request.finish(Err(HostRequestError::Denied), stamp),
+            None => self.editor_request = Some(request),
+        }
+        true
+    }
+}

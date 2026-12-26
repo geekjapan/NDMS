@@ -71,7 +71,12 @@ pub(super) fn apply(
             if rack.chains.len() >= limit {
                 return Err(SessionError::InvalidEdit("rack chain capacity reached"));
             }
-            let instrument = instrument(rack.kind, instrument_kind.unwrap_or(-1))?;
+            let kind = if rack.kind == RackKind::Audio {
+                -1
+            } else {
+                instrument_kind.unwrap_or(-1)
+            };
+            let instrument = instrument(rack.kind, kind)?;
             rack.chains.push(Chain {
                 instrument,
                 ..Chain::default()
@@ -200,7 +205,7 @@ fn instrument(rack: RackKind, kind: i32) -> Result<Child, SessionError> {
             ..Child::default()
         });
     }
-    if matches!(rack, RackKind::Instrument | RackKind::Drum)
+    if rack != RackKind::Midi
         && !matches!(kind, 3 | 4 | 20)
         && ndms_instruments::REGISTRATIONS
             .iter()
@@ -224,14 +229,15 @@ fn replace_instrument(
     position: usize,
     kind: i32,
 ) -> Result<bool, SessionError> {
-    if !matches!(rack.kind, RackKind::Instrument | RackKind::Drum) {
+    if rack.kind == RackKind::Midi {
         return Err(SessionError::InvalidEdit(
             "rack chain cannot hold an instrument",
         ));
     }
     let replacement = instrument(rack.kind, kind)?;
+    let audio_only = rack.kind == RackKind::Audio;
     let chain = at_mut(rack, position)?;
-    if chain.instrument.kind == kind && chain.instrument.plugin_id.is_empty() {
+    if !audio_only && chain.instrument.kind == kind && chain.instrument.plugin_id.is_empty() {
         return Ok(false);
     }
     if let Some(nested) = chain.instrument.payload.rack() {

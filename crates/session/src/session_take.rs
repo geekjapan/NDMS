@@ -64,7 +64,8 @@ impl SessionTakePlan {
         let project = session.document().manifest();
         let tracks = &project["tracks"];
         let (track_index, kind) = empty_armed_slot(session, track, scene)?;
-        let tempo = TempoMap::from_manifest(project)
+        let tempo = session
+            .playback_tempo()
             .map_err(|_| SessionError::InvalidEdit("invalid recording tempo"))?;
         let meter = MeterMap::from_manifest(project)
             .map_err(|_| SessionError::InvalidEdit("invalid recording meter"))?;

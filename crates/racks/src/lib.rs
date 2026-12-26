@@ -5,6 +5,7 @@ use std::{fs::File, io::Read};
 use ndms_project::ProjectDocument;
 
 mod audio;
+pub mod grouping;
 mod hosted;
 mod instrument;
 pub mod links;

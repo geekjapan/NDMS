@@ -46,6 +46,8 @@ fn call(
     arguments: Value,
     decision: Decision<'_>,
 ) -> Value {
+    // Publish grant changes before the HTTP thread can read the tool list.
+    app.sync_mcp_grants().unwrap();
     let address = app.mcp.server.as_ref().unwrap().local_addr();
     thread::scope(|scope| {
         let handle = scope.spawn(move || {

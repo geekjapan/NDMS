@@ -138,8 +138,10 @@ fn visit_paths(manifest: &mut Value, visit: &mut impl FnMut(AssetKind, &mut Stri
             if let Some(sampler) = instrument.get_mut("sampler") {
                 field(sampler, "sample", AssetKind::Sample, visit);
             }
-            for sample in array(instrument, "voiceSamples") {
-                field(sample, "sample", AssetKind::Sample, visit);
+            for table in ["voiceSamples", "mosaicSamples"] {
+                for sample in array(instrument, table) {
+                    field(sample, "sample", AssetKind::Sample, visit);
+                }
             }
             for sample in array(instrument, "wavetables") {
                 field(sample, "sample", AssetKind::Wavetable, visit);

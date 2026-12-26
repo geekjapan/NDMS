@@ -198,6 +198,7 @@ fn range(
 fn open(
     root: &Path,
     config: RecordingConfig,
+    manual_bpm: Option<f64>,
 ) -> Result<(ndms_recording::CaptureStream, Recorder), String> {
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -211,7 +212,8 @@ fn open(
             root.display()
         )
     })?;
-    ndms_recording::open(root, config).map_err(|error| error.to_string())
+    ndms_recording::open_with_manual_tempo(root, config, manual_bpm)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Default)]
@@ -386,7 +388,8 @@ impl Capture {
                 Some("Select a single armed track for input monitoring.".into()),
             ),
         };
-        let tempo = TempoMap::from_manifest(session.document().manifest())
+        let tempo = session
+            .playback_tempo()
             .map_err(|error| error.to_string())?;
         let span = if let Some(plan) = slot {
             Range {
@@ -449,7 +452,7 @@ impl Capture {
             midi: midi_routes,
             session_slots: false,
         };
-        let (stream, recorder) = open(root, config)?;
+        let (stream, recorder) = open(root, config, origin.manual_bpm)?;
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let midi = midi_plan
             .map(|(id, tracks)| {
@@ -540,6 +543,7 @@ impl Capture {
                 midi: Vec::new(),
                 session_slots: true,
             },
+            origin.manual_bpm,
         )?;
         Ok(Self {
             origin,
@@ -937,10 +941,7 @@ mod tests {
             crate::Desktop::initialize(&ctx, vec![], Some(path), None, Default::default());
         let session = &app.workspace.as_ref().unwrap().session;
         let stamp = session.stamp();
-        let origin = Origin {
-            stamp,
-            document: session.document().clone(),
-        };
+        let origin = Origin::from_session(session);
         let (mut stream, recorder) = open(
             root.path(),
             RecordingConfig {
@@ -960,6 +961,7 @@ mod tests {
                 audio_queue_frames: 0,
                 event_queue_capacity: 8,
             },
+            origin.manual_bpm,
         )
         .unwrap();
         let note = MidiEvent {
@@ -1048,10 +1050,7 @@ mod tests {
                 }],
             )
             .unwrap();
-        let origin = Origin {
-            stamp: draft.stamp(),
-            document: draft.document().clone(),
-        };
+        let origin = Origin::from_session(&draft);
         let stamp = GraphStamp {
             generation: origin.stamp.generation,
             revision: origin.stamp.revision,
@@ -1134,10 +1133,7 @@ mod tests {
             ]
         })).unwrap();
         let mut draft = ProjectSession::new(document);
-        let origin = Origin {
-            stamp: draft.stamp(),
-            document: draft.document().clone(),
-        };
+        let origin = Origin::from_session(&draft);
         let stamp = GraphStamp {
             generation: origin.stamp.generation,
             revision: origin.stamp.revision,

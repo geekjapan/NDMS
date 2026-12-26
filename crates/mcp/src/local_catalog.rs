@@ -288,6 +288,7 @@ pub(crate) struct LocalCatalogs {
     pub samples: Option<Arc<ApprovedSampleCatalog>>,
     pub session: Option<Arc<crate::SessionRuntimeView>>,
     pub dsp_sources: Arc<[crate::ApprovedDeviceSource]>,
+    pub script_source: Option<Arc<crate::ApprovedUserToolSource>>,
     pub meters: Option<Arc<crate::MeterView>>,
     pub audio_inputs: Option<Arc<crate::AudioInputView>>,
     pub midi_routes: Option<Arc<crate::MidiRouteView>>,

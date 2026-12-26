@@ -14,7 +14,7 @@ use super::{items, session_error, track_at};
 
 pub(super) mod effects;
 
-const NAMES: [&str; 8] = [
+pub(crate) const NAMES: [&str; 8] = [
     "Kick",
     "Snare",
     "Clap",
@@ -55,7 +55,7 @@ fn get(state: &RhythmState, id: &str) -> Result<f32, String> {
         .ok_or_else(|| "Incomplete Rhythm parameter state".into())
 }
 
-fn voice_name(name: &str) -> Result<u8, String> {
+pub(crate) fn voice_name(name: &str) -> Result<u8, String> {
     let name = name.trim().to_ascii_lowercase();
     let invalid = || "Rhythm voice must be a number from 0 to 7 or a voice name".to_owned();
     match name.parse::<u8>() {

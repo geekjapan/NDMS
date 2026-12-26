@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use std::borrow::Cow;
+
+use ndms_effects::{ParameterInfo, builtin_parameters};
+use ndms_instruments::factory_kits::Kit;
+use ndms_project::PreparedAudio;
+use serde_json::json;
+
+use crate::SessionError;
+use crate::edit::{Candidate, object};
+use crate::factory_kit::{KitSound, Surface};
+
+use super::{
+    Layout, MACRO_START, RhythmMacroDestination, Tail, VOICES, check_instrument, params, read_bytes,
+};
+
+pub(crate) fn install_factory_kit(
+    candidate: &mut Candidate<'_>,
+    track: usize,
+    kit: &Kit,
+    pads: &[Option<usize>; VOICES],
+    samples: &[PreparedAudio],
+    sound: &KitSound,
+) -> Result<(), SessionError> {
+    let instrument = &candidate.manifest["tracks"][track]["instrument"];
+    check_instrument(instrument)?;
+    let old = read_bytes(&candidate.document, instrument)?;
+    let layout = Layout::parse(&old)?;
+    let mut values = params(&old, layout);
+    let mut kit_tail = b"RFX1".to_vec();
+    kit_tail.extend([0; VOICES]);
+    kit_tail.extend((kit.id.len() as u32).to_le_bytes());
+    kit_tail.extend(kit.id.as_bytes());
+    let mut tail = Tail::read(&kit_tail)?;
+    let mut backing = Vec::new();
+    let mut document = candidate.document.as_ref().clone();
+    for (voice, pad) in pads.iter().enumerate() {
+        let Some(index) = *pad else {
+            continue;
+        };
+        let pad = &kit.pads[index];
+        let asset = &samples[index];
+        let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
+            "factory sample reference is not UTF-8",
+        ))?;
+        backing.push(json!({"voice":voice,"sample":path,"name":pad.name,"synth":false}));
+        document = document.with_prepared_audio_asset(asset.clone())?;
+        let base = voice * 7;
+        let region = 60 + voice * 3;
+        values[base] = 0.5;
+        values[base + 1] = 1.0;
+        values[base + 3] = 1.0;
+        values[base + 4] = 0.0;
+        values[base + 5] = (0.8 * pad.gain).clamp(0.0, 1.0);
+        values[base + 6] = (0.5 + 0.5 * pad.pan).clamp(0.0, 1.0);
+        values[region..region + 3].copy_from_slice(&[0.0, 1.0, 0.0]);
+        if let Some(effect) = &sound.effects[voice] {
+            tail.add(voice, effect.kind)?;
+            let metadata = builtin_parameters(effect.kind).expect("stock kit effect");
+            let params = effect
+                .values
+                .iter()
+                .copied()
+                .zip(metadata)
+                .enumerate()
+                .filter(|(_, (value, parameter))| {
+                    *value != parameter.default
+                        && parameter.flags
+                            & (ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE)
+                            == 0
+                })
+                .map(|(index, (value, _))| (index, value))
+                .collect::<Vec<_>>();
+            tail.set(voice, 0, &params, None)?;
+        }
+    }
+    values[56] = kit.swing;
+    values[57] = kit.humanize;
+    values[MACRO_START..MACRO_START + VOICES].copy_from_slice(&sound.values);
+    for (knob, name) in sound
+        .names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty())
+    {
+        tail.rename_macro(knob, name)?;
+    }
+    for map in &sound.mappings {
+        let (destination, min, max) = match map.surface {
+            Surface::Tune => (
+                RhythmMacroDestination::Parameter {
+                    index: map.slot * 7,
+                },
+                0.5 + map.min / 24.0,
+                0.5 + map.max / 24.0,
+            ),
+            Surface::Decay => (
+                RhythmMacroDestination::Parameter {
+                    index: map.slot * 7 + 1,
+                },
+                map.min,
+                map.max,
+            ),
+            Surface::Effect(parameter) => (
+                RhythmMacroDestination::VoiceEffect {
+                    voice: map.slot as u8,
+                    device: 0,
+                    parameter,
+                },
+                map.min,
+                map.max,
+            ),
+        };
+        tail.map_macro(map.knob, destination, min, max)?;
+    }
+    let mut state = b"RTH4".to_vec();
+    state.extend(values.into_iter().flat_map(f32::to_le_bytes));
+    state.extend_from_slice(&old[layout.selection..layout.sources]);
+    state.extend(pads.iter().map(|pad| u8::from(pad.is_some())));
+    state.extend(tail.encode());
+    let (document, reference) = document.with_plugin_state(&state)?;
+    let instrument = object(
+        &mut candidate.manifest["tracks"][track]["instrument"],
+        "Rhythm instrument",
+    )?;
+    instrument.insert("state".into(), json!(reference));
+    instrument.insert("voiceSamples".into(), json!(backing));
+    instrument.remove("rhythmDeviceIds");
+    candidate.document = Cow::Owned(document);
+    Ok(())
+}

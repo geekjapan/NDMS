@@ -196,6 +196,7 @@ enum Action {
     StartMcp,
     StopMcp,
     ImportAudio,
+    ImportMosaic,
     ImportAt {
         path: PathBuf,
         stamp: ndms_session::Stamp,
@@ -205,6 +206,20 @@ enum Action {
     OpenClipEditor,
     ClipClipboard(arrangement::ClipClipboardAction),
     HostedApproval(devices_editor::HostedApproval),
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(windows, target_arch = "x86_64")
+    ))]
+    MasterHostedApproval {
+        stamp: ndms_session::Stamp,
+        slot: usize,
+        plugin: ndms_session::PluginId,
+        enabled: bool,
+    },
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     #[cfg(target_os = "macos")]
@@ -218,6 +233,8 @@ enum Action {
     Redo,
     AddTrack,
     Commands(Vec<Command>),
+    ReenableAutomation,
+    DeviceEditorEdit(devices_editor::DeviceEditorEdit),
     SelectTrack(TrackId),
     Rename,
     DeviceWindow,
@@ -313,6 +330,7 @@ struct Desktop {
     export: Option<files::ExportJob>,
     after_export: Option<Transition>,
     mcp: McpSettings,
+    mosaic_import: mcp_host::mosaic_import::Imports,
     remote: connections::RemotePanel,
     remote_visible: bool,
     remote_clock: Option<(ndms_session::Stamp, u32, ndms_transport::Transport)>,
@@ -396,7 +414,32 @@ impl Desktop {
         preferences: settings::Preferences,
     ) -> Self {
         theme::install(ctx);
-        let mut app = Self {
+        let mut app = Self::empty(state_root.as_deref(), recent);
+        app.settings.current = preferences;
+        app.playback.set_streaming(app.settings.current.stream_wav);
+        app.playback.set_lookahead(app.settings.current.lookahead);
+        app.browser.configure(state_root.clone());
+        if let Some(path) = path {
+            app.perform(Transition::Open(files::bundle_from_path(path)), ctx);
+        }
+        if let Some(root) = state_root {
+            let store = RecoveryStore::new(&root.join("recovery"));
+            let initialized = store
+                .discover()
+                .and_then(|offer| store.begin_session().map(|session| (offer, session)));
+            match initialized {
+                Ok((offer, session)) => {
+                    app.modal = offer.as_ref().map(|_| Modal::Recovery);
+                    app.recovery_offer = offer;
+                    app.recovery = Some(session);
+                }
+                Err(error) => app.error("Crash recovery unavailable", error),
+            }
+        }
+        app
+    }
+    fn empty(state_root: Option<&std::path::Path>, recent: Vec<PathBuf>) -> Self {
+        Self {
             settings: settings::Settings::default(),
             workspace: None,
             playback: Playback::default(),
@@ -412,6 +455,7 @@ impl Desktop {
             export: None,
             after_export: None,
             mcp: McpSettings::default(),
+            mosaic_import: Default::default(),
             remote: connections::RemotePanel::default(),
             remote_visible: false,
             remote_clock: None,
@@ -419,14 +463,14 @@ impl Desktop {
             assistant_visible: false,
             browser: browser::BrowserState::default(),
             browser_visible: false,
-            downloads: downloads::Downloads::new(state_root.as_deref()),
+            downloads: downloads::Downloads::new(state_root),
             downloads_visible: false,
             analysis: analysis::AnalysisPanel::default(),
             analysis_visible: false,
             editor_visible: false,
             view: View::Arrangement,
             studio: studio::StudioState::default(),
-            recording: record::RecordingState::with_recovery_root(state_root.as_deref()),
+            recording: record::RecordingState::with_recovery_root(state_root),
             device_editor: devices_editor::DeviceEditor::default(),
             #[cfg(any(
                 target_os = "macos",
@@ -450,29 +494,7 @@ impl Desktop {
             ime_active: false,
             ime_input: false,
             title: "NDMS".into(),
-        };
-        app.settings.current = preferences;
-        app.playback.set_streaming(app.settings.current.stream_wav);
-        app.playback.set_lookahead(app.settings.current.lookahead);
-        app.browser.configure(state_root.clone());
-        if let Some(path) = path {
-            app.perform(Transition::Open(files::bundle_from_path(path)), ctx);
         }
-        if let Some(root) = state_root {
-            let store = RecoveryStore::new(&root.join("recovery"));
-            let initialized = store
-                .discover()
-                .and_then(|offer| store.begin_session().map(|session| (offer, session)));
-            match initialized {
-                Ok((offer, session)) => {
-                    app.modal = offer.as_ref().map(|_| Modal::Recovery);
-                    app.recovery_offer = offer;
-                    app.recovery = Some(session);
-                }
-                Err(error) => app.error("Crash recovery unavailable", error),
-            }
-        }
-        app
     }
 
     fn dirty(&self) -> bool {
@@ -850,9 +872,13 @@ impl Desktop {
         {
             return Ok(false);
         }
+        let document = workspace
+            .session
+            .playback_document()
+            .map_err(|e| e.to_string())?;
         let job = files::ExportJob::start(
             ctx,
-            workspace.session.document(),
+            document.as_ref(),
             destination,
             draft.mode,
             options,
@@ -940,8 +966,21 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         let published = self.scripts.mcp_publication();
         #[cfg(target_os = "macos")]
-        if let Err(error) = self.mcp.scripts.sync(server, published, &workspace.session) {
+        if let Err(error) = self
+            .mcp
+            .scripts
+            .sync(server, published, &workspace.session)
+            .and_then(|()| {
+                self.mcp.scripts.sync_source(
+                    server,
+                    &workspace.session,
+                    self.scripts.mcp_source_share(&workspace.session),
+                )
+            })
+        {
             self.scripts.revoke_review();
+            let _ = self.mcp.scripts.withdraw(server);
+            let _ = self.mcp.scripts.withdraw_source(server);
             self.mcp.error = Some(error);
         }
         if self.modal.is_none() && !self.recording.capturing() && self.after_export.is_none() {
@@ -1095,6 +1134,8 @@ impl Desktop {
             && matches!(
                 action,
                 Action::Commands(_)
+                    | Action::ReenableAutomation
+                    | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
                     | Action::Connect(_)
                     | Action::SaveAs { .. }
@@ -1105,6 +1146,7 @@ impl Desktop {
                     | Action::Redo
                     | Action::AddTrack
                     | Action::ImportAudio
+                    | Action::ImportMosaic
                     | Action::ImportAt { .. }
                     | Action::Export
                     | Action::StartMcp
@@ -1174,6 +1216,11 @@ impl Desktop {
                 self.browser_visible = true;
                 self.browser.request_import();
             }
+            Action::ImportMosaic => {
+                if let Some(workspace) = &self.workspace {
+                    self.mosaic_import.choose_local(workspace.session.stamp());
+                }
+            }
             Action::ImportAt {
                 path,
                 stamp,
@@ -1213,6 +1260,38 @@ impl Desktop {
                             self.status(format!("Plug-in approved for this session: {plugin}"));
                         }
                         Err(error) => self.error("Could not approve plug-in playback", error),
+                    }
+                }
+            }
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ),
+                all(windows, target_arch = "x86_64")
+            ))]
+            Action::MasterHostedApproval {
+                stamp,
+                slot,
+                plugin,
+                enabled,
+            } => {
+                if let Some(workspace) = &self.workspace
+                    && !self.recording.busy()
+                {
+                    let binary = self.device_editor.master_effect_approval(plugin);
+                    let result = self.playback.set_master_hosted(
+                        &workspace.session,
+                        stamp,
+                        slot,
+                        plugin,
+                        binary,
+                        enabled,
+                    );
+                    match result {
+                        Ok(()) => self.playback.update_graph(ctx, &workspace.session),
+                        Err(error) => self.error("Could not change master plug-in approval", error),
                     }
                 }
             }
@@ -1299,8 +1378,16 @@ impl Desktop {
             }
             Action::Commands(commands) => {
                 if !commands.is_empty() {
-                    self.edit(ctx, |session| session.apply(session.stamp(), &commands));
+                    self.edit(ctx, |session| {
+                        session.apply_manual(session.stamp(), &commands)
+                    });
                 }
+            }
+            Action::DeviceEditorEdit(edit) => self.edit(ctx, |session| edit.apply(session)),
+            Action::ReenableAutomation => {
+                self.edit(ctx, |session| {
+                    session.reenable_all_automation(session.stamp())
+                });
             }
             Action::SelectTrack(track) => {
                 if let Some(workspace) = &mut self.workspace {
@@ -1498,16 +1585,24 @@ impl Desktop {
     }
 
     fn tick(&mut self, ctx: &Context) {
+        if self.modal.is_some()
+            || self.recording.busy()
+            || self.export.is_some()
+            || self.after_export.is_some()
+        {
+            self.playback.withdraw_device_action();
+        }
         if let Some(workspace) = &mut self.workspace {
             if workspace.assets.poll() {
                 workspace.refresh();
             }
-            self.playback.tick(
-                ctx,
-                &workspace.session,
-                &workspace.song.tempo,
-                workspace.end_beat(),
-            );
+            let previous = workspace.session.stamp();
+            let end_beat = workspace.end_beat();
+            self.playback
+                .tick(ctx, &mut workspace.session, &workspace.song.tempo, end_beat);
+            if previous != workspace.session.stamp() {
+                self.revision_changed(ctx);
+            }
         }
         self.recording_tick(ctx);
         if !self.recording.session_capture() {
@@ -1652,8 +1747,8 @@ impl eframe::App for Desktop {
                 }
                 self.device_editor.receive_custom_notice(result);
             }
-            if let Some(command) = self.device_editor.poll_plugin(ctx, session) {
-                deferred.push(Action::Commands(vec![command]));
+            if let Some(edit) = self.device_editor.poll_plugin(ctx, session) {
+                deferred.push(Action::DeviceEditorEdit(edit));
             }
             if let Some(approval) = self.device_editor.poll_runtime_approval() {
                 deferred.push(Action::HostedApproval(approval));
@@ -1689,6 +1784,10 @@ impl eframe::App for Desktop {
             self.dispatch(action, ctx);
         }
         let workspace = self.workspace.as_ref();
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if !self.mcp.host.controllers.simulation_requested() {
+            self.midi_monitor.clear_simulator();
+        }
         let controls = self.midi_monitor.poll(
             ctx,
             workspace.map(|ws| &ws.session),

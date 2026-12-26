@@ -159,12 +159,17 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             "preset" => Object("PresetTagDto"),
             "sampler" => Object("SamplerDto"),
             "voiceSamples" => Array("VoiceSampleDto"),
+            "mosaicSamples" => Array("MosaicSampleRef"),
             "wavetables" => Array("WavetableDto"),
             "externalMidi" => Object("ExternalMidiDto"),
             _ => Opaque,
         },
         "WavetableDto" => match key {
             "osc" | "sample" | "name" | "origin" | "frames" | "useCustom" | "missing" => Leaf,
+            _ => Opaque,
+        },
+        "MosaicSampleRef" => match key {
+            "sample" => Leaf,
             _ => Opaque,
         },
         "VoiceSampleDto" => match key {

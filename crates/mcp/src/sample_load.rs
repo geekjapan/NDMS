@@ -15,8 +15,12 @@ use serde_json::{Value, json};
 
 use crate::{HostAction, HostRequest, HostRequestError, protocol, tools};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SampleDestination {
+    Chamber {
+        track: TrackId,
+        index: usize,
+    },
     SessionAudioSlot {
         track: TrackId,
         scene: usize,
@@ -26,13 +30,21 @@ pub enum SampleDestination {
         track: TrackId,
         kind: SampleInstrumentKind,
     },
+    MosaicZone {
+        track: TrackId,
+        changes: ndms_session::MosaicZoneEdit,
+    },
+    RhythmVoice {
+        track: TrackId,
+        voice: u8,
+    },
     RackChain {
         track: TrackId,
         chain: usize,
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SampleLoadRequest {
     pub reference: String,
     pub display_name: String,
@@ -44,12 +56,15 @@ pub struct SampleLoadRequest {
 pub(crate) fn load_tool(name: &str) -> bool {
     matches!(
         name,
-        "add_sampler_track"
+        "load_device_file"
+            | "add_sampler_track"
             | "add_session_audio_file"
             | "load_sampler_sample"
             | "add_grain_track"
             | "load_grain_sample"
             | "load_chain_sample"
+            | "load_rhythm_voice_sample"
+            | "set_mosaic_zone"
     )
 }
 
@@ -58,7 +73,12 @@ pub(crate) fn parse(
     args: &Value,
     approved: &std::collections::BTreeMap<String, String>,
 ) -> Result<SampleLoadRequest, String> {
-    let reference = args["path"]
+    let source = if name == "set_mosaic_zone" {
+        "sampleFile"
+    } else {
+        "path"
+    };
+    let reference = args[source]
         .as_str()
         .ok_or("Specify an approved sample reference")?;
     let display_name = approved
@@ -70,6 +90,10 @@ pub(crate) fn parse(
         SampleInstrumentKind::Sampler
     };
     let destination = match name {
+        "load_device_file" => SampleDestination::Chamber {
+            track: tools::track_id(args)?,
+            index: tools::index(args, "deviceIndex")?,
+        },
         "add_session_audio_file" => SampleDestination::SessionAudioSlot {
             track: tools::track_id(args)?,
             scene: tools::index(args, "scene")?,
@@ -78,6 +102,22 @@ pub(crate) fn parse(
         "load_sampler_sample" | "load_grain_sample" => SampleDestination::Instrument {
             track: tools::track_id(args)?,
             kind,
+        },
+        "set_mosaic_zone" => {
+            if args["zone"].as_i64().is_none_or(|zone| zone >= 0) || args["remove"] == true {
+                return Err("sampleFile is only used when adding a Mosaic zone".into());
+            }
+            SampleDestination::MosaicZone {
+                track: tools::track_id(args)?,
+                changes: tools::kit_tools::mosaic_zone(args)?,
+            }
+        }
+        "load_rhythm_voice_sample" => SampleDestination::RhythmVoice {
+            track: tools::track_id(args)?,
+            voice: args["voice"]
+                .as_i64()
+                .ok_or("Specify a Rhythm voice")?
+                .clamp(0, 7) as u8,
         },
         "load_chain_sample" => SampleDestination::RackChain {
             track: tools::track_id(args)?,
@@ -94,18 +134,29 @@ pub(crate) fn parse(
             .filter(|note| *note <= 127)
             .ok_or("rootNote must be a MIDI note (0..127)")?
     };
+    let (root, detect_root) = match destination {
+        SampleDestination::MosaicZone { changes, .. } => {
+            (changes.root.unwrap_or(60), changes.root.is_none())
+        }
+        _ => (root, args["detectRoot"].as_bool().unwrap_or(false)),
+    };
     Ok(SampleLoadRequest {
         reference: reference.to_owned(),
         display_name: display_name.clone(),
         destination,
         root,
-        detect_root: args["detectRoot"].as_bool().unwrap_or(false),
+        detect_root,
     })
 }
 
 impl SampleLoadRequest {
     fn target(&self, session: &ProjectSession, beat: f64) -> Result<PreparedSampleTarget, String> {
         Ok(match self.destination {
+            SampleDestination::Chamber { track, index } => PreparedSampleTarget::Chamber {
+                device: session
+                    .device_id(track, DeviceKind::Audio, index)
+                    .ok_or("Unknown Chamber device")?,
+            },
             SampleDestination::SessionAudioSlot { track, scene } => {
                 PreparedSampleTarget::SessionAudioSlot { track, scene, beat }
             }
@@ -121,6 +172,12 @@ impl SampleLoadRequest {
             }
             SampleDestination::Instrument { track, kind } => {
                 PreparedSampleTarget::Instrument { track, kind }
+            }
+            SampleDestination::MosaicZone { track, changes } => {
+                PreparedSampleTarget::MosaicZone { track, changes }
+            }
+            SampleDestination::RhythmVoice { track, voice } => {
+                PreparedSampleTarget::RhythmVoice { track, voice }
             }
             SampleDestination::RackChain { track, chain } => PreparedSampleTarget::RackChain {
                 rack: session
@@ -144,6 +201,7 @@ pub struct PreparedSampleLoad {
     track: TrackId,
     request: HostRequest,
     backing: SampleBacking,
+    summary: Option<String>,
 }
 
 #[derive(Clone)]
@@ -259,12 +317,23 @@ impl SampleLoadWork {
         }
         let request = self.request;
         let backing = SampleBacking::from_asset(&asset);
-        match self.work.prepare(asset) {
-            Ok((preview, track)) => Ok(PreparedSampleLoad {
+        let work = self.work.prepare(asset).and_then(|(preview, track)| {
+            let summary = if matches!(request.action(), HostAction::SampleLoad(action)
+                if matches!(action.destination, SampleDestination::MosaicZone { .. }))
+            {
+                Some(preview.mosaic_program_summary(track)?)
+            } else {
+                None
+            };
+            Ok((preview, track, summary))
+        });
+        match work {
+            Ok((preview, track, summary)) => Ok(PreparedSampleLoad {
                 preview,
                 track,
                 request,
                 backing,
+                summary,
             }),
             Err(error) => {
                 let _ = request.reply.send(protocol::tool_response(
@@ -310,9 +379,7 @@ impl PreparedSampleLoad {
             SampleDestination::NewTrack(kind) | SampleDestination::Instrument { kind, .. } => {
                 Some(kind)
             }
-            SampleDestination::RackChain { .. } | SampleDestination::SessionAudioSlot { .. } => {
-                None
-            }
+            _ => None,
         };
         if let Some(kind) = metadata_kind
             && (!self
@@ -361,6 +428,55 @@ impl PreparedSampleLoad {
                 return Err(HostRequestError::Failed);
             }
         }
+        if let SampleDestination::RhythmVoice { track, voice } = action.destination {
+            let document = self.preview.document();
+            let matched = session
+                .track_index(track)
+                .and_then(|index| {
+                    document.manifest()["tracks"][index]["instrument"]["voiceSamples"].as_array()
+                })
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["voice"].as_u64() == Some(u64::from(voice)))
+                })
+                .and_then(|row| row["sample"].as_str())
+                .is_some_and(|path| self.backing.matches(document, Path::new(path)));
+            if !matched
+                || document
+                    .prepared_audio(&self.backing.path)
+                    .is_none_or(|asset| asset.check_backing().is_err())
+            {
+                let _ = request.reply.send(protocol::tool_response(
+                    request.rpc_id,
+                    Err("The prepared Rhythm sample did not produce a valid receipt".into()),
+                    Some(stamp),
+                ));
+                return Err(HostRequestError::Failed);
+            }
+        }
+        if let SampleDestination::MosaicZone { track, .. } = action.destination {
+            let document = self.preview.document();
+            let matched = session
+                .track_index(track)
+                .and_then(|index| {
+                    document.manifest()["tracks"][index]["instrument"]["mosaicSamples"].as_array()
+                })
+                .and_then(|table| table.last())
+                .and_then(|row| row["sample"].as_str())
+                .is_some_and(|path| self.backing.matches(document, Path::new(path)));
+            if !matched
+                || document
+                    .prepared_audio(&self.backing.path)
+                    .is_none_or(|asset| asset.check_backing().is_err())
+            {
+                let _ = request.reply.send(protocol::tool_response(
+                    request.rpc_id,
+                    Err("The prepared Mosaic sample did not produce a valid receipt".into()),
+                    Some(stamp),
+                ));
+                return Err(HostRequestError::Failed);
+            }
+        }
         let committed = session
             .commit_preview(self.preview)
             .map_err(tools::session_error);
@@ -368,6 +484,9 @@ impl PreparedSampleLoad {
             .as_ref()
             .map(|_| match action.destination {
                 SampleDestination::NewTrack(_) => json!(self.track),
+                SampleDestination::MosaicZone { .. } => {
+                    json!(self.summary.expect("Mosaic preview summary"))
+                }
                 _ => json!(true),
             })
             .map_err(Clone::clone);

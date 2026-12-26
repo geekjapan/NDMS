@@ -308,7 +308,7 @@ fn decode_chain(
         chain.name = input.string()?;
     }
     let kind = input.i32()?;
-    if !matches!(parent, RackKind::Instrument | RackKind::Drum) && kind != -1
+    if parent == RackKind::Midi && kind != -1
         || (kind == 4 && parent != RackKind::Instrument)
         || kind < -1
         || matches!(kind, 3 | 19 | 20)
@@ -1023,6 +1023,16 @@ fn map_audio(child: &mut Child, parameter: usize, target: f32) -> Result<(), Rac
 }
 
 /// Byte offset of the append-only parameter words after a native Sampler program.
+pub(crate) fn default_sampler_program() -> [u8; 48] {
+    let mut header = [0; 48];
+    header[..4].copy_from_slice(b"SLC2");
+    header[8..12].copy_from_slice(&36u32.to_le_bytes());
+    header[24..28].copy_from_slice(&16u32.to_le_bytes());
+    header[32..36].copy_from_slice(&0.001f32.to_le_bytes());
+    header[36..40].copy_from_slice(&0.001f32.to_le_bytes());
+    header
+}
+
 pub fn sampler_parameter_start(data: &[u8]) -> Option<usize> {
     let word = |offset: usize| {
         Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
@@ -1068,13 +1078,7 @@ fn map_instrument(child: &mut Child, parameter: usize, target: f32) -> Result<()
     let start = match child.kind {
         1 => {
             if payload.is_empty() {
-                let mut header = [0; 48];
-                header[..4].copy_from_slice(b"SLC2");
-                header[8..12].copy_from_slice(&36u32.to_le_bytes());
-                header[24..28].copy_from_slice(&16u32.to_le_bytes());
-                header[32..36].copy_from_slice(&0.001f32.to_le_bytes());
-                header[36..40].copy_from_slice(&0.001f32.to_le_bytes());
-                payload.extend_from_slice(&header);
+                payload.extend_from_slice(&default_sampler_program());
             }
             sampler_parameter_start(payload)
                 .ok_or(RackError::Invalid("macro target sampler state"))?

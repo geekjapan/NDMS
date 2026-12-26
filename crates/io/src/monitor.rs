@@ -19,10 +19,12 @@ pub(crate) struct MonitorEndpoint {
     pending: Consumer<Option<OutputMonitor>>,
     retired: Producer<OutputMonitor>,
     pub(crate) active: Option<OutputMonitor>,
+    pub(crate) audition: crate::audition::Mix,
     pub(crate) mix: Option<crate::OutputMix>,
 }
 
-pub(crate) fn connect() -> (MonitorControl, MonitorEndpoint) {
+pub(crate) fn connect() -> (MonitorControl, crate::audition::Control, MonitorEndpoint) {
+    let (audition_control, audition) = crate::audition::connect();
     let (pending_tx, pending_rx) = RingBuffer::new(4);
     let (retired_tx, retired_rx) = RingBuffer::new(4);
     (
@@ -30,10 +32,12 @@ pub(crate) fn connect() -> (MonitorControl, MonitorEndpoint) {
             pending: pending_tx,
             retired: retired_rx,
         },
+        audition_control,
         MonitorEndpoint {
             pending: pending_rx,
             retired: retired_tx,
             active: None,
+            audition,
             mix: None,
         },
     )
@@ -74,7 +78,7 @@ pub(crate) fn shared_clock_selftest() -> bool {
     let Ok((mut source, sink)) = ndms_recording::monitor_pair(BLOCK) else {
         return false;
     };
-    let (mut control, mut device) = connect();
+    let (mut control, _, mut device) = connect();
     if control
         .set(Some(OutputMonitor {
             generation: GENERATION,
@@ -121,7 +125,7 @@ mod tests {
 
     #[test]
     fn monitor_can_attach_and_detach_at_callback_boundaries() {
-        let (mut control, mut callback) = connect();
+        let (mut control, _, mut callback) = connect();
         let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
         let stamp = GraphStamp {
             generation: 1,

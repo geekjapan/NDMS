@@ -216,9 +216,9 @@ impl AudioRack {
             if !chain.gain.is_finite() || !chain.pan.is_finite() {
                 return Err(RackError::Invalid("non-finite audio rack chain control"));
             }
-            if chain.instrument.kind != -1
-                || !chain.instrument.plugin_id.is_empty()
-                || chain.sampler.is_some()
+            // Nota's audio rack keeps the built-in source slot in state but processes only audio inserts.
+            if !chain.instrument.plugin_id.is_empty()
+                || chain.instrument.payload.rack().is_some()
                 || !chain.midi.is_empty()
             {
                 return Err(RackError::Unsupported("non-audio child in audio rack"));

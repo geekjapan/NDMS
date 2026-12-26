@@ -89,6 +89,10 @@ pub enum SessionOutcome {
         frame: u64,
     },
     Rejected(SceneError),
+    DeviceAction {
+        live: bool,
+        result: ndms_engine::BuiltinDeviceOutcome,
+    },
     RendererFaulted,
     Stale,
     Superseded,
@@ -164,6 +168,7 @@ pub(crate) enum Command {
     CaptureActiveSlots,
     SnapshotActiveScene,
     ReadSlot(usize),
+    DeviceAction(ndms_engine::BuiltinDeviceAction),
 }
 
 #[derive(Clone, Copy)]
@@ -324,8 +329,20 @@ impl SessionAudio {
         stamp: GraphStamp,
         request: Request,
         arrangement_running: bool,
+        device_action_allowed: bool,
+        playing: bool,
     ) -> SessionOutcome {
         match request.command {
+            Command::DeviceAction(action) => {
+                if !device_action_allowed {
+                    SessionOutcome::Superseded
+                } else {
+                    SessionOutcome::DeviceAction {
+                        live: playing,
+                        result: renderer.run_builtin_device_action(action),
+                    }
+                }
+            }
             Command::SnapshotActiveScene => {
                 let tracks = 0..renderer.session_track_count();
                 let count = tracks

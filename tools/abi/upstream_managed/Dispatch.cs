@@ -19,7 +19,9 @@ var tests = Assembly.Load("Nota.SmokeTest");
 #else
 var tests = Assembly.GetExecutingAssembly();
 #endif
-Type type = tests.GetType($"Nota.SmokeTest.{method[0]}", throwOnError: true)!;
+// RhythmBankTests is declared in the global namespace of the pinned assembly.
+string name = method[0] == "RhythmBankTests" ? method[0] : $"Nota.SmokeTest.{method[0]}";
+Type type = tests.GetType(name, throwOnError: true)!;
 var entry = type.GetMethod(method[1], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, Type.EmptyTypes)
     ?? throw new MissingMethodException(type.Name, method[1]);
 

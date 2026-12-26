@@ -6,13 +6,15 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use ndms_project::ProjectDocument;
+use ndms_project::{PreparedAudio, ProjectDocument};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, object};
 use crate::{SessionError, TrackId};
 
+mod factory_kit;
+pub(crate) use factory_kit::install_factory_kit;
 mod tail;
 use tail::Tail;
 pub use tail::{RhythmFx, RhythmMacro, RhythmMacroTarget};
@@ -361,6 +363,51 @@ pub(crate) fn read(
     })
 }
 
+pub(crate) fn assign_sample(
+    edit: &mut Candidate<'_>,
+    track: TrackId,
+    voice: u8,
+    asset: PreparedAudio,
+) -> Result<(), SessionError> {
+    let index = edit.track_index(track)?;
+    edit.clip_track(index, crate::ClipKind::Midi)?;
+    let instrument = &edit.manifest["tracks"][index]["instrument"];
+    check_instrument(instrument)?;
+    let voice_index = checked(voice, VOICES)?;
+    let row = voice_samples(instrument)?[voice_index].map(|sample| sample.row);
+    let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
+        "prepared sample has non-UTF-8 reference",
+    ))?;
+    let sample = json!({"voice": voice, "sample": path, "synth": false});
+    edit.document = Cow::Owned(edit.document.with_prepared_audio_asset(asset)?);
+    let field = &mut edit.manifest["tracks"][index]["instrument"]["voiceSamples"];
+    if field.is_null() {
+        *field = json!([]);
+    }
+    let rows = field
+        .as_array_mut()
+        .ok_or(SessionError::MalformedField("voiceSamples"))?;
+    if let Some(row) = row {
+        rows[row] = sample;
+    } else {
+        rows.push(sample);
+    }
+    let base = voice_index * 7;
+    let region = 60 + voice_index * 3;
+    apply(
+        edit,
+        track,
+        &RhythmEdit::SetParameters {
+            values: vec![
+                (base, 0.5),
+                (base + 3, 1.0),
+                (region, 0.0),
+                (region + 1, 1.0),
+            ],
+        },
+    )
+}
+
 pub(super) fn apply(
     edit: &mut Candidate<'_>,
     track: TrackId,
@@ -443,7 +490,13 @@ pub(super) fn apply(
                 let reference = recorded
                     .ok_or(SessionError::InvalidEdit("Rhythm voice has no sample"))?
                     .reference;
-                edit.document.resolve_sample(reference)?;
+                if edit
+                    .document
+                    .resident_sample(std::path::Path::new(reference))
+                    .is_none()
+                {
+                    edit.document.resolve_sample(reference)?;
+                }
             }
             if voice >= layout.source_len {
                 next.splice(

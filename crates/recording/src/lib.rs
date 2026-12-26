@@ -11,7 +11,7 @@ mod stream;
 
 pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, SessionInput,
-    monitor_pair, open,
+    monitor_pair, open, open_with_manual_tempo,
 };
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
 pub use passes::ProjectLoop;

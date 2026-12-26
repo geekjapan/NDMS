@@ -40,6 +40,7 @@ class AssertionStatusTest(unittest.TestCase):
 
         for label in (
             "the MIDI effect and the instrument are skipped (2, 2, 0,3,4)",
+            "aurora tables: a newer trailer version is skipped: parameters load, the tables stay",
             "the take says which track it skipped and why (1:InputUnavailable)",
         ):
             with self.subTest(label=label):

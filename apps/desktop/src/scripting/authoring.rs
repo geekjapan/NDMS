@@ -1,15 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, ScrollArea, Ui};
-use ndms_scripts::{BundleScript, new_script_id, review_session_script};
-use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind};
+use ndms_scripts::{BundleScript, CheckedJavaScript, new_script_id, review_session_script};
+use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind, Stamp};
 use serde_json::Value;
 
 use super::{Intent, ScriptPanel, entries};
 use crate::theme;
 
+pub(super) struct McpDraft {
+    stamp: Stamp,
+    draft: Draft,
+    request: String,
+}
+
+struct JavaScriptReview {
+    stamp: Stamp,
+    request: String,
+}
+
 pub(super) struct Draft {
     asset: ScriptAsset,
+    mcp_javascript: Option<JavaScriptReview>,
     original: Option<BundleScript>,
     confirming_removal: bool,
 }
@@ -45,6 +57,7 @@ impl Draft {
                 author: None,
                 description: None,
             },
+            mcp_javascript: None,
             original: None,
             confirming_removal: false,
         }
@@ -75,6 +88,7 @@ impl Draft {
                 author: entry["author"].as_str().map(str::to_owned),
                 description: entry["description"].as_str().map(str::to_owned),
             },
+            mcp_javascript: None,
             original: Some(original),
             confirming_removal: false,
         })
@@ -83,6 +97,14 @@ impl Draft {
     pub(super) fn show(&mut self, ui: &mut Ui) -> Option<Intent> {
         let mut intent = None;
         let is_existing = self.original.is_some();
+        let mcp_javascript = self.mcp_javascript.as_ref();
+        if let Some(review) = mcp_javascript {
+            ui.label(format!(
+                "MCP JavaScript draft · {}",
+                super::display_source(&review.request)
+            ));
+            ui.label("Review the source before saving. Running requires separate approval.");
+        }
         let asset = &mut self.asset;
         ui.horizontal_wrapped(|ui| {
             ui.label("Name");
@@ -90,7 +112,7 @@ impl Draft {
                 ui,
                 egui::TextEdit::singleline(&mut asset.name).desired_width(180.0),
             );
-            if is_existing {
+            if is_existing || mcp_javascript.is_some() {
                 ui.label(kind_label(&asset.kind));
             } else {
                 egui::ComboBox::from_id_salt("script-draft-kind")
@@ -144,7 +166,10 @@ impl Draft {
             if ui.add(theme::quiet_button("Cancel")).clicked() {
                 intent = Some(Intent::DiscardDraft);
             }
-            if is_existing && ui.add(theme::quiet_button("Remove…")).clicked() {
+            if is_existing
+                && mcp_javascript.is_none()
+                && ui.add(theme::quiet_button("Remove…")).clicked()
+            {
                 self.confirming_removal = true;
             }
         });
@@ -163,6 +188,14 @@ impl Draft {
     }
 
     fn command(&self, session: &ProjectSession, remove: bool) -> Result<Command, String> {
+        if let Some(review) = &self.mcp_javascript {
+            if remove {
+                return Err("An MCP JavaScript draft cannot remove a script.".into());
+            }
+            if review.stamp != session.stamp() {
+                return Err("The project changed since this MCP draft was opened.".into());
+            }
+        }
         if let Some(original) = &self.original {
             let current = review_session_script(session, original.index());
             if !current.is_ok_and(|bundle| bundle == *original) {
@@ -197,6 +230,145 @@ fn optional_text(ui: &mut Ui, label: &str, value: &mut Option<String>) {
 }
 
 impl ScriptPanel {
+    pub(crate) fn stage_mcp_javascript(
+        &mut self,
+        session: &ProjectSession,
+        id: Option<&str>,
+        source: CheckedJavaScript,
+        request: &str,
+    ) -> Result<String, String> {
+        self.sync_project(session);
+        self.clear_mcp_draft_if_stale(Some(session.stamp()));
+        if self.mcp_draft.is_some()
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.mcp_javascript.is_some())
+        {
+            return Err("Review or discard the current MCP draft first.".into());
+        }
+        let mut draft = if let Some(id) = id {
+            let mut matches = entries(session.document())
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry["id"].as_str() == Some(id));
+            let (index, entry) = matches.next().ok_or("Unknown JavaScript item id.")?;
+            if !matches!(entry["kind"].as_str(), None | Some("script" | "tool"))
+                || matches.next().is_some()
+            {
+                return Err("The id does not uniquely identify a JavaScript item.".into());
+            }
+            Draft::open(session, index)
+                .map_err(|_| "The existing JavaScript item cannot be reviewed.")?
+        } else {
+            let mut draft = Draft::new();
+            draft.asset.name = "New script".into();
+            draft
+        };
+        draft.asset.source = source.into_source();
+        let id = draft.asset.id.clone();
+        self.mcp_draft = Some(McpDraft {
+            stamp: session.stamp(),
+            draft,
+            request: request.to_owned(),
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn stage_mcp_patch(
+        &mut self,
+        session: &ProjectSession,
+        id: Option<&str>,
+        patch: &str,
+        request: &str,
+    ) -> Result<String, String> {
+        self.sync_project(session);
+        self.clear_mcp_draft_if_stale(Some(session.stamp()));
+        if self.mcp_draft.is_some() {
+            return Err("Review or discard the pending MCP tool patch first.".into());
+        }
+        let name = ndms_scripts::validate_tool_patch(patch).map_err(|error| error.to_string())?;
+        let mut draft = if let Some(id) = id {
+            let mut matches = entries(session.document())
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry["id"].as_str() == Some(id));
+            let (index, entry) = matches.next().ok_or("Unknown tool patch id.")?;
+            if entry["kind"] != "toolPatch" || matches.next().is_some() {
+                return Err("The selected id does not uniquely identify a tool patch.".into());
+            }
+            Draft::open(session, index)
+                .map_err(|_| "The existing tool patch cannot be reviewed.")?
+        } else {
+            let mut draft = Draft::new();
+            draft.asset.kind = ScriptAssetKind::ToolPatch;
+            draft.asset.name = name;
+            draft
+        };
+        draft.asset.source = patch.to_owned();
+        let id = draft.asset.id.clone();
+        self.mcp_draft = Some(McpDraft {
+            stamp: session.stamp(),
+            draft,
+            request: request.to_owned(),
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn clear_mcp_draft_if_stale(&mut self, stamp: Option<Stamp>) {
+        if self
+            .mcp_draft
+            .as_ref()
+            .is_some_and(|draft| Some(draft.stamp) != stamp)
+        {
+            self.mcp_draft = None;
+        }
+    }
+
+    pub(crate) fn has_mcp_draft(&self, id: &str) -> bool {
+        self.mcp_draft
+            .as_ref()
+            .is_some_and(|draft| draft.draft.asset.id == id)
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.asset.id == id && draft.mcp_javascript.is_some())
+    }
+
+    pub(super) fn show_mcp_draft(
+        &self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        intent: &mut Option<Intent>,
+    ) {
+        if let Some(draft) = self
+            .mcp_draft
+            .as_ref()
+            .filter(|d| d.stamp == session.stamp())
+        {
+            let label = if draft.draft.asset.kind == ScriptAssetKind::ToolPatch {
+                "Review tool patch"
+            } else {
+                "Review JavaScript draft"
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "MCP draft · {}",
+                    super::display_source(&draft.request)
+                ));
+                if ui
+                    .add_enabled(self.pending.is_none(), theme::quiet_button(label))
+                    .clicked()
+                {
+                    *intent = Some(Intent::ReviewMcpDraft);
+                }
+                if ui.button("Discard MCP draft").clicked() {
+                    *intent = Some(Intent::DiscardMcpDraft);
+                }
+            });
+        }
+    }
+
     pub(super) fn author(
         &mut self,
         intent: Intent,
@@ -222,6 +394,22 @@ impl ScriptPanel {
                 }
                 self.draft = Some(draft);
             }
+            Intent::ReviewMcpDraft => {
+                if self.draft.is_some() {
+                    return Err("Close the active editor before opening an MCP draft.".into());
+                }
+                self.clear_mcp_draft_if_stale(Some(session.stamp()));
+                let McpDraft {
+                    stamp,
+                    mut draft,
+                    request,
+                } = self.mcp_draft.take().ok_or("No current MCP draft.")?;
+                if draft.asset.kind != ScriptAssetKind::ToolPatch {
+                    draft.mcp_javascript = Some(JavaScriptReview { stamp, request });
+                }
+                self.draft = Some(draft);
+            }
+            Intent::DiscardMcpDraft => self.mcp_draft = None,
             Intent::DiscardDraft => self.draft = None,
             Intent::SaveDraft | Intent::RemoveDraft => {
                 let remove = matches!(intent, Intent::RemoveDraft);
@@ -233,6 +421,11 @@ impl ScriptPanel {
                 session
                     .apply(session.stamp(), &[command])
                     .map_err(|error| error.to_string())?;
+                if let Some(review) = &mut self.review
+                    && review.verify(session).is_err()
+                {
+                    review.revoke();
+                }
                 self.draft = None;
                 self.authoring_notice = Some(if remove {
                     "Script removed from the project."
@@ -275,6 +468,44 @@ mod tests {
         let id = asset.id.clone();
         assert!(dispatch(panel, session, Intent::SaveDraft));
         id
+    }
+
+    #[test]
+    fn script_tools_mcp_patch_proposal_preserves_saved_source_until_owner_save() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let mut panel = ScriptPanel::default();
+        let patch = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool","meta":{"name":"Synthetic"},"blocks":[{"id":"run","type":"event.run"}],"wires":[]}"#;
+        let replacement = patch.replace("Synthetic", "Replacement");
+        let before = session.stamp();
+        assert!(panel.stage_mcp_patch(&session, None, "{}", "").is_err());
+        let id = panel
+            .stage_mcp_patch(&session, None, patch, "Synthetic")
+            .unwrap();
+        assert!(
+            panel
+                .stage_mcp_patch(&session, None, patch, "Duplicate")
+                .is_err()
+        );
+        assert_eq!(session.stamp(), before);
+        assert!(entries(session.document()).is_empty());
+        panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+        assert!(entries(session.document()).is_empty());
+        panel.author(Intent::SaveDraft, &mut session).unwrap();
+        assert_eq!(entries(session.document())[0]["id"], id);
+        assert_eq!(review_session_script(&session, 0).unwrap().source(), patch);
+        assert!(panel.review.is_none());
+        let saved = session.stamp();
+        assert_eq!(
+            panel
+                .stage_mcp_patch(&session, Some(&id), &replacement, "")
+                .unwrap(),
+            id
+        );
+        assert_eq!(session.stamp(), saved);
+        assert_eq!(review_session_script(&session, 0).unwrap().source(), patch);
+        panel.author(Intent::DiscardMcpDraft, &mut session).unwrap();
+        assert!(panel.author(Intent::ReviewMcpDraft, &mut session).is_err());
+        assert_eq!(review_session_script(&session, 0).unwrap().source(), patch);
     }
 
     #[test]
@@ -470,3 +701,6 @@ mod tests {
         assert!(!listed());
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod javascript_tests;

@@ -160,6 +160,37 @@ impl McpServer {
         }
     }
 
+    /// Permit MCP clients to propose drafts for local owner review.
+    pub fn set_script_drafts_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && self.toolsets.includes("scripting");
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| std::mem::replace(&mut host.script_drafts, enabled) != enabled);
+    }
+
+    /// Share the exact reviewed source selected by the owner for this project revision.
+    pub fn publish_script_source(
+        &mut self,
+        source: Option<crate::ApprovedUserToolSource>,
+    ) -> io::Result<()> {
+        if source
+            .as_ref()
+            .is_some_and(|source| !self.toolsets.includes("scripting") || !source.valid())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid user tool source publication",
+            ));
+        }
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .script_source = source.map(Arc::new);
+        Ok(())
+    }
+
     /// Permit owner review for writes to the desktop Browser preset store.
     pub fn set_preset_save_enabled(&mut self, enabled: bool) {
         let enabled = enabled && self.toolsets.includes("library");
@@ -168,6 +199,42 @@ impl McpServer {
             .expect("MCP catalog lock")
             .host
             .update(|host| std::mem::replace(&mut host.preset_save, enabled) != enabled);
+    }
+
+    pub fn set_mosaic_preset_publication(
+        &mut self,
+        snapshot: Option<(u64, &[crate::MosaicPresetRow])>,
+        allow_scan: bool,
+    ) -> std::io::Result<()> {
+        let snapshot = snapshot.filter(|_| self.has_toolset("instruments"));
+        if snapshot.is_some_and(|(_, rows)| !crate::mosaic_packs::valid_rows(rows)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid Mosaic preset publication",
+            ));
+        }
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| {
+                if let Some((revision, rows)) = snapshot {
+                    if host.mosaic_presets.as_ref().is_some_and(|old| {
+                        old.revision == revision && old.rows == rows && old.allow_scan == allow_scan
+                    }) {
+                        return false;
+                    }
+                    host.mosaic_presets = Some(crate::mosaic_packs::Publication {
+                        revision,
+                        rows: rows.to_vec(),
+                        allow_scan,
+                    });
+                    true
+                } else {
+                    host.mosaic_presets.take().is_some()
+                }
+            });
+        Ok(())
     }
 
     /// Publish an owner-approved metadata snapshot. This never scans or opens a sample path.
@@ -182,7 +249,8 @@ impl McpServer {
         catalogs.samples = catalog.map(Arc::new);
         catalogs.host.update(|host| {
             host.sample_receipts = Arc::default();
-            !std::mem::take(&mut host.sample_loads).is_empty()
+            let revoked_preview = host.file_preview.take().is_some();
+            !std::mem::take(&mut host.sample_loads).is_empty() || revoked_preview
         });
         Ok(())
     }
@@ -197,11 +265,12 @@ impl McpServer {
         if (allow_info && !self.toolsets.includes("instruments"))
             || (!references.is_empty()
                 && !self.toolsets.includes("instruments")
-                && !self.toolsets.includes("session"))
+                && !self.toolsets.includes("session")
+                && !self.toolsets.includes("devices"))
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "The required instruments or Session toolset is disabled",
+                "The required devices, instruments or Session toolset is disabled",
             ));
         }
         if references.len() > 32 {
@@ -244,6 +313,102 @@ impl McpServer {
             host.sample_loads = approved;
             changed
         });
+        Ok(())
+    }
+
+    /// Publish only catalog references with audio already approved for audition by this owner.
+    pub fn set_file_preview_assets(
+        &mut self,
+        stamp: Stamp,
+        references: &[String],
+    ) -> io::Result<()> {
+        if !references.is_empty() && (!self.has_toolset("settings") || !self.has_toolset("library"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Settings and library toolsets are required",
+            ));
+        }
+        if references.len() > 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Too many audition references",
+            ));
+        }
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        let mut names = std::collections::BTreeMap::new();
+        for reference in references {
+            let name = catalogs
+                .samples
+                .as_deref()
+                .and_then(|catalog| catalog.lookup(&json!(reference)).ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Unknown approved sample reference",
+                    )
+                })?
+                .name
+                .clone();
+            names.insert(reference.clone(), name);
+        }
+        let view = (!names.is_empty()).then_some(crate::preview::FilePreviewAssets {
+            generation: stamp.generation,
+            names,
+        });
+        catalogs.host.update(|host| {
+            if host.file_preview.as_deref() == view.as_ref() {
+                return false;
+            }
+            host.file_preview = view.map(Arc::new);
+            true
+        });
+        Ok(())
+    }
+
+    /// Publish the owner's selected Mosaic sources by reference. File paths remain private.
+    pub fn set_mosaic_import_publication(
+        &mut self,
+        stamp: Stamp,
+        grants: &[crate::MosaicImportGrant],
+    ) -> io::Result<()> {
+        if !grants.is_empty() && !self.toolsets.includes("instruments") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The instruments toolset is disabled",
+            ));
+        }
+        if grants.len() > 2
+            || grants.iter().any(|grant| !grant.valid())
+            || matches!(grants, [first, second] if first.format == second.format || first.reference == second.reference)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid Mosaic import references",
+            ));
+        }
+        let publication = grants
+            .iter()
+            .map(|grant| (grant.format, (stamp.generation, grant.clone())))
+            .collect();
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        catalogs.host.update(|host| {
+            let changed = host.mosaic_imports != publication;
+            host.mosaic_imports = publication;
+            changed
+        });
+        Ok(())
+    }
+
+    /// Publish the font-family snapshot the owner chose to share, without querying the OS.
+    pub fn set_system_fonts(&mut self, names: Option<Arc<[String]>>) -> io::Result<()> {
+        let names = names.filter(|_| self.has_toolset("settings"));
+        crate::preview::check_fonts(names.as_deref())?;
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .system_fonts = names;
         Ok(())
     }
 
@@ -322,6 +487,16 @@ impl McpServer {
             .expect("MCP catalog lock")
             .host
             .update(|host| std::mem::replace(&mut host.theme_save, enabled) != enabled);
+    }
+
+    /// Allow offscreen PNGs from the desktop's synthetic workspace.
+    pub fn set_theme_render_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && self.toolsets.includes("settings");
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| std::mem::replace(&mut host.theme_render, enabled) != enabled);
     }
 
     /// Publish independently verified model status from the host without downloading or opening assets.
@@ -447,6 +622,42 @@ impl McpServer {
             .monitor_control = enabled;
     }
 
+    /// Approve the live controller operations the owner can actually service.
+    pub fn set_controller_grants(&mut self, grants: crate::ControllerGrants) {
+        let grants = if self.has_toolset("controllers") {
+            grants
+        } else {
+            Default::default()
+        };
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| {
+                if host.controllers == grants {
+                    return false;
+                }
+                host.controllers = grants;
+                true
+            });
+    }
+
+    /// Grant built-in device actions for one owner-selected project generation.
+    pub fn set_device_actions_generation(&mut self, generation: Option<u64>) {
+        let generation = generation.filter(|_| {
+            ["devices", "instruments", "plugins"]
+                .into_iter()
+                .any(|group| self.toolsets.includes(group))
+        });
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| {
+                std::mem::replace(&mut host.device_actions_generation, generation) != generation
+            });
+    }
+
     /// Publish only the Session operations the owner can execute through its current engine.
     pub fn set_session_actions(&mut self, actions: &[SessionActionKind]) {
         let allowed = self.toolsets.includes("session");
@@ -462,6 +673,28 @@ impl McpServer {
                 gates.session = actions;
                 true
             });
+    }
+
+    /// Publish the current generation only while the owner permits Rhythm previews.
+    pub fn set_rhythm_audition(&mut self, generation: Option<u64>) {
+        let generation = generation.filter(|_| self.toolsets.includes("instruments"));
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| {
+                std::mem::replace(&mut host.rhythm_audition_generation, generation) != generation
+            });
+    }
+
+    /// Offer review of requests to render and load bundled factory kit recipes.
+    pub fn set_factory_kit_requests_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && self.toolsets.includes("instruments");
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| std::mem::replace(&mut host.factory_kit_requests, enabled) != enabled);
     }
 
     /// Offer owner confirmation for take controls and selected Session recording tools.
@@ -496,6 +729,70 @@ impl McpServer {
             .expect("MCP catalog lock")
             .host
             .update(|gates| std::mem::replace(&mut gates.export, enabled) != enabled);
+    }
+
+    /// Publish explicit automation grants, scoped to the delivered owner revision.
+    pub fn set_automation_tools(
+        &mut self,
+        stamp: Stamp,
+        reenable: bool,
+        hosted: Vec<crate::ApprovedHostedAutomation>,
+    ) {
+        let next = (self.has_toolset("arrangement") && (reenable || !hosted.is_empty())).then_some(
+            crate::automation_controls::AutomationPublication {
+                stamp,
+                reenable,
+                hosted,
+            },
+        );
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        if catalogs.host.automation.as_deref() != next.as_ref() {
+            catalogs.host.automation = next.map(Arc::new);
+        }
+    }
+
+    /// Share only already-approved plug-in metadata for one project. Catalog indices are retired
+    /// whenever publication changes, so an older request cannot select a different binary.
+    pub fn set_plugin_catalog(
+        &mut self,
+        generation: u64,
+        plugins: Option<Vec<crate::ApprovedPlugin>>,
+        permissions: crate::PluginPermissions,
+    ) {
+        let plugins = plugins.filter(|_| self.toolsets.includes("plugins"));
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|gates| {
+                let Some(mut plugins) = plugins else {
+                    return gates.plugins.take().is_some();
+                };
+                plugins.sort_by_cached_key(|entry| entry.id().to_string());
+                if gates.plugins.as_ref().is_some_and(|published| {
+                    published.generation == generation
+                        && published.plugins == plugins
+                        && published.permissions == permissions
+                }) {
+                    return false;
+                }
+                let unique = plugins.windows(2).all(|pair| pair[0].id() != pair[1].id());
+                if !unique || plugins.len() > 4096 {
+                    return gates.plugins.take().is_some();
+                }
+                let Some(next_index) = gates.next_plugin_index.checked_add(plugins.len() as i32)
+                else {
+                    return gates.plugins.take().is_some();
+                };
+                gates.plugins = Some(Arc::new(crate::plugin_tools::PluginPublication::new(
+                    generation,
+                    plugins,
+                    permissions,
+                    gates.next_plugin_index,
+                )));
+                gates.next_plugin_index = next_index;
+                true
+            });
     }
 
     /// Publish catalog metadata the owner already loaded. Wire clients cannot refresh sources.
@@ -629,11 +926,30 @@ impl McpServer {
             .expect("MCP catalog lock")
             .host
             .update(|host| {
+                let device_actions_changed = host
+                    .device_actions_generation
+                    .is_some_and(|generation| generation != before.generation);
+                if device_actions_changed {
+                    host.device_actions_generation = None;
+                }
                 let analysis_changed = host
                     .analysis_generation
                     .is_some_and(|generation| generation != before.generation);
                 if analysis_changed {
                     host.analysis_generation = None;
+                }
+                let preview_changed = host
+                    .file_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.generation != before.generation);
+                if preview_changed {
+                    host.file_preview = None;
+                }
+                let rhythm_audition_changed = host
+                    .rhythm_audition_generation
+                    .is_some_and(|generation| generation != before.generation);
+                if rhythm_audition_changed {
+                    host.rhythm_audition_generation = None;
                 }
                 let history_changed = host
                     .project_history
@@ -642,11 +958,28 @@ impl McpServer {
                 if history_changed {
                     host.project_history = None;
                 }
+                let plugins_changed = host
+                    .plugins
+                    .as_ref()
+                    .is_some_and(|plugins| plugins.generation != before.generation);
+                if plugins_changed {
+                    host.plugins = None;
+                }
+                let mosaic_count = host.mosaic_imports.len();
+                host.mosaic_imports
+                    .retain(|_, (generation, _)| *generation == before.generation);
+                let mosaic_changed = mosaic_count != host.mosaic_imports.len();
                 if host
                     .sample_generation
                     .is_none_or(|generation| generation == before.generation)
                 {
-                    return history_changed || analysis_changed;
+                    return device_actions_changed
+                        || history_changed
+                        || analysis_changed
+                        || plugins_changed
+                        || mosaic_changed
+                        || preview_changed
+                        || rhythm_audition_changed;
                 }
                 host.sample_generation = None;
                 host.sample_info = false;
@@ -672,7 +1005,7 @@ impl McpServer {
                     continue;
                 }
                 match pending.call.target {
-                    Target::Builtin(_) => {
+                    Target::Builtin(_) | Target::Automation(_, _) => {
                         let published = self.catalogs.lock().expect("MCP catalog lock").clone();
                         let response = pending.call.run(
                             session,
@@ -697,6 +1030,30 @@ impl McpServer {
                     } => {
                         let stamp = session.stamp();
                         let verified = pending.call.expected.or(pending.observed) == Some(stamp);
+                        if let HostAction::DeviceAction(action) = &action
+                            && verified
+                        {
+                            let approved = self
+                                .catalogs
+                                .lock()
+                                .expect("MCP catalog lock")
+                                .host
+                                .device_actions_generation
+                                == Some(stamp.generation);
+                            let result = if approved {
+                                action.target(session).map(|_| ())
+                            } else {
+                                Err("Device actions are disabled for this project".into())
+                            };
+                            if let Err(error) = result {
+                                let _ = pending.reply.send(protocol::tool_response(
+                                    pending.call.id,
+                                    Err(error),
+                                    Some(stamp),
+                                ));
+                                continue;
+                            }
+                        }
                         let valid = match &action {
                             HostAction::Session(action) => valid_session_action(session, *action),
                             HostAction::Recorder(action) => valid_recorder_action(session, *action),
@@ -720,6 +1077,26 @@ impl McpServer {
                             let _ = pending.reply.send(protocol::tool_response(
                                 pending.call.id,
                                 Err(message.into()),
+                                Some(stamp),
+                            ));
+                            continue;
+                        }
+                        if let HostAction::PluginEditor(action) = action
+                            && !self
+                                .catalogs
+                                .lock()
+                                .expect("MCP catalog lock")
+                                .host
+                                .plugins
+                                .as_ref()
+                                .is_some_and(|plugins| {
+                                    plugins.generation == stamp.generation
+                                        && plugins.target(action.address, session).is_ok()
+                                })
+                        {
+                            let _ = pending.reply.send(protocol::tool_response(
+                                pending.call.id,
+                                Err("The editor target has no published approval".into()),
                                 Some(stamp),
                             ));
                             continue;
@@ -775,7 +1152,7 @@ impl McpServer {
 fn allowed_during_session_recording(target: &Target) -> bool {
     use crate::tools::Access;
     match target {
-        Target::Builtin(tool) => matches!(
+        Target::Builtin(tool) | Target::Automation(tool, _) => matches!(
             tool.access,
             Access::Read
                 | Access::Reference
@@ -783,11 +1160,13 @@ fn allowed_during_session_recording(target: &Target) -> bool {
                 | Access::Models
                 | Access::SessionView
                 | Access::DspSource
+                | Access::ScriptView
                 | Access::Meters
                 | Access::AudioInputs
                 | Access::Diagnostics
                 | Access::CpuLoad
                 | Access::DownloadCatalog
+                | Access::PluginRead
                 | Access::SampleInstrumentInfo
         ),
         Target::Host {
@@ -798,6 +1177,10 @@ fn allowed_during_session_recording(target: &Target) -> bool {
                     | crate::RecorderAction::RetryTake
                     | crate::RecorderAction::SetLoopRecordMode { .. },
                 ),
+            ..
+        }
+        | Target::Host {
+            action: HostAction::FilePreview(crate::FilePreviewAction::Stop),
             ..
         } => true,
         _ => false,
@@ -1035,12 +1418,18 @@ async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Va
                 HostAction::Export(_)
                     | HostAction::Downloads(_)
                     | HostAction::SampleLoad(_)
+                    | HostAction::Multisample(_)
+                    | HostAction::MosaicImport(_)
+                    | HostAction::FactoryKit(_)
                     | HostAction::Recorder(_)
                     | HostAction::ProjectHistory(_)
                     | HostAction::Appearance(_)
                     | HostAction::Theme(_)
                     | HostAction::Analysis(_)
                     | HostAction::SavePreset(_)
+                    | HostAction::PluginEditor(_)
+                    | HostAction::FilePreview(crate::FilePreviewAction::Play { .. })
+                    | HostAction::RhythmAudition(_)
             ),
         )),
         _ => None,

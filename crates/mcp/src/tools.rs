@@ -6,16 +6,17 @@ use std::io;
 use ndms_session::{
     ClipKind, Command, DeviceKind, ProjectSession, SessionError, Stamp, TrackId, TrackKind,
 };
-use ndms_transport::TempoMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::TransportView;
 
 mod arrangement;
-mod automation;
-mod device;
+pub(crate) mod automation;
+pub(crate) mod device;
+mod device_ops;
 pub(crate) mod dsp_source;
+pub(crate) mod kit_tools;
 pub(crate) mod launcher;
 pub(crate) mod midi_routes;
 pub(crate) mod mixer;
@@ -25,7 +26,7 @@ pub use launcher::{SessionRuntimeView, SessionSlotState, SessionSlotView};
 pub use mixer::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
 mod project_settings;
 mod rack;
-mod rhythm;
+pub(crate) mod rhythm;
 mod twin;
 
 const GROUPS: &[&str] = &[
@@ -93,6 +94,7 @@ pub(crate) enum Access {
     Models,
     SessionView,
     DspSource,
+    ScriptView,
     Meters,
     AudioInputs,
     MidiRoutes,
@@ -104,11 +106,16 @@ pub(crate) enum Access {
     Diagnostics,
     CpuLoad,
     MonitorControl,
+    AutomationChange,
+    ControllerView,
     HostChange,
     HostDestroy,
     DownloadCatalog,
+    PluginRead,
+    PluginChange,
     ProjectHistory,
     UserPresetView,
+    MosaicPresetView,
     UserPresetChange,
     AppearanceView,
     SampleInstrumentInfo,
@@ -179,6 +186,10 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         },"required":["beat","value","curve"],"additionalProperties":false}})
         }
         "any" => json!({}),
+        "preview_surfaces" => {
+            json!({"type":"array","maxItems":crate::theme_preview::MAX_SURFACE_NAMES,
+            "items":{"type":"string","maxLength":64}})
+        }
         "nullable_string" => json!({"type":["string","null"]}),
         "edits" => json!({"type": "array", "minItems": 1, "maxItems": MAX_EDITS, "items": {
             "type": "object", "properties": {
@@ -206,7 +217,7 @@ impl Tool {
             "name": self.name, "description": self.description,
             "inputSchema": {"type": "object", "properties": fields.collect::<serde_json::Map<_, _>>(),
                 "required": required, "additionalProperties": false},
-            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::MidiRoutes | Access::MidiOutputRead | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog | Access::AppearanceView | Access::SampleInstrumentInfo | Access::ProjectHistory | Access::UserPresetView),
+            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::ControllerView | Access::MidiRoutes | Access::MidiOutputRead | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog | Access::AppearanceView | Access::SampleInstrumentInfo | Access::ProjectHistory | Access::UserPresetView | Access::MosaicPresetView | Access::PluginRead | Access::ScriptView),
                 "destructiveHint": matches!(self.access, Access::Destroy | Access::HostDestroy | Access::MidiRoleDelete)}
         })
     }
@@ -246,6 +257,10 @@ impl Tool {
                 | "edits" | "track_ids" | "download_ids" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
+                "preview_surfaces" => value.as_array().is_some_and(|names| {
+                    names.len() <= crate::theme_preview::MAX_SURFACE_NAMES
+                        && names.iter().all(Value::is_string)
+                }),
                 "any" => true,
                 _ => false,
             };
@@ -265,6 +280,69 @@ macro_rules! tool {
 }
 
 static TOOLS: &[Tool] = &[
+    tool!(
+        "get_midi_activity",
+        ["controllers"],
+        ControllerView,
+        "Read note and CC activity on the owner-shared controller inputs."
+    ),
+    tool!(
+        "clear_midi_activity",
+        ["controllers"],
+        HostChange,
+        "Clear the window of recent controller activity."
+    ),
+    tool!(
+        "get_midi_mappings",
+        ["controllers"],
+        ControllerView,
+        "Read learned mappings on the owner-shared controller inputs."
+    ),
+    tool!("set_midi_learn", ["controllers"], HostChange, "Arm or disarm MIDI Learn. The owner still selects the target in the MIDI monitor.", "armed":"boolean"),
+    tool!("remove_midi_mapping", ["controllers"], HostDestroy, "Remove one learned mapping by its index from get_midi_mappings.", "index":"integer"),
+    tool!(
+        "clear_midi_mappings",
+        ["controllers"],
+        HostDestroy,
+        "Remove learned mappings on owner-shared controller inputs."
+    ),
+    tool!("set_midi_mapping_range", ["controllers"], HostChange, "Set a learned mapping's normalized range and direction.", "index":"integer","rangeMin":"number","rangeMax":"number","invert":"boolean"),
+    tool!(
+        "list_midi_devices",
+        ["controllers"],
+        ControllerView,
+        "List only the owner-selected controller input and approved test ports."
+    ),
+    tool!("set_midi_device_enabled", ["controllers"], HostChange, "Start or stop monitoring an already connected, owner-shared input or an approved test port.", "uid":"string","enabled":"boolean"),
+    tool!(
+        "list_controllers",
+        ["controllers"],
+        ControllerView,
+        "List controller ports shared by the owner, their enabled state and active profile."
+    ),
+    tool!(
+        "list_controller_profiles",
+        ["controllers"],
+        ControllerView,
+        "List loaded controller profiles and profile file warnings."
+    ),
+    tool!(
+        "reload_controller_profiles",
+        ["controllers"],
+        HostChange,
+        "Re-read the owner-selected controller profile JSON files and re-match shared controllers."
+    ),
+    tool!("set_controller", ["controllers"], HostChange, "Choose auto, none or a loaded profile ID for an owner-shared port. Omitted settings stay as they are.", "portUid":"string","profileId":"string?","enabled":"boolean?","pickup":"boolean?"),
+    tool!("get_controller_focus", ["controllers"], ControllerView, "Read the selected device or the selected track's default device and up to eight available parameter values.", "portUid":"string?"),
+    tool!("step_controller_device", ["controllers"], HostChange, "Select the next (+1) or previous (-1) top-level device on the focused track and report its focus.", "direction":"integer","portUid":"string?"),
+    tool!(
+        "get_session_selection",
+        ["controllers"],
+        ControllerView,
+        "Read the current Session slot or scene selection shared by the desktop owner."
+    ),
+    tool!("controller_inject", ["controllers"], HostChange, "Inject complete MIDI note or CC messages in hex into an approved in-memory test port.", "portName":"string","bytes":"string"),
+    tool!("controller_sent", ["controllers"], ControllerView, "Drain the hex MIDI feedback sent to an approved in-memory test port.", "portName":"string"),
     tool!("read_custom_device", ["scripting"], DspSource, "Read the Custom audio effect source explicitly published for this project revision.", "trackId":"integer","deviceIndex":"integer"),
     tool!(
         "get_session",
@@ -344,7 +422,18 @@ static TOOLS: &[Tool] = &[
         Reference,
         "List the supported built-in DSP intrinsics and their arguments."
     ),
-    tool!("check_dsp", ["scripting"], Reference, "Check supported text DSP source without running or applying it.", "source":"string"),
+    tool!("list_patch_blocks", ["scripting"], Reference, "List supported visual DSP blocks, ports and defaults for a Nota v1 device patch. Kind defaults to audioEffect.", "kind":"string?"),
+    tool!("check_dsp", ["scripting"], Reference, "Check text DSP or a supported Nota v1 device patch without running or applying it.", "source":"string"),
+    tool!(
+        "list_user_tools",
+        ["scripting"],
+        ScriptView,
+        "List the selected user tool whose approved source the owner shares."
+    ),
+    tool!("read_user_tool", ["scripting"], ScriptView, "Read the source and declaration of the owner-shared tool. Omit id for the selected tool.", "id":"string?"),
+    tool!("draft_user_tool", ["scripting"], HostChange, "Propose JavaScript for the Scripts editor. Use export default tool({name, description, can, params, run(args) { … }}) to declare a tool. Omit id for a new script. Returns the item UUID after a syntax check. Saving and approving execution are owner actions.", "source":"string","id":"string?","request":"string?"),
+    tool!("draft_tool_patch", ["scripting"], HostChange, "Propose a Nota v1 tool patch as JSON text. Omit id for a new item. The owner reviews the draft before saving it.", "patch":"string","id":"string?","request":"string?"),
+    tool!("draft_custom_device", ["scripting"], HostChange, "Propose text DSP or a Nota v1 patch for a Custom audio effect. The owner reviews the draft in the device editor.", "trackId":"integer","deviceIndex":"integer","source":"string","request":"string?"),
     tool!("set_track_arm", ["mixer"], Change, "Change the saved track arming flag.", "trackId":"integer","armed":"boolean"),
     tool!(
         "play",
@@ -354,12 +443,16 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("stop", ["core"], Transport, "Stop playback."),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
+    tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved mono or stereo audio reference as the Chamber impulse response.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
+    tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?", "midiCount":"integer?", "withInstrument":"boolean?", "fxFirst":"integer?", "fxCount":"integer?"),
+    tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix.", "trackId":"integer", "chain":"string", "index":"integer?"),
     tool!("set_effect_rack_mode", ["devices"], Change, "Select audio rack mode: parallel, series, or select.", "trackId":"integer", "deviceIndex":"integer", "mode":"integer"),
     tool!("set_effect_rack_drywet", ["devices"], Change, "Set the rack dry/wet balance.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
     tool!("set_effect_rack_volume", ["devices"], Change, "Set the overall rack output gain.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
     tool!("set_effect_rack_chain_select", ["devices"], Change, "Set the normalized rack selector.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
     tool!("add_effect_rack_chain", ["devices"], Change, "Append an empty audio rack chain.", "trackId":"integer", "deviceIndex":"integer", "instrumentKind":"integer?"),
     tool!("remove_effect_rack_chain", ["devices"], Destroy, "Remove a chain and its rack mappings.", "trackId":"integer", "deviceIndex":"integer", "chain":"integer"),
+    tool!("set_effect_rack_chain_instrument", ["devices"], Change, "Replace the chain's stored built-in source instrument. Audio Effect Rack playback uses the audio inserts.", "trackId":"integer", "deviceIndex":"integer", "chain":"integer", "instrumentKind":"integer"),
     tool!("set_effect_rack_chain_mix", ["devices"], Change, "Set a chain gain, pan, mute, or solo value.", "trackId":"integer", "deviceIndex":"integer", "chain":"integer", "field":"string", "value":"number"),
     tool!("set_effect_rack_macro", ["devices"], Change, "Set the normalized macro value.", "trackId":"integer", "deviceIndex":"integer", "macro":"integer", "value":"number"),
     tool!("add_effect_rack_mapping", ["devices"], Change, "Assign a rack macro to a supported chain target.", "trackId":"integer", "deviceIndex":"integer", "macro":"integer", "chain":"integer", "targetDevice":"integer", "paramIndex":"integer", "rangeMin":"number?", "rangeMax":"number?"),
@@ -513,7 +606,21 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("set_look", ["settings"], HostChange, "Request owner approval to store the New or Classic desktop look.", "look":"string"),
     tool!("apply_theme", ["settings"], HostChange, "Request owner approval to wear and store a built-in desktop appearance from list_themes.", "id":"string"),
+    tool!("preview_file", ["settings"], HostChange, "Audition an approved ndms-sample reference through the active output after owner confirmation, without adding it to the project.", "path":"string"),
+    tool!(
+        "stop_preview",
+        ["settings"],
+        HostChange,
+        "Stop the file audition started by preview_file."
+    ),
+    tool!(
+        "list_system_fonts",
+        ["settings"],
+        AppearanceView,
+        "List installed font family names explicitly shared by the desktop owner."
+    ),
     tool!("get_theme", ["settings"], AppearanceView, "Read the owner-published NDMS built-in theme template as JSON.", "id":"string","look":"string?"),
+    tool!("preview_theme", ["settings"], AppearanceView, "Preview an inline theme as offscreen PNGs of NDMS using a synthetic project and library. Omit surfaces for all, or choose overview, top-bar, arrangement, mixer, device-rack, piano-roll, browser, preferences, menu, or dialog. Accent is user (default) or theme. Look is new or classic, or the owner's look when omitted.", "theme":"string","surfaces":"preview_surfaces?","accent":"string?","look":"string?"),
     tool!("try_on_theme", ["settings"], HostChange, "Request a temporary preview of supported desktop colours and radii. The owner reviews each change.", "theme":"string"),
     tool!(
         "revert_try_on",
@@ -561,6 +668,21 @@ static TOOLS: &[Tool] = &[
     tool!("get_effect_rack", ["devices"], Read, "Read an audio effect rack and its chain layout.", "trackId":"integer", "deviceIndex":"integer"),
     tool!("get_midi_rack", ["devices"], Read, "Read a MIDI effect rack and its chain layout.", "trackId":"integer", "midiIndex":"integer"),
     tool!("get_rack", ["instruments"], Read, "Read an instrument rack or its nested Drum Rack layout.", "trackId":"integer", "nestedChain":"integer?"),
+    tool!(
+        "list_plugins",
+        ["plugins"],
+        PluginRead,
+        "List owner-shared scanned plug-ins with their stable IDs and current catalog indices."
+    ),
+    tool!("find_plugin", ["plugins"], PluginRead, "Find the current owner-shared catalog index for a stable plug-in ID, or -1.", "identifier":"string"),
+    tool!("add_plugin_instrument", ["plugins"], PluginChange, "Add a track with a bypassed catalog instrument. Returns its track ID, or 0 for an unavailable index.", "catalogIndex":"integer"),
+    tool!("set_track_instrument_plugin", ["plugins"], PluginChange, "Replace a track instrument with a bypassed catalog instrument in one edit.", "trackId":"integer","catalogIndex":"integer"),
+    tool!("add_plugin_effect", ["plugins"], PluginChange, "Append a bypassed catalog effect to the track. Returns its audio insert index, or -1 when unavailable.", "trackId":"integer","catalogIndex":"integer"),
+    tool!("get_plugin_state", ["plugins"], PluginRead, "Read the project-saved opaque plug-in state as base64 for an approved device (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
+    tool!("set_plugin_state", ["plugins"], PluginChange, "Restore a recently shared base64 state to the same approved device (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer","base64State":"string"),
+    tool!("open_plugin_editor", ["plugins"], HostChange, "Ask the owner to open the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
+    tool!("close_plugin_editor", ["plugins"], HostChange, "Ask the owner to close the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
+    tool!("run_device_action", ["devices", "instruments", "plugins"], HostChange, "Run a built-in device command. Supply action from describe_device actions or id from numberedActions, with its optional arguments. Returns the action result or device state after the graph acknowledges the command.", "device":"device", "action":"string?", "id":"integer?", "intArg":"integer?", "floatArg":"number?"),
     tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child and its supported raw parameters.", "device":"device", "group":"string?", "offset":"integer?", "limit":"integer?"),
     tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?", "text":"array?", "options":"object?"),
     tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply built-in raw parameter edits atomically and read back the state.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
@@ -586,6 +708,33 @@ static TOOLS: &[Tool] = &[
     tool!("add_midi_fx", ["devices"], Change, "Add a MIDI effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_midi_fx", ["devices"], Destroy, "Remove a MIDI effect.", "trackId":"integer", "index":"integer"),
     tool!("set_midi_fx_bypass", ["devices"], Change, "Bypass or enable a MIDI effect.", "trackId":"integer", "index":"integer", "bypassed":"boolean"),
+    tool!("create_multisample", ["instruments"], HostChange, "Request owner review to map the published-samples collection into a Mosaic instrument by note, layer, round robin and release. dryRun defaults to true. savePresets requires owner approval for the selected library folders.", "folder":"string","dryRun":"boolean?","instrument":"string?","trackId":"integer?","savePresets":"boolean?","octave":"string?","edgeStretch":"integer?"),
+    tool!("import_sf2", ["instruments"], HostChange, "Request owner approval to import an approved SF2 reference into Mosaic. Preset accepts bank:program or a name. Omit trackId or use a nonpositive value to add a track.", "path":"string","trackId":"integer?","preset":"string?"),
+    tool!("import_sfz", ["instruments"], HostChange, "Request owner approval to import an approved SFZ reference and its selected dependencies into Mosaic. Controllers accepts comma-separated CC assignments such as 110=64.", "path":"string","trackId":"integer?","controllers":"string?"),
+    tool!(
+        "list_drum_kits",
+        ["instruments"],
+        Read,
+        "List the factory Drum Rack and Rhythm kits, their pad counts and whether their samples are cached."
+    ),
+    tool!("add_drum_kit_track", ["instruments"], HostChange, "Request owner approval to add a Drum Rack track loaded with a factory kit.", "kitId":"string"),
+    tool!("add_rhythm_kit_track", ["instruments"], HostChange, "Request owner approval to add a Rhythm track loaded from a factory kit.", "kitId":"string"),
+    tool!("load_drum_kit", ["instruments"], HostChange, "Request owner approval to replace the sounds of a Drum Rack or Rhythm track with a factory kit. Rhythm patterns remain intact.", "trackId":"integer","kitId":"string"),
+    tool!(
+        "list_mosaic_presets",
+        ["instruments"],
+        MosaicPresetView,
+        "List the factory sounds and presets in the owner-shared local Mosaic Packs library."
+    ),
+    tool!("load_mosaic_preset", ["instruments"], HostChange, "Request owner approval to load a listed Mosaic preset. A nonpositive trackId creates a track. The optional chain index selects an existing Instrument Rack chain.", "name":"string", "trackId":"integer?", "folder":"string?", "chain":"integer?"),
+    tool!(
+        "scan_sample_packs",
+        ["instruments"],
+        HostChange,
+        "Request owner approval to generate Mosaic presets in the selected library from the selected local sample packs. Returns the number written."
+    ),
+    tool!("set_mosaic_group", ["instruments"], Change, "Edit a Mosaic group or append one with group -1. Returns its program summary.", "trackId":"integer","group":"integer","name":"string?","gainDb":"number?","tuneCents":"number?","roundRobin":"integer?","roundRobinMode":"string?"),
+    tool!("set_mosaic_zone", ["instruments"], Change, "Edit or remove a Mosaic zone. Use zone -1 and a sampleFile reference from search_samples to request owner-approved creation. Returns its program summary.", "trackId":"integer","zone":"integer","sampleFile":"string?","root":"string?","keyLo":"string?","keyHi":"string?","velLo":"integer?","velHi":"integer?","gainDb":"number?","tuneCents":"number?","pan":"number?","loop":"string?","group":"integer?","step":"integer?","release":"boolean?","remove":"boolean?"),
     tool!("get_rhythm", ["instruments"], Read, "Read the saved Rhythm kit, groove and eight pattern rows for a bank.", "trackId":"integer","bank":"integer?"),
     tool!("select_rhythm_bank", ["instruments"], Change, "Select a Rhythm bank (0–3).", "trackId":"integer","bank":"integer"),
     tool!("select_rhythm_voice", ["instruments"], Change, "Select a Rhythm voice (0–7).", "trackId":"integer","voice":"integer"),
@@ -597,6 +746,8 @@ static TOOLS: &[Tool] = &[
     tool!("set_rhythm_pattern", ["instruments"], Change, "Set named voice rows of 16 steps in the selected Rhythm bank. Use x, X, o or a rest character.", "trackId":"integer","rows":"rhythm_rows"),
     tool!("set_rhythm_voice", ["instruments"], Change, "Set multiple sound controls for one Rhythm voice in a single undo step.", "trackId":"integer","voice":"string","tune":"number?","decay":"number?","punch":"number?","tone":"number?","drive":"number?","level":"number?","pan":"number?","semitones":"number?","start":"number?","length":"number?","reverse":"boolean?"),
     tool!("set_rhythm_perform", ["instruments"], Change, "Set the Rhythm kit's groove, accent, glue, volume or bank-switch mode.", "trackId":"integer","swing":"number?","humanize":"number?","accent":"number?","glue":"number?","volume":"number?","bankSwitch":"string?"),
+    tool!("audition_rhythm_voice", ["instruments"], HostChange, "Request owner approval to audition a Rhythm voice (0–7 or its name) on the active project output at velocity 0–1.", "trackId":"integer","voice":"string","velocity":"number?"),
+    tool!("load_rhythm_voice_sample", ["instruments"], HostChange, "Request owner approval to assign an approved one-shot sample reference to a Rhythm voice and reset its sample region and tuning.", "trackId":"integer","voice":"integer","path":"string"),
     tool!("set_rhythm_voice_source", ["instruments"], Change, "Switch a Rhythm voice between its synth and saved sample assignment.", "trackId":"integer","voice":"integer","source":"string"),
     tool!("get_rhythm_macros", ["instruments"], Read, "Read the saved Rhythm macro names, values and mappings.", "trackId":"integer"),
     tool!("get_rhythm_voice_fx", ["instruments"], Read, "Read saved insert effects and parameter values on one Rhythm voice.", "trackId":"integer","voice":"string"),
@@ -631,6 +782,8 @@ static TOOLS: &[Tool] = &[
     tool!("add_instrument_track", ["instruments"], Change, "Add a track using a supported built-in instrument and return its id.", "kind":"integer"),
     tool!("set_track_instrument", ["instruments"], Change, "Replace a track's instrument with a supported native built-in.", "trackId":"integer", "kind":"integer"),
     tool!("add_instrument_param_automation", ["arrangement"], Change, "Add automation for a built-in instrument parameter by the stable id from describe_device.", "trackId":"integer","paramId":"string"),
+    tool!("add_plugin_param_automation", ["arrangement"], AutomationChange, "Add automation for an approved hosted plug-in effect parameter by its stable id from describe_device. Returns the lane index, or -1 if not found.", "trackId":"integer","deviceIndex":"integer","paramId":"string"),
+    tool!("reenable_automation", ["arrangement"], AutomationChange, "Resume playback of overridden automation on one lane or all lanes of the track. Returns how many lanes were re-enabled.", "trackId":"integer","laneIndex":"integer?"),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
     tool!("set_automation_points", ["arrangement"], Change, "Replace a supported existing automation lane's breakpoints atomically.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
@@ -656,7 +809,7 @@ static TOOLS: &[Tool] = &[
         "Read the project key as a short name, or null if it is unset."
     ),
     tool!("set_project_key", ["library"], Change, "Set the project key, or clear it with empty text or null.", "key":"nullable_string"),
-    tool!("set_tempo", ["core"], Change, "Set the manual project tempo in BPM.", "bpm":"number"),
+    tool!("set_tempo", ["core"], Change, "Set the manual project tempo in BPM. A tempo lane is overridden until re-enabled.", "bpm":"number"),
     tool!(
         "undo",
         ["core"],
@@ -793,7 +946,8 @@ pub(crate) fn query(
     let manifest = session.document().manifest();
     let prerecorded = &manifest["transport"];
     let bpm = || {
-        TempoMap::from_manifest(manifest)
+        session
+            .playback_tempo()
             .map(|tempo| tempo.bpm_at(state.position_beats))
             .map_err(|_| "Project tempo map is invalid".to_string())
     };
@@ -801,6 +955,7 @@ pub(crate) fn query(
         "list_factory_presets" => Ok(crate::presets::factory_listing()),
         "read_preset_state" => crate::presets::read(args, session),
         "get_project_key" => Ok(json!(session.document().project_key().map(|key| key.short()))),
+        "list_drum_kits" => Ok(crate::factory_kit::listing()),
         "get_rhythm" => rhythm::query(args, session, state),
         "get_rhythm_macros" | "get_rhythm_voice_fx" => rhythm::effects::query(name, args, session),
         "get_twin_pattern" => twin::query(args, session),
@@ -921,6 +1076,7 @@ pub(crate) fn edit(
         session.apply(expected, commands).map_err(session_error)
     };
     match name {
+        "set_mosaic_group" | "set_mosaic_zone" => kit_tools::edit(name, args, session, expected),
         "select_rhythm_bank"
         | "select_rhythm_voice"
         | "clear_rhythm_bank"
@@ -1112,10 +1268,9 @@ pub(crate) fn edit(
             apply(session, &commands)?;
             Ok(Value::Null)
         }
-        "set_automation_points"
-        | "add_automation_lane"
-        | "remove_automation_lane"
-        | "add_instrument_param_automation" => automation::edit(name, args, session, expected),
+        "add_automation_lane" | "remove_automation_lane" | "add_instrument_param_automation" => {
+            automation::edit(name, args, session, expected)
+        }
         "set_sections"
         | "set_time_signature"
         | "set_loop"
@@ -1153,6 +1308,9 @@ pub(crate) fn edit(
         | "set_track_input"
         | "ungroup"
         | "consolidate_clips" => arrangement::edit(name, args, session, expected),
+        "group_devices" | "ungroup_rack" | "set_effect_rack_chain_instrument" => {
+            device_ops::edit(name, args, session, expected)
+        }
         "set_effect_rack_mode"
         | "set_effect_rack_drywet"
         | "set_effect_rack_volume"
@@ -1247,23 +1405,28 @@ pub(crate) fn edit(
                     .find(|tool| tool.name == item.name && BATCH_TOOLS.contains(&tool.name))
                     .ok_or("Edit is disabled or unsupported in a batch")?;
                 tool.validate(&item.arguments)?;
-                commands.push(project_command(tool.name, &item.arguments, session)?);
+                commands.push(project_command(tool.name, &item.arguments)?);
             }
-            apply(session, &commands)?;
+            session
+                .apply_with_manual_tempo(expected, &commands)
+                .map_err(session_error)?;
+            Ok(Value::Null)
+        }
+        "set_tempo" => {
+            session
+                .apply_with_manual_tempo(expected, &[project_command(name, args)?])
+                .map_err(session_error)?;
             Ok(Value::Null)
         }
         _ => {
-            apply(session, &[project_command(name, args, session)?])?;
+            apply(session, &[project_command(name, args)?])?;
             Ok(Value::Null)
         }
     }
 }
 
-fn project_command(name: &str, args: &Value, session: &ProjectSession) -> Result<Command, String> {
+fn project_command(name: &str, args: &Value) -> Result<Command, String> {
     if name == "set_tempo" {
-        if project_tempo(session.document().manifest()) {
-            return Err("Manual tempo override is unavailable while tempo is automated".into());
-        }
         return Ok(Command::SetTempo {
             bpm: number(&args["bpm"], f64::NAN),
         });
@@ -1387,12 +1550,19 @@ pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
             json!({"name":intrinsic.name,"family":intrinsic.family,"args":args,"outputs":intrinsic.outputs,"description":intrinsic.description})
         }).collect::<Vec<_>>()));
     }
+    if name == "list_patch_blocks" {
+        let kind = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("audioEffect");
+        return ndms_session::device_patch::list(kind);
+    }
     if name == "check_dsp" {
         let source = args["source"].as_str().unwrap_or_default();
         if source.len() > 64 * 1024 {
             return Err("DSP source must be at most 64 KiB".into());
         }
-        return Ok(match ndms_custom::compiler::compile(source) {
+        return Ok(match ndms_session::device_patch::compile(source, &[]) {
             Ok(_) => json!([]),
             Err(error) => json!([error.to_string()]),
         });

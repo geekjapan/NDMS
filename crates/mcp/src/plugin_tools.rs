@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Tool names and wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
+
+use std::{collections::VecDeque, sync::Mutex};
+
+use ndms_session::{
+    Command, DeviceId, DeviceKind, PluginId, ProjectSession, TrackId, read_hosted_plugin_state,
+};
+use serde_json::{Value, json};
+
+use crate::tools::{index, track_id};
+
+const MAX_STATE: usize = 32 * 1024;
+const STATE_RECEIPTS: usize = 16;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovedPlugin {
+    id: PluginId,
+    name: String,
+    instrument: bool,
+    approval_revision: u64,
+}
+
+impl ApprovedPlugin {
+    /// Accept only catalog entries supported by the current project editor.
+    pub fn new(
+        id: PluginId,
+        name: String,
+        instrument: bool,
+        approval_revision: u64,
+    ) -> Option<Self> {
+        (!name.trim().is_empty()
+            && name.len() <= 128
+            && !name.contains(|ch: char| ch.is_control() || matches!(ch, '/' | '\\' | '|' | ':'))
+            && (!instrument || matches!(id, PluginId::Vst3(_))))
+        .then_some(Self {
+            id,
+            name,
+            instrument,
+            approval_revision,
+        })
+    }
+
+    pub(crate) fn id(&self) -> PluginId {
+        self.id
+    }
+
+    fn row(&self, index: i32) -> Value {
+        let format = match self.id {
+            PluginId::AppleLowPass => "AU",
+            PluginId::Vst2(_) => "VST2",
+            PluginId::Vst3(_) => "VST3",
+        };
+        let kind = if self.instrument { "inst" } else { "fx" };
+        let vendor = if self.id == PluginId::AppleLowPass {
+            "Apple"
+        } else {
+            "?"
+        };
+        json!({"index":index,"id":self.id,"description":format!("{} | {format} | {kind} | {vendor} | ", self.name)})
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PluginPermissions {
+    pub edit_project: bool,
+    pub saved_state: bool,
+    pub editors: bool,
+}
+
+pub(crate) struct PluginPublication {
+    pub generation: u64,
+    pub plugins: Vec<ApprovedPlugin>,
+    pub permissions: PluginPermissions,
+    pub first_index: i32,
+    receipts: Mutex<VecDeque<StateReceipt>>,
+}
+
+struct StateReceipt {
+    device: DeviceId,
+    plugin: PluginId,
+    base64: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginAddress {
+    pub track: TrackId,
+    /// None identifies the root instrument, as deviceIndex -1 does on the wire.
+    pub audio_index: Option<usize>,
+}
+
+impl PluginAddress {
+    fn parse(args: &Value) -> Result<Self, String> {
+        let audio_index = if args["deviceIndex"].as_i64() == Some(-1) {
+            None
+        } else {
+            Some(index(args, "deviceIndex")?)
+        };
+        Ok(Self {
+            track: track_id(args)?,
+            audio_index,
+        })
+    }
+
+    pub fn resolve(self, session: &ProjectSession) -> Option<(DeviceId, PluginId, &Value)> {
+        let (kind, index) = self
+            .audio_index
+            .map_or((DeviceKind::Instrument, 0), |index| {
+                (DeviceKind::Audio, index)
+            });
+        let device = session.device_id(self.track, kind, index)?;
+        let plugin = session.plugin_id(device).ok()??;
+        let (_, node) = session.hosted_device(self.track, device, plugin)?;
+        Some((device, plugin, node))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginEditorAction {
+    pub address: PluginAddress,
+    pub open: bool,
+}
+
+impl PluginEditorAction {
+    pub(crate) fn parse(name: &str, args: &Value) -> Result<Self, String> {
+        Ok(Self {
+            address: PluginAddress::parse(args)?,
+            open: name == "open_plugin_editor",
+        })
+    }
+}
+
+impl PluginPublication {
+    pub(crate) fn new(
+        generation: u64,
+        plugins: Vec<ApprovedPlugin>,
+        permissions: PluginPermissions,
+        first_index: i32,
+    ) -> Self {
+        Self {
+            generation,
+            plugins,
+            permissions,
+            first_index,
+            receipts: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn enabled(&self, name: &str) -> bool {
+        match name {
+            "list_plugins" | "find_plugin" => true,
+            "add_plugin_instrument" | "set_track_instrument_plugin" => {
+                self.permissions.edit_project && self.plugins.iter().any(|entry| entry.instrument)
+            }
+            "add_plugin_effect" => {
+                self.permissions.edit_project && self.plugins.iter().any(|entry| !entry.instrument)
+            }
+            "get_plugin_state" | "set_plugin_state" => {
+                self.permissions.saved_state && !self.plugins.is_empty()
+            }
+            "open_plugin_editor" | "close_plugin_editor" => {
+                self.permissions.editors && !self.plugins.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    fn entry(&self, args: &Value, instrument: bool) -> Option<&ApprovedPlugin> {
+        let index = index(args, "catalogIndex").ok()?;
+        self.plugins
+            .get(index.checked_sub(self.first_index as usize)?)
+            .filter(|entry| entry.instrument == instrument)
+    }
+
+    pub(crate) fn target<'a>(
+        &self,
+        address: PluginAddress,
+        session: &'a ProjectSession,
+    ) -> Result<(DeviceId, PluginId, &'a Value), String> {
+        let (device, plugin, node) = address.resolve(session).ok_or("Unknown hosted device")?;
+        self.plugins
+            .iter()
+            .any(|entry| entry.id == plugin && entry.instrument == address.audio_index.is_none())
+            .then_some((device, plugin, node))
+            .ok_or_else(|| "The hosted device has no published approval".into())
+    }
+
+    pub(crate) fn run(
+        &self,
+        name: &str,
+        args: &Value,
+        session: &mut ProjectSession,
+    ) -> Result<Value, String> {
+        if self.generation != session.stamp().generation || !self.enabled(name) {
+            return Err("The owner has not shared this plug-in operation".into());
+        }
+        match name {
+            "list_plugins" => Ok(json!(
+                self.plugins
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| entry.row(self.first_index + index as i32))
+                    .collect::<Vec<_>>()
+            )),
+            "find_plugin" => {
+                let id = args["identifier"]
+                    .as_str()
+                    .and_then(|id| id.parse::<PluginId>().ok());
+                let index = self.plugins.iter().position(|entry| Some(entry.id) == id);
+                Ok(json!(
+                    index.map_or(-1, |index| self.first_index + index as i32)
+                ))
+            }
+            "add_plugin_instrument" => {
+                let Some(plugin) = self.entry(args, true) else {
+                    return Ok(json!(0));
+                };
+                let index = session.document().manifest()["tracks"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                session
+                    .apply(
+                        session.stamp(),
+                        &[Command::CreateHostedInstrumentTrack {
+                            name: plugin.name.clone(),
+                            plugin_id: plugin.id,
+                        }],
+                    )
+                    .map_err(crate::tools::session_error)?;
+                Ok(json!(
+                    session
+                        .track_id(index)
+                        .ok_or("Instrument track was not created")?
+                ))
+            }
+            "set_track_instrument_plugin" => {
+                let plugin = self
+                    .entry(args, true)
+                    .ok_or("Unknown published instrument plug-in index")?;
+                let track = track_id(args)?;
+                let mut edits = Vec::with_capacity(2);
+                if let Some(device) = session.device_id(track, DeviceKind::Instrument, 0) {
+                    edits.push(Command::RemoveDevice { device });
+                }
+                edits.push(Command::InsertHostedInstrument {
+                    track,
+                    plugin_id: plugin.id,
+                });
+                session
+                    .apply(session.stamp(), &edits)
+                    .map_err(crate::tools::session_error)?;
+                Ok(Value::Null)
+            }
+            "add_plugin_effect" => {
+                let Some(plugin) = self.entry(args, false) else {
+                    return Ok(json!(-1));
+                };
+                let track = track_id(args)?;
+                let Some(track_index) = session.track_index(track) else {
+                    return Ok(json!(-1));
+                };
+                let index = session.document().manifest()["tracks"][track_index]["devices"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                session
+                    .apply(
+                        session.stamp(),
+                        &[Command::InsertHostedPlugin {
+                            track,
+                            index,
+                            plugin_id: plugin.id,
+                        }],
+                    )
+                    .map_err(crate::tools::session_error)?;
+                Ok(json!(index))
+            }
+            "get_plugin_state" => {
+                let address = PluginAddress::parse(args)?;
+                let (device, plugin, node) = self.target(address, session)?;
+                if node["state"].is_null() || node["state"] == "" {
+                    return Ok(json!(""));
+                }
+                let reference = node["state"]
+                    .as_str()
+                    .filter(|reference| {
+                        reference
+                            .strip_prefix("plugin-states/")
+                            .and_then(|name| name.strip_suffix(".bin"))
+                            .is_some_and(|hash| {
+                                hash.len() == 32
+                                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            })
+                    })
+                    .ok_or("Invalid saved plug-in state")?;
+                let state = read_hosted_plugin_state(session.document(), plugin, reference)
+                    .map_err(|_| "The saved plug-in state could not be read")?;
+                let bytes = state.as_bytes();
+                let base64 = crate::protocol::encode_base64(bytes);
+                let mut receipts = self.receipts.lock().expect("plug-in state receipts");
+                receipts.retain(|old| old.device != device || old.base64 != base64);
+                if receipts.len() == STATE_RECEIPTS {
+                    receipts.pop_front();
+                }
+                receipts.push_back(StateReceipt {
+                    device,
+                    plugin,
+                    base64: base64.clone(),
+                    bytes: bytes.to_vec(),
+                });
+                Ok(json!(base64))
+            }
+            "set_plugin_state" => {
+                let address = PluginAddress::parse(args)?;
+                let (device, plugin, _) = self.target(address, session)?;
+                let base64 = args["base64State"]
+                    .as_str()
+                    .filter(|value| value.len() <= MAX_STATE.div_ceil(3) * 4)
+                    .ok_or("Invalid saved plug-in state")?;
+                let bytes = {
+                    let receipts = self.receipts.lock().expect("plug-in state receipts");
+                    receipts
+                        .iter()
+                        .find(|receipt| {
+                            receipt.device == device
+                                && receipt.plugin == plugin
+                                && receipt.base64 == base64
+                        })
+                        .map(|receipt| receipt.bytes.clone())
+                        .ok_or("Use a recently shared state from the same device")?
+                };
+                session
+                    .set_plugin_state(session.stamp(), device, &bytes)
+                    .map_err(|_| "The saved plug-in state could not be restored")?;
+                Ok(Value::Null)
+            }
+            _ => Err("Unknown plug-in operation".into()),
+        }
+    }
+}

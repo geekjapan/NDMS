@@ -381,6 +381,7 @@ struct Shared {
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
     session_closed: AtomicBool,
+    device_action_allowed: AtomicBool,
 }
 
 /// Keep the control handle alive until the audio stream has been dropped, then reclaim on
@@ -410,12 +411,14 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         control_alive: AtomicBool::new(true),
         accepting_graphs: AtomicBool::new(true),
         session_closed: AtomicBool::new(false),
+        device_action_allowed: AtomicBool::new(false),
     });
     (
         Control {
             pending: pending_out,
             retired: retired_in,
             session: session_control,
+            device_action_request: None,
             live: live_control,
             shared: Arc::clone(&shared),
             intent,
@@ -443,6 +446,7 @@ pub struct Control {
     pending: Producer<Box<Graph>>,
     retired: Consumer<Retired>,
     session: SessionControl,
+    device_action_request: Option<SessionRequestId>,
     live: live_midi::LiveControl,
     shared: Arc<Shared>,
     intent: Intent,
@@ -751,6 +755,28 @@ impl Control {
         self.submit_session(stamp, SessionCommand::ReadSlot(track))
     }
 
+    /// Run one built-in action at the next graph boundary. Poll its Session receipt for the result.
+    pub fn submit_device_action(
+        &mut self,
+        stamp: GraphStamp,
+        action: ndms_engine::BuiltinDeviceAction,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if self.device_action_request.is_some() {
+            return Err(SessionSubmitError::Full);
+        }
+        // The callback acquires the request after the permission has been published.
+        self.shared.device_action_allowed.store(true, Release);
+        let id = self.submit_session(stamp, SessionCommand::DeviceAction(action))?;
+        self.device_action_request = Some(id);
+        Ok(id)
+    }
+
+    pub fn cancel_device_action(&mut self, id: SessionRequestId) {
+        if self.device_action_request == Some(id) {
+            self.shared.device_action_allowed.store(false, Release);
+        }
+    }
+
     fn submit_session(
         &mut self,
         stamp: GraphStamp,
@@ -768,8 +794,13 @@ impl Control {
 
     /// Every accepted request produces one receipt. Drain receipts to make room for new requests.
     pub fn poll_session_receipt(&mut self) -> Option<SessionReceipt> {
-        self.session
-            .receipt(self.shared.session_closed.load(Acquire))
+        let receipt = self
+            .session
+            .receipt(self.shared.session_closed.load(Acquire))?;
+        if self.device_action_request == Some(receipt.id) {
+            self.device_action_request = None;
+        }
+        Some(receipt)
     }
 
     pub fn poll_session_event(&mut self) -> Option<SessionEvent> {
@@ -1067,8 +1098,19 @@ impl AudioEndpoint {
                 SessionOutcome::RendererFaulted
             } else {
                 let mut outcome = SessionOutcome::Closed;
+                let device_action_allowed =
+                    matches!(request.command, SessionCommand::DeviceAction(_))
+                        && self.shared.device_action_allowed.swap(false, Acquire);
+                let playing = self.playing;
                 self.run_renderer(|renderer, session, stamp| {
-                    outcome = session.apply(renderer, stamp, request, arrangement_running);
+                    outcome = session.apply(
+                        renderer,
+                        stamp,
+                        request,
+                        arrangement_running,
+                        device_action_allowed,
+                        playing,
+                    );
                 });
                 outcome
             };

@@ -318,6 +318,34 @@ impl Effects {
         Some(effect)
     }
 
+    pub(crate) fn effect_kind_id(&self, id: EffectId) -> Option<&'static str> {
+        self.leaf_effect(id)?.id()
+    }
+
+    pub(crate) fn level_measurement(&self, id: EffectId) -> Option<ndms_effects::LevelMeasurement> {
+        let effect = self.leaf_effect(id)?;
+        effect.level_measurement()
+    }
+
+    pub(crate) fn run_builtin_action(
+        &mut self,
+        id: EffectId,
+        kind: u32,
+        action: ndms_effects::DeviceAction,
+    ) -> bool {
+        if !ndms_effects::accepts_builtin_action(kind, action) || (kind == 18 && action.id == 1) {
+            return false;
+        }
+        let Some(Insert::Leaf(effect)) = id
+            .slot
+            .and_then(|slot| self.strip_mut(id.node)?.get_mut(slot)?.as_mut())
+        else {
+            return false;
+        };
+        effect.id() == ndms_effects::builtin_id(kind)
+            && effect.device_action(action.id, action.index, action.value)
+    }
+
     pub(crate) fn observer(&self, id: EffectId) -> Option<&ndms_effects::EffectObserver> {
         self.leaf_effect(id)?.observer()
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Automation wire names adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::automation_controls::AutomationPublication;
 use ndms_session::{
     AutomationPoint, AutomationTarget, Command, DeviceKind, ProjectSession, Stamp, TrackId,
 };
@@ -52,8 +53,10 @@ fn get_lane<'a>(args: &Value, lanes: &'a [Value]) -> Result<&'a Value, String> {
 }
 
 pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let (_, all) = lanes(args, session)?;
+    let (track, all) = lanes(args, session)?;
     if name == "list_automation" {
+        let overridden: std::collections::HashSet<_> =
+            session.overridden_automation(track).collect();
         return Ok(json!(all.iter().enumerate().map(|(index, lane)| {
             let kind = lane["target"].as_u64().and_then(|kind| usize::try_from(kind).ok()).unwrap_or(0);
             let target = TARGETS.get(kind).copied().unwrap_or("unknown");
@@ -62,7 +65,7 @@ pub(super) fn query(name: &str, args: &Value, session: &ProjectSession) -> Resul
                 |_| format!("CC {param}"), controller_name
             ));
             json!({"index":index,"target":target,"deviceIndex":lane["deviceIndex"].as_i64().unwrap_or(-1),
-                "paramIndex":param,"pointCount":items(&lane["points"]).len(),"controller":controller,"overridden":false})
+                "paramIndex":param,"pointCount":items(&lane["points"]).len(),"controller":controller,"overridden":overridden.contains(&index)})
         }).collect::<Vec<_>>()));
     }
     let lane = get_lane(args, all)?;
@@ -239,18 +242,78 @@ pub(super) fn edit(
     if name == "add_instrument_param_automation" {
         return add_instrument_lane(args, session, stamp);
     }
-    let (track, all) = lanes(args, session)?;
     if name == "remove_automation_lane" {
+        let (track, _) = lanes(args, session)?;
         let index = index(args, "laneIndex")?;
         session
             .apply(stamp, &[Command::RemoveAutomationLane { track, index }])
             .map_err(session_error)?;
         return Ok(Value::Null);
     }
+    Err("Unknown automation edit".into())
+}
+
+pub(crate) fn add_hosted_lane(
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+    grant: &AutomationPublication,
+    track: Option<TrackId>,
+) -> Result<Value, String> {
+    let Ok(slot) = index(args, "deviceIndex") else {
+        return Ok(json!(-1));
+    };
+    let Some(entry) = grant.hosted(session, track, slot) else {
+        return Ok(json!(-1));
+    };
+    let Some(parameter) = entry.parameter_number(&args["paramId"]) else {
+        return Ok(json!(-1));
+    };
+    let Some(target) = entry.target(parameter) else {
+        return Ok(json!(-1));
+    };
+    let (_, all) = lanes(args, session)?;
+    let index = all
+        .iter()
+        .position(|lane| {
+            lane["target"] == 3
+                && lane["deviceIndex"].as_u64() == Some(slot as u64)
+                && lane["chain"].is_null()
+                && lane["slot"].is_null()
+                && entry.parameter_number(&lane["pluginParamId"]) == Some(parameter)
+        })
+        .unwrap_or(all.len());
+    insert_lane(target, index, session, stamp)
+}
+
+pub(crate) fn set_points(
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+    granted: Option<&AutomationPublication>,
+) -> Result<Value, String> {
+    let (track, all) = lanes(args, session)?;
     let lane = get_lane(args, all)?;
     let (kind, device, parameter) =
         lane_key(lane).ok_or("Nested rack automation edits are unavailable")?;
-    let target = resolve_target(session, track, kind, device, parameter)?;
+    let hosted = if kind == 3 {
+        let slot =
+            usize::try_from(device).map_err(|_| "This hosted automation address is unavailable")?;
+        let grant = granted
+            .and_then(|grant| grant.hosted(session, track, slot))
+            .ok_or("The owner has not shared this hosted effect's parameter automation")?;
+        Some((slot, grant))
+    } else {
+        None
+    };
+    let target = if let Some((_, grant)) = hosted {
+        grant
+            .parameter_number(&lane["pluginParamId"])
+            .and_then(|id| grant.target(id))
+            .ok_or("Unknown hosted parameter ID")?
+    } else {
+        resolve_target(session, track, kind, device, parameter)?
+    };
     let mut points: Vec<Point> = serde_json::from_value(args["points"].clone())
         .map_err(|_| "Each point needs beat, value and curve numbers")?;
     points.sort_by(|left, right| left.beat.total_cmp(&right.beat));
@@ -280,6 +343,16 @@ pub(super) fn edit(
             curve: point.curve,
         }),
     }));
-    session.apply(stamp, &commands).map_err(session_error)?;
+    if let Some((slot, grant)) = hosted {
+        let preview = session.preview(stamp, &commands).map_err(session_error)?;
+        grant.validate(
+            &preview,
+            track.and_then(|track| session.track_index(track)),
+            slot,
+        )?;
+        session.commit_preview(preview).map_err(session_error)?;
+    } else {
+        session.apply(stamp, &commands).map_err(session_error)?;
+    }
     Ok(Value::Null)
 }

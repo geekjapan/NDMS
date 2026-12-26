@@ -206,6 +206,7 @@ impl Assets<'_, '_> {
                     | "/tracks[]/takes[]"
                     | "/tracks[]/sessionSlots[]/audio"
                     | "/tracks[]/instrument/voiceSamples[]"
+                    | "/tracks[]/instrument/mosaicSamples[]"
                         if !fields.contains_key("sample") =>
                     {
                         return Err(SaveError::Reference(path.clone()));
@@ -471,7 +472,8 @@ fn asset_kind(path: &str) -> Option<Asset> {
         | "/tracks[]/takes[]/sample"
         | "/tracks[]/sessionSlots[]/audio/sample"
         | "/tracks[]/instrument/sampler/sample"
-        | "/tracks[]/instrument/voiceSamples[]/sample" => Some(Asset::Sample),
+        | "/tracks[]/instrument/voiceSamples[]/sample"
+        | "/tracks[]/instrument/mosaicSamples[]/sample" => Some(Asset::Sample),
         "/tracks[]/instrument/wavetables[]/sample" => Some(Asset::Wavetable),
         "/tracks[]/instrument/state"
         | "/tracks[]/instrument/preview"

@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 
 use super::{index, items, session_error, track_at, twin};
 
+mod actions;
+pub use actions::{DeviceActionReadback, DeviceActionRequest, DeviceActionTarget};
+
 const AUDIO_NAMES: [&str; 31] = [
     "EQ-8",
     "Compressor",
@@ -80,7 +83,7 @@ const MIDI_NAMES: [&str; 7] = [
     "Nota MIDI Effect Rack",
 ];
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct DeviceRef {
     track: TrackId,
@@ -91,7 +94,7 @@ struct DeviceRef {
     rack: Option<RackRef>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct RackRef {
     chain: usize,
@@ -613,7 +616,7 @@ pub(super) fn query(
                 return Err("Parameter groups are unavailable for built-in devices".into());
             }
             let resolved = resolve(from_args(args, session)?, session)?;
-            let (identity, parameters, notes) = if let Some(address) = resolved.address.rack {
+            let (mut identity, parameters, notes) = if let Some(address) = resolved.address.rack {
                 let rack = session.rack_state(resolved.id).map_err(session_error)?;
                 let child = rack_child(&rack, address)?;
                 (
@@ -645,10 +648,20 @@ pub(super) fn query(
                 .skip(offset)
                 .take(limit)
                 .collect::<Vec<_>>();
-            Ok(
-                json!({"identity":identity,"profile":null,"parameterCount":count,
-                "parameters":parameters,"skill":null,"notes":notes}),
-            )
+            let mut profile = Value::Null;
+            let mut numbered = Vec::new();
+            if resolved.address.rack.is_none() {
+                profile = actions::profile(&mut identity, resolved.address.chain, resolved.kind);
+                if resolved.address.chain == DeviceKind::Audio {
+                    numbered = actions::numbered(resolved.kind);
+                }
+            }
+            let mut result = json!({"identity":identity,"profile":profile,"parameterCount":count,
+                "parameters":parameters,"skill":null,"notes":notes});
+            if !numbered.is_empty() {
+                result["numberedActions"] = json!(numbered);
+            }
+            Ok(result)
         }
         "get_device_state" => {
             if !items(&args["text"]).is_empty() {

@@ -164,7 +164,7 @@ pub(super) struct AutoGain {
     correction: f32,
     current_target: f32,
     limiter: Limiter,
-    meter: Option<LevelMeter>,
+    meter: LevelMeter,
 }
 
 impl AutoGain {
@@ -178,7 +178,7 @@ impl AutoGain {
             correction: 0.0,
             current_target: -14.0,
             limiter: Limiter::new((rate * 0.020).ceil() as usize + 5),
-            meter: None,
+            meter: LevelMeter::default(),
         })
     }
 }
@@ -383,7 +383,8 @@ impl Processor for AutoGain {
             } else {
                 corrected
             };
-            if let Some(meter) = &mut self.meter {
+            {
+                let meter = &mut self.meter;
                 meter.input_short += (energy - meter.input_short) * short;
                 let energy = meter.output_weight.energy(self.coefficients, *frame);
                 meter.output[0] += (energy - meter.output[0]) * momentary;
@@ -410,21 +411,40 @@ impl Processor for AutoGain {
                 meter.silent = silent;
             }
         }
-        if let Some(meter) = &mut self.meter {
-            meter.limiter_now = limiter_now;
-        }
+        self.meter.limiter_now = limiter_now;
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
         Some(crate::ScopeLayout::Truncated(21))
     }
 
-    fn enable_scope_sampling(&mut self) {
-        self.meter.get_or_insert_with(LevelMeter::default);
+    fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
+        if id != 0 {
+            return false;
+        }
+        if self.input.momentary > GATE {
+            self.input.gated = [self.input.momentary; 3];
+            self.input.absolute = self.input.momentary;
+            self.input.primed = true;
+        }
+        if self.reference.momentary > GATE {
+            self.reference.gated[0] = self.reference.momentary;
+            self.reference.primed = true;
+        }
+        true
+    }
+
+    fn level_measurement(&self) -> Option<crate::LevelMeasurement> {
+        if !self.input.primed {
+            return None;
+        }
+        let mut scope = [0.0; 21];
+        self.observed_scope(&mut scope);
+        Some(crate::LevelMeasurement::new(self.params, scope))
     }
 
     fn observed_scope(&self, output: &mut [f32]) {
-        let Some(meter) = &self.meter else { return };
+        let meter = &self.meter;
         let p = self.params;
         let scale = (p[1] * 2.0).round() as usize;
         let trim = (p[3] - 0.5) * 24.0;
@@ -492,9 +512,7 @@ impl Processor for AutoGain {
     }
 
     fn reset(&mut self) {
-        if let Some(meter) = &mut self.meter {
-            *meter = LevelMeter::default();
-        }
+        self.meter = LevelMeter::default();
         self.input = Level::default();
         self.reference = Level::default();
         self.correction = 0.0;

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::lower::Lowered;
 
-pub(super) fn encode(lowered: &Lowered) -> Vec<u8> {
+pub(super) fn encode(lowered: &Lowered, patch: Option<&str>) -> Vec<u8> {
     let image = &lowered.image;
     let name = &lowered.name;
     let card = lowered.card.as_deref();
@@ -118,7 +118,13 @@ pub(super) fn encode(lowered: &Lowered) -> Vec<u8> {
             section.0.extend(name.as_bytes());
         });
     }
-    let fingerprint = Sha256::digest(&out.0);
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(&out.0);
+    if let Some(patch) = patch {
+        fingerprint.update(b"\0nota.patch\0");
+        fingerprint.update(patch.as_bytes());
+    }
+    let fingerprint = fingerprint.finalize();
     out.section(b"META", |section| {
         section.0.extend(fingerprint);
         section.u32(1);

@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
 use ndms_session::{SessionTakeFollow, SessionTakePlan, Stamp, TrackId};
-use ndms_transport::TempoMap;
 
 use super::{Capture, Finished, Origin, Phase, RecordingState};
 use crate::Desktop;
@@ -45,7 +44,8 @@ impl Desktop {
         let clock = self.playback.slot_recording_clock(session).ok_or(
             "Start playback and wait for the current Session graph before recording a slot.",
         )?;
-        let map = TempoMap::from_manifest(session.document().manifest())
+        let map = session
+            .playback_tempo()
             .map_err(|error| error.to_string())?;
         let beat = map.frame_to_beat(clock.position, clock.sample_rate);
         if (clock.session_beat - beat).abs() > 1e-4 {
@@ -66,10 +66,7 @@ impl Desktop {
             return Err("The recording target changed. Choose the slot again.".into());
         }
         let session = &self.workspace.as_ref().expect("validated session").session;
-        let origin = Origin {
-            stamp: plan.stamp,
-            document: session.document().clone(),
-        };
+        let origin = Origin::from_session(session);
         let root = self
             .recording
             .recovery_root
@@ -123,7 +120,7 @@ impl Desktop {
                 return None;
             }
             let clock = self.playback.slot_recording_clock(session)?;
-            let map = TempoMap::from_manifest(session.document().manifest()).ok()?;
+            let map = session.playback_tempo().ok()?;
             let beat = map.frame_to_beat(clock.position, clock.sample_rate);
             ((clock.session_beat - beat).abs() <= 1e-4).then_some(clock)
         });

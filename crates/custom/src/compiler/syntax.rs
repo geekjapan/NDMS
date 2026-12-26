@@ -2,6 +2,9 @@
 
 use super::{Diagnostic, Position};
 
+mod formula;
+pub use formula::{FormulaEdit, LoweredFormula, lower_formula};
+
 const MAX_SOURCE_BYTES: usize = 262_144;
 const MAX_TOKENS: usize = 32_768;
 const MAX_DEPTH: usize = 64;
@@ -16,6 +19,7 @@ enum Token {
 }
 
 struct Located {
+    offset: usize,
     token: Token,
     at: Position,
 }
@@ -120,12 +124,14 @@ fn lex(source: &str) -> Result<Vec<Located>, Diagnostic> {
         }
         if let Some(token) = token {
             tokens.push(Located {
+                offset: start,
                 token,
                 at: position,
             });
         }
     }
     tokens.push(Located {
+        offset: source.len(),
         token: Token::End,
         at,
     });

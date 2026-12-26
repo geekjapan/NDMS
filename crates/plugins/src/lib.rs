@@ -7,6 +7,8 @@ use std::{fmt, io, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
+pub mod automation;
+
 #[cfg(unix)]
 mod approval;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -74,6 +76,23 @@ pub enum PluginId {
 }
 
 impl PluginId {
+    /// Stable parameter id written for this backend's hosted automation.
+    pub fn automation_parameter_id(self, id: u32) -> String {
+        match self {
+            Self::Vst2(_) => format!("vst2-p{id}"),
+            _ => id.to_string(),
+        }
+    }
+
+    /// Accept both Nota's VST2 id and numeric ids written by earlier NDMS builds.
+    pub fn automation_parameter_number(self, id: &str) -> Option<u32> {
+        let digits = match self {
+            Self::Vst2(_) => id.strip_prefix("vst2-p").unwrap_or(id),
+            _ => id,
+        };
+        digits.parse().ok()
+    }
+
     pub fn binary_format(self) -> Option<BinaryFormat> {
         match self {
             Self::AppleLowPass => None,

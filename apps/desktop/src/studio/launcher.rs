@@ -405,6 +405,7 @@ impl SessionGrid {
         )
         .clicked()
         {
+            input.selection = Some(Target::Scene(scene));
             input.playback = Some(if is_cancel {
                 StudioPlayback::CancelScene(scene)
             } else {
@@ -457,6 +458,10 @@ fn show_slot(
         .clicked()
         {
             input.select_track = Some(track.id);
+            input.selection = Some(Target::Slot {
+                track: track.id,
+                scene,
+            });
             if recording.is_some() {
                 input.stop_slot_recording = true;
             } else {
@@ -535,6 +540,10 @@ fn show_slot(
                 source,
             });
             input.select_track = Some(track.id);
+            input.selection = Some(Target::Slot {
+                track: track.id,
+                scene,
+            });
             input.playback = Some(StudioPlayback::LaunchSlot {
                 track: track.id,
                 scene,
@@ -543,6 +552,10 @@ fn show_slot(
         }
     } else if response.clicked() {
         input.select_track = Some(track.id);
+        input.selection = Some(Target::Slot {
+            track: track.id,
+            scene,
+        });
         input.playback = Some(if is_cancel {
             StudioPlayback::CancelSlot {
                 track: track.id,

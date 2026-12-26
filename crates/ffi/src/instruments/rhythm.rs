@@ -1126,48 +1126,15 @@ pub(crate) fn source_chamber_ir(path: &Path) -> Result<Vec<u8>, NotaResult> {
         return Err(INVALID);
     }
     let (audio, channels) = ndms_media::Audio::read_wav_file(&file).map_err(|_| INVALID)?;
-    let channel_count = usize::from(channels);
-    let peak = audio
-        .frames
-        .iter()
-        .flatten()
-        .map(|sample| sample.abs())
-        .fold(0.0, f32::max);
-    if peak <= 1e-9 {
-        return Err(INVALID);
-    }
-    let start = audio
-        .frames
-        .iter()
-        .position(|frame| frame.iter().any(|sample| sample.abs() > peak * 1e-3))
-        .ok_or(INVALID)?
-        .saturating_sub(8);
     let name = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .ok_or(INVALID)?;
-    let frames = &audio.frames[start..];
-    let frames = &frames[..frames
-        .len()
-        .min((u64::from(audio.sample_rate) * 20) as usize)];
-    if frames.len() < 8 {
-        return Err(INVALID);
-    }
-    let mut bytes = b"CHMB\x01\x00\x00\x00\x01\x00\x00\x00".to_vec();
-    push_text(&mut bytes, name);
-    bytes.extend((audio.sample_rate as f32).to_le_bytes());
-    bytes.extend(u32::from(channels).to_le_bytes());
-    bytes.extend((frames.len() as u32).to_le_bytes());
-    bytes.extend(
-        frames
-            .iter()
-            .flat_map(|frame| &frame[..channel_count])
-            .flat_map(|sample| sample.to_le_bytes()),
-    );
-    if bytes.len() > MAX_DEVICE_STATE {
-        return Err(INVALID);
-    }
-    Ok(bytes)
+    let bytes = ndms_effects::encode_chamber_ir(name, &audio.frames, audio.sample_rate, channels)
+        .map_err(|_| INVALID)?;
+    (bytes.len() <= MAX_DEVICE_STATE)
+        .then_some(bytes)
+        .ok_or(INVALID)
 }
 
 /// # Safety

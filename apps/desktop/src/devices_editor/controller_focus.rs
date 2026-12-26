@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Device focus order adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_session::{DeviceKind, ProjectSession, TrackId};
+use serde_json::{Value, json};
+
+use super::{
+    Card, DeviceEditor, builtin_kind, card_name, parameters, rack_kind, registered_slug,
+    stage_values,
+};
+
+impl DeviceEditor {
+    pub(crate) fn controller_focus(
+        &mut self,
+        session: &ProjectSession,
+        track: Option<TrackId>,
+        direction: Option<i8>,
+    ) -> Value {
+        let Some((track, index)) =
+            track.and_then(|id| session.track_index(id).map(|index| (id, index)))
+        else {
+            return Value::Null;
+        };
+        let node = &session.document().manifest()["tracks"][index];
+        let cards = [DeviceKind::Midi, DeviceKind::Instrument, DeviceKind::Audio]
+            .into_iter()
+            .flat_map(|stage| {
+                stage_values(node, stage)
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(slot, value)| {
+                        Some(Card {
+                            id: session.device_id(track, stage, slot)?,
+                            stage,
+                            slot,
+                            value,
+                        })
+                    })
+            })
+            .collect::<Vec<_>>();
+        if cards.is_empty() {
+            return Value::Null;
+        }
+        let current = cards
+            .iter()
+            .position(|card| Some(card.id) == self.selected)
+            .or_else(|| {
+                cards
+                    .iter()
+                    .position(|card| card.stage == DeviceKind::Instrument)
+            })
+            .unwrap_or_default();
+        let selected = direction.map_or(current, |direction| {
+            current
+                .saturating_add_signed(isize::from(direction))
+                .min(cards.len() - 1)
+        });
+        let card = cards[selected];
+        if direction.is_some() {
+            self.selected = Some(card.id);
+        }
+        let (section, prefix, index) = match card.stage {
+            DeviceKind::Midi => ("midi", "builtin:midi:", json!(card.slot)),
+            DeviceKind::Instrument => ("instrument", "builtin:inst:", json!(-1)),
+            DeviceKind::Audio => ("audio", "builtin:fx:", json!(card.slot)),
+        };
+        let (device, type_key) = if let Some(rack) = rack_kind(card) {
+            let kind = match rack {
+                ndms_racks::RackKind::Audio => "audio",
+                ndms_racks::RackKind::Instrument => "inst",
+                ndms_racks::RackKind::Midi => "midi",
+                ndms_racks::RackKind::Drum => "drum",
+            };
+            (card_name(card), format!("rack:{kind}"))
+        } else if let Some(kind) = builtin_kind(card.stage, card.value)
+            && let Some(slug) = registered_slug(card.stage, kind)
+        {
+            (card_name(card), format!("{prefix}{slug}"))
+        } else {
+            ("Device".into(), format!("{prefix}unknown"))
+        };
+        let native = (card.stage == DeviceKind::Instrument).then(|| {
+            ndms_instruments::read_parameter_values(session.document(), card.value)
+                .map_err(|error| error.to_string())
+        });
+        let params =
+            parameters::parameters(card.stage, card.value, native.as_ref()).unwrap_or_default();
+        let knobs = (0..8)
+            .map(|knob| {
+                let param = params.get(knob);
+                json!({
+                    "knob": knob + 1,
+                    "name": param.map(parameters::Parameter::name),
+                    "value": param.and_then(parameters::Parameter::normalized),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "track": track, "section": section, "index": index,
+            "rackChain": null, "rackSlot": null, "device": device, "typeKey": type_key,
+            "knobMode": "Device", "page": 0, "pageCount": usize::from(!params.is_empty()),
+            "pageName": if params.is_empty() { "" } else { "Main" }, "params": knobs,
+        })
+    }
+}

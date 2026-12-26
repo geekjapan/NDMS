@@ -11,12 +11,15 @@ use ndms_session::{Command, ProjectSession, Stamp};
 use crate::custom_devices::{Action, Device, Notice, Review};
 use crate::theme::{self, WARNING};
 
+mod patch;
+
 #[derive(Default)]
 pub(super) struct Inspector {
     request: Option<Action>,
     import: Option<(Stamp, Device, Asset)>,
     imported_sample: Option<(Stamp, Command)>,
     current: Option<Selection>,
+    mcp_draft: Option<(Device, Draft, String)>,
 }
 
 enum Asset {
@@ -42,6 +45,54 @@ struct Draft {
 }
 
 impl Inspector {
+    pub(super) fn clear_mcp_draft_if_stale(&mut self, stamp: Option<Stamp>) {
+        if self
+            .mcp_draft
+            .as_ref()
+            .is_some_and(|(_, draft, _)| Some(draft.stamp) != stamp)
+        {
+            self.mcp_draft = None;
+        }
+    }
+
+    pub(super) fn stage_mcp_draft(
+        &mut self,
+        session: &ProjectSession,
+        track: ndms_session::TrackId,
+        slot: usize,
+        source: &str,
+        request: &str,
+    ) -> Result<(), String> {
+        let stamp = session.stamp();
+        self.clear_mcp_draft_if_stale(Some(stamp));
+        if self.mcp_draft.is_some() {
+            return Err("Review or discard the pending MCP device draft first.".into());
+        }
+        let stage = ndms_session::DeviceKind::Audio;
+        let index = session.track_index(track).ok_or("Unknown track.")?;
+        let value = session.document().manifest()["tracks"][index]["devices"]
+            .get(slot)
+            .ok_or("Unknown audio effect.")?;
+        if crate::custom_devices::kind(stage, value) != Some(Kind::Audio) {
+            return Err("The selected insert is not a Custom audio effect.".into());
+        }
+        let id = session
+            .device_id(track, stage, slot)
+            .ok_or("Unknown audio effect.")?;
+        validate(source, Kind::Audio)?;
+        self.mcp_draft = Some((
+            Device { track, id, stage },
+            Draft {
+                stamp,
+                source: source.to_owned(),
+                validation: None,
+                submitted: false,
+            },
+            request.to_owned(),
+        ));
+        Ok(())
+    }
+
     pub(super) fn take_action(&mut self) -> Option<Action> {
         if let Some((stamp, device, asset)) = self.import.take()
             && let Some(selection) = self
@@ -183,6 +234,7 @@ impl Inspector {
                 knobs: BTreeMap::new(),
             });
         }
+        self.clear_mcp_draft_if_stale(Some(stamp));
         let selection = self.current.as_mut().expect("device selection");
         if selection.stamp != stamp {
             selection.stamp = stamp;
@@ -237,6 +289,31 @@ impl Inspector {
                 self.request = Some(Action::Revoke { stamp, device });
             }
         });
+        if let Some((_, _, request)) = self
+            .mcp_draft
+            .as_ref()
+            .filter(|(target, _, _)| *target == device)
+        {
+            let (open, discard) = ui
+                .horizontal_wrapped(|ui| {
+                    ui.label(format!("MCP draft · {request}"));
+                    (
+                        ui.add_enabled(
+                            selection.draft.is_none(),
+                            egui::Button::new("Review MCP draft"),
+                        )
+                        .clicked(),
+                        ui.button("Discard MCP draft").clicked(),
+                    )
+                })
+                .inner;
+            if open || discard {
+                let (_, draft, _) = self.mcp_draft.take().expect("current device draft");
+                if open {
+                    selection.draft = Some(draft);
+                }
+            }
+        }
         if let Some(message) = &selection.feedback {
             match message {
                 Ok(text) => ui.label(*text),
@@ -392,22 +469,20 @@ fn edit_source(ui: &mut Ui, selection: &mut Selection, kind: Kind, commands: &mu
             .color(WARNING),
         );
     }
-    egui::ScrollArea::vertical()
-        .id_salt("custom-draft-text")
-        .max_height(220.0)
-        .show(ui, |ui| {
-            if crate::theme::text_edit(
-                ui,
-                egui::TextEdit::multiline(&mut draft.source)
-                    .code_editor()
-                    .desired_width(f32::INFINITY),
-            )
-            .changed()
-            {
-                draft.validation = None;
-                draft.submitted = false;
-            }
-        });
+    let patch_source = ndms_session::device_patch::DevicePatch::looks_like(&draft.source);
+    let changed = if patch_source {
+        let mut changed = patch::edit(ui, &mut draft.source);
+        egui::CollapsingHeader::new("Patch JSON")
+            .default_open(true)
+            .show(ui, |ui| changed |= source_text(ui, &mut draft.source));
+        changed
+    } else {
+        source_text(ui, &mut draft.source)
+    };
+    if changed {
+        draft.validation = None;
+        draft.submitted = false;
+    }
     if let Some(result) = &draft.validation {
         match result {
             Ok(()) => ui.label(theme::secondary(
@@ -442,8 +517,25 @@ fn edit_source(ui: &mut Ui, selection: &mut Selection, kind: Kind, commands: &mu
     }
 }
 
+fn source_text(ui: &mut Ui, source: &mut String) -> bool {
+    egui::ScrollArea::vertical()
+        .id_salt("custom-draft-text")
+        .max_height(220.0)
+        .show(ui, |ui| {
+            crate::theme::text_edit(
+                ui,
+                egui::TextEdit::multiline(source)
+                    .code_editor()
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        })
+        .inner
+}
+
 fn validate(source: &str, expected: Kind) -> Result<(), String> {
-    let bytes = ndms_custom::compiler::compile(source).map_err(|error| error.to_string())?;
+    let bytes =
+        ndms_session::device_patch::compile(source, &[]).map_err(|error| error.to_string())?;
     let metadata = ndms_custom::inspect_bytes(&bytes).map_err(|error| error.to_string())?;
     if metadata.kind != expected {
         return Err(format!(

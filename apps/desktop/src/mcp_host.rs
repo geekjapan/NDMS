@@ -13,12 +13,23 @@ use ndms_session::ProjectSession;
 use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
 
 mod appearance;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod controllers;
+mod factory_kit;
 mod history;
 mod midi;
+pub(crate) mod mosaic_import;
+#[cfg(unix)]
+mod mosaic_packs;
+mod multisample;
+mod plugins;
 mod presets;
+mod preview;
 mod recorder;
 mod samples;
 mod scene_capture;
+#[cfg(target_os = "macos")]
+mod script_tools;
 
 const SESSION_ACTIONS: &[SessionActionKind] = &[
     SessionActionKind::LaunchScene,
@@ -39,14 +50,32 @@ pub(super) struct Grants {
     launch: bool,
     diagnostics: bool,
     allow_export: bool,
+    device_actions: bool,
     allow_recorder: bool,
+    controls_project: Option<u64>,
+    reenable_automation: bool,
+    hosted_automation: bool,
     recorder: recorder::Review,
     appearance: appearance::Reviews,
+    preview: preview::Reviews,
     scene_capture: Option<HostRequest>,
+    #[cfg(target_os = "macos")]
+    script_drafts: bool,
+    #[cfg(target_os = "macos")]
+    javascript_checks: script_tools::JavaScriptChecks,
+    #[cfg(target_os = "macos")]
+    script_project: Option<u64>,
     samples: samples::Reviews,
+    multisample: multisample::Reviews,
+    factory_kits: factory_kit::Reviews,
     history: history::Reviews,
     midi: midi::Grants,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(super) controllers: controllers::Grants,
     presets: presets::PresetGrants,
+    #[cfg(unix)]
+    mosaic: mosaic_packs::Reviews,
+    plugins: plugins::Grants,
     pending: Option<HostRequest>,
     writing: Option<HostRequest>,
     exports: u64,
@@ -55,6 +84,41 @@ pub(super) struct Grants {
 impl Grants {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, server: &mut McpServer) {
         self.midi.show(ui, server);
+        #[cfg(target_os = "macos")]
+        if server.has_toolset("scripting") {
+            ui.checkbox(
+                &mut self.script_drafts,
+                "Accept MCP JavaScript, tool patch and DSP drafts",
+            );
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if server.has_toolset("controllers") {
+            self.controllers.show(ui);
+        }
+        if server.has_toolset("instruments") {
+            self.factory_kits.controls(ui);
+        }
+        if ["devices", "instruments", "plugins"]
+            .into_iter()
+            .any(|group| server.has_toolset(group))
+        {
+            ui.checkbox(
+                &mut self.device_actions,
+                "Allow built-in device commands for this project",
+            );
+        }
+        if server.has_toolset("arrangement") {
+            ui.checkbox(
+                &mut self.reenable_automation,
+                "Allow resuming overridden automation",
+            );
+            if crate::devices_editor::DeviceEditor::MCP_PLUGINS_AVAILABLE {
+                ui.checkbox(
+                    &mut self.hosted_automation,
+                    "Share and edit automation for approved running plug-in effects",
+                );
+            }
+        }
         if server.has_toolset("session") {
             ui.checkbox(&mut self.session, "Share Session playback positions");
             ui.checkbox(&mut self.launch, "Allow Session commands during playback");
@@ -65,8 +129,17 @@ impl Grants {
                 "Review recording and scene capture requests",
             );
         }
+        if server.has_toolset("plugins")
+            && crate::devices_editor::DeviceEditor::MCP_PLUGINS_AVAILABLE
+        {
+            self.plugins.controls(ui);
+        }
         if server.has_toolset("library") {
             self.presets.controls(ui);
+        }
+        #[cfg(unix)]
+        if server.has_toolset("instruments") {
+            self.mosaic.controls(ui);
         }
         if server.has_toolset("project") {
             self.history.show_settings(ui);
@@ -77,6 +150,7 @@ impl Grants {
                 "Share output rate, dropouts and DSP load",
             );
             self.appearance.controls(ui);
+            self.preview.controls(ui, server);
         }
         if server.has_toolset("export") {
             ui.checkbox(&mut self.allow_export, "Review export requests");
@@ -104,9 +178,23 @@ impl Grants {
         } else {
             None
         })?;
+        let stamp = session.stamp();
+        if self.controls_project.replace(stamp.generation) != Some(stamp.generation) {
+            self.device_actions = false;
+            self.reenable_automation = false;
+            self.hosted_automation = false;
+        }
+        server.set_device_actions_generation(self.device_actions.then_some(stamp.generation));
+        let hosted = if self.hosted_automation && server.has_toolset("arrangement") {
+            playback.mcp_hosted_automation(session)
+        } else {
+            Vec::new()
+        };
+        server.set_automation_tools(stamp, self.reenable_automation, hosted);
         server.set_session_actions(if self.launch { SESSION_ACTIONS } else { &[] });
         server.set_export_requests_enabled(self.allow_export);
         server.set_recorder_requests_enabled(self.allow_recorder);
+        server.set_factory_kit_requests_enabled(self.factory_kits.enabled());
         server.set_loop_record_mode_view(recording.loop_record_replace());
         self.history.sync(server, session)
     }
@@ -167,11 +255,15 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         {
             self.scripts.clear_mcp_publication();
+            self.scripts.clear_mcp_source_share();
+            self.scripts.clear_mcp_draft_if_stale(None);
             self.mcp.scripts = Default::default();
         }
+        self.device_editor.clear_mcp_device_draft_if_stale(None);
         self.revoke_mcp_recording();
         self.revoke_mcp_scene_capture();
         self.analysis.clear_mcp();
+        self.mosaic_import.revoke();
         self.downloads.clear_mcp();
         if self.mcp.host.writing.is_some()
             && let Some(job) = &self.export
@@ -179,14 +271,23 @@ impl Desktop {
             job.cancel();
         }
         self.playback.withdraw_session_requests();
+        self.playback.withdraw_device_action();
         self.playback.allow_external_midi(None);
         self.settings.revert_mcp_theme();
+        self.mcp.host.preview.stop(&mut self.playback);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.midi_monitor.reset_mcp();
         self.mcp.host = Grants::default();
         self.mcp.allow_transport = false;
         self.mcp.server = None;
     }
 
     pub(super) fn sync_mcp_grants(&mut self) -> io::Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.sync_mcp_controllers();
+        if !self.mcp.host.device_actions {
+            self.playback.withdraw_device_action();
+        }
         if !self.mcp.host.allow_recorder {
             self.revoke_mcp_recording();
             self.revoke_mcp_scene_capture();
@@ -202,6 +303,7 @@ impl Desktop {
         self.analysis
             .sync_analysis_requests(server, session.stamp());
         self.analysis.sync_sample_loads(server, session.stamp())?;
+        self.mosaic_import.sync(server, session.stamp())?;
         self.downloads.sync_mcp(server, session.stamp())?;
         self.mcp
             .host
@@ -219,7 +321,36 @@ impl Desktop {
             !self.recording.busy() && self.modal.is_none() && self.after_export.is_none(),
         ));
         self.mcp.host.appearance.sync(server, &mut self.settings);
+        self.mcp.host.preview.sync(
+            server,
+            &self.analysis,
+            &mut self.playback,
+            session.stamp(),
+            self.recording.busy(),
+        )?;
         self.mcp.host.presets.sync(server, &self.browser);
+        #[cfg(unix)]
+        self.mcp.host.mosaic.sync(server, session.stamp())?;
+        #[cfg(target_os = "macos")]
+        {
+            let generation = session.stamp().generation;
+            if self.mcp.host.script_project.replace(generation) != Some(generation) {
+                self.mcp.host.script_drafts = false;
+            }
+            let drafts = self.mcp.host.script_drafts && server.has_toolset("scripting");
+            server.set_script_drafts_enabled(drafts);
+            let stamp = drafts.then_some(session.stamp());
+            self.scripts.clear_mcp_draft_if_stale(stamp);
+            self.mcp
+                .host
+                .javascript_checks
+                .sync(drafts, &mut self.scripts, session);
+            self.device_editor.clear_mcp_device_draft_if_stale(stamp);
+        }
+        self.mcp
+            .host
+            .plugins
+            .sync(server, &self.device_editor, session.stamp());
         if let Some(request) = &self.mcp.host.writing
             && (request.is_cancelled() || request.expected_stamp() != session.stamp())
             && let Some(job) = &self.export
@@ -239,8 +370,18 @@ impl Desktop {
             return;
         }
         match request.action() {
+            HostAction::Controller(_) => {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                self.route_mcp_controller(request);
+                #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+                request.finish(Err(HostRequestError::Unavailable), stamp);
+            }
             HostAction::Downloads(_) => self.downloads.submit_mcp(request, stamp, ctx),
             HostAction::Session(_) => self.playback.submit_session(&workspace.session, request),
+            HostAction::DeviceAction(_) if self.mcp.host.device_actions => self
+                .playback
+                .submit_device_action(&workspace.session, request),
+            HostAction::DeviceAction(_) => request.finish(Err(HostRequestError::Denied), stamp),
             HostAction::Recorder(_) => {
                 self.mcp
                     .host
@@ -248,7 +389,8 @@ impl Desktop {
                     .submit(request, stamp, self.recording.active_take_journal())
             }
             HostAction::Appearance(_) | HostAction::Theme(_) => {
-                self.mcp.host.appearance.submit(request, stamp)
+                let look = self.settings.mcp_appearance_view().worn;
+                self.mcp.host.appearance.submit(request, stamp, look)
             }
             HostAction::Analysis(_) => self
                 .analysis
@@ -259,8 +401,51 @@ impl Desktop {
                     .samples
                     .submit(request, &self.analysis, &workspace.session)
             }
+            HostAction::FilePreview(_) | HostAction::RhythmAudition(_) => self
+                .mcp
+                .host
+                .preview
+                .submit(request, &mut self.playback, stamp),
+            HostAction::Multisample(_) => {
+                self.mcp
+                    .host
+                    .multisample
+                    .submit(request, &workspace.session);
+            }
+            HostAction::MosaicImport(_) => self.mosaic_import.submit(request, stamp),
+            HostAction::FactoryKit(_) => self.mcp.host.factory_kits.submit(request, stamp),
             HostAction::ProjectHistory(_) => self.mcp.host.history.submit(request, stamp),
+            HostAction::MosaicPack(_) => {
+                #[cfg(unix)]
+                self.mcp.host.mosaic.submit(request, stamp);
+                #[cfg(not(unix))]
+                request.finish(Err(HostRequestError::Unavailable), stamp);
+            }
             HostAction::SavePreset(_) => self.mcp.host.presets.submit(request, &workspace.session),
+            HostAction::ScriptDraft(_) => {
+                #[cfg(target_os = "macos")]
+                {
+                    if self.mcp.host.script_drafts {
+                        if matches!(
+                            request.action(),
+                            HostAction::ScriptDraft(ndms_mcp::ScriptDraft::JavaScript { .. })
+                        ) {
+                            self.mcp.host.javascript_checks.submit(request, stamp, ctx);
+                            return;
+                        }
+                        let outcome = script_tools::stage(
+                            &mut self.scripts,
+                            &mut self.device_editor,
+                            &workspace.session,
+                            request.action(),
+                        );
+                        request.finish(Ok(outcome), stamp);
+                        return;
+                    }
+                }
+                request.finish(Err(HostRequestError::Denied), stamp);
+            }
+            HostAction::PluginEditor(_) => self.mcp.host.plugins.submit(request, stamp),
             HostAction::Export(_) if self.mcp.host.pending.is_none() && self.export.is_none() => {
                 self.mcp.host.pending = Some(request);
             }
@@ -280,6 +465,14 @@ impl Desktop {
             return;
         };
         let stamp = workspace.session.stamp();
+        if self.mcp.host.plugins.review(
+            ctx,
+            &workspace.session,
+            &mut self.device_editor,
+            self.recording.busy() || self.modal.is_some() || self.after_export.is_some(),
+        ) {
+            return;
+        }
         if self.mcp.host.presets.show(
             ctx,
             &workspace.session,
@@ -287,6 +480,20 @@ impl Desktop {
             !self.recording.busy() && self.modal.is_none() && self.after_export.is_none(),
         ) {
             return;
+        }
+        #[cfg(unix)]
+        {
+            let (shown, changed) = self.mcp.host.mosaic.show(
+                ctx,
+                &mut workspace.session,
+                self.recording.busy() || self.modal.is_some() || self.after_export.is_some(),
+            );
+            if shown {
+                if changed {
+                    self.revision_changed(ctx);
+                }
+                return;
+            }
         }
         let (shown, approved) = self.mcp.host.recorder.show(
             ctx,
@@ -317,12 +524,45 @@ impl Desktop {
         ) {
             return;
         }
+        let (showed, changed) =
+            self.mcp
+                .host
+                .factory_kits
+                .show(ctx, &mut workspace.session, self.recording.busy());
+        if showed {
+            if changed {
+                self.revision_changed(ctx);
+            }
+            return;
+        }
         let (showed, changed) = self.mcp.host.samples.show(
             ctx,
             &self.analysis,
             &mut workspace.session,
             self.recording.busy(),
             self.playback.beat,
+        );
+        if showed {
+            if changed {
+                self.revision_changed(ctx);
+            }
+            return;
+        }
+        if self.mcp.host.preview.show(
+            ctx,
+            &self.analysis,
+            &mut self.playback,
+            &workspace.session,
+            self.recording.busy(),
+        ) {
+            return;
+        }
+        let (showed, changed) = self.mcp.host.multisample.show(
+            ctx,
+            &self.analysis,
+            &mut workspace.session,
+            self.recording.busy(),
+            &mut self.mcp.host.mosaic,
         );
         if showed {
             if changed {

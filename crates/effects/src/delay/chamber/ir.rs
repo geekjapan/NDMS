@@ -298,6 +298,58 @@ fn invalid_state(reason: &str) -> EffectError {
     EffectError::Invalid(format!("Chamber IR state: {reason}"))
 }
 
+pub fn encode_user(
+    name: &str,
+    frames: &[[f32; 2]],
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, EffectError> {
+    if !(1..=2).contains(&channels) || sample_rate == 0 || name.len() > 4096 {
+        return Err(invalid_state("invalid sample rate, channel count, or name"));
+    }
+    let frames_iter = || {
+        frames
+            .iter()
+            .flat_map(|frame| &frame[..usize::from(channels)])
+    };
+    if frames_iter().any(|sample| !sample.is_finite()) {
+        return Err(invalid_state("non-finite sample"));
+    }
+    let peak = frames_iter().map(|sample| sample.abs()).fold(0.0, f32::max);
+    if peak <= 1e-9 {
+        return Err(invalid_state("silent impulse response"));
+    }
+    let start = frames
+        .iter()
+        .position(|frame| {
+            frame[..usize::from(channels)]
+                .iter()
+                .any(|sample| sample.abs() > peak * 1e-3)
+        })
+        .expect("a non-silent impulse response has a threshold crossing")
+        .saturating_sub(8);
+    let frames = &frames[start..];
+    let length = frames.len().min((u64::from(sample_rate) * 20) as usize);
+    if length < 8 || length.saturating_mul(usize::from(channels)) > 32_000_000 {
+        return Err(invalid_state(
+            "impulse response length outside supported range",
+        ));
+    }
+    let mut bytes = b"CHMB\x01\x00\x00\x00\x01\x00\x00\x00".to_vec();
+    bytes.extend((name.len() as u32).to_le_bytes());
+    bytes.extend(name.as_bytes());
+    bytes.extend((sample_rate as f32).to_le_bytes());
+    bytes.extend(u32::from(channels).to_le_bytes());
+    bytes.extend((length as u32).to_le_bytes());
+    bytes.extend(
+        frames[..length]
+            .iter()
+            .flat_map(|frame| &frame[..usize::from(channels)])
+            .flat_map(|sample| sample.to_le_bytes()),
+    );
+    Ok(bytes)
+}
+
 pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError> {
     let Some(mut bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
         return Ok(None);

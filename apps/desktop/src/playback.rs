@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod automation;
+mod device_actions;
 mod external_midi;
 mod mcp;
 mod recording;
@@ -27,11 +29,11 @@ use ndms_plugins::PluginId;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use ndms_plugins::{
     ApprovedBinary, PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost,
-    PluginState,
+    PluginInfo, PluginState,
 };
 use ndms_project::ProjectDocument;
 use ndms_realtime::{GraphStamp, SessionEvent, SessionOutcome, SessionRequestId, Snapshot};
-use ndms_session::{DeviceId, ProjectSession, TrackId};
+use ndms_session::{DeviceId, HostedEffect, ProjectSession, TrackId};
 use ndms_transport::TempoMap;
 
 use crate::custom_devices;
@@ -78,9 +80,14 @@ enum GraphDestination {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostedOwner {
+    Track { track: TrackId, device: DeviceId },
+    Master(usize),
+}
+
 struct Consent {
-    track: TrackId,
-    device: DeviceId,
+    owner: HostedOwner,
     id: PluginId,
     generation: u64,
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
@@ -90,9 +97,9 @@ struct Consent {
 #[derive(Clone)]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct HostedBinding {
-    track: usize,
+    track: Option<usize>,
     slot: Option<usize>,
-    device: DeviceId,
+    owner: HostedOwner,
     id: PluginId,
     state: Option<String>,
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
@@ -111,6 +118,7 @@ pub struct HostedPlan {
 #[derive(Clone)]
 struct HostedWorker {
     binding: HostedBinding,
+    automation: Option<ndms_mcp::ApprovedHostedAutomation>,
     control: Arc<Mutex<PluginControl>>,
 }
 #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
@@ -141,6 +149,7 @@ pub struct Playback {
     render_extent: Option<(GraphStamp, u64)>,
     studio_requests: HashMap<SessionRequestId, Option<ndms_mcp::HostRequest>>,
     scene_snapshot: Option<scene_capture::Pending>,
+    device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,
 }
@@ -220,7 +229,7 @@ impl HostedPlan {
                 return Err("Audio graph preparation cancelled.".into());
             }
             let current = previous.iter().find(|item| {
-                item.binding.device == binding.device
+                item.binding.owner == binding.owner
                     && item.binding.id == binding.id
                     && item.binding.state == binding.state
                     && same_binary(item.binding.binary.as_ref(), binding.binary.as_ref())
@@ -245,21 +254,28 @@ impl HostedPlan {
                 None => ndms_plugins::start_playback_for_callback(config, frames as usize),
             }
             .map_err(|error| error.to_string())?;
-            wait_ready(&mut control, binding.id, cancelled)?;
+            let info = wait_ready(&mut control, binding.id, cancelled)?;
+            let automation = automation::approved_parameters(&binding, &info);
             let control = Arc::new(Mutex::new(control));
             let insert = match binding.slot {
                 Some(slot) => PreparedHostedInsert::new(
-                    HostedNode::Track(binding.track),
+                    binding.track.map_or(HostedNode::Master, HostedNode::Track),
                     slot,
                     effect,
                     control.clone(),
                 ),
-                None => {
-                    PreparedHostedInsert::new_instrument(binding.track, effect, control.clone())
-                }
+                None => PreparedHostedInsert::new_instrument(
+                    binding.track.expect("instrument belongs to a track"),
+                    effect,
+                    control.clone(),
+                ),
             };
             inserts.push(insert.map_err(|error| error.to_string())?);
-            workers.push(HostedWorker { binding, control });
+            workers.push(HostedWorker {
+                binding,
+                automation,
+                control,
+            });
         }
         Renderer::prepare_with_hosted_sources(
             document,
@@ -328,10 +344,15 @@ impl HostedPlan {
             host.set_offline(true)
                 .map_err(|error| make_error(error.to_string()))?;
             let insert = match binding.slot {
-                Some(slot) => {
-                    PreparedOfflineHostedInsert::new(HostedNode::Track(binding.track), slot, host)
-                }
-                None => PreparedOfflineHostedInsert::new_instrument(binding.track, host),
+                Some(slot) => PreparedOfflineHostedInsert::new(
+                    binding.track.map_or(HostedNode::Master, HostedNode::Track),
+                    slot,
+                    host,
+                ),
+                None => PreparedOfflineHostedInsert::new_instrument(
+                    binding.track.expect("instrument belongs to a track"),
+                    host,
+                ),
             };
             inserts.push(insert.map_err(|error| make_error(error.to_string()))?);
         }
@@ -397,14 +418,14 @@ fn wait_ready(
     control: &mut PluginControl,
     id: PluginId,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<PluginInfo, String> {
     let until = Instant::now() + HOST_WAIT;
     while Instant::now() < until {
         if cancelled.load(Ordering::Acquire) {
             return Err("Audio graph preparation cancelled.".into());
         }
         match control.poll_event() {
-            Some(PluginEvent::Ready(info)) if info.descriptor.id == id => return Ok(()),
+            Some(PluginEvent::Ready(info)) if info.descriptor.id == id => return Ok(info),
             Some(PluginEvent::Ready(_)) => {
                 return Err("The plug-in worker reported a different component.".into());
             }
@@ -447,13 +468,20 @@ fn capture_host_state(
 fn resolve_consent<'a>(
     session: &'a ProjectSession,
     consent: &Consent,
-) -> Option<(usize, Option<usize>, &'a serde_json::Value)> {
+) -> Option<(Option<usize>, Option<usize>, &'a serde_json::Value)> {
     if session.stamp().generation != consent.generation {
         return None;
     }
-    let track = session.track_index(consent.track)?;
-    let (slot, effect) = session.hosted_device(consent.track, consent.device, consent.id)?;
-    Some((track, slot, effect))
+    match consent.owner {
+        HostedOwner::Track { track, device } => {
+            let (slot, effect) = session.hosted_device(track, device, consent.id)?;
+            Some((Some(session.track_index(track)?), slot, effect))
+        }
+        HostedOwner::Master(slot) => {
+            let (_, _, effect) = session.hosted_effect(HostedEffect::Master(slot), consent.id)?;
+            Some((None, Some(slot), effect))
+        }
+    }
 }
 
 impl Playback {
@@ -472,17 +500,27 @@ impl Playback {
             return Err("This plug-in needs approval for an exact binary of its format.".into());
         }
         let consent = Consent {
-            track: approval.track,
-            device: approval.device,
+            owner: HostedOwner::Track {
+                track: approval.track,
+                device: approval.device,
+            },
             id: approval.plugin_id,
             generation: approval.stamp.generation,
             #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
             binary: approval.binary,
         };
+        self.install_hosted_consent(session, consent)
+    }
+
+    fn install_hosted_consent(
+        &mut self,
+        session: &ProjectSession,
+        consent: Consent,
+    ) -> Result<(), String> {
         resolve_consent(session, &consent)
             .ok_or("The approved plug-in is no longer on the selected device.")?;
         self.hosted_permissions
-            .retain(|approval| approval.device != consent.device);
+            .retain(|approval| approval.owner != consent.owner);
         self.hosted_permissions.push(consent);
         Ok(())
     }
@@ -498,7 +536,7 @@ impl Playback {
             custom_devices::Notice::Approved { .. } | custom_devices::Notice::Revoked(_)
         ) {
             if let Some(output) = &self.output
-                && let Ok(tempo) = TempoMap::from_manifest(session.document().manifest())
+                && let Ok(tempo) = session.playback_tempo()
             {
                 let snapshot = output.snapshot();
                 if snapshot.playing {
@@ -551,7 +589,7 @@ impl Playback {
                 Some(Ok(HostedBinding {
                     track,
                     slot,
-                    device: permission.device,
+                    owner: permission.owner,
                     id: permission.id,
                     state,
                     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
@@ -632,7 +670,8 @@ impl Playback {
             return Ok(());
         }
 
-        let document = session.document();
+        let document = session.playback_document().map_err(|e| e.to_string())?;
+        let document = document.as_ref();
         if let Some(output) = &mut self.output {
             if let Err(error) = output.reconnect(document, target, &settings) {
                 if output.status().needs_reconnect {
@@ -664,6 +703,7 @@ impl Playback {
         self.snapshot = None;
         self.slots.clear();
         self.studio_requests.clear();
+        self.withdraw_device_action();
         self.playing = false;
         self.error = None;
         self.pending = None;
@@ -775,6 +815,7 @@ impl Playback {
         self.render_extent = None;
         self.slots.clear();
         self.studio_requests.clear();
+        self.withdraw_device_action();
         self.pending = None;
         self.preparing = false;
         self.error = None;
@@ -790,6 +831,7 @@ impl Playback {
         session: &ProjectSession,
         keep_session: bool,
     ) {
+        self.withdraw_device_action();
         self.external_midi.playing(false);
         self.custom_permissions.refresh(session);
         self.hosted_permissions
@@ -804,7 +846,7 @@ impl Playback {
             match self.connect_at(ctx, session, settings, start_at) {
                 Ok(()) if !self.preparing => {
                     if let Some(beat) = start_at
-                        && let Ok(tempo) = TempoMap::from_manifest(session.document().manifest())
+                        && let Ok(tempo) = session.playback_tempo()
                     {
                         self.start_playing(&tempo, beat);
                     }
@@ -969,7 +1011,7 @@ impl Playback {
     pub fn tick(
         &mut self,
         ctx: &Context,
-        session: &ProjectSession,
+        session: &mut ProjectSession,
         tempo: &TempoMap,
         end_beat: f64,
     ) {
@@ -986,10 +1028,14 @@ impl Playback {
         let status = output.status();
         let snapshot = output.control().snapshot();
         self.snapshot = Some(snapshot);
+        if let Some(action) = &self.device_action {
+            action.cancel_if_stale(output.control(), session);
+        }
         poll_studio(
             output.control(),
             session,
             &mut self.studio_requests,
+            &mut self.device_action,
             &mut self.scene_snapshot,
             &mut self.slots,
             &mut self.error,
@@ -1392,7 +1438,10 @@ fn prepare_graph(
     previous: Vec<HostedWorker>,
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
-    let document = session.document().clone();
+    let document = session
+        .playback_document()
+        .map_err(|e| e.to_string())?
+        .into_owned();
     let target = stamp(session);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
@@ -1446,14 +1495,17 @@ fn prepare_graph(
 
 fn poll_studio(
     control: &mut ndms_realtime::Control,
-    session: &ProjectSession,
+    session: &mut ProjectSession,
     requests: &mut HashMap<SessionRequestId, Option<ndms_mcp::HostRequest>>,
+    device_action: &mut Option<device_actions::Pending>,
     scene_snapshot: &mut Option<scene_capture::Pending>,
     slots: &mut BTreeMap<usize, SlotState>,
     error: &mut Option<String>,
 ) {
-    let expected = stamp(session);
     while let Some(receipt) = control.poll_session_receipt() {
+        if device_actions::Pending::finish_if_matched(device_action, session, receipt) {
+            continue;
+        }
         if let Some(snapshot) = scene_snapshot
             && snapshot.accept_receipt(receipt)
         {
@@ -1464,7 +1516,7 @@ fn poll_studio(
         if let Some(Some(request)) = origin {
             mcp::acknowledge(request, session, receipt.outcome);
         }
-        if receipt.stamp != expected {
+        if receipt.stamp != stamp(session) {
             continue;
         }
         match receipt.outcome {

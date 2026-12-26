@@ -16,6 +16,8 @@ pub(super) struct Reviews {
     share: bool,
     allow_changes: bool,
     allow_save: bool,
+    allow_render: bool,
+    render: Option<std::thread::JoinHandle<()>>,
     pending: Option<HostRequest>,
 }
 
@@ -24,6 +26,10 @@ impl Reviews {
         ui.checkbox(&mut self.share, "Share the current desktop appearance");
         ui.checkbox(&mut self.allow_changes, "Review desktop appearance changes");
         ui.checkbox(&mut self.allow_save, "Review standalone theme saves");
+        ui.checkbox(&mut self.allow_render, "Allow offscreen theme previews")
+            .on_hover_text(
+                "Render a synthetic workspace. Requests may use the current Appearance look.",
+            );
     }
 
     pub(super) fn sync(&self, server: &mut McpServer, settings: &mut Settings) {
@@ -37,6 +43,7 @@ impl Reviews {
             settings.mcp_preview_id().map(str::to_owned),
         );
         server.set_theme_save_enabled(self.allow_save);
+        server.set_theme_render_enabled(self.allow_render);
     }
 
     fn permitted(&self, action: &HostAction) -> bool {
@@ -48,7 +55,25 @@ impl Reviews {
         }
     }
 
-    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp) {
+    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp, look: AppearanceLook) {
+        if matches!(request.action(), HostAction::Theme(ThemeAction::Render(_))) {
+            if !self.allow_render || self.render.as_ref().is_some_and(|job| !job.is_finished()) {
+                request.finish(Err(HostRequestError::Unavailable), stamp);
+                return;
+            }
+            self.render = std::thread::Builder::new()
+                .name("ndms-theme-preview".into())
+                .spawn(move || {
+                    let HostAction::Theme(ThemeAction::Render(preview)) = request.action() else {
+                        unreachable!();
+                    };
+                    let images =
+                        crate::workspace_ui::render_theme(preview, look, || request.is_cancelled());
+                    request.finish_theme_preview(stamp, images);
+                })
+                .ok();
+            return;
+        }
         if !self.permitted(request.action()) || self.pending.is_some() {
             request.finish(Err(HostRequestError::Unavailable), stamp);
         } else {
@@ -141,7 +166,9 @@ fn approve(ctx: &Context, stamp: Stamp, settings: &mut Settings, request: HostRe
                     ThemeAction::TryOn(theme) if settings.try_mcp_theme(ctx, theme) => {}
                     ThemeAction::TryOn(_) => return Err(HostRequestError::Unavailable),
                     ThemeAction::Revert => settings.revert_mcp_theme(),
-                    ThemeAction::Save(_) => unreachable!("preview action cannot save"),
+                    ThemeAction::Save(_) | ThemeAction::Render(_) => {
+                        unreachable!("wear or revert only")
+                    }
                 }
                 Ok(receipt(settings, false))
             });
@@ -230,3 +257,6 @@ mod tests {
         assert_eq!(std::fs::read(target).unwrap(), original);
     }
 }
+
+#[cfg(test)]
+mod offscreen_tests;

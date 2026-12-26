@@ -112,8 +112,17 @@ impl SkinPreview {
         ctx: &egui::Context,
         look: AppearanceLook,
         theme: &ThemeDraft,
+        theme_accent: bool,
     ) -> Option<Self> {
-        let patch = prepare(look, theme)?;
+        let mut patch = prepare(look, theme)?;
+        if !theme_accent {
+            let classic = look == AppearanceLook::Classic;
+            for stock in [AMBER, AMBER_WELL] {
+                let user = super::surface(stock, classic);
+                patch.colors.insert(stock.to_array(), user);
+                patch.colors.insert(user.to_array(), user);
+            }
+        }
         let previous = ctx.style();
         MAPPING.with_borrow_mut(|mapping| *mapping = Some(patch.colors));
         let mut style = (*previous).clone();

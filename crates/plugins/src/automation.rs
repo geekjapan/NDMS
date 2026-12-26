@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::BTreeSet;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{BLOCK_FRAMES, PluginId, wire::MAX_EVENTS};
+
+const MAX_POINTS: usize = 65_536;
+
+#[derive(Deserialize)]
+pub struct ParameterPoint {
+    pub beat: f64,
+    pub value: f32,
+    #[serde(default)]
+    pub curve: f32,
+}
+
+pub struct ParameterCurve {
+    pub id: u32,
+    pub points: Vec<ParameterPoint>,
+    pub breakpoints: Vec<u64>,
+}
+
+/// Check the same parameter identities and event budget for edits and playback.
+pub fn compile(
+    owner: &Value,
+    slot: Option<usize>,
+    plugin: PluginId,
+    sample_offsets: bool,
+    known_parameter: impl Fn(u32) -> bool,
+    sample_at: impl Fn(f64) -> f64,
+) -> Option<Vec<ParameterCurve>> {
+    let address = slot.map_or(-1, |slot| slot as i64);
+    let mut lanes = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut all_breakpoints = Vec::new();
+    for lane in owner["automation"].as_array().into_iter().flatten() {
+        if lane["deviceIndex"].as_i64().unwrap_or(-1) != address
+            || !matches!(lane["target"].as_i64(), Some(2 | 3))
+        {
+            continue;
+        }
+        let points = lane["points"].as_array()?;
+        if points.is_empty() {
+            continue;
+        }
+        if lane["target"] != 3
+            || !lane["chain"].is_null()
+            || !lane["slot"].is_null()
+            || lanes.len() >= MAX_EVENTS
+            || all_breakpoints.len().checked_add(points.len())? > MAX_POINTS
+        {
+            return None;
+        }
+        let id = plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)?;
+        if !known_parameter(id) || !ids.insert(id) {
+            return None;
+        }
+        let points: Vec<ParameterPoint> = serde_json::from_value(lane["points"].clone()).ok()?;
+        let mut previous = None;
+        let mut breakpoints = Vec::with_capacity(points.len());
+        for point in &points {
+            if !point.beat.is_finite()
+                || point.beat < 0.0
+                || previous.is_some_and(|beat| beat >= point.beat)
+                || !(0.0..=1.0).contains(&point.value)
+                || !(-1.0..=1.0).contains(&point.curve)
+            {
+                return None;
+            }
+            let sample = sample_at(point.beat);
+            if !sample.is_finite() || sample >= u64::MAX as f64 {
+                return None;
+            }
+            breakpoints.push((sample - 1e-7).ceil() as u64);
+            previous = Some(point.beat);
+        }
+        breakpoints.dedup();
+        all_breakpoints.extend_from_slice(&breakpoints);
+        lanes.push(ParameterCurve {
+            id,
+            points,
+            breakpoints,
+        });
+    }
+    if sample_offsets {
+        all_breakpoints.sort_unstable();
+        let mut first = 0;
+        for (last, frame) in all_breakpoints.iter().enumerate() {
+            while frame - all_breakpoints[first] >= BLOCK_FRAMES as u64 {
+                first += 1;
+            }
+            if 2 * lanes.len() + last + 1 - first > MAX_EVENTS {
+                return None;
+            }
+        }
+    }
+    Some(lanes)
+}

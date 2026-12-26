@@ -20,6 +20,9 @@ const MAX_FRAMES: usize = 16_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreparedSampleTarget {
+    Chamber {
+        device: DeviceId,
+    },
     SessionAudioSlot {
         track: TrackId,
         scene: usize,
@@ -32,6 +35,14 @@ pub enum PreparedSampleTarget {
     Instrument {
         track: TrackId,
         kind: SampleInstrumentKind,
+    },
+    MosaicZone {
+        track: TrackId,
+        changes: crate::MosaicZoneEdit,
+    },
+    RhythmVoice {
+        track: TrackId,
+        voice: u8,
     },
     RackChain {
         rack: DeviceId,
@@ -219,6 +230,7 @@ pub(crate) fn assign(
         ));
     }
     match target {
+        PreparedSampleTarget::Chamber { device } => load_chamber(candidate, device, &asset, name),
         PreparedSampleTarget::SessionAudioSlot { track, scene, beat } => {
             crate::session_slots::add_prepared_audio(candidate, track, scene, asset, beat)?;
             Ok(track)
@@ -250,6 +262,14 @@ pub(crate) fn assign(
         PreparedSampleTarget::Instrument { track, kind } => {
             let index = candidate.track_index(track)?;
             assign_top(candidate, index, kind, asset, root, name)?;
+            Ok(track)
+        }
+        PreparedSampleTarget::MosaicZone { track, changes } => {
+            crate::mosaic_authoring::assign_zone(candidate, track, &changes, asset, root)?;
+            Ok(track)
+        }
+        PreparedSampleTarget::RhythmVoice { track, voice } => {
+            device::rhythm::assign_sample(candidate, track, voice, asset)?;
             Ok(track)
         }
         PreparedSampleTarget::RackChain { rack, chain } => {
@@ -313,6 +333,67 @@ pub(crate) fn assign(
             Ok(candidate.ids.0[pos.track].id)
         }
     }
+}
+
+fn load_chamber(
+    candidate: &mut Candidate<'_>,
+    id: DeviceId,
+    asset: &PreparedAudio,
+    name: &str,
+) -> Result<TrackId, SessionError> {
+    const CHAMBER: u32 = 20;
+    const USER_IR_MODE: usize = 6;
+    let position = device::position(candidate, id)?;
+    let row = device::get(candidate, position);
+    if position.kind != DeviceKind::Audio
+        || row["builtinKind"].as_u64() != Some(u64::from(CHAMBER))
+        || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
+    {
+        return Err(SessionError::InvalidEdit(
+            "target is not a built-in Chamber effect",
+        ));
+    }
+    asset.verify()?;
+    let audio = asset.audio();
+    let state = ndms_effects::encode_chamber_ir(
+        name,
+        &audio.frames,
+        audio.sample_rate,
+        asset.channels(),
+    )
+    .map_err(|_| SessionError::InvalidEdit("sample is not a valid Chamber impulse response"))?;
+    let mut staged = row.clone();
+    let defaults = ndms_effects::builtin_parameters(CHAMBER).expect("Chamber parameters");
+    let authored = crate::identity::items(&row["params"]);
+    let mut params: Vec<_> = defaults
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            authored
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| json!(param.default))
+        })
+        .collect();
+    params[USER_IR_MODE] = json!(1.0);
+    staged["params"] = json!(params);
+    let bypassed = staged["bypassed"].take();
+    staged["bypassed"] = json!(false);
+    ndms_effects::Effect::prepare_with_state(&staged, Some(&state), 48_000, 128)
+        .map_err(|_| SessionError::InvalidEdit("Chamber could not prepare the impulse response"))?;
+    if bypassed.is_null() {
+        staged
+            .as_object_mut()
+            .expect("effect row")
+            .remove("bypassed");
+    } else {
+        staged["bypassed"] = bypassed;
+    }
+    let (document, reference) = candidate.document.with_plugin_state(&state)?;
+    candidate.document = Cow::Owned(document);
+    staged["state"] = json!(reference);
+    *device::get_mut(candidate, position)? = staged;
+    Ok(candidate.ids.0[position.track].id)
 }
 
 fn assign_top(

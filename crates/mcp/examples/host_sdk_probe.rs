@@ -25,6 +25,8 @@ use serde_json::json;
 
 const RATE: u32 = 48_000;
 
+#[path = "support/plugins.rs"]
+mod plugins;
 #[path = "support/theme.rs"]
 mod theme;
 
@@ -35,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "sceneCount":2,
         "session":{"launchQuant":1,"follow":false},
         "tracks":[{"type":1,"name":"Synthetic probe", "instrument":{"kind":0},
+            "automation":[{"target":0,"points":[{"beat":0.0,"value":0.8}]}],
             "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
                 {"pitch":60,"start":0,"length":0.125,"velocity":0.75}
             ]}],
@@ -46,6 +49,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut renderer = Renderer::prepare(&document, RATE)?;
     let mut session = ProjectSession::new(document);
     let track = session.track_id(0).ok_or("Missing fixture track")?;
+    session.apply_manual(
+        session.stamp(),
+        &[ndms_session::Command::SetVolume { track, value: 0.9 }],
+    )?;
     let mut server = McpServer::start(0)?;
     server.set_session_actions(&[
         SessionActionKind::LaunchScene,
@@ -60,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SessionActionKind::BackToArrangement,
     ]);
     server.set_export_requests_enabled(true);
+    plugins::publish(&mut server, &session);
     server.set_recorder_requests_enabled(true);
     let mut loop_record_replace = false;
     server.set_user_presets(Some(&[]));
@@ -96,6 +104,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         1,
     )?;
+    let mosaic = ndms_mcp::MosaicPresetDocument::from_program(
+        "Synthetic Mosaic",
+        "mosaic 1\nsource folder\nfile bundleSample:0\ngroup\nzone f=0 root=60\n",
+        &["Synthetic/sample.wav".into()],
+        &[],
+    )?;
+    server.set_mosaic_preset_publication(Some((0, &[mosaic.row("Synthetic")])), false)?;
     server.set_download_catalog(Some(DownloadCatalog::new(
         vec![DownloadEntry {
             source: DownloadSource::Skills,
@@ -108,6 +123,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false,
     )?));
     server.set_download_requests_enabled(true);
+    server.set_system_fonts(Some(vec!["Synthetic Font".into()].into()))?;
+    server.set_file_preview_assets(session.stamp(), &["ndms-sample:sample-allowed".into()])?;
     let mut preview = None;
     let mut look = AppearanceLook::New;
     server.set_appearance_view(Some(AppearanceView {
@@ -154,6 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             active_slots,
         }))?;
         server.set_loop_record_mode_view(loop_record_replace);
+        server.set_automation_tools(session.stamp(), true, Vec::new());
         server.poll_with_host_requests(
             &mut session,
             TransportView {
@@ -204,6 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match action {
                             ThemeAction::TryOn(draft) => preview = Some(draft.id().to_owned()),
                             ThemeAction::Revert => preview = None,
+                            ThemeAction::Render(_) => return Err(HostRequestError::Unavailable),
                             ThemeAction::Save(draft) => {
                                 let target = output.path().join(format!("{}.json", draft.id()));
                                 saved = std::fs::OpenOptions::new()
@@ -225,17 +244,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     return;
                 }
+                if matches!(
+                    request.action(),
+                    HostAction::MosaicPack(ndms_mcp::MosaicPackAction::Load {
+                        preset: ndms_mcp::MosaicPresetSelection::Library(0),
+                        ..
+                    })
+                ) {
+                    let _ = request
+                        .prepare_mosaic_preset(
+                            session,
+                            mosaic.plan().expect("valid fixture"),
+                            vec![sample.clone()],
+                        )
+                        .and_then(|edit| edit.commit(session));
+                    return;
+                }
                 let outcome = match request.action() {
                     HostAction::Session(action) => playback(&mut renderer, *action, session),
                     HostAction::Export(request) => export(session, request, output.path()),
-                    HostAction::Downloads(_)
+                    HostAction::DeviceAction(_)
+                    | HostAction::Downloads(_)
                     | HostAction::Recorder(_)
                     | HostAction::ProjectHistory(_)
+                    | HostAction::MosaicImport(_)
+                    | HostAction::MosaicPack(_)
+                    | HostAction::Multisample(_)
+                    | HostAction::FactoryKit(_)
+                    | HostAction::RhythmAudition(_)
                     | HostAction::SampleLoad(_)
                     | HostAction::Appearance(_)
                     | HostAction::Theme(_)
                     | HostAction::Analysis(_)
-                    | HostAction::SavePreset(_) => Err(HostRequestError::Denied),
+                    | HostAction::SavePreset(_)
+                    | HostAction::Controller(_)
+                    | HostAction::ScriptDraft(_)
+                    | HostAction::PluginEditor(_)
+                    | HostAction::FilePreview(_) => Err(HostRequestError::Denied),
                 };
                 request.finish(outcome, session.stamp());
             },

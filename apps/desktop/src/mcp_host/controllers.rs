@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use eframe::egui;
+use ndms_mcp::{
+    ControllerAction, ControllerGrants, HostAction, HostOutcome, HostRequest, HostRequestError,
+};
+use serde_json::json;
+
+use crate::{Desktop, View};
+
+#[derive(Default)]
+pub(crate) struct Grants {
+    share: bool,
+    change: bool,
+    remove: bool,
+    simulate: bool,
+    reload_profiles: bool,
+    physical: Option<String>,
+    sharing: bool,
+    #[cfg(test)]
+    synthetic_test_mode: bool,
+}
+
+impl Grants {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(
+            &mut self.share,
+            "Share this controller input, loaded profile information, and the Session and device selections",
+        );
+        if self.share {
+            ui.checkbox(&mut self.change, "Allow MIDI Learn and controller changes");
+            if self.change {
+                ui.checkbox(&mut self.remove, "Allow removal of learned mappings");
+                ui.checkbox(
+                    &mut self.reload_profiles,
+                    "Allow reloading profile JSON files chosen in Audio and MIDI devices",
+                );
+                if controller_test_enabled() {
+                    ui.checkbox(&mut self.simulate, "Allow virtual controller tests");
+                }
+            }
+        }
+        if !self.share {
+            self.change = false;
+        }
+        if !self.change {
+            self.remove = false;
+            self.reload_profiles = false;
+            self.simulate = false;
+        }
+    }
+
+    fn sync(
+        &mut self,
+        input: Option<String>,
+        idle: bool,
+        test_enabled: bool,
+        profile_scope: Option<u64>,
+    ) -> ControllerGrants {
+        if self.share && !self.sharing {
+            self.physical = input.clone();
+        }
+        self.sharing = self.share;
+        if !self.share || self.physical != input {
+            self.physical = None;
+        }
+        ControllerGrants {
+            share: self.share,
+            change: self.change && idle,
+            remove: self.remove,
+            simulate: self.simulate && test_enabled,
+            reload_scope: if self.reload_profiles
+                && self.change
+                && idle
+                && (input.is_none() || self.physical == input)
+            {
+                profile_scope
+            } else {
+                None
+            },
+        }
+    }
+
+    pub(crate) fn simulation_requested(&self) -> bool {
+        self.share && self.change && self.simulate
+    }
+}
+
+fn controller_test_enabled() -> bool {
+    std::env::var("NOTA_CONTROLLER_TEST").as_deref() == Ok("1")
+}
+
+fn test_mode(_grants: &Grants) -> bool {
+    #[cfg(test)]
+    if _grants.synthetic_test_mode {
+        return true;
+    }
+    controller_test_enabled()
+}
+
+#[cfg(test)]
+mod tests;
+
+impl Desktop {
+    pub(super) fn sync_mcp_controllers(&mut self) {
+        let (Some(server), Some(workspace)) = (&mut self.mcp.server, &self.workspace) else {
+            return;
+        };
+        if !server.has_toolset("controllers") {
+            return;
+        }
+        let grants = &mut self.mcp.host.controllers;
+        if grants.share && !grants.sharing {
+            self.midi_monitor.clear_shared_activity();
+        }
+        let state = grants.sync(
+            self.midi_monitor.mcp_input(&workspace.session),
+            !self.recording.busy() && self.modal.is_none() && self.after_export.is_none(),
+            test_mode(grants),
+            self.midi_monitor.profile_scope(),
+        );
+        if !state.change {
+            self.midi_monitor.revoke_remote_learn();
+        }
+        if !state.share || !state.simulate {
+            self.midi_monitor.clear_simulator();
+        }
+        server.set_controller_grants(state);
+    }
+
+    pub(super) fn route_mcp_controller(&mut self, request: HostRequest) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let stamp = workspace.session.stamp();
+        let HostAction::Controller(action) = request.action() else {
+            return;
+        };
+        if request.is_cancelled() || request.expected_stamp() != stamp {
+            request.finish(Err(HostRequestError::Disconnected), stamp);
+            return;
+        }
+        let grants = &self.mcp.host.controllers;
+        if !grants.share {
+            request.finish(Err(HostRequestError::Denied), stamp);
+            return;
+        }
+        let result = if matches!(action, ControllerAction::ReloadProfiles) {
+            let input = self.midi_monitor.mcp_input(&workspace.session);
+            if !grants.change
+                || !grants.reload_profiles
+                || self.recording.busy()
+                || self.modal.is_some()
+                || self.after_export.is_some()
+                || self.midi_monitor.profile_scope().is_none()
+                || (input.is_some() && grants.physical != input)
+            {
+                Err(HostRequestError::Denied)
+            } else {
+                self.midi_monitor
+                    .reload_profiles(|| !request.is_cancelled())
+                    .ok_or(HostRequestError::Disconnected)
+            }
+        } else if matches!(action, ControllerAction::SessionSelection) {
+            Ok(if self.view == View::Session {
+                self.studio.mcp_selection(&workspace.session)
+            } else {
+                json!({"kind":"none","track":null,"scene":null})
+            })
+        } else if let ControllerAction::Focus { port, direction } = action {
+            if port.as_deref().is_some_and(|port| {
+                (grants.physical.as_deref() != Some(port)
+                    || self.midi_monitor.mcp_input(&workspace.session).as_deref() != Some(port))
+                    && !self.midi_monitor.has_test_port(port)
+            }) {
+                Err(HostRequestError::Unavailable)
+            } else {
+                Ok(self.device_editor.controller_focus(
+                    &workspace.session,
+                    workspace.selected_track(),
+                    *direction,
+                ))
+            }
+        } else {
+            self.midi_monitor
+                .mcp(action, &workspace.session, grants.physical.as_deref())
+        };
+        request.finish(result.map(HostOutcome::Controller), stamp);
+    }
+}

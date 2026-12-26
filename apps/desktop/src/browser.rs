@@ -88,6 +88,21 @@ pub(crate) struct BrowserState {
 }
 
 impl BrowserState {
+    pub(crate) fn synthetic_preview() -> Self {
+        Self {
+            library: [
+                ("Air.wav", "Foley · mono"),
+                ("Glass.wav", "Texture · stereo"),
+                ("Kick.wav", "Drums · mono"),
+                ("Shaker.wav", "Percussion · stereo"),
+            ]
+            .into_iter()
+            .map(|(name, detail)| Entry::new(name.into(), detail.into()))
+            .collect(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn configure(&mut self, state_root: Option<PathBuf>) {
         self.state_root = state_root.map(|root| root.join("browser"));
         if let Some(path) = self.settings_path() {

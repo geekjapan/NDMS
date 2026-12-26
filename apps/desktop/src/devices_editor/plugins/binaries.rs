@@ -20,6 +20,7 @@ pub(super) struct BinaryInspector {
     awaiting: Option<BinarySelection>,
     candidate: Option<(BinarySelection, StagedBinary)>,
     confirmed: bool,
+    approval_revision: u64,
     scanner: Option<(BinarySelection, Receiver<ScanResult>)>,
     approved: HashMap<PluginId, (PluginDescriptor, ApprovedBinary)>,
     notice: Option<(TrackId, String)>,
@@ -63,6 +64,23 @@ impl BinaryInspector {
                 self.notice = Some((request.track, error));
             }
         }
+    }
+
+    pub(super) fn mcp_catalog(&self, generation: u64) -> Vec<ndms_mcp::ApprovedPlugin> {
+        if self.generation != Some(generation) {
+            return Vec::new();
+        }
+        self.approved
+            .values()
+            .filter_map(|(item, _)| {
+                ndms_mcp::ApprovedPlugin::new(
+                    item.id,
+                    item.name.clone(),
+                    item.instrument,
+                    self.approval_revision,
+                )
+            })
+            .collect()
     }
 
     pub(super) fn instrument(&self, id: PluginId) -> Option<bool> {
@@ -114,6 +132,7 @@ impl BinaryInspector {
             }
             match result {
                 Ok((binary, descriptors)) => {
+                    self.approval_revision += 1;
                     for descriptor in descriptors {
                         self.approved
                             .insert(descriptor.id, (descriptor, binary.clone()));

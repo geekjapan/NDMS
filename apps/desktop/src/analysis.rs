@@ -3,6 +3,7 @@
 mod jobs;
 mod mcp;
 mod sharing;
+pub(crate) use sharing::SampleCandidate;
 
 use std::{
     future::Future,

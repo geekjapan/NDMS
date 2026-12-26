@@ -382,7 +382,8 @@ impl Settings {
             return false;
         }
         self.revert_mcp_theme();
-        self.mcp_preview = theme::SkinPreview::apply(ctx, self.mcp_appearance_view().stored, theme);
+        self.mcp_preview =
+            theme::SkinPreview::apply(ctx, self.mcp_appearance_view().stored, theme, true);
         self.mcp_preview.is_some()
     }
 

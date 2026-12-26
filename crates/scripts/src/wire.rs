@@ -18,6 +18,7 @@ pub(crate) const MAX_RESPONSE: usize = 512 * 1024;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RunMode {
+    CheckSyntax,
     Run,
     Inspect,
     Published { expected: ToolDeclaration },
@@ -104,7 +105,7 @@ impl Transport {
 
 pub(crate) type Outcome = Result<Output, String>;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Output {
     pub edits: Vec<Edit>,

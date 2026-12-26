@@ -7,6 +7,9 @@ mod effect_observation;
 mod effects;
 pub use effect_observation::{ActionSender, EffectId, EffectObserver, EffectReadback};
 pub use effects::InsertContinuation;
+mod device_actions;
+pub use device_actions::{BuiltinDeviceAction, BuiltinDeviceOutcome};
+pub use ndms_effects::DeviceAction;
 mod external_midi;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod hosted;

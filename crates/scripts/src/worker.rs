@@ -16,6 +16,9 @@ use crate::wire::{
 use crate::{Fingerprint, ListenerSpec, StopMode, ToolAccess, ToolDeclaration};
 
 use crate::worker_heap::LimitedHeap;
+
+mod syntax;
+
 const STACK_BYTES: usize = 128 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024;
 const MAX_LOG_BYTES: usize = 16 * 1024;
@@ -66,6 +69,10 @@ fn evaluate(request: Request) -> Outcome {
         }
     })));
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
+    if matches!(request.mode, RunMode::CheckSyntax) {
+        context.with(|ctx| syntax::compile(&ctx, &request.source))?;
+        return Ok(Output::default());
+    }
     let state = Rc::new(RefCell::new(Staging {
         allow_edits: matches!(request.mode, RunMode::Run),
         accepting_declarations: true,
@@ -258,6 +265,7 @@ fn execute<'js>(
         let mut state = state.borrow_mut();
         state.accepting_declarations = false;
         match request.mode {
+            RunMode::CheckSyntax => unreachable!("syntax check never reaches the evaluator"),
             RunMode::Inspect => return Ok(serde_json::Value::Null),
             RunMode::Published { expected } => {
                 if expected.can == ToolAccess::Destroy

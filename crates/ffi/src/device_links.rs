@@ -22,54 +22,7 @@ use crate::{
 
 pub(crate) const SIDECHAIN_CAPACITY: usize = 16;
 const INVALID: NotaResult = NotaResult::InvalidArg;
-const MIDI_BASE: i32 = -1000;
-const DRUM_BASE: i32 = -100_000;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Family {
-    Effect,
-    Midi,
-    Instrument,
-}
-
-impl Family {
-    fn from_code(code: i32) -> Option<Self> {
-        match code {
-            0 => Some(Self::Effect),
-            1 => Some(Self::Midi),
-            2 => Some(Self::Instrument),
-            _ => None,
-        }
-    }
-
-    fn field(self) -> &'static str {
-        match self {
-            Self::Effect => "devices",
-            Self::Midi => "midiEffects",
-            Self::Instrument => "instrument",
-        }
-    }
-
-    fn host(self, index: usize) -> i32 {
-        match self {
-            Self::Effect => index as i32,
-            Self::Midi => MIDI_BASE - index as i32,
-            Self::Instrument => -1,
-        }
-    }
-
-    fn pick(self, bus: &Value, index: i32) -> Option<&Value> {
-        if self == Self::Instrument {
-            bus.get("instrument")
-                .filter(|inst| inst.is_object() && read_i32(inst, "kind", 0) != -2)
-        } else {
-            bus.get(self.field())?
-                .as_array()?
-                .get(usize::try_from(index).ok()?)
-                .filter(|value| value.is_object())
-        }
-    }
-}
+use ndms_racks::grouping::{DRUM_BASE, Family};
 
 fn owner(engine: &Engine, track: i32) -> Option<LinkOwner> {
     if track == MASTER_TRACK_ID {
