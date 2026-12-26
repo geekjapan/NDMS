@@ -177,6 +177,9 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     let (_directory, _, mut session) = fixture(
         br#"
         on('transportStart', ({beat}) => {
+            const {id: trackId} = nota.get_overview().tracks[0];
+            nota.set_track_volume({trackId, volume: 0.25});
+            nota.set_track_pan({trackId, pan: -0.5});
             nota.set_tempo({bpm: 150 + beat});
             log('start');
         });
@@ -186,6 +189,17 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
         });
         "#,
     );
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: ndms_session::TrackKind::Audio,
+                name: "Listen".into(),
+            }],
+        )
+        .unwrap();
+    session.replace(session.document().clone());
+    let track = session.track_id(0).unwrap();
     let mut panel = ScriptPanel::default();
     let ctx = Context::default();
     let dispatch = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent| {
@@ -229,9 +243,17 @@ fn approved_event_watch_restores_on_transport_stop_and_disarms_on_close() {
     assert!(panel.pending.is_some());
     wait(&mut panel, &mut session, true);
     assert_eq!(preview(&panel, &session), Some(152.0));
+    assert_eq!(
+        panel.mix_previews(&session),
+        &[
+            (ndms_remote::Fader::Volume(track), 0.25),
+            (ndms_remote::Fader::Pan(track), -0.5)
+        ]
+    );
     assert_eq!(session.document().manifest(), &manifest);
 
     panel.poll_with_transport(&mut session, &ctx, false, 4.0);
+    assert!(panel.mix_previews(&session).is_empty());
     assert!(preview(&panel, &session).is_none());
     wait(&mut panel, &mut session, false);
     assert!(matches!(panel.feedback.as_ref(), Some(Ok(result)) if result.outcome.log == ["stop"]));

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use ndms_remote::Fader;
 
 pub(super) struct EventWatch {
     pub(super) listener: ListenerSession,
     pub(super) stamp: Stamp,
     playing: Option<bool>,
     next: Option<TransportEvent>,
+    mix: Vec<(Fader, f64)>,
 }
 
 struct TransportEvent {
@@ -52,6 +54,9 @@ impl EventWatch {
             .inner;
         if let Some(preview) = self.listener.preview(session) {
             ui.label("Temporary project preview");
+            if !self.mix.is_empty() {
+                ui.label("Track volume and pan changes are live until playback stops.");
+            }
             let tempo = &preview.manifest()["transport"]["bpm"];
             if tempo != &session.document().manifest()["transport"]["bpm"]
                 && let Some(bpm) = tempo.as_f64()
@@ -63,7 +68,39 @@ impl EventWatch {
     }
 }
 
+fn mix_changes(session: &ProjectSession, preview: &ProjectDocument) -> Vec<(Fader, f64)> {
+    let mut changes = Vec::new();
+    let tracks = &session.document().manifest()["tracks"];
+    // Listener commands cannot insert, remove or reorder tracks.
+    let Some(after) = preview.manifest()["tracks"].as_array() else {
+        return changes;
+    };
+    if tracks.as_array().map(Vec::len) != Some(after.len()) {
+        return changes;
+    }
+    for (index, track) in after.iter().enumerate() {
+        let Some(id) = session.track_id(index) else {
+            continue;
+        };
+        for (key, target) in [("volume", Fader::Volume(id)), ("pan", Fader::Pan(id))] {
+            if track[key] != tracks[index][key]
+                && let Some(value) = track[key].as_f64()
+            {
+                changes.push((target, value));
+            }
+        }
+    }
+    changes
+}
+
 impl ScriptPanel {
+    pub(crate) fn mix_previews(&self, session: &ProjectSession) -> &[(Fader, f64)] {
+        self.watch
+            .as_ref()
+            .filter(|watch| watch.listener.preview(session).is_some())
+            .map_or(&[], |watch| watch.mix.as_slice())
+    }
+
     pub(super) fn start_event_watch(&mut self, session: &ProjectSession) -> Result<(), String> {
         if self.busy() {
             return Err("A script or event watch is already running.".into());
@@ -86,6 +123,7 @@ impl ScriptPanel {
             stamp: session.stamp(),
             playing: None,
             next: None,
+            mix: Vec::new(),
         });
         Ok(())
     }
@@ -186,6 +224,11 @@ impl ScriptPanel {
             if watch.playing == Some(false) {
                 watch.listener.clear_preview();
             }
+            watch.mix = watch
+                .listener
+                .preview(session)
+                .map(|preview| mix_changes(session, preview))
+                .unwrap_or_default();
             watch.stamp = session.stamp();
             Ok(Completion {
                 outcome,

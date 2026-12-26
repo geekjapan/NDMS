@@ -1568,7 +1568,7 @@ impl Desktop {
 
     fn suspend_remote(&mut self) {
         let releases = self.remote.suspend();
-        self.playback.clear_remote_mix();
+        self.playback.clear_mix_previews();
         if let Some(workspace) = &self.workspace {
             for event in releases {
                 self.playback.remote_input(&workspace.session, &event);
@@ -1643,10 +1643,7 @@ impl Desktop {
             self.revision_changed(ctx);
         }
         if draining {
-            self.playback.clear_remote_mix();
-        } else if let Some(workspace) = &self.workspace {
-            self.playback
-                .remote_mix(&workspace.session, &self.remote.mix_previews());
+            self.playback.clear_mix_previews();
         }
         for event in events
             .into_iter()
@@ -1924,6 +1921,17 @@ impl eframe::App for Desktop {
             self.browser.stop_audition();
         }
         self.poll_panels(ctx);
+        if let Some(workspace) = &self.workspace {
+            let mut previews = Vec::new();
+            #[cfg(target_os = "macos")]
+            previews.extend_from_slice(self.scripts.mix_previews(&workspace.session));
+            // A live gesture wins while the user is touching that fader.
+            if self.remote.running() {
+                previews.extend(self.remote.mix_previews());
+            }
+            self.playback
+                .apply_mix_previews(&workspace.session, &previews);
+        }
         #[cfg(any(
             target_os = "macos",
             all(

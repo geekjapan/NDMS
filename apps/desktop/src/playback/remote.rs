@@ -40,7 +40,11 @@ impl Playback {
         }
     }
 
-    pub(crate) fn remote_mix(&mut self, session: &ProjectSession, touches: &[(Fader, f64)]) {
+    pub(crate) fn apply_mix_previews(
+        &mut self,
+        session: &ProjectSession,
+        touches: &[(Fader, f64)],
+    ) {
         if let Some(output) = &mut self.output {
             let control = output.control();
             // Keep the audible touch until its committed graph arrives, unless preparation failed.
@@ -50,7 +54,7 @@ impl Playback {
         }
     }
 
-    pub(crate) fn clear_remote_mix(&mut self) {
+    pub(crate) fn clear_mix_previews(&mut self) {
         if let Some(output) = &mut self.output {
             output.control().clear_mix_previews();
         }
@@ -244,6 +248,16 @@ mod tests {
             control.clear_mix_previews();
             assert!(render(&mut audio, 2) > 1e-3);
         }
+        // A remote touch follows the scripted fader in the same block. Releasing
+        // the touch restores the script; stopping the script restores the project.
+        let script = (Fader::Volume(track), 0.0);
+        let finger = (Fader::Volume(track), 0.8);
+        assert!(preview_mix(&mut control, &session, &[script, finger]));
+        assert!(render(&mut audio, 2) > 1e-3);
+        assert!(preview_mix(&mut control, &session, &[script]));
+        assert_eq!(render(&mut audio, 2), 0.0);
+        assert!(preview_mix(&mut control, &session, &[]));
+        assert!(render(&mut audio, 2) > 1e-3);
         assert!(preview_mix(
             &mut control,
             &session,
