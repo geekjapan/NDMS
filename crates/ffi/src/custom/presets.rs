@@ -143,9 +143,15 @@ impl Address {
                 let kind = value["kind"]
                     .as_i64()
                     .and_then(|kind| i32::try_from(kind).ok())?;
-                let values = if kind == 1 && !value["sampler"].is_null() && value["state"].is_null()
-                {
-                    ndms_instruments::sampler_parameter_values(&value["sampler"]).ok()?
+                let values = if kind == 12 {
+                    let Owner::Track(index) = self.owner else {
+                        return None;
+                    };
+                    crate::instruments::rhythm::read_params(
+                        engine.document(),
+                        index,
+                        engine.track_id(index)?,
+                    )?
                 } else {
                     ndms_instruments::read_parameter_values(engine.document(), value).ok()?
                 };

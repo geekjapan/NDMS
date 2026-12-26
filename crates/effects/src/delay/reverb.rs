@@ -369,6 +369,10 @@ impl Processor for Reverb {
         self.span = -1.0;
     }
 
+    fn is_idle(&self) -> bool {
+        !self.control.freeze && self.sleep.idle
+    }
+
     fn tail_frames(&self) -> u64 {
         if self.control.freeze {
             return u64::MAX;

@@ -107,7 +107,8 @@ fn write_inputs(
                 ),
             );
         }
-    })
+    })?;
+    crate::live_midi::release_filtered_pedals(engine, id)
 }
 
 #[unsafe(no_mangle)]
@@ -356,7 +357,6 @@ fn set_midi_sources(engine: &mut Engine, id: i32, sources: &[i32]) -> Result<(),
         indices.push(engine.track_index(*source).ok_or(NotaResult::InvalidArg)?);
     }
     let track = row(engine, id).ok_or(NotaResult::InvalidArg)?;
-    let route_changed = midi_source_indices(track).ne(indices.iter().copied());
     if !engine.orphaned_midi_sources(id).is_empty()
         && track["midiFromTracks"] == json!(indices)
         && track.get("midiFrom").is_none()
@@ -371,12 +371,6 @@ fn set_midi_sources(engine: &mut Engine, id: i32, sources: &[i32]) -> Result<(),
             .remove("midiFrom");
     })?;
     engine.clear_orphaned_midi_sources(id);
-    if route_changed
-        && engine.playing()
-        && let Some(instrument) = engine.routing_identities.query(id, -1, -1, 0, -1)
-    {
-        engine.live_midi.mark_route_replay(id, instrument);
-    }
     Ok(())
 }
 
@@ -545,6 +539,51 @@ pub extern "C" fn nota_track_main_output(handle: *const NotaEngine, id: i32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bypass_releases_only_the_source_voice_and_keeps_midi_routed() {
+        use crate::{
+            devices::nota_track_set_device_bypassed,
+            live_midi::{nota_track_note_off, nota_track_note_on},
+            nota_engine_create, nota_engine_destroy,
+            track_instrument::nota_engine_add_instrument_track,
+        };
+        let handle = nota_engine_create();
+        let source = nota_engine_add_instrument_track(handle);
+        let receiver = nota_engine_add_instrument_track(handle);
+        assert_eq!(
+            nota_track_set_midi_source(handle, receiver, source),
+            NotaResult::Ok
+        );
+        let render = || {
+            access(handle, None, None, |engine| {
+                engine.render(&mut [[0.0; 2]; 256], None, None).unwrap();
+                let instruments = engine.instrument_readback()?;
+                Some([
+                    instruments.sounding_notes(0)?[0],
+                    instruments.sounding_notes(1)?[0],
+                ])
+            })
+            .unwrap()
+        };
+        let bypass = |on| nota_track_set_device_bypassed(handle, source, -1, on);
+        let a = 1u64 << 60;
+        let b = 1u64 << 61;
+        assert_eq!(nota_track_note_on(handle, source, 60, 0.8), NotaResult::Ok);
+        assert_eq!(render(), [a, a]);
+        assert_eq!(bypass(1), NotaResult::Ok);
+        assert_eq!(render(), [0, a]);
+        assert_eq!(nota_track_note_on(handle, source, 61, 0.8), NotaResult::Ok);
+        assert_eq!(render(), [0, a | b]);
+        assert_eq!(bypass(0), NotaResult::Ok);
+        assert_eq!(render(), [0, a | b]);
+        assert_eq!(nota_track_note_off(handle, source, 60), NotaResult::Ok);
+        assert_eq!(render(), [0, b]);
+        assert_eq!(nota_track_note_off(handle, source, 61), NotaResult::Ok);
+        assert_eq!(bypass(1), NotaResult::Ok);
+        assert_eq!(render(), [0, 0]);
+        nota_engine_destroy(handle);
+    }
 
     #[test]
     fn removed_midi_sources_keep_ids_and_order_without_leaving_graph_edges() {

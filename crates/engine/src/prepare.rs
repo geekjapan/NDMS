@@ -86,7 +86,11 @@ pub(crate) fn renderer(
         reject(
             &location,
             [
-                (setting(track, "monitor", false)?, "live input monitoring"),
+                (
+                    setting(track, "monitor", false)?
+                        && (track_type != 0 || track["recordInput"].as_u64().unwrap_or(0) < 2),
+                    "live input monitoring",
+                ),
                 (
                     track["frozenState"]
                         .as_str()
@@ -135,6 +139,7 @@ pub(crate) fn renderer(
             #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
             let instrument = prepare_instrument()?;
             let automation = crate::instrument_automation::InstrumentAutomation::prepare(
+                doc,
                 track,
                 &instrument,
                 &location,
@@ -226,13 +231,16 @@ pub(crate) fn renderer(
     }
     let mut enable_part = |source: i64, part: i64| -> Result<(), RenderError> {
         if let (Ok(source), Ok(part)) = (usize::try_from(source), usize::try_from(part)) {
-            let Some(TrackSource::Instrument(instrument)) = prepared.get_mut(source) else {
-                return Err(unsupported(
-                    "Sidechain",
-                    "a part without a source instrument",
-                ));
-            };
-            instrument.enable_part_tap(part)?;
+            match prepared.get_mut(source) {
+                Some(TrackSource::Instrument(instrument)) => instrument.enable_part_tap(part)?,
+                Some(TrackSource::Frozen { .. }) => {}
+                _ => {
+                    return Err(unsupported(
+                        "Sidechain",
+                        "a part without a source instrument",
+                    ));
+                }
+            }
         }
         Ok(())
     };
@@ -258,9 +266,9 @@ pub(crate) fn renderer(
         }
     }
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
-    let effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
+    let mut effects = Effects::prepare(routed_doc, &tempo, sample_rate, hosted, custom)?;
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects)?;
-    let modulation = Modulation::prepare(routed_doc, &effects, &prepared)?;
+    let modulation = Modulation::prepare(routed_doc, &mut effects, &prepared)?;
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
     let mixer_doc = hosted_mixer_doc.as_ref().unwrap_or(routed_doc);
     #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
@@ -646,18 +654,20 @@ fn prepare_clip(
         .ok_or_else(|| {
             RenderError::InvalidSetting(format!("{location} has no sample reference"))
         })?;
-    let prepared = doc.resident_sample(std::path::Path::new(reference));
-    let path = match prepared {
-        Some(_) => std::path::PathBuf::from(reference),
-        None => doc
-            .resolve_sample(reference)
+    let key = std::path::Path::new(reference);
+    let prepared = doc.resident_sample(key);
+    let streamed = doc.streamed_sample(key);
+    let path = if prepared.is_some() || streamed.is_some() {
+        key.to_path_buf()
+    } else {
+        doc.resolve_sample(reference)
             .map_err(|source| RenderError::SampleReference {
                 reference: reference.into(),
                 source,
-            })?,
+            })?
     };
-    let arrangement = matches!(id, WarpClipId::Arrangement { .. });
-    match loader.load(path.clone(), reference, location, arrangement, prepared)? {
+    let warped = active && setting(clip, "warpEnabled", 0_i32)? != 0;
+    match loader.load(path.clone(), reference, prepared, streamed, !warped)? {
         AudioStorage::Memory(audio, channels) => match warp.as_mut() {
             Some(provider) => Clip::prepare_with_warp(
                 clip,
@@ -670,8 +680,28 @@ fn prepare_clip(
             ),
             None => Clip::prepare_with_source(clip, audio, channels, sample_rate, tempo, active),
         },
-        AudioStorage::Disk(pages, channels) => {
-            Clip::prepare_streamed(clip, pages, channels, sample_rate, tempo, active)
+        AudioStorage::Disk(source, pages) => {
+            let channels = source.channels;
+            let use_provider = warp.is_some();
+            let mut cache = |request| {
+                warp.as_deref_mut()
+                    .expect("checked warp provider")
+                    .cache(id, &path, request)
+            };
+            let deferred = if use_provider {
+                Some(&mut cache as &mut dyn FnMut(_) -> _)
+            } else {
+                None
+            };
+            Clip::prepare_streamed(
+                clip,
+                (source, pages),
+                channels,
+                sample_rate,
+                tempo,
+                active,
+                deferred,
+            )
         }
     }
     .map_err(|error| clip_error(location, error))

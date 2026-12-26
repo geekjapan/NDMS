@@ -6,6 +6,8 @@ use std::{cmp::Reverse, collections::BinaryHeap, mem};
 
 use serde_json::Value;
 
+mod monitor;
+
 use crate::{
     EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain,
     automation::{Control, ParameterLane},
@@ -17,6 +19,7 @@ use crate::{
 #[derive(Debug)]
 pub(crate) struct Graph {
     pub stages: Vec<Stage>,
+    pub monitors: Option<Box<monitor::TrackMonitor>>,
     pub automated: bool,
     pub law: PanLaw,
     pub main: usize,
@@ -292,7 +295,7 @@ impl Input {
 
 #[derive(Debug)]
 pub(crate) struct Key {
-    pub from: usize,
+    from: Option<usize>,
     pub delay: Delay,
     spec: KeySpec,
     enabled: bool,
@@ -307,11 +310,11 @@ impl Key {
         frames: usize,
         history_offset: usize,
     ) -> InstrumentKey<'a> {
-        if let Some(part) = self.spec.part {
+        if let Some(part) = self.part() {
             return InstrumentKey::Part {
-                track: self.spec.source,
-                part,
-                audible: self.enabled,
+                track: part.track,
+                part: part.part,
+                audible: part.audible,
             };
         }
         self.feed_frames(ready, frames, history_offset);
@@ -333,9 +336,12 @@ impl Key {
     }
 
     fn feed_frames(&mut self, ready: &[Stage], frames: usize, history_offset: usize) {
+        let Some(from) = self.from else {
+            return;
+        };
         let source = match &self.previous {
             Some(tap) => &tap.frames[history_offset..history_offset + frames],
-            None => &ready[self.from].buffer[..frames],
+            None => &ready[from].buffer[..frames],
         };
         Self::feed(
             &mut self.buffer[..frames],
@@ -357,7 +363,7 @@ impl Key {
 
     pub fn part(&self) -> Option<crate::RackKeyPart> {
         Some(crate::RackKeyPart {
-            track: self.spec.source,
+            track: self.spec.source?,
             part: self.spec.part?,
             audible: self.enabled,
             pre: self.spec.pre,
@@ -677,30 +683,31 @@ impl Graph {
         // Mark every key in a strip-level cycle, even when its dry tap is already available.
         let mut key_routes = vec![Vec::new(); strips.len()];
         for &(consumer, _, _, spec) in &keys {
-            key_routes[spec.source].push(consumer);
+            if let Some(source) = spec.source {
+                key_routes[source].push(consumer);
+            }
         }
         let mut visited = vec![false; strips.len()];
         let mut pending = Vec::with_capacity(strips.len());
         for (consumer, stage, path, spec) in keys {
-            let previous = reachable(
-                &key_routes,
-                consumer,
-                spec.source,
-                &mut visited,
-                &mut pending,
-            );
+            let previous = spec.source.is_some_and(|source| {
+                reachable(&key_routes, consumer, source, &mut visited, &mut pending)
+            });
             if previous && spec.part.is_some() {
                 return Err(MixerError::SidechainFeedback);
             }
-            let source = &strips[spec.source];
-            let enabled = !connections.muted(&strips, spec.source)
-                || (spec.pre && matches!(source.kind, Kind::Audio | Kind::Instrument));
+            let enabled = spec.source.is_some_and(|source| {
+                !connections.muted(&strips, source)
+                    || (spec.pre && matches!(strips[source].kind, Kind::Audio | Kind::Instrument))
+            });
             let key = Key {
-                from: if spec.pre || spec.part.is_some() {
-                    taps[spec.source].dry
-                } else {
-                    taps[spec.source].post
-                },
+                from: spec.source.map(|source| {
+                    if spec.pre || spec.part.is_some() {
+                        taps[source].dry
+                    } else {
+                        taps[source].post
+                    }
+                }),
                 delay: Delay::default(),
                 spec,
                 enabled,
@@ -716,7 +723,9 @@ impl Graph {
         let main = taps[master_index].post;
         let main_input = taps[master_index].dry;
         let tracks = taps.iter().map(|tap| tap.post).collect();
-        builder.finish((main, main_input), cue, tracks, automated, law)
+        let mut graph = builder.finish((main, main_input), cue, tracks, automated, law)?;
+        graph.monitors = monitor::TrackMonitor::prepare(doc, &strips, &connections)?;
+        Ok(graph)
     }
 
     pub(crate) fn prepare_capture(&mut self, track: usize) -> Result<(), MixerError> {
@@ -904,8 +913,12 @@ impl Builder {
         }
         let mut candidates = audio.clone();
         for (to, stage) in self.stages.iter().enumerate() {
-            for key in stage.keys().filter(|key| key.previous.is_none()) {
-                candidates[key.from].push(to);
+            for from in stage
+                .keys()
+                .filter(|key| key.previous.is_none())
+                .filter_map(|key| key.from)
+            {
+                candidates[from].push(to);
             }
         }
         let mut feedback_keys = Vec::new();
@@ -913,9 +926,12 @@ impl Builder {
         let mut pending = Vec::with_capacity(self.stages.len());
         for (to, stage) in self.stages.iter_mut().enumerate() {
             for (child, key) in stage.keys_mut() {
+                let Some(from) = key.from else {
+                    continue;
+                };
                 // A detector may also form a cycle through main or send audio.
                 let cycle = key.previous.is_none()
-                    && reachable(&candidates, to, key.from, &mut visited, &mut pending);
+                    && reachable(&candidates, to, from, &mut visited, &mut pending);
                 if cycle {
                     if key.spec.part.is_some() {
                         return Err(MixerError::SidechainFeedback);
@@ -925,11 +941,11 @@ impl Builder {
                 if key.previous.is_some() {
                     feedback_keys.push(FeedbackKey {
                         consumer: to,
-                        source: key.from,
+                        source: from,
                         child,
                     });
                 } else {
-                    audio[key.from].push(to);
+                    audio[from].push(to);
                 }
             }
         }
@@ -955,6 +971,7 @@ impl Builder {
             automated,
             law,
             capture: None,
+            monitors: None,
         };
         let mut stages: Vec<_> = self.stages.into_iter().map(Some).collect();
         for stage_index in order {
@@ -972,9 +989,9 @@ impl Builder {
                 .iter_mut()
                 .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
             {
-                key.from = positions[key.from];
-                if key.enabled && key.previous.is_none() {
-                    arrival = arrival.max(graph.stages[key.from].arrival);
+                key.from = key.from.map(|from| positions[from]);
+                if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
+                    arrival = arrival.max(graph.stages[from].arrival);
                 }
             }
             for key in stage
@@ -982,8 +999,8 @@ impl Builder {
                 .iter_mut()
                 .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
             {
-                if key.enabled && key.previous.is_none() {
-                    key.delay = Delay::new(arrival - graph.stages[key.from].arrival)?;
+                if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
+                    key.delay = Delay::new(arrival - graph.stages[from].arrival)?;
                 }
             }
             for input in &mut stage.inputs {

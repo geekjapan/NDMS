@@ -339,10 +339,7 @@ fn place_midi_lane(
     let begin = old_begin.min(first);
     let lead = old_begin - begin;
     if lead > 0.0 {
-        for note in array(&mut clip["notes"])? {
-            let start = note["start"].as_f64().ok_or(NotaResult::InvalidArg)?;
-            note["start"] = json!(start + lead);
-        }
+        crate::clips::reshape_midi_time(clip, lead, 1.0);
         clip["startBeat"] = json!(begin);
     }
     let loop_end = take
@@ -398,25 +395,55 @@ fn remove_preview(
     published: &PublishedMidi,
 ) -> Result<(), NotaResult> {
     let clips = array(&mut manifest["tracks"][track]["midiClips"])?;
-    let index = if clips.get(published.clip) == Some(&published.after) {
-        published.clip
-    } else {
-        let mut matches = clips
-            .iter()
-            .enumerate()
-            .filter(|(_, clip)| **clip == published.after);
-        let (index, _) = matches.next().ok_or(NotaResult::InvalidArg)?;
-        if matches.next().is_some() {
-            return Err(NotaResult::InvalidArg);
-        }
-        index
-    };
+    let index = preview_index(clips, published).ok_or(NotaResult::InvalidArg)?;
     if let Some(before) = &published.before {
         clips[index] = before.clone();
     } else {
         clips.remove(index);
     }
     Ok(())
+}
+
+fn preview_index(clips: &[Value], published: &PublishedMidi) -> Option<usize> {
+    if clips.get(published.clip) == Some(&published.after) {
+        return Some(published.clip);
+    }
+    let mut matches = clips
+        .iter()
+        .enumerate()
+        .filter(|(_, clip)| **clip == published.after);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+pub(crate) fn playback_without_linear_preview(
+    recording: &super::RecordingState,
+    document: &ndms_project::ProjectDocument,
+    ids: &[i32],
+) -> Result<Option<ndms_project::ProjectDocument>, NotaResult> {
+    let Some(take) = recording
+        .take
+        .as_ref()
+        .filter(|take| take.loop_window.is_none() && !take.published_midi.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut manifest = document.manifest().clone();
+    for published in &take.published_midi {
+        let Some(track) = ids.iter().position(|id| *id == published.track) else {
+            continue;
+        };
+        if manifest["tracks"][track]["midiClips"]
+            .as_array()
+            .is_some_and(|clips| preview_index(clips, published).is_some())
+        {
+            remove_preview(&mut manifest, track, published)?;
+        }
+    }
+    document
+        .with_manifest(manifest)
+        .map(Some)
+        .map_err(|_| NotaResult::InvalidArg)
 }
 
 pub(super) fn unpublish_midi(engine: &mut Engine, take: &mut Take) -> Result<(), NotaResult> {
@@ -428,7 +455,7 @@ pub(super) fn unpublish_midi(engine: &mut Engine, take: &mut Take) -> Result<(),
         .iter()
         .filter_map(|published| Some((engine.track_index(published.track)?, published)))
         .collect::<Vec<_>>();
-    engine.edit_recording_midi_preview(|manifest| {
+    engine.edit_recording_midi_preview(take.loop_window.is_some(), |manifest| {
         for (index, published) in present {
             remove_preview(manifest, index, published)?;
         }
@@ -454,7 +481,7 @@ pub(super) fn publish_midi(engine: &mut Engine, take: &mut Take) -> Result<(), N
         .filter_map(|lane| Some((engine.track_index(lane.track)?, lane)))
         .collect::<Vec<_>>();
     let stop_beat = crate::transport::record_position(engine);
-    let previews = engine.edit_recording_midi_preview(|manifest| {
+    let previews = engine.edit_recording_midi_preview(take.loop_window.is_some(), |manifest| {
         for (index, published) in present {
             remove_preview(manifest, index, published)?;
         }

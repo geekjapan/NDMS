@@ -6,10 +6,11 @@ use std::ops::Range;
 
 use super::parameters::{
     COUNT, GLOBALS, Global, LEGACY_COUNT, REGISTRATION, ROUTE_START, ROUTES, SIDE, SIDE_HEAD,
-    from_legacy, layout, part_index, read_state, side_index,
+    apply_parameters, default_values, from_legacy, layout, part_index, read_state, side_index,
 };
 use super::sequence::{
-    LANES, Lane, MOTION_BYTES, NOTES, PATTERN_BYTES, STEP_BYTES, STEPS, TIE, UNSET,
+    LANES, Lane, MOTION_BYTES, NOTES, PATTERN_BYTES, Pattern, Patterns, STEP_BYTES, STEPS, TIE,
+    UNSET,
 };
 use crate::InstrumentError;
 use crate::dsp::steps;
@@ -131,7 +132,11 @@ impl TwinProgram {
     }
 
     pub fn read(state: Option<&[u8]>) -> Result<Self, InstrumentError> {
-        read_state(state)?;
+        if let Some(bytes) = state
+            && let Some(range) = layout(bytes)?.patterns
+        {
+            Patterns::validate(&bytes[range])?;
+        }
         Ok(Self {
             bytes: state.unwrap_or(b"TWN1\0\0\0\0").to_vec(),
             edited: false,
@@ -140,6 +145,184 @@ impl TwinProgram {
 
     pub fn edited_state(&self) -> Option<&[u8]> {
         self.edited.then_some(self.bytes.as_slice())
+    }
+
+    pub fn capture_state(&self) -> Result<Vec<u8>, InstrumentError> {
+        let (values, patterns) = read_state(Some(&self.bytes))?;
+        Ok(Self::encode_state(&values, &patterns))
+    }
+
+    pub fn restored_state(&self, state: &[u8]) -> Result<Option<Vec<u8>>, InstrumentError> {
+        if !state.starts_with(b"TWN1") {
+            return Ok(None);
+        }
+        let incoming = layout(state)?;
+        let (mut values, current_patterns) = read_state(Some(&self.bytes))?;
+        let legacy = incoming.count() == LEGACY_COUNT;
+        if legacy {
+            values = default_values();
+        }
+        apply_parameters(&mut values, &state[incoming.params], legacy);
+        let patterns = incoming
+            .patterns
+            .map(|range| Patterns::read(Some(&state[range]), legacy))
+            .transpose()?;
+        let state = Self::encode_state(&values, patterns.as_ref().unwrap_or(&current_patterns));
+        Ok(Some(state))
+    }
+
+    fn encode_state(values: &[f32], patterns: &Patterns) -> Vec<u8> {
+        let mut bytes = b"TWN1".to_vec();
+        bytes.extend((COUNT as u32).to_le_bytes());
+        bytes.extend(values.iter().copied().flat_map(f32::to_le_bytes));
+        let patterns = patterns.encode();
+        bytes.extend((patterns.len() as u32).to_le_bytes());
+        bytes.extend(patterns);
+        bytes
+    }
+
+    pub fn edit_pattern_action(
+        &mut self,
+        pattern: usize,
+        action: i32,
+        arg: i32,
+        value: f32,
+    ) -> Result<(), InstrumentError> {
+        if !value.is_finite() {
+            return Err(InstrumentError::Invalid("Twin pattern action value"));
+        }
+        let (values, mut patterns) = read_state(Some(&self.bytes))?;
+        let before = patterns.encode();
+        let selected = patterns
+            .0
+            .get_mut(pattern)
+            .ok_or(InstrumentError::Invalid("Twin pattern index"))?;
+        let bounded =
+            |index: i32, end: usize| usize::try_from(index).ok().filter(|&index| index < end);
+        let step = |index| bounded(index, STEPS);
+        let lane = |index| bounded(index, LANES);
+        let velocity = || (value * 127.0).round().clamp(1.0, 127.0) as u8;
+        match action {
+            1 => selected.length = arg.clamp(1, STEPS as i32) as usize,
+            2 | 8 => {
+                if let Some(index) = step(arg) {
+                    selected.steps[index].count = 0;
+                }
+            }
+            3 | 4 => {
+                let pitch = (arg & 0xff) as u8;
+                if let Some(index) = step(arg >> 8).filter(|_| pitch <= 127) {
+                    let row = &mut selected.steps[index];
+                    let existing = row.notes[..row.count]
+                        .iter()
+                        .position(|&note| note == pitch);
+                    if action == 3 {
+                        if existing.is_none() && row.count < NOTES {
+                            row.notes[row.count] = pitch;
+                            row.count += 1;
+                        }
+                        if value > 0.0 {
+                            row.velocity = f32::from(velocity()) / 127.0;
+                        }
+                    } else if let Some(existing) = existing {
+                        row.notes.copy_within(existing + 1..row.count, existing);
+                        row.count -= 1;
+                    }
+                }
+            }
+            5 => {
+                if let Some(index) = step(arg) {
+                    selected.steps[index].velocity = f32::from(velocity()) / 127.0;
+                }
+            }
+            6 => {
+                if let Some(index) = step(arg) {
+                    selected.steps[index].gate = if value > 1.0 {
+                        TIE
+                    } else {
+                        (value * 100.0).round().clamp(1.0, 100.0) as u8
+                    };
+                }
+            }
+            9 => {
+                if let Some(index) = bounded(arg, PATTERNS) {
+                    patterns.0[index] = Pattern::default();
+                }
+            }
+            10 => {
+                if let (Some(source), Some(dest)) =
+                    (bounded(arg >> 8, PATTERNS), bounded(arg & 0xff, PATTERNS))
+                {
+                    patterns.0[dest] = patterns.0[source].clone();
+                }
+            }
+            11 => {
+                if let Some(index) = lane(arg >> 16) {
+                    selected.lanes[index].target = bounded(arg & 0xffff, COUNT);
+                }
+            }
+            12 => {
+                if let Some(index) = lane(arg) {
+                    selected.lanes[index].smooth = value >= 0.5;
+                }
+            }
+            13 => {
+                if let (Some(index), Some(step)) = (lane(arg >> 8), step(arg & 0xff)) {
+                    selected.lanes[index].values[step] = if value < 0.0 {
+                        UNSET
+                    } else {
+                        (value.clamp(0.0, 1.0) * 65534.0).round() as u16
+                    };
+                }
+            }
+            15 => {
+                if let Some(index) = lane(arg) {
+                    selected.lanes[index] = Lane::default();
+                }
+            }
+            _ => return Ok(()),
+        }
+        if patterns.encode() != before {
+            self.bytes = Self::encode_state(&values, &patterns);
+            self.edited = true;
+        }
+        Ok(())
+    }
+
+    pub fn record_pattern_steps(
+        &mut self,
+        pattern: usize,
+        steps: Vec<(usize, Vec<u8>, u8)>,
+    ) -> Result<(), InstrumentError> {
+        if steps.is_empty() {
+            return Ok(());
+        }
+        let (values, mut patterns) = read_state(Some(&self.bytes))?;
+        let selected = patterns
+            .0
+            .get_mut(pattern)
+            .ok_or(InstrumentError::Invalid("Twin pattern index"))?;
+        for (index, notes, velocity) in steps {
+            let row = selected
+                .steps
+                .get_mut(index)
+                .ok_or(InstrumentError::Invalid("Twin step index"))?;
+            if notes.len() > NOTES
+                || notes.iter().any(|&note| note > 127)
+                || !(1..=127).contains(&velocity)
+            {
+                return Err(InstrumentError::Invalid("Twin pattern step"));
+            }
+            row.count = notes.len();
+            row.notes[..row.count].copy_from_slice(&notes);
+            row.velocity = f32::from(velocity) / 127.0;
+        }
+        let bytes = Self::encode_state(&values, &patterns);
+        if self.bytes != bytes {
+            self.bytes = bytes;
+            self.edited = true;
+        }
+        Ok(())
     }
 
     pub fn parameters(&self) -> Result<Vec<f32>, InstrumentError> {
@@ -154,7 +337,11 @@ impl TwinProgram {
         if index >= PARAMETERS.len() {
             return Err(InstrumentError::Invalid("Twin parameter index"));
         }
-        self.write_parameters(&[(index, value)])?;
+        if layout(&self.bytes)?.count() >= COUNT {
+            self.bytes[8 + index * 4..12 + index * 4].copy_from_slice(&value.to_le_bytes());
+        } else {
+            self.write_parameters(&[(index, value)])?;
+        }
         Ok(self.bytes)
     }
 
@@ -223,10 +410,12 @@ impl TwinProgram {
                 (Global::GSeqPattern as usize, f32::from(pattern) / 7.0),
             ])?;
         }
-        let range = match layout(&self.bytes)?.patterns {
+        let layout = layout(&self.bytes)?;
+        let range = match layout.patterns {
             Some(range) => range,
             None => {
-                let block = default_patterns();
+                self.bytes.truncate(layout.params.end);
+                let block = Patterns::default().encode();
                 let start = self.bytes.len() + 4;
                 self.bytes.extend((block.len() as u32).to_le_bytes());
                 self.bytes.extend(&block);
@@ -625,22 +814,4 @@ fn route_indexes(part: TwinPart, slot: u8) -> [usize; 4] {
         side_index(part, 0) + SIDE_HEAD + offset,
         side_index(part, 1) + SIDE_HEAD + offset,
     ]
-}
-
-fn default_patterns() -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(PATTERN_HEADER + PATTERNS * PATTERN_BYTES);
-    bytes.extend(b"TWP1");
-    for _ in 0..PATTERNS {
-        bytes.push(16);
-        for _ in 0..STEPS {
-            bytes.extend([0, 0, 0, 0, 0, 0, 0, 100, 50]);
-        }
-        for _ in 0..LANES {
-            bytes.extend([255, 255, 0]);
-            for _ in 0..STEPS {
-                bytes.extend(UNSET.to_le_bytes());
-            }
-        }
-    }
-    bytes
 }

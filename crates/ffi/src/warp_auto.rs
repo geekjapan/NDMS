@@ -16,9 +16,6 @@ fn warp(engine: &mut Engine, track: i32, clip: i32, beats_mode: bool) -> Option<
         .ok()?;
     let clip = address.get(engine);
     let asset = engine.sample_by_path(Path::new(clip["sample"].as_str()?))?;
-    if asset.is_streaming() {
-        return None;
-    }
     let offset = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
     if !offset.is_finite() || offset < 0.0 || offset >= asset.frame_count() as f64 {
         return None;

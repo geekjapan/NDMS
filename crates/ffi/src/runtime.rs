@@ -8,6 +8,7 @@ use std::{
     collections::BTreeMap,
     ffi::{CStr, c_char},
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use ndms_engine::{
@@ -24,9 +25,11 @@ use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 #[derive(Clone, Copy)]
 pub(crate) enum GraphClock {
     Frame,
+    ModulatorAdded,
     Beat,
     SessionGates,
     Sound(Option<usize>),
+    InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
 
 struct GraphSources<'a> {
@@ -65,6 +68,7 @@ pub(crate) struct Runtime {
     master_stereo: StereoMaster,
     readback: GraphReadback,
     device_telemetry: ndms_effects::DeviceTelemetryPolicy,
+    pub(crate) sleep_inhibited: Arc<AtomicBool>,
     hybrid: crate::hybrid::Configuration,
     simulated_hybrid: Option<ndms_engine::HybridObserver>,
     revision: u64,
@@ -81,6 +85,7 @@ struct GraphReadback {
     effects: Vec<ndms_engine::EffectReadback>,
     midi_effects: Vec<ndms_engine::MidiEffectReadback>,
     modulators: Vec<ModulatorObservers>,
+    scope_continuity: Option<GraphStamp>,
     strip_latencies: Vec<usize>,
     master_latency: Option<usize>,
     rhythm: Vec<ndms_engine::RhythmObserver>,
@@ -106,6 +111,7 @@ impl GraphReadback {
                     .map_err(|_| NotaResult::Unknown)?,
             ),
             modulators: renderer.modulator_observers(),
+            scope_continuity: None,
             routing_activity: routing_activity.map(|plan| renderer.observe_routing_activity(plan)),
             strip_latencies: (0..)
                 .map_while(|track| renderer.strip_latency(NodeId::Track(track)))
@@ -247,6 +253,7 @@ impl Runtime {
         let tempo = TempoMap::from_manifest(graph.document.manifest())
             .map_err(|_| NotaResult::InvalidArg)?;
         let (mut renderer, provider) = graph.prepare(rate)?;
+        renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
         let frame = tempo.beat_to_frame(beat, rate);
         renderer.seek(frame);
         let external =
@@ -461,6 +468,30 @@ impl Runtime {
             .map(|observer| (&observer.value, observer.scope.as_ref()))
     }
 
+    pub(crate) fn scope_observer(&self, node: NodeId, id: i32) -> Option<&ScopeObserver> {
+        let output = self
+            .output
+            .as_ref()
+            .filter(|output| output.is_available())?;
+        let snapshot = output.snapshot();
+        let continuous = self.readback.scope_continuity.is_some_and(|stamp| {
+            stamp.generation == snapshot.stamp.generation
+                && snapshot.stamp.revision < stamp.revision
+        });
+        if snapshot.closed
+            || snapshot.faulted
+            || (snapshot.stamp.revision != self.revision && !continuous)
+        {
+            return None;
+        }
+        self.readback
+            .modulators
+            .iter()
+            .find(|observer| observer.node == node && observer.id == id)?
+            .scope
+            .as_ref()
+    }
+
     /// Preserve the distinction between offline mode and an output that became unavailable.
     pub(crate) fn route_live_midi(
         &mut self,
@@ -611,6 +642,7 @@ impl Runtime {
         output.control().reclaim();
         self.preview.reclaim();
         let (mut renderer, provider) = graph.prepare(output.sample_rate())?;
+        renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
         let external =
             self.external_midi
                 .prepare(graph.document.manifest(), graph.track_ids, &mut renderer);
@@ -627,6 +659,13 @@ impl Runtime {
         if keep_existing_serial && hybrid.is_none() && self.readback.hybrid.is_none() {
             return Ok(());
         }
+        if matches!(clock, GraphClock::ModulatorAdded) {
+            for observer in &self.readback.modulators {
+                if let Some(scope) = &observer.scope {
+                    renderer.bind_scope_history(observer.node, observer.id, scope.clone());
+                }
+            }
+        }
         let mut readback = GraphReadback::prepare(
             &mut renderer,
             self.master_stereo.clone(),
@@ -636,15 +675,24 @@ impl Runtime {
         readback.hybrid = hybrid;
         let control = output.control();
         let published = match clock {
-            GraphClock::Frame => control.publish(stamp, renderer),
+            GraphClock::Frame | GraphClock::ModulatorAdded => control.publish(stamp, renderer),
             GraphClock::Beat => control.publish_preserving_beat(stamp, renderer),
             GraphClock::SessionGates => control.publish_session_gates(stamp, renderer),
             GraphClock::Sound(instrument) => {
                 control.publish_sound_edit(stamp, renderer, instrument)
             }
+            GraphClock::InstrumentParameter(edit) => {
+                control.publish_instrument_parameter(stamp, renderer, edit)
+            }
         };
         published.map_err(|_| NotaResult::Unknown)?;
-        if matches!(clock, GraphClock::Sound(_)) {
+        if matches!(clock, GraphClock::ModulatorAdded) {
+            readback.scope_continuity = Some(stamp);
+        }
+        if matches!(
+            clock,
+            GraphClock::Sound(_) | GraphClock::InstrumentParameter(_)
+        ) {
             // The callback keeps the live audio processors and their readback handles.
             std::mem::swap(&mut readback.effects, &mut self.readback.effects);
             for rack in &mut readback.racks {

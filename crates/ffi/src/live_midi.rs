@@ -2,23 +2,137 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // The normalized controller contract follows Nota ea4778c2.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ndms_engine::{LiveMidiError, LiveMidiEvent};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
+type NoteAddress = (i32, u8, u8, i32);
+
+#[derive(Default)]
+struct Key {
+    velocity: u8,
+    crossed_bypass: bool,
+    expression: [Option<f32>; 3],
+}
+
+const EXPRESSION_DIMENSIONS: [ExpressionDimension; 3] = [
+    ExpressionDimension::Pitch,
+    ExpressionDimension::Pressure,
+    ExpressionDimension::Timbre,
+];
+
 #[derive(Default)]
 pub(crate) struct LiveMidi {
     audition: Option<i32>,
     held: [u64; 2],
-    active_notes: std::collections::BTreeMap<(i32, u8, u8), u8>,
-    held_pedals: BTreeSet<(i32, u8)>,
+    active_notes: BTreeMap<NoteAddress, Key>,
+    pub(crate) held_pedals: HeldPedals,
     disarmed: BTreeSet<i32>,
     route_replays: std::collections::BTreeMap<i32, u64>,
-    excluded_rack_replays:
-        std::collections::BTreeMap<(i32, u8, u8), std::collections::BTreeSet<u64>>,
+    excluded_rack_replays: BTreeMap<NoteAddress, BTreeSet<u64>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HeldPedals(BTreeMap<(i32, u8, i32, u8), Option<String>>);
+
+impl HeldPedals {
+    pub(crate) fn includes(kind: MidiEventKind) -> bool {
+        matches!(
+            kind,
+            MidiEventKind::ControlChange {
+                controller: 64 | 66 | 67,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        track: i32,
+        source: i32,
+        uid: Option<&str>,
+        channel: u8,
+        kind: MidiEventKind,
+    ) -> bool {
+        let MidiEventKind::ControlChange { controller, value } = kind else {
+            return true;
+        };
+        if !Self::includes(kind) {
+            return true;
+        }
+        let address = (track, controller, source, channel);
+        let was_held = self.held(track, controller);
+        if value >= 64 {
+            self.0
+                .entry(address)
+                .or_insert_with(|| uid.map(str::to_owned));
+        } else {
+            self.0.remove(&address);
+        }
+        let held = self.held(track, controller);
+        was_held != held || !held
+    }
+
+    fn held(&self, track: i32, controller: u8) -> bool {
+        self.0
+            .range((track, controller, i32::MIN, 0)..=(track, controller, i32::MAX, 15))
+            .next()
+            .is_some()
+    }
+
+    pub(crate) fn for_track(&self, track: i32) -> impl Iterator<Item = u8> + '_ {
+        [64, 66, 67]
+            .into_iter()
+            .filter(move |controller| self.held(track, *controller))
+    }
+
+    fn release_track(&mut self, track: i32) {
+        self.0.retain(|&(id, _, _, _), _| id != track);
+    }
+}
+
+pub(crate) fn release_filtered_pedals(engine: &mut Engine, track: i32) -> Result<(), NotaResult> {
+    let Some(index) = engine.track_index(track) else {
+        return Ok(());
+    };
+    let row = &engine.document().manifest()["tracks"][index];
+    let before = &engine.live_midi.held_pedals;
+    let mut after = before.clone();
+    after.0.retain(|&(id, _, source, channel), uid| {
+        id != track
+            || source == -2
+            || if source == -1 {
+                takes_keyboard_input(row)
+            } else {
+                crate::audio::test_midi::matches(row, 1 << channel, source, uid.as_deref(), channel)
+            }
+    });
+    let changes: Vec<_> = before
+        .for_track(track)
+        .filter(|controller| !after.held(track, *controller))
+        .map(|controller| MidiEvent {
+            frame_offset: 0,
+            track: index,
+            role: 0,
+            channel: 0,
+            kind: MidiEventKind::ControlChange {
+                controller,
+                value: 0,
+            },
+        })
+        .collect();
+    if !changes.is_empty() {
+        let events: Vec<_> = changes.iter().copied().map(LiveMidiEvent::new).collect();
+        engine.route_live_midi(&events)?;
+    }
+    engine.live_midi.held_pedals = after;
+    for event in changes {
+        crate::recording::record_control(engine, track, event.channel, event.kind)?;
+    }
+    Ok(())
 }
 
 impl LiveMidi {
@@ -29,12 +143,55 @@ impl LiveMidi {
             ..Self::default()
         }
     }
+    pub(crate) fn holds_key(&self, address: NoteAddress) -> bool {
+        self.active_notes.contains_key(&address)
+    }
+
+    pub(crate) fn remember_key(&mut self, address: NoteAddress, down: bool, velocity: u8) {
+        self.excluded_rack_replays.remove(&address);
+        if down {
+            self.active_notes.insert(
+                address,
+                Key {
+                    velocity,
+                    ..Key::default()
+                },
+            );
+        } else {
+            self.active_notes.remove(&address);
+        }
+    }
+
+    pub(crate) fn remember_expression(
+        &mut self,
+        address: NoteAddress,
+        dimension: ExpressionDimension,
+        value: f32,
+    ) {
+        if let Some(key) = self.active_notes.get_mut(&address) {
+            key.expression[dimension as usize] = Some(value);
+        }
+    }
+
     pub(crate) fn has_active_notes(&self) -> bool {
         !self.active_notes.is_empty()
     }
 
+    pub(crate) fn crossed_bypass(&mut self, track: i32) {
+        // A held press still owns its release, but must not restart after a graph rebuild.
+        for (&(id, ..), key) in &mut self.active_notes {
+            if id == track {
+                key.crossed_bypass = true;
+            }
+        }
+    }
+
     pub(crate) fn exclude_rack_replay(&mut self, track: i32, chain: u64) {
-        for &address in self.active_notes.keys().filter(|(id, _, _)| *id == track) {
+        for &address in self
+            .active_notes
+            .keys()
+            .filter(|(id, _, _, _)| *id == track)
+        {
             self.excluded_rack_replays
                 .entry(address)
                 .or_default()
@@ -43,7 +200,7 @@ impl LiveMidi {
     }
 
     pub(crate) fn mark_route_replay(&mut self, track: i32, instrument: u64) {
-        if self.active_notes.keys().any(|(id, _, _)| *id == track) {
+        if self.active_notes.keys().any(|(id, _, _, _)| *id == track) {
             self.route_replays.insert(track, instrument);
         }
     }
@@ -52,16 +209,8 @@ impl LiveMidi {
         self.route_replays.clear();
     }
 
-    pub(crate) fn release_track(&mut self, track: i32) {
-        self.active_notes.retain(|(id, _, _), _| *id != track);
-        self.excluded_rack_replays
-            .retain(|(id, _, _), _| *id != track);
-        self.route_replays.remove(&track);
-    }
-
     pub(crate) fn stop_playback_notes(&mut self) {
         self.active_notes.clear();
-        self.held_pedals.clear();
         self.disarmed.clear();
         self.excluded_rack_replays.clear();
         self.clear_route_replays();
@@ -74,11 +223,12 @@ impl LiveMidi {
         retained_tracks: &[usize],
         route_only: bool,
     ) {
-        if route_only && self.route_replays.is_empty() {
-            return;
-        }
-        for (&(id, channel, pitch), &velocity) in &self.active_notes {
+        for (address @ &(id, channel, pitch, source), key) in &self.active_notes {
+            if key.crossed_bypass {
+                continue;
+            }
             if route_only
+                && source == -1
                 && !self.route_replays.get(&id).is_some_and(|identity| {
                     engine.routing_identities.query(id, -1, -1, 0, -1) == Some(*identity)
                 })
@@ -90,12 +240,12 @@ impl LiveMidi {
                 .filter(|track| !retained_tracks.contains(track))
             {
                 let kind = MidiEventKind::NoteOn {
-                    note_id: live_note_id(id, pitch),
+                    note_id: note_id(*address),
                     pitch,
-                    velocity,
+                    velocity: key.velocity,
                 };
                 let mut excluded = 0;
-                if let Some(chains) = self.excluded_rack_replays.get(&(id, channel, pitch)) {
+                if let Some(chains) = self.excluded_rack_replays.get(address) {
                     for chain in 0..128 {
                         if engine
                             .routing_identities
@@ -106,16 +256,30 @@ impl LiveMidi {
                         }
                     }
                 }
-                renderer.resume_live_note_excluding(
-                    LiveMidiEvent::new(MidiEvent {
-                        frame_offset: 0,
-                        track,
-                        role: 0,
-                        channel,
-                        kind,
-                    }),
-                    excluded,
-                );
+                let event = MidiEvent {
+                    frame_offset: 0,
+                    track,
+                    role: 0,
+                    channel,
+                    kind,
+                };
+                renderer.resume_live_note_excluding(LiveMidiEvent::new(event), excluded);
+                for (dimension, value) in EXPRESSION_DIMENSIONS.into_iter().zip(key.expression) {
+                    if let Some(value) = value {
+                        renderer.resume_live_note_excluding(
+                            LiveMidiEvent::new(MidiEvent {
+                                kind: MidiEventKind::Expression {
+                                    note_id: note_id(*address),
+                                    pitch,
+                                    dimension,
+                                    value,
+                                },
+                                ..event
+                            }),
+                            excluded,
+                        );
+                    }
+                }
             }
         }
     }
@@ -144,16 +308,13 @@ pub(crate) fn flush_disarms(engine: &mut Engine) -> Result<(), NotaResult> {
                     kind,
                 })
             };
-            let pedals = engine
-                .live_midi
-                .held_pedals
-                .range((track, 0)..=(track, 127));
+            let pedals = engine.live_midi.held_pedals.for_track(track);
             let notes = engine
                 .live_midi
                 .active_notes
-                .range((track, 0, 0)..=(track, 15, 127));
+                .range((track, 0, 0, i32::MIN)..=(track, 15, 127, i32::MAX));
             let release: Vec<_> = pedals
-                .map(|&(_, controller)| {
+                .map(|controller| {
                     wire(
                         0,
                         MidiEventKind::ControlChange {
@@ -162,11 +323,11 @@ pub(crate) fn flush_disarms(engine: &mut Engine) -> Result<(), NotaResult> {
                         },
                     )
                 })
-                .chain(notes.map(|(&(id, channel, pitch), _)| {
+                .chain(notes.map(|(address @ &(_, channel, pitch, _), _)| {
                     wire(
                         channel,
                         MidiEventKind::NoteOff {
-                            note_id: live_note_id(id, pitch),
+                            note_id: note_id(*address),
                             pitch,
                             velocity: 0,
                         },
@@ -185,12 +346,12 @@ pub(crate) fn flush_disarms(engine: &mut Engine) -> Result<(), NotaResult> {
                 engine
                     .live_midi
                     .active_notes
-                    .retain(|&(id, _, _), _| id != track);
-                engine.live_midi.held_pedals.retain(|&(id, _)| id != track);
+                    .retain(|&(id, _, _, _), _| id != track);
+                engine.live_midi.held_pedals.release_track(track);
                 engine
                     .live_midi
                     .excluded_rack_replays
-                    .retain(|&(id, _, _), _| id != track);
+                    .retain(|&(id, _, _, _), _| id != track);
                 engine.live_midi.route_replays.remove(&track);
             }
         }
@@ -236,6 +397,8 @@ fn submit(
     flush_disarms(engine)?;
     let mut events = Vec::new();
     let mut selected = Vec::new();
+    let mut pedals = matches!(event, Event::Control(kind) if HeldPedals::includes(kind))
+        .then(|| engine.live_midi.held_pedals.clone());
     for index in 0..engine.track_count() as usize {
         let Some(info) = engine.track_info(index) else {
             continue;
@@ -244,15 +407,6 @@ fn submit(
             continue;
         }
         let track = &engine.document().manifest()["tracks"][index];
-        let instrument = &track["instrument"];
-        if instrument.get("kind").and_then(serde_json::Value::as_i64) == Some(-2)
-            || instrument
-                .get("bypassed")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        {
-            continue;
-        }
         let route = match target {
             Target::Broadcast => {
                 ((info.armed != 0 || crate::recording::receives_session_midi(engine, info.id))
@@ -264,7 +418,7 @@ fn submit(
         if !route {
             continue;
         }
-        let note_id = |pitch| live_note_id(info.id, pitch);
+        let note_id = |pitch| note_id((info.id, channel, pitch, -1));
         let kind = match event {
             Event::Note {
                 pitch,
@@ -296,6 +450,15 @@ fn submit(
             },
             Event::Control(event) | Event::AddressedControl(event) => event,
         };
+        if let Some(pedals) = &mut pedals {
+            let source = match target {
+                Target::Broadcast => -1,
+                Target::Track(_) => -2,
+            };
+            if !pedals.apply(info.id, source, None, channel, kind) {
+                continue;
+            }
+        }
         selected.push(info.id);
         let wire = MidiEvent {
             frame_offset: 0,
@@ -312,23 +475,13 @@ fn submit(
     }
     if !events.is_empty() {
         engine.route_live_midi(&events)?;
+    }
+    if let Some(pedals) = pedals {
+        engine.live_midi.held_pedals = pedals;
+    }
+    if !events.is_empty() {
         if let Event::Control(kind) | Event::AddressedControl(kind) = event {
             for &id in &selected {
-                if let (
-                    Target::Broadcast,
-                    MidiEventKind::ControlChange {
-                        controller: controller @ (64 | 66 | 67),
-                        value,
-                    },
-                ) = (target, kind)
-                {
-                    let pedal = (id, controller);
-                    if value >= 64 {
-                        engine.live_midi.held_pedals.insert(pedal);
-                    } else {
-                        engine.live_midi.held_pedals.remove(&pedal);
-                    }
-                }
                 crate::recording::record_control(engine, id, channel, kind)?;
             }
         }
@@ -339,6 +492,9 @@ fn submit(
         } = event
         {
             for &id in &selected {
+                engine
+                    .live_midi
+                    .remember_expression((id, channel, pitch, -1), dimension, value);
                 crate::recording::record_expression(engine, id, -1, pitch, dimension, value)?;
             }
         }
@@ -358,16 +514,16 @@ fn submit(
             *word &= !mask;
         }
         for id in selected {
-            let address = (id, channel, pitch);
-            engine.live_midi.excluded_rack_replays.remove(&address);
-            if down {
-                engine
-                    .live_midi
-                    .active_notes
-                    .insert(address, midi_velocity(velocity));
-            } else {
-                engine.live_midi.active_notes.remove(&address);
-            }
+            engine
+                .live_midi
+                .remember_key((id, channel, pitch, -1), down, midi_velocity(velocity));
+            crate::track_instrument::twin::record_note(
+                engine,
+                id,
+                pitch,
+                midi_velocity(velocity),
+                down,
+            );
             crate::recording::record_midi(engine, id, pitch, velocity, down, -1);
         }
     }
@@ -401,8 +557,12 @@ fn note(
     })
 }
 
-fn live_note_id(track: i32, pitch: u8) -> u64 {
-    (1 << 63) | (u64::from(track as u32) << 8) | u64::from(pitch)
+pub(crate) fn note_id((track, channel, pitch, source): NoteAddress) -> u64 {
+    (1 << 63)
+        | (u64::from((-source - 1) as u32) << 44)
+        | (u64::from(channel) << 8)
+        | (u64::from(track as u32) << 12)
+        | u64::from(pitch)
 }
 
 fn midi_velocity(normalized: f32) -> u8 {
@@ -661,6 +821,42 @@ mod tests {
         nota_engine_create, nota_engine_destroy, track_clip::nota_track_set_armed,
         track_instrument::nota_engine_add_instrument_track,
     };
+
+    #[test]
+    fn bypass_retains_release_ownership_without_replaying_the_press() {
+        let engine = nota_engine_create();
+        let track = nota_engine_add_instrument_track(engine);
+        let render = || {
+            let mut frames = [[0.0; 2]; 512];
+            let rendered = access(engine, false, false, |engine| {
+                engine.render(&mut frames, None, None).is_ok()
+            });
+            assert!(rendered);
+            frames.iter().flatten().any(|sample| *sample != 0.0)
+        };
+        let bypass = |on| crate::devices::nota_track_set_device_bypassed(engine, track, -1, on);
+        assert_eq!(nota_track_note_on(engine, track, 60, 0.8), NotaResult::Ok);
+        assert!(render());
+        assert_eq!(bypass(1), NotaResult::Ok);
+        render();
+        assert!(!render());
+        assert_eq!(nota_track_note_on(engine, track, 61, 0.8), NotaResult::Ok);
+        assert!(!render());
+        assert_eq!(bypass(0), NotaResult::Ok);
+        assert!(!render());
+        for pitch in [60, 61] {
+            assert!(access(engine, false, false, |e| e
+                .live_midi
+                .holds_key((track, 0, pitch, -1))));
+            assert_eq!(
+                nota_track_note_off(engine, track, pitch.into()),
+                NotaResult::Ok
+            );
+        }
+        assert_eq!(nota_track_note_on(engine, track, 60, 0.8), NotaResult::Ok);
+        assert!(render());
+        nota_engine_destroy(engine);
+    }
 
     #[test]
     fn disarm_releases_the_pedal_on_that_track_only() {

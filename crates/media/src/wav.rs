@@ -4,10 +4,11 @@
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::{Audio, MediaError, OutputFormat, allocate_frames, validate_frame};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Encoding {
     Pcm16,
     Pcm24,
@@ -36,6 +37,7 @@ impl Encoding {
     }
 }
 
+#[derive(Debug)]
 struct WaveFormat {
     sample_rate: u32,
     channels: u16,
@@ -116,6 +118,7 @@ impl WaveFormat {
     }
 }
 
+#[derive(Debug)]
 struct WaveLayout {
     format: WaveFormat,
     data_offset: u64,
@@ -212,6 +215,7 @@ impl WaveLayout {
 }
 
 /// Seekable WAV decoder for control-side range reads without a full-file PCM allocation.
+#[derive(Debug)]
 pub struct WavReader {
     input: BufReader<File>,
     layout: WaveLayout,
@@ -259,6 +263,33 @@ impl WavReader {
                 })?;
         }
         Ok(length)
+    }
+}
+
+/// An open WAV capability shared by control-side readers and background workers.
+#[derive(Debug)]
+pub struct DiskAudio {
+    reader: Mutex<WavReader>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames: usize,
+}
+
+impl DiskAudio {
+    pub fn new(reader: WavReader) -> Self {
+        Self {
+            sample_rate: reader.sample_rate(),
+            channels: reader.channels(),
+            frames: reader.len(),
+            reader: Mutex::new(reader),
+        }
+    }
+
+    pub fn read_frames(&self, start: usize, out: &mut [[f32; 2]]) -> Result<usize, MediaError> {
+        self.reader
+            .lock()
+            .map_err(|_| io::Error::other("WAV reader lock poisoned"))?
+            .read_frames(start, out)
     }
 }
 

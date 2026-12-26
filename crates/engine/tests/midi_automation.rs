@@ -141,13 +141,49 @@ fn midi_rack_macro_automation_reaches_a_nested_scale() {
 }
 
 #[test]
-fn arpeggiator_rate_automation_extends_an_offline_tail_without_enabling_hold() {
+fn nested_midi_rack_automation_applies_the_outgoing_value_to_the_note_at_the_step() {
+    let mut rack = RackState::empty(RackKind::Midi);
+    rack.thru = false;
+    rack.chains = vec![Chain {
+        midi: vec![Child {
+            kind: 2,
+            params: vec![0.0, 0.0, 0.0],
+            ..Child::default()
+        }],
+        ..Chain::default()
+    }];
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let expected = render(&fixture(&doc, json!([]), json!([]), 69), 128);
+    let automated = fixture(
+        &doc,
+        json!([{"kind":6,"state":state}]),
+        json!([{
+            "target":4, "deviceIndex":-1000, "chain":0, "slot":-1000, "paramIndex":2,
+            "points":[{"beat":0.0,"value":0.0},
+                      {"beat":0.02,"value":0.0},{"beat":0.02,"value":12.0}]
+        }]),
+        57,
+    );
+    for block in [31, 128, 256] {
+        match_pcm(&render(&automated, block), &expected);
+    }
+}
+
+#[test]
+fn arpeggiator_automation_bounds_extend_the_offline_tail_without_enabling_hold() {
     let doc = ProjectDocument::new();
     let arp = json!([{"kind":0}]);
     let dry = fixture(&doc, arp.clone(), json!([]), 57);
     let slow = fixture(&doc, arp.clone(), automation(0, 5.0, false), 57);
     assert!(
         Renderer::prepare(&slow, 48_000).unwrap().duration_frames()
+            > Renderer::prepare(&dry, 48_000).unwrap().duration_frames()
+    );
+    let long = fixture(&doc, arp.clone(), automation(3, 2.0, false), 57);
+    assert!(
+        Renderer::prepare(&long, 48_000).unwrap().duration_frames()
             > Renderer::prepare(&dry, 48_000).unwrap().duration_frames()
     );
     assert!(Renderer::prepare(&fixture(&doc, arp, automation(8, 1.0, false), 57), 48_000).is_err());

@@ -63,6 +63,7 @@ fn process(effect: &mut Effect, frames: &mut [Frame], block: usize, rate: u32, b
                 start_frame: start,
                 beat: start as f64 * bpm / (f64::from(rate) * 60.0),
                 bpm,
+                playing: true,
                 beats_per_bar: 4.0,
                 sidechain: None,
             },
@@ -236,6 +237,7 @@ fn legacy_eq3_and_panner_resume_after_silence() {
         start_frame: 0,
         beat: 0.0,
         bpm: 120.0,
+        playing: true,
         beats_per_bar: 4.0,
         sidechain: None,
     };
@@ -279,6 +281,7 @@ fn callback_memory_remains_prepared_across_tempo_and_parameter_changes() {
             start_frame: 0,
             beat: 0.0,
             bpm: 120.0,
+            playing: true,
             beats_per_bar: 4.0,
             sidechain: None,
         };

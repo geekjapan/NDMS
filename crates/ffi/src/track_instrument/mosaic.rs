@@ -6,9 +6,13 @@ use std::{
     sync::atomic::{AtomicI32, Ordering::Relaxed},
 };
 
-use ndms_instruments::{MosaicReadback, read_mosaic_program};
+use ndms_instruments::{Instrument, MosaicReadback};
 
-use crate::{NotaEngine, access, instruments::mosaic::resolved_program, state::Engine};
+use crate::{
+    NotaEngine, access,
+    instruments::{mosaic::read, state},
+    state::Engine,
+};
 
 use super::matching_track;
 
@@ -44,7 +48,7 @@ impl LoadedMosaic {
             state: if files == 0 { 0 } else { 2 },
             files_done: files,
             files_total: files,
-            missing: 0,
+            missing: i32::try_from(self.assets.missing).unwrap_or(i32::MAX),
             zones: i32::try_from(self.assets.zone_count()).unwrap_or(i32::MAX),
             serial: self.serial,
             disk_done: disk,
@@ -92,24 +96,46 @@ impl MosaicStatusCache {
 fn program_for_track(engine: &mut Engine, track: i32) -> Option<LoadedMosaic> {
     let index = matching_track(engine, track, MOSAIC).ok()?;
     let owner = engine.routing_identities.query(track, -1, -1, 0, -1)?;
-    let program = resolved_program(engine.document(), index).ok()?;
-    if let Some(cached) = engine.mosaic_status.get(owner, program.as_deref()) {
+    let document = engine.document();
+    let instrument = &document.manifest()["tracks"][index]["instrument"];
+    let state = state(document, instrument).ok()?;
+    let program = if state.is_empty() {
+        None
+    } else {
+        Some(read(&state).ok()?.1)
+    };
+    if let Some(cached) = engine.mosaic_status.get(owner, program) {
         return Some(cached.clone());
     }
-    let assets = match program.as_deref() {
+    let assets = match program {
         None => MosaicReadback::default(),
-        Some(text) => {
+        Some(_) => {
             if let Some(ready) = engine
                 .instrument_readback()
                 .and_then(|observer| observer.mosaic(index))
             {
                 ready.clone()
             } else {
-                read_mosaic_program(engine.document(), text).ok()?
+                let mut instrument = instrument.clone();
+                // Status describes imported samples even when their instrument is bypassed.
+                instrument["bypassed"] = false.into();
+                Instrument::prepare_with_state(
+                    document,
+                    &instrument,
+                    Some(&state),
+                    engine.sample_rate(),
+                )
+                .ok()?
+                .mosaic_readback()?
+                .clone()
             }
         }
     };
-    Some(engine.mosaic_status.install(owner, program, assets))
+    Some(
+        engine
+            .mosaic_status
+            .install(owner, program.map(str::to_owned), assets),
+    )
 }
 
 /// # Safety
@@ -150,4 +176,99 @@ pub extern "C" fn nota_track_mosaic_zone_sample_id(
             engine.resolve_mosaic_zone_asset(asset).unwrap_or(0)
         })
     })
+}
+
+#[cfg(test)]
+mod bundled_readback_tests {
+    use std::fs;
+    use std::ptr;
+
+    use ndms_instruments::{read_mosaic_program, with_mosaic_program};
+    use ndms_media::Audio;
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{nota_engine_create, nota_engine_destroy};
+
+    #[test]
+    fn mosaic_bundle_status_without_renderer() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("samples")).unwrap();
+        fs::create_dir(root.path().join("plugin-states")).unwrap();
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.125; 2]; 480],
+        }
+        .write_wav_with_channels(&root.path().join("samples/tone.wav"), 1)
+        .unwrap();
+        let program = "mosaic 1\nfile bundleSample:0\nzone f=0 root=60\n";
+        fs::write(
+            root.path().join("plugin-states/mosaic.bin"),
+            with_mosaic_program(None, program).unwrap(),
+        )
+        .unwrap();
+
+        for bypassed in [false, true] {
+            let manifest = json!({
+                "formatVersion": 39,
+                "tracks": [{
+                    "type": 1,
+                    "instrument": {
+                        "kind": 17,
+                        "state": "plugin-states/mosaic.bin",
+                        "bypassed": bypassed,
+                        "mosaicSamples": [{"sample": "samples/tone.wav"}]
+                    }
+                }]
+            });
+            fs::write(root.path().join("project.json"), manifest.to_string()).unwrap();
+            let reopened = ProjectDocument::open(root.path()).unwrap();
+            // Recreates the pre-fix fallback with its implicit null sample table.
+            assert!(read_mosaic_program(&reopened, program).is_err());
+
+            let handle = nota_engine_create();
+            let track = access(handle, 0, 0, |engine| {
+                let track = engine
+                    .add_track_row(json!({"type": 1, "instrument": {"kind": 17}}))
+                    .unwrap();
+                engine.edit_document(false, |_| Ok((reopened, ()))).unwrap();
+                assert!(engine.instrument_readback().is_none());
+                track
+            });
+            assert!(track > 0);
+            let mut status = std::mem::MaybeUninit::uninit();
+            assert_eq!(
+                unsafe { nota_track_mosaic_status(handle, track, status.as_mut_ptr()) },
+                1
+            );
+            let status = unsafe { status.assume_init() };
+            assert_eq!(
+                (
+                    status.state,
+                    status.files_done,
+                    status.files_total,
+                    status.missing,
+                    status.zones
+                ),
+                (2, 1, 1, 0, 1)
+            );
+            assert_eq!(status.ram_bytes, 480 * 4);
+            let sample_id = nota_track_mosaic_zone_sample_id(handle, track, 0);
+            assert!(sample_id > 0);
+            assert_eq!(
+                nota_track_mosaic_zone_sample_id(handle, track, 0),
+                sample_id
+            );
+            assert_eq!(nota_track_mosaic_zone_sample_id(handle, track, 1), 0);
+            assert_eq!(
+                unsafe { nota_track_mosaic_status(handle, track, ptr::null_mut()) },
+                0
+            );
+            access(handle, (), (), |engine| {
+                assert!(engine.instrument_readback().is_none())
+            });
+            nota_engine_destroy(handle);
+        }
+    }
 }

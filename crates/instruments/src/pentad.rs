@@ -120,6 +120,47 @@ parameters! {
     AEnvExp => ("aenvexp", 1.0),
 }
 
+pub(crate) fn supports_live_parameter(index: usize) -> bool {
+    (Param::FAttack as usize..=Param::ARelease as usize).contains(&index)
+        || (Param::FDCurve as usize..=Param::AEnvExp as usize).contains(&index)
+        || index == Param::ReleaseOn as usize
+}
+
+fn envelope_model(parameters: &[f32; PARAMETERS.len()], amp: bool) -> EnvelopeModel {
+    use Param::*;
+    let [
+        attack,
+        decay,
+        sustain,
+        release,
+        decay_curve,
+        release_curve,
+        exp,
+    ] = if amp {
+        [
+            AAttack, ADecay, ASustain, ARelease, ADCurve, ARCurve, AEnvExp,
+        ]
+    } else {
+        [
+            FAttack, FDecay, FSustain, FRelease, FDCurve, FRCurve, FEnvExp,
+        ]
+    };
+    let p = |param: Param| parameters[param as usize];
+    EnvelopeModel {
+        time: [
+            exp_map(p(attack), 0.0005, 10.0) as f32,
+            exp_map(p(decay), 0.002, 15.0) as f32,
+            if p(ReleaseOn) > 0.5 {
+                exp_map(p(release), 0.002, 15.0) as f32
+            } else {
+                0.004
+            },
+        ],
+        sustain: p(sustain),
+        shape: [p(decay_curve), p(release_curve), p(exp)],
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Transport {
     absolute_frame: f64,
@@ -185,20 +226,6 @@ impl Pentad {
                 + ((p(semitones) - 0.5) * 24.0).round()
                 + ((p(fine) - 0.5) * 100.0) * 0.01
         };
-        let env =
-            |attack, decay, sustain, release, decay_curve, release_curve, exp| EnvelopeModel {
-                time: [
-                    exp_map(p(attack), 0.0005, 10.0) as f32,
-                    exp_map(p(decay), 0.002, 15.0) as f32,
-                    if on(ReleaseOn) {
-                        exp_map(p(release), 0.002, 15.0) as f32
-                    } else {
-                        0.004
-                    },
-                ],
-                sustain: p(sustain),
-                shape: [p(decay_curve), p(release_curve), p(exp)],
-            };
         let glide = if p(Glide) < 0.002 {
             0.0
         } else {
@@ -234,12 +261,8 @@ impl Pentad {
             velocity_filter: p(VelFilt),
             compensation: f32::from(on(LowComp)),
             noise_floor: on(NoiseFloor),
-            filter_env: env(
-                FAttack, FDecay, FSustain, FRelease, FDCurve, FRCurve, FEnvExp,
-            ),
-            amp_env: env(
-                AAttack, ADecay, ASustain, ARelease, ADCurve, ARCurve, AEnvExp,
-            ),
+            filter_env: envelope_model(&parameters, false),
+            amp_env: envelope_model(&parameters, true),
             glide: if glide == 0.0 {
                 1.0
             } else {
@@ -638,6 +661,15 @@ fn seed_of(value: f32) -> u32 {
 }
 
 impl VoiceEngine for Pentad {
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        self.parameters[index] = value;
+        self.control.filter_env = envelope_model(&self.parameters, false);
+        self.control.amp_env = envelope_model(&self.parameters, true);
+        for voice in &mut self.voices {
+            voice.update_envelopes(&self.control);
+        }
+    }
+
     fn synth_scope(&self) -> Option<crate::SynthScope> {
         Some(crate::SynthScope::Pentad {
             polyphony: self.polyphony,

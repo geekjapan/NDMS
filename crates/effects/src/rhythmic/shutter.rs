@@ -5,7 +5,7 @@
 use std::f32::consts::SQRT_2;
 use std::f64::consts::PI;
 
-use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
+use crate::{DeviceState, EffectError, Frame, MidiKey, ProcessContext, Processor};
 
 use super::{exp_map, parameter_index, parameters, steps};
 
@@ -53,11 +53,6 @@ pub(super) fn prepare(
     rate: f64,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let params = parameters(state, DEFAULTS)?;
-    if params[24] >= 0.5 && steps(params[16], 2) != 0 {
-        return Err(EffectError::Unsupported(
-            "Shutter MIDI pattern retrigger".into(),
-        ));
-    }
     let mut delay = Vec::new();
     let delay_len = (rate * 0.006).round() as usize + 2;
     delay
@@ -76,6 +71,7 @@ pub(super) fn prepare(
         gate: Gate::default(),
         filter_state: [[0.0; 2]; 2],
         pattern: Pattern::default(),
+        midi_trigger: false,
     }))
 }
 
@@ -91,6 +87,7 @@ struct Shutter {
     gate: Gate,
     filter_state: [[f32; 2]; 2],
     pattern: Pattern,
+    midi_trigger: bool,
 }
 
 struct GateMeter {
@@ -372,6 +369,12 @@ impl Processor for Shutter {
         Some(text)
     }
 
+    fn set_midi_key(&mut self, key: MidiKey) {
+        if let MidiKey::Trigger(trigger) = key {
+            self.midi_trigger = trigger;
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         self.reduction = 0.0;
         let p = &self.params;
@@ -411,7 +414,9 @@ impl Processor for Shutter {
         let pattern = pattern_target != 0;
         let pattern_rate = steps(p[17], 4);
         let depth = p[18];
-        let locked = p[19] >= 0.5;
+        let synced = p[19] >= 0.5;
+        let retrigger = p[24] >= 0.5;
+        let locked = synced && !retrigger;
         let smooth = p[20] * 0.5;
         let swing = p[21] * 0.75 * 0.5;
         let step_count = [8, 16, 32][steps(p[22], 2)];
@@ -428,7 +433,11 @@ impl Processor for Shutter {
         };
         let beats = [1.0, 2.0, bar, 2.0 * bar, 4.0 * bar][pattern_rate];
         let spb = self.rate * 60.0 / context.bpm.max(1.0);
-        let phase_increment = [4.0, 2.0, 1.0, 0.5, 0.25][pattern_rate] / self.rate;
+        let phase_increment = if synced {
+            1.0 / (beats * spb).max(1.0)
+        } else {
+            [4.0, 2.0, 1.0, 0.5, 0.25][pattern_rate] / self.rate
+        };
         let pattern_pole = pole(1.0, self.rate);
         if pattern
             && !locked
@@ -439,6 +448,9 @@ impl Processor for Shutter {
         {
             let cycles = (context.beat * spb - lookahead as f64) * phase_increment;
             self.pattern.phase = cycles - cycles.floor();
+        }
+        if std::mem::take(&mut self.midi_trigger) && pattern && retrigger {
+            self.pattern.phase = 0.0;
         }
         self.pattern.next_beat = Some(context.beat + frames.len() as f64 / spb);
         let output_beat = context.beat - lookahead as f64 / spb;
@@ -733,6 +745,7 @@ impl Processor for Shutter {
         self.gate = Gate::default();
         self.filter_state = [[0.0; 2]; 2];
         self.pattern = Pattern::default();
+        self.midi_trigger = false;
     }
 
     fn latency_frames(&self) -> usize {

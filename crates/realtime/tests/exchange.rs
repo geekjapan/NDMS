@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ndms_engine::{Renderer, SceneError, SessionTransition};
+use ndms_engine::{NodeId, Renderer, SceneError, ScopeSample, SessionTransition};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{
     GraphStamp, PublishError, SessionEventKind, SessionMeter, SessionOutcome, SessionSubmitError,
@@ -1164,6 +1164,60 @@ unsafe impl GlobalAlloc for MeteredAllocator {
         count(1, 1);
         unsafe { System.realloc(ptr, layout, size) }
     }
+}
+
+#[test]
+fn republishing_modulators_keeps_scope_history_without_callback_allocations() {
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["master"]["modulators"] = json!([
+        {"kind": 4, "id": 1, "depth": 0.75},
+        {"kind": 6, "id": 2, "inputA": 1}
+    ]);
+    let prepare = |manifest| {
+        let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+        Renderer::prepare(&document, RATE).unwrap()
+    };
+    let first = prepare(manifest.clone());
+    let old_scope = first.modulator_observers().remove(1).scope.unwrap();
+    let (mut control, mut audio) = connect(first, FIRST);
+    control.play();
+    let mut block = [[0.0; 2]; 128];
+    for _ in 0..3 {
+        audio.process(&mut block);
+    }
+    let mut samples = [ScopeSample::default(); 8];
+    assert_eq!(old_scope.read(&mut samples), 3);
+    assert!(samples[..3].iter().all(|sample| sample.value == 0.75));
+
+    manifest["master"]["modulators"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind": 0, "id": 3}));
+    let mut replacement = prepare(manifest.clone());
+    assert!(replacement.bind_scope_history(NodeId::Master, 2, old_scope.clone()));
+    let scope = replacement.modulator_observers().remove(1).scope.unwrap();
+    control.publish(revision(1), replacement).unwrap();
+    assert_eq!(scope.read(&mut samples), 3);
+    assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+    assert_eq!(scope.read(&mut samples), 4);
+    assert!(samples[..4].iter().all(|sample| sample.value == 0.75));
+
+    control.seek(0);
+    audio.process(&mut block);
+    assert_eq!(scope.read(&mut samples), 1);
+
+    let fresh = prepare(manifest);
+    let fresh_scope = fresh.modulator_observers().remove(1).scope.unwrap();
+    let generation = GraphStamp {
+        generation: FIRST.generation + 1,
+        revision: 0,
+    };
+    control.publish(generation, fresh).unwrap();
+    assert_eq!(fresh_scope.read(&mut samples), 0);
+    audio.process(&mut block);
+    assert_eq!(control.snapshot().stamp, generation);
+    assert_eq!(scope.read(&mut samples), 1);
+    assert_eq!(fresh_scope.read(&mut samples), 1);
 }
 
 #[test]

@@ -74,7 +74,11 @@ impl Meters {
 
     pub(crate) fn render(
         &mut self,
-        (renderer, workers): (&mut Renderer, &mut ndms_engine::RenderWorkers),
+        (renderer, workers, simulated_device): (
+            &mut Renderer,
+            &mut ndms_engine::RenderWorkers,
+            bool,
+        ),
         main: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
         emit_session: impl FnMut(SessionTransition),
@@ -118,13 +122,10 @@ impl Meters {
                 |track, _, output| monitor.render(track, output),
                 playing,
             )
-        } else if renderer.has_device_hybrid() {
-            renderer.process_device_hybrid_observed(
-                main,
-                cue.as_deref_mut(),
-                emit_meter,
-                emit_session,
-            )
+        } else if renderer.has_device_hybrid()
+            || (simulated_device && renderer.has_streamed_audio())
+        {
+            renderer.process_device_observed(main, cue.as_deref_mut(), emit_meter, emit_session)
         } else {
             workers.process_offline_observed(
                 renderer,
@@ -220,7 +221,7 @@ mod tests {
         let mut main = [[0.0; 2]; 128];
         meters
             .render(
-                (renderer, &mut ndms_engine::RenderWorkers::default()),
+                (renderer, &mut ndms_engine::RenderWorkers::default(), false),
                 &mut main,
                 cue,
                 |_| {},

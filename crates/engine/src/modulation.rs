@@ -10,8 +10,8 @@ use ndms_midi_effects::MidiEffectKind;
 use ndms_mixer::{
     Automation, EffectId, NodeId,
     modulation::{
-        CONTROL_FRAMES, Kind, Link, Mode, Modulator, Parameter, Program, ScopeSample, Signals,
-        Source, Timing,
+        CONTROL_FRAMES, Kind, Link, Mode, Modulator, Parameter, Program, ScopeObserver,
+        ScopeSample, Signals, Source, Timing,
     },
 };
 use ndms_project::ProjectDocument;
@@ -102,7 +102,7 @@ pub(crate) struct Modulation {
 impl Modulation {
     pub(crate) fn prepare(
         doc: &ProjectDocument,
-        effects: &Effects,
+        effects: &mut Effects,
         prepared: &[TrackSource],
     ) -> Result<Option<Self>, RenderError> {
         let root = doc.manifest();
@@ -244,6 +244,14 @@ impl Modulation {
                 .filter_map(|(address, mapping)| Some((*port_indices.get(&address)?, mapping)))
                 .collect();
         }
+        effects.reserve_cv_writes(
+            links
+                .iter()
+                .filter(|link| {
+                    matches!(ports[link.target].address.endpoint, Endpoint::Audio { .. })
+                })
+                .count(),
+        );
         let values = ports.iter().map(|port| port.initial).collect();
         let program = Program::new(
             modulators,
@@ -275,9 +283,9 @@ impl Modulation {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self, clear_scope_history: bool) {
         self.chase();
-        self.program.reset();
+        self.program.reset_state(clear_scope_history);
         self.level
             .iter_mut()
             .flatten()
@@ -334,6 +342,7 @@ impl Modulation {
                 *value = lane.value_at(beat).clamp(port.range.min, port.range.max);
             }
         }
+        effects.clear_cv_writes();
         self.program
             .apply_with(
                 &mut self.values,
@@ -456,6 +465,17 @@ impl Modulation {
     pub(crate) fn value(&self, strip: usize, id: i32) -> Option<f32> {
         self.program
             .value(*self.indices.get(&(strip, id))?, self.beat, self.seconds)
+    }
+
+    pub(crate) fn bind_scope_history(
+        &mut self,
+        strip: usize,
+        id: i32,
+        history: ScopeObserver,
+    ) -> bool {
+        self.indices
+            .get(&(strip, id))
+            .is_some_and(|&index| self.program.bind_scope_history(index, history))
     }
 
     pub(crate) fn scope(&self, strip: usize, id: i32, out: &mut [ScopeSample]) -> usize {

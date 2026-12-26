@@ -262,3 +262,159 @@ fn compact_and_extended_rows_keep_exact_fields_through_the_note_journal() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(raw_notes(session.document()), &moved);
 }
+
+#[test]
+fn numeric_note_values_follow_edits_history_and_the_raw_notes() {
+    let notes = serde_json::from_str(
+        r#"[{"pitch":60,"length":0.5,"start":0.2500,"velocity":0.725,"opaque":9007199254740993},
+            {"pitch":60.0,"length":null,"start":null,"velocity":"bad"},
+            {"pitch":-1,"length":0.25,"velocity":1}]"#,
+    )
+    .unwrap();
+    let (base, mut session, clip) = fixture(notes);
+    let view = |document: &ProjectDocument| {
+        document
+            .arrangement_midi_note_values(0, 0)
+            .unwrap()
+            .map(|row| (row.pitch, row.start, row.length, row.velocity))
+            .collect::<Vec<_>>()
+    };
+    let old = view(session.document());
+    assert_eq!(
+        old,
+        [
+            (Some(60), Some(0.25), Some(0.5), Some(0.725)),
+            (None, None, None, None),
+            (Some(-1), Some(0.), Some(0.25), Some(1.)),
+        ]
+    );
+    let note = session.note_id(clip, 0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::MoveNote { note, start: 2. }])
+        .unwrap();
+    let mut moved = old.clone();
+    moved[0].1 = Some(2.);
+    assert_eq!(view(session.document()), moved);
+    assert_eq!(view(&base), old);
+    assert_eq!(
+        raw_notes(session.document())[0]["opaque"],
+        raw_notes(&base)[0]["opaque"]
+    );
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(view(session.document()), old);
+    assert_eq!(raw_notes(session.document()), raw_notes(&base));
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(view(session.document()), moved);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetNoteVelocity {
+                note,
+                velocity: 0.125,
+            }],
+        )
+        .unwrap();
+    moved[0].3 = Some(0.125);
+    assert_eq!(view(session.document()), moved);
+}
+
+#[test]
+fn cached_undo_restores_exact_note_starts_for_sparse_out_of_order_edits() {
+    let notes: Value = serde_json::from_str(
+        r#"[{"pitch":60,"length":0.5,"start":0.2500,"velocity":0.75,"opaque":9007199254740993},
+            {"pitch":62,"length":0.5,"start":-0.0,"velocity":0.5},
+            {"pitch":64,"length":0.5,"start":null,"velocity":0.25},
+            {"pitch":65,"length":0.5,"velocity":0.125}]"#,
+    )
+    .unwrap();
+    let (base, mut session, clip) = fixture(notes.clone());
+    drop(base);
+    let starts = |session: &ProjectSession| {
+        session
+            .document()
+            .arrangement_midi_note_values(0, 0)
+            .unwrap()
+            .map(|row| row.start.map(f64::to_bits))
+            .collect::<Vec<_>>()
+    };
+    let original = starts(&session);
+    assert_eq!(
+        original,
+        [
+            Some(0.25_f64.to_bits()),
+            Some((-0.0_f64).to_bits()),
+            None,
+            Some(0)
+        ]
+    );
+    let ids = [0, 1, 2, 3].map(|index| session.note_id(clip, index).unwrap());
+    let commands = [
+        Command::MoveNote {
+            note: ids[3],
+            start: 3.,
+        },
+        Command::MoveNote {
+            note: ids[0],
+            start: 1.,
+        },
+        Command::MoveNote {
+            note: ids[2],
+            start: 2.,
+        },
+    ];
+    let mut moved = notes.clone();
+    for (index, start) in [(0, 1.), (2, 2.), (3, 3.)] {
+        moved[index]["start"] = json!(start);
+    }
+    let stamp = session.apply(session.stamp(), &commands).unwrap();
+    assert_eq!(raw_notes(session.document()), &moved);
+    let changed = starts(&session);
+    assert_eq!(
+        changed,
+        [
+            Some(1.0_f64.to_bits()),
+            Some((-0.0_f64).to_bits()),
+            Some(2.0_f64.to_bits()),
+            Some(3.0_f64.to_bits())
+        ]
+    );
+    assert!(session.is_dirty());
+    let stamp = session.undo(stamp).unwrap();
+    assert_eq!(raw_notes(session.document()), &notes);
+    assert_eq!(starts(&session), original);
+    assert!(!session.is_dirty());
+    session.redo(stamp).unwrap();
+    assert_eq!(raw_notes(session.document()), &moved);
+    assert_eq!(starts(&session), changed);
+    assert!(session.is_dirty());
+}
+
+#[test]
+fn repeated_raw_lengths_do_not_hide_invalid_later_notes_in_a_batch() {
+    for invalid in [json!(0), json!("bad")] {
+        let notes = json!([
+            {"start": 0, "length": 0.5},
+            {"start": 1, "length": 0.5},
+            {"start": 2, "length": invalid}
+        ]);
+        let (_, mut session, clip) = fixture(notes.clone());
+        let commands = [0, 1, 2].map(|index| Command::MoveNote {
+            note: session.note_id(clip, index).unwrap(),
+            start: 3. + index as f64,
+        });
+        let stamp = session.stamp();
+        assert!(session.apply(stamp, &commands).is_err());
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(raw_notes(session.document()), &notes);
+        assert!(!session.is_dirty() && !session.can_undo());
+
+        session.apply(stamp, &commands[..2]).unwrap();
+        assert_eq!(raw_notes(session.document())[0]["start"], json!(3.));
+        assert_eq!(raw_notes(session.document())[1]["start"], json!(4.));
+        assert_eq!(raw_notes(session.document())[2], notes[2]);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(raw_notes(session.document()), &notes);
+        assert!(!session.is_dirty());
+    }
+}

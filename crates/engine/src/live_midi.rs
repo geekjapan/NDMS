@@ -107,6 +107,7 @@ struct TrackReadback {
     held_count: AtomicU8,
     grain_scope: Option<Box<GrainScope>>,
     synth_scope: Option<ndms_instruments::InstrumentScope>,
+    actions: Option<ndms_effects::ActionSender>,
     output: Option<OutputTap>,
     mosaic: Option<MosaicReadback>,
     lfo: Option<Box<[[LfoTap; 3]; 2]>>,
@@ -117,9 +118,13 @@ impl TrackReadback {
         let synth_scope = instrument
             .as_deref_mut()
             .and_then(TrackInstrument::observe_synth_scope);
+        let actions = instrument
+            .as_deref_mut()
+            .and_then(TrackInstrument::instrument_actions);
         let instrument = instrument.as_deref();
         Self {
             synth_scope,
+            actions,
             sounding: Default::default(),
             playheads: std::array::from_fn(|_| AtomicU32::new((-1.0_f32).to_bits())),
             active_voices: AtomicI32::new(
@@ -156,6 +161,10 @@ impl InstrumentReadback {
 
     pub fn mosaic(&self, track: usize) -> Option<&MosaicReadback> {
         self.tracks.get(track)?.mosaic.as_ref()
+    }
+
+    pub fn instrument_actions(&self, track: usize) -> Option<&ndms_effects::ActionSender> {
+        self.tracks.get(track)?.actions.as_ref()
     }
 
     pub fn scope(&self, track: usize, output: &mut [f32]) -> usize {
@@ -320,8 +329,44 @@ impl LiveMidi {
         self.engaged
     }
 
-    pub(crate) fn discard_track_input(&mut self, track: usize) {
-        self.pending.retain(|queued| queued.event.track != track);
+    pub(crate) fn continue_observation_from(&mut self, previous: &mut Self, track: usize) {
+        for (slot, old) in self.receipts.values[track]
+            .iter()
+            .zip(&previous.receipts.values[track])
+        {
+            slot.store(old.load(Relaxed), Relaxed);
+        }
+        let (Some(next), Some(old)) = (&mut self.instruments, &mut previous.instruments) else {
+            return;
+        };
+        std::mem::swap(&mut next.state[track], &mut old.state[track]);
+        let next = &next.shared.tracks[track];
+        let old = &old.shared.tracks[track];
+        for (slot, old) in next.sounding.iter().zip(&old.sounding) {
+            slot.store(old.load(Relaxed), Relaxed);
+        }
+        let held_count = old.held_count.load(Relaxed);
+        for (slot, old) in next
+            .held_notes
+            .iter()
+            .zip(&old.held_notes)
+            .take(usize::from(held_count))
+        {
+            slot.store(old.load(Relaxed), Relaxed);
+        }
+        next.held_count.store(held_count, Relaxed);
+        next.active_voices
+            .store(old.active_voices.load(Relaxed), Relaxed);
+    }
+
+    pub(crate) fn discard_track_presses(&mut self, track: usize) {
+        self.pending.retain(|queued| {
+            queued.event.track != track
+                || !matches!(
+                    queued.event.kind,
+                    MidiEventKind::NoteOn { velocity: 1.., .. }
+                )
+        });
     }
 
     pub(crate) fn begin_block(&mut self, start: u64, preview: bool) {
@@ -335,7 +380,7 @@ impl LiveMidi {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self, release: bool) {
         self.pending.clear();
         self.engaged = false;
         if let Some(observer) = &mut self.instruments {
@@ -365,8 +410,16 @@ impl LiveMidi {
             }
         }
         for values in &self.receipts.values {
-            for value in values {
-                value.store(f32::NAN.to_bits(), Relaxed);
+            for (controller, value) in values.iter().enumerate() {
+                let next = if release
+                    && matches!(controller, 64..=69 | 128 | 129)
+                    && f32::from_bits(value.load(Relaxed)).is_finite()
+                {
+                    0.0_f32
+                } else {
+                    f32::NAN
+                };
+                value.store(next.to_bits(), Relaxed);
             }
         }
     }
@@ -413,12 +466,14 @@ impl LiveMidi {
         &mut self,
         track: usize,
         events: &[MidiEvent],
-        instrument: &TrackInstrument,
+        (instrument, sounding): (&TrackInstrument, bool),
         frames: &[Frame],
     ) {
         if let Some(observer) = &mut self.instruments {
             let readback = &observer.shared.tracks[track];
-            observer.state[track].observe(events, &readback.sounding);
+            if sounding {
+                observer.state[track].observe(events, &readback.sounding);
+            }
             if let Some(positions) = instrument.sample_playheads() {
                 for (published, position) in readback.playheads.iter().zip(positions) {
                     published.store(position.to_bits(), Relaxed);
@@ -637,10 +692,16 @@ impl Renderer {
     }
 
     fn needs_stopped_idle_render(&self) -> bool {
-        self.tracks.iter().any(|source| {
-            matches!(source, TrackSource::Instrument(source)
-                if matches!(&source.instrument, TrackInstrument::Leaf(instrument)
-                    if instrument.needs_stopped_idle_render()))
+        self.tracks.iter().enumerate().any(|(track, source)| {
+            let TrackSource::Instrument(source) = source else {
+                return false;
+            };
+            self.effects.needs_stopped_idle_render(track)
+                || match &source.instrument {
+                    TrackInstrument::Leaf(instrument) => instrument.needs_stopped_idle_render(),
+                    TrackInstrument::Rack(rack, _) => rack.needs_stopped_idle_render(),
+                    _ => false,
+                }
         })
     }
 

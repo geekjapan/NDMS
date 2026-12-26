@@ -63,6 +63,31 @@ pub(super) struct Env {
 }
 
 impl Env {
+    pub(super) fn scope(&self) -> [f32; 2] {
+        let stage = match self.stage {
+            Stage::Attack => 0.0,
+            Stage::Decay => 1.0,
+            Stage::Sustain => 2.0,
+            Stage::Release => 3.0,
+            Stage::Delay | Stage::Idle => return [4.0, 0.0],
+        };
+        let progress = if self.native {
+            let (done, span) = match self.stage {
+                Stage::Attack => (self.level - self.from, 1.0 - self.from),
+                Stage::Decay | Stage::Sustain => (self.from - self.level, self.from - self.sustain),
+                _ => (self.from - self.level, self.from),
+            };
+            if span > 1e-6 {
+                (done / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        } else {
+            self.progress
+        };
+        [stage, progress]
+    }
+
     fn configure(&mut self, params: &EnvParams, drift: f32, rate: f64) {
         let [decay_bend, release_bend, exp] = params.shape;
         let native = exp >= 0.5 && decay_bend == 0.5 && release_bend == 0.5;
@@ -332,6 +357,7 @@ impl Lfo {
 
 #[derive(Clone, Copy)]
 pub(super) struct Controls {
+    pub morph: f32,
     pub fx: FxControls,
     pub oscs: [OscParams; 2],
     pub sync: bool,
@@ -487,6 +513,7 @@ impl Drive {
 
 #[derive(Clone, Copy)]
 pub(super) struct Note {
+    pub part: usize,
     pub key: Key,
     pub velocity: f32,
     pub stack: usize,
@@ -506,6 +533,7 @@ pub(super) struct VoiceFrame {
 }
 
 pub(super) struct Voice {
+    pub part: usize,
     pub active: bool,
     pub gate: bool,
     pub note: Key,
@@ -575,6 +603,7 @@ impl Voice {
         let drift_cutoff = statics.bipolar();
         let drift_env = statics.bipolar();
         Self {
+            part: 0,
             active: false,
             gate: false,
             note: Key::default(),
@@ -658,6 +687,7 @@ impl Voice {
             self.drive = Drive::default();
             self.feedback = 0.0;
         }
+        self.part = note.part;
         self.active = true;
         self.gate = true;
         self.velocity = note.velocity;

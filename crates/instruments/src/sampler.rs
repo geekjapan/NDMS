@@ -145,6 +145,38 @@ pub(super) fn legacy_parameter_values(
     Ok(values)
 }
 
+fn read_program(
+    sampler: &Value,
+    state: Option<&[u8]>,
+    has_sample: bool,
+) -> Result<(Program, [f32; 62]), InstrumentError> {
+    let mut values = legacy_parameter_values(sampler, has_sample)?;
+    let program = if let Some(state) = state.filter(|state| !state.is_empty()) {
+        let mut defaults = PARAMETERS.map(|parameter| parameter.default);
+        let (program, count) = Program::decode(state, &mut defaults)?;
+        if count > 0 {
+            if count <= 53 {
+                let (source, filter) = defaults.split_at_mut(53);
+                filter[..4].copy_from_slice(&source[10..14]);
+            }
+            values = defaults;
+        }
+        program
+    } else {
+        Program::default()
+    };
+    Ok((program, values))
+}
+
+pub(super) fn read_parameter_values(
+    sampler: &Value,
+    state: Option<&[u8]>,
+) -> Result<Vec<f32>, InstrumentError> {
+    let has_sample =
+        optional(sampler, "sample", Value::as_str)?.is_some_and(|path| !path.is_empty());
+    read_program(sampler, state, has_sample).map(|(_, values)| values.to_vec())
+}
+
 const CONTROL_RATE: usize = 16;
 const RANDOM_SEED: u32 = 0x1357_9bdf;
 
@@ -257,23 +289,7 @@ impl Sampler {
         let root = optional(sampler, "rootNote", Value::as_i64)?
             .unwrap_or(60)
             .clamp(0, 127) as f64;
-        let mut values = legacy_parameter_values(sampler, sample.is_some())?;
-
-        let program = if let Some(state) = state.filter(|state| !state.is_empty()) {
-            let mut defaults = PARAMETERS.map(|parameter| parameter.default);
-            let (program, count) = Program::decode(state, &mut defaults)?;
-            if count > 0 {
-                if count <= 53 {
-                    let (source, filter) = defaults.split_at_mut(53);
-                    filter[..4].copy_from_slice(&source[10..14]);
-                }
-                values = defaults;
-            }
-            program
-        } else {
-            Program::default()
-        };
-
+        let (program, values) = read_program(sampler, state, sample.is_some())?;
         let params = Params::read(values);
         let sample_rate = f64::from(sample_rate);
         let frames = sample.as_ref().map_or(0, |audio| audio.frames.len()) as f64;

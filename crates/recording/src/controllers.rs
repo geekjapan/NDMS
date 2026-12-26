@@ -33,6 +33,9 @@ pub fn replace_controller(
         .collect();
     if switching {
         recorded.dedup_by(|next, previous| next.value == previous.value);
+    } else {
+        let tolerance = if number == 128 { 0.012 } else { 0.008 };
+        recorded = thin(&recorded, tolerance);
     }
     let (Some(first), Some(last)) = (recorded.first().copied(), recorded.last().copied()) else {
         return Ok(());
@@ -97,6 +100,45 @@ pub fn replace_controller(
     Ok(())
 }
 
+fn thin(points: &[Point], tolerance: f64) -> Vec<Point> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut kept = vec![false; points.len()];
+    kept[0] = true;
+    let mut pending = Vec::new();
+    // Overlap the windows at their shared anchor to bound thinning work per point.
+    for first in (0..points.len() - 1).step_by(511) {
+        let last = (first + 511).min(points.len() - 1);
+        kept[last] = true;
+        pending.push((first, last));
+        while let Some((left, right)) = pending.pop() {
+            let a = points[left];
+            let b = points[right];
+            let slope = (b.value - a.value) / (b.beat - a.beat);
+            let mut worst = tolerance;
+            let mut split = None;
+            for (index, point) in points.iter().enumerate().take(right).skip(left + 1) {
+                let error = (point.value - (a.value + (point.beat - a.beat) * slope)).abs();
+                if error > worst {
+                    worst = error;
+                    split = Some(index);
+                }
+            }
+            if let Some(index) = split {
+                kept[index] = true;
+                pending.extend([(left, index), (index, right)]);
+            }
+        }
+    }
+    points
+        .iter()
+        .copied()
+        .zip(kept)
+        .filter_map(|(point, keep)| keep.then_some(point))
+        .collect()
+}
+
 /// Copy a controller interval, keeping the authored interpolation at each cut.
 pub fn slice_controller(run: &Value, from: f64, to: f64) -> Result<Option<Value>, RecordingError> {
     if !(from.is_finite() && to.is_finite() && to > from) {
@@ -107,31 +149,35 @@ pub fn slice_controller(run: &Value, from: f64, to: f64) -> Result<Option<Value>
         return Ok(None);
     };
     let switching = matches!(run["ctl"].as_u64(), Some(64..=69));
-    let from_point = if switching {
-        from.max(first.beat)
-    } else {
-        from
-    };
-    if from_point >= to {
-        return Ok(None);
+    let mut output = Vec::new();
+    if from >= first.beat {
+        output.push(Point {
+            beat: from,
+            value: value_at(&source, from, switching),
+            curve: 0.0,
+        });
     }
-    let mut output = vec![Point {
-        beat: from_point,
-        value: value_at(&source, from_point, switching),
-        curve: 0.0,
-    }];
     output.extend(
         source
             .iter()
             .copied()
-            .filter(|point| point.beat > from_point && point.beat < to),
+            .filter(|point| point.beat > from && point.beat < to),
     );
-    if !switching {
+    if !switching
+        && source
+            .windows(2)
+            .any(|pair| pair[0].beat < to && pair[1].beat > from && pair[0].value != pair[1].value)
+    {
         output.push(Point {
             beat: to,
             value: value_at(&source, to, false),
             curve: 0.0,
         });
+    }
+    if output.is_empty() {
+        return Ok(None);
+    }
+    if !switching {
         for index in 1..output.len() {
             output[index - 1].curve =
                 piece_shape(&source, output[index - 1].beat, output[index].beat);
@@ -223,4 +269,36 @@ fn piece_shape(points: &[Point], from: f64, to: f64) -> f64 {
     let left = points[index - 1];
     let right = points[index];
     left.curve * (to.min(right.beat) - from.max(left.beat)) / (right.beat - left.beat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_pitch_ramp_is_compact_and_holds_its_last_value() {
+        let mut curve = json!({"ctl":128,"beats":[],"values":[]});
+        replace_controller(
+            &mut curve,
+            128,
+            (0..=40).map(|step| (f64::from(step) / 20.0, f64::from(step) / 20.0 - 1.0)),
+            4.0,
+        )
+        .unwrap();
+        assert_eq!(curve["beats"], json!([0.0, 2.0, 4.0 - JUNCTION, 4.0]));
+        assert_eq!(controller_value_at(&curve, 1.0).unwrap(), 0.0);
+        assert_eq!(controller_value_at(&curve, 3.0).unwrap(), 1.0);
+        assert_eq!(controller_value_at(&curve, 4.0).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn slicing_switches_chases_only_after_the_first_move() {
+        let pedal = json!({"ctl":64,"beats":[1.0,3.0],"values":[1.0,0.0]});
+        let first = slice_controller(&pedal, 0.0, 2.0).unwrap().unwrap();
+        let second = slice_controller(&pedal, 2.0, 8.0).unwrap().unwrap();
+        assert_eq!(first["beats"], json!([1.0]));
+        assert_eq!(first["values"], json!([1.0]));
+        assert_eq!(second["beats"], json!([0.0, 1.0]));
+        assert_eq!(second["values"], json!([1.0, 0.0]));
+    }
 }

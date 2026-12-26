@@ -137,11 +137,12 @@ fn auto_uses_original_mono_decoded_size_and_forced_disk_validates_transforms() {
         Err(RenderError::Unsupported { feature, .. }) if feature == "streaming with clip warp"
     ));
     let mut manifest = doc.manifest().clone();
-    manifest["tracks"][0]["audioClips"][0]["loop"] = json!({"length": 1.0});
+    manifest["tracks"][0]["audioClips"][0]["loop"] =
+        json!({"begin": 0.0, "end": 7.0, "duration": 9.0});
     let looped = doc.with_manifest(manifest).unwrap();
     assert!(matches!(
         Renderer::prepare_with_streaming(&looped, RATE, StreamingPolicy::Disk),
-        Err(RenderError::Unsupported { feature, .. }) if feature == "streaming with a clip loop"
+        Err(RenderError::Unsupported { feature, .. }) if feature == "streaming a varispeed clip loop beyond eight WAV pages"
     ));
 }
 
@@ -395,4 +396,111 @@ fn offline_track_tap_matches_resident_pcm_across_disk_pages() {
     assert!(tap_resident.iter().any(|&frame| frame != [0.0; 2]));
     assert_eq!(tap_resident, tap_streamed);
     assert_eq!(streamed.streaming_stats().rt_underruns, 0);
+}
+
+#[test]
+fn streamed_warp_cache_matches_resident_input_with_reverse_and_offset() {
+    let (_dir, doc, path) = project(2);
+    for mode in [3, 5] {
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["bpm"] = json!(120);
+        manifest["master"]["automation"] = json!([{"target":6,"points":[
+            {"beat":0.0,"value":120.0},{"beat":2.0,"value":99.0}
+        ]}]);
+        manifest["tracks"][0]["audioClips"][0] = json!({
+            "sample": "paged.wav", "startBeat": 0.0, "sourceOffsetFrames": 718.25,
+            "lengthFrames": 90_000, "reversed": true, "warpEnabled": 1,
+            "warpBeats": 3.0, "warpMode": mode, "warpMarkers": [
+                {"src": 718.25, "beat": 0.0},
+                {"src": 45_001, "beat": 1.5},
+                {"src": 90_718.25, "beat": 3.0}
+            ]
+        });
+        let doc = doc.with_manifest(manifest).unwrap();
+        let mut resident = Renderer::prepare(&doc, RATE).unwrap();
+        let mut streamed = disk(&doc);
+        let frames = resident.duration_frames() as usize;
+        let expected = resident.render(frames, 701).unwrap().frames;
+        assert!(expected.iter().any(|frame| frame[0].abs() > 0.05));
+        assert!(streamed.is_sample_streaming(&path));
+        assert_eq!(streamed.render(frames, 523).unwrap().frames, expected);
+    }
+}
+
+#[test]
+fn compact_disk_loops_match_memory_in_varispeed_and_warp_modes() {
+    let (_dir, doc, _) = project(2);
+    for mode in [None, Some(3), Some(5)] {
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["bpm"] = json!(120);
+        manifest["master"]["automation"] = json!([{"target":6,"points":[
+            {"beat":0.0,"value":120.0},{"beat":2.0,"value":99.0}
+        ]}]);
+        let clip = &mut manifest["tracks"][0]["audioClips"][0];
+        clip["sourceOffsetFrames"] = json!(392.25);
+        clip["reversed"] = json!(true);
+        clip["pitchSemitones"] = json!(0.7);
+        clip["loop"] = json!({"begin": 1.0, "end": 2.45, "duration": 5.75, "offset": 0.625});
+        if let Some(mode) = mode {
+            clip["warpEnabled"] = json!(1);
+            clip["warpMode"] = json!(mode);
+            clip["warpBeats"] = json!(6.0);
+        }
+        let doc = doc.with_manifest(manifest).unwrap();
+        let mut resident = Renderer::prepare(&doc, RATE).unwrap();
+        let mut streamed = disk(&doc);
+        let frames = resident.duration_frames() as usize;
+        let expected = resident.render(frames, 651).unwrap().frames;
+        assert!(expected.iter().any(|frame| frame[0].abs() > 0.05));
+        let mut actual = vec![[0.0; 2]; frames];
+        for block in actual.chunks_mut(257) {
+            streamed.process(block);
+        }
+        assert_eq!(actual, expected, "warp mode {mode:?}");
+        assert_eq!(streamed.streaming_stats().rt_underruns, 0);
+    }
+}
+
+#[test]
+fn streamed_session_wrap_reads_its_pinned_head_after_paging_past_the_ring() {
+    let (_dir, doc, _) = project(2);
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["session"]["launchQuant"] = json!(0);
+    let track = &mut manifest["tracks"][0];
+    let duration = 6 * 24_000;
+    track["audioClips"] = json!([]);
+    track["sessionSlots"] = json!([{
+        "scene": 0, "loop": true, "lengthBeats": 6.0,
+        "audio": {"sample":"paged.wav", "sourceOffsetFrames": 2 * PAGE}
+    }]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut resident = Renderer::prepare(&doc, RATE).unwrap();
+    let mut streamed = disk(&doc);
+    for renderer in [&mut resident, &mut streamed] {
+        assert_eq!(
+            renderer.queue_slot_with_arrangement(0, 0, false).unwrap(),
+            0
+        );
+    }
+    let expected = resident.render(duration - 128, 512).unwrap().frames;
+    assert_eq!(
+        streamed.render(duration - 128, 512).unwrap().frames,
+        expected
+    );
+    let before = streamed.streaming_stats();
+    assert!(before.pages_faulted > 8);
+    let mut expected_seam = [[0.0; 2]; 256];
+    let mut actual_seam = [[0.0; 2]; 256];
+    resident.process(&mut expected_seam);
+    streamed.process(&mut actual_seam);
+    assert!(
+        expected_seam[128..]
+            .iter()
+            .any(|frame| frame[0].abs() > 0.05)
+    );
+    assert_eq!(actual_seam, expected_seam);
+    let after = streamed.streaming_stats();
+    assert_eq!(after.pages_served_sync, before.pages_served_sync);
+    assert_eq!(after.rt_underruns, 0);
 }

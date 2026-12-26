@@ -297,6 +297,17 @@ fn cv_drives_audio_rack_children_and_observes_their_live_parameter() {
     );
     assert_eq!(tap(&doc, 0, 1024, 128)[257][0], -0.5);
 
+    track["automation"] = json!([{
+        "target":2, "deviceIndex":0, "chain":0, "slot":0, "paramIndex":7,
+        "points":[{"beat":0.0, "value":0.0}]
+    }]);
+    let doc = project(
+        folder.path(),
+        json!([track.clone()]),
+        &[("audio.bin", &bytes)],
+    );
+    assert_eq!(tap(&doc, 0, 1024, 73)[257][0], -0.5);
+
     track["cvLinks"].as_array_mut().unwrap().push(json!({
         "sourceKind":1,"sourceDevice":0,"sourceChain":0,"sourceSlot":0,"sourceParam":7,
         "device":1,"param":7,

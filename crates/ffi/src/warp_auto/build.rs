@@ -477,19 +477,32 @@ fn schedule_clip(
     }
     let reference = metadata["sample"].as_str().ok_or(NotaResult::InvalidArg)?;
     let doc = engine.document();
-    let (path, audio, channels) =
-        if let Some((pcm, channels)) = doc.resident_sample(Path::new(reference)) {
-            (PathBuf::from(reference), pcm, channels)
-        } else {
-            let path = doc
-                .resolve_sample(reference)
-                .map_err(|_| NotaResult::InvalidArg)?;
-            let sample = engine.sample_by_path(&path).ok_or(NotaResult::InvalidArg)?;
-            let SampleStorage::Memory(audio) = &sample.storage else {
-                return Err(NotaResult::InvalidArg);
-            };
-            (path, audio, sample.channels)
+    let key = Path::new(reference);
+    if let Some(source) = doc.streamed_sample(key) {
+        return Clip::prepare_streamed(
+            metadata,
+            (Arc::clone(source), None),
+            source.channels,
+            rate,
+            clock,
+            true,
+            Some(&mut |request| provider.cache(id, key, request)),
+        )
+        .map(|_| ())
+        .map_err(|_| NotaResult::InvalidArg);
+    }
+    let (path, audio, channels) = if let Some((pcm, channels)) = doc.resident_sample(key) {
+        (PathBuf::from(reference), pcm, channels)
+    } else {
+        let path = doc
+            .resolve_sample(reference)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        let sample = engine.sample_by_path(&path).ok_or(NotaResult::InvalidArg)?;
+        let SampleStorage::Memory(audio) = &sample.storage else {
+            return Err(NotaResult::InvalidArg);
         };
+        (path, audio, sample.channels)
+    };
     Clip::prepare_with_warp(
         metadata,
         Arc::clone(audio),

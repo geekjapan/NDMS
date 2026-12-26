@@ -15,7 +15,7 @@ use std::{
 };
 
 use ndms_clip::{ClipPages, PAGE_FRAMES, PageObserver, PageWindow};
-use ndms_media::{Audio, WavReader};
+use ndms_media::{Audio, DiskAudio, WavReader};
 
 use crate::RenderError;
 
@@ -114,7 +114,7 @@ struct Status {
 #[derive(Clone)]
 pub(crate) enum AudioStorage {
     Memory(Arc<Audio>, u16),
-    Disk(Arc<ClipPages>, u16),
+    Disk(Arc<DiskAudio>, Option<Arc<ClipPages>>),
 }
 
 enum FileStorage {
@@ -124,7 +124,7 @@ enum FileStorage {
 
 struct Reader {
     path: PathBuf,
-    wav: WavReader,
+    wav: Arc<DiskAudio>,
 }
 
 struct Cache {
@@ -155,9 +155,9 @@ impl<'a> AudioLoader<'a> {
         &mut self,
         path: PathBuf,
         reference: &str,
-        location: &str,
-        arrangement: bool,
         prepared: Option<(&Arc<Audio>, u16)>,
+        streamed: Option<&Arc<DiskAudio>>,
+        paged: bool,
     ) -> Result<AudioStorage, RenderError> {
         let decode = |source| RenderError::SampleDecode {
             reference: reference.into(),
@@ -171,6 +171,13 @@ impl<'a> AudioLoader<'a> {
                 .unwrap_or(self.config.default);
             let storage = if let Some((audio, channels)) = prepared {
                 self.cached_memory(Arc::clone(audio), channels)
+            } else if let Some(wav) = streamed {
+                let index = self.readers.len();
+                self.readers.push(Reader {
+                    path: path.clone(),
+                    wav: Arc::clone(wav),
+                });
+                FileStorage::Disk(index)
             } else if policy == StreamingPolicy::Memory {
                 let (audio, channels) = Audio::read_with_channels(&path).map_err(decode)?;
                 self.cached_memory(Arc::new(audio), channels)
@@ -191,7 +198,7 @@ impl<'a> AudioLoader<'a> {
                     let index = self.readers.len();
                     self.readers.push(Reader {
                         path: path.clone(),
-                        wav: reader,
+                        wav: Arc::new(DiskAudio::new(reader)),
                     });
                     FileStorage::Disk(index)
                 } else {
@@ -207,23 +214,24 @@ impl<'a> AudioLoader<'a> {
             FileStorage::Memory(audio, channels) => {
                 Ok(AudioStorage::Memory(Arc::clone(audio), *channels))
             }
-            FileStorage::Disk(_) if !arrangement => Err(RenderError::Unsupported {
-                location: location.into(),
-                feature: "streaming Session audio slots".into(),
-            }),
             FileStorage::Disk(index) => {
-                if self.caches.len() == MAX_STREAMED_CLIPS {
-                    return Err(RenderError::Streaming(
-                        "too many streamed clips in one graph",
-                    ));
-                }
                 let wav = &self.readers[*index].wav;
-                let pages = Arc::new(ClipPages::new(wav.sample_rate(), wav.len()));
-                self.caches.push(Cache {
-                    reader: *index,
-                    pages: Arc::clone(&pages),
-                });
-                Ok(AudioStorage::Disk(pages, wav.channels()))
+                let pages = if paged {
+                    if self.caches.len() == MAX_STREAMED_CLIPS {
+                        return Err(RenderError::Streaming(
+                            "too many streamed clips in one graph",
+                        ));
+                    }
+                    let pages = Arc::new(ClipPages::new(wav.sample_rate, wav.frames));
+                    self.caches.push(Cache {
+                        reader: *index,
+                        pages: Arc::clone(&pages),
+                    });
+                    Some(pages)
+                } else {
+                    None
+                };
+                Ok(AudioStorage::Disk(Arc::clone(wav), pages))
             }
         }
     }
@@ -240,7 +248,7 @@ impl<'a> AudioLoader<'a> {
             memory_bytes: self.resident_bytes,
             readback: None,
         };
-        if self.caches.is_empty() {
+        if self.readers.is_empty() {
             return Ok((None, observer));
         }
         let status = Arc::new(Status::default());
@@ -260,6 +268,9 @@ impl<'a> AudioLoader<'a> {
             paths,
             pages,
         }));
+        if self.caches.is_empty() {
+            return Ok((None, observer));
+        }
         let worker = thread::Builder::new()
             .name("ndms-wav-pages".into())
             .spawn(move || service(self.readers, &self.caches, &worker_status))
@@ -295,11 +306,20 @@ impl Streams {
     }
 
     pub(crate) fn wait(&self, pages: &ClipPages, window: PageWindow) -> Result<(), RenderError> {
-        let deadline = Instant::now() + WAIT_LIMIT;
         pages.request(window, true);
+        self.wait_for(|| pages.settled(window))
+    }
+
+    pub(crate) fn prefill(&self, pages: &ClipPages, window: PageWindow) -> Result<(), RenderError> {
+        pages.request(window, false);
+        self.wait_for(|| (window.first..=window.last).all(|page| pages.resident(page)))
+    }
+
+    fn wait_for(&self, ready: impl Fn() -> bool) -> Result<(), RenderError> {
+        let deadline = Instant::now() + WAIT_LIMIT;
         loop {
             self.check_status()?;
-            if pages.settled(window) {
+            if ready() {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -318,7 +338,7 @@ impl Drop for Streams {
     }
 }
 
-fn service(mut readers: Vec<Reader>, caches: &[Cache], status: &Status) {
+fn service(readers: Vec<Reader>, caches: &[Cache], status: &Status) {
     let mut pcm = vec![[0.0; 2]; PAGE_FRAMES];
     while !status.cancelled.load(Ordering::Acquire) {
         let mut worked = false;

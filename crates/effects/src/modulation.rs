@@ -8,6 +8,7 @@ use std::f64::consts::TAU;
 use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
 
 mod auto_filter;
+pub use auto_filter::{held_value as auto_filter_sample_hold, shape as auto_filter_lfo_value};
 mod ensemble;
 mod sweep;
 
@@ -106,6 +107,7 @@ struct LfoBlock {
     span: f64,
     division: f64,
     locked: bool,
+    anchor_cycle: Option<i64>,
 }
 
 impl LfoBlock {
@@ -131,10 +133,15 @@ impl LfoBlock {
         };
         let locked = sync && playing;
         let discontinuity = clock.transport(ctx, count, spb);
-        if std::mem::take(&mut clock.restart_requested) {
-            clock.phase = 0.;
+        let anchor = if std::mem::take(&mut clock.restart_requested) {
+            Some(0.0)
         } else if discontinuity && !locked {
-            clock.phase = fraction(increment * (ctx.beat * spb));
+            Some(increment * (ctx.beat * spb))
+        } else {
+            None
+        };
+        if let Some(anchor) = anchor {
+            clock.phase = fraction(anchor);
         }
         let bar = if ctx.beats_per_bar.is_finite() && ctx.beats_per_bar > 0.0 {
             ctx.beats_per_bar.clamp(0.5, 64.0)
@@ -148,6 +155,7 @@ impl LfoBlock {
             span: bar * (division / bar - 1e-9).ceil().max(1.0),
             division,
             locked,
+            anchor_cycle: anchor.map(|cycles| cycles.floor() as i64),
         }
     }
 

@@ -236,6 +236,7 @@ impl Patch {
         let fm_filter = side(FmFilt);
         let volume = part(PartParam::Vol);
         Controls {
+            morph,
             fx: FxControls {
                 enable: part(PartParam::FxOn) >= 0.5,
                 modulation: side(ModFxOn) >= 0.5,
@@ -355,9 +356,9 @@ impl Patch {
         controls
     }
 
-    fn prepare_fx(&self, sample_rate: u32, active: bool) -> Result<Inserts, InstrumentError> {
+    fn prepare_fx(&self, sample_rate: u32) -> Result<Inserts, InstrumentError> {
         let mut enabled = [false; 5];
-        if active && self.fixed[PartParam::FxOn as usize] >= 0.5 {
+        if self.fixed[PartParam::FxOn as usize] >= 0.5 {
             for morph in [0.0, 1.0] {
                 let control =
                     self.eval(morph, 0.0, f64::from(sample_rate), &[0.0; SIDE], &[None; 4]);
@@ -383,14 +384,8 @@ struct Part {
 }
 
 impl Part {
-    fn new(
-        patch: Patch,
-        part: usize,
-        tempo: f64,
-        rate: f64,
-        layout: usize,
-    ) -> Result<Self, InstrumentError> {
-        let fx = patch.prepare_fx(rate as u32, part == 0 || layout != 0)?;
+    fn new(patch: Patch, part: usize, tempo: f64, rate: f64) -> Result<Self, InstrumentError> {
+        let fx = patch.prepare_fx(rate as u32)?;
         let controls = patch.eval(
             patch.morph(&[None; 4]),
             tempo,
@@ -453,8 +448,11 @@ pub(crate) struct Twin {
     parts: [Part; 2],
     voices: [Voice; VOICES],
     held_pitches: u128,
+    last_key: Option<u8>,
     sustain: Sustain,
-    sequence: Option<Sequence>,
+    sequence: Sequence,
+    quiet_frames: usize,
+    upper_quiet_frames: Option<usize>,
     layout: usize,
     split: u8,
     cap: usize,
@@ -486,15 +484,15 @@ impl Twin {
     ) -> Result<Self, InstrumentError> {
         let (values, patterns) = read_state(state)?;
         let global = |i: Global| values[i as usize];
-        let sequence = (global(Global::GSeqOn) >= 0.5).then(|| Sequence::new(&values, patterns));
+        let sequence = Sequence::new(&values, patterns);
         let layout = steps(global(Global::GMode), 2.0);
         let cap = 4 + steps(global(Global::GVoices), 8.0);
         let share = (2 + 2 * steps(global(Global::GShare), 4.0)).clamp(2, cap - 2);
         let rate = f64::from(sample_rate);
         let samples_per_beat = rate * 0.5;
         let parts = [
-            Part::new(Patch::new(&values, 0), 0, samples_per_beat, rate, layout)?,
-            Part::new(Patch::new(&values, 1), 1, samples_per_beat, rate, layout)?,
+            Part::new(Patch::new(&values, 0), 0, samples_per_beat, rate)?,
+            Part::new(Patch::new(&values, 1), 1, samples_per_beat, rate)?,
         ];
         let voices = std::array::from_fn(|index| {
             Voice::new(
@@ -506,8 +504,11 @@ impl Twin {
             parts,
             voices,
             held_pitches: 0,
+            last_key: None,
             sustain: Sustain::default(),
             sequence,
+            quiet_frames: 0,
+            upper_quiet_frames: None,
             layout,
             cap,
             share,
@@ -548,11 +549,13 @@ impl Twin {
         [self.wheel * self.bend_range, self.pressure, self.slide]
     }
 
-    fn start(&mut self, index: usize, part: usize, note: Note) {
-        let slice = self.slice(part);
-        let first = slice
-            .into_iter()
-            .all(|other| other == index || !self.voices[other].gate);
+    fn start(&mut self, index: usize, note: Note) {
+        let part = note.part;
+        let first = self
+            .voices
+            .iter()
+            .enumerate()
+            .all(|(other, voice)| other == index || voice.part != part || !voice.gate);
         let controls = self.parts[part].controls;
         if first {
             for (lfo, params) in self.parts[part].global_lfos.iter_mut().zip(controls.lfos) {
@@ -569,15 +572,63 @@ impl Twin {
         self.voices[index].start(index, note, self.order, controls, self.rate, expression);
     }
 
+    fn silent_hangover(&self, delay_on: bool) -> usize {
+        16384
+            + if delay_on {
+                (self.rate * 2.5) as usize
+            } else {
+                0
+            }
+    }
+
+    fn set_layout(&mut self, layout: usize) {
+        if self.layout == layout {
+            return;
+        }
+        self.layout = layout;
+        self.quiet_frames = 0;
+        self.held_pitches = 0;
+        for part in &mut self.parts {
+            part.held = Held::default();
+        }
+        for voice in &mut self.voices {
+            voice.pending = None;
+            if voice.gate {
+                voice.release(voice.release_velocity);
+            }
+        }
+        if self
+            .voices
+            .iter()
+            .any(|voice| voice.active && voice.part == 1)
+        {
+            self.upper_quiet_frames = Some(0);
+        }
+    }
+
+    fn place_note(&mut self, index: usize, note: Note, steal: bool) {
+        let voice = &mut self.voices[index];
+        if steal || (voice.active && voice.part != note.part) {
+            voice.pending = Some(note);
+            voice.fade = self.fade_length;
+            voice.gate = false;
+        } else {
+            self.start(index, note);
+        }
+    }
+
     fn note_on(&mut self, key: Key, velocity: f32) {
         if key.pitch > 127 {
             return;
         }
+        self.last_key = Some(key.pitch);
+        self.quiet_frames = 0;
         if !self.initialized {
             self.update();
         }
-        if let Some(sequence) = &mut self.sequence
-            && sequence.press(key.pitch, velocity, self.playing, self.samples_per_beat)
+        if self
+            .sequence
+            .press(key.pitch, velocity, self.playing, self.samples_per_beat)
         {
             return;
         }
@@ -594,6 +645,7 @@ impl Twin {
             let ctl = self.parts[part].controls;
             let glide = ctl.glide > 0.0 && (!ctl.glide_legato || held);
             let mut note = Note {
+                part,
                 key,
                 velocity,
                 stack: 0,
@@ -606,11 +658,12 @@ impl Twin {
                 let same = slice.clone().find(|&i| {
                     let voice = &self.voices[i];
                     voice.gate
+                        && voice.part == part
                         && !voice.sequence
                         && voice.note.pitch == key.pitch
                         && voice.pending.is_none()
                 });
-                self.allocate(part, note, same);
+                self.allocate(note, same);
                 continue;
             }
             let length = if ctl.mode == 3 { slice.len() } else { 1 };
@@ -619,7 +672,7 @@ impl Twin {
                 let index = slice.start + stack;
                 if !held || ctl.mode == 1 {
                     note.stack = stack;
-                    self.start(index, part, note);
+                    self.place_note(index, note, false);
                 } else {
                     self.voices[index].tune(key, glide);
                 }
@@ -627,8 +680,8 @@ impl Twin {
         }
     }
 
-    fn allocate(&mut self, part: usize, note: Note, same: Option<usize>) {
-        let slice = self.slice(part);
+    fn allocate(&mut self, note: Note, same: Option<usize>) {
+        let slice = self.slice(note.part);
         let index = same
             .or_else(|| {
                 slice
@@ -643,19 +696,13 @@ impl Twin {
                     })
             })
             .unwrap_or(slice.start);
-        if same.is_none() && (self.voices[index].gate || self.voices[index].pending.is_some()) {
-            self.voices[index].pending = Some(note);
-            self.voices[index].fade = self.fade_length;
-            self.voices[index].gate = false;
-        } else {
-            self.start(index, part, note);
-        }
+        let steal =
+            same.is_none() && (self.voices[index].gate || self.voices[index].pending.is_some());
+        self.place_note(index, note, steal);
     }
 
     fn sequence_events(&mut self, now: f64) {
-        let Some(sequence) = &mut self.sequence else {
-            return;
-        };
+        let sequence = &mut self.sequence;
         let mut events = [None; 64];
         let count = sequence.service(now, self.samples_per_beat, self.playing, &mut events);
         let target = sequence.target;
@@ -672,20 +719,21 @@ impl Twin {
                         pitch,
                         channel: 0,
                     };
-                    let mut note = Note {
-                        key,
-                        velocity,
-                        stack: 0,
-                        stack_len: 1,
-                        glide: false,
-                        expressions: [None; 3],
-                        sequence: true,
-                    };
                     for part in parts.clone() {
+                        let mut note = Note {
+                            part,
+                            key,
+                            velocity,
+                            stack: 0,
+                            stack_len: 1,
+                            glide: false,
+                            expressions: [None; 3],
+                            sequence: true,
+                        };
                         let slice = self.slice(part);
                         let controls = self.parts[part].controls;
                         if controls.mode == 0 {
-                            self.allocate(part, note, None);
+                            self.allocate(note, None);
                             continue;
                         }
                         let length = if controls.mode == 3 { slice.len() } else { 1 };
@@ -694,12 +742,13 @@ impl Twin {
                         note.glide = controls.glide > 0.0;
                         for stack in 0..length {
                             let index = slice.start + stack;
-                            if legato && self.voices[index].gate {
+                            if legato && self.voices[index].gate && self.voices[index].part == part
+                            {
                                 self.voices[index].tune(key, note.glide);
                                 self.voices[index].sequence = true;
                             } else {
                                 note.stack = stack;
-                                self.start(index, part, note);
+                                self.place_note(index, note, false);
                             }
                         }
                     }
@@ -725,11 +774,7 @@ impl Twin {
         if key.pitch > 127 {
             return;
         }
-        if self
-            .sequence
-            .as_mut()
-            .is_some_and(|sequence| sequence.release(key.pitch))
-        {
+        if self.sequence.release(key.pitch) {
             return;
         }
         self.held_pitches &= !(1u128 << key.pitch);
@@ -764,6 +809,18 @@ impl Twin {
         }
     }
 
+    fn release_key(&mut self, key: Key, velocity: f32) {
+        if self.sustain.defer(key) {
+            for voice in &mut self.voices {
+                if voice.gate && !voice.sequence && voice.note == key {
+                    voice.release_velocity = velocity;
+                }
+            }
+        } else {
+            self.note_off(key, velocity);
+        }
+    }
+
     fn express(&mut self, pitch: u8, key: Option<u64>, dimension: ExpressionDimension, value: f32) {
         let global = self.global_expression();
         for voice in &mut self.voices {
@@ -790,15 +847,8 @@ impl Twin {
         let rate = self.rate;
         let tempo = self.samples_per_beat;
         let (mut pad, wheel, mod_wheel) = (self.pad, self.wheel, self.mod_wheel);
-        let (motion, sequence_values) =
-            self.sequence
-                .as_ref()
-                .map_or(([None; 4], [0.0; 2]), |sequence| {
-                    (
-                        sequence.overrides(self.transport_frame, self.playing),
-                        [f32::from(sequence.gate), sequence.step_value],
-                    )
-                });
+        let motion = self.sequence.overrides(self.transport_frame, self.playing);
+        let sequence_values = [f32::from(self.sequence.gate), self.sequence.step_value];
         for &(target, value) in motion.iter().flatten() {
             let target = target.wrapping_sub(Global::GPadX as usize);
             if target < pad.len() {
@@ -806,7 +856,6 @@ impl Twin {
             }
         }
         for part_index in 0..if self.layout == 0 { 1 } else { 2 } {
-            let slice = self.slice(part_index);
             let part = &mut self.parts[part_index];
             let base = part.patch.eval(
                 part.patch.morph(&motion),
@@ -841,10 +890,11 @@ impl Twin {
                 }
             }
             let mut newest = None;
-            for voice in &mut self.voices[slice] {
-                if !voice.active {
-                    continue;
-                }
+            for voice in self
+                .voices
+                .iter_mut()
+                .filter(|voice| voice.active && voice.part == part_index)
+            {
                 for lfo in 1..3 {
                     let params = voice.controls.lfos[lfo];
                     if !params.global {
@@ -1011,9 +1061,70 @@ pub(super) fn mod_fx_preview(
     Ok(voices)
 }
 
+pub(super) fn supports_live_parameter(index: usize) -> bool {
+    index == Global::GMode as usize || automation::twin_automation_parameter_supported(index)
+}
+
 impl VoiceEngine for Twin {
+    fn editor_actions_survive_seek(&self) -> bool {
+        true
+    }
+
+    fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
+        Some(|id, _| id == 14)
+    }
+
+    fn apply_action(&mut self, action: ndms_effects::DeviceAction) {
+        if action.id == 14 {
+            self.sequence.arm_motion_record(action.index);
+        }
+    }
+
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        if index == Global::GMode as usize {
+            self.set_layout(steps(value, 2.0));
+        } else {
+            self.apply_automation(index, value);
+        }
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         self.apply_automation(index, value);
+    }
+
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        let mut scope = [0.0; 38];
+        scope[..3].copy_from_slice(&self.sequence.scope());
+        scope[24] = -1.0;
+        scope[25] = self.last_key.map_or(-1.0, f32::from);
+        for part in 0..2 {
+            let active = || {
+                self.voices
+                    .iter()
+                    .filter(|voice| voice.active && voice.part == part)
+            };
+            scope[4 + part] = active().count() as f32;
+            scope[6 + part] = self.parts[part].controls.morph;
+            let newest = active().max_by_key(|voice| voice.order);
+            for env in 0..3 {
+                let at = 26 + part * 6 + env * 2;
+                scope[at..at + 2]
+                    .copy_from_slice(&newest.map_or([4.0, 0.0], |voice| voice.envs[env].scope()));
+            }
+        }
+        for (slot, voice) in scope[8..20].iter_mut().zip(&self.voices) {
+            *slot = if voice.active {
+                voice.controls.morph
+            } else {
+                -1.0
+            };
+        }
+        for lfo in 0..3 {
+            scope[20 + lfo] = self
+                .lfo_playback(0, lfo)
+                .map_or(0.0, |position| position.phase);
+        }
+        Some(crate::SynthScope::Twin(scope))
     }
 
     fn supports_lfo_preview(&self) -> bool {
@@ -1026,9 +1137,9 @@ impl VoiceEngine for Twin {
         if params.global {
             return Some(part_state.global_lfos[lfo].playback());
         }
-        self.voices[self.slice(part)]
+        self.voices
             .iter()
-            .filter(|voice| voice.active)
+            .filter(|voice| voice.active && voice.part == part)
             .max_by_key(|voice| voice.order)
             .map(|voice| voice.lfos[lfo].playback())
     }
@@ -1072,16 +1183,10 @@ impl VoiceEngine for Twin {
                 pitch,
                 velocity: value,
             } => {
-                let key = key(note_id, pitch);
-                if !self.sustain.defer(key) {
-                    self.note_off(key, velocity(value));
-                }
+                self.release_key(key(note_id, pitch), velocity(value));
             }
             MidiEventKind::NoteOn { note_id, pitch, .. } => {
-                let key = key(note_id, pitch);
-                if !self.sustain.defer(key) {
-                    self.note_off(key, 0.0);
-                }
+                self.release_key(key(note_id, pitch), 0.0);
             }
             MidiEventKind::ControlChange {
                 controller: 64,
@@ -1089,7 +1194,12 @@ impl VoiceEngine for Twin {
             } => {
                 self.sustain.pedal(event.channel, value);
                 while let Some(key) = self.sustain.release_next() {
-                    self.note_off(key, 0.0);
+                    let release_velocity = self
+                        .voices
+                        .iter()
+                        .find(|voice| voice.gate && !voice.sequence && voice.note == key)
+                        .map_or(0.0, |voice| voice.release_velocity);
+                    self.note_off(key, release_velocity);
                 }
             }
             MidiEventKind::ControlChange {
@@ -1117,6 +1227,12 @@ impl VoiceEngine for Twin {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        let hang =
+            self.silent_hangover(self.parts.iter().any(|part| part.controls.fx.enabled()[3]));
+        if self.quiet_frames > hang && !self.sequence.needs_service(self.playing) {
+            self.transport_frame += output.len() as f64;
+            return;
+        }
         let voice_frame = VoiceFrame {
             rate: self.rate,
             oversampling: self.oversampling,
@@ -1124,65 +1240,72 @@ impl VoiceEngine for Twin {
             expression_coeff: self.expression_coefficient,
             mod_wheel: self.mod_wheel,
         };
-        let parts = if self.layout == 0 { 1 } else { 2 };
         let mut cursor = 0;
         while cursor < output.len() {
+            let parts = if self.layout == 0 && self.upper_quiet_frames.is_none() {
+                1
+            } else {
+                2
+            };
             if self.clock == 0 {
                 self.update();
             }
             let count = (CONTROL - self.clock).min(output.len() - cursor);
             let mut part_buffers = [[[0.0; 2]; CONTROL]; 2];
             for frame in 0..count {
-                if self.sequence.is_some() {
+                if self.sequence.needs_service(self.playing) {
                     self.sequence_events(self.transport_frame + frame as f64);
                 }
-                for (part, part_buffer) in part_buffers.iter_mut().enumerate().take(parts) {
-                    let mut mix = [[0.0; 2]; 2];
-                    for index in self.slice(part) {
-                        if !self.voices[index].active {
-                            continue;
-                        }
-                        let fade = if self.voices[index].fade > 0 {
-                            self.voices[index].fade -= 1;
-                            if self.voices[index].fade == 0 {
-                                if let Some(note) = self.voices[index].pending.take() {
-                                    self.voices[index]
-                                        .envs
-                                        .iter_mut()
-                                        .for_each(|env| env.level = 0.0);
-                                    self.start(index, part, note);
-                                } else {
-                                    self.voices[index].active = false;
-                                    self.voices[index].gate = false;
-                                    self.voices[index].envs =
-                                        std::array::from_fn(|_| voice::Env::default());
-                                    continue;
-                                }
-                            }
-                            if self.voices[index].fade == 0 {
-                                1.0
-                            } else {
-                                self.voices[index].fade as f32 * (1.0 / self.fade_length as f32)
-                            }
-                        } else {
-                            1.0
-                        };
-                        let lfo = self.parts[part].vibrato[self.clock];
-                        let signal = self.voices[index].tick(voice_frame, fade, lfo);
-                        for (sum, signal) in mix.iter_mut().zip(signal) {
-                            sum[0] += signal[0];
-                            sum[1] += signal[1];
-                        }
+                let mut mix = [[[0.0; 2]; 2]; 2];
+                for index in 0..self.cap {
+                    if !self.voices[index].active {
+                        continue;
                     }
+                    let fade = if self.voices[index].fade > 0 {
+                        self.voices[index].fade -= 1;
+                        if self.voices[index].fade == 0 {
+                            if let Some(note) = self.voices[index].pending.take() {
+                                let voice = &mut self.voices[index];
+                                if voice.part != note.part {
+                                    voice.active = false;
+                                }
+                                voice.envs.iter_mut().for_each(|env| env.level = 0.0);
+                                self.start(index, note);
+                            } else {
+                                self.voices[index].active = false;
+                                self.voices[index].gate = false;
+                                self.voices[index].envs =
+                                    std::array::from_fn(|_| voice::Env::default());
+                                continue;
+                            }
+                        }
+                        if self.voices[index].fade == 0 {
+                            1.0
+                        } else {
+                            self.voices[index].fade as f32 * (1.0 / self.fade_length as f32)
+                        }
+                    } else {
+                        1.0
+                    };
+
+                    let part = self.voices[index].part;
+                    let lfo = self.parts[part].vibrato[self.clock];
+                    let signal = self.voices[index].tick(voice_frame, fade, lfo);
+                    for (sum, signal) in mix[part].iter_mut().zip(signal) {
+                        sum[0] += signal[0];
+                        sum[1] += signal[1];
+                    }
+                }
+                for (part, part_buffer) in part_buffers.iter_mut().enumerate().take(parts) {
                     for (channel, output) in part_buffer[frame].iter_mut().enumerate() {
                         let signal = if self.oversampling == 2 {
                             self.parts[part].decimator[channel].tick(
-                                mix[0][channel],
-                                mix[1][channel],
+                                mix[part][0][channel],
+                                mix[part][1][channel],
                                 &STEEP,
                             )
                         } else {
-                            mix[0][channel]
+                            mix[part][0][channel]
                         };
                         *output = signal * 0.353;
                     }
@@ -1194,6 +1317,7 @@ impl VoiceEngine for Twin {
                 start_frame: self.transport_frame as u64,
                 beat: f64::NAN, // Twin's internal modulators are free running.
                 bpm: self.rate * 60.0 / self.samples_per_beat,
+                playing: false,
                 beats_per_bar: 4.0,
                 sidechain: None,
             };
@@ -1205,8 +1329,34 @@ impl VoiceEngine for Twin {
                     output[1] += sample[1];
                 }
             }
+            if parts == 2 {
+                let sounding = self
+                    .voices
+                    .iter()
+                    .any(|voice| voice.active && voice.part == 1)
+                    || part_buffers[1][..count]
+                        .iter()
+                        .flatten()
+                        .any(|sample| sample.abs() > 1e-5);
+                let hang = self.silent_hangover(self.parts[1].controls.fx.enabled()[3]);
+                self.upper_quiet_frames = if sounding {
+                    Some(0)
+                } else {
+                    self.upper_quiet_frames
+                        .map(|quiet| quiet.saturating_add(count))
+                        .filter(|&quiet| quiet <= hang)
+                };
+            }
             cursor += count;
             self.transport_frame += count as f64;
+        }
+        if !self.sequence.needs_service(self.playing)
+            && !self.voices.iter().any(|voice| voice.active)
+            && output.iter().flatten().all(|sample| sample.abs() <= 1e-5)
+        {
+            self.quiet_frames = self.quiet_frames.saturating_add(output.len());
+        } else {
+            self.quiet_frames = 0;
         }
     }
 
@@ -1220,9 +1370,9 @@ impl VoiceEngine for Twin {
         self.parts[0].reset(0);
         self.parts[1].reset(1);
         self.sustain = Sustain::default();
-        if let Some(sequence) = &mut self.sequence {
-            sequence.reset();
-        }
+        self.sequence.reset();
+        self.quiet_frames = 0;
+        self.upper_quiet_frames = None;
         self.wheel = 0.0;
         self.mod_wheel = 0.0;
         self.pressure = 0.0;
@@ -1259,9 +1409,7 @@ impl VoiceEngine for Twin {
         if (jumped || (playing && !self.playing)) && self.voices.iter().all(|voice| !voice.active) {
             self.reset();
         }
-        if let Some(sequence) = &mut self.sequence {
-            sequence.transport(self.playing, playing, jumped);
-        }
+        self.sequence.transport(self.playing, playing, jumped);
         self.transport_frame = frame;
         self.playing = playing;
     }

@@ -821,6 +821,13 @@ fn instrument_param_start(kind: i32, data: &[u8]) -> Option<usize> {
 fn instrument_bytes(child: &Child) -> Result<Vec<u8>, NotaResult> {
     match &child.payload {
         Payload::Rack(rack) => rack.encode().map_err(|_| BAD),
+        Payload::Bytes(bytes) if child.kind == 18 => {
+            ndms_instruments::twin_authoring::TwinProgram::read(
+                (!bytes.is_empty()).then_some(bytes.as_slice()),
+            )
+            .and_then(|program| program.capture_state())
+            .map_err(|_| BAD)
+        }
         Payload::Bytes(bytes) if !bytes.is_empty() || child.kind == -1 => Ok(bytes.clone()),
         Payload::Bytes(_) if child.kind == 1 => {
             Ok(include_bytes!("rack/sampler-init.bin").to_vec())
@@ -850,7 +857,7 @@ pub(crate) fn instrument_param_value(child: &Child, param: i32) -> Option<f32> {
     if data.is_empty() {
         return Some(default);
     }
-    if child.kind == 17 {
+    if matches!(child.kind, 5 | 17 | 18) {
         return ndms_instruments::parameter_values(child.kind, Some(data))
             .ok()?
             .get(param)
@@ -880,10 +887,14 @@ pub(crate) fn set_instrument_param(
     if instrument_param_default(child, param).is_none() {
         return Err(BAD);
     }
-    if child.kind == 17 {
-        let state =
-            ndms_instruments::with_parameter_value(child.kind, child.payload.bytes(), index, value)
-                .map_err(|_| BAD)?;
+    if matches!(child.kind, 5 | 17 | 18) {
+        let state = ndms_instruments::with_parameter_value(
+            child.kind,
+            child.payload.bytes().filter(|bytes| !bytes.is_empty()),
+            index,
+            value,
+        )
+        .map_err(|_| BAD)?;
         child.payload = Payload::Bytes(state);
         return Ok(());
     }
@@ -1509,6 +1520,21 @@ pub(crate) fn replace_instrument_state(
     }
     if REGISTRATIONS.iter().all(|entry| entry.kind != kind) {
         return Err(BAD);
+    }
+    if kind == 18 {
+        if let Some(bytes) = ndms_instruments::twin_authoring::TwinProgram::read(
+            chain
+                .instrument
+                .payload
+                .bytes()
+                .filter(|bytes| !bytes.is_empty()),
+        )
+        .and_then(|program| program.restored_state(bytes))
+        .map_err(|_| BAD)?
+        {
+            chain.instrument.payload = Payload::Bytes(bytes);
+        }
+        return Ok(());
     }
     let spec = 48_000;
     if kind == 1 {

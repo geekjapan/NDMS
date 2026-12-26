@@ -19,6 +19,7 @@ use crate::{
 struct Lane {
     track: i32,
     target: Target,
+    plugin_id: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +29,7 @@ struct Write {
     before: f32,
     sampled: bool,
     latch: bool,
+    controller_value: Option<f32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,6 +115,10 @@ impl WriteState {
                 continue;
             };
             let row = &mut owner.edit(&mut manifest)["automation"][index];
+            if lane.target.kind == 7 && row["suppressRead"] != true {
+                row["suppressRead"] = json!(true);
+                changed = true;
+            }
             if !list(&row["points"]).is_empty() {
                 row["points"] = json!([]);
                 changed = true;
@@ -170,6 +176,7 @@ impl TakeAutomation {
         self.lane.track == other.lane.track
             && self.lane.target.kind == other.lane.target.kind
             && self.lane.target.parameter == other.lane.target.parameter
+            && self.lane.plugin_id == other.lane.plugin_id
             && match self.identity {
                 Some(identity) => Some(identity) == other.identity,
                 None => {
@@ -184,7 +191,7 @@ impl TakeAutomation {
         ids: &[i32],
         routes: &crate::tracks::identity::RoutingIdentities,
     ) {
-        let mut target = self.lane.target;
+        let mut key = self.lane;
         if let Some(identity) = self.identity {
             let (capacity, _) = routes.activity_slots(self.lane.track);
             let Some(slot) = (0..capacity as i32)
@@ -192,7 +199,7 @@ impl TakeAutomation {
             else {
                 return;
             };
-            target.device = slot;
+            key.target.device = slot;
         }
         let owner = if self.lane.track == MASTER_TRACK_ID {
             Owner::Master
@@ -208,22 +215,22 @@ impl TakeAutomation {
         if self.before.is_none()
             && !list(&row["automation"])
                 .iter()
-                .any(|lane| target.matches(lane))
+                .any(|lane| key.matches(lane))
         {
             return;
         }
         let Ok(lanes) = list_mut(&mut row["automation"]) else {
             return;
         };
-        let current = lanes.iter().position(|lane| target.matches(lane));
+        let current = lanes.iter().position(|lane| key.matches(lane));
         match (&self.before, current) {
             (Some(before), Some(index)) => {
                 lanes[index] = before.clone();
-                lanes[index]["deviceIndex"] = json!(target.device);
+                lanes[index]["deviceIndex"] = json!(key.target.device);
             }
             (Some(before), None) => {
                 let mut before = before.clone();
-                before["deviceIndex"] = json!(target.device);
+                before["deviceIndex"] = json!(key.target.device);
                 lanes.push(before);
             }
             (None, Some(index)) => {
@@ -243,6 +250,22 @@ impl TakeAutomation {
 }
 
 impl Lane {
+    fn matches(self, row: &Value) -> bool {
+        self.target.matches(row)
+            && self.plugin_id.is_none_or(|id| {
+                row["deviceIndex"].as_i64().unwrap_or(-1) == i64::from(self.target.device)
+                    && row["pluginParamId"].as_str() == Some(id)
+            })
+    }
+
+    fn manifest_row(self) -> Value {
+        let mut row = self.target.manifest_row();
+        if let Some(id) = self.plugin_id {
+            row["pluginParamId"] = json!(id);
+        }
+        row
+    }
+
     fn find(self, manifest: &Value, index: Option<usize>) -> Option<(Owner, usize)> {
         let owner = if self.track == MASTER_TRACK_ID {
             Owner::Master
@@ -251,7 +274,7 @@ impl Lane {
         };
         let index = list(&owner.view(manifest)["automation"])
             .iter()
-            .position(|row| self.target.matches(row))?;
+            .position(|row| self.matches(row))?;
         Some((owner, index))
     }
 
@@ -271,12 +294,45 @@ impl Lane {
                 self.target.device,
                 self.target.parameter,
             ),
+            3 if self.target.device == -1 => crate::plugin_host::device::instrument_parameter(
+                engine.document(),
+                engine.track_index(self.track)?,
+                self.track,
+                self.target.parameter as usize,
+            ),
             tempo::TARGET => Some(engine.bpm().clamp(20.0, 300.0) as f32),
             _ => None,
         }
     }
 
-    fn decode(engine: &Engine, track: i32, kind: i32, device: i32, param: i32) -> Option<Self> {
+    fn decode(
+        engine: &Engine,
+        track: i32,
+        kind: i32,
+        device: i32,
+        param: i32,
+        id: &str,
+    ) -> Option<Self> {
+        if kind == 3 && device == -1 {
+            let document = engine.document();
+            let track_index = engine.track_index(track)?;
+            let parameter =
+                crate::plugin_host::device::instrument_parameter_index(document, track_index, id)?;
+            let plugin_id = crate::plugin_host::device::instrument_parameter_id(
+                document,
+                track_index,
+                parameter as usize,
+            )?;
+            return Some(Self {
+                track,
+                target: Target {
+                    kind,
+                    device,
+                    parameter,
+                },
+                plugin_id: Some(plugin_id),
+            });
+        }
         let owner = Owner::resolve(engine, track)?;
         let target = Target::resolve(
             owner,
@@ -285,7 +341,11 @@ impl Lane {
             device,
             param,
         )?;
-        let lane = Self { track, target };
+        let lane = Self {
+            track,
+            target,
+            plugin_id: None,
+        };
         lane.current(engine)?;
         Some(lane)
     }
@@ -297,14 +357,24 @@ fn change_view(engine: &mut Engine, edit: impl FnOnce(&mut WriteState)) -> Resul
     if !engine.automation_write.has_tempo_gesture() {
         engine.automation_write.held_tempo = None;
     }
-    if let Err(err) = engine.refresh_automation_view() {
+    let keep_sound = previous
+        .active
+        .iter()
+        .chain(&engine.automation_write.active)
+        .any(|write| write.controller_value.is_some());
+    if let Err(err) = engine.refresh_automation_view(keep_sound) {
         engine.automation_write = previous;
         return Err(err);
     }
     Ok(())
 }
 
-fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult> {
+fn begin(
+    engine: &mut Engine,
+    lane: Lane,
+    latch: bool,
+    controller_value: Option<f32>,
+) -> Result<(), NotaResult> {
     if engine
         .automation_write
         .active
@@ -332,7 +402,7 @@ fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult>
             }
         });
     }
-    let Some(before) = lane.current(engine) else {
+    let Some(before) = controller_value.or_else(|| lane.current(engine)) else {
         return Err(NotaResult::InvalidArg);
     };
     let owner = Owner::resolve(engine, lane.track).ok_or(NotaResult::InvalidArg)?;
@@ -342,7 +412,7 @@ fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult>
     let record = engine.automation_write.active.is_empty() && !in_take;
     if !existing {
         let edit = |manifest: &mut Value| {
-            list_mut(&mut owner.edit(manifest)["automation"])?.push(lane.target.manifest_row());
+            list_mut(&mut owner.edit(manifest)["automation"])?.push(lane.manifest_row());
             Ok(())
         };
         if in_take {
@@ -360,6 +430,7 @@ fn begin(engine: &mut Engine, lane: Lane, latch: bool) -> Result<(), NotaResult>
             before,
             sampled: false,
             latch,
+            controller_value,
         });
         if tempo {
             state.held_tempo = bpm;
@@ -449,7 +520,55 @@ pub(crate) fn finish(engine: &mut Engine) -> Result<(), NotaResult> {
     change_view(engine, |state| state.active.clear())
 }
 
+fn controller_lane(track: i32, controller: u8) -> Lane {
+    Lane {
+        track,
+        target: Target {
+            kind: 7,
+            device: -1,
+            parameter: i32::from(controller),
+        },
+        plugin_id: None,
+    }
+}
+
+pub(crate) fn has_controller_lane(engine: &Engine, track: i32, controller: u8) -> bool {
+    controller_lane(track, controller).resolve(engine).is_some()
+}
+
+pub(crate) fn move_controller(
+    engine: &mut Engine,
+    track: i32,
+    controller: u8,
+    value: f32,
+) -> Result<(), NotaResult> {
+    if !engine.automation_write.recording
+        || !engine.playing()
+        || engine
+            .track_index(track)
+            .and_then(|index| engine.track_info(index))
+            .is_none_or(|info| info.armed == 0)
+    {
+        return Ok(());
+    }
+    let lane = controller_lane(track, controller);
+    begin(engine, lane, true, Some(value))?;
+    if let Some(write) = engine
+        .automation_write
+        .active
+        .iter_mut()
+        .find(|write| write.lane == lane)
+    {
+        write.controller_value = Some(value);
+    }
+    sample_matching(engine, Some(lane))
+}
+
 pub(crate) fn sample(engine: &mut Engine) -> Result<(), NotaResult> {
+    sample_matching(engine, None)
+}
+
+fn sample_matching(engine: &mut Engine, lane: Option<Lane>) -> Result<(), NotaResult> {
     if !engine.playing() || engine.automation_write.active.is_empty() {
         return Ok(());
     }
@@ -458,9 +577,12 @@ pub(crate) fn sample(engine: &mut Engine) -> Result<(), NotaResult> {
         .automation_write
         .active
         .iter()
+        .filter(|write| lane.is_none_or(|lane| write.lane == lane))
         .filter_map(|write| {
             let (owner, index) = write.lane.resolve(engine)?;
-            let value = write.lane.current(engine)?;
+            let value = write
+                .controller_value
+                .or_else(|| write.lane.current(engine))?;
             Some((owner, index, value, write.last_beat, *write))
         })
         .collect::<Vec<_>>();
@@ -472,15 +594,20 @@ pub(crate) fn sample(engine: &mut Engine) -> Result<(), NotaResult> {
                 continue;
             }
             let (min, max) = (beat.min(last), beat.max(last));
-            pts.retain(|point| !(beat_of(point) > min && beat_of(point) <= max));
+            pts.retain(|point| {
+                let at = beat_of(point);
+                !(at > min && at <= max || write.controller_value.is_some() && at == beat)
+            });
             pts.push(point(beat, value, 0.0));
             sort(pts);
         }
         Ok(())
     })?;
     for write in &mut engine.automation_write.active {
-        write.last_beat = beat;
-        write.sampled = true;
+        if lane.is_none_or(|lane| write.lane == lane) {
+            write.last_beat = beat;
+            write.sampled = true;
+        }
     }
     Ok(())
 }
@@ -564,6 +691,7 @@ pub unsafe extern "C" fn nota_track_begin_automation_write(
         return;
     };
     access(handle, (), (), |engine| {
+        let lane = Lane::decode(engine, track, kind, device, param, &touch.parameter_id);
         if latch == 0
             && !engine
                 .automation_write
@@ -576,8 +704,8 @@ pub unsafe extern "C" fn nota_track_begin_automation_write(
         {
             engine.automation_write.touches.push((touch, gesture));
         }
-        if let Some(lane) = Lane::decode(engine, track, kind, device, param) {
-            let _ = begin(engine, lane, latch != 0);
+        if let Some(lane) = lane {
+            let _ = begin(engine, lane, latch != 0, None);
         }
     });
 }
@@ -597,7 +725,7 @@ pub unsafe extern "C" fn nota_track_end_automation_write(
         return;
     };
     access(handle, (), (), |engine| {
-        if let Some(lane) = Lane::decode(engine, track, kind, device, param) {
+        if let Some(lane) = Lane::decode(engine, track, kind, device, param, &touch.parameter_id) {
             let _ = end(engine, lane);
         }
         if let Some(index) = engine

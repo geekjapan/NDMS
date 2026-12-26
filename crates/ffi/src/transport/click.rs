@@ -272,17 +272,9 @@ impl Runtime {
                 .map_err(|_| NotaResult::Unknown)?;
         }
         if !output.is_empty() {
-            engine.render_arrangement(output, cue.as_deref_mut())?;
+            engine.render_arrangement(output, cue.as_deref_mut(), self.loop_record_replace)?;
         }
         if engine.playing() {
-            if !output.is_empty() {
-                crate::recording::advance_arrangement(
-                    engine,
-                    song_start,
-                    output.len(),
-                    self.loop_record_replace,
-                );
-            }
             self.preview = None;
             if inline_click {
                 self.refresh_meter(engine)?;

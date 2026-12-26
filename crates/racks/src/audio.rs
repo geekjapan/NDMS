@@ -126,6 +126,16 @@ impl AudioRack {
         })
     }
 
+    pub fn needs_stopped_idle_render(&self) -> bool {
+        self.chains.iter().any(|chain| {
+            chain.active
+                && chain
+                    .devices
+                    .iter()
+                    .any(AudioChild::needs_stopped_idle_render)
+        })
+    }
+
     pub fn readback(&self) -> Option<&RackReadback> {
         self.readback.as_ref()
     }
@@ -325,6 +335,16 @@ impl AudioRack {
         }
     }
 
+    pub fn set_chain_midi_key(&mut self, chain: usize, slot: usize, key: ndms_effects::MidiKey) {
+        if let Some(AudioChild::Effect(device)) = self
+            .chains
+            .get_mut(chain)
+            .and_then(|chain| chain.devices.get_mut(slot))
+        {
+            device.set_midi_key(key);
+        }
+    }
+
     pub fn process_with_sidechains<'a>(
         &mut self,
         frames: &mut [Frame],
@@ -448,6 +468,10 @@ impl PreparedChain {
 }
 
 impl AudioChild {
+    pub(crate) fn needs_stopped_idle_render(&self) -> bool {
+        matches!(self, Self::Effect(effect) if effect.needs_stopped_idle_render())
+    }
+
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
             Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),

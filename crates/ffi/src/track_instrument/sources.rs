@@ -17,6 +17,8 @@ use crate::{NotaEngine, NotaResult, access, guarded, state::Engine};
 use super::{BAD, GRAIN, RHYTHM, SAMPLER, matching_track, sampler_state, text};
 
 const RHYTHM_VOICES: i32 = 8;
+const SELECT_RHYTHM_VOICE: i32 = 5;
+const AUDITION_RHYTHM_VOICE: i32 = 8;
 const SET_RHYTHM_SOURCE: i32 = 6;
 
 static SAMPLE_ROOTS: LazyLock<Mutex<BTreeMap<String, PathBuf>>> =
@@ -246,27 +248,29 @@ pub unsafe extern "C" fn nota_track_rhythm_set_voice_sample(
         if !(0..RHYTHM_VOICES).contains(&voice) {
             return 0;
         }
-        i32::from(
-            engine
-                .edit_with_resident_sample(Path::new(path), |doc, asset| {
-                    if asset.frame_count() == 0 {
-                        return Err(BAD);
-                    }
-                    let reference = asset.path.to_str().ok_or(BAD)?;
-                    let samples = rhythm_samples(&mut doc["tracks"][track]["instrument"])?;
-                    let next = json!({"voice":voice,"sample":reference,"synth":false});
-                    if let Some(current) = samples
-                        .iter_mut()
-                        .find(|item| item["voice"].as_i64() == Some(i64::from(voice)))
-                    {
-                        *current = next;
-                    } else {
-                        samples.push(next);
-                    }
-                    Ok(())
-                })
-                .is_ok(),
-        )
+        let loaded = engine
+            .edit_with_resident_sample(Path::new(path), |doc, asset| {
+                if asset.frame_count() == 0 {
+                    return Err(BAD);
+                }
+                let reference = asset.path.to_str().ok_or(BAD)?;
+                let samples = rhythm_samples(&mut doc["tracks"][track]["instrument"])?;
+                let next = json!({"voice":voice,"sample":reference,"synth":false});
+                if let Some(current) = samples
+                    .iter_mut()
+                    .find(|item| item["voice"].as_i64() == Some(i64::from(voice)))
+                {
+                    *current = next;
+                } else {
+                    samples.push(next);
+                }
+                Ok(())
+            })
+            .is_ok();
+        if loaded {
+            engine.mark_rhythm_edit(track);
+        }
+        i32::from(loaded)
     })
 }
 
@@ -326,13 +330,37 @@ pub extern "C" fn nota_track_instrument_action(
     iarg: i32,
     farg: f32,
 ) {
-    if action != SET_RHYTHM_SOURCE || !(0..RHYTHM_VOICES).contains(&iarg) || !farg.is_finite() {
+    if !farg.is_finite() {
         return;
     }
     access(handle, (), (), |engine| {
-        let Ok(track) = matching_track(engine, track, RHYTHM) else {
+        let Ok(index) = matching_track(engine, track, RHYTHM) else {
+            super::twin::action(engine, track, -1, -1, action, iarg, farg);
             return;
         };
+        if action != SELECT_RHYTHM_VOICE && action != AUDITION_RHYTHM_VOICE {
+            engine.mark_rhythm_edit(index);
+        }
+        if action != SET_RHYTHM_SOURCE && action != AUDITION_RHYTHM_VOICE {
+            crate::instruments::rhythm::pattern_action(engine, track, index, action, iarg, farg);
+            return;
+        }
+        if !(0..RHYTHM_VOICES).contains(&iarg) {
+            return;
+        }
+        let track = index;
+        if action == AUDITION_RHYTHM_VOICE {
+            if engine.instrument_readback().is_none() {
+                let _ = engine.session_renderer();
+            }
+            if let Some(actions) = engine
+                .instrument_readback()
+                .and_then(|read| read.instrument_actions(track))
+            {
+                actions.enqueue(action, iarg, farg);
+            }
+            return;
+        }
         let _ = engine.edit_live_manifest(|doc| {
             if let Some(samples) = doc["tracks"][track]["instrument"]["voiceSamples"].as_array_mut()
                 && let Some(sample) = samples
@@ -344,4 +372,26 @@ pub extern "C" fn nota_track_instrument_action(
             Ok(())
         });
     });
+}
+
+#[test]
+fn rhythm_scope_revision_is_per_track_and_ignores_selection_and_preview() {
+    use super::{nota_engine_add_rhythm_track, sounding::nota_track_instrument_scope};
+
+    let handle = crate::nota_engine_create();
+    let first = nota_engine_add_rhythm_track(handle);
+    let second = nota_engine_add_rhythm_track(handle);
+    let revision = |id| {
+        let mut values = [0.0; 3];
+        let count = unsafe { nota_track_instrument_scope(handle, id, values.as_mut_ptr(), 3) };
+        assert_eq!(count, 3);
+        values[2]
+    };
+    assert_eq!(revision(first), 0.0);
+    for (action, expected) in [(0, 1.), (5, 1.), (8, 1.), (3, 2.), (7, 3.), (9, 4.)] {
+        nota_track_instrument_action(handle, first, action, 1, 0.75);
+        assert_eq!(revision(first), expected);
+        assert_eq!(revision(second), 0.0);
+    }
+    crate::nota_engine_destroy(handle);
 }

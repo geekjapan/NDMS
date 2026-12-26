@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use ndms_effects::{Effect, Frame, ProcessContext, Sidechain};
+use ndms_effects::{Effect, Frame, MidiKey, ProcessContext, Sidechain};
 use serde_json::json;
 
 struct Tracked;
@@ -55,6 +55,7 @@ fn context(start: usize, rate: u32, sidechain: Option<&[Frame]>) -> ProcessConte
         start_frame: start as u64,
         beat,
         bpm,
+        playing: beat.is_finite(),
         beats_per_bar,
         sidechain: sidechain.map(|frames| Sidechain {
             frames,
@@ -151,18 +152,37 @@ fn legacy_states_and_latency() {
     process(&mut shift, &mut output, context(1024, 96_000, None));
     assert_eq!(output[520], [0.25, -0.2]);
 
-    let midi = json!({"builtinKind": 10, "params": [0,0,0,0,0,0,0,0,1]});
-    assert!(
-        Effect::prepare(&midi, SAMPLE_RATE, 128)
-            .unwrap_err()
-            .to_string()
-            .contains("MIDI")
-    );
     for kind in [10, 11, 19] {
         assert!(
             Effect::prepare_with_state(&json!({"builtinKind": kind}), Some(&[1]), SAMPLE_RATE, 128)
                 .is_err()
         );
+    }
+}
+
+#[test]
+fn auto_shift_follows_the_routed_target_and_releases_it() {
+    let mut effect = prepare(10, &[0., 0., 1., 0., 0., 1., 1., 0., 1.], SAMPLE_RATE);
+    let observer = effect.enable_observation().unwrap();
+    let mut scope = [0.0; 1184];
+    for (block, pitch) in [Some(71), None, None].into_iter().enumerate() {
+        if block == 2 {
+            effect.set_parameter(31, 0.0); // Disable the default pitch latch.
+        }
+        effect.set_midi_key(MidiKey::Tuning {
+            pitch,
+            mask: pitch.map_or(0, |n| 1 << (n % 12)),
+        });
+        // All three phases must precede the input fixture's silent interval.
+        for i in 0..8 {
+            let start = (block * 8 + i) * 1024;
+            let mut audio: [Frame; 1024] =
+                std::array::from_fn(|i| signal(10, start + i, SAMPLE_RATE, false));
+            process(&mut effect, &mut audio, context(start, SAMPLE_RATE, None));
+        }
+        assert!(observer.read_scope(&mut scope) >= 32);
+        assert!((scope[0] - 69.0).abs() < 1.0);
+        assert_eq!(scope[1], if block < 2 { 71.0 } else { 0.0 });
     }
 }
 
@@ -416,11 +436,14 @@ fn shutter_map_preserves_gate_audio() {
     assert_eq!(left, right);
 
     map[24] = 1.0;
-    let device = json!({"builtinKind": 19, "params": map});
-    assert!(
-        Effect::prepare(&device, 8_000, 128)
-            .unwrap_err()
-            .to_string()
-            .contains("MIDI")
-    );
+    let mut retrigger = prepare(19, &map, 8_000);
+    let observer = retrigger.enable_observation().unwrap();
+    let mut scope = [0.0; 416];
+    process(&mut retrigger, &mut left, context(0, 8_000, None));
+    retrigger.set_midi_key(MidiKey::Trigger(true));
+    for i in 1..=2 {
+        process(&mut retrigger, &mut right, context(i * 1024, 8_000, None));
+        assert_eq!(observer.read_scope(&mut scope), 416);
+        assert!((scope[408] - i as f32 * 1024.0 / 16_000.0).abs() < 1e-6);
+    }
 }

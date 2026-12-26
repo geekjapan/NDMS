@@ -126,6 +126,7 @@ fn six_native_chains_render_on_workers_with_serial_pcm_and_readback() {
                 start_frame: cursor,
                 beat: cursor as f64 * 2.0 / f64::from(rate),
                 bpm: 120.0,
+                playing: true,
                 beats_per_bar: 4.0,
                 sidechain: None,
             };

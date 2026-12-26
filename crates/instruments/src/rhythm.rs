@@ -30,6 +30,10 @@ const BANK: usize = MACRO + 8;
 const BANK_SWITCH: usize = BANK + 1;
 const COUNT: usize = BANK_SWITCH + 1;
 
+pub(crate) fn supports_live_parameter(index: usize) -> bool {
+    matches!(index, BANK | BANK_SWITCH | VOLUME)
+}
+
 const fn param(id: &'static str, default: f32, units: &'static str) -> Parameter {
     Parameter { id, default, units }
 }
@@ -597,11 +601,14 @@ pub(crate) struct Rhythm {
     pads: [Pad; PADS],
     effects: [Vec<(usize, Effect)>; PADS],
     effect_pads: [bool; PADS],
-    part_buffers: [Option<Vec<Frame>>; PADS],
+    part_buffers: [Option<[Vec<Frame>; 2]>; PADS],
     part_at: usize,
     frame: u64,
     pattern: Pattern,
+    flashes: [f32; PADS],
     bank: usize,
+    play_bank: usize,
+    switch_at_pattern: bool,
     swing: f64,
     humanize: f32,
     accent: f32,
@@ -609,12 +616,14 @@ pub(crate) struct Rhythm {
     glue: f32,
     glue_coeffs: [f32; 3],
     glue_reduction: f32,
+    glue_peak: f32,
     glue_average: f32,
     rate: f64,
     samples_per_beat: f64,
     beat: f64,
     playing: bool,
     last_step: Option<i64>,
+    last_triggered_step: Option<i64>,
     armed: bool,
     rng: u32,
 }
@@ -713,7 +722,10 @@ impl Rhythm {
             part_at: 0,
             frame: 0,
             pattern,
+            flashes: [0.0; PADS],
             bank: (values[BANK] * 3.0).round() as usize,
+            play_bank: (values[BANK] * 3.0).round() as usize,
+            switch_at_pattern: values[BANK_SWITCH] >= 0.5,
             swing: f64::from(values[SWING]) * 0.5,
             humanize: values[HUMANIZE],
             accent: 1.0 + values[ACCENT],
@@ -721,18 +733,30 @@ impl Rhythm {
             glue: values[GLUE],
             glue_coeffs,
             glue_reduction: 0.0,
+            glue_peak: 0.0,
             glue_average: 0.0,
             rate,
             samples_per_beat: rate * 0.5,
             beat: 0.0,
             playing: false,
             last_step: None,
+            last_triggered_step: None,
             armed: true,
             rng: SEED,
         })
     }
 
+    pub(crate) fn continue_pattern_from(&mut self, previous: &Self) {
+        self.play_bank = previous.play_bank;
+        self.last_step = previous.last_step;
+        self.last_triggered_step = previous.last_triggered_step;
+        self.armed = previous.armed;
+        self.rng = previous.rng;
+        self.playing = previous.playing;
+    }
+
     fn trigger(&mut self, index: usize, velocity: f32) {
+        self.flashes[index] = 1.0;
         self.pads[index].trigger(velocity);
         if index == 4 {
             self.pads[5].voice.active = false;
@@ -752,8 +776,16 @@ impl Rhythm {
             return;
         }
         self.armed = false;
+        let previous = self.last_triggered_step.replace(step);
+        if !self.switch_at_pattern
+            || previous.is_none_or(|last| {
+                step < last || step.div_euclid(STEPS as i64) != last.div_euclid(STEPS as i64)
+            })
+        {
+            self.play_bank = self.bank;
+        }
         for index in 0..PADS {
-            let event = self.pattern[self.bank][index][column];
+            let event = self.pattern[self.play_bank][index][column];
             if !event.on {
                 continue;
             }
@@ -796,28 +828,88 @@ impl Rhythm {
 }
 
 impl VoiceEngine for Rhythm {
+    fn rhythm_mut(&mut self) -> Option<&mut Rhythm> {
+        Some(self)
+    }
+
+    fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
+        Some(|action, voice| action == 8 && (0..PADS as i32).contains(&voice))
+    }
+
+    fn apply_action(&mut self, action: ndms_effects::DeviceAction) {
+        if action.id == 8 && (0..PADS as i32).contains(&action.index) {
+            self.trigger(action.index as usize, action.value.clamp(0.0, 1.0));
+        }
+    }
+
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        self.set_automated_parameter(index, value);
+    }
+
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        let mut values = [0.0; crate::scope::RHYTHM_SCOPE_VALUES];
+        values[0] = self
+            .last_step
+            .filter(|_| self.playing)
+            .map_or(-1.0, |step| step.rem_euclid(STEPS as i64) as f32);
+        values[1] = if self.playing && self.switch_at_pattern {
+            self.play_bank
+        } else {
+            self.bank
+        } as f32;
+        values[3] = self.active_voices().unwrap_or_default() as f32;
+        values[4] = self.glue_peak;
+        values[5..5 + PADS].copy_from_slice(&self.flashes);
+        for (index, pad) in self.pads.iter().enumerate() {
+            values[5 + PADS + index] = pad
+                .sample
+                .as_ref()
+                .filter(|s| pad.voice.active && !s.audio.frames.is_empty())
+                .map_or(-1.0, |s| {
+                    (pad.voice.position / s.audio.frames.len() as f64) as f32
+                });
+        }
+        Some(crate::SynthScope::Rhythm(values))
+    }
+
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        match index {
+            VOLUME => self.volume = value * 1.2,
+            BANK => self.bank = (value * 3.0).round() as usize,
+            BANK_SWITCH => self.switch_at_pattern = value >= 0.5,
+            _ => {}
+        }
+    }
+
     fn enable_part_tap(&mut self, part: usize, block: usize) -> Result<(), InstrumentError> {
         let buffer = self
             .part_buffers
             .get_mut(part)
             .ok_or(InstrumentError::Invalid("Rhythm pad"))?;
         if buffer.is_none() {
-            let mut frames = Vec::new();
-            frames
-                .try_reserve_exact(block)
-                .map_err(|_| InstrumentError::Invalid("Rhythm part buffer size"))?;
-            frames.resize(block, [0.0; 2]);
-            *buffer = Some(frames);
+            let allocate = || -> Result<Vec<Frame>, InstrumentError> {
+                let mut frames = Vec::new();
+                frames
+                    .try_reserve_exact(block)
+                    .map_err(|_| InstrumentError::Invalid("Rhythm part buffer size"))?;
+                frames.resize(block, [0.0; 2]);
+                Ok(frames)
+            };
+            *buffer = Some([allocate()?, allocate()?]);
         }
         Ok(())
     }
 
     fn begin_part_block(&mut self) {
+        self.glue_peak = 0.0;
+        for flash in &mut self.flashes {
+            *flash *= 0.6;
+        }
         self.part_at = 0;
     }
 
-    fn part_output(&self, part: usize) -> Option<&[Frame]> {
-        let frames = self.part_buffers.get(part)?.as_ref()?;
+    fn part_output(&self, part: usize, pre: bool) -> Option<&[Frame]> {
+        let frames = &self.part_buffers.get(part)?.as_ref()?[usize::from(!pre)];
         Some(&frames[..self.part_at.min(frames.len())])
     }
 
@@ -836,7 +928,10 @@ impl VoiceEngine for Rhythm {
                     self.trigger(index, velocity(volume));
                 }
             }
-            MidiEventKind::AllNotesOff => self.release_for_playback_seek(),
+            MidiEventKind::AllNotesOff => self
+                .pads
+                .iter_mut()
+                .for_each(|pad| pad.voice.active = false),
             _ => {}
         }
     }
@@ -875,26 +970,34 @@ impl VoiceEngine for Rhythm {
                 start_frame: self.frame,
                 beat: if self.playing { self.beat } else { f64::NAN },
                 bpm: self.rate * 60.0 / self.samples_per_beat,
+                playing: self.playing,
                 beats_per_bar: 4.0,
                 sidechain: None,
             };
             for (index, (chain, buffer)) in
                 self.effects.iter_mut().zip(&mut pad_buffers).enumerate()
             {
-                let tap = &mut self.part_buffers[index];
+                let tap = self.part_buffers[index].as_mut();
                 if chain.is_empty() && tap.is_none() {
                     continue;
                 }
-                for (_, effect) in chain {
-                    effect.process(&mut buffer[..output.len()], context);
-                }
-                if let Some(tap) = tap {
+                let write_tap = |tap: &mut [Frame], buffer: &[Frame]| {
                     let start = self.part_at.min(tap.len());
                     let end = self.part_at.saturating_add(output.len()).min(tap.len());
-                    for (destination, source) in tap[start..end].iter_mut().zip(&*buffer) {
+                    for (destination, source) in tap[start..end].iter_mut().zip(buffer) {
                         *destination =
                             source.map(|sample| if sample.is_finite() { sample } else { 0.0 });
                     }
+                };
+                let post = tap.map(|[pre, post]| {
+                    write_tap(pre, buffer);
+                    post
+                });
+                for (_, effect) in chain {
+                    effect.process(&mut buffer[..output.len()], context);
+                }
+                if let Some(post) = post {
+                    write_tap(post, buffer);
                 }
                 for (mix, buffer) in mix[..output.len()].iter_mut().zip(buffer) {
                     for (mixed, processed) in mix.iter_mut().zip(buffer) {
@@ -907,6 +1010,7 @@ impl VoiceEngine for Rhythm {
             for (frame, mut mixed) in output.iter_mut().zip(mix) {
                 if self.glue > 0.001 {
                     mixed = self.compress(mixed);
+                    self.glue_peak = self.glue_peak.max(self.glue_reduction);
                 }
                 frame[0] += mixed[0] * self.volume;
                 frame[1] += mixed[1] * self.volume;
@@ -922,6 +1026,8 @@ impl VoiceEngine for Rhythm {
     }
 
     fn release_for_playback_seek(&mut self) {
+        self.last_step = None;
+        self.last_triggered_step = None;
         for pad in &mut self.pads {
             pad.voice.active = false;
         }
@@ -940,9 +1046,12 @@ impl VoiceEngine for Rhythm {
         self.beat = 0.0;
         self.playing = false;
         self.last_step = None;
+        self.last_triggered_step = None;
         self.armed = true;
+        self.flashes.fill(0.0);
         self.rng = SEED;
         self.glue_reduction = 0.0;
+        self.glue_peak = 0.0;
         self.glue_average = 0.0;
     }
 

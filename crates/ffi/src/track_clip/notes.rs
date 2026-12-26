@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use ndms_project::MidiNoteValues;
 use ndms_recording::EXPRESSION_FIELDS;
 use serde_json::{Value, json};
 use std::ptr;
@@ -97,24 +98,24 @@ pub(crate) fn decode_notes(e: &Engine, notes: &[NotaNoteData]) -> Result<Vec<Val
 }
 
 pub(crate) fn encode_notes(notes: &Value) -> impl Iterator<Item = NotaNoteData> + '_ {
-    notes.as_array().into_iter().flatten().map(|n| {
-        let int = |field: &str| {
-            n[field]
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .unwrap_or(0)
-        };
-        let num = |field: &str, default: f64| n[field].as_f64().unwrap_or(default);
-        NotaNoteData {
-            pitch: int("pitch"),
-            start_beat: num("start", 0.0),
-            length_beats: num("length", 0.0),
-            velocity: num("velocity", 1.0) as f32,
-            expr_id: int("ndmsAbiExprId"),
-            articulation_id: int("articulation"),
-            muted: i32::from(n["muted"].as_bool().unwrap_or(false)),
-        }
-    })
+    notes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|note| encode_note(note, MidiNoteValues::from_manifest_note(note)))
+}
+
+fn encode_note(note: &Value, values: MidiNoteValues) -> NotaNoteData {
+    let int = |value: Option<i64>| value.and_then(|n| i32::try_from(n).ok()).unwrap_or(0);
+    NotaNoteData {
+        pitch: int(values.pitch),
+        start_beat: values.start.unwrap_or(0.0),
+        length_beats: values.length.unwrap_or(0.0),
+        velocity: values.velocity.unwrap_or(1.0) as f32,
+        expr_id: int(note["ndmsAbiExprId"].as_i64()),
+        articulation_id: int(note["articulation"].as_i64()),
+        muted: i32::from(note["muted"].as_bool().unwrap_or(false)),
+    }
 }
 
 fn expr(e: &Engine, id: i32) -> Option<&[NotaExprPoint]> {
@@ -246,14 +247,28 @@ pub unsafe extern "C" fn nota_clip_get_notes(
         return 0;
     }
     access(engine, 0, 0, |e| {
-        let Some(clip) = arrangement(e, track, clip, "midiClips") else {
+        let (Some(track), Ok(clip)) = (e.track_index(track), index(clip)) else {
+            return 0;
+        };
+        let document = e.document();
+        let notes = &document.manifest()["tracks"][track]["midiClips"][clip]["notes"];
+        let Some(rows) = notes.as_array() else {
             return 0;
         };
         let mut count = 0;
-        for n in encode_notes(&clip["notes"]).take(capacity as usize) {
+        let mut write = |note| {
             // SAFETY: Count is bounded by the provided output capacity.
-            unsafe { ptr::write(output.add(count), n) };
+            unsafe { ptr::write(output.add(count), note) };
             count += 1;
+        };
+        if rows.len() <= capacity as usize
+            && let Some(values) = document.arrangement_midi_note_values(track, clip)
+        {
+            rows.iter()
+                .zip(values)
+                .for_each(|(row, values)| write(encode_note(row, values)));
+        } else {
+            encode_notes(notes).take(capacity as usize).for_each(write);
         }
         count as i32
     })
@@ -332,4 +347,51 @@ pub unsafe extern "C" fn nota_note_expr_points(
         unsafe { ptr::copy_nonoverlapping(points.as_ptr(), output, count) };
         count as i32
     })
+}
+
+#[cfg(test)]
+#[test]
+fn clip_note_read_preserves_ffi_defaults_and_prefix() {
+    use std::mem::MaybeUninit;
+
+    let engine = crate::nota_engine_create();
+    let track = crate::access(engine, -1, -1, |engine| {
+        engine
+            .add_track_row(json!({"type":1,"midiClips":[{"notes":[
+                {"pitch":60,"start":0.25,"length":0.5,"velocity":0.125,
+                 "ndmsAbiExprId":3,"articulation":8,"muted":true},
+                {"pitch":61.0,"start":null,"length":"bad","velocity":null,
+                 "ndmsAbiExprId":4294967296_u64,"articulation":-2}
+            ]}]}))
+            .unwrap()
+    });
+    assert!(track >= 0);
+    let mut prefix: MaybeUninit<NotaNoteData> = MaybeUninit::uninit();
+    let mut full = [MaybeUninit::<NotaNoteData>::uninit(); 2];
+    let fields = |n: NotaNoteData| {
+        (
+            n.pitch,
+            n.start_beat,
+            n.length_beats,
+            n.velocity,
+            n.expr_id,
+            n.articulation_id,
+            n.muted,
+        )
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            unsafe { nota_clip_get_notes(engine, track, 0, prefix.as_mut_ptr(), 1) },
+            1
+        );
+        assert_eq!(
+            unsafe { nota_clip_get_notes(engine, track, 0, full.as_mut_ptr().cast(), 2) },
+            2
+        );
+        let [first, second] = full.map(|note| unsafe { note.assume_init() });
+        assert_eq!(fields(unsafe { prefix.assume_init() }), fields(first));
+        assert_eq!(fields(first), (60, 0.25, 0.5, 0.125, 3, 8, 1));
+        assert_eq!(fields(second), (0, 0., 0., 1., 0, -2, 0));
+    }
+    crate::nota_engine_destroy(engine);
 }

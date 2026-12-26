@@ -227,17 +227,24 @@ fn start_request(
                         start_beat: next.start_beat,
                         ..press.note
                     },
+                    token: None,
+                    down: true,
                     expression: Default::default(),
                 })
             })
             .collect();
-        take.midi.push(MidiLane {
+        let mut lane = MidiLane {
             track,
             capturing: true,
             held,
             notes: Vec::new(),
             controllers: Vec::new(),
-        });
+        };
+        if !next.awaiting_count_in {
+            super::controller::seed_held_pedals(engine, &mut lane, take.pass, next.start_beat);
+        }
+        super::routed::seed(engine, &mut lane, next.start_beat, true)?;
+        take.midi.push(lane);
     }
     engine.recording.take = Some(take);
     engine.recording.start_status = 0;
@@ -325,10 +332,14 @@ pub(crate) fn finish_count_in(engine: &mut Engine) -> Result<(), NotaResult> {
     next.start_frame = engine.frame();
     next.start_beat = engine.position();
     activate(engine, &mut next, true, false)?;
-    if let Some(take) = &mut engine.recording.take
-        && let Some(target) = take.slots.iter_mut().find(|slot| slot.track == next.track)
-    {
-        *target = next;
+    if let Some(mut take) = engine.recording.take.take() {
+        if let Some(target) = take.slots.iter_mut().find(|slot| slot.track == next.track) {
+            *target = next;
+            if let Some(lane) = take.midi.iter_mut().find(|lane| lane.track == next.track) {
+                super::controller::seed_held_pedals(engine, lane, take.pass, next.start_beat);
+            }
+        }
+        engine.recording.take = Some(take);
     }
     Ok(())
 }
@@ -839,7 +850,7 @@ pub(crate) fn self_test() -> Result<bool, NotaResult> {
                 .is_some_and(|asset| asset.frame_count() == 4_410)
     });
     let mut output = [[0.0; 2]; 2_048];
-    engine.render_arrangement(&mut output, None)?;
+    engine.render_arrangement(&mut output, None, false)?;
     let power = output.iter().map(|frame| frame[0] * frame[0]).sum::<f32>() / output.len() as f32;
     Ok(materialized && power.sqrt() > 0.01)
 }
@@ -870,7 +881,7 @@ mod tests {
         assert_eq!(provisional_length(&engine, track, 0), Some(4.0));
         assert!(session::slot(&engine, track, 0).is_none());
         engine
-            .render_arrangement(&mut [[0.0; 2]; 128], None)
+            .render_arrangement(&mut [[0.0; 2]; 128], None, false)
             .unwrap();
         stop(&mut engine, None, true).unwrap();
         let clip = session::slot(&engine, track, 0).unwrap();
@@ -901,11 +912,11 @@ mod tests {
             .queue_slot_immediate(index, 1)
             .unwrap();
         let mut block = [[0.0; 2]; 128];
-        engine.render_arrangement(&mut block, None).unwrap();
+        engine.render_arrangement(&mut block, None, false).unwrap();
         let mut render_through = |engine: &mut Engine, boundary| {
             let blocks = (boundary - engine.frame()) / block.len() as u64 + 1;
             for _ in 0..blocks {
-                engine.render_arrangement(&mut block, None).unwrap();
+                engine.render_arrangement(&mut block, None, false).unwrap();
             }
             assert!(engine.frame() > boundary);
         };

@@ -7,6 +7,7 @@ pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
 pub use builtin_actions::{LevelMeasurement, accepts_builtin_action, builtin_actions};
 mod auto_pan;
+pub use auto_pan::orbit_lfo_preview;
 mod color;
 #[path = "dynamics/compressor/observer.rs"]
 mod compressor_observer;
@@ -18,6 +19,7 @@ mod eq;
 mod eq3;
 mod metadata;
 mod modulation;
+pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
 mod spectral;
@@ -29,11 +31,12 @@ use thiserror::Error;
 pub use compressor_observer::{COMPRESSOR_SCOPE_CAPACITY, CompressorObserver};
 pub use delay::reverb_comb_wrap_selftest;
 pub use metadata::{
-    ParameterInfo, builtin_accepts_midi_key, builtin_accepts_sidechain, builtin_parameters,
+    MidiKeyMode, ParameterInfo, builtin_accepts_midi_key, builtin_accepts_sidechain,
+    builtin_default_sidechain_tap_pre, builtin_midi_key_mode, builtin_parameters,
 };
 pub use observation::{
     CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,
-    EffectObserver, LayerWaves, ScopeLayout,
+    EffectObserver, LayerWaves, LfoReadback, ScopeLayout,
 };
 
 pub type Frame = [f32; 2];
@@ -52,6 +55,7 @@ pub struct ProcessContext<'a> {
     pub start_frame: u64,
     pub beat: f64,
     pub bpm: f64,
+    pub playing: bool,
     pub beats_per_bar: f64,
     pub sidechain: Option<Sidechain<'a>>,
 }
@@ -104,6 +108,23 @@ pub enum EffectError {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MidiNoteKey {
+    pub pitch: Option<u8>,
+    /// Signed pitch-wheel value with zero at center.
+    pub wheel: f32,
+    /// The pitch that began a new held-note group on this sample, before glide.
+    pub onset: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MidiKey {
+    PitchClasses(u16),
+    Note(MidiNoteKey),
+    Tuning { pitch: Option<u8>, mask: u16 },
+    Trigger(bool),
+}
+
 pub trait Processor: Send {
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
@@ -114,6 +135,12 @@ pub trait Processor: Send {
     /// Set the held pitch classes for the next processing span on the audio thread.
     /// None means no route; Some(0) means a routed but empty key.
     fn set_midi_key_mask(&mut self, _mask: Option<u16>) {}
+
+    fn set_midi_key(&mut self, key: MidiKey) {
+        if let MidiKey::PitchClasses(mask) = key {
+            self.set_midi_key_mask(Some(mask));
+        }
+    }
 
     fn supports_parameter(&self, index: u32) -> bool {
         index < self.parameter_count()
@@ -140,6 +167,11 @@ pub trait Processor: Send {
     }
 
     fn enable_scope_sampling(&mut self) {}
+
+    /// Whether an idle stopped instrument should keep running this insert.
+    fn needs_stopped_idle_render(&self) -> bool {
+        false
+    }
 
     fn scope_cpu_index(&self) -> Option<usize> {
         None
@@ -171,6 +203,10 @@ pub trait Processor: Send {
 
     fn observed_scope(&self, _output: &mut [f32]) {}
 
+    fn observed_lfo(&self) -> Option<LfoReadback> {
+        None
+    }
+
     /// Capture device binary state off the audio thread.
     fn save_state(&self) -> Option<Vec<u8>> {
         None
@@ -178,6 +214,11 @@ pub trait Processor: Send {
 
     fn latency_frames(&self) -> usize {
         0
+    }
+
+    /// Whether the processor can skip a silent render span without losing its tail.
+    fn is_idle(&self) -> bool {
+        false
     }
 
     /// Maximum ringing after input ends, excluding the reported intrinsic latency.
@@ -382,8 +423,19 @@ impl Effect {
             .map_or(0, Processor::latency_frames)
     }
 
+    pub fn is_idle(&self) -> bool {
+        !self.actions.as_ref().is_some_and(ActionQueue::is_pending)
+            && self.processor.as_deref().is_none_or(Processor::is_idle)
+    }
+
     pub fn tail_frames(&self) -> u64 {
         self.processor.as_deref().map_or(0, Processor::tail_frames)
+    }
+
+    pub fn needs_stopped_idle_render(&self) -> bool {
+        self.processor
+            .as_deref()
+            .is_some_and(Processor::needs_stopped_idle_render)
     }
 
     pub fn supports_parameter(&self, index: u32) -> bool {
@@ -410,6 +462,13 @@ impl Effect {
     pub fn set_midi_key_mask(&mut self, mask: Option<u16>) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_midi_key_mask(mask);
+        }
+    }
+
+    /// Set the routed MIDI input for the next processing span.
+    pub fn set_midi_key(&mut self, key: MidiKey) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_midi_key(key);
         }
     }
 

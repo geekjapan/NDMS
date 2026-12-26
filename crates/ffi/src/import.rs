@@ -4,8 +4,10 @@
 pub(crate) mod analysis;
 mod sf2;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
+use std::fs::File;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::Path;
 use std::ptr;
@@ -15,14 +17,20 @@ use std::sync::{
 };
 
 use ndms_import::{AudioMetadata, Preview};
-use ndms_media::Audio;
-use ndms_project::PreparedAudio;
+use ndms_media::{Audio, WavReader};
+use ndms_project::{PreparedAudio, StreamedAudio};
 use serde_json::json;
 
-use crate::{NotaEngine, NotaResult, access, guarded};
+use crate::{
+    NotaEngine, NotaResult, access, guarded,
+    sample_loading::{
+        DEFAULT_THRESHOLD, decoded_bytes,
+        overview::{BLOCK, Overview},
+    },
+    state::Engine,
+};
 use analysis::{analyze, detect_tempo};
 
-const BLOCK: usize = 512;
 const MAX_FRAMES: usize = 32 * 1024 * 1024;
 const EMPTY: [f32; 2] = [1.0, -1.0];
 
@@ -80,6 +88,7 @@ const _: () = {
 
 struct Job {
     source: Option<Preview>,
+    disk: Option<DiskJob>,
     metadata: AudioMetadata,
     frames: Vec<[f32; 2]>,
     decoded: Option<Arc<Audio>>,
@@ -90,11 +99,125 @@ struct Job {
     failed: bool,
 }
 
+struct DiskJob {
+    source: ImportWav,
+    overview: Arc<Overview>,
+    decoded: usize,
+}
+
+enum ImportWav {
+    Open(File),
+    Staged(StreamedAudio),
+}
+
+impl ImportWav {
+    fn stage(&mut self) -> Option<&StreamedAudio> {
+        if let Self::Open(file) = self {
+            *self = Self::Staged(StreamedAudio::stage_wav(file.try_clone().ok()?).ok()?);
+        }
+        self.staged()
+    }
+
+    fn staged(&self) -> Option<&StreamedAudio> {
+        match self {
+            Self::Open(_) => None,
+            Self::Staged(staged) => Some(staged),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum ImportedAudio {
+    Memory(PreparedAudio),
+    Disk(StreamedAudio, Arc<Overview>),
+}
+
+impl ImportedAudio {
+    pub(crate) fn place(
+        self,
+        engine: &mut Engine,
+        track: i32,
+        start: f64,
+    ) -> Result<i32, NotaResult> {
+        match self {
+            Self::Memory(prepared) => {
+                let stream = engine.sample_by_path(prepared.path()).map_or_else(
+                    || {
+                        engine
+                            .sample_loading
+                            .streams(prepared.audio().frames.len(), prepared.channels())
+                    },
+                    crate::state::SampleAsset::is_streaming,
+                );
+                if stream {
+                    let staged = prepared.streamed().map_err(|_| NotaResult::InvalidArg)?;
+                    let mut overview = Overview::default();
+                    overview.push(&prepared.audio().frames);
+                    engine.add_streamed_import(track, staged, Arc::new(overview), start)
+                } else {
+                    engine.add_prepared_audio_clip(track, prepared, start)
+                }
+            }
+            Self::Disk(staged, overview) => {
+                let source = staged.source();
+                let stream = engine.sample_by_path(staged.path()).map_or_else(
+                    || {
+                        engine
+                            .sample_loading
+                            .streams(source.frames, source.channels)
+                    },
+                    crate::state::SampleAsset::is_streaming,
+                );
+                if stream {
+                    engine.add_streamed_import(track, staged, overview, start)
+                } else {
+                    let prepared = staged.decode().map_err(|_| NotaResult::InvalidArg)?;
+                    engine.add_prepared_audio_clip(track, prepared, start)
+                }
+            }
+        }
+    }
+}
+
 static NEXT_JOB: AtomicUsize = AtomicUsize::new(1);
 static JOBS: LazyLock<Mutex<HashMap<usize, Arc<Mutex<Job>>>>> = LazyLock::new(Mutex::default);
 
 impl Job {
     fn open(path: &Path) -> Option<Self> {
+        if let Ok(file) = File::open(path)
+            && let Ok(copy) = file.try_clone()
+            && let Ok(wav) = WavReader::open(copy)
+            && decoded_bytes(wav.len(), wav.channels()) > DEFAULT_THRESHOLD as u64
+        {
+            let total = wav.len();
+            if total > MAX_FRAMES {
+                return None;
+            }
+            let metadata = AudioMetadata {
+                format: ndms_import::InputFormat::Wav,
+                delay_frames: None,
+                padding_frames: None,
+                frames: Some(total as u64),
+                sample_rate: wav.sample_rate(),
+                channels: wav.channels(),
+            };
+            return Some(Self {
+                source: None,
+                disk: Some(DiskJob {
+                    source: ImportWav::Open(file),
+                    overview: Arc::default(),
+                    decoded: 0,
+                }),
+                metadata,
+                frames: Vec::new(),
+                decoded: None,
+                prepared: None,
+                total,
+                table: vec![EMPTY; total.div_ceil(BLOCK)],
+                seeded: false,
+                failed: false,
+            });
+        }
         let preview = Preview::open(path).ok()?;
         let metadata = preview.metadata();
         let (source, metadata, frames, total) = if let Some(total) = metadata.frames {
@@ -113,6 +236,7 @@ impl Job {
         };
         let mut job = Self {
             source,
+            disk: None,
             metadata,
             frames,
             decoded: None,
@@ -130,7 +254,29 @@ impl Job {
     }
 
     fn done(&self) -> bool {
-        !self.failed && self.frames().len() == self.total
+        !self.failed && self.decoded_frames() == self.total
+    }
+
+    fn decoded_frames(&self) -> usize {
+        self.disk
+            .as_ref()
+            .map_or_else(|| self.frames().len(), |disk| disk.decoded)
+    }
+
+    fn analysis_frames(&self) -> Option<Cow<'_, [[f32; 2]]>> {
+        let Some(job) = &self.disk else {
+            return Some(Cow::Borrowed(self.frames()));
+        };
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(self.total).ok()?;
+        pcm.resize(self.total, [0.0; 2]);
+        (job.source
+            .staged()?
+            .source()
+            .read_frames(0, &mut pcm)
+            .ok()?
+            == self.total)
+            .then_some(Cow::Owned(pcm))
     }
 
     fn frames(&self) -> &[[f32; 2]] {
@@ -156,10 +302,37 @@ impl Job {
         if self.done() {
             return 0;
         }
-        let start = self.frames.len();
+        let start = self.decoded_frames();
         let count = usize::try_from(max_frames.max(1))
             .unwrap_or(usize::MAX)
             .min(self.total - start);
+        if let Some(job) = &mut self.disk {
+            let Some(staged) = job.source.stage() else {
+                self.failed = true;
+                return -1;
+            };
+            let overview = Arc::get_mut(&mut job.overview).expect("unpublished import overview");
+            let end = start + count;
+            let mut pcm = [[0.0; 2]; 8192];
+            while job.decoded < end {
+                let len = (end - job.decoded).min(pcm.len());
+                let pcm = &mut pcm[..len];
+                if staged.source().read_frames(job.decoded, pcm).ok() != Some(len) {
+                    self.failed = true;
+                    return -1;
+                }
+                overview.push(pcm);
+                job.decoded += len;
+            }
+            let done = end == self.total;
+            if !self.seeded || done {
+                let first = if self.seeded { 0 } else { start / BLOCK };
+                for bucket in first..end.div_ceil(BLOCK) {
+                    self.table[bucket] = overview.pair(bucket);
+                }
+            }
+            return i32::from(!done);
+        }
         let Some(source) = self.source.as_mut() else {
             return -1;
         };
@@ -205,7 +378,7 @@ impl Job {
         for index in 0..count {
             let start = self.total * index / count;
             let end = self.total * (index + 1) / count;
-            let pair = if self.seeded && !self.done() {
+            let pair = if self.disk.is_some() || self.seeded && !self.done() {
                 self.table[start / BLOCK..end.div_ceil(BLOCK)]
                     .iter()
                     .copied()
@@ -255,8 +428,25 @@ fn with_job<T: Clone>(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn completed_audio(job: *const NotaAudioImport) -> Option<PreparedAudio> {
     with_job(job, None, |job| job.prepared.clone())
+}
+
+pub(crate) fn completed_import(job: *const NotaAudioImport) -> Option<ImportedAudio> {
+    with_job(job, None, |job| {
+        if !job.done() {
+            return None;
+        }
+        if let Some(disk) = &job.disk {
+            Some(ImportedAudio::Disk(
+                disk.source.staged()?.clone(),
+                Arc::clone(&disk.overview),
+            ))
+        } else {
+            job.prepared.clone().map(ImportedAudio::Memory)
+        }
+    })
 }
 
 fn valid<T>(ptr: *const T, count: usize) -> bool {
@@ -320,7 +510,7 @@ pub unsafe extern "C" fn nota_audio_import_info(
                 channels: i32::from(job.metadata.channels),
                 sample_rate: f64::from(job.metadata.sample_rate),
                 total_frames: job.total as i64,
-                decoded_frames: job.frames().len() as i64,
+                decoded_frames: job.decoded_frames() as i64,
                 done: i32::from(job.done()),
             })
         };
@@ -410,8 +600,10 @@ pub unsafe extern "C" fn nota_audio_import_seed_peak_table(
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_audio_import_detect_tempo(job: *const NotaAudioImport) -> f64 {
     with_job(job, 0.0, |job| {
-        if job.done() {
-            detect_tempo(job.frames(), job.metadata.sample_rate)
+        if job.done()
+            && let Some(pcm) = job.analysis_frames()
+        {
+            detect_tempo(&pcm, job.metadata.sample_rate)
         } else {
             0.0
         }
@@ -432,7 +624,10 @@ pub unsafe extern "C" fn nota_audio_import_analyze(
         if !job.done() {
             return NotaResult::InvalidArg;
         }
-        let Some(result) = analyze(job.frames(), job.metadata, job.total) else {
+        let Some(result) = job
+            .analysis_frames()
+            .and_then(|pcm| analyze(&pcm, job.metadata, job.total))
+        else {
             return NotaResult::Unknown;
         };
         unsafe { out.write(result) };
@@ -522,22 +717,18 @@ pub extern "C" fn nota_clip_auto_warp_bpm(
             return 0.0;
         }
         let clip = &track["audioClips"][clip_index as usize];
-        let Some(sample) = clip["sample"].as_str() else {
-            return 0.0;
-        };
-        let Some((audio, _)) = engine
-            .document()
-            .resolve_sample(sample)
-            .ok()
-            .and_then(|path| ndms_import::decode(&path).ok())
+        let Some(sample) = clip["sample"]
+            .as_str()
+            .and_then(|path| engine.sample_by_path(Path::new(path)))
         else {
             return 0.0;
         };
         let start = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
-        if start < 0.0 || start >= audio.frames.len() as f64 {
+        if start < 0.0 || start >= sample.frame_count() as f64 {
             return 0.0;
         }
-        let remaining = audio.frames.len() - start as usize;
+        let sample_rate = sample.sample_rate();
+        let remaining = sample.frame_count() - start as usize;
         let length = clip["lengthFrames"]
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
@@ -547,15 +738,15 @@ pub extern "C" fn nota_clip_auto_warp_bpm(
         let detected = if bpm > 0.0 {
             bpm
         } else {
-            detect_tempo(
-                &audio.frames[start as usize..start as usize + length],
-                audio.sample_rate,
-            )
+            let Ok(pcm) = sample.pcm(start as usize..start as usize + length) else {
+                return 0.0;
+            };
+            detect_tempo(&pcm, sample_rate)
         };
         if detected <= 0.0 || length == 0 {
             return 0.0;
         }
-        let beats = (length as f64 / f64::from(audio.sample_rate) * detected / 60.0)
+        let beats = (length as f64 / f64::from(sample_rate) * detected / 60.0)
             .round()
             .max(1.0);
         if !beats.is_finite() {

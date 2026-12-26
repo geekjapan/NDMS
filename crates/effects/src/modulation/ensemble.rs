@@ -220,6 +220,9 @@ impl Processor for Chorus {
         let in_silent = silent(frames);
         let fall = 10.0_f32.powf(-(frames.len() as f32) / (0.3 * self.sr as f32));
         if let Some(meter) = &mut self.meter {
+            if let Some(cycle) = lfo.anchor_cycle {
+                meter.cycle = cycle;
+            }
             meter.rate = if sync >= 0.5 && lfo.spb > 0.0 {
                 self.sr / (lfo.spb * lfo.division)
             } else {

@@ -60,10 +60,7 @@ fn sidechain(value: &Value) -> Result<NestedSidechain, RackError> {
         chain: index(value, "chain", 0)?,
         slot: int(value, "slot", 0)?,
         source: option_index(value, "source")?,
-        part: match int(value, "part", -1)? {
-            -2 => None,
-            _ => option_index(value, "part")?,
-        },
+        part: sidechain_part(value, "part")?,
         tap_pre: value
             .get("tapPre")
             .filter(|value| !value.is_null())
@@ -513,9 +510,6 @@ fn remap_in_place(
                 && route.source == Some(source)
                 && !change_index(item, "part", part, map)?
             {
-                if drum_host_index(route.host).is_none() {
-                    return Ok(false);
-                }
                 item["part"] = json!(-2);
             }
             Ok(true)
@@ -914,11 +908,10 @@ fn remap_top_sidechain(
     map: &[Option<usize>],
 ) -> Result<(), RackError> {
     if option_index(value, "sidechainSource")? == Some(source)
-        && let Some(part) = option_index(value, "sidechainPart")?
+        && let Some(part) = sidechain_part(value, "sidechainPart")?
         && !change_index(value, "sidechainPart", part, map)?
     {
-        value["sidechainSource"] = json!(-1);
-        value["sidechainPart"] = json!(-1);
+        value["sidechainPart"] = json!(-2);
     }
     Ok(())
 }
@@ -1046,6 +1039,15 @@ fn float(value: &Value, field: &'static str, default: f32) -> Result<f32, RackEr
 
 fn index(value: &Value, field: &'static str, default: i32) -> Result<usize, RackError> {
     usize::try_from(int(value, field, default)?).map_err(|_| RackError::Invalid(field))
+}
+
+fn sidechain_part(value: &Value, field: &'static str) -> Result<Option<usize>, RackError> {
+    match int(value, field, -1)? {
+        -2 | -1 => Ok(None),
+        part => usize::try_from(part)
+            .map(Some)
+            .map_err(|_| RackError::Invalid(field)),
+    }
 }
 
 fn option_index(value: &Value, field: &'static str) -> Result<Option<usize>, RackError> {

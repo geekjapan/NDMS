@@ -618,14 +618,37 @@ unsafe fn render(
         }
         const BLOCK: usize = 512;
         let frames = frames as usize;
-        let mut block = [[0.0; 2]; BLOCK];
-        let mut cue_block = [[0.0; 2]; BLOCK];
+        // The monitor delay follows the host period, not the offline scratch size.
+        let large_monitor = frames > BLOCK
+            && engine.document().manifest()["tracks"]
+                .as_array()
+                .is_some_and(|tracks| {
+                    tracks.iter().any(|track| {
+                        track["monitor"] == true
+                            && track["recordInput"].as_u64().is_some_and(|id| id >= 2)
+                    })
+                });
+        let mut main_buf = [[0.0; 2]; BLOCK];
+        let mut cue_buf = [[0.0; 2]; BLOCK];
+        let mut extended = Vec::new();
+        let (block, cue_block) = if large_monitor {
+            let size = frames.min(16_384);
+            extended.resize(if cue.is_null() { size } else { size * 2 }, [0.0; 2]);
+            extended.split_at_mut(size)
+        } else {
+            (main_buf.as_mut_slice(), cue_buf.as_mut_slice())
+        };
         let mut start_beat = 0.0;
         let mut leading = 0;
-        for start in (0..frames).step_by(BLOCK) {
-            let chunk = &mut block[..(frames - start).min(BLOCK)];
+        let size = block.len();
+        for start in (0..frames).step_by(size) {
+            let chunk = &mut block[..(frames - start).min(size)];
             let cue_chunk = (!cue.is_null()).then(|| &mut cue_block[..chunk.len()]);
-            let (beat, count_in) = engine.render(chunk, cue_chunk, rate)?;
+            let (beat, count_in) = if device_block {
+                engine.render_device(chunk, cue_chunk)?
+            } else {
+                engine.render(chunk, cue_chunk, rate)?
+            };
             if leading == start {
                 start_beat = beat;
             }

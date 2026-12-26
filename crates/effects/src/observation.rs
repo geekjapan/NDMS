@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, AtomicUsize, Ordering, fence},
+    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
 };
 
 use crate::{CompressorObserver, Processor};
@@ -64,12 +64,33 @@ impl ScopeLayout {
     }
 }
 
+/// Playback state for a display window derived from the effect's existing LFO.
+#[derive(Clone, Copy)]
+pub struct LfoReadback {
+    pub cycle: i64,
+    pub epoch: u64,
+    pub phase: f32,
+    pub value: f32,
+}
+
+impl Default for LfoReadback {
+    fn default() -> Self {
+        Self {
+            cycle: 0,
+            epoch: 0,
+            phase: -1.0,
+            value: 0.0,
+        }
+    }
+}
+
 struct SharedScope {
     gain: AtomicU32,
     revision: AtomicUsize,
     cpu: Option<(usize, CpuReadback)>,
     layout: ScopeLayout,
     scope: Box<[AtomicU32]>,
+    lfo: [AtomicU64; 3],
 }
 
 impl SharedScope {
@@ -125,6 +146,33 @@ impl EffectObserver {
             return 0;
         }
         self.1.as_ref().map_or(0, |waves| waves.read(layer, output))
+    }
+
+    pub fn lfo_readback(&self) -> Option<LfoReadback> {
+        let Source::Shared(shared) = &self.0 else {
+            return None;
+        };
+        for _ in 0..5 {
+            let revision = shared.revision.load(Ordering::Acquire);
+            if revision & 1 != 0 {
+                continue;
+            }
+            let [cycle, epoch, position] = shared
+                .lfo
+                .each_ref()
+                .map(|word| word.load(Ordering::Relaxed));
+            fence(Ordering::Acquire);
+            if revision == shared.revision.load(Ordering::Relaxed) {
+                let phase = f32::from_bits(position as u32);
+                return (phase >= 0.0).then_some(LfoReadback {
+                    cycle: cycle as i64,
+                    epoch,
+                    phase,
+                    value: f32::from_bits((position >> 32) as u32),
+                });
+            }
+        }
+        None
     }
 
     pub fn read_scope(&self, output: &mut [f32]) -> usize {
@@ -220,6 +268,7 @@ impl Observation {
                     cpu: cpu_index.map(|index| (index, CpuReadback::default())),
                     layout,
                     scope: (0..len).map(|_| AtomicU32::new(0)).collect(),
+                    lfo: [0, 0, u64::from((-1.0_f32).to_bits())].map(AtomicU64::new),
                 })),
                 processor.observed_layers(),
             ),
@@ -267,6 +316,16 @@ impl Observation {
         shared.revision.fetch_add(1, Ordering::AcqRel);
         for (destination, sample) in shared.scope.iter().zip(&self.scratch) {
             destination.store(sample.to_bits(), Ordering::Relaxed);
+        }
+        if let Some(lfo) = processor.observed_lfo() {
+            let position = u64::from(lfo.value.to_bits()) << 32 | u64::from(lfo.phase.to_bits());
+            for (word, value) in shared
+                .lfo
+                .iter()
+                .zip([lfo.cycle as u64, lfo.epoch, position])
+            {
+                word.store(value, Ordering::Relaxed);
+            }
         }
         shared.revision.fetch_add(1, Ordering::Release);
     }

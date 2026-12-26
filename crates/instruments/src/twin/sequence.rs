@@ -17,6 +17,7 @@ pub(super) const TIE: u8 = 101;
 pub(super) const STEP_BYTES: usize = 1 + NOTES + 2;
 pub(super) const MOTION_BYTES: usize = 3 + 2 * STEPS;
 pub(super) const PATTERN_BYTES: usize = 1 + STEPS * STEP_BYTES + LANES * MOTION_BYTES;
+const RATES: [f64; 6] = [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125];
 const PATTERN_SET_BYTES: usize = 4 + 8 * PATTERN_BYTES;
 
 #[derive(Clone, Copy)]
@@ -38,6 +39,7 @@ impl Default for Step {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Lane {
     pub(super) target: Option<usize>,
     pub(super) smooth: bool,
@@ -54,6 +56,7 @@ impl Default for Lane {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Pattern {
     pub(super) length: usize,
     pub(super) steps: [Step; STEPS],
@@ -72,15 +75,46 @@ impl Default for Pattern {
 
 pub(super) struct Patterns(pub(super) [Pattern; 8]);
 
+impl Default for Patterns {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Pattern::default()))
+    }
+}
+
 impl Patterns {
-    pub(super) fn read(bytes: Option<&[u8]>, legacy: bool) -> Result<Self, InstrumentError> {
-        let mut patterns = Self(std::array::from_fn(|_| Pattern::default()));
-        let Some(bytes) = bytes else {
-            return Ok(patterns);
-        };
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(PATTERN_SET_BYTES);
+        bytes.extend(b"TWP1");
+        for pattern in &self.0 {
+            bytes.push(pattern.length as u8);
+            for step in &pattern.steps {
+                bytes.push(step.count as u8);
+                bytes.extend(step.notes);
+                bytes.push((step.velocity * 127.0).round() as u8);
+                bytes.push(step.gate);
+            }
+            for lane in &pattern.lanes {
+                bytes.extend(lane.target.map_or(-1, |index| index as i16).to_le_bytes());
+                bytes.push(u8::from(lane.smooth));
+                bytes.extend(lane.values.into_iter().flat_map(u16::to_le_bytes));
+            }
+        }
+        bytes
+    }
+
+    pub(super) fn validate(bytes: &[u8]) -> Result<(), InstrumentError> {
         if bytes.len() < PATTERN_SET_BYTES || !bytes.starts_with(b"TWP1") {
             return Err(InstrumentError::Invalid("Twin pattern state"));
         }
+        Ok(())
+    }
+
+    pub(super) fn read(bytes: Option<&[u8]>, legacy: bool) -> Result<Self, InstrumentError> {
+        let mut patterns = Self::default();
+        let Some(bytes) = bytes else {
+            return Ok(patterns);
+        };
+        Self::validate(bytes)?;
         let mut bytes = &bytes[4..];
         for pattern in &mut patterns.0 {
             pattern.length = usize::from(bytes[0].clamp(1, STEPS as u8));
@@ -142,10 +176,15 @@ struct Sounding {
 pub(super) struct Sequence {
     patterns: Patterns,
     arp: bool,
+    enabled: bool,
     latch: bool,
     transpose: bool,
     selected_pattern: usize,
     active_pattern: usize,
+    pattern_start: i64,
+    play_step: Option<usize>,
+    pending_pattern: Option<usize>,
+    requested_step_beats: f64,
     pub(super) target: usize,
     step_beats: f64,
     swing: f64,
@@ -165,6 +204,7 @@ pub(super) struct Sequence {
     next_step: i64,
     sounding: [Option<Sounding>; 32],
     motion: [Option<Motion>; LANES],
+    recording_lane: Option<usize>,
     pub(super) step_value: f32,
     pub(super) gate: bool,
 }
@@ -176,6 +216,7 @@ impl Sequence {
         Self {
             patterns,
             arp,
+            enabled: read(Global::GSeqOn) >= 0.5,
             latch: read(if arp {
                 Global::GArpHold
             } else {
@@ -185,9 +226,12 @@ impl Sequence {
             selected_pattern: steps(read(Global::GSeqPattern), 7.0),
             // Nota uses pattern 0 for key transposition until the sequencer first runs.
             active_pattern: 0,
+            pattern_start: 0,
+            play_step: None,
+            pending_pattern: None,
+            requested_step_beats: RATES[steps(read(Global::GSeqRate), 5.0)],
             target: steps(read(Global::GSeqTarget), 2.0),
-            step_beats: [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125]
-                [steps(read(Global::GSeqRate), 5.0)],
+            step_beats: RATES[steps(read(Global::GSeqRate), 5.0)],
             swing: f64::from(read(Global::GSeqSwing)) * 0.5,
             arp_mode: steps(read(Global::GArpMode), 5.0),
             octaves: 1 + steps(read(Global::GArpOct), 3.0) as i64,
@@ -205,13 +249,14 @@ impl Sequence {
             next_step: 0,
             sounding: [None; 32],
             motion: [None; LANES],
+            recording_lane: None,
             step_value: 0.0,
             gate: false,
         }
     }
 
     pub(super) fn press(&mut self, pitch: u8, velocity: f32, playing: bool, tempo: f64) -> bool {
-        if tempo <= 1.0 || pitch > 127 {
+        if !self.enabled || tempo <= 1.0 || pitch > 127 {
             return false;
         }
         if !playing && !self.free {
@@ -294,6 +339,43 @@ impl Sequence {
         }
     }
 
+    pub(super) fn needs_service(&self, playing: bool) -> bool {
+        self.running || (self.enabled && (playing || self.free))
+    }
+
+    pub(super) fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.free = false;
+        }
+    }
+
+    pub(super) fn set_latch(&mut self, arp: bool, latch: bool) {
+        if self.arp == arp {
+            self.latch = latch;
+            if !latch && !self.key_down.contains(&true) {
+                self.free = false;
+                self.transposed = 0;
+            }
+        }
+    }
+
+    pub(super) fn select_pattern(&mut self, value: f32) {
+        self.selected_pattern = steps(value, 7.0);
+    }
+
+    pub(super) fn set_rate(&mut self, value: f32) {
+        self.requested_step_beats = RATES[steps(value, 5.0)];
+    }
+
+    pub(super) fn scope(&self) -> [f32; 3] {
+        [
+            self.play_step.map_or(-1.0, |step| step as f32),
+            self.active_pattern as f32,
+            self.pending_pattern.map_or(-1.0, |pattern| pattern as f32),
+        ]
+    }
+
     pub(super) fn reset(&mut self) {
         self.keys.fill(None);
         self.key_count = 0;
@@ -301,6 +383,8 @@ impl Sequence {
         self.transposed = 0;
         self.arp_start = 0;
         self.running = false;
+        self.play_step = None;
+        self.pending_pattern = None;
         self.resync = true;
         self.free = false;
         self.free_time = 0.0;
@@ -311,13 +395,20 @@ impl Sequence {
         self.gate = false;
     }
 
+    pub(super) fn arm_motion_record(&mut self, lane: i32) {
+        self.recording_lane = usize::try_from(lane).ok().filter(|&lane| lane < LANES);
+    }
+
     pub(super) fn overrides(&self, now: f64, playing: bool) -> [Option<(usize, f32)>; LANES] {
         let now = if playing { now } else { self.free_time };
         if !self.running {
             return [None; LANES];
         }
-        self.motion.map(|value| {
-            value.map(|motion| {
+        std::array::from_fn(|lane| {
+            if self.recording_lane == Some(lane) {
+                return None;
+            }
+            self.motion[lane].map(|motion| {
                 let position = ((now - motion.onset) / motion.duration).clamp(0.0, 1.0) as f32;
                 (
                     motion.target,
@@ -350,7 +441,7 @@ impl Sequence {
                 count += 1;
             }
         };
-        let active = tempo > 1.0 && (playing || self.free);
+        let active = self.enabled && tempo > 1.0 && (playing || self.free);
         if self.resync || !active {
             for note in &mut self.sounding {
                 if let Some(note) = note.take() {
@@ -360,18 +451,22 @@ impl Sequence {
         }
         if !active {
             self.running = false;
+            self.play_step = None;
             self.motion.fill(None);
             self.gate = false;
             return count;
         }
         let now = if playing { now } else { self.free_time };
-        if self.resync || !self.running {
+        if self.resync || !self.running || self.step_beats != self.requested_step_beats {
+            self.step_beats = self.requested_step_beats;
             self.next_step = (now / tempo / self.step_beats - 1e-9).ceil() as i64;
             if self.onset(self.next_step, tempo) < now {
                 self.next_step = self.next_step.saturating_add(1);
             }
             if !self.running {
                 self.active_pattern = self.selected_pattern;
+                self.pattern_start = 0;
+                self.pending_pattern = None;
             }
             self.resync = false;
             self.running = true;
@@ -399,13 +494,24 @@ impl Sequence {
 
     fn fire(&mut self, onset: f64, tempo: f64, mut emit: impl FnMut(Event)) {
         let duration = self.step_beats * tempo;
+        self.pending_pattern =
+            (self.selected_pattern != self.active_pattern).then_some(self.selected_pattern);
         let mut step = if self.arp {
+            self.play_step = (self.key_count > 0)
+                .then_some((self.next_step - self.arp_start).rem_euclid(64) as usize);
             self.motion.fill(None);
             self.step_value = 0.0;
             self.arp_step()
         } else {
+            let length = self.patterns.0[self.active_pattern].length as i64;
+            let step_index = (self.next_step - self.pattern_start).rem_euclid(length) as usize;
+            if step_index == 0 && self.selected_pattern != self.active_pattern {
+                self.active_pattern = self.selected_pattern;
+                self.pattern_start = self.next_step;
+                self.pending_pattern = None;
+            }
+            self.play_step = Some(step_index);
             let pattern = &self.patterns.0[self.active_pattern];
-            let step_index = self.next_step.rem_euclid(pattern.length as i64) as usize;
             self.step_value = step_index as f32 / (pattern.length - 1).max(1) as f32;
             self.motion = std::array::from_fn(|index| {
                 let lane = &pattern.lanes[index];

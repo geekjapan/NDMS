@@ -3,10 +3,12 @@
 
 // Signalsmith setup and cache feed from WarpStream.cpp at Nota ea4778c2.
 
-use ndms_media::Audio;
 use std::{ffi::c_void, ptr::NonNull};
 
-use crate::{ClipError, invalid, warp::WarpPlan};
+use crate::{
+    ClipError, invalid,
+    warp::{WarpPlan, WarpSource},
+};
 
 const BLOCK: usize = 16_384;
 const MAX_RATIO: f64 = 4.0;
@@ -23,7 +25,7 @@ pub(crate) enum Mode {
 }
 
 pub(crate) fn render(
-    audio: &Audio,
+    audio: &WarpSource,
     channels: u16,
     device_rate: u32,
     pitch: f32,
@@ -45,11 +47,12 @@ pub(crate) struct Work {
     source: i64,
     lead: f64,
     written: usize,
+    input_scratch: Vec<[f32; 2]>,
 }
 
 impl Work {
     pub(crate) fn new(
-        audio: &Audio,
+        audio: &WarpSource,
         channels: u16,
         device_rate: u32,
         pitch: f32,
@@ -64,7 +67,7 @@ impl Work {
             .filter(|&length| length <= MAX_CACHE_FRAMES)
             .ok_or_else(|| invalid("stretch cache exceeds the clip frame limit"))?;
         let output_rate = f64::from(device_rate);
-        let rate_ratio = f64::from(audio.sample_rate) / output_rate;
+        let rate_ratio = f64::from(audio.sample_rate()) / output_rate;
         let pitch_factor = ((f64::from(pitch) / 12.0).exp2() * rate_ratio) as f32;
         if !(0.001..=1000.0).contains(&pitch_factor) {
             return Err(invalid("pitch exceeds the supported stretch range"));
@@ -95,7 +98,7 @@ impl Work {
             .map_err(|_| invalid("unable to allocate the stretch cache"))?;
         samples.resize(length, [0.0; 2]);
 
-        let source_at = |frame| plan.stream_source_at(frame, audio.frames.len());
+        let source_at = |frame| plan.stream_source_at(frame, audio.frames());
         let ratio_span = plan.ratio_span();
         let start = source_at(0.0);
         let probe = (source_at(ratio_span) - start) / ratio_span;
@@ -103,20 +106,20 @@ impl Work {
         let lookahead = (stretch.input_latency()
             + (ratio * stretch.output_latency() as f64).ceil() as usize)
             .clamp(1, INPUT_LIMIT);
-        let mut input = Input {
-            frames: &audio.frames,
-            start: start.round() as i64,
-            reversed: plan.reverse_source(),
-        };
+        let mut input_scratch = Vec::new();
+        let reversed = plan.reverse_source();
+        let start_frame = start.round() as i64;
+        let input = Input::prepare(audio, start_frame, reversed, lookahead, &mut input_scratch)?;
         stretch.seek(&input, lookahead)?;
-        input.start += lookahead as i64;
+        let next = start_frame + lookahead as i64;
         Ok(Self {
             stretch,
             samples,
             channels,
-            source: input.start,
-            lead: input.start as f64 - start,
+            source: next,
+            lead: next as f64 - start,
             written: 0,
+            input_scratch,
         })
     }
 
@@ -126,22 +129,24 @@ impl Work {
 
     pub(crate) fn step(
         &mut self,
-        audio: &Audio,
+        audio: &WarpSource,
         plan: &WarpPlan,
         budget: usize,
     ) -> Result<(), ClipError> {
         let start = self.written;
         let end = self.samples.len().min(start.saturating_add(budget));
-        let mut input = Input {
-            frames: &audio.frames,
-            start: self.source,
-            reversed: plan.reverse_source(),
-        };
         for chunk in self.samples[start..end].chunks_mut(BLOCK) {
             let next = self.written + chunk.len();
             let source_end =
-                (plan.stream_source_at(next as f64, audio.frames.len()) + self.lead).round() as i64;
-            let input_length = (source_end - input.start).clamp(0, INPUT_LIMIT as i64) as usize;
+                (plan.stream_source_at(next as f64, audio.frames()) + self.lead).round() as i64;
+            let input_length = (source_end - self.source).clamp(0, INPUT_LIMIT as i64) as usize;
+            let input = Input::prepare(
+                audio,
+                self.source,
+                plan.reverse_source(),
+                input_length,
+                &mut self.input_scratch,
+            )?;
             self.stretch.process(&input, input_length, chunk)?;
             if self.channels == 1 {
                 for frame in chunk.iter_mut() {
@@ -151,10 +156,9 @@ impl Work {
             if chunk.iter().flatten().any(|value| !value.is_finite()) {
                 return Err(invalid("stretch generated non-finite samples"));
             }
-            input.start += input_length as i64;
+            self.source += input_length as i64;
             self.written = next;
         }
-        self.source = input.start;
         Ok(())
     }
 
@@ -167,6 +171,42 @@ struct Input<'a> {
     frames: &'a [[f32; 2]],
     start: i64,
     reversed: bool,
+}
+
+impl<'a> Input<'a> {
+    fn prepare(
+        audio: &'a WarpSource,
+        start: i64,
+        reversed: bool,
+        count: usize,
+        scratch: &'a mut Vec<[f32; 2]>,
+    ) -> Result<Self, ClipError> {
+        let (frames, start) = match audio {
+            WarpSource::Memory(audio) => (&audio.frames[..], start),
+            WarpSource::Disk(audio) => {
+                let len = audio.frames as i64;
+                let first = start.clamp(0, len);
+                let end = (start + count as i64).clamp(first, len);
+                let count = (end - first) as usize;
+                let offset = if reversed { len - end } else { first } as usize;
+                scratch.resize(count, [0.0; 2]);
+                if count != 0 {
+                    let read = audio
+                        .read_frames(offset, scratch)
+                        .map_err(|error| invalid(format!("cannot read stretch input: {error}")))?;
+                    if read != count {
+                        return Err(invalid("truncated stretch input"));
+                    }
+                }
+                (&scratch[..], start - first)
+            }
+        };
+        Ok(Self {
+            frames,
+            start,
+            reversed,
+        })
+    }
 }
 
 struct Stretch(NonNull<c_void>);

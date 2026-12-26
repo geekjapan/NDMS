@@ -107,8 +107,7 @@ struct FilterMeter {
     wave: crate::observation::WaveWriter<3>,
     peaks: [f32; 2],
     resonance: f32,
-    lfo: f32,
-    phase: f32,
+    lfo: crate::LfoReadback,
     bpm: f32,
     onset_count: u32,
     holding: bool,
@@ -121,8 +120,7 @@ impl FilterMeter {
             wave: crate::observation::WaveWriter::new([2048; 3]),
             peaks: [0.0; 2],
             resonance: 0.0,
-            lfo: 0.0,
-            phase: 0.0,
+            lfo: crate::LfoReadback::default(),
             bpm: 0.0,
             onset_count: 0,
             holding: false,
@@ -144,6 +142,7 @@ struct Control {
     knobs: [f64; 3],
     envelope_bipolar: f64,
     depth: f64,
+    lfo_on: bool,
     morph: f64,
     wave: usize,
     stereo: f64,
@@ -180,12 +179,13 @@ impl State {
             self.set_phase(0.);
             self.anchor_beat = beat;
         }
-        let phase = if p.synced {
+        let (cycle, phase) = if p.synced {
             let rel = (beat - if p.retrig { self.anchor_beat } else { 0. }) / p.division;
-            self.held = held_value(rel.floor() as i64, self.epoch);
-            fraction(rel)
+            let cycle = rel.floor() as i64;
+            self.held = held_value(cycle, self.epoch);
+            (cycle, fraction(rel))
         } else {
-            self.clock.phase
+            (self.cycle, self.clock.phase)
         };
         let left = fraction(phase + p.offset);
         let lfo_l = shape(p.wave, p.morph, left, self.held);
@@ -209,8 +209,12 @@ impl State {
         let res = (knobs[1] + if p.to_res { self.motion[2] } else { 0. }).clamp(0., 1.);
         if let Some(meter) = &mut self.meter {
             meter.resonance = res as f32;
-            meter.lfo = if p.depth > 0.0 { lfo_l as f32 } else { 0.0 };
-            meter.phase = left as f32;
+            meter.lfo = crate::LfoReadback {
+                cycle,
+                epoch: self.epoch,
+                phase: left as f32,
+                value: if p.lfo_on { lfo_l as f32 } else { 0.0 },
+            };
         }
         let k = 1. / (0.5 + res * 14.5);
         let nyquist = (sr * 0.45).min(20000.);
@@ -386,6 +390,7 @@ impl Processor for AutoFilter {
             } else {
                 0.
             },
+            lfo_on: lfo_on >= 0.5,
             morph: f64::from(lfo_morph),
             wave: selector(wave, 4),
             stereo: f64::from(stereo) * 0.5,
@@ -549,8 +554,8 @@ impl Processor for AutoFilter {
             right,
             meter.resonance,
             self.state.envelope,
-            meter.lfo,
-            meter.phase,
+            meter.lfo.value,
+            meter.lfo.phase.max(0.0),
             meter.peaks[0],
             meter.peaks[1],
             0.0,
@@ -564,6 +569,10 @@ impl Processor for AutoFilter {
         ]);
     }
 
+    fn observed_lfo(&self) -> Option<crate::LfoReadback> {
+        Some(self.state.meter.as_ref()?.lfo)
+    }
+
     fn observed_gain(&self) -> f32 {
         self.state.cutoff[0]
     }
@@ -574,8 +583,7 @@ impl Processor for AutoFilter {
             meter.wave.reset();
             meter.peaks = [0.0; 2];
             meter.resonance = 0.0;
-            meter.lfo = 0.0;
-            meter.phase = 0.0;
+            meter.lfo = crate::LfoReadback::default();
             meter.bpm = 0.0;
             meter.onset_count = 0;
             meter.holding = false;
@@ -626,7 +634,7 @@ fn settle(now: f64, target: f64, step: f64, epsilon: f64) -> f64 {
     }
 }
 
-fn shape(wave: usize, morph: f64, phase: f64, held: f32) -> f64 {
+pub fn shape(wave: usize, morph: f64, phase: f64, held: f32) -> f64 {
     match wave {
         0 => (2. * FILTER_PI * phase).sin(),
         1 => 4. * (phase - 0.5).abs() - 1.,
@@ -637,7 +645,7 @@ fn shape(wave: usize, morph: f64, phase: f64, held: f32) -> f64 {
     }
 }
 
-fn held_value(cycle: i64, epoch: u64) -> f32 {
+pub fn held_value(cycle: i64, epoch: u64) -> f32 {
     let mut z = (cycle as u64)
         .wrapping_mul(0x9E3779B97F4A7C15)
         .wrapping_add(epoch)

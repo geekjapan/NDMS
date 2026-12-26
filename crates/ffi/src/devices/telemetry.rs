@@ -19,7 +19,7 @@ const CHAMBER: u32 = 20;
 const CHAMBER_MODE: usize = 6;
 const LAYER_CAPACITY: usize = 1_048_576;
 
-fn effect_id(engine: &Engine, track: i32, index: i32) -> Option<EffectId> {
+pub(super) fn effect_id(engine: &Engine, track: i32, index: i32) -> Option<EffectId> {
     let slot = usize::try_from(index).ok()?;
     let node = node_index(engine, track)?;
     device(node.read(engine.document().manifest()), index)?;

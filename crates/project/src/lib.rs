@@ -2,11 +2,11 @@
 
 mod json;
 mod midi_geometry;
-pub use midi_geometry::MidiNoteGeometry;
+pub use midi_geometry::{MidiNoteGeometry, MidiNoteValues, NoteSpanReader};
 mod note_starts;
 mod paths;
 mod prepared_audio;
-pub use prepared_audio::{PreparedAudio, PreparedAudioInfo};
+pub use prepared_audio::{PreparedAudio, PreparedAudioInfo, StreamedAudio};
 mod project_key;
 mod projection;
 pub use project_key::ProjectKey;
@@ -21,7 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ndms_media::Audio;
+use ndms_media::{Audio, DiskAudio};
 use paths::{SearchRoot, is_missing, reference_path};
 use serde_json::{Map, Value, json};
 use staged_state::{StagedState, verify_contents};
@@ -84,6 +84,8 @@ struct SampleFile {
     root: SearchRoot,
     path: PathBuf,
     decoded: Option<(Arc<Audio>, u16)>,
+    disk: Option<Arc<DiskAudio>>,
+    _staged_disk: Option<StreamedAudio>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +95,7 @@ pub struct ProjectDocument {
     sample_files: Vec<SampleFile>,
     prepared_audio: BTreeMap<PathBuf, PreparedAudio>,
     staged_states: BTreeMap<String, StagedState>,
+    state_directory: Option<Arc<tempfile::TempDir>>,
     staged_scripts: BTreeMap<String, StagedState>,
     removed_script_items: BTreeSet<String>,
     manifest: Arc<Value>,
@@ -144,6 +147,7 @@ impl ProjectDocument {
             sample_files: Vec::new(),
             prepared_audio: BTreeMap::new(),
             staged_states: BTreeMap::new(),
+            state_directory: None,
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
             manifest: Arc::new(manifest),
@@ -190,6 +194,8 @@ impl ProjectDocument {
             root,
             path: file,
             decoded: None,
+            disk: None,
+            _staged_disk: None,
         });
         document.validate()?;
         Ok(document)
@@ -232,6 +238,25 @@ impl ProjectDocument {
             .map(|(pcm, channels)| (pcm, *channels))
     }
 
+    pub fn with_streamed_sample_file(
+        &self,
+        root: &Path,
+        file: &Path,
+        sample: Arc<DiskAudio>,
+    ) -> Result<Self, ProjectError> {
+        let mut document = self.with_sample_file(root, file)?;
+        document.sample_files.last_mut().expect("just granted").disk = Some(sample);
+        Ok(document)
+    }
+
+    pub fn streamed_sample(&self, path: &Path) -> Option<&Arc<DiskAudio>> {
+        self.sample_files
+            .iter()
+            .find(|entry| entry.path == path)?
+            .disk
+            .as_ref()
+    }
+
     /// Lists each approved root and the exact canonical sample path it grants.
     pub fn sample_files(&self) -> impl Iterator<Item = (&Path, &Path)> {
         self.sample_files
@@ -241,6 +266,45 @@ impl ProjectDocument {
 
     /// Copies plugin state into private storage and returns its bundle-relative content name.
     pub fn with_plugin_state(&self, bytes: &[u8]) -> Result<(Self, String), ProjectError> {
+        let (mut document, reference) = self.stage_plugin_state(bytes, false)?;
+        document.validate()?;
+        Ok((document, reference))
+    }
+
+    /// Replaces one manifest reference without retaining its superseded staged blob.
+    pub fn with_replaced_plugin_state(
+        &self,
+        previous: Option<&str>,
+        bytes: &[u8],
+        update: impl FnOnce(&mut Value, &str),
+    ) -> Result<Self, ProjectError> {
+        let (mut document, reference) = self.stage_plugin_state(bytes, true)?;
+        let mut manifest = document.manifest().clone();
+        update(&mut manifest, &reference);
+        fn references(value: &Value, reference: &str) -> bool {
+            match value {
+                Value::String(value) => value == reference,
+                Value::Object(entries) => {
+                    entries.values().any(|value| references(value, reference))
+                }
+                Value::Array(entries) => entries.iter().any(|value| references(value, reference)),
+                _ => false,
+            }
+        }
+        if let Some(previous) = previous
+            && previous != reference
+            && !references(&manifest, previous)
+        {
+            document.staged_states.remove(previous);
+        }
+        document.with_manifest(manifest)
+    }
+
+    fn stage_plugin_state(
+        &self,
+        bytes: &[u8],
+        retain_bytes: bool,
+    ) -> Result<(Self, String), ProjectError> {
         let reference = StagedState::reference(bytes)?;
         if let Some(path) = self.state_on_disk(&reference)? {
             verify_contents(&path, bytes, bytes.len() as u64, &reference)?;
@@ -249,11 +313,20 @@ impl ProjectDocument {
         if let Some(state) = document.staged_states.get(&reference) {
             verify_contents(&state.resolve()?, bytes, bytes.len() as u64, &reference)?;
         } else {
-            document
-                .staged_states
-                .insert(reference.clone(), StagedState::new(bytes)?);
+            let directory = match &document.state_directory {
+                Some(directory) => Arc::clone(directory),
+                None => {
+                    let directory = StagedState::directory()?;
+                    document.state_directory = Some(Arc::clone(&directory));
+                    directory
+                }
+            };
+            let mut staged = StagedState::new_in(bytes, directory)?;
+            if retain_bytes && bytes.len() <= 64 * 1024 {
+                staged.bytes = Some(Arc::from(bytes));
+            }
+            document.staged_states.insert(reference.clone(), staged);
         }
-        document.validate()?;
         Ok((document, reference))
     }
 
@@ -269,6 +342,11 @@ impl ProjectDocument {
     /// Returns the private path only for an exact staged state reference.
     pub fn staged_plugin_state(&self, reference: &str) -> Option<&Path> {
         self.staged_states.get(reference).map(StagedState::path)
+    }
+
+    /// Returns the immutable input for a small staged replacement when retained.
+    pub fn staged_plugin_bytes(&self, reference: &str) -> Option<&[u8]> {
+        self.staged_states.get(reference)?.bytes.as_deref()
     }
 
     pub fn staged_plugin_states(&self) -> impl Iterator<Item = (&str, &Path)> {
@@ -288,6 +366,7 @@ impl ProjectDocument {
         document.sample_files.clone_from(&source.sample_files);
         document.prepared_audio.clone_from(&source.prepared_audio);
         document.staged_states.clone_from(&source.staged_states);
+        document.state_directory.clone_from(&source.state_directory);
         document.rebase_script_sidecars(source)?;
         document.validate()?;
         Ok(document)
@@ -392,6 +471,7 @@ impl ProjectDocument {
             sample_files: self.sample_files.clone(),
             prepared_audio: self.prepared_audio.clone(),
             staged_states: self.staged_states.clone(),
+            state_directory: self.state_directory.clone(),
             staged_scripts: self.staged_scripts.clone(),
             removed_script_items: self.removed_script_items.clone(),
             manifest: Arc::new(manifest),
@@ -412,6 +492,7 @@ impl ProjectDocument {
             sample_files: Vec::new(),
             prepared_audio: BTreeMap::new(),
             staged_states: BTreeMap::new(),
+            state_directory: None,
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
             manifest: Arc::new(json!({

@@ -170,3 +170,50 @@ fn mix_32_tracks_and_four_returns() {
         );
     }
 }
+
+#[test]
+fn monitoring_a_soloed_destination_reads_the_previous_unbroken_post_fader_stream() {
+    let tempo = TempoMap::constant(120.0).unwrap();
+    let prepare = |source: i32| {
+        let doc=ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"volume":0.5, "pan":-1.0}, {"recordInput":source, "monitor":true, "solo":true, "pan":-1.0}],
+        })).unwrap();
+        Mixer::prepare(&doc, &tempo, 48_000, 47, |_| 0).unwrap()
+    };
+    let render = |mixer: &mut Mixer, start: u64, block: &mut [Frame]| {
+        mixer.process(
+            start,
+            block,
+            None,
+            |track, time, frames| {
+                assert_eq!(track, 0);
+                for (i, x) in frames.iter_mut().enumerate() {
+                    *x = [(time as usize + i + 1) as f32 / 4096.0, 0.0];
+                }
+            },
+            |_, _, _, _| {},
+        );
+    };
+    let mut mixer = prepare(2);
+    let mut out = [[0.0; 2]; BLOCK];
+    COUNTS.set(Some((0, 0)));
+    render(&mut mixer, 0, &mut out);
+    assert!(out.iter().all(|&frame| frame == [0.0; 2]));
+    render(&mut mixer, BLOCK as u64, &mut out[..53]);
+    render(&mut mixer, (BLOCK + 53) as u64, &mut out[53..]);
+    for (i, frame) in out.iter().enumerate() {
+        assert_eq!(*frame, [(i + 1) as f32 / 8192.0, 0.0]);
+    }
+    mixer.reset();
+    assert_eq!(COUNTS.replace(None), Some((0, 0)));
+    render(&mut mixer, 0, &mut out);
+    assert!(out.iter().all(|&frame| frame == [0.0; 2]));
+    for invalid in [3, 500] {
+        let mut silent = prepare(invalid);
+        for t in [0, BLOCK as u64] {
+            render(&mut silent, t, &mut out);
+            assert!(out.iter().all(|&frame| frame == [0.0; 2]));
+        }
+    }
+}

@@ -15,7 +15,6 @@ use std::{
 
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
-use serde_json::Value;
 
 use super::{INVALID, copy_output, instrument_at, put_state, state, text};
 use crate::{NotaEngine, NotaResult, access, guarded};
@@ -89,17 +88,7 @@ impl Table {
         {
             return Err(INVALID);
         }
-        let mut a = 1469598103934665603_u64;
-        let mut b = 1099511628211_u64 ^ 0x9e3779b97f4a7c15;
-        for byte in samples.iter().flat_map(|value| value.to_le_bytes()) {
-            a = (a ^ u64::from(byte)).wrapping_mul(1099511628211);
-            b = (b ^ u64::from(byte))
-                .wrapping_mul(0x100000001b3)
-                .wrapping_add(0x2545f4914f6cdd1d);
-        }
-        let mut hash = [0; 16];
-        hash[..8].copy_from_slice(&a.to_le_bytes());
-        hash[8..].copy_from_slice(&b.to_le_bytes());
+        let hash = ndms_instruments::aurora_table_hash(&samples);
         Ok(Self {
             samples,
             name: truncate(name, u16::MAX.into()).to_owned(),
@@ -176,6 +165,14 @@ impl<'a> Reader<'a> {
     fn u8(&mut self) -> Result<u8, NotaResult> {
         Ok(self.take(1)?[0])
     }
+    fn flag(&mut self) -> Result<bool, NotaResult> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(INVALID),
+        }
+    }
+
     fn u32(&mut self) -> Result<u32, NotaResult> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -192,6 +189,82 @@ fn put_string(output: &mut Vec<u8>, name: &str) {
     output.extend(name.as_bytes());
 }
 
+fn split_state(bytes: &[u8]) -> Result<(&[u8], &[u8]), NotaResult> {
+    if !bytes.ends_with(TAG) {
+        return Ok((bytes, &[]));
+    }
+    let footer = bytes.len().checked_sub(8).ok_or(INVALID)?;
+    let len = u32::from_le_bytes(bytes[footer..footer + 4].try_into().unwrap()) as usize;
+    let start = footer.checked_sub(len).ok_or(INVALID)?;
+    if !bytes[start..footer].starts_with(TAG) {
+        return Err(INVALID);
+    }
+    Ok(bytes.split_at(start))
+}
+
+fn decode_slots(trailer: &[u8]) -> Result<Option<[Slot; 2]>, NotaResult> {
+    let mut slots = <[Slot; 2]>::default();
+    if trailer.is_empty() {
+        return Ok(Some(slots));
+    }
+    let mut reader = Reader(&trailer[TAG.len()..trailer.len() - 8]);
+    if reader.u32()? != 1 {
+        return Ok(None);
+    }
+    for slot in &mut slots {
+        slot.active = reader.flag()?;
+    }
+    for index in 0..2 {
+        let present = reader.flag()?;
+        slots[index].missing = reader.string()?.to_owned();
+        if !present {
+            continue;
+        }
+        if index == 1 && reader.flag()? {
+            slots[index].table = Some(slots[0].table.clone().ok_or(INVALID)?);
+            continue;
+        }
+        let name = reader.string()?;
+        let origin = i32::from(reader.u8()?);
+        let truncated_length = reader.flag()?;
+        let truncated_frames = reader.flag()?;
+        let count = reader.u32()? as usize;
+        if !(1..=MAX_FRAMES).contains(&count) {
+            return Err(INVALID);
+        }
+        let samples = reader
+            .take(count * FRAME * 4)?
+            .chunks_exact(4)
+            .map(|frame| f32::from_le_bytes(frame.try_into().unwrap()))
+            .collect();
+        let mut table = Table::new(samples, name, origin)?;
+        table.truncated_length = truncated_length;
+        table.truncated_frames = truncated_frames;
+        slots[index].table = Some(Arc::new(table));
+    }
+    if !reader.0.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(Some(slots))
+}
+
+fn parameter_bytes(prefix: &[u8]) -> Result<Vec<u8>, NotaResult> {
+    let params = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == 5)
+        .ok_or(INVALID)?
+        .parameters;
+    if !prefix.len().is_multiple_of(4) || prefix.len() / 4 > params.len() {
+        return Err(INVALID);
+    }
+    let mut bytes = Vec::with_capacity(params.len() * 4);
+    bytes.extend_from_slice(prefix);
+    for parameter in &params[prefix.len() / 4..] {
+        bytes.extend(parameter.default.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
 struct State {
     params: Vec<u8>,
     slots: [Slot; 2],
@@ -201,68 +274,11 @@ impl State {
     fn read(document: &ProjectDocument, track: usize) -> Result<Self, NotaResult> {
         let instrument = instrument_at(document, track, 5)?;
         let bytes = state(document, instrument)?;
+        let (prefix, trailer) = split_state(&bytes)?;
         let mut result = Self {
-            slots: Default::default(),
-            params: Vec::new(),
+            slots: decode_slots(trailer)?.unwrap_or_default(),
+            params: parameter_bytes(prefix)?,
         };
-        let prefix = if bytes.ends_with(TAG) {
-            let footer = bytes.len().checked_sub(8).ok_or(INVALID)?;
-            let len = u32::from_le_bytes(bytes[footer..footer + 4].try_into().unwrap()) as usize;
-            let start = footer.checked_sub(len).ok_or(INVALID)?;
-            let mut reader = Reader(bytes[start..footer].strip_prefix(TAG).ok_or(INVALID)?);
-            if reader.u32()? != 1 {
-                return Err(INVALID);
-            }
-            for slot in &mut result.slots {
-                slot.active = reader.u8()? != 0;
-            }
-            for index in 0..2 {
-                let present = reader.u8()? != 0;
-                result.slots[index].missing = reader.string()?.to_owned();
-                if !present {
-                    continue;
-                }
-                if index == 1 && reader.u8()? != 0 {
-                    result.slots[index].table = Some(result.slots[0].table.clone().ok_or(INVALID)?);
-                    continue;
-                }
-                let name = reader.string()?;
-                let origin = i32::from(reader.u8()?);
-                let truncated_length = reader.u8()? != 0;
-                let truncated_frames = reader.u8()? != 0;
-                let count = reader.u32()? as usize;
-                if !(1..=MAX_FRAMES).contains(&count) {
-                    return Err(INVALID);
-                }
-                let samples = reader
-                    .take(count * FRAME * 4)?
-                    .chunks_exact(4)
-                    .map(|frame| f32::from_le_bytes(frame.try_into().unwrap()))
-                    .collect();
-                let mut table = Table::new(samples, name, origin)?;
-                table.truncated_length = truncated_length;
-                table.truncated_frames = truncated_frames;
-                result.slots[index].table = Some(Arc::new(table));
-            }
-            if !reader.0.is_empty() {
-                return Err(INVALID);
-            }
-            &bytes[..start]
-        } else {
-            bytes.as_slice()
-        };
-        let params = ndms_instruments::REGISTRATIONS
-            .iter()
-            .find(|r| r.kind == 5)
-            .ok_or(INVALID)?
-            .parameters;
-        if !prefix.len().is_multiple_of(4) || prefix.len() / 4 > params.len() {
-            return Err(INVALID);
-        }
-        result.params.extend_from_slice(prefix);
-        for parameter in &params[prefix.len() / 4..] {
-            result.params.extend(parameter.default.to_le_bytes());
-        }
 
         if let Some(entries) = instrument["wavetables"].as_array() {
             for entry in entries {
@@ -301,6 +317,25 @@ impl State {
             }
         }
         Ok(result)
+    }
+
+    fn store(
+        &self,
+        document: &ProjectDocument,
+        track: usize,
+    ) -> Result<ProjectDocument, NotaResult> {
+        let bytes = self.encode(true);
+        let serials = self
+            .slots
+            .each_ref()
+            .map(|slot| slot.table.as_ref().map_or(0, |table| table.serial));
+        put_state(document, track, &bytes, |instrument| {
+            instrument
+                .as_object_mut()
+                .expect("instrument kind validated")
+                .remove("wavetables");
+            instrument["auroraTableSerials"] = serde_json::json!(serials);
+        })
     }
 
     fn encode(&self, tables: bool) -> Vec<u8> {
@@ -345,6 +380,31 @@ impl State {
     }
 }
 
+pub(crate) fn apply_state(
+    document: &ProjectDocument,
+    track: usize,
+    bytes: &[u8],
+) -> Result<ProjectDocument, NotaResult> {
+    let (incoming, trailer) = split_state(bytes)?;
+    let slots = decode_slots(trailer)?;
+    let instrument = instrument_at(document, track, 5)?;
+    let current = state(document, instrument)?;
+    let (prefix, current_trailer) = split_state(&current)?;
+    let mut params = parameter_bytes(prefix)?;
+    for (current, incoming) in params.chunks_exact_mut(4).zip(incoming.chunks_exact(4)) {
+        let value = f32::from_le_bytes(incoming.try_into().unwrap());
+        if value.is_finite() {
+            current.copy_from_slice(&value.clamp(0., 1.).to_le_bytes());
+        }
+    }
+    if let Some(slots) = slots {
+        State { params, slots }.store(document, track)
+    } else {
+        params.extend_from_slice(current_trailer);
+        put_state(document, track, &params, |_| {})
+    }
+}
+
 fn edit_slot(
     handle: *mut NotaEngine,
     id: i32,
@@ -371,19 +431,7 @@ fn edit_slot(
         i32::from(
             engine
                 .edit_document(checkpoint, |document| {
-                    let bytes = state.encode(true);
-                    let serials = state
-                        .slots
-                        .each_ref()
-                        .map(|slot| slot.table.as_ref().map_or(0, |table| table.serial));
-                    let document = put_state(document, track, &bytes, |instrument: &mut Value| {
-                        instrument
-                            .as_object_mut()
-                            .expect("instrument kind validated")
-                            .remove("wavetables");
-                        instrument["auroraTableSerials"] = serde_json::json!(serials);
-                    })?;
-                    Ok((document, ()))
+                    Ok((state.store(document, track)?, ()))
                 })
                 .is_ok(),
         )
@@ -703,4 +751,49 @@ pub unsafe extern "C" fn nota_track_aurora_state(
         }
         bytes.len() as i32
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn future_table_state_updates_only_its_parameter_prefix() {
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = serde_json::json!([{"type": 1, "instrument": {"kind": 5}}]);
+        let document = document.with_manifest(manifest).unwrap();
+
+        let mut current = State::read(&document, 0).unwrap();
+        current.params[..4].copy_from_slice(&0.5_f32.to_le_bytes());
+        current.params[4..8].copy_from_slice(&0.25_f32.to_le_bytes());
+        let table = Arc::new(Table::new(vec![0.5; FRAME], "held table", 1).unwrap());
+        current.slots[0].active = true;
+        current.slots[0].table = Some(table.clone());
+        current.slots[1].table = Some(table);
+        let document = current.store(&document, 0).unwrap();
+        let saved = current.encode(true);
+        let prefix_len = current.params.len();
+
+        let mut incoming = Vec::new();
+        incoming.extend(1.5_f32.to_le_bytes());
+        incoming.extend(f32::NAN.to_le_bytes());
+        incoming.extend([0, 0]);
+        let version = incoming.len() + TAG.len();
+        incoming.extend(&saved[prefix_len..]);
+        incoming[version..version + 4].copy_from_slice(&2_u32.to_le_bytes());
+
+        let imported = apply_state(&document, 0, &incoming).unwrap();
+        let after = State::read(&imported, 0).unwrap();
+        assert_eq!(&after.params[..4], &1.0_f32.to_le_bytes());
+        assert_eq!(&after.params[4..], &current.params[4..]);
+        assert_eq!(&after.encode(true)[prefix_len..], &saved[prefix_len..]);
+        assert_eq!(after.slots[0].info().serial, current.slots[0].info().serial);
+
+        let imported = apply_state(&imported, 0, &0.125_f32.to_le_bytes()).unwrap();
+        let after = State::read(&imported, 0).unwrap();
+        assert_eq!(&after.params[..4], &0.125_f32.to_le_bytes());
+        assert_eq!(&after.params[4..], &current.params[4..]);
+        assert_eq!(after.encode(true), after.params);
+    }
 }

@@ -7,7 +7,7 @@ use std::ptr;
 use serde_json::{Value, json};
 
 use super::{audio_code, device, device_mut, node_index, with_device};
-use crate::device_links::{SIDECHAIN_CAPACITY, sidechain_routes};
+use crate::device_links::{SIDECHAIN_CAPACITY, part_exists, sidechain_routes};
 use crate::{NotaEngine, NotaResult, access, change};
 
 fn source(engine: &crate::state::Engine, row: &Value) -> Option<i32> {
@@ -20,21 +20,27 @@ fn key(handle: *mut NotaEngine, track: i32, index: i32, source: i32, part: i32) 
         let Some(node) = node_index(engine, track) else {
             return -1;
         };
-        let source_index = if source < 0 {
-            -1
+        let (source_index, part) = if source < 0 {
+            (-1, -1)
         } else {
-            if index == -1 || part != -1 {
+            let Some(row) = device(node.read(engine.document().manifest()), index) else {
+                return -1;
+            };
+            if index < 0
+                || !part_exists(engine, source, part)
+                || (part >= 0 && matches!(audio_code(row), Some(10 | 27 | 30)))
+            {
                 return -1;
             }
             let Some(source) = engine.track_index(source) else {
                 return -1;
             };
-            source as i64
+            (source as i64, part)
         };
         let result = engine.edit_live_manifest(|manifest| {
             let row = device_mut(node.get_mut(manifest), index).ok_or(NotaResult::InvalidArg)?;
             row["sidechainSource"] = json!(source_index);
-            row["sidechainPart"] = json!(-1);
+            row["sidechainPart"] = json!(part);
             if sidechain_routes(manifest).len() > SIDECHAIN_CAPACITY {
                 return Err(NotaResult::AudioDevice);
             }
@@ -56,7 +62,12 @@ fn get_key(handle: *const NotaEngine, track: i32, index: i32) -> Option<(i32, i3
         )?;
         let source = source(engine, row).unwrap_or(-1);
         let part = if source >= 0 {
-            row["sidechainPart"].as_i64().unwrap_or(-1) as i32
+            let part = row["sidechainPart"].as_i64().unwrap_or(-1) as i32;
+            if part_exists(engine, source, part) {
+                part
+            } else {
+                -2
+            }
         } else {
             -1
         };

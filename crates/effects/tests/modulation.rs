@@ -157,6 +157,7 @@ fn render(effect: &mut Effect, kind: u32, variant: usize, rate: u32, output: &mu
                 start_frame: at as u64,
                 beat,
                 bpm,
+                playing: beat.is_finite(),
                 beats_per_bar,
                 sidechain,
             },
@@ -227,6 +228,7 @@ fn legacy_layout_reset_and_limits() {
         start_frame: 0,
         beat: 0.,
         bpm: 120.,
+        playing: true,
         beats_per_bar: 4.,
         sidechain: None,
     };
@@ -269,6 +271,7 @@ fn wakes_after_silence_and_clears_feedback() {
             start_frame: i * BLOCK as u64,
             beat: (i * BLOCK as u64) as f64 / 24_000.,
             bpm: 120.,
+            playing: true,
             beats_per_bar: 4.,
             sidechain: None,
         };

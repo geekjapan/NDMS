@@ -1053,12 +1053,21 @@ pub unsafe extern "C" fn nota_midi_test_inject(
 ) -> NotaResult {
     change(handle, |engine| {
         let bytes = unsafe { wire(bytes, len)? };
-        engine
-            .audio
-            .midi
-            .input_feed(source, bytes)
-            .then_some(())
-            .ok_or(NotaResult::InvalidArg)
+        let midi = &mut engine.audio.midi;
+        let uid = midi
+            .ports
+            .iter()
+            .find(|port| port.source == source && !port.removed)
+            .ok_or(NotaResult::InvalidArg)?
+            .uid
+            .clone();
+        let pending = std::mem::take(&mut midi.instrument);
+        let fed = midi.input_feed(source, bytes);
+        let messages = std::mem::replace(&mut midi.instrument, pending);
+        if !fed {
+            return Err(NotaResult::InvalidArg);
+        }
+        super::test_midi::dispatch(engine, source, uid.to_str().ok(), messages)
     })
 }
 

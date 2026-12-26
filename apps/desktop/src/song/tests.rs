@@ -118,19 +118,14 @@ fn assets_discards_pending_validation_when_storage_mode_changes() {
 
     let mut assets = Assets::load_with_streaming(&doc, &ctx, true);
     assert!(assets.streaming());
-    assert!(
-        wait_validation(&mut assets)
-            .as_ref()
-            .unwrap_err()
-            .contains("warp")
-    );
+    assert_eq!(wait_validation(&mut assets), &Ok(6000));
     let wave = Arc::clone(assets.waveforms["tone.wav"].as_ref().unwrap());
     assert_eq!(wave.peaks(0, 4800), [-0.25, 0.125]);
 
     assets.set_streaming(false, &doc, &ctx);
     assert!(!assets.streaming());
     assert!(assets.validation.is_none());
-    assert!(wait_validation(&mut assets).as_ref().is_ok());
+    assert_eq!(wait_validation(&mut assets), &Ok(6000));
     assert!(Arc::ptr_eq(
         &wave,
         assets.waveforms["tone.wav"].as_ref().unwrap()
@@ -140,5 +135,5 @@ fn assets_discards_pending_validation_when_storage_mode_changes() {
     let obsolete = Arc::clone(&assets.cancelled);
     assets.set_streaming(false, &doc, &ctx);
     assert!(obsolete.load(Ordering::Relaxed));
-    assert!(wait_validation(&mut assets).as_ref().is_ok());
+    assert_eq!(wait_validation(&mut assets), &Ok(6000));
 }

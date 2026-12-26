@@ -149,6 +149,7 @@ fn mixed_audio_controls_save_and_undo_as_one_typed_transaction() {
             start_frame: 0,
             beat: 0.0,
             bpm: 120.0,
+            playing: true,
             beats_per_bar: 4.0,
             sidechain: None,
         },

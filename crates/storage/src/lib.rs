@@ -51,6 +51,12 @@ pub enum SaveError {
         #[source]
         source: ndms_media::MediaError,
     },
+    #[error("cannot decode external audio {path}: {source}")]
+    AudioImport {
+        path: PathBuf,
+        #[source]
+        source: ndms_import::ImportError,
+    },
     #[error("bundle was saved to {path}, but final verification failed: {source}")]
     Committed {
         path: PathBuf,

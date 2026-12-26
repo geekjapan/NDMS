@@ -5,34 +5,17 @@ use serde_json::{Value, json};
 
 use crate::{
     NotaEngine, NotaResult, access,
-    device_links::{SIDECHAIN_CAPACITY, sidechain_routes},
-    rack,
+    device_links::{SIDECHAIN_CAPACITY, part_exists, sidechain_routes},
     state::Engine,
 };
 
-use super::{BAD, EMPTY, RHYTHM, instrument_at, kind_of};
+use super::{BAD, EMPTY, instrument_at, kind_of};
 
 const FLUX: i32 = 11;
 
 fn instrument(engine: &Engine, track: i32) -> Option<(&Value, usize)> {
     let (instrument, index) = instrument_at(engine, track)?;
     (kind_of(instrument)? != EMPTY).then_some((instrument, index))
-}
-
-fn part_available(engine: &Engine, source: i32, part: i32) -> bool {
-    if part == -1 {
-        return true;
-    }
-    let Ok(part) = usize::try_from(part) else {
-        return false;
-    };
-    match instrument(engine, source).and_then(|(row, _)| kind_of(row)) {
-        Some(3 | 4) => {
-            rack::read_rack(engine, source, -1).is_ok_and(|rack| part < rack.chains.len())
-        }
-        Some(RHYTHM) => part < 8,
-        _ => false,
-    }
 }
 
 fn key(engine: &Engine, track: i32) -> Option<(i32, i32)> {
@@ -47,7 +30,7 @@ fn key(engine: &Engine, track: i32) -> Option<(i32, i32)> {
         source,
         if source < 0 {
             -1
-        } else if part_available(engine, source, part) {
+        } else if part_exists(engine, source, part) {
             part
         } else {
             -2
@@ -61,7 +44,7 @@ fn set_key(engine: &mut Engine, track: i32, source: i32, part: i32) -> Result<()
         (-1, -1)
     } else {
         let source_index = engine.track_index(source).ok_or(BAD)?;
-        if !part_available(engine, source, part) {
+        if !part_exists(engine, source, part) {
             return Err(BAD);
         }
         (source_index as i64, part)

@@ -156,6 +156,7 @@ struct Trace {
     raw: Vec<f32>,
     trace: [f32; TRACE],
     key: [f32; TRACE],
+    last_scope: Option<(Instant, usize)>,
     last_trigger: Option<usize>,
     single_done: bool,
     reset: u32,
@@ -414,6 +415,7 @@ impl Trace {
     fn refresh(&mut self, readback: &Readback, spectrum: bool) {
         let reset = readback.reset.load(Ordering::Relaxed);
         if reset != self.reset {
+            self.last_scope = None;
             self.last_trigger = None;
             self.single_done = false;
             self.reset = reset;
@@ -431,6 +433,14 @@ impl Trace {
         if parameter(1) >= 0.5 || mode == 2 && self.single_done {
             return;
         }
+        let now = Instant::now();
+        let period = 1.0 / (10.0 + f64::from(parameter(36)) * 50.0);
+        if self.last_scope.is_some_and(|(stamp, sample)| {
+            now.duration_since(stamp).as_secs_f64() < period && sample == head
+        }) {
+            return;
+        }
+        self.last_scope = Some((now, head));
         let window = (0.00016 * 1000.0_f64.powf(f64::from(parameter(15))) * readback.rate)
             .round()
             .clamp(16.0, 16384.0) as usize;
@@ -789,6 +799,10 @@ impl Processor for Lens {
         Some(crate::ScopeLayout::Deferred)
     }
 
+    fn needs_stopped_idle_render(&self) -> bool {
+        self.capture.is_some()
+    }
+
     fn enable_scope_sampling(&mut self) {
         self.capture.get_or_insert_with(|| {
             let writer = WaveWriter::new([RING; 4]);
@@ -807,6 +821,7 @@ impl Processor for Lens {
                     raw: Vec::with_capacity(16384),
                     trace: [0.0; TRACE],
                     key: [0.0; TRACE],
+                    last_scope: None,
                     last_trigger: None,
                     single_done: false,
                     reset: 0,

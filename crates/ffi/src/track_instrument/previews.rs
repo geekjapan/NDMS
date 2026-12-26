@@ -76,7 +76,7 @@ pub unsafe extern "C" fn nota_instrument_lfo_preview(
         target(engine, track, rack, chain, |row, state, index| {
             let playback = index
                 .and_then(|index| engine.instrument_readback()?.lfo_playback(index, part, lfo));
-            let Ok(count) = instrument_lfo_preview(
+            let Ok((count, LfoPlayback { phase, value, .. })) = instrument_lfo_preview(
                 engine.document(),
                 row,
                 state,
@@ -87,7 +87,6 @@ pub unsafe extern "C" fn nota_instrument_lfo_preview(
                 return 0;
             };
             if count > 0 {
-                let LfoPlayback { phase, value, .. } = playback.unwrap_or_default();
                 // SAFETY: The caller guarantees writable storage for one record.
                 unsafe { position.write(NotaLfoPreviewPosition { phase, value }) };
             }

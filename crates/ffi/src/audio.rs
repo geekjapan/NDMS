@@ -6,7 +6,7 @@ mod asio;
 mod midi;
 mod mpe;
 mod parser;
-mod test_midi;
+pub(crate) mod test_midi;
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};

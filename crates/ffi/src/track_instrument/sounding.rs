@@ -134,9 +134,11 @@ pub unsafe extern "C" fn nota_track_instrument_scope(
         return 0;
     }
     access(handle, 0, 0, |engine| {
-        let Some((_, index)) = instrument_at(engine, track) else {
+        let Some((instrument, index)) = instrument_at(engine, track) else {
             return 0;
         };
+        let kind = kind_of(instrument);
+        let cursor = (kind == Some(18)).then(|| super::twin::record_cursor(engine, track));
         if engine.instrument_readback().is_none() {
             let _ = engine.session_renderer();
         }
@@ -146,6 +148,14 @@ pub unsafe extern "C" fn nota_track_instrument_scope(
         let mut initialized = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
         let capacity = (capacity as usize).min(initialized.len());
         let count = readback.scope(index, &mut initialized[..capacity]);
+        if kind == Some(super::RHYTHM) && count > 2 {
+            initialized[2] = engine.rhythm_revision(index) as f32;
+        }
+        if count > 24
+            && let Some(cursor) = cursor
+        {
+            initialized[24] = cursor;
+        }
         // SAFETY: The caller guarantees storage for at least capacity floats.
         unsafe { std::ptr::copy_nonoverlapping(initialized.as_ptr(), output, count) };
         count as i32

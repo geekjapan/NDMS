@@ -7,7 +7,13 @@ use serde_json::Value;
 use super::{mpe::Performance, parser::ChannelMessage};
 use crate::{NotaResult, state::Engine};
 
-fn matches(track: &Value, mask: u16, source: i32, uid: Option<&str>, channel: u8) -> bool {
+pub(crate) fn matches(
+    track: &Value,
+    mask: u16,
+    source: i32,
+    uid: Option<&str>,
+    channel: u8,
+) -> bool {
     let matched_uid = |name: &str| {
         Some(name) == uid
             || name.strip_prefix("source:").and_then(|n| n.parse().ok()) == Some(source)
@@ -53,30 +59,52 @@ pub(super) fn submit(
         second: (second & 0x7f) as u8,
     };
     let (uid, messages) = engine.audio.midi.push_message_for_test(source, message);
+    dispatch(engine, source, uid.as_deref(), messages)
+}
+
+pub(super) fn dispatch(
+    engine: &mut Engine,
+    port: i32,
+    uid: Option<&str>,
+    messages: std::collections::VecDeque<(i32, u8, Performance)>,
+) -> Result<(), NotaResult> {
     if messages.is_empty() {
         return Ok(());
     }
     let mut events = Vec::new();
     let mut captures = Vec::new();
+    let mut pedals = messages
+        .iter()
+        .any(|&(_, _, event)| {
+            matches!(
+                event,
+                Performance::Controller {
+                    controller: 64 | 66 | 67,
+                    ..
+                }
+            )
+        })
+        .then(|| engine.live_midi.held_pedals.clone());
     for track in 0..engine.track_count() as usize {
         let Some(info) = engine.track_info(track).filter(|info| info.r#type == 1) else {
             continue;
         };
         let row = &engine.document().manifest()["tracks"][track];
         let recording_slot = crate::recording::receives_session_midi(engine, info.id);
-        if (info.armed == 0 && !recording_slot)
-            || !matches(row, 1 << channel, source, uid.as_deref(), channel)
-        {
-            continue;
-        }
-        let note_id = |pitch| {
-            (1 << 63)
-                | ((source as u64 + 1) << 48)
-                | (u64::from(channel) << 40)
-                | (u64::from(info.id as u32) << 8)
-                | u64::from(pitch)
-        };
-        for &(_, _, message) in &messages {
+        for &(_, channel, message) in &messages {
+            let source = -2 - 16 * port - i32::from(channel);
+            let note_id = |pitch| crate::live_midi::note_id((info.id, channel, pitch, source));
+            let accepted = (info.armed != 0 || recording_slot)
+                && matches(row, 1 << channel, port, uid, channel);
+            let owned = match message {
+                Performance::Off { pitch, .. } | Performance::Expression { pitch, .. } => engine
+                    .live_midi
+                    .holds_key((info.id, channel, pitch, source)),
+                _ => false,
+            };
+            if !accepted && !owned {
+                continue;
+            }
             let kind = match message {
                 Performance::On { pitch, velocity } => MidiEventKind::NoteOn {
                     note_id: note_id(pitch),
@@ -122,7 +150,12 @@ pub(super) fn submit(
                     value,
                 },
             };
-            captures.push((info.id, kind));
+            if let Some(pedals) = &mut pedals
+                && !pedals.apply(info.id, port, uid, channel, kind)
+            {
+                continue;
+            }
+            captures.push((info.id, source, channel, kind));
             events.push(LiveMidiEvent::new(MidiEvent {
                 frame_offset: 0,
                 track,
@@ -135,35 +168,41 @@ pub(super) fn submit(
     if !events.is_empty() {
         engine.route_live_midi(&events)?;
     }
-    let source = -2 - 16 * source - i32::from(channel);
-    for (track, event) in captures {
+    if let Some(pedals) = pedals {
+        engine.live_midi.held_pedals = pedals;
+    }
+    for (track, source, channel, event) in captures {
         match event {
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            } => crate::recording::record_midi(
-                engine,
-                track,
-                pitch,
-                f32::from(velocity) / 127.0,
-                true,
-                source,
-            ),
-            MidiEventKind::NoteOff {
+            }
+            | MidiEventKind::NoteOff {
                 pitch, velocity, ..
-            } => crate::recording::record_midi(
-                engine,
-                track,
-                pitch,
-                f32::from(velocity) / 127.0,
-                false,
-                source,
-            ),
+            } => {
+                let down = matches!(event, MidiEventKind::NoteOn { .. }) && velocity > 0;
+                engine
+                    .live_midi
+                    .remember_key((track, channel, pitch, source), down, velocity);
+                crate::recording::record_midi(
+                    engine,
+                    track,
+                    pitch,
+                    f32::from(velocity) / 127.0,
+                    down,
+                    source,
+                );
+            }
             MidiEventKind::Expression {
                 pitch,
                 dimension,
                 value,
                 ..
             } => {
+                engine.live_midi.remember_expression(
+                    (track, channel, pitch, source),
+                    dimension,
+                    value,
+                );
                 crate::recording::record_expression(
                     engine, track, source, pitch, dimension, value,
                 )?;

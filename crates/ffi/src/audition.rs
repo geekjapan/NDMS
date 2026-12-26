@@ -874,6 +874,7 @@ impl Rig {
                 start_frame: start as u64,
                 beat,
                 bpm,
+                playing: true,
                 beats_per_bar: 4.0,
                 sidechain: Some(Sidechain {
                     frames: &key[..block.len()],
@@ -989,6 +990,7 @@ impl Kit {
             start_frame: start as u64,
             beat: start as f64 * bpm / (f64::from(rate) * 60.0),
             bpm,
+            playing: true,
             beats_per_bar: 4.0,
             sidechain: None,
         };

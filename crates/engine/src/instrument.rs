@@ -2,12 +2,12 @@
 // Instrument bypass transition follows Nota DAW ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::ops::Range;
+use std::{num::NonZeroUsize, ops::Range};
 
 use ndms_clip::Clip;
 use ndms_midi::{
-    MidiEvent, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource, SessionClock,
-    SessionMeter,
+    MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource,
+    SessionClock, SessionMeter,
 };
 use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_mixer::Automation;
@@ -154,7 +154,7 @@ impl PlayedInstrument {
             let buffer = if pre { &tap.pre } else { &tap.frames };
             return Some(&buffer[..self.part_frames]);
         }
-        self.instrument.part_output(part)
+        self.instrument.part_output(part, pre)
     }
 
     fn begin_part_block(&mut self) {
@@ -311,6 +311,48 @@ mod midi_routes;
 pub(crate) mod offline;
 use midi_routes::MidiRoutes;
 
+#[derive(Clone, Copy)]
+pub struct RoutedMidiEvent {
+    pub frame: u64,
+    pub wrap: usize,
+    // Source wire for notes and expression, destination for effective controllers.
+    destination: Option<NonZeroUsize>,
+    pub event: MidiEvent,
+}
+
+impl RoutedMidiEvent {
+    fn new(frame: u64, wrap: usize, destination: Option<usize>, event: MidiEvent) -> Self {
+        Self {
+            frame,
+            wrap,
+            destination: destination.and_then(|index| NonZeroUsize::new(index + 1)),
+            event,
+        }
+    }
+
+    pub fn destination(&self) -> Option<usize> {
+        self.destination.map(|index| index.get() - 1)
+    }
+}
+
+const _: () = {
+    use std::mem::size_of;
+
+    assert!(size_of::<RoutedMidiEvent>() == size_of::<(u64, Option<usize>, MidiEvent)>());
+};
+
+#[derive(Default)]
+pub struct RoutedMidiCapture {
+    pub events: Vec<RoutedMidiEvent>,
+    pub wraps: usize,
+}
+
+impl RoutedMidiCapture {
+    pub fn enabled(&self) -> bool {
+        self.events.capacity() != 0
+    }
+}
+
 pub(crate) struct MidiRender {
     pub timeline: MidiTimeline,
     pub player: MidiPlayer,
@@ -330,6 +372,7 @@ pub(crate) struct MidiRender {
     intermediate: Vec<MidiEvent>,
     pub(crate) live: LiveMidi,
     routes: Option<MidiRoutes>,
+    pub(crate) routed_capture: RoutedMidiCapture,
 }
 
 impl MidiRender {
@@ -386,6 +429,7 @@ impl MidiRender {
             intermediate: allocated(if staged { output } else { 0 })?,
             live: LiveMidi::new(tracks)?,
             routes: MidiRoutes::new(sources, input.max(output), key_sources)?,
+            routed_capture: RoutedMidiCapture::default(),
         })
     }
 
@@ -449,13 +493,17 @@ impl MidiRender {
         self.mode != Schedule::Indexed
     }
 
+    pub(crate) fn has_routed_inputs(&self) -> bool {
+        self.routes.as_ref().is_some_and(MidiRoutes::has_inputs)
+    }
+
     pub(crate) fn has_routes(&self) -> bool {
         self.routes.is_some()
     }
 
-    pub fn seek(&mut self, frame: u64, preserve_live: bool) {
+    pub fn seek(&mut self, frame: u64, preserve_live: bool, release: bool) {
         self.release_at_seam = false;
-        self.live.reset();
+        self.live.reset(release);
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
         }
@@ -467,6 +515,14 @@ impl MidiRender {
             self.player.seek(frame);
             self.mode = Schedule::Chase;
         }
+    }
+
+    pub(crate) fn seek_session(&mut self, frame: u64) -> bool {
+        if self.mode != Schedule::Session || !self.player.has_session_source() {
+            return false;
+        }
+        self.player.seek_session(frame);
+        true
     }
 
     pub(crate) fn wrap_session(&mut self, landing: u64) -> bool {
@@ -499,10 +555,10 @@ impl MidiRender {
     pub fn wrap_arrangement(&mut self, landing: u64, previous_end: u64) {
         let indexed = self.mode == Schedule::Indexed;
         if !self.timeline.has_articulation_switches() && !self.player.has_articulation_holds() {
-            self.seek(landing, false);
+            self.seek(landing, false, false);
             return;
         }
-        self.live.reset();
+        self.live.reset(false);
         if let Some(routes) = &mut self.routes {
             routes.reset(false);
         }
@@ -802,6 +858,19 @@ impl MidiRender {
         valid
     }
 
+    pub(crate) fn continue_parameter_edit(&mut self, previous: &mut Self, track: usize) {
+        self.continue_unchanged_schedule(previous);
+        self.continue_track_notes(previous, track);
+    }
+
+    pub(crate) fn continue_track_notes(&mut self, previous: &mut Self, track: usize) {
+        if let (Some(next), Some(old)) = (&mut self.routes, &mut previous.routes) {
+            next.continue_notes_from(old, track);
+        }
+        self.live
+            .continue_observation_from(&mut previous.live, track);
+    }
+
     pub(crate) fn continue_unchanged_schedule(&mut self, previous: &mut Self) {
         if previous.uses_player() {
             self.continue_session_from(previous);
@@ -840,6 +909,28 @@ impl MidiRender {
             *gate = mixer.track_audible(track);
             self.player.set_articulation_enabled(track, *gate);
         }
+    }
+
+    pub(crate) fn preload_slot_audio(
+        &self,
+        streams: &crate::streaming::Streams,
+        slots: &[Vec<SessionClip>],
+    ) -> Result<(), RenderError> {
+        for &(segment, _) in &self.audio {
+            if let SessionAudioSource::Slot {
+                scene, local_frame, ..
+            } = segment.source
+                && let Ok(index) =
+                    slots[segment.track].binary_search_by_key(&scene, |slot| slot.scene)
+                && let Some((pages, window)) = slots[segment.track][index].clip.stream_window(
+                    local_frame..local_frame.saturating_add(u64::from(segment.frames)),
+                )
+            {
+                // Offline Session launches use the same slot-relative window as mixing.
+                streams.wait(pages, window)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn render_audio(
@@ -1002,6 +1093,27 @@ impl MidiRender {
                 self.prepare_events(instrument, tempo, rate, track, start, (frames, activity))
             {
                 own.extend_from_slice(events);
+                if self.routed_capture.enabled() {
+                    for &event in own.iter().filter(|event| {
+                        matches!(
+                            event.kind,
+                            MidiEventKind::NoteOn { .. }
+                                | MidiEventKind::NoteOff { .. }
+                                | MidiEventKind::Expression { .. }
+                                | MidiEventKind::AllNotesOff
+                        )
+                    }) {
+                        valid &= push_bounded(
+                            &mut self.routed_capture.events,
+                            RoutedMidiEvent::new(
+                                start + u64::from(event.frame_offset),
+                                self.routed_capture.wraps,
+                                None,
+                                event,
+                            ),
+                        );
+                    }
+                }
             } else {
                 valid = false;
             }
@@ -1036,7 +1148,33 @@ impl MidiRender {
                 .as_ref()
                 .is_some_and(|routes| routes.participates(track))
             {
-                self.routes.as_mut()?.gather(track)?
+                let routes = self.routes.as_mut()?;
+                let capture_controllers =
+                    self.routed_capture.enabled() && routes.is_receiver(track);
+                let events = routes.gather(track)?;
+                if capture_controllers {
+                    for &event in events.iter().filter(|event| {
+                        matches!(
+                            event.kind,
+                            MidiEventKind::ControlChange { .. }
+                                | MidiEventKind::PitchBend { .. }
+                                | MidiEventKind::ChannelPressure { .. }
+                        )
+                    }) {
+                        if !push_bounded(
+                            &mut self.routed_capture.events,
+                            RoutedMidiEvent::new(
+                                start + u64::from(event.frame_offset),
+                                self.routed_capture.wraps,
+                                Some(track),
+                                event,
+                            ),
+                        ) {
+                            return None;
+                        }
+                    }
+                }
+                events
             } else {
                 let use_input = instrument.chain.is_empty();
                 self.prepare_events(
@@ -1056,6 +1194,7 @@ impl MidiRender {
         };
         let keys = InstrumentKeys {
             rack_replays: self.live.pending_at(start),
+            stopped: self.live.preview,
             ..keys
         };
         if keys.prepared.is_none() {
@@ -1102,8 +1241,9 @@ impl MidiRender {
                     activity.midi(track, true);
                 }
             }
+            let sounding = !instrument.bypassed && instrument.instrument.has_device();
             self.live
-                .observe(track, events, &instrument.instrument, frames);
+                .observe(track, events, (&instrument.instrument, sounding), frames);
         }
         Some(events.as_slice())
     }
@@ -1161,5 +1301,21 @@ fn render_session(
             instrument.process_range(range, current, rate, origin, clock.beat, clock.bpm);
         }
         events = remaining;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn routed_capture_round_trips_destination_indices() {
+    let event = MidiEvent {
+        frame_offset: 0,
+        track: 0,
+        role: 0,
+        channel: 0,
+        kind: MidiEventKind::AllNotesOff,
+    };
+    for destination in [None, Some(0), Some(17), Some(usize::MAX - 1)] {
+        let captured = RoutedMidiEvent::new(12, 1, destination, event);
+        assert_eq!(captured.destination(), destination);
     }
 }

@@ -9,7 +9,7 @@ use ndms_media::Audio;
 use serde_json::Value;
 
 use crate::{
-    ClipError, ClipTempo, edge_gain, envelope::Envelopes, finite, interpolate_with_limit, invalid,
+    ClipError, ClipTempo, PAGE_FRAMES, PageWindow, edge_gain, envelope::Envelopes, finite, invalid,
     retained::Retained, setting, validate_frame, warp::WarpPlayback,
 };
 
@@ -75,6 +75,10 @@ pub(crate) enum Source {
 }
 
 impl LoopPlayback {
+    pub(crate) fn supports_lookahead(&self) -> bool {
+        !matches!(&self.source, Source::Warp(WarpPlayback::Deferred { .. }))
+    }
+
     pub(crate) fn prepare(
         clip: &Value,
         tempo: &ClipTempo,
@@ -164,9 +168,47 @@ impl LoopPlayback {
         ))
     }
 
+    pub(crate) fn disk_window(&self) -> Option<PageWindow> {
+        let Source::Varispeed {
+            frames,
+            ratio,
+            reversed,
+        } = &self.source
+        else {
+            return None;
+        };
+        let source_at = |phase| varispeed_frame(frames, *ratio, *reversed, self.progress(phase));
+        let first = source_at(self.region.begin);
+        let end = source_at(self.region.begin + self.region.period);
+        let low = first.min(end).max(frames.start);
+        let high = first.max(end).min(frames.end);
+        (low <= high).then(|| PageWindow {
+            first: low as usize / PAGE_FRAMES,
+            last: (high as usize).saturating_add(1).min(frames.end as usize) / PAGE_FRAMES,
+            reverse: *reversed,
+        })
+    }
+
+    fn progress(&self, phase: f64) -> f64 {
+        match &self.source_clock {
+            SourceClock::Project {
+                anchor_beat,
+                anchor_frame,
+            } => self.timing.at_beat(anchor_beat + phase) - anchor_frame,
+            SourceClock::RetainedFlat(spb) => phase * spb,
+            SourceClock::RetainedMapped {
+                tempo,
+                original_start,
+                start_seconds,
+            } => {
+                (tempo.seconds_at(original_start + phase) - start_seconds) * self.timing.sample_rate
+            }
+        }
+    }
+
     pub(crate) fn mix(
         &self,
-        audio: &Audio,
+        (audio, interpolate): (Option<&Audio>, impl Fn(f64, i64) -> [f32; 2]),
         output: &mut [[f32; 2]],
         start: u64,
         gain: f32,
@@ -190,22 +232,9 @@ impl LoopPlayback {
                 continue;
             };
             let phase = span.source_begin + local - span.instance_begin;
-            let progress = match &self.source_clock {
-                SourceClock::Project {
-                    anchor_beat,
-                    anchor_frame,
-                } => self.timing.at_beat(anchor_beat + phase) - anchor_frame,
-                SourceClock::RetainedFlat(spb) => phase * spb,
-                SourceClock::RetainedMapped {
-                    tempo,
-                    original_start,
-                    start_seconds,
-                } => {
-                    (tempo.seconds_at(original_start + phase) - start_seconds)
-                        * self.timing.sample_rate
-                }
-            };
-            let Some([left, right]) = self.source.sample(audio, progress, cache) else {
+            let progress = self.progress(phase);
+            let Some([left, right]) = self.source.sample(audio, progress, cache, &interpolate)
+            else {
                 continue;
             };
             let (volume, pan, adsr) = envelopes.map_or((1.0, 0.0, 1.0), |env| {
@@ -224,9 +253,10 @@ impl LoopPlayback {
 impl Source {
     fn sample(
         &self,
-        audio: &Audio,
+        audio: Option<&Audio>,
         progress: f64,
         cache: Option<&crate::WarpPcm>,
+        interpolate: impl Fn(f64, i64) -> [f32; 2],
     ) -> Option<[f32; 2]> {
         match self {
             Self::Warp(warp) => warp.loop_sample(audio, progress, cache),
@@ -235,18 +265,20 @@ impl Source {
                 ratio,
                 reversed,
             } => {
-                let progress = progress * ratio;
-                let frame = if *reversed {
-                    frames.end - progress
-                } else {
-                    frames.start + progress
-                };
-                if !(frames.start..=frames.end).contains(&frame) {
-                    return None;
-                }
-                Some(interpolate_with_limit(audio, frame, frames.end as i64))
+                let frame = varispeed_frame(frames, *ratio, *reversed, progress);
+                (frames.start..=frames.end)
+                    .contains(&frame)
+                    .then(|| interpolate(frame, frames.end as i64))
             }
         }
+    }
+}
+
+fn varispeed_frame(frames: &Range<f64>, ratio: f64, reversed: bool, progress: f64) -> f64 {
+    if reversed {
+        frames.end - progress * ratio
+    } else {
+        frames.start + progress * ratio
     }
 }
 

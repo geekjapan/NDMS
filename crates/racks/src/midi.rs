@@ -311,6 +311,12 @@ impl MidiRack {
         true
     }
 
+    pub fn set_chain_parameter(&mut self, chain: usize, slot: usize, parameter: usize, value: f32) {
+        if let Some(branch) = self.branches.get_mut(chain) {
+            branch.effects.set_parameter(slot, parameter, value);
+        }
+    }
+
     pub fn set_macro(&mut self, index: usize, value: f32) -> bool {
         if index >= 8 || !value.is_finite() {
             return false;

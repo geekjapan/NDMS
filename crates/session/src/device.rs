@@ -361,7 +361,10 @@ fn insert(
     } else {
         "kind"
     };
-    let effect = json!({key:builtin_kind,"params":params,"bypassed":false});
+    let mut effect = json!({key:builtin_kind,"params":params,"bypassed":false});
+    if kind == DeviceKind::Audio && ndms_effects::builtin_default_sidechain_tap_pre(builtin_kind) {
+        effect["sidechainTapPre"] = json!(true);
+    }
     list(&mut edit.manifest["tracks"][track], field(kind))?.insert(index, effect);
     edit.ids.0[track]
         .device_chain_mut(kind)

@@ -171,3 +171,68 @@ fn instrument_bypass_fades_a_held_voice_and_requires_a_new_press() {
     check_callback(|| audio.process_interleaved(&mut output, 2));
     assert!(peak(&output) > 0.01);
 }
+
+#[test]
+fn instrument_parameter_edit_preserves_held_voice_and_note_off() {
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let next_stamp = GraphStamp {
+        revision: 2,
+        ..stamp
+    };
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "instrument": {"kind": 14}}]
+        }))
+        .unwrap();
+    let mut renderer = Renderer::prepare(&document, 48_000).unwrap();
+    let before = renderer.observe_instruments().unwrap().unwrap();
+    let (mut control, mut audio) = connect(renderer, stamp);
+    control
+        .enqueue_live_midi(
+            stamp,
+            &[event(MidiEventKind::NoteOn {
+                note_id: u64::MAX,
+                pitch: 69,
+                velocity: 91,
+            })],
+        )
+        .unwrap();
+    let mut output = [0.0; 1024];
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    let sounding = [0, 1 << (69 - 64)];
+    assert_eq!(before.sounding_notes(0), Some(sounding));
+
+    let mut next = Renderer::prepare(&document, 48_000).unwrap();
+    let after = next.observe_instruments().unwrap().unwrap();
+    control
+        .publish_instrument_parameter(
+            next_stamp,
+            next,
+            ndms_engine::InstrumentParameterEdit {
+                track: 0,
+                index: 55, // Pentad amp sustain
+                value: 0.2,
+            },
+        )
+        .unwrap();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert!(output.iter().any(|sample| sample.abs() > 1e-4));
+    assert_eq!(after.sounding_notes(0), Some(sounding));
+
+    control
+        .enqueue_live_midi(
+            next_stamp,
+            &[event(MidiEventKind::NoteOff {
+                note_id: u64::MAX,
+                pitch: 69,
+                velocity: 0,
+            })],
+        )
+        .unwrap();
+    check_callback(|| audio.process_interleaved(&mut output, 2));
+    assert_eq!(after.sounding_notes(0), Some([0; 2]));
+}

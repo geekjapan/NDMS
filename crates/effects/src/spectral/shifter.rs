@@ -4,7 +4,9 @@
 mod pitch;
 
 use crate::color::oversample::Oversampler;
-use crate::{DeviceState, EffectError, Frame, PrepareSpec, ProcessContext, Processor};
+use crate::{
+    DeviceState, EffectError, Frame, MidiKey, MidiNoteKey, PrepareSpec, ProcessContext, Processor,
+};
 use pitch::Pitch;
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::f64::consts::TAU;
@@ -418,6 +420,10 @@ struct Shifter {
     feedback: f32,
     mix: f32,
     coarse: f32,
+    key: MidiNoteKey,
+    note: Option<u8>,
+    glide_note: f32,
+    wheel: f32,
     transition: f32,
     mode: Option<Mode>,
     delay: bool,
@@ -433,11 +439,6 @@ pub(super) fn prepare(
     let p = state
         .parameters(DEFAULTS)?
         .map(|value| value.clamp(0.0, 1.0));
-    if p[MIDI] >= 0.5 {
-        return Err(EffectError::Unsupported(
-            "Shifter requires routed MIDI key events".into(),
-        ));
-    }
     if spec.sample_rate > 384_000 {
         return Err(EffectError::Unsupported(
             "Shifter sample rate above 384 kHz".into(),
@@ -466,6 +467,10 @@ pub(super) fn prepare(
         feedback: 0.0,
         mix: 0.0,
         coarse: 0.0,
+        key: MidiNoteKey::default(),
+        note: None,
+        glide_note: 60.0,
+        wheel: 0.0,
         transition: 1.0,
         mode: None,
         delay: false,
@@ -490,6 +495,9 @@ impl Processor for Shifter {
         };
         let pitch = mode == Mode::Pitch;
         let delay = p[7] >= 0.5;
+        let midi = p[MIDI] >= 0.5;
+        let key = std::mem::take(&mut self.key);
+        let note = if midi { key.pitch } else { None };
         let wide = p[5] >= 0.5;
         let drive_on = mode == Mode::Ring && p[30] >= 0.5;
         let drive = 10.0_f32.powf(1.5 * p[31]);
@@ -504,7 +512,11 @@ impl Processor for Shifter {
         } else {
             10.0 * bipolar(p[4])
         };
-        let detune = [fine, if wide { -fine } else { fine }];
+        let detune = if midi {
+            [0.0; 2]
+        } else {
+            [fine, if wide { -fine } else { fine }]
+        };
         let depth = if pitch {
             24.0 * p[17]
         } else {
@@ -521,6 +533,12 @@ impl Processor for Shifter {
         let param_smooth = smooth(0.003);
         let lfo_smooth = smooth(0.00025);
         let delay_smooth = smooth(0.035);
+        let glide = if p[34] > 0.0 {
+            smooth(2.0 * p[34] * p[34])
+        } else {
+            1.0
+        };
+        let bend = (p[35] * 24.0).round();
         let fb_dc = (-TAU * 20.0 / self.rate).exp() as f32;
         let drive_dc = (-TAU * 10.0 / self.rate).exp() as f32;
 
@@ -608,16 +626,24 @@ impl Processor for Shifter {
         self.mode = Some(mode);
         self.delay = delay;
         self.drive = drive_on;
-        let has_modulation = depth > 0.0 || envelope != 0.0;
+        let has_modulation = depth > 0.0 || envelope != 0.0 || midi;
+        if let Some(pitch) = note {
+            if let Some(onset) = key.onset {
+                self.glide_note = f32::from(onset);
+            } else if first || self.note.is_none() {
+                self.glide_note = f32::from(pitch);
+            }
+        }
+        self.note = note;
         if first {
             self.mix = p[32];
             self.window = target_window;
             self.delay_samples = target_delay;
             self.feedback = p[11] * 0.98;
-            self.coarse = coarse;
+            self.coarse = if midi { 0.0 } else { coarse };
             for (c, d) in self.channels.iter_mut().zip(detune) {
                 c.detune = d;
-                c.previous_shift = coarse + d;
+                c.previous_shift = self.coarse + d;
             }
             if delay && pitch && (has_modulation || coarse.abs() > 1.0e-4 || fine.abs() > 1.0e-4) {
                 self.compensation = self.pitch.group_delay(self.window);
@@ -642,7 +668,24 @@ impl Processor for Shifter {
             }
 
             let snap = index == 0 && (first || mode_changed);
-            if snap {
+            if midi {
+                if first && index == 0 {
+                    self.wheel = key.wheel;
+                } else {
+                    self.wheel += param_smooth * (key.wheel - self.wheel);
+                }
+                self.coarse = if let Some(note) = self.note {
+                    self.glide_note += glide * (f32::from(note) - self.glide_note);
+                    let tuned = self.glide_note + self.wheel * bend;
+                    if pitch {
+                        tuned - 60.0
+                    } else {
+                        440.0 * ((tuned - 69.0) / 12.0).exp2()
+                    }
+                } else {
+                    0.0
+                };
+            } else if snap {
                 self.coarse = coarse;
             } else {
                 self.coarse += param_smooth * (coarse - self.coarse);
@@ -775,6 +818,10 @@ impl Processor for Shifter {
         self.echo.valid = 0;
         self.channels = Default::default();
         self.envelope = 0.0;
+        self.key = MidiNoteKey::default();
+        self.note = None;
+        self.glide_note = 60.0;
+        self.wheel = 0.0;
         self.cycles = 0.0;
         self.spin_cycles = 0.0;
         self.next_beat = None;
@@ -794,8 +841,10 @@ impl Processor for Shifter {
         super::parameter_index(&NAMES, key)
     }
 
-    fn supports_parameter(&self, index: u32) -> bool {
-        index < self.parameter_count() && index as usize != MIDI
+    fn set_midi_key(&mut self, key: MidiKey) {
+        if let MidiKey::Note(note) = key {
+            self.key = note;
+        }
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {

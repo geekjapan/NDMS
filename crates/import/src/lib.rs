@@ -6,7 +6,9 @@ mod waveform;
 
 use std::{fmt, io};
 
-pub use codec::{AudioMetadata, DecodedAudio, InputFormat, Preview, decode, decode_with_metadata};
+pub use codec::{
+    AudioMetadata, DecodedAudio, InputFormat, Preview, decode, decode_file, decode_with_metadata,
+};
 pub use stage::{ImportJob, StagedImport, stage_import};
 pub use waveform::{PEAK_BLOCK_FRAMES, Peak, PeakLevel, Waveform};
 

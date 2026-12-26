@@ -20,6 +20,7 @@ pub use external_midi::{
     PedalRoutes,
 };
 mod live_midi;
+pub use instrument::{RoutedMidiCapture, RoutedMidiEvent};
 pub use live_midi::{
     ControllerReceipts, InstrumentReadback, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent,
     LiveMidiKind, MidiWireEvent,
@@ -195,6 +196,14 @@ pub struct RhythmObserver {
     pub compressor: ndms_effects::CompressorObserver,
 }
 
+/// An in-place control change to a leaf in a sample-aligned graph.
+#[derive(Clone, Copy)]
+pub struct InstrumentParameterEdit {
+    pub track: usize,
+    pub index: usize,
+    pub value: f32,
+}
+
 /// A prepared arrangement renderer. Build and drop it on the control thread.
 pub struct Renderer {
     sample_rate: u32,
@@ -240,6 +249,7 @@ impl fmt::Debug for Renderer {
 
 /// Control-side preparation primitives used by the deferred warp coordinator.
 pub mod warp_preparation {
+    pub use ndms_clip::has_warp_geometry;
     pub use ndms_clip::{
         Clip, ClipError, ClipTempo, WarpActivation, WarpCache, WarpPcm, WarpRequest, WarpWork,
     };
@@ -605,7 +615,7 @@ impl Renderer {
         ),
         emit: impl FnMut(SessionTransition),
     ) {
-        self.process_segments(output, cue, observers, emit, false, None);
+        self.process_segments(output, cue, observers, emit, false, (None, false));
     }
 
     fn process_block(
@@ -618,7 +628,7 @@ impl Renderer {
         ),
         preview: bool,
     ) {
-        self.process_segments(output, cue, observers, |_| {}, preview, None);
+        self.process_segments(output, cue, observers, |_| {}, preview, (None, false));
     }
 
     fn process_segments(
@@ -631,7 +641,7 @@ impl Renderer {
         ),
         mut emit: impl FnMut(SessionTransition),
         preview: bool,
-        mut monitor: Option<&mut MonitorSource<'_>>,
+        (mut monitor, offline_streaming): (Option<&mut MonitorSource<'_>>, bool),
     ) {
         if !preview {
             self.preview_frame = None;
@@ -654,6 +664,7 @@ impl Renderer {
             output.len() > MIX_FRAMES && self.midi.as_ref().is_some_and(MidiRender::has_routes);
         if self.modulation.is_none()
             && !split_wires
+            && (self.hybrid.is_none() || output.len() <= MIX_FRAMES)
             && (preview || (self.metronome.is_none() && !self.loop_armed && !player))
         {
             self.render_span(output, cue, (tap, meter), preview, monitor);
@@ -693,6 +704,11 @@ impl Renderer {
             {
                 midi.update_articulation_gates(&self.mixer);
                 self.faulted |= !midi.schedule(self.position, frames as u32, &mut emit);
+                if offline_streaming
+                    && let (Some(streams), Some(slots)) = (&self.streams, &self.session_audio)
+                {
+                    self.faulted |= midi.preload_slot_audio(streams, slots).is_err();
+                }
             }
             let end = cursor + frames;
             self.render_span(
@@ -710,6 +726,11 @@ impl Renderer {
                 && self.loop_armed
                 && self.position == window.end
             {
+                if let Some(midi) = &mut self.midi
+                    && midi.routed_capture.enabled()
+                {
+                    midi.routed_capture.wraps += 1;
+                }
                 self.wrap_to_loop_start();
             }
             cursor = end;
@@ -858,6 +879,7 @@ impl Renderer {
                         }
                         let (track, mut keys) =
                             keyed_source(tracks, index, instrument_key, rack_keys, start);
+                        keys.stopped = preview;
                         if keys.direct.is_none()
                             && rack_keys.is_empty()
                             && let Some(pool) = offline_pool.as_ref()
@@ -1026,6 +1048,19 @@ impl Renderer {
             })
     }
 
+    /// Rebind a Scope before graph installation. The previous graph must stop writing before
+    /// this graph renders. The caller must match stable identities across any track reordering.
+    pub fn bind_scope_history(&mut self, node: NodeId, id: i32, history: ScopeObserver) -> bool {
+        let strip = match node {
+            NodeId::Track(track) if track < self.tracks.len() => track,
+            NodeId::Master => self.tracks.len(),
+            NodeId::Track(_) => return false,
+        };
+        self.modulation
+            .as_mut()
+            .is_some_and(|modulation| modulation.bind_scope_history(strip, id, history))
+    }
+
     /// Opt in to Rhythm telemetry on the control thread before moving this graph to audio.
     pub fn enable_rhythm_observers(&mut self) -> Vec<RhythmObserver> {
         let mut observers = Vec::new();
@@ -1059,6 +1094,13 @@ impl Renderer {
             return None;
         };
         instrument.rhythm_compressor(voice, slot)
+    }
+
+    pub fn instrument_automation_value(&self, track: usize, parameter: usize) -> Option<f32> {
+        let TrackSource::Instrument(source) = self.tracks.get(track)? else {
+            return None;
+        };
+        source.automation.applied(parameter)
     }
 
     pub fn cv_audio_parameter(
@@ -1168,18 +1210,24 @@ impl Renderer {
         self.seek_with_session_changes(frame, |_| {});
     }
 
+    /// Position a newly installed graph without clearing Scope rings carried forward.
+    pub fn seek_for_graph_install(&mut self, frame: u64) {
+        self.preview_frame = None;
+        self.seek_inner(frame, false, false, false, |_| {});
+    }
+
     pub fn seek_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner(frame, false, false, emit);
+        self.seek_inner(frame, false, false, true, emit);
     }
 
     pub fn seek_while_playing(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner(frame, true, false, emit);
+        self.seek_inner(frame, true, false, true, emit);
     }
 
     /// Rewind the transport and release instruments while leaving audio inserts ringing.
     pub fn stop_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
-        self.seek_inner(frame, false, true, emit);
+        self.seek_inner(frame, false, true, true, emit);
         self.preview_frame = Some(tail_frame);
     }
 
@@ -1188,9 +1236,15 @@ impl Renderer {
         frame: u64,
         rolling: bool,
         keep_effects: bool,
+        clear_scope_history: bool,
         emit: impl FnMut(SessionTransition),
     ) {
-        if let Some(midi) = &mut self.midi {
+        let session_seek = rolling
+            && self
+                .midi
+                .as_mut()
+                .is_some_and(|midi| midi.seek_session(frame));
+        if !session_seek && let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
         self.mixer.reset();
@@ -1201,7 +1255,16 @@ impl Renderer {
             self.preview_frame = None;
             self.effects.reset();
         }
-        for track in &mut self.tracks {
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            if session_seek
+                && self
+                    .midi
+                    .as_ref()
+                    .and_then(|midi| midi.active_slot(index))
+                    .is_some()
+            {
+                continue;
+            }
             if let TrackSource::Instrument(source) = track {
                 if rolling {
                     source.release_for_playback_seek();
@@ -1210,11 +1273,11 @@ impl Renderer {
                 }
             }
         }
-        if let Some(midi) = &mut self.midi {
-            midi.seek(frame, rolling);
+        if !session_seek && let Some(midi) = &mut self.midi {
+            midi.seek(frame, rolling, keep_effects);
         }
         if let Some(modulation) = &mut self.modulation {
-            modulation.reset();
+            modulation.reset(clear_scope_history);
         }
         if let Some(metronome) = &mut self.metronome {
             metronome.seek(
@@ -1230,7 +1293,7 @@ impl Renderer {
             .is_some_and(|window| frame < window.end);
         self.faulted = false;
         self.custom_fault = false;
-        self.arrangement_running = true;
+        self.arrangement_running |= !session_seek;
         self.position = frame;
         if let Some(hybrid) = &self.hybrid {
             hybrid.seek(frame);
@@ -1249,7 +1312,7 @@ impl Renderer {
     fn reset_instruments(&mut self, frame: u64) {
         self.reset_instrument_sources();
         if let Some(midi) = &mut self.midi {
-            midi.seek(frame, false);
+            midi.seek(frame, false, false);
         }
     }
 
@@ -1275,6 +1338,14 @@ impl Renderer {
         self.mixer.track_latency(track)
     }
 
+    /// Keeps silent instrument inserts processing while a device requires it.
+    pub fn bind_sleep_inhibition(
+        &mut self,
+        inhibited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.effects.sleep_inhibited = Some(inhibited);
+    }
+
     /// Own instrument and insert latency, excluding routing and compensation.
     pub fn strip_latency(&self, node: NodeId) -> Option<usize> {
         let source = match node {
@@ -1288,9 +1359,41 @@ impl Renderer {
         Some(source.saturating_add(self.effects.strip_latency(node)))
     }
 
+    /// Reserve a bounded capture buffer on the control thread before processing a block.
+    pub fn reserve_routed_capture(&mut self, capacity: usize) -> Result<(), RenderError> {
+        if let Some(midi) = &mut self.midi
+            && midi.has_routed_inputs()
+        {
+            midi.routed_capture
+                .events
+                .try_reserve_exact(capacity)
+                .map_err(|_| RenderError::MidiCapacity)?;
+        }
+        Ok(())
+    }
+
+    pub fn take_routed_capture(&mut self) -> RoutedMidiCapture {
+        self.midi
+            .as_mut()
+            .map_or_else(RoutedMidiCapture::default, |midi| {
+                std::mem::take(&mut midi.routed_capture)
+            })
+    }
+
+    pub fn recycle_routed_capture(&mut self, capture: RoutedMidiCapture) {
+        if let Some(midi) = &mut self.midi {
+            midi.routed_capture = capture;
+        }
+    }
+
     /// Transfer audio state across a clip edit or a change to the instrument switch.
     /// Call only when the track layout and insert settings are unchanged.
-    pub fn continue_sound_from(&mut self, previous: &mut Self, bypassed_track: Option<usize>) {
+    pub fn continue_sound_from(
+        &mut self,
+        previous: &mut Self,
+        bypassed_track: Option<usize>,
+        mut retained: impl FnMut(usize),
+    ) {
         if self.sample_rate != previous.sample_rate || self.position != previous.position {
             return;
         }
@@ -1300,14 +1403,85 @@ impl Renderer {
             && let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) =
                 (self.tracks.get_mut(track), previous.tracks.get_mut(track))
         {
-            if let Some(midi) = &mut self.midi {
-                midi.live.discard_track_input(track);
-            }
-            if next.bypassed && !old.bypassed {
+            let changed = next.bypassed != old.bypassed;
+            if !next.bypassed
+                && !old.bypassed
+                && let (
+                    crate::rack::TrackInstrument::Leaf(next),
+                    crate::rack::TrackInstrument::Leaf(old),
+                ) = (&mut next.instrument, &mut old.instrument)
+            {
+                next.continue_rhythm_from(old);
+            } else if next.bypassed && !old.bypassed {
                 next.fade_from(old);
                 self.bypass_fade_track = Some(track);
             }
+            if !changed {
+                return;
+            }
+            if !next.bypassed
+                && let Some(midi) = &mut self.midi
+            {
+                midi.live.discard_track_presses(track);
+            }
+            // The switch is downstream of the MIDI effects and sends. A receiver's voice
+            // and its routed note owner have to move together to accept the later release.
+            if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
+                midi.continue_unchanged_schedule(old);
+            }
+            for (index, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate()
+            {
+                if let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
+                    && next.chain.is_native()
+                    && old.chain.is_native()
+                {
+                    next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
+                    if index != track && next.instrument.continue_unchanged(&mut old.instrument) {
+                        if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
+                            midi.continue_track_notes(old, index);
+                        }
+                        retained(index);
+                    }
+                }
+            }
         }
+    }
+
+    /// Continue an instrument across a parameter-only edit of the same track and device.
+    pub fn continue_instrument_parameter_from(
+        &mut self,
+        previous: &mut Self,
+        edit: InstrumentParameterEdit,
+    ) -> bool {
+        use crate::rack::TrackInstrument;
+
+        if self.sample_rate != previous.sample_rate || self.position != previous.position {
+            return false;
+        }
+        let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) = (
+            self.tracks.get_mut(edit.track),
+            previous.tracks.get_mut(edit.track),
+        ) else {
+            return false;
+        };
+        let (TrackInstrument::Leaf(next_leaf), TrackInstrument::Leaf(old_leaf)) =
+            (&mut next.instrument, &mut old.instrument)
+        else {
+            return false;
+        };
+        if !next_leaf.continue_parameter_from(old_leaf, edit.index, edit.value) {
+            return false;
+        }
+        next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
+        self.effects.continue_unchanged(&mut previous.effects);
+        if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
+            midi.continue_parameter_edit(old, edit.track);
+        }
+        self.arrangement_running = previous.arrangement_running;
+        self.loop_armed = previous.loop_armed;
+        std::mem::swap(&mut self.metronome, &mut previous.metronome);
+        self.continue_live_preview(previous);
+        true
     }
 
     /// Continue native processors through a sample-aligned offline graph edit.
@@ -1321,18 +1495,26 @@ impl Renderer {
         if self.sample_rate != previous.sample_rate || self.position != previous.position {
             return Vec::new();
         }
-        if let InsertContinuation::Parameter { .. } = change {
-            self.effects
-                .continue_insert(&mut previous.effects, id, change);
-            return Vec::new();
-        }
+        let parameter_edit = if let InsertContinuation::Parameter { index, value } = change {
+            if !self
+                .effects
+                .continue_parameter(&mut previous.effects, id, index, value)
+            {
+                return Vec::new();
+            }
+            true
+        } else {
+            false
+        };
         let native = |source: &TrackSource| match source {
             TrackSource::Instrument(source) => {
                 source.instrument.is_native() && source.chain.is_native()
             }
             _ => true,
         };
-        if !self.tracks.iter().all(native) || !previous.tracks.iter().all(native) {
+        if !parameter_edit
+            && (!self.tracks.iter().all(native) || !previous.tracks.iter().all(native))
+        {
             return Vec::new();
         }
 
@@ -1340,37 +1522,43 @@ impl Renderer {
             self.effects
                 .continue_strip(&mut previous.effects, id, count, 1, |_, _| {});
         }
-        let edited = if let NodeId::Track(track) = id.node {
-            Some(track)
+        let (edited, mut retained) = if parameter_edit {
+            (None, Vec::new())
         } else {
-            None
+            let edited = match id.node {
+                NodeId::Track(track) => Some(track),
+                NodeId::Master => None,
+            };
+            let retained: Vec<_> = self
+                .continue_grouped_track(previous, id, change)
+                .into_iter()
+                .collect();
+            if retained.is_empty() && !matches!(change, InsertContinuation::GroupAudio { .. }) {
+                return retained;
+            }
+            self.effects
+                .continue_other_strips(&mut previous.effects, id.node);
+            (edited, retained)
         };
-        let mut retained: Vec<_> = self
-            .continue_grouped_track(previous, id, change)
-            .into_iter()
-            .collect();
-        if retained.is_empty() && !matches!(change, InsertContinuation::GroupAudio { .. }) {
-            return retained;
-        }
 
         for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
             if Some(track) != edited
                 && let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
+                && next.chain.is_native()
+                && old.chain.is_native()
                 && next.instrument.continue_unchanged(&mut old.instrument)
             {
                 next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
                 retained.push(track);
             }
         }
-        self.effects
-            .continue_other_strips(&mut previous.effects, id.node);
         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
             midi.continue_unchanged_schedule(old);
         }
         self.arrangement_running = previous.arrangement_running;
         self.loop_armed = previous.loop_armed;
         std::mem::swap(&mut self.metronome, &mut previous.metronome);
-        if previous.has_live_preview() {
+        if parameter_edit || previous.has_live_preview() {
             self.continue_live_preview(previous);
         }
         retained
@@ -1466,21 +1654,38 @@ impl Renderer {
     fn arrangement_audio_clips(&self) -> impl Iterator<Item = &Clip> {
         self.tracks
             .iter()
-            .filter_map(|track| {
-                if let TrackSource::Clips(clips) = track {
-                    Some(clips)
-                } else {
-                    None
-                }
+            .filter_map(|track| match track {
+                TrackSource::Clips(clips) => Some(clips.as_slice()),
+                TrackSource::HybridClip(track) => Some(track.clips()),
+                _ => None,
             })
             .flatten()
     }
 
     fn prime_streaming(&self) -> Result<(), RenderError> {
         if let Some(streams) = &self.streams {
+            for clip in self
+                .session_audio
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|slot| &slot.clip)
+            {
+                if let Some((pages, window)) = clip.pinned_loop_window() {
+                    pages.keep_head(window);
+                    streams.prefill(pages, window)?;
+                } else if let Some((pages, window)) = clip.stream_window(0..MIX_FRAMES as u64) {
+                    let window = pages.preroll_window(window);
+                    pages.keep_head(window);
+                    streams.prefill(pages, window)?;
+                }
+            }
             for clip in self.arrangement_audio_clips() {
                 let frame = clip.start_frame();
-                if let Some((pages, window)) =
+                if let Some((pages, window)) = clip.pinned_loop_window() {
+                    pages.keep_head(window);
+                    streams.prefill(pages, window)?;
+                } else if let Some((pages, window)) =
                     clip.stream_window(frame..frame.saturating_add(MIX_FRAMES as u64))
                 {
                     streams.wait(pages, pages.preroll_window(window))?;
@@ -1509,6 +1714,10 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    pub fn has_streamed_audio(&self) -> bool {
+        self.streams.is_some()
     }
 
     /// Independent cancellation handle for the graph's WAV worker.
@@ -1675,7 +1884,7 @@ impl Renderer {
             (|_, _, _| {}, emit_meter),
             emit_session,
             true,
-            Some(&mut monitor),
+            (Some(&mut monitor), false),
         );
         self.position = position;
         self.check_fault()
@@ -1694,7 +1903,14 @@ impl Renderer {
     ) -> Result<(), RenderError> {
         self.check_offline_hosting()?;
         if self.streams.is_none() {
-            self.process_segments(output, cue, (tap, emit_meter), emit_session, false, monitor);
+            self.process_segments(
+                output,
+                cue,
+                (tap, emit_meter),
+                emit_session,
+                false,
+                (monitor, false),
+            );
             return self.check_fault();
         }
         let underruns = self.streaming_stats().rt_underruns;
@@ -1720,7 +1936,7 @@ impl Renderer {
                 (&mut tap, &mut emit_meter),
                 &mut emit_session,
                 false,
-                monitor.as_deref_mut(),
+                (monitor.as_deref_mut(), true),
             );
             self.check_fault()?;
             if self.streaming_stats().rt_underruns != underruns {
@@ -1785,6 +2001,7 @@ impl TrackSource {
 pub(crate) struct InstrumentKeys<'a> {
     pub pool: Option<&'a rayon_core::ThreadPool>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
+    pub stopped: bool,
     pub rack_replays: &'a [LiveMidiEvent],
     pub direct: Option<&'a [Frame]>,
     rack: ndms_mixer::RackKeyBlock<'a>,
@@ -1887,6 +2104,7 @@ fn keyed_source<'a>(
         InstrumentKeys {
             pool: None,
             prepared: None,
+            stopped: false,
             rack_replays: &[],
             direct,
             rack,

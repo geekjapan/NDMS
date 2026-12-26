@@ -8,7 +8,7 @@ mod mosaic {
 
 use std::fs;
 
-use ndms_instruments::{Instrument, InstrumentError, REGISTRATIONS};
+use ndms_instruments::{Instrument, InstrumentError, REGISTRATIONS, read_mosaic_program};
 use ndms_midi::MidiEventKind;
 use serde_json::json;
 
@@ -133,6 +133,68 @@ fn mosaic_layers_advance_round_robin_and_honor_pedal_and_reset() {
         device.process(&mut first, &[event(MidiEventKind::AllNotesOff)]);
     });
     assert!(first.iter().flatten().all(|&sample| sample == 0.0));
+}
+
+#[test]
+fn mosaic_scope_reports_original_zone_ids_and_pedal_while_a_file_is_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    sample(&root.join("fixture.wav"));
+    let absent = root.join("absent.wav");
+    let program = format!(
+        "mosaic 1\nfile {}\nfile fixture.wav\nzone f=0\nzone f=1 lm=1\nzone f=1 trig=1\n",
+        absent.display().to_string().replace(' ', "%20")
+    );
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let doc = open(root, &instrument, &state(&[], &program));
+    let assets = read_mosaic_program(&doc, &program).unwrap();
+    assert_eq!(assets.file_count(), 2);
+    assert_eq!(assets.zone_count(), 3);
+    assert_eq!(assets.missing, 1);
+    assert!(assets.zone(0).is_none());
+    assert!(assets.zone(1).is_some());
+
+    let mut device = Instrument::prepare(&doc, &track(instrument), RATE).unwrap();
+    let scope = device.observe_synth_scope().unwrap();
+    let mut values = [f32::NAN; 138];
+    let mut audio = [[0.0; 2]; 128];
+    assert_eq!(scope.read(&mut values), 138);
+    assert_eq!(values[1], 64.0);
+    assert_eq!(values[15], 0.0);
+    without_allocations(|| {
+        device.process(&mut audio, &[note_on(60)]);
+        assert_eq!(scope.read(&mut values), 138);
+        assert_eq!([values[0], values[15], values[16]], [1.0, 1.0, 4.0]);
+        assert!(values[6] > 0.0);
+        scope.read(&mut values);
+        assert_eq!(values[6], 0.0);
+
+        device.process(
+            &mut audio,
+            &[event(MidiEventKind::ControlChange {
+                controller: 64,
+                value: 127,
+            })],
+        );
+        device.process(&mut audio, &[note_off(60)]);
+        scope.read(&mut values);
+        assert_eq!([values[3], values[5], values[16]], [1.0, 1.0, 5.0]);
+
+        device.process(
+            &mut audio,
+            &[event(MidiEventKind::ControlChange {
+                controller: 64,
+                value: 0,
+            })],
+        );
+        scope.read(&mut values);
+        assert_eq!([values[4], values[5], values[15]], [1.0, 0.0, 2.0]);
+        assert!(values[16..18].contains(&10.0));
+
+        device.reset();
+        scope.read(&mut values);
+        assert_eq!([values[0], values[15]], [0.0, 0.0]);
+    });
 }
 
 #[test]

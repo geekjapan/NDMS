@@ -49,18 +49,7 @@ fn node_id(engine: &Engine, track: i32) -> Option<NodeId> {
 }
 
 fn samples(engine: &Engine, track: i32, id: i32, output: &mut [ScopeSample]) -> usize {
-    if engine.runtime.running() {
-        return engine
-            .realtime_modulator_observer(track, id)
-            .and_then(|(_, scope)| scope)
-            .map_or(0, |scope| scope.read(output));
-    }
-    let Some(node) = node_id(engine, track) else {
-        return 0;
-    };
-    engine.cached_renderer().map_or(0, |renderer| {
-        renderer.read_modulator_scope(node, id, output)
-    })
+    node_id(engine, track).map_or(0, |node| engine.read_modulator_scope(node, id, output))
 }
 
 fn valid_span<T>(ptr: *const T, count: usize) -> bool {
@@ -254,4 +243,72 @@ pub unsafe extern "C" fn nota_track_modulator_scope_trace(
         info.triggered = i32::from(trace.triggered);
         unsafe { output.write(info) };
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::modulation::{nota_track_add_modulator, nota_track_modulator_set};
+    use crate::{
+        NotaResult, nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
+        nota_engine_reset, nota_transport_play,
+        track_instrument::nota_engine_add_empty_instrument_track,
+    };
+
+    #[test]
+    fn adding_modulators_keeps_offline_scope_history_and_appends_to_it() {
+        let engine = nota_engine_create();
+        let track = nota_engine_add_empty_instrument_track(engine);
+        let source = nota_track_add_modulator(engine, track, 4);
+        let scope = nota_track_add_modulator(engine, track, 6);
+        assert_eq!(
+            nota_track_modulator_set(engine, track, scope, 10, source as f32),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+        let render = || {
+            let mut audio = [0.0; 256];
+            assert_eq!(
+                unsafe { nota_engine_render_offline_at(engine, audio.as_mut_ptr(), 128, 48_000.0) },
+                NotaResult::Ok,
+            );
+        };
+        render();
+        render();
+
+        let read = |track, scope| {
+            let mut values = [0.0; 8];
+            let mut deltas = [0.0; 8];
+            let count = unsafe {
+                nota_track_modulator_scope_timed(
+                    engine,
+                    track,
+                    scope,
+                    values.as_mut_ptr(),
+                    deltas.as_mut_ptr(),
+                    8,
+                )
+            } as usize;
+            (values[..count].to_vec(), deltas[..count].to_vec())
+        };
+        let before = read(track, scope);
+        assert_eq!(before.0, [1.0, 1.0]);
+        assert!(nota_track_add_modulator(engine, track, 0) >= 0);
+        let new_scope = nota_track_add_modulator(engine, track, 6);
+        assert_eq!(read(track, scope), before);
+        assert!(read(track, new_scope).0.is_empty());
+
+        render();
+        let after = read(track, scope);
+        assert_eq!(after.0, [1.0, 1.0, 1.0]);
+        assert_eq!(&after.1[..2], before.1);
+        assert_eq!(read(track, new_scope).0, [0.0]);
+
+        nota_engine_reset(engine);
+        let fresh_track = nota_engine_add_empty_instrument_track(engine);
+        assert_eq!(nota_track_add_modulator(engine, fresh_track, 0), source);
+        assert_eq!(nota_track_add_modulator(engine, fresh_track, 6), scope);
+        assert!(read(fresh_track, scope).0.is_empty());
+        nota_engine_destroy(engine);
+    }
 }

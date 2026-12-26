@@ -53,7 +53,35 @@ pub fn builtin_accepts_sidechain(kind: u32) -> Option<bool> {
         .map(|device| device.accepts_sidechain)
 }
 
-/// Whether the builtin accepts routed MIDI pitch classes instead of a PCM key.
+/// Initial tap on a newly created effect. Saved settings use their authored value.
+pub fn builtin_default_sidechain_tap_pre(kind: i32) -> bool {
+    matches!(kind, 26 | 29)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiKeyMode {
+    PitchClasses,
+    Note,
+    Tuning,
+    Trigger,
+}
+
+pub fn builtin_midi_key_mode(
+    kind: u32,
+    parameter: impl Fn(usize) -> Option<f32>,
+) -> Option<MidiKeyMode> {
+    match kind {
+        10 => Some(MidiKeyMode::Tuning),
+        19 if parameter(16).unwrap_or(0.0) >= 0.25 && parameter(24).unwrap_or(0.0) >= 0.5 => {
+            Some(MidiKeyMode::Trigger)
+        }
+        27 => Some(MidiKeyMode::PitchClasses),
+        30 => Some(MidiKeyMode::Note),
+        _ => None,
+    }
+}
+
+/// Whether the builtin accepts routed MIDI instead of a PCM key.
 pub fn builtin_accepts_midi_key(kind: u32) -> bool {
-    kind == 27
+    builtin_midi_key_mode(kind, |_| None).is_some()
 }

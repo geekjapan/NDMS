@@ -66,7 +66,12 @@ impl EnvelopeControl {
                         envelope.stage = Stage::Decay;
                     }
                 }
-                Stage::Decay => envelope.level += (self.stages.sustain - envelope.level) * self.d,
+                Stage::Decay | Stage::Sustain => {
+                    envelope.level += (self.stages.sustain - envelope.level) * self.d;
+                    if (envelope.level - self.stages.sustain).abs() < 1e-3 {
+                        envelope.stage = Stage::Sustain;
+                    }
+                }
                 Stage::Release => {
                     envelope.level -= envelope.level * self.r;
                     if envelope.level < self.floor {
@@ -333,6 +338,27 @@ impl Voice {
         2.0 * self.note.stack as f32 / (self.note.group - 1) as f32 - 1.0
     }
 
+    pub(super) fn update_envelopes(&mut self, control: &VoiceControl) {
+        let filter = control.filter_env.prepare(
+            1.0 + control.drift * 0.2 * self.vintage[3],
+            control.sample_rate,
+            1e-6,
+        );
+        let amp = control.amp_env.prepare(
+            1.0 + control.drift * 0.2 * self.vintage[4],
+            control.sample_rate,
+            3e-5,
+        );
+        if self.filter_control.native != filter.native {
+            self.filter_env.restart_shape();
+        }
+        if self.amp_control.native != amp.native {
+            self.amp_env.restart_shape();
+        }
+        self.filter_control = filter;
+        self.amp_control = amp;
+    }
+
     pub(super) fn prepare_block(&mut self, control: &VoiceControl) {
         if !self.active {
             return;
@@ -523,5 +549,38 @@ impl Voice {
         }
         self.previous = Some(target);
         self.ladder.reset_if_nonfinite();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settled_rc_sustain_continues_smoothing_after_switch_to_lin() {
+        let mut model = EnvelopeModel {
+            time: [0.0005, 0.003, 0.02],
+            sustain: 0.8,
+            shape: [0.5, 0.5, 1.0],
+        };
+        let prepare = |model: EnvelopeModel| model.prepare(1.0, 48_000.0, 3e-5);
+        let mut envelope = Envelope::default();
+        envelope.start();
+        let exp = prepare(model);
+        for _ in 0..4_800 {
+            exp.tick(&mut envelope);
+        }
+        assert!((envelope.level - 0.8).abs() < 0.001);
+
+        model.time[1] = 6.0;
+        model.sustain = 0.2;
+        let exp = prepare(model);
+        exp.tick(&mut envelope);
+        let mut still_exp = envelope;
+        exp.tick(&mut still_exp);
+
+        model.shape[2] = 0.0;
+        prepare(model).tick(&mut envelope);
+        assert_eq!(envelope.level, still_exp.level);
     }
 }

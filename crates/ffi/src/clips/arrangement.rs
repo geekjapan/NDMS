@@ -100,7 +100,7 @@ pub(super) fn lane_slice(points: &[Value], from: f64, to: f64) -> Vec<Value> {
     result
 }
 
-fn reshape_midi_time(clip: &mut Value, shift: f64, scale: f64) {
+pub(crate) fn reshape_midi_time(clip: &mut Value, shift: f64, scale: f64) {
     let transform = |v: f64| (v + shift) * scale;
     if let Some(notes) = clip["notes"].as_array_mut() {
         for note in notes {
@@ -149,7 +149,12 @@ fn reshape_midi_time(clip: &mut Value, shift: f64, scale: f64) {
     }
 }
 
-fn slice_midi_events(result: &mut Value, clip: &Value, from: f64, to: f64) {
+fn slice_midi_events(
+    result: &mut Value,
+    clip: &Value,
+    from: f64,
+    to: f64,
+) -> Result<(), NotaResult> {
     if clip["notes"].is_array() {
         result["notes"] = Value::Array(
             items(&clip["notes"])
@@ -183,17 +188,15 @@ fn slice_midi_events(result: &mut Value, clip: &Value, from: f64, to: f64) {
                 .collect(),
         );
     }
-    if clip["controllers"].is_array() {
-        result["controllers"] = Value::Array(items(&clip["controllers"]).iter().cloned().map(|mut lane| {
-            let points: Vec<_> = items(&lane["beats"]).iter().zip(items(&lane["values"]))
-                .enumerate().map(|(i,(beat,value))| json!({"beat":beat,"value":value,"curve":lane["curves"][i].as_f64().unwrap_or(0.0)})).collect();
-            let points = lane_slice(&points, from, to);
-            lane["beats"] = Value::Array(points.iter().map(|p| p["beat"].clone()).collect());
-            lane["values"] = Value::Array(points.iter().map(|p| p["value"].clone()).collect());
-            lane["curves"] = Value::Array(points.iter().map(|p| p["curve"].clone()).collect());
-            lane
-        }).collect());
+    if let Some(runs) = clip["controllers"].as_array() {
+        let sliced = runs
+            .iter()
+            .filter_map(|run| ndms_recording::slice_controller(run, from, to).transpose())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| INVALID)?;
+        result["controllers"] = Value::Array(sliced);
     }
+    Ok(())
 }
 
 struct RetainedSlice {
@@ -287,7 +290,7 @@ pub(crate) fn slice_clip(
             result["loopTiming"] = json!({"offset":offset,"duration":duration,"fades":fades});
         }
     } else if kind == MIDI {
-        slice_midi_events(&mut result, clip, from, to);
+        slice_midi_events(&mut result, clip, from, to)?;
         result
             .as_object_mut()
             .ok_or(INVALID)?

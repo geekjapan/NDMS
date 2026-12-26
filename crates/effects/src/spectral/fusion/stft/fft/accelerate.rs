@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Packed real FFT scaling follows Nota's pinned Signalsmith Linear Accelerate backend.
+// Packed real FFT adapted from Nota's pinned Signalsmith Linear Accelerate backend.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::Complex;
@@ -11,6 +11,7 @@ use std::{
 const RADIX_TWO: c_int = 0;
 const FORWARD: c_int = 1;
 const INVERSE: c_int = -1;
+const FFT_ALIGNMENT: usize = 64;
 
 #[repr(C)]
 struct SplitComplex {
@@ -22,10 +23,12 @@ struct SplitComplex {
 unsafe extern "C" {
     fn vDSP_create_fftsetup(log2: usize, radix: c_int) -> *mut c_void;
     fn vDSP_destroy_fftsetup(setup: *mut c_void);
-    fn vDSP_fft_zrip(
+    fn vDSP_fft_zop(
         setup: *mut c_void,
-        bins: *const SplitComplex,
-        stride: isize,
+        input: *const SplitComplex,
+        input_stride: isize,
+        output: *const SplitComplex,
+        output_stride: isize,
         log2: usize,
         direction: c_int,
     );
@@ -48,16 +51,24 @@ impl Setup {
         Some(Self { handle, log2 })
     }
 
-    fn process(&mut self, real: &mut [f32], imag: &mut [f32], direction: c_int) {
-        debug_assert_eq!(real.len(), 1 << (self.log2 - 1));
-        debug_assert_eq!(imag.len(), real.len());
-        let bins = SplitComplex {
-            real: real.as_mut_ptr(),
-            imag: imag.as_mut_ptr(),
-        };
-        // SAFETY: Both non-overlapping buffers have N/2 elements and stride one.
+    fn process(&mut self, input: &mut SplitBuffer, output: &mut SplitBuffer, direction: c_int) {
+        debug_assert!(input.size >= 1 << self.log2);
+        debug_assert!(output.size >= 1 << self.log2);
+        let input = input.as_split();
+        let output = output.as_split();
+        // SAFETY: Both buffers have distinct real and imaginary arrays of at least FFT length.
         // This processor owns the FFT setup and keeps it live during the call.
-        unsafe { vDSP_fft_zrip(self.handle.as_ptr(), &bins, 1, self.log2, direction) };
+        unsafe {
+            vDSP_fft_zop(
+                self.handle.as_ptr(),
+                &input,
+                1,
+                &output,
+                1,
+                self.log2,
+                direction,
+            )
+        };
     }
 }
 
@@ -68,19 +79,70 @@ impl Drop for Setup {
     }
 }
 
+struct SplitBuffer {
+    storage: Vec<f32>,
+    start: usize,
+    size: usize,
+}
+
+impl SplitBuffer {
+    fn new(size: usize) -> Self {
+        // Keep Accelerate's FFT dispatch independent of heap placement.
+        let padding = FFT_ALIGNMENT / size_of::<f32>() - 1;
+        let storage = vec![0.0_f32; 2 * size + padding];
+        let start = storage.as_ptr().align_offset(FFT_ALIGNMENT);
+        Self {
+            storage,
+            start,
+            size,
+        }
+    }
+
+    fn as_split(&mut self) -> SplitComplex {
+        let (real, imag) = self.storage[self.start..][..2 * self.size].split_at_mut(self.size);
+        SplitComplex {
+            real: real.as_mut_ptr(),
+            imag: imag.as_mut_ptr(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Complex {
+        Complex::new(
+            self.storage[self.start + index],
+            self.storage[self.start + self.size + index],
+        )
+    }
+
+    fn set(&mut self, index: usize, value: Complex) {
+        self.storage[self.start + index] = value.re;
+        self.storage[self.start + self.size + index] = value.im;
+    }
+}
+
 pub(super) struct AccelerateFft {
     setups: [Setup; 2],
-    real: Vec<f32>,
-    imag: Vec<f32>,
+    time: SplitBuffer,
+    frequency: SplitBuffer,
+    twiddles: [Vec<Complex>; 2],
     size: usize,
 }
 
 impl AccelerateFft {
     pub(super) fn new(size: usize) -> Option<Self> {
+        let twiddles = [size, 2 * size].map(|length| {
+            (1..=length / 4)
+                .map(|k| {
+                    let angle = -(k as f64) * (std::f64::consts::TAU / length as f64)
+                        - std::f64::consts::FRAC_PI_2;
+                    Complex::from_polar(1.0, angle as f32)
+                })
+                .collect()
+        });
         Some(Self {
-            setups: [Setup::new(size)?, Setup::new(2 * size)?],
-            real: vec![0.0; size],
-            imag: vec![0.0; size],
+            setups: [Setup::new(size / 2)?, Setup::new(size)?],
+            time: SplitBuffer::new(size),
+            frequency: SplitBuffer::new(size),
+            twiddles,
             size,
         })
     }
@@ -88,34 +150,61 @@ impl AccelerateFft {
     pub(super) fn forward(&mut self, input: &[f32], output: &mut [Complex]) {
         let n = input.len();
         debug_assert!(n == self.size || n == 2 * self.size);
-        let (real, imag) = (&mut self.real[..n / 2], &mut self.imag[..n / 2]);
-        for ((real, imag), pair) in real
-            .iter_mut()
-            .zip(imag.iter_mut())
-            .zip(input.chunks_exact(2))
-        {
-            // vDSP's packed forward transform doubles all coefficients.
-            *real = 0.5 * pair[0];
-            *imag = 0.5 * pair[1];
+        let bins = n / 2;
+        let plan = usize::from(n != self.size);
+        // The vDSP kernel can leak a constant even/odd pair into other bins.
+        let even = input[0];
+        let odd = input[1];
+        if input.chunks_exact(2).rev().all(|pair| pair == [even, odd]) {
+            output[..bins].fill(Complex::default());
+            output[0] = Complex::new((even + odd) * bins as f32, (even - odd) * bins as f32);
+            return;
         }
-        self.setups[usize::from(n != self.size)].process(real, imag, FORWARD);
-        for (bin, (&real, &imag)) in output.iter_mut().zip(real.iter().zip(imag.iter())) {
-            *bin = Complex::new(real, imag);
+        for (i, pair) in input.chunks_exact(2).enumerate() {
+            self.time.set(i, Complex::new(pair[0], pair[1]));
+        }
+        self.setups[plan].process(&mut self.time, &mut self.frequency, FORWARD);
+        let dc = self.frequency.get(0);
+        output[0] = Complex::new(dc.re + dc.im, dc.re - dc.im);
+        for (k, &twiddle) in (1..).zip(&self.twiddles[plan]) {
+            let a = self.frequency.get(k);
+            let b = self.frequency.get(bins - k).conj();
+            let sum = (a + b) * 0.5;
+            let diff = (a - b) * 0.5;
+            let rotated = Complex::new(
+                diff.re.mul_add(twiddle.re, -diff.im * twiddle.im),
+                diff.im.mul_add(twiddle.re, diff.re * twiddle.im),
+            );
+            output[k] = sum + rotated;
+            output[bins - k] = (sum - rotated).conj();
         }
     }
 
     pub(super) fn inverse(&mut self, input: &[Complex], output: &mut [f32]) {
         let n = output.len();
         debug_assert!(n == self.size || n == 2 * self.size);
-        let (real, imag) = (&mut self.real[..n / 2], &mut self.imag[..n / 2]);
-        for ((real, imag), bin) in real.iter_mut().zip(imag.iter_mut()).zip(input) {
-            *real = bin.re;
-            *imag = bin.im;
+        let bins = n / 2;
+        let plan = usize::from(n != self.size);
+        let dc = input[0];
+        self.frequency
+            .set(0, Complex::new(dc.re + dc.im, dc.re - dc.im));
+        for (k, &twiddle) in (1..).zip(&self.twiddles[plan]) {
+            let a = input[k];
+            let b = input[bins - k].conj();
+            let sum = a + b;
+            let diff = a - b;
+            let rotated = Complex::new(
+                diff.re.mul_add(twiddle.re, diff.im * twiddle.im),
+                diff.im.mul_add(twiddle.re, -diff.re * twiddle.im),
+            );
+            self.frequency.set(k, sum + rotated);
+            self.frequency.set(bins - k, (sum - rotated).conj());
         }
-        self.setups[usize::from(n != self.size)].process(real, imag, INVERSE);
-        for (pair, (&real, &imag)) in output.chunks_exact_mut(2).zip(real.iter().zip(imag.iter())) {
-            pair[0] = real;
-            pair[1] = imag;
+        self.setups[plan].process(&mut self.frequency, &mut self.time, INVERSE);
+        for (i, pair) in output.chunks_exact_mut(2).enumerate() {
+            let value = self.time.get(i);
+            pair[0] = value.re;
+            pair[1] = value.im;
         }
     }
 }

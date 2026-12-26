@@ -12,8 +12,12 @@ use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{Expression, exp_map, expression_coeff, pitch_ratio, steps, velocity, wheel};
-use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
+use crate::dsp::{
+    Expression, exp_map, expression_coeff, pitch_ratio, steps, tanh_precise, velocity, wheel,
+};
+use crate::{
+    InstrumentError, LfoPlayback, Parameter, Registration, SynthScope, VoiceEngine, decode_params,
+};
 
 use effects::Effects;
 
@@ -82,6 +86,32 @@ pub(crate) const REGISTRATION: Registration = Registration {
     slug: "keys",
     parameters: &PARAMETERS,
 };
+
+pub(super) fn lfo_preview(
+    address: [usize; 3],
+    live: Option<LfoPlayback>,
+    output: &mut [f32],
+) -> (usize, LfoPlayback) {
+    if address != [0, 0, 0] || output.len() < 2 {
+        return (0, LfoPlayback::default());
+    }
+    let phase = live.map_or(0.0, |live| f64::from(live.phase.max(0.0)));
+    let playhead = 1.0_f32 / 3.0;
+    let inverse_tanh = 1.0 / tanh_precise(2.2);
+    let intervals = (output.len() - 1) as f64;
+    for (index, sample) in output.iter_mut().enumerate() {
+        let offset = (index as f64 / intervals - f64::from(playhead)) * 2.25;
+        *sample = effects::tremolo_shape((phase + offset).rem_euclid(1.0), inverse_tanh);
+    }
+    (
+        output.len(),
+        LfoPlayback {
+            phase: playhead,
+            value: effects::tremolo_shape(phase, inverse_tanh),
+            ..LfoPlayback::default()
+        },
+    )
+}
 
 fn db_map(value: f32) -> f32 {
     if value <= 0.001 {
@@ -201,6 +231,10 @@ struct Voice {
 }
 
 impl Voice {
+    fn is_audible(&self) -> bool {
+        self.stage != Stage::Silent && self.fade == 0
+    }
+
     fn strike(
         &mut self,
         params: &Params,
@@ -424,6 +458,7 @@ pub(crate) struct Keys {
     sample_rate: f64,
     fx: Effects,
     pedal_channels: u16,
+    last_note: i32,
     global: [f32; 3],
     fade_samples: usize,
     beat: f64,
@@ -453,6 +488,7 @@ impl Keys {
             fx: Effects::new(&params, sr),
             params,
             pedal_channels: 0,
+            last_note: -1,
             global: [0.0; 3],
             fade_samples: ((0.005 * sr) as usize).max(8),
             beat: 0.0,
@@ -462,8 +498,9 @@ impl Keys {
     }
 
     fn note_on(&mut self, pitch: u8, velocity: f32, note_id: u64, channel: u8) {
+        self.last_note = i32::from(pitch);
         let voices = &mut self.voices;
-        let audible = |voice: &Voice| voice.stage != Stage::Silent && voice.fade == 0;
+        let audible = |voice: &Voice| voice.is_audible();
         if let Some(voice) = voices
             .iter_mut()
             .find(|voice| audible(voice) && voice.pitch == pitch)
@@ -534,13 +571,67 @@ impl Keys {
 }
 
 impl VoiceEngine for Keys {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        match PARAMETERS.get(index).map(|param| param.id) {
+            Some("dist") => self.params.dist = value,
+            Some("tremdepth") => {
+                self.params.tremdepth = value;
+                self.fx.set_trem_depth(if self.params.tremon >= 0.5 {
+                    value
+                } else {
+                    0.0
+                });
+            }
+            Some("pedal") => {
+                if self.params.pedal >= 0.5 && value < 0.5 && self.pedal_channels == 0 {
+                    for voice in self.voices.iter_mut().filter(|v| v.stage == Stage::Pedal) {
+                        voice.damp();
+                    }
+                }
+                self.params.pedal = value;
+            }
+            _ => {}
+        }
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(
             self.voices
                 .iter()
-                .filter(|voice| voice.stage != Stage::Silent)
+                .filter(|voice| voice.is_audible())
                 .count(),
         )
+    }
+
+    fn synth_scope(&self) -> Option<SynthScope> {
+        let [mut active, mut held, mut sustained] = [0; 3];
+        for voice in self.voices.iter().filter(|voice| voice.is_audible()) {
+            active += 1;
+            held += usize::from(voice.stage == Stage::Held);
+            sustained += usize::from(voice.stage == Stage::Pedal);
+        }
+        Some(SynthScope::Keys([
+            active as f32,
+            self.voice_limit as f32,
+            held as f32,
+            sustained as f32,
+            f32::from(self.params.pedal >= 0.5 || self.pedal_channels != 0),
+            self.fx.trem_phase as f32,
+            self.fx.peaks[0],
+            self.fx.peaks[1],
+            self.last_note as f32,
+        ]))
+    }
+
+    fn supports_lfo_preview(&self) -> bool {
+        true
+    }
+
+    fn lfo_playback(&self, part: usize, lfo: usize) -> Option<LfoPlayback> {
+        (part == 0 && lfo == 0).then_some(LfoPlayback {
+            phase: self.fx.trem_phase as f32,
+            ..LfoPlayback::default()
+        })
     }
 
     fn event(&mut self, event: &MidiEvent) {

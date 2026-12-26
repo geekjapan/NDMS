@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ndms_project::{MidiNoteGeometry, NoteStartValue, NoteStarts, ProjectDocument};
+use ndms_project::{NoteSpanReader, NoteStartValue, NoteStarts, ProjectDocument};
 
 use crate::edit::{source_id, validate_span};
 use crate::identity::{ClipPosition, Identities, items};
@@ -156,6 +156,7 @@ pub(crate) fn plan(
     let notes = items(&clip["notes"]);
     let geometry = document.cached_arrangement_midi_notes(track, clip_index);
     let ids = &ids.clip(position).notes;
+    let mut raw_spans = NoteSpanReader::default();
     let mut values = Vec::with_capacity(commands.len());
     let mut unchanged = Vec::new();
     let mut ascending = true;
@@ -185,7 +186,7 @@ pub(crate) fn plan(
             if !note.is_object() {
                 return None;
             }
-            let (start, length) = MidiNoteGeometry::start_and_length(note);
+            let (start, length) = raw_spans.read(note);
             (start, length?)
         };
         if validate_span(*start, length).is_err() {

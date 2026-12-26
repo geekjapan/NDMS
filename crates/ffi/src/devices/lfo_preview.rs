@@ -5,7 +5,10 @@
 
 use std::f64::consts::TAU;
 
-use ndms_effects::builtin_parameters;
+use ndms_effects::{
+    LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold, builtin_parameters,
+    orbit_lfo_preview,
+};
 use serde_json::Value;
 
 use crate::{NotaEngine, access, state::Engine};
@@ -103,6 +106,30 @@ fn values(
     }
 }
 
+fn live_lfo(
+    engine: &Engine,
+    track: i32,
+    rack: i32,
+    chain: i32,
+    slot: i32,
+    rhythm: bool,
+) -> Option<LfoReadback> {
+    let observer = if rhythm {
+        return None;
+    } else if chain < 0 {
+        let id = super::telemetry::effect_id(engine, track, slot)?;
+        if engine.runtime.running() {
+            engine.runtime.effect_observer(id)?
+        } else {
+            engine.cached_renderer()?.effect_observer(id)?
+        }
+    } else {
+        crate::rack::observation::readback(engine, track, rack)?
+            .effect(chain.try_into().ok()?, slot.try_into().ok()?)?
+    };
+    observer.lfo_readback()
+}
+
 fn exp(value: f32, low: f64, high: f64) -> f64 {
     low * (high / low).powf(f64::from(value))
 }
@@ -119,17 +146,6 @@ fn hold(cycle: i64, salt: u64) -> f32 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     ((z ^ (z >> 31)) >> 40) as f32 / 8_388_608.0 - 1.0
-}
-
-fn filter_wave(wave: i32, morph: f64, p: f64, held: f32) -> f64 {
-    match wave {
-        0 => (TAU * p).sin(),
-        1 => 4.0 * (p - 0.5).abs() - 1.0,
-        2 => 2.0 * p - 1.0,
-        3 if p < 0.5 + 0.49 * morph => 1.0,
-        3 => -1.0,
-        _ => f64::from(held),
-    }
 }
 
 /// # Safety
@@ -195,7 +211,10 @@ pub unsafe extern "C" fn nota_auto_filter_lfo_preview(
         if p[16] < 0.5 {
             return 0;
         }
-        let wave = (p[11] * 4.0).round() as i32;
+        let live = live_lfo(engine, track, rack, chain, slot, rhythm != 0);
+        let wave = (p[11] * 4.0).round() as usize;
+        let offset = f64::from(p[24]);
+        let (cycle, epoch) = live.map_or((0, 0), |live| (live.cycle, live.epoch));
         let intervals = cap - 1;
         let ms = 120.0 * f64::from(p[23]).powi(2);
         let smooth = if ms < 0.05 {
@@ -207,14 +226,14 @@ pub unsafe extern "C" fn nota_auto_filter_lfo_preview(
         for index in (if smooth > 0.0 { -intervals } else { 0 })..cap {
             let position = cycles * f64::from(index) / f64::from(intervals);
             let held = if wave == 4 {
-                hold(position.floor() as i64, 0)
+                auto_filter_sample_hold(cycle.wrapping_add(position.floor() as i64), epoch)
             } else {
                 0.0
             };
-            let a = phase(position) + f64::from(p[24]);
-            let l = filter_wave(wave, f64::from(p[12]), phase(a), held);
+            let a = phase(position) + offset;
+            let l = auto_filter_lfo_value(wave, f64::from(p[12]), phase(a), held);
             let r = if stereo_enabled {
-                filter_wave(wave, f64::from(p[12]), phase(a + stereo), held)
+                auto_filter_lfo_value(wave, f64::from(p[12]), phase(a + stereo), held)
             } else {
                 l
             };
@@ -227,6 +246,14 @@ pub unsafe extern "C" fn nota_auto_filter_lfo_preview(
                     left.add(index).write(previous[0] as f32);
                     right.add(index).write(previous[1] as f32);
                 }
+            }
+        }
+        if let Some(live) = live {
+            unsafe {
+                (*info).position = NotaLfoPreviewPosition {
+                    phase: (phase(f64::from(live.phase) - offset) / cycles) as f32,
+                    value: live.value,
+                };
             }
         }
         cap
@@ -296,54 +323,6 @@ pub unsafe extern "C" fn nota_chorus_lfo_preview(
         }
         voices as i32
     })
-}
-
-fn tanh(value: f32) -> f32 {
-    if value.abs() >= 4.2 {
-        return value.signum();
-    }
-    let square = value * value;
-    value * (135_135.0 + square * (17_325.0 + square * (378.0 + square)))
-        / (135_135.0 + square * (62_370.0 + square * (3150.0 + 28.0 * square)))
-}
-
-fn pan_lfo(p: &[f32], position: f64) -> f32 {
-    let frac = phase(position);
-    let shape = p[3];
-    let level = match (p[2] * 4.0).round() as i32 {
-        1 => (4.0 * (frac - 0.5).abs() - 1.0) as f32,
-        2 => (2.0 * frac - 1.0) as f32,
-        3 => return if frac < 0.5 { 1.0 } else { 1.0 - p[1] * p[5] },
-        4 => {
-            let hash = |cycle: i64| {
-                let mut z = (cycle as u32).wrapping_mul(0x9e37_79b9) ^ 0x0053_a9c1;
-                z = (z ^ (z >> 16)).wrapping_mul(0x7feb_352d);
-                z = (z ^ (z >> 15)).wrapping_mul(0x846c_a68b);
-                ((z ^ (z >> 16)) >> 8) as f32 / 8_388_608.0 - 1.0
-            };
-            let cycle = position.floor() as i64;
-            let t = if shape > 1e-3 {
-                (frac / f64::from(shape)).min(1.0) as f32
-            } else {
-                1.0
-            };
-            let previous = hash(cycle.wrapping_sub(1));
-            let value = previous + (hash(cycle) - previous) * t * t * (3.0 - 2.0 * t);
-            return 1.0 - p[5] * p[1] * 0.5 * (1.0 - value);
-        }
-        _ => {
-            let x = frac as f32 - 0.5;
-            let y = x * x;
-            -x * (6.279_744 + y * (-41.136_84 + y * (78.333_17 - 57.133_476 * y)))
-        }
-    };
-    let level = if shape > 1e-3 {
-        let sharp = 1.0 + 12.0 * shape;
-        (1.0 - shape) * level + shape * tanh(sharp * level) / tanh(sharp)
-    } else {
-        level
-    };
-    1.0 - p[5] * p[1] * 0.5 * (1.0 - level)
 }
 
 fn sweep(kind: i32, p: &[f32], position: f64, rate: f64) -> f32 {
@@ -444,6 +423,20 @@ pub unsafe extern "C" fn nota_stereo_lfo_preview(
         else {
             return 0;
         };
+        if kind == 9 {
+            let live = live_lfo(engine, track, rack, chain, slot, rhythm != 0);
+            let (left, right) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(left, cap as usize),
+                    std::slice::from_raw_parts_mut(right, cap as usize),
+                )
+            };
+            let Some(position) = orbit_lfo_preview(&p, live, left, right) else {
+                return 0;
+            };
+            unsafe { playhead.write(position) };
+            return cap;
+        }
         if !engine.playing() && engine.cached_renderer().is_none() {
             unsafe { playhead.write(0.0) };
         }
@@ -451,10 +444,6 @@ pub unsafe extern "C" fn nota_stereo_lfo_preview(
         for index in 0..cap as usize {
             let position = 2.0 * index as f64 / f64::from(cap - 1);
             let (l, r) = match kind {
-                9 => (
-                    pan_lfo(&p, position),
-                    pan_lfo(&p, position + f64::from(p[4])),
-                ),
                 30 => (shifter(&p, position, false), shifter(&p, position, true)),
                 _ => (
                     sweep(kind, &p, position, rate),

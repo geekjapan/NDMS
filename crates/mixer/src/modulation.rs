@@ -473,11 +473,16 @@ impl Program {
     }
 
     pub fn reset(&mut self) {
+        self.reset_state(true);
+    }
+
+    /// Reset control state, optionally keeping trace data across graph replacement.
+    pub fn reset_state(&mut self, clear_scope_history: bool) {
         for state in &mut self.states {
             state.value = 0.0;
             state.stage = Stage::Idle;
             state.gate = false;
-            if let Some(scope) = &state.scope {
+            if clear_scope_history && let Some(scope) = &state.scope {
                 scope.reset();
             }
         }
@@ -565,6 +570,19 @@ impl Program {
             .scope
             .as_ref()
             .map(|scope| ScopeObserver(Arc::clone(scope)))
+    }
+
+    /// Reuse the ring before rendering. The old and new programs must never write concurrently.
+    pub fn bind_scope_history(&mut self, index: usize, history: ScopeObserver) -> bool {
+        let Some(scope) = self
+            .states
+            .get_mut(index)
+            .and_then(|state| state.scope.as_mut())
+        else {
+            return false;
+        };
+        *scope = history.0;
+        true
     }
 
     pub fn value(&self, index: usize, beat: f64, seconds: f64) -> Option<f32> {

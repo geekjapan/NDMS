@@ -22,7 +22,6 @@ pub(super) struct Capture {
     acc: Bucket,
     frames: usize,
     samples: u32,
-    last_beat: Option<f64>,
     playing: bool,
     spb: f64,
 }
@@ -86,7 +85,6 @@ impl Capture {
             frames: 0,
             samples: 0,
             acc: Bucket::default(),
-            last_beat: None,
             playing: false,
             spb: 0.0,
         }
@@ -102,11 +100,11 @@ impl Capture {
         } else {
             0.0
         };
-        self.playing = self.spb > 0.0
-            && self
-                .last_beat
-                .is_none_or(|last| (last - context.beat).abs() > 1e-10);
-        self.last_beat = Some(context.beat);
+        let playing = context.playing && self.spb > 0.0;
+        if self.playing != playing {
+            self.frames = 0;
+        }
+        self.playing = playing;
         self.state.beats_per_bar.store(
             (context.beats_per_bar.max(1.0) as f32).to_bits(),
             Ordering::Relaxed,
@@ -183,7 +181,6 @@ impl Capture {
         self.log.reset();
         self.frames = 0;
         self.samples = 0;
-        self.last_beat = None;
         self.state.reset.fetch_add(1, Ordering::Release);
     }
 }

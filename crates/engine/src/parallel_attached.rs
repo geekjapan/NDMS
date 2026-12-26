@@ -146,14 +146,24 @@ pub(crate) struct HybridClip {
 }
 
 impl HybridClip {
+    pub(crate) fn clips(&self) -> &[ndms_clip::Clip] {
+        &self.track.clips
+    }
+
     pub(crate) fn render(&self, frame: u64, output: &mut [Frame]) {
         self.shared.request.store(frame, Ordering::Release);
-        let result = self.track.read_span(
-            frame,
-            output,
-            AnticipativeMissPolicy::RenderAvailable,
-            &self.shared,
-        );
+        let policy = if self.track.disk {
+            let end = frame.saturating_add(output.len() as u64);
+            for clip in &self.track.clips {
+                if let Some((pages, window)) = clip.stream_window(frame..end) {
+                    pages.request(window, false);
+                }
+            }
+            AnticipativeMissPolicy::Silence
+        } else {
+            AnticipativeMissPolicy::RenderAvailable
+        };
+        let result = self.track.read_span(frame, output, policy, &self.shared);
         match result {
             Readiness::Cached => {
                 self.counters.0.hits.fetch_add(1, Ordering::Relaxed);
@@ -210,7 +220,6 @@ impl Renderer {
             .as_array()
             .map_or(&[][..], Vec::as_slice);
         if tracks.len() != self.tracks.len()
-            || self.streams.is_some()
             || self.loop_window.is_some()
             || self.session_audio.is_some()
             || self.session_clock_conflict
@@ -245,7 +254,8 @@ impl Renderer {
             .filter(|&(index, (source, track))| {
                 !receives[index]
                     && track["armed"].as_bool() != Some(true)
-                    && (matches!(source, TrackSource::Clips(clips) if !clips.is_empty())
+                    && (matches!(source, TrackSource::Clips(clips) if !clips.is_empty()
+                        && clips.iter().all(ndms_clip::Clip::supports_lookahead))
                         || instrument_eligible(source, track))
             })
             .map(|(index, _)| index)
@@ -315,14 +325,14 @@ impl Renderer {
     }
 
     /// Render a simulated device span through the prepared realtime graph.
-    pub fn process_device_hybrid_observed(
+    pub fn process_device_observed(
         &mut self,
         output: &mut [Frame],
         cue: Option<&mut [Frame]>,
         emit_meter: impl FnMut(crate::NodeId, u64, &[Frame]),
         emit_session: impl FnMut(crate::SessionTransition),
     ) -> Result<(), RenderError> {
-        if !self.has_device_hybrid() || cue.as_ref().is_some_and(|cue| cue.len() != output.len()) {
+        if cue.as_ref().is_some_and(|cue| cue.len() != output.len()) {
             return Err(RenderError::InvalidSetting(
                 "invalid simulated device output".into(),
             ));
@@ -333,7 +343,7 @@ impl Renderer {
             (|_, _, _| {}, emit_meter),
             emit_session,
             false,
-            None,
+            (None, false),
         );
         self.check_fault()
     }

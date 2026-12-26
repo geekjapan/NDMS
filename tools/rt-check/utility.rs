@@ -23,6 +23,7 @@ pub fn measure(path: &Path) {
             start_frame: (draw * 128) as u64,
             beat: (draw * 128) as f64 / 24_000.0,
             bpm: 120.0,
+            playing: true,
             beats_per_bar: 4.0,
             sidechain: None,
         };

@@ -4,7 +4,7 @@
 
 use std::f64::consts::PI;
 
-use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor};
+use crate::{DeviceState, EffectError, Frame, MidiKey, ProcessContext, Processor};
 
 use super::{exp_map, parameter_index, parameters, steps};
 
@@ -104,11 +104,6 @@ pub(super) fn prepare(
     rate: f64,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let params = parameters(state, DEFAULTS)?;
-    if params[8] >= 0.75 {
-        return Err(EffectError::Unsupported(
-            "Auto Shift MIDI key source".into(),
-        ));
-    }
     if params[9] >= 0.5 {
         return Err(EffectError::Unsupported(
             "Auto Shift Follow Scale device routing".into(),
@@ -163,8 +158,60 @@ struct Detector {
     hop: usize,
     base_window: usize,
     pitch: Option<Pitch>,
+    tuning: Tuning,
+
     key: KeyAnalysis,
     meter: Option<Box<PitchMeter>>,
+}
+
+#[derive(Default)]
+struct Tuning {
+    held_pitch: Option<u8>,
+    held_mask: u16,
+    latched_pitch: Option<u8>,
+    latched_mask: u16,
+    target: Option<f64>,
+}
+
+impl Tuning {
+    fn read(&mut self, pitch: Option<u8>, mask: u16) {
+        self.held_pitch = pitch;
+        self.held_mask = mask;
+        if pitch.is_some() {
+            self.latched_pitch = pitch;
+            self.latched_mask = mask;
+        }
+    }
+
+    fn target(&mut self, reference: f64, params: &[f32; 37], hop: f64) -> Option<f64> {
+        let (pitch, mask) = if self.held_pitch.is_some() || params[31] < 0.5 {
+            (self.held_pitch, self.held_mask)
+        } else {
+            (self.latched_pitch, self.latched_mask)
+        };
+        let target = if params[30] >= 0.5 {
+            snap(reference, mask)
+        } else {
+            pitch.map(|pitch| {
+                let pitch = f64::from(pitch);
+                if params[32] >= 0.5 {
+                    pitch
+                } else {
+                    pitch + 12.0 * ((reference - pitch) / 12.0).round()
+                }
+            })
+        };
+        self.target = target.map(|target| {
+            let range = f64::from(params[34]) * 6.0 + 0.01;
+            self.target
+                .filter(|previous| params[35] >= 0.5 && (target - previous).abs() <= range)
+                .map_or(target, |previous| {
+                    let glide = exp_map(params[33], 5.0, 800.0) * 0.001;
+                    previous + (target - previous) * (1.0 - (-hop / glide).exp())
+                })
+        });
+        self.target
+    }
 }
 
 struct PitchMeter {
@@ -248,6 +295,7 @@ impl Detector {
             hop,
             base_window,
             pitch: None,
+            tuning: Tuning::default(),
             key: KeyAnalysis::default(),
             meter: None,
         }
@@ -388,7 +436,12 @@ impl Detector {
                 hz as f32,
                 1.0,
             ];
-            if let Some(target) = snap(reference, scale_mask(params)) {
+            let target = if params[8] >= 0.75 {
+                self.tuning.target(reference, params, hop_seconds)
+            } else {
+                snap(reference, scale_mask(params))
+            };
+            if let Some(target) = target {
                 detected[1] = target as f32;
                 let limit = 1.0 + f64::from(params[6]) * 11.0;
                 let correction = (f64::from(params[2]) * (target - reference)).clamp(-limit, limit);
@@ -405,6 +458,9 @@ impl Detector {
             self.key.histogram[pitch.smoothed.round() as usize % 12] += weight;
         } else {
             self.pitch = None;
+            if self.tuning.held_pitch.is_none() && params[31] < 0.5 {
+                self.tuning.target = None;
+            }
             let crossing_hz = crossings as f64 * 0.5 * rate / window as f64;
             if loud && crossing_hz > 2500.0 && params[16] >= 0.5 {
                 decision.sibilant = true;
@@ -752,6 +808,12 @@ impl Processor for AutoShift {
         Some(text)
     }
 
+    fn set_midi_key(&mut self, key: MidiKey) {
+        if let MidiKey::Tuning { pitch, mask } = key {
+            self.detector.tuning.read(pitch, mask);
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let mix = self.params[5];
         let tau = exp_map(self.params[3], 0.002, 0.30);
@@ -940,6 +1002,7 @@ impl Processor for AutoShift {
         self.detector.decisions.fill(Decision::initial(self.rate));
         self.detector.decisions_written = 0;
         self.detector.pitch = None;
+        self.detector.tuning = Tuning::default();
         self.detector.key = KeyAnalysis::default();
         if let Some(meter) = &mut self.detector.meter {
             **meter = PitchMeter::default();
@@ -1005,5 +1068,30 @@ impl Processor for AutoShift {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_target_respects_octave_lock_scale_selection_and_latch() {
+        let mut tuning = Tuning::default();
+        let mut params = DEFAULTS;
+        params[30] = 0.0;
+        params[31] = 0.0;
+        params[32] = 1.0;
+        params[35] = 0.0;
+        tuning.read(Some(72), 1 | 1 << 7);
+        assert_eq!(tuning.target(57.0, &params, 0.01), Some(72.0));
+        params[32] = 0.0;
+        assert_eq!(tuning.target(57.0, &params, 0.01), Some(60.0));
+        params[30] = 1.0;
+        assert_eq!(tuning.target(57.0, &params, 0.01), Some(55.0));
+        tuning.read(None, 0);
+        assert_eq!(tuning.target(57.0, &params, 0.01), None);
+        params[31] = 1.0;
+        assert_eq!(tuning.target(57.0, &params, 0.01), Some(55.0));
     }
 }

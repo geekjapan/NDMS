@@ -53,7 +53,7 @@ impl MidiEffectKind {
         };
         !matches!(parameter.name.as_ref(), "View" | "Learn")
             && match self {
-                Self::Arpeggiator => matches!(index, 0 | 4..=7 | 9 | 10 | 12 | 13 | 111..=126),
+                Self::Arpeggiator => matches!(index, 0 | 3..=7 | 9 | 10 | 12 | 13 | 111..=126),
                 Self::Chord => index != 6,
                 Self::NoteLength => false,
                 Self::Random => !matches!(index, 0 | 3),

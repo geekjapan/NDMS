@@ -23,6 +23,8 @@ pub struct NoteStarts {
     track: usize,
     clip: usize,
     values: Vec<(usize, NoteStartValue)>,
+    // Numeric preimages in the same order as values, when geometry was already cached.
+    cached_starts: Option<Vec<Option<f64>>>,
     warnings: Option<WarningExchange>,
     manifests: Option<ManifestExchange>,
 }
@@ -45,6 +47,7 @@ impl NoteStarts {
             track,
             clip,
             values,
+            cached_starts: None,
             warnings: None,
             manifests: None,
         }
@@ -95,12 +98,15 @@ impl ProjectDocument {
                 (index, NoteStartValue(old))
             })
             .collect();
-        if let Some(geometry) = self.midi_geometry.cached_mut(track, clip) {
-            for (index, start) in starts {
-                geometry[index].start = Some(start);
-            }
-        }
         let mut patch = NoteStarts::from_preimages(track, clip, values);
+        if let Some(geometry) = self.midi_geometry.cached_mut(track, clip) {
+            patch.cached_starts = Some(
+                starts
+                    .into_iter()
+                    .map(|(index, start)| geometry[index].start.replace(start))
+                    .collect(),
+            );
+        }
         self.finish_note_exchange(&mut patch, previous, warnings);
         Ok(patch)
     }
@@ -120,9 +126,17 @@ impl ProjectDocument {
         let warnings = self.note_warnings(patch.warnings.as_ref())?;
 
         if let Some(geometry) = self.midi_geometry.cached_mut(track, clip) {
-            for (index, value) in &patch.values {
-                geometry[*index].start = MidiNoteGeometry::start(value.0.as_ref());
+            if let Some(starts) = &mut patch.cached_starts {
+                for ((index, _), start) in patch.values.iter().zip(starts) {
+                    std::mem::swap(&mut geometry[*index].start, start);
+                }
+            } else {
+                for (index, value) in &patch.values {
+                    geometry[*index].start = MidiNoteGeometry::start(value.0.as_ref());
+                }
             }
+        } else {
+            patch.cached_starts = None;
         }
 
         let retained = patch.manifests.as_ref().and_then(|exchange| {
@@ -225,7 +239,9 @@ fn swap(notes: &mut [Value], values: &mut [(usize, NoteStartValue)]) {
 #[inline]
 fn start_field_mut(note: &mut Map<String, Value>) -> Option<&mut Value> {
     if note.len() <= MAX_LINEAR_NOTE_FIELDS {
+        // Core note keys such as length and pitch precede start.
         note.iter_mut()
+            .rev()
             .find_map(|(key, value)| (key == "start").then_some(value))
     } else {
         note.get_mut("start")

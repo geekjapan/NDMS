@@ -13,7 +13,7 @@ mod takes;
 mod warp;
 
 pub(crate) use arrangement::{
-    clip_end as arrangement_clip_end, overwrite as overwrite_arrangement,
+    clip_end as arrangement_clip_end, overwrite as overwrite_arrangement, reshape_midi_time,
     slice_clip as slice_arrangement,
 };
 pub(crate) use clipboard::Clipboard;

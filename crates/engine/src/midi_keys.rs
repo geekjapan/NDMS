@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Pitch-class holding follows Nota MidiTypes.h and RenderBlockLoop.cpp.
+// MIDI keys follow Nota MidiTypes.h, RenderBlockLoop.cpp and Shifter.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use ndms_effects::{MidiKey, MidiKeyMode, MidiNoteKey};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_mixer::{EffectId, NodeId};
 use ndms_project::ProjectDocument;
@@ -17,8 +18,10 @@ pub(crate) struct Key {
     pub(crate) child: Option<(usize, usize)>,
     source: usize,
     held: [u16; 128],
-    current: u16,
-    masks: [u16; MIX_FRAMES],
+    order: [u8; 128],
+    order_len: usize,
+    current: MidiKey,
+    values: [MidiKey; MIX_FRAMES],
 }
 
 impl MidiKeys {
@@ -28,17 +31,25 @@ impl MidiKeys {
         child: Option<(usize, usize)>,
         row: &Value,
         doc: &ProjectDocument,
+        mode: MidiKeyMode,
     ) -> Result<(), RenderError> {
         let (source, part) = if child.is_some() {
             ("source", "part")
         } else {
             ("sidechainSource", "sidechainPart")
         };
-        let Some(source) = row[source].as_u64() else {
-            return Ok(());
+        let source = match row[source].as_u64() {
+            Some(source) => usize::try_from(source)
+                .map_err(|_| RenderError::InvalidSetting("MIDI key source".into()))?,
+            None => match (mode, target.node) {
+                (MidiKeyMode::Trigger, NodeId::Track(track))
+                    if doc.manifest()["tracks"][track]["type"].as_i64() == Some(1) =>
+                {
+                    track
+                }
+                _ => return Ok(()),
+            },
         };
-        let source = usize::try_from(source)
-            .map_err(|_| RenderError::InvalidSetting("MIDI key source".into()))?;
         if doc.manifest()["tracks"].get(source).is_none()
             || row[part].as_i64().unwrap_or(-1) != -1
             || self.at(target).any(|key| key.child == child)
@@ -47,14 +58,7 @@ impl MidiKeys {
                 "invalid MIDI key address".into(),
             ));
         }
-        self.0.push(Key {
-            target,
-            child,
-            source,
-            held: [0; 128],
-            current: 0,
-            masks: [0; MIX_FRAMES],
-        });
+        self.0.push(Key::new(target, child, source, mode));
         Ok(())
     }
 
@@ -101,8 +105,17 @@ impl MidiKeys {
     pub fn reset(&mut self) {
         for key in &mut self.0 {
             key.held.fill(0);
-            key.current = 0;
-            key.masks.fill(0);
+            key.order_len = 0;
+            key.current = match key.current {
+                MidiKey::PitchClasses(_) => MidiKey::PitchClasses(0),
+                MidiKey::Note(_) => MidiKey::Note(MidiNoteKey::default()),
+                MidiKey::Tuning { .. } => MidiKey::Tuning {
+                    pitch: None,
+                    mask: 0,
+                },
+                MidiKey::Trigger(_) => MidiKey::Trigger(false),
+            };
+            key.values.fill(key.current);
         }
     }
 
@@ -111,55 +124,172 @@ impl MidiKeys {
             let mut cursor = 0;
             for event in wires[key.source].as_deref().unwrap_or_default() {
                 let offset = (event.frame_offset as usize).clamp(cursor, frames);
-                key.masks[cursor..offset].fill(key.current);
+                key.fill(cursor, offset);
                 cursor = offset;
                 key.apply(event.kind);
             }
-            key.masks[cursor..frames].fill(key.current);
+            key.fill(cursor, frames);
         }
     }
 }
 
 impl Key {
-    pub fn mask(&self, offset: usize, span: &mut usize) -> u16 {
-        let mask = self.masks[offset];
-        if let Some(change) = self.masks[offset..offset + *span]
+    fn new(
+        target: EffectId,
+        child: Option<(usize, usize)>,
+        source: usize,
+        mode: MidiKeyMode,
+    ) -> Self {
+        let current = match mode {
+            MidiKeyMode::PitchClasses => MidiKey::PitchClasses(0),
+            MidiKeyMode::Note => MidiKey::Note(MidiNoteKey::default()),
+            MidiKeyMode::Tuning => MidiKey::Tuning {
+                pitch: None,
+                mask: 0,
+            },
+            MidiKeyMode::Trigger => MidiKey::Trigger(false),
+        };
+        Self {
+            target,
+            child,
+            source,
+            held: [0; 128],
+            order: [0; 128],
+            order_len: 0,
+            current,
+            values: [current; MIX_FRAMES],
+        }
+    }
+
+    pub fn span(&self, offset: usize, span: &mut usize) -> MidiKey {
+        let value = self.values[offset];
+        if value == MidiKey::Trigger(true) {
+            *span = 1;
+            return value;
+        }
+        if let Some(change) = self.values[offset..offset + *span]
             .iter()
-            .position(|v| *v != mask)
+            .position(|candidate| *candidate != value)
         {
             *span = change;
         }
-        mask
+        value
+    }
+
+    fn fill(&mut self, start: usize, end: usize) {
+        if start == end {
+            return;
+        }
+        self.values[start] = self.current;
+        match &mut self.current {
+            MidiKey::Note(note) => note.onset = None,
+            MidiKey::Trigger(trigger) => *trigger = false,
+            _ => {}
+        }
+        self.values[start + 1..end].fill(self.current);
     }
 
     fn apply(&mut self, event: MidiEventKind) {
+        if let MidiKey::Trigger(trigger) = &mut self.current {
+            match event {
+                MidiEventKind::NoteOn { velocity, .. } if velocity != 0 => *trigger = true,
+                MidiEventKind::AllNotesOff => *trigger = false,
+                _ => {}
+            }
+            return;
+        }
         let (pitch, down) = match event {
             MidiEventKind::AllNotesOff => {
                 self.held.fill(0);
-                self.current = 0;
+                self.order_len = 0;
+                match &mut self.current {
+                    MidiKey::PitchClasses(mask) => *mask = 0,
+                    MidiKey::Note(note) => {
+                        note.pitch = None;
+                        note.onset = None;
+                    }
+                    MidiKey::Tuning { pitch, mask } => {
+                        *pitch = None;
+                        *mask = 0;
+                    }
+                    MidiKey::Trigger(_) => unreachable!(),
+                }
+                return;
+            }
+            MidiEventKind::PitchBend { value } => {
+                if let MidiKey::Note(note) = &mut self.current {
+                    note.wheel = (f32::from(value.min(16383)) - 8192.0) / 8192.0;
+                }
                 return;
             }
             MidiEventKind::NoteOn {
                 pitch, velocity, ..
-            } => (usize::from(pitch), velocity != 0),
-            MidiEventKind::NoteOff { pitch, .. } => (usize::from(pitch), false),
+            } => (pitch, velocity != 0),
+            MidiEventKind::NoteOff { pitch, .. } => (pitch, false),
             _ => return,
         };
-        let Some(count) = self.held.get_mut(pitch) else {
+        let index = usize::from(pitch);
+        let Some(count) = self.held.get_mut(index) else {
             return;
         };
-        let class = pitch % 12;
         if down {
             *count = count.saturating_add(1);
-            self.current |= 1 << class;
         } else if *count > 0 {
             *count -= 1;
-            if self.held[class..]
-                .iter()
-                .step_by(12)
-                .all(|count| *count == 0)
-            {
-                self.current &= !(1 << class);
+        } else {
+            return;
+        }
+        match &mut self.current {
+            MidiKey::PitchClasses(mask) => {
+                let class = index % 12;
+                if down {
+                    *mask |= 1 << class;
+                } else if *count == 0
+                    && self.held[class..]
+                        .iter()
+                        .step_by(12)
+                        .all(|count| *count == 0)
+                {
+                    *mask &= !(1 << class);
+                }
+            }
+            MidiKey::Tuning {
+                pitch: selected,
+                mask,
+            } => {
+                if (down || *count == 0)
+                    && let Some(index) = self.order[..self.order_len]
+                        .iter()
+                        .position(|&note| note == pitch)
+                {
+                    self.order.copy_within(index + 1..self.order_len, index);
+                    self.order_len -= 1;
+                }
+                if down {
+                    self.order[self.order_len] = pitch;
+                    self.order_len += 1;
+                }
+                let held = &self.order[..self.order_len];
+                *selected = held.last().copied();
+                *mask = held.iter().fold(0, |mask, note| mask | (1 << (note % 12)));
+            }
+            MidiKey::Trigger(_) => unreachable!(),
+            MidiKey::Note(note) => {
+                if down {
+                    if note.pitch.is_none() {
+                        note.onset = Some(pitch);
+                    }
+                    note.pitch = Some(pitch);
+                } else if note.pitch == Some(pitch) && *count == 0 {
+                    note.pitch = self
+                        .held
+                        .iter()
+                        .rposition(|&count| count != 0)
+                        .map(|i| i as u8);
+                    if note.pitch.is_none() {
+                        note.onset = None;
+                    }
+                }
             }
         }
     }
@@ -169,49 +299,179 @@ impl Key {
 mod tests {
     use super::*;
 
-    #[test]
-    fn key_spans_follow_offsets_octaves_and_release_counts() {
-        let mut routes = MidiKeys(vec![Key {
-            target: EffectId {
+    fn routes(mode: MidiKeyMode) -> MidiKeys {
+        MidiKeys(vec![Key::new(
+            EffectId {
                 node: NodeId::Master,
                 slot: Some(0),
             },
-            child: None,
-            source: 0,
-            held: [0; 128],
-            current: 0,
-            masks: [0; MIX_FRAMES],
-        }]);
-        let event = |frame_offset, pitch, velocity| MidiEvent {
+            None,
+            0,
+            mode,
+        )])
+    }
+
+    fn event(frame_offset: u32, kind: MidiEventKind) -> MidiEvent {
+        MidiEvent {
             frame_offset,
             track: 0,
             role: 0,
             channel: 0,
-            kind: MidiEventKind::NoteOn {
+            kind,
+        }
+    }
+
+    fn note(frame_offset: u32, pitch: u8, velocity: u8) -> MidiEvent {
+        event(
+            frame_offset,
+            MidiEventKind::NoteOn {
                 note_id: 0,
                 pitch,
                 velocity,
             },
-        };
+        )
+    }
+
+    #[test]
+    fn key_spans_follow_offsets_octaves_and_release_counts() {
+        let mut routes = routes(MidiKeyMode::PitchClasses);
         routes.capture(
             &[Some(vec![
-                event(1, 60, 100),
-                event(1, 60, 80),
-                event(2, 72, 90),
-                event(3, 60, 0),
-                event(4, 60, 0),
-                event(5, 62, 100),
+                note(1, 60, 100),
+                note(1, 60, 80),
+                note(2, 72, 90),
+                note(3, 60, 0),
+                note(4, 60, 0),
+                note(5, 62, 100),
             ])],
             8,
         );
         let mut span = 7;
-        assert_eq!(routes.0[0].mask(1, &mut span), 1);
+        assert_eq!(routes.0[0].span(1, &mut span), MidiKey::PitchClasses(1));
         assert_eq!(span, 4);
-        assert_eq!(&routes.0[0].masks[..8], &[0, 1, 1, 1, 1, 5, 5, 5]);
-        routes.capture(&[Some(vec![event(2, 72, 0)])], 4);
-        assert_eq!(&routes.0[0].masks[..4], &[5, 5, 4, 4]);
+        assert_eq!(
+            routes.0[0].values[..8],
+            [0, 1, 1, 1, 1, 5, 5, 5].map(MidiKey::PitchClasses)
+        );
+        routes.capture(&[Some(vec![note(2, 72, 0)])], 4);
+        assert_eq!(
+            routes.0[0].values[..4],
+            [5, 5, 4, 4].map(MidiKey::PitchClasses)
+        );
         routes.reset();
         routes.capture(&[None], 4);
-        assert_eq!(&routes.0[0].masks[..4], &[0; 4]);
+        assert_eq!(routes.0[0].values[..4], [0; 4].map(MidiKey::PitchClasses));
+    }
+
+    #[test]
+    fn note_spans_preserve_octaves_priority_bend_and_retrigger_offsets() {
+        let mut routes = routes(MidiKeyMode::Note);
+        routes.capture(
+            &[Some(vec![
+                note(1, 72, 100),
+                note(2, 60, 80),
+                event(3, MidiEventKind::PitchBend { value: 4096 }),
+                note(4, 60, 0),
+                note(5, 72, 0),
+                note(5, 60, 80),
+            ])],
+            8,
+        );
+        let key = |pitch, wheel, onset| {
+            MidiKey::Note(MidiNoteKey {
+                pitch,
+                wheel,
+                onset,
+            })
+        };
+        assert_eq!(
+            routes.0[0].values[..8],
+            [
+                key(None, 0.0, None),
+                key(Some(72), 0.0, Some(72)),
+                key(Some(60), 0.0, None),
+                key(Some(60), -0.5, None),
+                key(Some(72), -0.5, None),
+                key(Some(60), -0.5, Some(60)),
+                key(Some(60), -0.5, None),
+                key(Some(60), -0.5, None),
+            ]
+        );
+        let mut span = 5;
+        assert_eq!(routes.0[0].span(2, &mut span), key(Some(60), 0.0, None));
+        assert_eq!(span, 1);
+        routes.capture(&[None], 3);
+        assert_eq!(routes.0[0].values[..3], [key(Some(60), -0.5, None); 3]);
+        routes.reset();
+        routes.capture(&[None], 3);
+        assert_eq!(routes.0[0].values[..3], [key(None, 0.0, None); 3]);
+    }
+
+    #[test]
+    fn tuning_key_returns_to_the_most_recent_note_still_held() {
+        let mut routes = routes(MidiKeyMode::Tuning);
+        routes.capture(
+            &[Some(vec![
+                note(0, 72, 100),
+                note(2, 60, 100),
+                note(3, 63, 100),
+                note(4, 63, 0),
+            ])],
+            8,
+        );
+        let key = &routes.0[0];
+        assert_eq!(
+            key.values[0],
+            MidiKey::Tuning {
+                pitch: Some(72),
+                mask: 1
+            }
+        );
+        assert_eq!(
+            key.values[2],
+            MidiKey::Tuning {
+                pitch: Some(60),
+                mask: 1
+            }
+        );
+        assert_eq!(
+            key.values[3],
+            MidiKey::Tuning {
+                pitch: Some(63),
+                mask: 9
+            }
+        );
+        assert_eq!(
+            key.values[4],
+            MidiKey::Tuning {
+                pitch: Some(60),
+                mask: 1
+            }
+        );
+    }
+
+    #[test]
+    fn trigger_key_pulses_for_each_note_even_while_it_is_held() {
+        let mut routes = routes(MidiKeyMode::Trigger);
+        routes.capture(
+            &[Some(vec![
+                note(1, 60, 100),
+                note(2, 60, 100),
+                note(5, 60, 100),
+                note(6, 60, 0),
+            ])],
+            8,
+        );
+        let pulses = routes.0[0].values[..8]
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, value)| (*value == MidiKey::Trigger(true)).then_some(offset))
+            .collect::<Vec<_>>();
+        assert_eq!(pulses, [1, 2, 5]);
+        let mut span = 7;
+        assert_eq!(routes.0[0].span(1, &mut span), MidiKey::Trigger(true));
+        assert_eq!(span, 1);
+        routes.capture(&[None], 8);
+        assert!(!routes.0[0].values[..8].contains(&MidiKey::Trigger(true)));
     }
 }

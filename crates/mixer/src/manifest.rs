@@ -43,7 +43,8 @@ pub(crate) struct Strip {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeySpec {
-    pub source: usize,
+    // A missing part is a connected silent key with no source dependency.
+    pub source: Option<usize>,
     pub part: Option<usize>,
     pub pre: bool,
     pub gain_db: f32,
@@ -174,11 +175,11 @@ impl Strip {
             )?
         {
             let part = setting::<i64>(instrument, "sidechainPart", -1)?;
-            if part < -1 {
+            if part < -2 {
                 return invalid("sidechainPart");
             }
             strip.instrument_key = Some(KeySpec {
-                source,
+                source: (part != -2).then_some(source),
                 part: usize::try_from(part).ok(),
                 pre: false,
                 gain_db: 0.0,
@@ -222,7 +223,7 @@ impl Strip {
                 return invalid("nested sidechain mix");
             }
             let key = KeySpec {
-                source,
+                source: (part != -2).then_some(source),
                 part: usize::try_from(part).ok(),
                 pre: setting(route, "tapPre", false)?,
                 gain_db: number(route, "gainDb", 0.0)?,
@@ -232,7 +233,7 @@ impl Strip {
                 if kind != Kind::Instrument || !matches!(instrument["kind"].as_i64(), Some(3 | 4)) {
                     return invalid("instrument rack sidechain host");
                 }
-                if setting(instrument, "bypassed", false)? || part == -2 {
+                if setting(instrument, "bypassed", false)? {
                     continue;
                 }
                 if part < -2 {
@@ -256,10 +257,7 @@ impl Strip {
                 strip.instrument_rack_keys.push((path, key));
                 continue;
             }
-            if part == -2 {
-                continue;
-            }
-            if host < 0 || part < -1 {
+            if host < 0 || part < -2 {
                 return unsupported(format!("{id:?} nested sidechain"));
             }
             let host = index_field(host, devices.len(), "nested sidechain host")?;
@@ -315,8 +313,11 @@ impl Strip {
             if !curve.is_active() {
                 continue;
             }
-            let child = rack_path(lane)?;
             let target = setting(lane, "target", 0)?;
+            if target == 4 && self.kind == Kind::Instrument {
+                continue;
+            }
+            let child = rack_path(lane)?;
             if child.is_some() && target != 2 {
                 return unsupported(format!("{:?} nested automation", self.id));
             }
@@ -325,7 +326,7 @@ impl Strip {
                 1 => self.pan.curve = curve,
                 5 => {}
                 6 if self.kind == Kind::Master => {}
-                4 | 7 if self.kind == Kind::Instrument => {}
+                7 if self.kind == Kind::Instrument => {}
                 target @ (2 | 3) => {
                     let slot = setting(lane, "deviceIndex", -1)?;
                     if target == 3
@@ -397,10 +398,7 @@ fn read_key(device: &Value, tracks: usize) -> Result<Option<KeySpec>, MixerError
         return Ok(None);
     };
     let part = setting::<i64>(device, "sidechainPart", -1)?;
-    if part == -2 {
-        return Ok(None);
-    }
-    if part < -1 {
+    if part < -2 {
         return invalid("sidechainPart");
     }
     let mix = number(device, "sidechainMix", 1.0)?;
@@ -408,7 +406,7 @@ fn read_key(device: &Value, tracks: usize) -> Result<Option<KeySpec>, MixerError
         return invalid("sidechainMix");
     }
     Ok(Some(KeySpec {
-        source,
+        source: (part != -2).then_some(source),
         part: usize::try_from(part).ok(),
         pre: setting(device, "sidechainTapPre", false)?,
         gain_db: number(device, "sidechainGain", 0.0)?,

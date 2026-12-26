@@ -356,38 +356,38 @@ pub unsafe extern "C" fn nota_track_add_plugin_automation_lane(
         let Some(owner) = Owner::resolve(engine, track) else {
             return -1;
         };
-        let row = owner.view(engine.document().manifest());
-        let hosted = if device_index < 0 {
-            !matches!(owner, Owner::Master)
-                && row["instrument"]["pluginId"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
-        } else {
-            list(&row["devices"])
-                .get(device_index as usize)
-                .is_some_and(|device| device["builtinKind"].as_i64().is_some_and(|kind| kind < 0))
-        };
-        if !hosted || parameter_id.is_null() {
+        if parameter_id.is_null() {
             return -1;
         }
         let Ok(id) = unsafe { CStr::from_ptr(parameter_id) }.to_str() else {
             return -1;
         };
-        if id.is_empty() {
+        let Some(parameter) =
+            crate::plugin_host::device::automation_parameter_index(engine, track, device_index, id)
+        else {
             return -1;
+        };
+        let row = owner.view(engine.document().manifest());
+        if let Some(index) = list(&row["automation"]).iter().position(|lane| {
+            signed(&lane["target"], -1) == 3
+                && signed(&lane["deviceIndex"], -1) == device_index
+                && lane["pluginParamId"].as_str() == Some(id)
+                && lane["chain"].is_null()
+                && lane["slot"].is_null()
+        }) {
+            return i32::try_from(index).unwrap_or(-1);
         }
-        engine.edit_manifest(|manifest| {
-            let lanes = list_mut(&mut owner.edit(manifest)["automation"])?;
-            if let Some(index) = lanes.iter().position(|lane| {
-                lane["target"].as_i64() == Some(3) && lane["deviceIndex"].as_i64() == Some(i64::from(device_index))
-                    && lane["pluginParamId"].as_str() == Some(id) && lane["chain"].is_null()
-            }) {
-                return i32::try_from(index).map_err(|_| NotaResult::Unknown);
-            }
-            let index = i32::try_from(lanes.len()).map_err(|_| NotaResult::Unknown)?;
-            lanes.push(json!({"target":3,"deviceIndex":device_index,"paramIndex":-1,"pluginParamId":id,"points":[]}));
-            Ok(index)
-        }).unwrap_or(-1)
+        engine
+            .edit_manifest(|manifest| {
+                let lanes = list_mut(&mut owner.edit(manifest)["automation"])?;
+                let index = i32::try_from(lanes.len()).map_err(|_| NotaResult::Unknown)?;
+                lanes.push(json!({
+                    "target":3, "deviceIndex":device_index, "paramIndex":parameter,
+                    "pluginParamId":id, "points":[]
+                }));
+                Ok(index)
+            })
+            .unwrap_or(-1)
     })
 }
 

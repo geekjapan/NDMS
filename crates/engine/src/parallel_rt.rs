@@ -356,6 +356,7 @@ enum Readiness {
 struct PreparedTrack {
     index: usize,
     clips: Vec<Clip>,
+    disk: bool,
     pages: Box<[Page]>,
 }
 
@@ -363,6 +364,7 @@ impl PreparedTrack {
     fn new(index: usize, clips: Vec<Clip>) -> Self {
         Self {
             index,
+            disk: clips.iter().any(Clip::has_disk_pages),
             clips,
             pages: (0..CACHE_PAGES).map(|_| Page::default()).collect(),
         }
@@ -376,6 +378,24 @@ impl PreparedTrack {
         self.slot(number).try_publish(number, |pcm| {
             mix_clips(&self.clips, number.saturating_mul(MIX_FRAMES as u64), pcm);
         })
+    }
+
+    fn render_page_ahead(
+        &self,
+        number: u64,
+        scratch: &mut Vec<Frame>,
+    ) -> Result<bool, ndms_clip::ClipError> {
+        let mut outcome = Ok(());
+        let served = self.slot(number).try_publish_checked(number, |pcm| {
+            let start = number.saturating_mul(MIX_FRAMES as u64);
+            let end = start.saturating_add(pcm.len() as u64);
+            outcome = self
+                .clips
+                .iter()
+                .try_for_each(|clip| clip.mix_ahead(pcm, start..end, scratch));
+            outcome.is_ok()
+        });
+        outcome.map(|()| served)
     }
 
     fn read_span(
@@ -440,6 +460,13 @@ impl Page {
     }
 
     fn try_publish(&self, page: u64, render: impl FnOnce(&mut [Frame])) -> bool {
+        self.try_publish_checked(page, |pcm| {
+            render(pcm);
+            true
+        })
+    }
+
+    fn try_publish_checked(&self, page: u64, render: impl FnOnce(&mut [Frame]) -> bool) -> bool {
         let state = self.state.load(Ordering::Acquire);
         if state == Self::tagged(page, READY)
             || state & MODE == BUSY
@@ -461,7 +488,9 @@ impl Page {
             result: 0,
         };
         let mut pcm = [[0.0; 2]; MIX_FRAMES];
-        render(&mut pcm);
+        if !render(&mut pcm) {
+            return false;
+        }
         for (sample, [left, right]) in self.samples.iter().zip(pcm) {
             sample.store(
                 u64::from(left.to_bits()) | (u64::from(right.to_bits()) << 32),
@@ -508,6 +537,7 @@ fn run_worker_with_instruments(
 ) {
     shared.active_workers.fetch_add(1, Ordering::Release);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut scratch = Vec::new();
         'running: while !shared.stopped.load(Ordering::Acquire) {
             let first = page_at(shared.request.load(Ordering::Acquire));
             let mut worked = false;
@@ -527,6 +557,15 @@ fn run_worker_with_instruments(
                                 pcm,
                             );
                         })
+                    } else if track.disk {
+                        match track.render_page_ahead(page, &mut scratch) {
+                            Ok(rendered) => rendered,
+                            Err(_) => {
+                                shared.failed_workers.fetch_add(1, Ordering::Release);
+                                shared.stopped.store(true, Ordering::Release);
+                                break 'running;
+                            }
+                        }
                     } else {
                         track.render_page(page)
                     };

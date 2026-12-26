@@ -12,7 +12,7 @@ const FIRST: GraphStamp = GraphStamp {
 };
 
 #[test]
-fn rolling_seek_emits_session_release_and_clears_held_notes() {
+fn rolling_seek_keeps_the_session_slot_and_stop_releases_it() {
     let document = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion": 39,
@@ -42,15 +42,21 @@ fn rolling_seek_emits_session_release_and_clears_held_notes() {
 
     control.seek(48_000);
     audio.process(&mut pcm);
-    assert!(pcm.iter().flatten().all(|&sample| sample == 0.0));
+    assert!(pcm.iter().flatten().any(|&sample| sample != 0.0));
     assert_eq!(control.snapshot().position, 49_024);
     assert!(control.snapshot().playing);
+    assert!(control.poll_session_event().is_none());
+
+    control.stop();
+    audio.process(&mut pcm);
+    assert!(pcm.iter().flatten().all(|&sample| sample == 0.0));
+    assert!(!control.snapshot().playing);
     assert_eq!(
         control.poll_session_event().unwrap().kind,
         SessionEventKind::Transition(SessionTransition {
             track: 0,
             scene: 0,
-            frame: 1024,
+            frame: 49_024,
             started: false,
             capture: None
         })

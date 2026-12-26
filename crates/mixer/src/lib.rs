@@ -259,7 +259,9 @@ impl Mixer {
     /// Keep pan-law transitions and feedback taps aligned to a complete device callback.
     pub fn begin_callback(&mut self, frames: usize) {
         self.master_block = (frames != 0
-            && (self.master_law != self.graph.law || self.graph.has_feedback()))
+            && (self.master_law != self.graph.law
+                || self.graph.has_feedback()
+                || self.graph.monitors.is_some()))
         .then_some((0, frames));
     }
 
@@ -376,11 +378,20 @@ impl Mixer {
                 assert_eq!(input.len(), main.len());
             }
         }
-        let max_block = self.beats.len();
+        let max_block = if self.graph.monitors.is_some() {
+            self.beats.len().min(graph::FEEDBACK_FRAMES)
+        } else {
+            self.beats.len()
+        };
         let law = self.graph.law;
         let cue_active = self.has_cue_input() || aux.is_some_and(|aux| aux.cue.is_some());
         let main_len = main.len();
         let (elapsed, callback_len) = self.master_block.unwrap_or((0, main_len));
+        if elapsed == 0
+            && let Some(monitors) = &mut self.graph.monitors
+        {
+            monitors.begin(callback_len, self.sample_rate);
+        }
         let feedback = self.graph.has_feedback();
         let mut offset = 0;
         let mut last_block_size = 0;
@@ -439,17 +450,24 @@ impl Mixer {
                             key.instrument_key(ready, block.len(), history_offset);
                         }
                     }
-                    source(
-                        sources,
-                        *track,
-                        start,
-                        buffer,
-                        input,
-                        RackKeyBlock {
-                            keys: rack_keys,
-                            frames: block.len(),
-                        },
-                    );
+                    if !self
+                        .graph
+                        .monitors
+                        .as_ref()
+                        .is_some_and(|m| m.read(*track, buffer))
+                    {
+                        source(
+                            sources,
+                            *track,
+                            start,
+                            buffer,
+                            input,
+                            RackKeyBlock {
+                                keys: rack_keys,
+                                frames: block.len(),
+                            },
+                        );
+                    }
                     if !own_delay.is_empty() {
                         for frame in buffer.iter_mut() {
                             *frame = own_delay.push(*frame);
@@ -511,6 +529,11 @@ impl Mixer {
                         }
                         fader.apply(beats, buffer, law, (self.fade, master_fade));
                         if let Some(id) = fader.id {
+                            if let NodeId::Track(track) = id
+                                && let Some(monitors) = &mut self.graph.monitors
+                            {
+                                monitors.write(track, buffer);
+                            }
                             after(id, start, if fader.meter_audible { buffer } else { silent });
                         }
                     }
@@ -537,6 +560,9 @@ impl Mixer {
                 if fade.elapsed >= fade.duration {
                     self.fade = None;
                 }
+            }
+            if let Some(monitors) = &mut self.graph.monitors {
+                monitors.advance(block.len());
             }
             last_block_size = block.len();
             offset = end;
@@ -648,6 +674,9 @@ impl Mixer {
         self.master_law = self.graph.law;
         self.master_block = None;
         self.graph.reset_capture();
+        if let Some(monitors) = &mut self.graph.monitors {
+            monitors.reset();
+        }
         for stage in &mut self.graph.stages {
             stage.own_delay.reset();
             for input in &mut stage.inputs {

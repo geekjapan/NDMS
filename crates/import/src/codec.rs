@@ -46,15 +46,24 @@ pub struct DecodedAudio {
 
 /// Decode a content-detected WAV, FLAC or MP3 to stereo float frames and the original channel count.
 pub fn decode(path: &Path) -> Result<(Audio, u16), ImportError> {
-    let decoded = decode_with_metadata(path)?;
+    decode_file(open_file(path)?)
+}
+
+/// Decode an opened regular file from the beginning.
+pub fn decode_file(file: File) -> Result<(Audio, u16), ImportError> {
+    let decoded = decode_file_with_metadata(file)?;
     Ok((decoded.audio, decoded.metadata.channels))
 }
 
 /// Decode a complete input off the audio thread, applying source-signaled gapless trim.
 pub fn decode_with_metadata(path: &Path) -> Result<DecodedAudio, ImportError> {
-    let (source, wav) = open_source(path)?;
+    decode_file_with_metadata(open_file(path)?)
+}
+
+fn decode_file_with_metadata(file: File) -> Result<DecodedAudio, ImportError> {
+    let (source, wav) = probe_source(file)?;
     if wav {
-        let (audio, channels) = Audio::read_with_channels(path)?;
+        let (audio, channels) = Audio::read_wav_file(&source)?;
         if audio.frames.is_empty() {
             return Err(ImportError::InvalidAudio("no audio frames"));
         }
@@ -118,7 +127,7 @@ pub struct Preview {
 
 impl Preview {
     pub fn open(path: &Path) -> Result<Self, ImportError> {
-        let (source, wav) = open_source(path)?;
+        let (source, wav) = probe_source(open_file(path)?)?;
         Ok(Self {
             stream: PacketStream::open(source, wav, false)?,
         })
@@ -338,8 +347,11 @@ pub(crate) fn open_file(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-fn open_source(path: &Path) -> Result<(File, bool), ImportError> {
-    let mut file = open_file(path)?;
+fn probe_source(mut file: File) -> Result<(File, bool), ImportError> {
+    if !file.metadata()?.is_file() {
+        return Err(ImportError::InvalidAudio("input must be a regular file"));
+    }
+    file.rewind()?;
     let mut header = [0; 12];
     file.read_exact(&mut header)?;
     let wav = &header[0..4] == b"RIFF" && &header[8..] == b"WAVE";

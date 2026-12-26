@@ -270,3 +270,233 @@ fn first_key_transposes_from_pattern_zero_until_the_selected_pattern_starts() {
     assert_eq!(render(Some(0)), base);
     assert_ne!(render(Some(1)), base);
 }
+
+#[test]
+fn native_pattern_only_state_preserves_authored_twin_controls() {
+    use ndms_instruments::twin_authoring::{TwinProgram, twin_parameter_index};
+
+    let cutoff = twin_parameter_index("lo.b.ldcut").unwrap();
+    let state = ndms_instruments::with_parameter_value(18, None, cutoff, 0.25).unwrap();
+    let current = TwinProgram::read(Some(&state)).unwrap();
+    let mut edited = TwinProgram::read(None).unwrap();
+    edited
+        .edit_pattern_action(0, 3, (3 << 8) | 60, 0.7)
+        .unwrap();
+    let full = edited.capture_state().unwrap();
+    let count = u32::from_le_bytes(full[4..8].try_into().unwrap()) as usize;
+    let mut pattern_only = b"TWN1\0\0\0\0".to_vec();
+    pattern_only.extend_from_slice(&full[8 + count * 4..]);
+    let restored = current.restored_state(&pattern_only).unwrap().unwrap();
+    let program = TwinProgram::read(Some(&restored)).unwrap();
+    assert_eq!(program.parameters().unwrap()[cutoff], 0.25);
+    assert_eq!(program.pattern(0).unwrap().steps[3].notes, [60]);
+    assert_eq!(program.pattern(0).unwrap().steps[3].velocity, 89);
+    assert!(current.restored_state(b"foreign").unwrap().is_none());
+}
+
+#[test]
+fn motion_record_arm_pauses_playback_across_a_seek() {
+    use ndms_instruments::twin_authoring::{TwinProgram, twin_parameter_index};
+
+    let sequencer_on = twin_parameter_index("seq.on").unwrap();
+    let cutoff = twin_parameter_index("lo.a.ldcut").unwrap();
+    let state = ndms_instruments::with_parameter_value(18, None, sequencer_on, 1.0).unwrap();
+    let state = ndms_instruments::with_parameter_value(18, Some(&state), cutoff, 0.15).unwrap();
+    let mut program = TwinProgram::read(Some(&state)).unwrap();
+    program.edit_pattern_action(0, 3, 60, 0.8).unwrap();
+    let plain = program.capture_state().unwrap();
+    program
+        .edit_pattern_action(0, 11, cutoff as i32, 0.0)
+        .unwrap();
+    program.edit_pattern_action(0, 13, 0, 1.0).unwrap();
+    let motion = program.capture_state().unwrap();
+
+    let render = |state, arm| {
+        let mut instrument = new(Some(state), 48_000).unwrap();
+        if arm {
+            assert!(instrument.enable_actions().unwrap().enqueue(14, 0, 0.0));
+        }
+        instrument.release_for_playback_seek();
+        instrument.reset();
+        instrument.set_transport(0.0, 24_000.0, true);
+        let mut output = [[0.0; 2]; 2048];
+        instrument.process(&mut output, &[]);
+        output
+    };
+    let unmoved = render(&plain, false);
+    assert_ne!(render(&motion, false), unmoved);
+    assert_eq!(render(&motion, true), unmoved);
+}
+
+#[test]
+fn stopped_sequence_releases_after_its_last_transpose_key() {
+    use ndms_instruments::twin_authoring::{TwinProgram, twin_parameter_index};
+
+    let configure = |state: Option<&[u8]>, id, value| {
+        ndms_instruments::with_parameter_value(18, state, twin_parameter_index(id).unwrap(), value)
+            .unwrap()
+    };
+    let state = configure(None, "seq.on", 1.0);
+    let state = configure(Some(&state), "lo.a.aenvr", 0.0);
+    let mut program = TwinProgram::read(Some(&state)).unwrap();
+    for step in 0..16 {
+        program
+            .edit_pattern_action(0, 3, (step << 8) | 60, 0.8)
+            .unwrap();
+    }
+    let state = program.capture_state().unwrap();
+    let mut instrument = new(Some(&state), 48_000).unwrap();
+    let mut output = vec![[0.0; 2]; 48000];
+    instrument.set_transport(0.0, 24000.0, false);
+    instrument.process(&mut output, &[on(0, 62)]);
+    assert!(output.iter().flatten().any(|sample| sample.abs() > 1e-4));
+    output.fill([0.0; 2]);
+    instrument.process(&mut output, &[off(0, 62)]);
+    let tail_max = output[12000..]
+        .iter()
+        .flatten()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    assert!(tail_max < 1e-5, "{tail_max}");
+}
+
+#[test]
+fn sustain_retains_the_release_velocity_until_pedal_up() {
+    use ndms_instruments::twin_authoring::{
+        TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinPart, TwinProgram,
+    };
+
+    let mut program = TwinProgram::read(None).unwrap();
+    let source = TWIN_ROUTE_SOURCES
+        .iter()
+        .position(|name| *name == "Release velocity")
+        .unwrap();
+    let destination = TWIN_ROUTE_DESTINATIONS
+        .iter()
+        .position(|name| *name == "AmpEnv Release")
+        .unwrap();
+    program
+        .set_route(
+            TwinPart::Lower,
+            None,
+            source as u8,
+            destination as u8,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+    let state = program.capture_state().unwrap();
+    let tail = |velocity| {
+        let mut instrument = new(Some(&state), 48000).unwrap();
+        let mut output = [[0.0, 0.0]; 4096];
+        let pedal = |value| {
+            event(
+                0,
+                MidiEventKind::ControlChange {
+                    controller: 64,
+                    value,
+                },
+            )
+        };
+        instrument.process(&mut output, &[pedal(127), on(0, 60)]);
+        let release = event(
+            0,
+            MidiEventKind::NoteOff {
+                note_id: 60,
+                pitch: 60,
+                velocity,
+            },
+        );
+        instrument.process(&mut output, &[release]);
+        instrument.process(&mut output, &[pedal(0)]);
+        output.fill([0.0; 2]);
+        instrument.process(&mut output, &[]);
+        output
+            .into_iter()
+            .flatten()
+            .map(|sample| sample * sample)
+            .sum::<f32>()
+    };
+    let soft = tail(6);
+    let hard = tail(127);
+    assert!(hard > 0.0001 && hard > soft * 4.0, "{soft} / {hard}");
+}
+
+fn layout_state(values: &[(&str, f32)]) -> Vec<u8> {
+    use ndms_instruments::twin_authoring::twin_parameter_index;
+    let mut state = None;
+    for &(id, value) in values {
+        state = Some(
+            ndms_instruments::with_parameter_value(
+                18,
+                state.as_deref(),
+                twin_parameter_index(id).unwrap(),
+                value,
+            )
+            .unwrap(),
+        );
+    }
+    state.unwrap()
+}
+
+#[test]
+fn single_layout_preserves_upper_delay_after_its_last_voice() {
+    let values = [
+        ("mode", 0.5),
+        ("lo.pan", 0.0),
+        ("up.pan", 1.0),
+        ("lo.a.spread", 0.0),
+        ("up.a.spread", 0.0),
+        ("lo.a.aenvr", 0.0),
+        ("up.a.aenvr", 0.0),
+        ("up.a.dlyon", 1.0),
+        ("up.a.dlymix", 1.0),
+        ("up.a.dlyfb", 0.0),
+        ("up.a.dlypingpong", 0.0),
+    ];
+    let state = layout_state(&values);
+    let single = ndms_instruments::with_parameter_value(18, Some(&state), 0, 0.0).unwrap();
+    let mut old = new(Some(&state), 48_000).unwrap();
+    let mut new = new(Some(&single), 48_000).unwrap();
+    let mut first = [[0.0; 2]; 4800];
+    old.process(&mut first, &[on(0, 60), off(400, 60)]);
+    assert_eq!(old.active_voices(), Some(0));
+    let mut tail = vec![[0.0; 2]; 120_000];
+    let mut audible = vec![[0.0; 2]; 48_000];
+    allocator::assert_no_heap(|| {
+        assert!(new.continue_parameter_from(&mut old, 0, 0.0));
+        new.process(&mut tail, &[]);
+        new.process(&mut audible, &[on(0, 67), off(400, 67)]);
+    });
+    assert!(tail.iter().any(|frame| frame[1].abs() > 1e-3));
+    assert!(audible.iter().any(|frame| frame[0].abs() > 1e-3));
+    assert!(audible[12_000..].iter().all(|frame| frame[1].abs() < 1e-6));
+}
+
+#[test]
+fn new_layer_voice_fades_a_steal_in_the_previous_part_without_allocating() {
+    let state = layout_state(&[
+        ("lo.pan", 0.0),
+        ("up.pan", 1.0),
+        ("lo.a.spread", 0.0),
+        ("up.a.spread", 0.0),
+        ("lo.a.aenvr", 0.75),
+    ]);
+    let layer = ndms_instruments::with_parameter_value(18, Some(&state), 0, 0.5).unwrap();
+    let mut old = new(Some(&state), 48_000).unwrap();
+    let mut new = new(Some(&layer), 48_000).unwrap();
+    let notes = std::array::from_fn::<_, 12, _>(|index| on(0, 48 + index as u8));
+    let mut first = [[0.0; 2]; 4096];
+    old.process(&mut first, &notes);
+    assert_eq!(old.active_voices(), Some(12));
+    let mut tail = [[0.0; 2]; 32];
+    let mut stolen = [[0.0; 2]; 1024];
+    allocator::assert_no_heap(|| {
+        assert!(new.continue_parameter_from(&mut old, 0, 0.5));
+        new.process(&mut tail, &[]);
+        new.process(&mut stolen, &[on(0, 72)]);
+    });
+    assert!(tail.iter().any(|frame| frame[0].abs() > 1e-3));
+    assert!(tail.iter().all(|frame| frame[1].abs() < 1e-6));
+    assert!(stolen[..100].iter().all(|frame| frame[1].abs() < 1e-6));
+    assert!(stolen[256..].iter().any(|frame| frame[1].abs() > 1e-3));
+}

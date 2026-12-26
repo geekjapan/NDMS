@@ -69,6 +69,7 @@ enum MacroTarget {
     Tune(usize),
     Decay(usize),
     Audio(usize, usize, u32),
+    Leaf(usize, usize),
     Drum(usize, usize),
 }
 
@@ -80,7 +81,8 @@ fn macro_target(branches: &[Branch], mapping: MacroMapping) -> Option<MacroTarge
         (-2, 1) => Some(MacroTarget::Pan(chain)),
         (-2, 2) if branch.pad.is_some() => Some(MacroTarget::Tune(chain)),
         (-2, 3) if branch.pad.is_some() => Some(MacroTarget::Decay(chain)),
-        (-1, parameter) if (0..8).contains(&parameter) => match branch.source.as_ref()? {
+        (-1, parameter) if parameter >= 0 => match branch.source.as_ref()? {
+            Source::Instrument(_) => Some(MacroTarget::Leaf(chain, parameter as usize)),
             Source::Drum(rack) if rack.supports_macro(parameter as usize) => {
                 Some(MacroTarget::Drum(chain, parameter as usize))
             }
@@ -223,6 +225,17 @@ impl InstrumentRack {
 
     pub fn is_builtin(&self) -> bool {
         self.branches.iter().all(Branch::is_builtin)
+    }
+
+    pub fn needs_stopped_idle_render(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            matches!(&branch.source, Some(Source::Drum(rack)) if rack.needs_stopped_idle_render())
+                || (branch.processes_inserts()
+                    && branch
+                        .effects
+                        .iter()
+                        .any(AudioChild::needs_stopped_idle_render))
+        })
     }
 
     pub fn continue_grouped_effect(&mut self, slot: usize, previous: &mut ndms_effects::Effect) {
@@ -607,6 +620,32 @@ impl InstrumentRack {
         }
     }
 
+    pub fn set_chain_midi_parameter(
+        &mut self,
+        chain: usize,
+        slot: usize,
+        parameter: usize,
+        value: f32,
+    ) {
+        if let Some(midi) = self
+            .branches
+            .get_mut(chain)
+            .and_then(|branch| branch.midi.as_mut())
+        {
+            midi.set_parameter(slot, parameter, value);
+        }
+    }
+
+    pub fn set_chain_instrument_parameter(&mut self, chain: usize, index: usize, value: f32) {
+        if let Some(branch) = self.branches.get_mut(chain) {
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.set_automated_parameter(index, value),
+                Some(Source::Drum(rack)) => rack.set_macro(index, value),
+                _ => {}
+            }
+        }
+    }
+
     pub fn supports_macro(&self, index: usize) -> bool {
         self.macros.get(index).is_some_and(Option::is_some)
     }
@@ -643,6 +682,11 @@ impl InstrumentRack {
                 }
                 MacroTarget::Audio(chain, slot, parameter) => {
                     self.branches[chain].effects[slot].set_parameter(parameter, value);
+                }
+                MacroTarget::Leaf(chain, index) => {
+                    if let Some(Source::Instrument(leaf)) = &mut self.branches[chain].source {
+                        leaf.set_automated_parameter(index, value);
+                    }
                 }
                 MacroTarget::Drum(chain, index) => {
                     if let Some(Source::Drum(rack)) = &mut self.branches[chain].source {

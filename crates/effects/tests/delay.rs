@@ -44,6 +44,7 @@ fn context(start: usize, bpm: f64) -> ProcessContext<'static> {
         start_frame: start as u64,
         beat: 0.0,
         bpm,
+        playing: true,
         beats_per_bar: 4.0,
         sidechain: None,
     }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Shifter transition fixtures adapted from Nota. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use ndms_effects::{Effect, ProcessContext, Sidechain};
 use serde_json::json;
@@ -38,6 +39,7 @@ fn context() -> ProcessContext<'static> {
         start_frame: 0,
         beat: 0.0,
         bpm: 120.0,
+        playing: true,
         beats_per_bar: 4.0,
         sidechain: None,
     }
@@ -299,7 +301,7 @@ fn shifter_pitch_frequency_ring_and_feedback_delay_reset_and_keep_block_state() 
         for &(index, value) in shifter_params(case) {
             effect.set_parameter(index, value);
         }
-        assert!(!effect.supports_parameter(33));
+        assert!(effect.supports_parameter(33));
         assert_eq!(effect.latency_frames(), 0);
         let input = signal(4_096);
         let mut a = input.clone();
@@ -310,6 +312,67 @@ fn shifter_pitch_frequency_ring_and_feedback_delay_reset_and_keep_block_state() 
         compare(&a, &b, 1.0e-6);
         assert_ne!(a, input);
     }
+}
+
+#[test]
+fn shifter_wide_envelope_and_drive_transitions_use_current_state() {
+    const RATE: u32 = 48_000;
+    let tone = |amplitude: f32, frame: usize| {
+        [amplitude * (std::f32::consts::TAU * 440.0 * frame as f32 / RATE as f32).sin(); 2]
+    };
+
+    let mut wide = processor(30, RATE);
+    wide.set_parameter(2, 1.0);
+    wide.set_parameter(5, 1.0);
+    let mut frames: Vec<_> = (0..36_000).map(|i| tone(0.25, i)).collect();
+    render(&mut wide, &mut frames[..24_000], 256, RATE);
+    wide.set_parameter(5, 0.0);
+    render(&mut wide, &mut frames[24_000..], 256, RATE);
+    let peak_step = frames[23_999..]
+        .windows(2)
+        .map(|pair| (pair[1][1] - pair[0][1]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(peak_step < 0.12, "right channel clicked: {peak_step}");
+
+    let mut env = processor(30, RATE);
+    for (parameter, value) in [(0, 0.5), (25, 1.0), (27, 0.35), (29, 0.75)] {
+        env.set_parameter(parameter, value);
+    }
+    let mut burst: Vec<_> = (0..9_600).map(|i| tone(0.8, i)).collect();
+    render(&mut env, &mut burst, 256, RATE);
+    env.set_parameter(25, 0.0);
+    render(&mut env, &mut vec![[0.0; 2]; 19_200], 256, RATE);
+    env.set_parameter(25, 1.0);
+    let mut quiet: Vec<_> = (28_800..48_000).map(|i| tone(0.02, i)).collect();
+    render(&mut env, &mut quiet, 256, RATE);
+    let magnitude = |hz| {
+        let frames = &quiet[2_400..16_800];
+        let (re, im) = frames
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, frame)| {
+                let (sin, cos) =
+                    (std::f64::consts::TAU * f64::from(hz) * i as f64 / f64::from(RATE)).sin_cos();
+                let x = f64::from(frame[0]);
+                (re + x * cos, im + x * sin)
+            });
+        re.hypot(im) * 2.0 / frames.len() as f64
+    };
+    let near_base = (430..510).map(magnitude).fold(0.0_f64, f64::max);
+    assert!(near_base > 0.005 && near_base > 10.0 * magnitude(2440));
+
+    let mut drive = processor(30, RATE);
+    for (parameter, value) in [(0, 1.0), (3, 0.55), (30, 1.0), (31, 0.9)] {
+        drive.set_parameter(parameter, value);
+    }
+    let mut burst: Vec<_> = (0..12_000).map(|i| tone(0.7, i)).collect();
+    render(&mut drive, &mut burst, 256, RATE);
+    drive.set_parameter(30, 0.0);
+    render(&mut drive, &mut vec![[0.0; 2]; 24_000], 256, RATE);
+    drive.set_parameter(30, 1.0);
+    let mut silence = [[0.0; 2]; 256];
+    render(&mut drive, &mut silence, 256, RATE);
+    assert!(silence.iter().flatten().all(|sample| sample.abs() < 1.0e-5));
 }
 
 fn fusion(mode: usize) -> Effect {
@@ -412,6 +475,25 @@ fn fusion_shape_modes_are_zero_latency_and_reset_without_dropping_aux() {
         let mut b = input.clone();
         render(&mut effect, &mut b, 64, 48_000);
         assert_eq!(b, input);
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn fusion_default_spectral_matches_pinned_native_samples() {
+    // Frames 13312..13316 from Nota ea4778c at 48 kHz with the same synthetic AUX.
+    let expected = [
+        [-0.295_570_34, -0.029_961_765],
+        [0.044_225_26, 0.001_491_289_1],
+        [0.105_726_94, -0.075_089_7],
+        [-0.058_640_257, 0.055_891_003],
+    ];
+    for block in [128, 227] {
+        let mut effect = processor(29, 48_000);
+        let mut audio = signal(16_384);
+        render_fusion(&mut effect, &mut audio, block);
+        assert_eq!(effect.latency_frames(), 2048);
+        compare(&audio[13_312..13_316], &expected, 1.0e-6);
     }
 }
 

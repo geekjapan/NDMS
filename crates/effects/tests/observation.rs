@@ -44,6 +44,7 @@ fn render(
                 start_frame: start,
                 beat: start as f64 / 24_000.0,
                 bpm: 120.0,
+                playing: true,
                 beats_per_bar: 4.0,
                 sidechain: None,
             },
@@ -384,6 +385,7 @@ fn equalizer_spectrum_reads_external_key_without_changing_program_audio() {
             start_frame: block * 256,
             beat: 0.0,
             bpm: 120.0,
+            playing: true,
             beats_per_bar: 4.0,
             sidechain: Some(ndms_effects::Sidechain {
                 frames: &key,
@@ -580,6 +582,7 @@ fn lens_trace_keeps_pass_through_pcm_and_captures_key_with_trigger() {
                 start_frame: block * 256,
                 beat: 0.0,
                 bpm: 120.0,
+                playing: true,
                 beats_per_bar: 4.0,
                 sidechain: Some(ndms_effects::Sidechain {
                     frames: &key,
@@ -605,6 +608,42 @@ fn lens_trace_keeps_pass_through_pcm_and_captures_key_with_trigger() {
     assert_eq!(observer.read_layer_wave(4, &mut raw), 256);
     assert_eq!(observer.read_layer_wave(-1, &mut raw), 0);
     assert!(raw[..256].iter().any(|&level| level > 0.5));
+}
+
+#[test]
+fn lens_main_and_key_reads_share_the_triggered_window() {
+    let mut lens = fx(22, &[(36, 0.0)], None);
+    let observer = lens.enable_observation().unwrap();
+    for block in 0..8 {
+        let start = block * 256;
+        let mut main: [Frame; 256] = std::array::from_fn(|offset| {
+            let sample = (start as usize + offset) as f32;
+            let phase = sample * std::f32::consts::TAU * 220.0 / RATE as f32;
+            [phase.sin() * (0.25 + sample / 8192.0); 2]
+        });
+        let key = main.map(|frame| frame.map(|sample| sample * 0.5));
+        lens.process(
+            &mut main,
+            ProcessContext {
+                start_frame: start,
+                beat: start as f64 / 24_000.0,
+                bpm: 120.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: Some(ndms_effects::Sidechain {
+                    frames: &key,
+                    gain_db: 0.0,
+                    mix: 1.0,
+                }),
+            },
+        );
+    }
+    let mut main = [0.0; 512];
+    let mut key = [0.0; 512];
+    assert_eq!(observer.read_layer_wave(2, &mut main), 512);
+    assert_eq!(observer.read_layer_wave(5, &mut key), 512);
+    assert!(main.iter().any(|sample| *sample > 0.25));
+    assert_eq!(main.map(|sample| sample * 0.5), key);
 }
 
 #[test]
@@ -638,12 +677,62 @@ fn lens_beat_scope_preserves_passes_and_drops_history_across_a_seek() {
         &mut stopped,
         ProcessContext {
             start_frame: 240_256,
-            beat: 10.0,
+            beat: 10.0 + 256.0 / 24_000.0,
             bpm: 120.0,
+            playing: false,
             beats_per_bar: 4.0,
             sidechain: None,
         },
     );
     observer.read_layer_wave(6, &mut scope);
     assert_eq!(&scope[..2], &[0.0, 1.0]);
+}
+
+#[test]
+fn orbit_preview_shares_the_playing_scope_window() {
+    let params = [1.0, 1.0, 1.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0];
+    let mut orbit =
+        Effect::prepare_with_state(&json!({"builtinKind":9,"params":params}), None, RATE, 256)
+            .unwrap();
+    let observer = orbit.enable_observation().unwrap();
+    render(&mut orbit, 1, 440.0, 0.75, 4_000);
+    let live = observer.lfo_readback().unwrap();
+    assert!(live.cycle > 1);
+    let mut scope = [0.0; 32];
+    assert_eq!(observer.read_scope(&mut scope), 32);
+    let (mut left, mut right) = ([0.0; 129], [0.0; 129]);
+    assert_eq!(
+        ndms_effects::orbit_lfo_preview(&params, Some(live), &mut left, &mut right),
+        Some(scope[6])
+    );
+    assert!((left[0] - (1.0 + scope[13]) * 0.5).abs() < 1e-6);
+    assert_eq!(left[0], right[0]);
+    assert_eq!(left[64], right[32]);
+    assert_ne!(left[0], left[64]);
+}
+
+#[test]
+fn auto_filter_readback_pairs_the_held_value_with_its_retrigger() {
+    let mut filter = fx(
+        7,
+        &[(9, 1.0), (10, 1.0), (11, 1.0), (19, 1.0), (25, 1.0)],
+        None,
+    );
+    let observer = filter.enable_observation().unwrap();
+    assert!(observer.lfo_readback().is_none());
+    render(&mut filter, 8, 440.0, 0.0, 0);
+    let before = observer.lfo_readback().unwrap();
+    assert!(before.cycle > 0);
+    assert!(filter.device_action(0, 0, 0.0));
+    render(&mut filter, 1, 440.0, 0.0, 2048);
+    let after = observer.lfo_readback().unwrap();
+    assert_eq!(after.cycle, 0);
+    assert_eq!(after.epoch, before.epoch + 1);
+    assert_eq!(
+        after.value,
+        ndms_effects::auto_filter_sample_hold(after.cycle, after.epoch)
+    );
+    assert_ne!(after.value, before.value);
+    filter.reset();
+    assert!(observer.lfo_readback().is_none());
 }

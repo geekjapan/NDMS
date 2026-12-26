@@ -77,6 +77,45 @@ impl PanMeter {
     }
 }
 
+pub fn orbit_lfo_preview(
+    params: &[f32],
+    live: Option<crate::LfoReadback>,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> Option<f32> {
+    let &[_, amount, wave, shape, stereo, mix, ..] = params else {
+        return None;
+    };
+    if left.len() < 2 || left.len() != right.len() {
+        return None;
+    }
+    let cycle = live.map_or(0, |live| live.cycle);
+    let offset = cycle.rem_euclid(2);
+    let base = cycle - offset;
+    let wave = (wave * 4.0).round() as usize;
+    let sharpness = 1.0 + shape * 12.0;
+    let inv_tanh = 1.0 / tanh_precise(sharpness);
+    let intervals = (left.len() - 1) as f64;
+    let gain = |position: f64| {
+        let whole = position.floor();
+        let value = lfo(
+            wave,
+            shape,
+            base.wrapping_add(whole as i64),
+            position - whole,
+            sharpness,
+            inv_tanh,
+        );
+        1.0 - mix * amount * 0.5 * (1.0 - value)
+    };
+    for (index, (l, r)) in left.iter_mut().zip(right).enumerate() {
+        let position = 2.0 * index as f64 / intervals;
+        *l = gain(position);
+        *r = gain(position + f64::from(stereo));
+    }
+    Some(offset as f32 + live.map_or(0.0, |live| live.phase))
+}
+
 fn pan(left: f32, right: f32) -> f32 {
     (right - left) / (right + left).max(0.001)
 }
@@ -239,6 +278,15 @@ impl Processor for AutoPan {
             }
             _ => None,
         }
+    }
+
+    fn observed_lfo(&self) -> Option<crate::LfoReadback> {
+        let (cycle, fraction) = self.meter.as_ref()?.position;
+        Some(crate::LfoReadback {
+            cycle,
+            phase: fraction as f32,
+            ..crate::LfoReadback::default()
+        })
     }
 
     fn observed_gain(&self) -> f32 {

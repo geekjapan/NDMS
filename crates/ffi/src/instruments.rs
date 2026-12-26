@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-mod aurora;
+pub(crate) mod aurora;
 pub(crate) mod rhythm;
 
 pub(crate) mod mosaic;
@@ -32,7 +32,7 @@ fn instrument_at(
     Ok(instrument)
 }
 
-fn state(document: &ProjectDocument, instrument: &Value) -> Result<Vec<u8>, NotaResult> {
+pub(crate) fn state(document: &ProjectDocument, instrument: &Value) -> Result<Vec<u8>, NotaResult> {
     let Some(reference) = instrument["state"].as_str().filter(|path| !path.is_empty()) else {
         return Ok(Vec::new());
     };

@@ -32,6 +32,7 @@ mod volt;
 pub use scope::InstrumentScope;
 use scope::{ScopeTiming, SynthScope};
 
+pub use aurora::aurora_table_hash;
 pub use grain::GRAIN_SCOPE_VALUES;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
@@ -102,7 +103,22 @@ impl Default for LfoPlayback {
     }
 }
 
+/// Built-in parameters that can change without resetting voices or render topology.
+pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
+    match kind {
+        12 => rhythm::supports_live_parameter(index),
+        14 => pentad::supports_live_parameter(index),
+        18 => twin::supports_live_parameter(index),
+        _ => false,
+    }
+}
+
 pub(crate) trait VoiceEngine: Send {
+    fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
+        None
+    }
+    fn set_live_parameter(&mut self, _: usize, _: f32) {}
+
     fn set_automated_parameter(&mut self, _: usize, _: f32) {}
 
     fn event(&mut self, event: &MidiEvent);
@@ -127,6 +143,9 @@ pub(crate) trait VoiceEngine: Send {
         None
     }
     fn apply_action(&mut self, _action: DeviceAction) {}
+    fn editor_actions_survive_seek(&self) -> bool {
+        false
+    }
     fn audition_active(&self) -> bool {
         false
     }
@@ -142,6 +161,7 @@ pub(crate) trait VoiceEngine: Send {
     fn synth_scope(&self) -> Option<SynthScope> {
         None
     }
+    fn mosaic_scope(&self, _: &mut [f32; scope::MOSAIC_SCOPE_VALUES]) {}
     fn has_grain_scope(&self) -> bool {
         false
     }
@@ -152,7 +172,7 @@ pub(crate) trait VoiceEngine: Send {
         Err(InstrumentError::Unsupported("instrument part tap"))
     }
     fn begin_part_block(&mut self) {}
-    fn part_output(&self, _: usize) -> Option<&[[f32; 2]]> {
+    fn part_output(&self, _: usize, _: bool) -> Option<&[[f32; 2]]> {
         None
     }
     fn supports_lfo_preview(&self) -> bool {
@@ -240,6 +260,10 @@ enum StateSource<'a> {
 }
 
 impl Instrument {
+    pub fn has_device(&self) -> bool {
+        self.device.is_some()
+    }
+
     pub fn prepare(
         doc: &ProjectDocument,
         track: &Value,
@@ -439,6 +463,38 @@ impl Instrument {
         }
     }
 
+    /// Keep a queued bank change when a sample slot is replaced in a running Rhythm.
+    pub fn continue_rhythm_from(&mut self, previous: &mut Self) {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::rhythm_mut),
+        ) {
+            next.continue_pattern_from(old);
+        }
+    }
+
+    /// Reuse the previous device's voice state after validating an edit against the same leaf.
+    pub fn continue_parameter_from(
+        &mut self,
+        previous: &mut Self,
+        index: usize,
+        value: f32,
+    ) -> bool {
+        let (Some(_), Some(old)) = (&self.device, &mut previous.device) else {
+            return false;
+        };
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| old.apply_action(action));
+        }
+        old.set_live_parameter(index, value);
+        std::mem::swap(&mut self.device, &mut previous.device);
+        std::mem::swap(&mut self.pedals, &mut previous.pedals);
+        true
+    }
+
     /// Update a control that was validated for built-in instrument automation.
     pub fn set_automated_parameter(&mut self, index: usize, value: f32) {
         if value.is_finite()
@@ -493,11 +549,22 @@ impl Instrument {
                 .is_some_and(VoiceEngine::audition_active)
     }
 
-    pub fn reset(&mut self) {
-        self.pedals.clear();
+    fn clear_seek_actions(&mut self) {
+        if self
+            .device
+            .as_ref()
+            .is_some_and(|device| device.editor_actions_survive_seek())
+        {
+            return;
+        }
         if let Some(actions) = &mut self.actions {
             actions.drain(|_| {});
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.pedals.clear();
+        self.clear_seek_actions();
         if let Some(device) = &mut self.device {
             device.reset();
             if let Some(scope) = &mut self.scope {
@@ -509,9 +576,7 @@ impl Instrument {
     /// Releases notes when playback jumps, keeping the device’s running state where supported.
     pub fn release_for_playback_seek(&mut self) {
         self.pedals.clear();
-        if let Some(actions) = &mut self.actions {
-            actions.drain(|_| {});
-        }
+        self.clear_seek_actions();
         if let Some(device) = &mut self.device {
             device.release_for_playback_seek();
         }
@@ -529,7 +594,7 @@ impl Instrument {
     pub fn observe_synth_scope(&mut self) -> Option<InstrumentScope> {
         if self.scope.is_none() {
             let device = self.device.as_mut()?;
-            self.scope = Some(ScopeTiming::new(device.synth_scope()?));
+            self.scope = Some(ScopeTiming::new(device.synth_scope()?, device.as_ref()));
         }
         Some(self.scope.as_ref()?.readback())
     }
@@ -559,8 +624,8 @@ impl Instrument {
         }
     }
 
-    pub fn part_output(&self, part: usize) -> Option<&[[f32; 2]]> {
-        self.device.as_ref()?.part_output(part)
+    pub fn part_output(&self, part: usize, pre: bool) -> Option<&[[f32; 2]]> {
+        self.device.as_ref()?.part_output(part, pre)
     }
 
     pub fn supports_lfo_preview(&self) -> bool {
@@ -615,9 +680,7 @@ impl Instrument {
 /// Reads the effective controls from a Sampler DTO that has no binary state.
 /// The caller passes the nested `sampler` object. Asset resolution is independent.
 pub fn sampler_parameter_values(sampler: &Value) -> Result<Vec<f32>, InstrumentError> {
-    let has_sample =
-        optional(sampler, "sample", Value::as_str)?.is_some_and(|path| !path.is_empty());
-    sampler::legacy_parameter_values(sampler, has_sample).map(|values| values.to_vec())
+    sampler::read_parameter_values(sampler, None)
 }
 
 /// Reads the normalized controls of a supported native float-state instrument.
@@ -644,8 +707,11 @@ pub fn instrument_lfo_preview(
     address: [usize; 3],
     live: Option<LfoPlayback>,
     output: &mut [f32],
-) -> Result<usize, InstrumentError> {
+) -> Result<(usize, LfoPlayback), InstrumentError> {
     let kind = read_kind(instrument)?;
+    if kind == i64::from(keys::REGISTRATION.kind) {
+        return Ok(keys::lfo_preview(address, live, output));
+    }
     let loaded;
     let state = if let Some(state) = state {
         Some(state)
@@ -653,15 +719,19 @@ pub fn instrument_lfo_preview(
         loaded = load_state(doc, instrument)?;
         loaded.as_deref()
     };
-    match kind {
+    let count = match kind {
         1 if address == [0, 0, 0] => {
             sampler::lfo_preview(&instrument["sampler"], state, live, output)
         }
         kind if kind == i64::from(twin::REGISTRATION.kind) => {
             twin::lfo_preview(state, address, live, output)
         }
+        kind if kind == i64::from(aurora::REGISTRATION.kind) => {
+            aurora::lfo_preview(state, address, output)
+        }
         _ => Ok(0),
-    }
+    }?;
+    Ok((count, live.unwrap_or_default()))
 }
 
 /// Draw the selected Twin modulation effect using its saved type, rate and depth.
@@ -694,10 +764,10 @@ pub fn read_parameter_values(
 ) -> Result<Vec<f32>, InstrumentError> {
     let kind = read_kind(instrument)?;
     let kind = i32::try_from(kind).map_err(|_| InstrumentError::UnsupportedKind(kind))?;
-    if kind != twin::REGISTRATION.kind {
-        float_state_registration(kind)?;
-    }
     let state = load_state(doc, instrument)?;
+    if kind == sampler::REGISTRATION.kind {
+        return sampler::read_parameter_values(&instrument["sampler"], state.as_deref());
+    }
     parameter_values(kind, state.as_deref())
 }
 
@@ -794,6 +864,9 @@ fn read_state(doc: &ProjectDocument, reference: &str) -> Result<Vec<u8>, Instrum
         return Err(InstrumentError::Invalid(
             "expected a bundle-relative plugin-states path",
         ));
+    }
+    if let Some(bytes) = doc.staged_plugin_bytes(reference) {
+        return Ok(bytes.to_vec());
     }
     let path = doc.resolve_bundle_file(reference)?;
     const LIMIT: u64 = 128 * 1024 * 1024;

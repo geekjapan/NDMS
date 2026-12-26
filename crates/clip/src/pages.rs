@@ -3,12 +3,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering, fence},
 };
 
 pub const PAGE_FRAMES: usize = 8192;
-const CACHE_PAGES: usize = 8;
+pub(crate) const CACHE_PAGES: usize = 8;
 const SYNCHRONOUS: u64 = 1 << 63;
 const REVERSE: u64 = 1 << 62;
 const INDEX_BITS: u64 = (1 << 30) - 1;
@@ -40,7 +40,7 @@ pub struct PageObserver(Arc<PageCounters>);
 
 #[derive(Debug)]
 struct PageCounters {
-    cache_bytes: u64,
+    cache_bytes: AtomicU64,
     sync_fills: AtomicU64,
     async_fills: AtomicU64,
     misses: AtomicU64,
@@ -49,7 +49,7 @@ struct PageCounters {
 impl PageObserver {
     pub fn stats(&self) -> PageStats {
         PageStats {
-            cache_bytes: self.0.cache_bytes,
+            cache_bytes: self.0.cache_bytes.load(Ordering::Relaxed),
             pages_served_async: self.0.async_fills.load(Ordering::Relaxed),
             pages_served_sync: self.0.sync_fills.load(Ordering::Relaxed),
             rt_underruns: self.0.misses.load(Ordering::Relaxed),
@@ -97,6 +97,7 @@ pub struct ClipPages {
     sample_rate: u32,
     frames: usize,
     slots: Box<[Page]>,
+    head: OnceLock<(usize, Box<[Page]>)>,
     request: AtomicU64,
     settled: AtomicU64,
     observer: PageObserver,
@@ -110,10 +111,11 @@ impl ClipPages {
             sample_rate,
             frames,
             slots: (0..slots).map(|_| Page::new()).collect(),
+            head: OnceLock::new(),
             request: AtomicU64::new(0),
             settled: AtomicU64::new(0),
             observer: PageObserver(Arc::new(PageCounters {
-                cache_bytes: (slots * PAGE_FRAMES * size_of::<AtomicU64>()) as u64,
+                cache_bytes: AtomicU64::new((slots * PAGE_FRAMES * size_of::<AtomicU64>()) as u64),
                 sync_fills: AtomicU64::new(0),
                 async_fills: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
@@ -133,7 +135,24 @@ impl ClipPages {
         self.observer.clone()
     }
 
+    pub fn keep_head(&self, window: PageWindow) {
+        self.head.get_or_init(|| {
+            let count = window.last - window.first + 1;
+            self.observer.0.cache_bytes.fetch_add(
+                (count * PAGE_FRAMES * size_of::<AtomicU64>()) as u64,
+                Ordering::Relaxed,
+            );
+            (window.first, (0..count).map(|_| Page::new()).collect())
+        });
+    }
+
     fn slot(&self, page: usize) -> &Page {
+        if let Some((first, head)) = self.head.get()
+            && let Some(offset) = page.checked_sub(*first)
+            && let Some(pinned) = head.get(offset)
+        {
+            return pinned;
+        }
         &self.slots[page % self.slots.len()]
     }
 
@@ -228,6 +247,10 @@ impl ClipPages {
     }
 
     pub(crate) fn interpolate(&self, source: f64) -> [f32; 2] {
+        self.interpolate_with_limit(source, i64::MAX)
+    }
+
+    pub(crate) fn interpolate_with_limit(&self, source: f64, last: i64) -> [f32; 2] {
         let frame = source.floor() as usize;
         let fraction = source - frame as f64;
         let read = |frame| {
@@ -237,7 +260,10 @@ impl ClipPages {
             let page = frame / PAGE_FRAMES;
             self.slot(page).read(page, frame % PAGE_FRAMES)
         };
-        match (read(frame), read(frame.saturating_add(1))) {
+        match (
+            read(frame),
+            read(frame.saturating_add(1).min(last as usize)),
+        ) {
             (Some(left), Some(right)) => std::array::from_fn(|ch| {
                 (f64::from(left[ch]) + f64::from(right[ch] - left[ch]) * fraction) as f32
             }),

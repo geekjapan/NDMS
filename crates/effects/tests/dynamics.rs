@@ -39,6 +39,7 @@ fn context(start_frame: usize, key: Option<&[Frame]>) -> ProcessContext<'_> {
         start_frame: start_frame as u64,
         beat: start_frame as f64 / 24_000.0,
         bpm: 120.0,
+        playing: true,
         beats_per_bar: 4.0,
         sidechain: key.map(|frames| Sidechain {
             frames,

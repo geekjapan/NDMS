@@ -15,7 +15,6 @@ const SIZE: usize = 2048;
 const LEVELS: usize = 10;
 const BUILTIN_FRAMES: usize = 16;
 const MAX_FRAMES: usize = 256;
-type SelectedTables = [Option<Arc<Table>>; 2];
 const TAG: &[u8; 4] = b"AWT1";
 
 pub(super) struct Table {
@@ -212,8 +211,24 @@ pub(super) fn builtins() -> &'static [f32] {
     })
 }
 
-struct Slot {
-    active: bool,
+/// Stable Aurora table identity and fallback serial source.
+pub fn aurora_table_hash(samples: &[f32]) -> [u8; 16] {
+    let mut a = 1469598103934665603_u64;
+    let mut b = 1099511628211_u64 ^ 0x9e3779b97f4a7c15;
+    for byte in samples.iter().flat_map(|value| value.to_le_bytes()) {
+        a = (a ^ u64::from(byte)).wrapping_mul(1099511628211);
+        b = (b ^ u64::from(byte))
+            .wrapping_mul(0x100000001b3)
+            .wrapping_add(0x2545f4914f6cdd1d);
+    }
+    let mut hash = [0; 16];
+    hash[..8].copy_from_slice(&a.to_le_bytes());
+    hash[8..].copy_from_slice(&b.to_le_bytes());
+    hash
+}
+
+pub(super) struct Slot {
+    pub(super) active: bool,
     table: Option<Arc<Table>>,
 }
 
@@ -225,14 +240,20 @@ impl Slot {
         }
     }
 
-    fn selected(self) -> Result<Option<Arc<Table>>, InstrumentError> {
-        if self.active {
-            self.table
-                .map(Some)
-                .ok_or(InstrumentError::Invalid("missing active Aurora table"))
-        } else {
-            Ok(None)
-        }
+    pub(super) fn serial(&self, saved: &Value) -> u32 {
+        self.table.as_ref().map_or(0, |table| {
+            saved
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or_else(|| {
+                    let hash = aurora_table_hash(&table.levels[0]);
+                    u32::from_le_bytes(hash[..4].try_into().unwrap()).max(1)
+                })
+        })
+    }
+
+    pub(super) fn selected(self) -> Option<Arc<Table>> {
+        if self.active { self.table } else { None }
     }
 }
 
@@ -342,7 +363,7 @@ pub(super) fn load<'a>(
     doc: &ProjectDocument,
     instrument: &Value,
     state: &'a [u8],
-) -> Result<(&'a [u8], SelectedTables), InstrumentError> {
+) -> Result<(&'a [u8], [Slot; 2]), InstrumentError> {
     let (params, mut slots) = parse_state(state)?;
     if let Some(entries) = optional(instrument, "wavetables", Value::as_array)? {
         let mut seen = [false; 2];
@@ -379,6 +400,5 @@ pub(super) fn load<'a>(
             };
         }
     }
-    let [osc1, osc2] = slots;
-    Ok((params, [osc1.selected()?, osc2.selected()?]))
+    Ok((params, slots))
 }

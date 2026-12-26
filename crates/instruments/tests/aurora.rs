@@ -249,3 +249,37 @@ fn custom_table_voice_and_fx_do_not_allocate() {
         device.reset();
     });
 }
+
+#[test]
+fn scope_reports_loaded_slots_and_the_playing_voice() {
+    let temp = tempfile::tempdir().unwrap();
+    let document = open(temp.path(), CUSTOM, Value::Null, 39);
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][0]["instrument"]["auroraTableSerials"] =
+        json!([0x1234_5678_u32, 0x1234_5678_u32]);
+    let document = document.with_manifest(manifest).unwrap();
+    let mut instrument =
+        Instrument::prepare(&document, &document.manifest()["tracks"][0], RATE).unwrap();
+    let readback = instrument.observe_synth_scope().unwrap();
+    let mut values = [0.0; 10];
+
+    assert_eq!(readback.read(&mut values), values.len());
+    assert_eq!(values[..2], [-1.0, -1.0]);
+    assert_eq!(values[2..6], [0x34_5678 as f32, 0x34_5678 as f32, 0.0, 3.0]);
+    assert_eq!(values[6..], [4.0, 0.0, 4.0, 0.0]);
+
+    instrument.process(&mut [[0.0; 2]; 128], &[on(0, 1, 60)]);
+    assert_eq!(readback.read(&mut values), values.len());
+    assert!(
+        values[..2]
+            .iter()
+            .all(|position| (0.0..=1.0).contains(position))
+    );
+    assert_eq!(values[4], 1.0);
+    assert!(values[6] < 4.0 && values[8] < 4.0);
+
+    instrument.reset();
+    readback.read(&mut values);
+    assert_eq!(values[..2], [-1.0, -1.0]);
+    assert_eq!(values[4], 0.0);
+}

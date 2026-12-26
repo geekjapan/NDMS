@@ -4,7 +4,7 @@
 use std::ffi::{CStr, c_char};
 use std::path::Path;
 
-use crate::import::{NotaAudioImport, completed_audio};
+use crate::import::{NotaAudioImport, completed_import};
 use crate::state::{Engine, SampleAsset};
 use crate::{NotaEngine, NotaResult, access, change};
 use serde_json::{Value, json};
@@ -69,13 +69,11 @@ pub extern "C" fn nota_track_add_imported_clip(
     if !start.is_finite() {
         return -1;
     }
-    let Some(audio) = completed_audio(job) else {
+    let Some(audio) = completed_import(job) else {
         return -1;
     };
     access(engine, -1, -1, |engine| {
-        engine
-            .add_prepared_audio_clip(track, audio, start)
-            .unwrap_or(-1)
+        audio.place(engine, track, start).unwrap_or(-1)
     })
 }
 

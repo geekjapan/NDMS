@@ -125,6 +125,7 @@ fn read(
         let Ok(address) = ClipAddress::resolve(e, track, clip).and_then(ClipAddress::audio) else {
             return 0;
         };
+        let overview_requested = view & 0x100 != 0 || clip < -1;
         let clip = address.get(e);
         let Some(sample) = source_sample(e, clip) else {
             return 0;
@@ -217,6 +218,7 @@ fn read(
             }
         };
         let mut peaks = PeakReader::new(sample);
+        let overview = sample.overview().filter(|_| overview_requested);
         for i in 0..bins as usize {
             let (a, b) = (begin + stride * i as f64, begin + stride * (i + 1) as f64);
             let (low, high) = if mapped {
@@ -229,7 +231,12 @@ fn read(
             };
             let low = low.min(frame_count);
             let high = high.min(frame_count);
-            let Ok((min, max, energy)) = peaks.levels(low..high, view) else {
+            let result = if let Some(overview) = overview {
+                Ok(overview.levels(low..high, view))
+            } else {
+                peaks.levels(low..high, view)
+            };
+            let Ok((min, max, energy)) = result else {
                 return 0;
             };
             let index = if mirror { bins as usize - 1 - i } else { i };

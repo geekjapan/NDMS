@@ -73,12 +73,7 @@ impl Asset {
             return Err(SaveError::Reference(path.display().to_string()));
         }
         if self == Self::Sample {
-            let info = PreparedAudioInfo::from_pcm(&audio, channels)
-                .ok_or_else(|| SaveError::Reference(path.display().to_string()))?;
-            return Ok(Content {
-                digest: info.digest,
-                wav: Some((audio, channels)),
-            });
+            return Content::sample(path, audio, channels);
         }
         // Wavetable names use only mono PCM, without the sample metadata header.
         let mut bytes = [0_u8; 8192];
@@ -100,16 +95,27 @@ struct Content {
     wav: Option<(Audio, u16)>,
 }
 
+impl Content {
+    fn sample(path: &Path, audio: Audio, channels: u16) -> Result<Self, SaveError> {
+        let info = PreparedAudioInfo::from_pcm(&audio, channels)
+            .ok_or_else(|| SaveError::Reference(path.display().to_string()))?;
+        Ok(Self {
+            digest: info.digest,
+            wav: Some((audio, channels)),
+        })
+    }
+}
+
 enum InputFile {
     Bundle(PathBuf),
     Temporary(tempfile::NamedTempFile),
-    ExternalSample(PathBuf),
+    GrantedSample(PathBuf),
 }
 
 impl InputFile {
     fn path(&self) -> &Path {
         match self {
-            Self::Bundle(path) | Self::ExternalSample(path) => path,
+            Self::Bundle(path) | Self::GrantedSample(path) => path,
             Self::Temporary(file) => file.path(),
         }
     }
@@ -280,9 +286,18 @@ impl Assets<'_, '_> {
             }
         };
         let from = input.path();
-        let content = if matches!(input, InputFile::ExternalSample(_)) {
-            self.stage
-                .read_external(from, |file| kind.read_file(from, file))?
+        let content = if matches!(input, InputFile::GrantedSample(_)) {
+            self.stage.read_external(from, |file| {
+                let input = file
+                    .try_clone()
+                    .map_err(|error| SaveError::io(from, error))?;
+                let (audio, channels) =
+                    ndms_import::decode_file(input).map_err(|source| SaveError::AudioImport {
+                        path: from.to_owned(),
+                        source,
+                    })?;
+                Content::sample(from, audio, channels)
+            })?
         } else {
             kind.read(from)?
         };
@@ -335,10 +350,14 @@ impl Assets<'_, '_> {
             if !local.is_file() {
                 return Err(SaveError::InputChanged(source));
             }
+
+            if kind == Asset::Sample && Path::new(reference).is_absolute() {
+                return Ok(InputFile::GrantedSample(local));
+            }
             return Ok(InputFile::Bundle(local));
         }
         if kind == Asset::Sample {
-            return Ok(InputFile::ExternalSample(source));
+            return Ok(InputFile::GrantedSample(source));
         }
         Ok(InputFile::Temporary(self.stage.copy_external(&source)?))
     }

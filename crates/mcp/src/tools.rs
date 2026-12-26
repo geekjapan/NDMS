@@ -129,7 +129,32 @@ pub(crate) struct Tool {
     pub access: Access,
     groups: &'static [&'static str],
     description: &'static str,
-    fields: &'static [(&'static str, &'static str)],
+    fields: &'static [Argument],
+}
+
+struct Argument {
+    name: &'static str,
+    kind: &'static str,
+    default: Option<fn() -> Value>,
+}
+
+impl Argument {
+    fn optional(&self) -> bool {
+        self.kind.ends_with('?')
+    }
+
+    fn schema(&self, toolsets: &Toolsets) -> Value {
+        let mut schema = field_schema(self.kind, toolsets);
+        if let Some(default) = self.default {
+            schema["default"] = default();
+        } else if self.optional() {
+            if let Some(kind) = schema["type"].as_str() {
+                schema["type"] = json!([kind, "null"]);
+            }
+            schema["default"] = Value::Null;
+        }
+        schema
+    }
 }
 
 fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
@@ -158,21 +183,22 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         "notes" => json!({"type": "array", "maxItems": MAX_EDITS, "items": {
             "type": "object", "properties": {"pitch": {"type": "integer", "minimum": 0, "maximum": 127},
                 "start": {"type": "number"}, "length": {"type": "number"}, "velocity": {"type": "number"},
-                "articulation": {"type": "integer", "minimum": 0}},
+                "articulation": {"type": "integer", "minimum": 0,"default":0}},
             "required": ["pitch", "start", "length", "velocity"], "additionalProperties": false
         }}),
         "device" => json!({"type":"object","properties":{
-            "track":{"type":"integer"},"chain":{"enum":["audio","midi","instrument"]},
-            "index":{"type":"integer"},"rack":{"type":"object","properties":{
-                "chain":{"type":"integer"},"kind":{"enum":["audio","midi","instrument"]},"slot":{"type":"integer"}
+            "track":{"type":"integer"},"chain":{"type":"string","enum":["audio","midi","instrument"]},
+            "index":{"type":"integer","default":0},"rack":{"type":["object","null"],"default":null,"properties":{
+                "chain":{"type":"integer"},"kind":{"type":"string","enum":["audio","midi","instrument"]},"slot":{"type":"integer","default":0}
             },"required":["chain","kind"],"additionalProperties":false}
         },"required":["track","chain"],"additionalProperties":false}),
+        "text_indices" => json!({"type":"array","items":{"type":"integer"}}),
         "raw" => json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
-            "index":{"type":"integer"},"id":{"type":"string"},"value":{"type":"number"}
-        },"required":["value"],"additionalProperties":false}}),
+            "index":{"type":["integer","null"],"default":null},"id":{"type":["string","null"],"default":null},"value":{"type":"number","default":0}
+        },"additionalProperties":false}}),
         "sections" => {
             json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
-            "startBeat":{"type":"number"},"lengthBeats":{"type":"number"},"name":{"type":"string"},"automatic":{"type":"boolean"}
+            "startBeat":{"type":"number"},"lengthBeats":{"type":"number"},"name":{"type":"string"},"automatic":{"type":"boolean","default":false}
         },"required":["startBeat","lengthBeats","name"],"additionalProperties":false}})
         }
         "controller_points" => {
@@ -206,12 +232,12 @@ impl Tool {
         let fields = self
             .fields
             .iter()
-            .map(|(name, kind)| ((*name).into(), field_schema(kind, toolsets)));
+            .map(|arg| (arg.name.into(), arg.schema(toolsets)));
         let required: Vec<_> = self
             .fields
             .iter()
-            .filter(|(_, kind)| !kind.ends_with('?'))
-            .map(|(name, _)| *name)
+            .filter(|arg| !arg.optional())
+            .map(|arg| arg.name)
             .collect();
         json!({
             "name": self.name, "description": self.description,
@@ -222,21 +248,25 @@ impl Tool {
         })
     }
 
-    pub fn validate(&self, args: &Value) -> Result<(), String> {
-        let provided = args.as_object().ok_or("arguments must be an object")?;
+    pub fn bind(&self, args: &mut Value) -> Result<(), String> {
+        let provided = args.as_object_mut().ok_or("arguments must be an object")?;
         if provided
             .keys()
-            .any(|key| self.fields.iter().all(|(field, _)| key != field))
+            .any(|key| self.fields.iter().all(|field| key != field.name))
         {
             return Err("Unknown tool argument".into());
         }
-        for (name, kind) in self.fields {
-            let optional = kind.ends_with('?');
-            let Some(value) = provided
-                .get(*name)
-                .filter(|value| !optional || !value.is_null())
-            else {
-                if optional {
+        for arg in self.fields {
+            let (name, kind) = (arg.name, arg.kind);
+            if let Some(default) = arg.default {
+                if !provided.contains_key(name) {
+                    provided.insert(name.into(), default());
+                }
+            } else if arg.optional() && provided.get(name).is_some_and(Value::is_null) {
+                provided.remove(name);
+            }
+            let Some(value) = provided.get(name) else {
+                if arg.optional() {
                     continue;
                 }
                 return Err(format!("Missing argument '{name}'"));
@@ -261,6 +291,9 @@ impl Tool {
                     names.len() <= crate::theme_preview::MAX_SURFACE_NAMES
                         && names.iter().all(Value::is_string)
                 }),
+                "text_indices" => value.as_array().is_some_and(|items| {
+                    items.len() <= MAX_EDITS && items.iter().all(|n| n.is_i64() || n.is_u64())
+                }),
                 "any" => true,
                 _ => false,
             };
@@ -273,9 +306,11 @@ impl Tool {
 }
 
 macro_rules! tool {
-    ($name:literal, [$($group:literal),+], $access:ident, $description:literal $(, $field:literal : $kind:literal)*) => {
+    (@default) => { None };
+    (@default $value:expr) => { Some(|| Value::from($value)) };
+    ($name:literal, [$($group:literal),+], $access:ident, $description:literal $(, $field:literal : $kind:literal $(= $default:expr)?)*) => {
         Tool { name: $name, groups: &[$($group),+], access: Access::$access, description: $description,
-            fields: &[$(($field, $kind)),*] }
+            fields: &[$(Argument { name: $field, kind: $kind, default: tool!(@default $($default)?) }),*] }
     };
 }
 
@@ -351,9 +386,9 @@ static TOOLS: &[Tool] = &[
         "Read the project's Session launcher and its owner-supplied live slot state."
     ),
     tool!("add_session_audio_file", ["session"], HostChange, "Load an approved sample reference into a Session audio slot after desktop confirmation.", "trackId":"integer","scene":"integer","path":"string"),
-    tool!("add_session_midi_clip", ["session"], Change, "Create a looping MIDI clip in an empty Session slot.", "trackId":"integer","scene":"integer","lengthBeats":"number?"),
+    tool!("add_session_midi_clip", ["session"], Change, "Create a looping MIDI clip in an empty Session slot.", "trackId":"integer","scene":"integer","lengthBeats":"number?" = 4),
     tool!("clear_session_slot", ["session"], Destroy, "Clear the clip in a Session slot, or return false if it is empty.", "trackId":"integer","scene":"integer"),
-    tool!("copy_session_slot", ["session"], Destroy, "Copy or move a Session slot to an empty slot on a track of the same kind.", "srcTrackId":"integer","srcScene":"integer","dstTrackId":"integer","dstScene":"integer","move":"boolean?"),
+    tool!("copy_session_slot", ["session"], Destroy, "Copy or move a Session slot to an empty slot on a track of the same kind.", "srcTrackId":"integer","srcScene":"integer","dstTrackId":"integer","dstScene":"integer","move":"boolean?" = false),
     tool!("set_session_notes", ["session"], Destroy, "Replace the notes of an existing Session MIDI clip.", "trackId":"integer","scene":"integer","notes":"notes"),
     tool!("set_session_slot_length", ["session"], Change, "Set the loop length of a Session MIDI slot.", "trackId":"integer","scene":"integer","lengthBeats":"number"),
     tool!("session_slot_to_arrangement", ["session"], Change, "Copy a Session slot to an arrangement beat on its own track. Returns the new clip index.", "trackId":"integer","scene":"integer","startBeat":"number"),
@@ -364,9 +399,9 @@ static TOOLS: &[Tool] = &[
         Read,
         "List shipped presets for supported built-in devices."
     ),
-    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?"),
+    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?" = 0),
     tool!("apply_factory_preset_in_place", ["library"], Change, "Apply a factory preset to a matching existing device. Use deviceIndex -1 for the track instrument.", "id":"string","trackId":"integer","deviceIndex":"integer"),
-    tool!("read_preset_state", ["library"], Read, "Read the preset id, name and whether sound parameters changed. Use deviceIndex -1 for the instrument and midiEffect true for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","midiEffect":"boolean?"),
+    tool!("read_preset_state", ["library"], Read, "Read the preset id, name and whether sound parameters changed. Use deviceIndex -1 for the instrument and midiEffect true for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","midiEffect":"boolean?" = false),
     tool!(
         "list_user_presets",
         ["library"],
@@ -375,10 +410,10 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track and effects append to targetTrackId. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
     tool!("save_preset", ["library"], HostDestroy, "Ask the desktop owner to save a built-in device as a new Browser preset. Use deviceIndex -1 for the instrument or -1000 minus index for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","displayName":"string"),
-    tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?", "bpmMax":"number?", "key":"string?", "text":"string?", "limit":"integer?"),
+    tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?" = 0, "bpmMax":"number?" = 0, "key":"string?", "text":"string?", "limit":"integer?" = 50),
     tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
-    tool!("find_similar_samples", ["library"], Samples, "Rank approved samples with indexed timbre against a returned sample reference.", "path":"string", "count":"integer?"),
-    tool!("convert_audio_to_midi", ["ai"], HostChange, "With owner approval, transcribe a project audio clip up to 30 seconds into a new Volt track with Basic Pitch. Use harmony (default) or melody.", "trackId":"integer","clipIndex":"integer","mode":"string?"),
+    tool!("find_similar_samples", ["library"], Samples, "Rank approved samples with indexed timbre against a returned sample reference.", "path":"string", "count":"integer?" = 20),
+    tool!("convert_audio_to_midi", ["ai"], HostChange, "With owner approval, transcribe a project audio clip up to 30 seconds into a new Volt track with Basic Pitch. Use harmony (default) or melody.", "trackId":"integer","clipIndex":"integer","mode":"string?" = "harmony"),
     tool!("separate_stems", ["ai"], HostChange, "With owner approval, split a project audio clip up to 30 seconds into drums, bass, other and vocals with HTDemucs, then switch off the source clip in one edit.", "trackId":"integer","clipIndex":"integer"),
     tool!(
         "list_ai_models",
@@ -395,7 +430,7 @@ static TOOLS: &[Tool] = &[
         "List the owner's published project history and current version."
     ),
     tool!("save_version", ["project"], HostChange, "Ask the owner to pick a fresh copy and save a version of the open project.", "note":"string?"),
-    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to open the selected version in a fresh bundle. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?"),
+    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to open the selected version in a fresh bundle. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
     tool!("annotate_version", ["project"], HostChange, "Ask the owner to name, note or star a saved version. Empty text clears a field.", "versionId":"string","label":"string?","note":"string?","starred":"boolean?"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
     tool!(
@@ -414,7 +449,7 @@ static TOOLS: &[Tool] = &[
     tool!("delete_section_with_content", ["project"], Destroy, "Delete a section and its supported Arrangement content and close the gap.", "index":"integer"),
     tool!("set_piano_fold", ["arrangement"], Change, "Set the saved piano-roll fold flag without adding a project undo step.", "trackId":"integer","on":"boolean"),
     tool!("set_group_link", ["arrangement"], Change, "Set a group's saved edit-link flag.", "trackId":"integer","on":"boolean"),
-    tool!("add_automation_lane", ["arrangement"], Change, "Create an empty editable built-in or mixer automation lane.", "trackId":"integer","target":"string","deviceIndex":"integer?","paramIndex":"integer?","ctl":"string?"),
+    tool!("add_automation_lane", ["arrangement"], Change, "Create an empty editable built-in or mixer automation lane.", "trackId":"integer","target":"string","deviceIndex":"integer?" = -1,"paramIndex":"integer?" = -1,"ctl":"string?"),
     tool!("remove_automation_lane", ["arrangement"], Destroy, "Remove the selected automation lane.", "trackId":"integer","laneIndex":"integer"),
     tool!(
         "list_dsp_library",
@@ -422,7 +457,7 @@ static TOOLS: &[Tool] = &[
         Reference,
         "List the supported built-in DSP intrinsics and their arguments."
     ),
-    tool!("list_patch_blocks", ["scripting"], Reference, "List supported visual DSP blocks, ports and defaults for a Nota v1 device patch. Kind defaults to audioEffect.", "kind":"string?"),
+    tool!("list_patch_blocks", ["scripting"], Reference, "List supported visual DSP blocks, ports and defaults for a Nota v1 device patch. Kind defaults to audioEffect.", "kind":"string?" = "audioEffect"),
     tool!("check_dsp", ["scripting"], Reference, "Check text DSP or a supported Nota v1 device patch without running or applying it.", "source":"string"),
     tool!(
         "list_user_tools",
@@ -444,18 +479,18 @@ static TOOLS: &[Tool] = &[
     tool!("stop", ["core"], Transport, "Stop playback."),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
     tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved mono or stereo audio reference as the Chamber impulse response.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
-    tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?", "midiCount":"integer?", "withInstrument":"boolean?", "fxFirst":"integer?", "fxCount":"integer?"),
-    tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix.", "trackId":"integer", "chain":"string", "index":"integer?"),
+    tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),
+    tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix.", "trackId":"integer", "chain":"string", "index":"integer?" = 0),
     tool!("set_effect_rack_mode", ["devices"], Change, "Select audio rack mode: parallel, series, or select.", "trackId":"integer", "deviceIndex":"integer", "mode":"integer"),
     tool!("set_effect_rack_drywet", ["devices"], Change, "Set the rack dry/wet balance.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
     tool!("set_effect_rack_volume", ["devices"], Change, "Set the overall rack output gain.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
     tool!("set_effect_rack_chain_select", ["devices"], Change, "Set the normalized rack selector.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
-    tool!("add_effect_rack_chain", ["devices"], Change, "Append an empty audio rack chain.", "trackId":"integer", "deviceIndex":"integer", "instrumentKind":"integer?"),
+    tool!("add_effect_rack_chain", ["devices"], Change, "Append an empty audio rack chain.", "trackId":"integer", "deviceIndex":"integer", "instrumentKind":"integer?" = -1),
     tool!("remove_effect_rack_chain", ["devices"], Destroy, "Remove a chain and its rack mappings.", "trackId":"integer", "deviceIndex":"integer", "chain":"integer"),
     tool!("set_effect_rack_chain_instrument", ["devices"], Change, "Replace the chain's stored built-in source instrument. Audio Effect Rack playback uses the audio inserts.", "trackId":"integer", "deviceIndex":"integer", "chain":"integer", "instrumentKind":"integer"),
     tool!("set_effect_rack_chain_mix", ["devices"], Change, "Set a chain gain, pan, mute, or solo value.", "trackId":"integer", "deviceIndex":"integer", "chain":"integer", "field":"string", "value":"number"),
     tool!("set_effect_rack_macro", ["devices"], Change, "Set the normalized macro value.", "trackId":"integer", "deviceIndex":"integer", "macro":"integer", "value":"number"),
-    tool!("add_effect_rack_mapping", ["devices"], Change, "Assign a rack macro to a supported chain target.", "trackId":"integer", "deviceIndex":"integer", "macro":"integer", "chain":"integer", "targetDevice":"integer", "paramIndex":"integer", "rangeMin":"number?", "rangeMax":"number?"),
+    tool!("add_effect_rack_mapping", ["devices"], Change, "Assign a rack macro to a supported chain target.", "trackId":"integer", "deviceIndex":"integer", "macro":"integer", "chain":"integer", "targetDevice":"integer", "paramIndex":"integer", "rangeMin":"number?" = 0, "rangeMax":"number?" = 1),
     tool!("remove_effect_rack_mapping", ["devices"], Destroy, "Remove the indexed rack macro mapping.", "trackId":"integer", "deviceIndex":"integer", "index":"integer"),
     tool!("add_midi_rack_chain", ["devices"], Change, "Append an empty MIDI rack chain.", "trackId":"integer", "midiIndex":"integer", "name":"string?"),
     tool!("remove_midi_rack_chain", ["devices"], Destroy, "Remove a MIDI rack chain and its mappings.", "trackId":"integer", "midiIndex":"integer", "chain":"integer"),
@@ -466,7 +501,7 @@ static TOOLS: &[Tool] = &[
     tool!("set_midi_rack_selector", ["devices"], Change, "Set the MIDI rack selector from 0 to 127.", "trackId":"integer", "midiIndex":"integer", "value":"integer"),
     tool!("set_midi_rack_output", ["devices"], Change, "Set MIDI merge and through flags.", "trackId":"integer", "midiIndex":"integer", "merge":"boolean?", "thru":"boolean?"),
     tool!("set_midi_rack_macro", ["devices"], Change, "Set a MIDI rack macro value or name.", "trackId":"integer", "midiIndex":"integer", "macro":"integer", "value":"number?", "name":"string?"),
-    tool!("add_midi_rack_mapping", ["devices"], Change, "Assign a MIDI rack macro to a supported parameter or the selector.", "trackId":"integer", "midiIndex":"integer", "macro":"integer", "chain":"integer", "device":"integer", "param":"integer", "min":"number?", "max":"number?"),
+    tool!("add_midi_rack_mapping", ["devices"], Change, "Assign a MIDI rack macro to a supported parameter or the selector.", "trackId":"integer", "midiIndex":"integer", "macro":"integer", "chain":"integer", "device":"integer", "param":"integer", "min":"number?" = 0, "max":"number?" = 1),
     tool!("remove_midi_rack_mapping", ["devices"], Destroy, "Remove the indexed MIDI macro mapping.", "trackId":"integer", "midiIndex":"integer", "index":"integer"),
     tool!("set_midi_rack_mapping", ["devices"], Change, "Edit the range or response curve of a MIDI rack mapping.", "trackId":"integer", "midiIndex":"integer", "index":"integer", "min":"number?", "max":"number?", "curve":"string?"),
     tool!("add_rack_chain", ["instruments"], Change, "Append a chain using a supported native built-in instrument.", "trackId":"integer", "instrumentKind":"integer"),
@@ -478,9 +513,9 @@ static TOOLS: &[Tool] = &[
     tool!("set_chain_zone", ["instruments"], Change, "Edit an instrument chain key and velocity zone.", "trackId":"integer", "chain":"integer", "keyLo":"integer", "keyHi":"integer", "velLo":"integer", "velHi":"integer"),
     tool!("set_macro", ["instruments"], Change, "Set an instrument rack macro knob.", "trackId":"integer", "macro":"integer", "value":"number"),
     tool!("set_macro_name", ["instruments"], Change, "Rename an instrument rack macro.", "trackId":"integer", "macro":"integer", "name":"string"),
-    tool!("set_macro_curve", ["instruments"], Change, "Set the response curve for all targets of the rack macro.", "trackId":"integer", "macro":"integer", "curve":"string", "deviceIndex":"integer?"),
-    tool!("set_mapping_range", ["instruments"], Change, "Set the range of an existing rack macro mapping.", "trackId":"integer", "index":"integer", "rangeMin":"number", "rangeMax":"number", "deviceIndex":"integer?"),
-    tool!("add_macro_mapping", ["instruments"], Change, "Assign an instrument rack macro to a supported parameter.", "trackId":"integer", "macro":"integer", "chain":"integer", "deviceIndex":"integer", "paramIndex":"integer", "rangeMin":"number?", "rangeMax":"number?"),
+    tool!("set_macro_curve", ["instruments"], Change, "Set the response curve for all targets of the rack macro.", "trackId":"integer", "macro":"integer", "curve":"string", "deviceIndex":"integer?" = -1),
+    tool!("set_mapping_range", ["instruments"], Change, "Set the range of an existing rack macro mapping.", "trackId":"integer", "index":"integer", "rangeMin":"number", "rangeMax":"number", "deviceIndex":"integer?" = -1),
+    tool!("add_macro_mapping", ["instruments"], Change, "Assign an instrument rack macro to a supported parameter.", "trackId":"integer", "macro":"integer", "chain":"integer", "deviceIndex":"integer", "paramIndex":"integer", "rangeMin":"number?" = 0, "rangeMax":"number?" = 1),
     tool!("remove_macro_mapping", ["instruments"], Destroy, "Remove the indexed instrument rack mapping.", "trackId":"integer", "index":"integer"),
     tool!("set_rack_volume", ["instruments"], Change, "Set overall instrument rack gain.", "trackId":"integer", "value":"number"),
     tool!("add_midi_rack_chain_device", ["devices"], Change, "Append a built-in effect to a MIDI rack chain.", "trackId":"integer", "midiIndex":"integer", "chain":"integer", "kind":"integer"),
@@ -511,8 +546,8 @@ static TOOLS: &[Tool] = &[
     tool!("set_launch_quant", ["session"], Change, "Set Session launch quantization in beats (0 = immediate).", "beats":"number"),
     tool!("set_session_follow", ["session"], Change, "Enable or disable Session follow actions.", "on":"boolean"),
     tool!("set_session_record_length", ["session"], Change, "Save the requested Session recording length in beats (0 = until stopped).", "beats":"number"),
-    tool!("set_session_slot_take_length", ["session"], Change, "Prepare the length for the next take in an empty Session slot.", "trackId":"integer","scene":"integer","mode":"string","bars":"integer?","beats":"integer?"),
-    tool!("set_session_slot_landing_rule", ["session"], Change, "Set the Session scene to follow a newly recorded take.", "trackId":"integer","scene":"integer","action":"string","targetScene":"integer?","quantBeats":"number?"),
+    tool!("set_session_slot_take_length", ["session"], Change, "Prepare the length for the next take in an empty Session slot.", "trackId":"integer","scene":"integer","mode":"string","bars":"integer?" = 0,"beats":"integer?" = 0),
+    tool!("set_session_slot_landing_rule", ["session"], Change, "Set the Session scene to follow a newly recorded take.", "trackId":"integer","scene":"integer","action":"string","targetScene":"integer?" = 0,"quantBeats":"number?" = -1),
     tool!("capture_scene", ["session"], HostChange, "Request owner approval to insert a scene containing the currently playing Session clips.", "at":"integer"),
     tool!("record_session_slot", ["session"], HostChange, "Request owner approval to record into an empty armed Session slot.", "trackId":"integer","scene":"integer"),
     tool!("record_session_scene", ["session"], HostChange, "Request owner approval to record into the first eligible armed slot in a Session scene.", "scene":"integer"),
@@ -531,7 +566,7 @@ static TOOLS: &[Tool] = &[
     tool!("set_session_clip", ["session"], Change, "Update a filled Session clip's supplied launch and follow settings.", "trackId":"integer","scene":"integer","name":"string?","color":"integer?","launchMode":"string?","quantBeats":"number?","legato":"boolean?","loop":"boolean?","velocityAmount":"number?","followA":"string?","chanceA":"integer?","followB":"string?","chanceB":"integer?","followBeats":"number?","jumpScene":"integer?","followBypass":"boolean?"),
     tool!("set_session_slot_stop_button", ["session"], Change, "Set whether an empty Session slot stops the track on scene launch.", "trackId":"integer","scene":"integer","on":"boolean"),
     tool!("launch_scene", ["session"], HostChange, "Launch a Session scene through the approved active playback engine.", "scene":"integer"),
-    tool!("launch_slot", ["session"], HostChange, "Launch a Session slot through the approved active playback engine. Nondefault velocity is accepted only when the owner supports it.", "trackId":"integer","scene":"integer","velocity":"number?"),
+    tool!("launch_slot", ["session"], HostChange, "Launch a Session slot through the approved active playback engine. Nondefault velocity is accepted only when the owner supports it.", "trackId":"integer","scene":"integer","velocity":"number?" = 1),
     tool!("release_slot", ["session"], HostChange, "Release a Session slot's gate or repeat trigger.", "trackId":"integer","scene":"integer"),
     tool!("stop_scene", ["session"], HostChange, "Stop the Session clips belonging to a scene without returning to Arrangement.", "scene":"integer"),
     tool!(
@@ -557,10 +592,10 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("get_piano_fold", ["arrangement"], Read, "Read the piano-roll fold flag.", "trackId":"integer"),
     tool!("get_group_link", ["arrangement"], Read, "Read the group edit-link flag.", "trackId":"integer"),
-    tool!("export_master", ["export"], HostDestroy, "Request a confirmed offline stereo export. The path argument is a filename suggestion only. The owner selects the destination and returns a receipt.", "path":"string","totalBeats":"number","bitDepth":"string?","format":"string?","bitrateKbps":"integer?","startBeat":"number?"),
-    tool!("export_stems", ["export"], HostDestroy, "Request a confirmed offline stems export. The folder argument is a display-name suggestion only. The owner selects the destination and returns the count written.", "folder":"string","totalBeats":"number","bitDepth":"string?","format":"string?","bitrateKbps":"integer?","startBeat":"number?"),
-    tool!("list_downloads", ["skills","plugins","library"], DownloadCatalog, "List entries in an owner-published catalog snapshot. Refresh is available in the desktop.", "source":"string","filter":"string?","refresh":"boolean?"),
-    tool!("install_downloads", ["skills","plugins","library"], HostDestroy, "Ask the owner to approve installation of selected ids from the published catalog.", "source":"string","ids":"download_ids","update":"boolean?"),
+    tool!("export_master", ["export"], HostDestroy, "Request a confirmed offline stereo export. The path argument is a filename suggestion only. The owner selects the destination and returns a receipt.", "path":"string","totalBeats":"number","bitDepth":"string?" = "float32","format":"string?" = "wav","bitrateKbps":"integer?" = 320,"startBeat":"number?" = 0),
+    tool!("export_stems", ["export"], HostDestroy, "Request a confirmed offline stems export. The folder argument is a display-name suggestion only. The owner selects the destination and returns the count written.", "folder":"string","totalBeats":"number","bitDepth":"string?" = "float32","format":"string?" = "wav","bitrateKbps":"integer?" = 320,"startBeat":"number?" = 0),
+    tool!("list_downloads", ["skills","plugins","library"], DownloadCatalog, "List entries in an owner-published catalog snapshot. Refresh is available in the desktop.", "source":"string","filter":"string?","refresh":"boolean?" = false),
+    tool!("install_downloads", ["skills","plugins","library"], HostDestroy, "Ask the owner to approve installation of selected ids from the published catalog.", "source":"string","ids":"download_ids","update":"boolean?" = false),
     tool!("remove_downloads", ["skills","plugins","library"], HostDestroy, "Ask the owner to approve removal of selected installed ids from the published catalog.", "source":"string","ids":"download_ids"),
     tool!("get_track_meter", ["mixer"], Meters, "Read the approved live stereo peak and RMS for this track.", "trackId":"integer"),
     tool!(
@@ -576,7 +611,7 @@ static TOOLS: &[Tool] = &[
         "List the approved capture device's already available inputs."
     ),
     tool!("get_track_midi_input", ["mixer"], MidiRoutes, "Read an instrument track's saved MIDI input channels and any owner-shared input handle.", "trackId":"integer"),
-    tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set a stopped instrument track's MIDI input to All inputs or the selected input handle. Channel 0 means all channels. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?", "inputs":"midi_inputs?"),
+    tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set a stopped instrument track's MIDI input to All inputs or the selected input handle. Channel 0 means all channels. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?" = 0, "inputs":"midi_inputs?"),
     tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved external routes and internal MIDI sources, with availability of the owner-selected output.", "source":"string?", "destination":"string?"),
     tool!("get_external_midi", ["arrangement"], MidiRoutes, "Read an External MIDI track's saved destination, channel and availability.", "trackId":"integer"),
     tool!(
@@ -591,8 +626,8 @@ static TOOLS: &[Tool] = &[
         MidiOutputRead,
         "List the owner-selected MIDI output's scoped uid and display name."
     ),
-    tool!("rebind_midi_output_role", ["arrangement"], MidiOutputEdit, "Rebind an output role to the owner-selected port while stopped. Preview returns the follower track names without editing.", "role":"string", "outputUid":"string", "preview":"boolean?"),
-    tool!("set_external_midi", ["arrangement"], MidiOutputEdit, "Set an External MIDI track's destination to the owner-selected port and its channel to 1–16 or keep for MPE.", "trackId":"integer", "outputUid":"string", "channel":"string?"),
+    tool!("rebind_midi_output_role", ["arrangement"], MidiOutputEdit, "Rebind an output role to the owner-selected port while stopped. Preview returns the follower track names without editing.", "role":"string", "outputUid":"string", "preview":"boolean?" = false),
+    tool!("set_external_midi", ["arrangement"], MidiOutputEdit, "Set an External MIDI track's destination to the owner-selected port and its channel to 1–16 or keep for MPE.", "trackId":"integer", "outputUid":"string", "channel":"string?" = "1"),
     tool!("set_external_midi_role", ["arrangement"], MidiOutputEdit, "Set an External MIDI track to follow an output role and keep its channel.", "trackId":"integer", "role":"string"),
     tool!("create_midi_output_role", ["arrangement"], MidiRoleEdit, "Create an unbound project MIDI output role.", "name":"string", "outputUid":"string?"),
     tool!("rename_midi_output_role", ["arrangement"], MidiRoleEdit, "Rename a saved MIDI output role by its published handle or name.", "role":"string","name":"string"),
@@ -628,7 +663,7 @@ static TOOLS: &[Tool] = &[
         HostChange,
         "Request owner approval to end a temporary desktop theme preview."
     ),
-    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save validated standalone theme JSON to a new file.", "theme":"string","overwrite":"boolean?"),
+    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save validated standalone theme JSON to a new file.", "theme":"string","overwrite":"boolean?" = false),
     tool!("validate_theme", ["settings"], Reference, "Validate inline theme JSON syntax, formatting, font declarations, radii, contrast and colour distance.", "theme":"string"),
     tool!(
         "get_theme_catalogue",
@@ -667,7 +702,7 @@ static TOOLS: &[Tool] = &[
     tool!("set_device_sidechain", ["devices"], Change, "Select the whole-track sidechain source for a built-in device.", "trackId":"integer","deviceIndex":"integer","sourceTrackId":"integer","tapPre":"boolean?","gainDb":"number?","sourcePart":"integer?"),
     tool!("get_effect_rack", ["devices"], Read, "Read an audio effect rack and its chain layout.", "trackId":"integer", "deviceIndex":"integer"),
     tool!("get_midi_rack", ["devices"], Read, "Read a MIDI effect rack and its chain layout.", "trackId":"integer", "midiIndex":"integer"),
-    tool!("get_rack", ["instruments"], Read, "Read an instrument rack or its nested Drum Rack layout.", "trackId":"integer", "nestedChain":"integer?"),
+    tool!("get_rack", ["instruments"], Read, "Read an instrument rack or its nested Drum Rack layout.", "trackId":"integer", "nestedChain":"integer?" = -1),
     tool!(
         "list_plugins",
         ["plugins"],
@@ -682,9 +717,9 @@ static TOOLS: &[Tool] = &[
     tool!("set_plugin_state", ["plugins"], PluginChange, "Restore a recently shared base64 state to the same approved device (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer","base64State":"string"),
     tool!("open_plugin_editor", ["plugins"], HostChange, "Ask the owner to open the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("close_plugin_editor", ["plugins"], HostChange, "Ask the owner to close the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
-    tool!("run_device_action", ["devices", "instruments", "plugins"], HostChange, "Run a built-in device command. Supply action from describe_device actions or id from numberedActions, with its optional arguments. Returns the action result or device state after the graph acknowledges the command.", "device":"device", "action":"string?", "id":"integer?", "intArg":"integer?", "floatArg":"number?"),
-    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child and its supported raw parameters.", "device":"device", "group":"string?", "offset":"integer?", "limit":"integer?"),
-    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?", "text":"array?", "options":"object?"),
+    tool!("run_device_action", ["devices", "instruments", "plugins"], HostChange, "Run a built-in device command. Supply action from describe_device actions or id from numberedActions, with its optional arguments. Returns the action result or device state after the graph acknowledges the command.", "device":"device", "action":"string?", "id":"integer?", "intArg":"integer?" = 0, "floatArg":"number?" = 0),
+    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child and its supported raw parameters.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),
+    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?" = false, "text":"text_indices?", "options":"object?"),
     tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply built-in raw parameter edits atomically and read back the state.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
     tool!(
         "list_device_kinds",
@@ -695,7 +730,7 @@ static TOOLS: &[Tool] = &[
     tool!("list_devices", ["devices"], Read, "List a track's audio insert effects.", "trackId":"integer"),
     tool!("add_device", ["devices"], Change, "Add a supported built-in audio effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_device", ["devices"], Destroy, "Remove an insert device.", "trackId":"integer", "deviceIndex":"integer"),
-    tool!("move_device_to_track", ["devices"], Change, "Move or copy a supported built-in audio or MIDI effect to another track. One undo step; incompatible routes are rejected.", "trackId":"integer","chain":"string","index":"integer","targetTrackId":"integer","atIndex":"integer?","copy":"boolean?"),
+    tool!("move_device_to_track", ["devices"], Change, "Move or copy a supported built-in audio or MIDI effect to another track. One undo step; incompatible routes are rejected.", "trackId":"integer","chain":"string","index":"integer","targetTrackId":"integer","atIndex":"integer?" = -1,"copy":"boolean?" = false),
     tool!("move_device", ["devices"], Change, "Reorder an insert device.", "trackId":"integer", "fromIndex":"integer", "toIndex":"integer"),
     tool!("set_device_bypass", ["devices"], Change, "Bypass an insert effect. Index -1 addresses the instrument.", "trackId":"integer", "deviceIndex":"integer", "bypassed":"boolean"),
     tool!(
@@ -708,9 +743,9 @@ static TOOLS: &[Tool] = &[
     tool!("add_midi_fx", ["devices"], Change, "Add a MIDI effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_midi_fx", ["devices"], Destroy, "Remove a MIDI effect.", "trackId":"integer", "index":"integer"),
     tool!("set_midi_fx_bypass", ["devices"], Change, "Bypass or enable a MIDI effect.", "trackId":"integer", "index":"integer", "bypassed":"boolean"),
-    tool!("create_multisample", ["instruments"], HostChange, "Request owner review to map the published-samples collection into a Mosaic instrument by note, layer, round robin and release. dryRun defaults to true. savePresets requires owner approval for the selected library folders.", "folder":"string","dryRun":"boolean?","instrument":"string?","trackId":"integer?","savePresets":"boolean?","octave":"string?","edgeStretch":"integer?"),
-    tool!("import_sf2", ["instruments"], HostChange, "Request owner approval to import an approved SF2 reference into Mosaic. Preset accepts bank:program or a name. Omit trackId or use a nonpositive value to add a track.", "path":"string","trackId":"integer?","preset":"string?"),
-    tool!("import_sfz", ["instruments"], HostChange, "Request owner approval to import an approved SFZ reference and its selected dependencies into Mosaic. Controllers accepts comma-separated CC assignments such as 110=64.", "path":"string","trackId":"integer?","controllers":"string?"),
+    tool!("create_multisample", ["instruments"], HostChange, "Request owner review to map the published-samples collection into a Mosaic instrument by note, layer, round robin and release. dryRun defaults to true. savePresets requires owner approval for the selected library folders.", "folder":"string","dryRun":"boolean?" = true,"instrument":"string?","trackId":"integer?" = -1,"savePresets":"boolean?" = false,"octave":"string?","edgeStretch":"integer?" = 12),
+    tool!("import_sf2", ["instruments"], HostChange, "Request owner approval to import an approved SF2 reference into Mosaic. Preset accepts bank:program or a name. Omit trackId or use a nonpositive value to add a track.", "path":"string","trackId":"integer?" = -1,"preset":"string?"),
+    tool!("import_sfz", ["instruments"], HostChange, "Request owner approval to import an approved SFZ reference and its selected dependencies into Mosaic. Controllers accepts comma-separated CC assignments such as 110=64.", "path":"string","trackId":"integer?" = -1,"controllers":"string?"),
     tool!(
         "list_drum_kits",
         ["instruments"],
@@ -726,7 +761,7 @@ static TOOLS: &[Tool] = &[
         MosaicPresetView,
         "List the factory sounds and presets in the owner-shared local Mosaic Packs library."
     ),
-    tool!("load_mosaic_preset", ["instruments"], HostChange, "Request owner approval to load a listed Mosaic preset. A nonpositive trackId creates a track. The optional chain index selects an existing Instrument Rack chain.", "name":"string", "trackId":"integer?", "folder":"string?", "chain":"integer?"),
+    tool!("load_mosaic_preset", ["instruments"], HostChange, "Request owner approval to load a listed Mosaic preset. A nonpositive trackId creates a track. The optional chain index selects an existing Instrument Rack chain.", "name":"string", "trackId":"integer?" = -1, "folder":"string?", "chain":"integer?" = -1),
     tool!(
         "scan_sample_packs",
         ["instruments"],
@@ -734,19 +769,19 @@ static TOOLS: &[Tool] = &[
         "Request owner approval to generate Mosaic presets in the selected library from the selected local sample packs. Returns the number written."
     ),
     tool!("set_mosaic_group", ["instruments"], Change, "Edit a Mosaic group or append one with group -1. Returns its program summary.", "trackId":"integer","group":"integer","name":"string?","gainDb":"number?","tuneCents":"number?","roundRobin":"integer?","roundRobinMode":"string?"),
-    tool!("set_mosaic_zone", ["instruments"], Change, "Edit or remove a Mosaic zone. Use zone -1 and a sampleFile reference from search_samples to request owner-approved creation. Returns its program summary.", "trackId":"integer","zone":"integer","sampleFile":"string?","root":"string?","keyLo":"string?","keyHi":"string?","velLo":"integer?","velHi":"integer?","gainDb":"number?","tuneCents":"number?","pan":"number?","loop":"string?","group":"integer?","step":"integer?","release":"boolean?","remove":"boolean?"),
-    tool!("get_rhythm", ["instruments"], Read, "Read the saved Rhythm kit, groove and eight pattern rows for a bank.", "trackId":"integer","bank":"integer?"),
+    tool!("set_mosaic_zone", ["instruments"], Change, "Edit or remove a Mosaic zone. Use zone -1 and a sampleFile reference from search_samples to request owner-approved creation. Returns its program summary.", "trackId":"integer","zone":"integer","sampleFile":"string?","root":"string?","keyLo":"string?","keyHi":"string?","velLo":"integer?","velHi":"integer?","gainDb":"number?","tuneCents":"number?","pan":"number?","loop":"string?","group":"integer?","step":"integer?","release":"boolean?","remove":"boolean?" = false),
+    tool!("get_rhythm", ["instruments"], Read, "Read the saved Rhythm kit, groove and eight pattern rows for a bank.", "trackId":"integer","bank":"integer?" = -1),
     tool!("select_rhythm_bank", ["instruments"], Change, "Select a Rhythm bank (0–3).", "trackId":"integer","bank":"integer"),
     tool!("select_rhythm_voice", ["instruments"], Change, "Select a Rhythm voice (0–7).", "trackId":"integer","voice":"integer"),
     tool!("clear_rhythm_bank", ["instruments"], Destroy, "Clear all steps in a Rhythm bank (0–3).", "trackId":"integer","bank":"integer"),
     tool!("copy_rhythm_bank", ["instruments"], Change, "Copy all eight Rhythm voice rows between banks (0–3).", "trackId":"integer","from":"integer","to":"integer"),
     tool!("clear_rhythm_voice", ["instruments"], Destroy, "Clear one Rhythm voice in the selected bank.", "trackId":"integer","voice":"integer"),
-    tool!("set_rhythm_step", ["instruments"], Change, "Edit a step in the selected Rhythm bank.", "trackId":"integer","voice":"integer","step":"integer","on":"boolean","velocity":"number?","accent":"boolean?"),
+    tool!("set_rhythm_step", ["instruments"], Change, "Edit a step in the selected Rhythm bank.", "trackId":"integer","voice":"integer","step":"integer","on":"boolean","velocity":"number?" = 0.7,"accent":"boolean?" = false),
     tool!("set_rhythm_row", ["instruments"], Change, "Replace a complete Rhythm voice row with indexed steps.", "trackId":"integer","voice":"integer","onSteps":"rhythm_steps"),
     tool!("set_rhythm_pattern", ["instruments"], Change, "Set named voice rows of 16 steps in the selected Rhythm bank. Use x, X, o or a rest character.", "trackId":"integer","rows":"rhythm_rows"),
     tool!("set_rhythm_voice", ["instruments"], Change, "Set multiple sound controls for one Rhythm voice in a single undo step.", "trackId":"integer","voice":"string","tune":"number?","decay":"number?","punch":"number?","tone":"number?","drive":"number?","level":"number?","pan":"number?","semitones":"number?","start":"number?","length":"number?","reverse":"boolean?"),
     tool!("set_rhythm_perform", ["instruments"], Change, "Set the Rhythm kit's groove, accent, glue, volume or bank-switch mode.", "trackId":"integer","swing":"number?","humanize":"number?","accent":"number?","glue":"number?","volume":"number?","bankSwitch":"string?"),
-    tool!("audition_rhythm_voice", ["instruments"], HostChange, "Request owner approval to audition a Rhythm voice (0–7 or its name) on the active project output at velocity 0–1.", "trackId":"integer","voice":"string","velocity":"number?"),
+    tool!("audition_rhythm_voice", ["instruments"], HostChange, "Request owner approval to audition a Rhythm voice (0–7 or its name) on the active project output at velocity 0–1.", "trackId":"integer","voice":"string","velocity":"number?" = 0.8),
     tool!("load_rhythm_voice_sample", ["instruments"], HostChange, "Request owner approval to assign an approved one-shot sample reference to a Rhythm voice and reset its sample region and tuning.", "trackId":"integer","voice":"integer","path":"string"),
     tool!("set_rhythm_voice_source", ["instruments"], Change, "Switch a Rhythm voice between its synth and saved sample assignment.", "trackId":"integer","voice":"integer","source":"string"),
     tool!("get_rhythm_macros", ["instruments"], Read, "Read the saved Rhythm macro names, values and mappings.", "trackId":"integer"),
@@ -755,24 +790,24 @@ static TOOLS: &[Tool] = &[
     tool!("remove_rhythm_voice_fx", ["instruments"], Destroy, "Remove a Rhythm voice insert effect. A macro-mapped effect must be unmapped first.", "trackId":"integer","voice":"string","index":"integer"),
     tool!("set_rhythm_voice_fx", ["instruments"], Change, "Set named Rhythm voice effect parameters in their native units or change bypass.", "trackId":"integer","voice":"string","index":"integer","values":"rhythm_values?","bypassed":"boolean?"),
     tool!("set_rhythm_macro", ["instruments"], Change, "Rename a Rhythm macro or set its normalized value and mapped targets.", "trackId":"integer","macro":"integer","value":"number?","name":"string?"),
-    tool!("map_rhythm_macro", ["instruments"], Change, "Add a mapping from a Rhythm macro to a voice, kit or insert effect parameter.", "trackId":"integer","macro":"integer","voice":"string","param":"string","device":"integer?","rangeMin":"number?","rangeMax":"number?"),
-    tool!("unmap_rhythm_macro", ["instruments"], Change, "Remove a Rhythm macro mapping by index or clear all mappings of one macro.", "trackId":"integer","index":"integer?","macro":"integer?"),
+    tool!("map_rhythm_macro", ["instruments"], Change, "Add a mapping from a Rhythm macro to a voice, kit or insert effect parameter.", "trackId":"integer","macro":"integer","voice":"string","param":"string","device":"integer?" = -1,"rangeMin":"number?","rangeMax":"number?"),
+    tool!("unmap_rhythm_macro", ["instruments"], Change, "Remove a Rhythm macro mapping by index or clear all mappings of one macro.", "trackId":"integer","index":"integer?" = -1,"macro":"integer?" = -1),
     tool!("get_sampler_info", ["instruments"], SampleInstrumentInfo, "Read saved Sampler sample metadata explicitly shared by the project owner.", "trackId":"integer"),
     tool!("get_grain_info", ["instruments"], SampleInstrumentInfo, "Read saved Grain sample metadata explicitly shared by the project owner.", "trackId":"integer"),
-    tool!("add_sampler_track", ["instruments"], HostChange, "Request owner approval to add a Sampler using an approved sample reference from search_samples.", "path":"string","rootNote":"integer?","detectRoot":"boolean?"),
-    tool!("load_sampler_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Sampler track.", "trackId":"integer","path":"string","rootNote":"integer?","detectRoot":"boolean?"),
-    tool!("add_grain_track", ["instruments"], HostChange, "Request owner approval to add a Grain instrument using an approved sample reference from search_samples.", "path":"string","rootNote":"integer?","detectRoot":"boolean?"),
-    tool!("load_grain_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Grain track.", "trackId":"integer","path":"string","rootNote":"integer?","detectRoot":"boolean?"),
-    tool!("load_chain_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Sampler in a rack chain.", "trackId":"integer","chain":"integer","path":"string","rootNote":"integer?"),
+    tool!("add_sampler_track", ["instruments"], HostChange, "Request owner approval to add a Sampler using an approved sample reference from search_samples.", "path":"string","rootNote":"integer?" = 60,"detectRoot":"boolean?" = false),
+    tool!("load_sampler_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Sampler track.", "trackId":"integer","path":"string","rootNote":"integer?" = 60,"detectRoot":"boolean?" = false),
+    tool!("add_grain_track", ["instruments"], HostChange, "Request owner approval to add a Grain instrument using an approved sample reference from search_samples.", "path":"string","rootNote":"integer?" = 60,"detectRoot":"boolean?" = false),
+    tool!("load_grain_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Grain track.", "trackId":"integer","path":"string","rootNote":"integer?" = 60,"detectRoot":"boolean?" = false),
+    tool!("load_chain_sample", ["instruments"], HostChange, "Request owner approval to assign an approved sample reference to a Sampler in a rack chain.", "trackId":"integer","chain":"integer","path":"string","rootNote":"integer?" = 60),
     tool!("set_sampler_root", ["instruments"], Change, "Set the MIDI root note of a Sampler instrument.", "trackId":"integer","rootNote":"integer"),
     tool!("set_grain_root", ["instruments"], Change, "Set the MIDI root note of a Grain instrument.", "trackId":"integer","rootNote":"integer"),
-    tool!("get_twin_pattern", ["instruments"], Read, "Read a Twin pattern (1–8), including text rows and saved motion lanes.", "trackId":"integer","pattern":"integer?"),
-    tool!("set_twin_pattern", ["instruments"], Change, "Replace a Twin sequencer pattern with 1–64 text rows in one undo step.", "trackId":"integer","rows":"string","pattern":"integer?","play":"boolean?"),
-    tool!("twin_pattern_to_clip", ["instruments"], Change, "Convert a supported Twin sequencer pattern into a MIDI clip at the selected bar and switch off the sequencer.", "trackId":"integer","pattern":"integer?","startBar":"integer?"),
-    tool!("set_twin_morph_side", ["instruments"], Change, "Set normalized sound controls on one Twin morph side in one undo step.", "trackId":"integer","side":"string","values":"string","part":"string?"),
-    tool!("copy_twin_side", ["instruments"], Change, "Copy or swap the two Twin morph sides of one part, including route depths.", "trackId":"integer","edit":"string","part":"string?"),
+    tool!("get_twin_pattern", ["instruments"], Read, "Read a Twin pattern (1–8), including text rows and saved motion lanes.", "trackId":"integer","pattern":"integer?" = 1),
+    tool!("set_twin_pattern", ["instruments"], Change, "Replace a Twin sequencer pattern with 1–64 text rows in one undo step.", "trackId":"integer","rows":"string","pattern":"integer?" = 1,"play":"boolean?" = true),
+    tool!("twin_pattern_to_clip", ["instruments"], Change, "Convert a supported Twin sequencer pattern into a MIDI clip at the selected bar and switch off the sequencer.", "trackId":"integer","pattern":"integer?" = 1,"startBar":"integer?" = 1),
+    tool!("set_twin_morph_side", ["instruments"], Change, "Set normalized sound controls on one Twin morph side in one undo step.", "trackId":"integer","side":"string","values":"string","part":"string?" = "lo"),
+    tool!("copy_twin_side", ["instruments"], Change, "Copy or swap the two Twin morph sides of one part, including route depths.", "trackId":"integer","edit":"string","part":"string?" = "lo"),
     tool!("copy_twin_part", ["instruments"], Change, "Copy or swap the Twin Lower and Upper parts.", "trackId":"integer","edit":"string"),
-    tool!("set_twin_route", ["instruments"], Change, "Set or remove a Twin modulation route by source and destination name.", "trackId":"integer","source":"string?","destination":"string?","depthA":"number?","depthB":"number?","slot":"integer?","remove":"boolean?","part":"string?"),
+    tool!("set_twin_route", ["instruments"], Change, "Set or remove a Twin modulation route by source and destination name.", "trackId":"integer","source":"string?","destination":"string?","depthA":"number?" = 50,"depthB":"number?","slot":"integer?","remove":"boolean?" = false,"part":"string?" = "lo"),
     tool!(
         "list_instrument_kinds",
         ["instruments"],
@@ -783,7 +818,7 @@ static TOOLS: &[Tool] = &[
     tool!("set_track_instrument", ["instruments"], Change, "Replace a track's instrument with a supported native built-in.", "trackId":"integer", "kind":"integer"),
     tool!("add_instrument_param_automation", ["arrangement"], Change, "Add automation for a built-in instrument parameter by the stable id from describe_device.", "trackId":"integer","paramId":"string"),
     tool!("add_plugin_param_automation", ["arrangement"], AutomationChange, "Add automation for an approved hosted plug-in effect parameter by its stable id from describe_device. Returns the lane index, or -1 if not found.", "trackId":"integer","deviceIndex":"integer","paramId":"string"),
-    tool!("reenable_automation", ["arrangement"], AutomationChange, "Resume playback of overridden automation on one lane or all lanes of the track. Returns how many lanes were re-enabled.", "trackId":"integer","laneIndex":"integer?"),
+    tool!("reenable_automation", ["arrangement"], AutomationChange, "Resume playback of overridden automation on one lane or all lanes of the track. Returns how many lanes were re-enabled.", "trackId":"integer","laneIndex":"integer?" = -1),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
     tool!("set_automation_points", ["arrangement"], Change, "Replace a supported existing automation lane's breakpoints atomically.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
@@ -866,7 +901,7 @@ static TOOLS: &[Tool] = &[
     tool!("list_skills", ["skills", "devices", "instruments", "plugins"], Reference, "List bundled reference material by kind.", "kind":"string?"),
     tool!("get_skill", ["skills", "devices", "instruments", "plugins"], Reference, "Read a bundled reference skill.", "id":"string", "file":"string?"),
     tool!("search_skills", ["skills", "devices", "instruments", "plugins"], Reference, "Search bundled reference skills.",
-        "query":"string?", "kind":"string?", "tag":"string?", "deviceKind":"integer?", "pluginId":"string?", "genre":"string?", "limit":"integer?", "deviceFamily":"string?"),
+        "query":"string?", "kind":"string?", "tag":"string?", "deviceKind":"integer?", "pluginId":"string?", "genre":"string?", "limit":"integer?" = 10, "deviceFamily":"string?"),
 ];
 
 const BATCH_TOOLS: &[&str] = &[
@@ -1399,12 +1434,12 @@ pub(crate) fn edit(
             }
             let mut commands = Vec::with_capacity(edits.len());
             for item in edits {
-                let item: EditInput =
+                let mut item: EditInput =
                     serde_json::from_value(item.clone()).map_err(|_| "Invalid edit entry")?;
                 let tool = catalog(&toolsets)
                     .find(|tool| tool.name == item.name && BATCH_TOOLS.contains(&tool.name))
                     .ok_or("Edit is disabled or unsupported in a batch")?;
-                tool.validate(&item.arguments)?;
+                tool.bind(&mut item.arguments)?;
                 commands.push(project_command(tool.name, &item.arguments)?);
             }
             session
@@ -1644,5 +1679,55 @@ pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
             }
         }
         _ => Err("Unsupported reference query".into()),
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn omitted_and_nullable_arguments_follow_the_advertised_defaults() {
+        let all = Toolsets::default();
+        let tool = catalog(&all)
+            .find(|tool| tool.name == "create_multisample")
+            .unwrap();
+        let schema = tool.definition(&all);
+        let properties = &schema["inputSchema"]["properties"];
+        assert_eq!(
+            properties["dryRun"],
+            json!({"type":"boolean","default":true})
+        );
+        assert_eq!(
+            properties["instrument"],
+            json!({"type":["string","null"],"default":null})
+        );
+        let mut args = json!({"folder":"Synthetic", "instrument":null});
+        tool.bind(&mut args).unwrap();
+        assert_eq!(
+            args,
+            json!({"folder":"Synthetic","dryRun":true,"trackId":-1,"savePresets":false,"edgeStretch":12})
+        );
+        args["dryRun"] = json!(false);
+        tool.bind(&mut args).unwrap();
+        assert_eq!(args["dryRun"], false);
+        for mut bad in [
+            json!({"folder":"Synthetic", "dryRun":null}),
+            json!({"folder":"Synthetic", "dryrun":false}),
+            json!({"dryRun":false}),
+        ] {
+            assert!(tool.bind(&mut bad).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_nullable_project_key_survives_binding() {
+        let tool = catalog(&Toolsets::default())
+            .find(|tool| tool.name == "set_project_key")
+            .unwrap();
+        let mut args = json!({"key":null});
+        tool.bind(&mut args).unwrap();
+        assert_eq!(args, json!({"key":null}));
+        assert!(tool.bind(&mut json!({})).is_err());
     }
 }

@@ -193,7 +193,7 @@ pub(crate) fn dispatch(
             let Some(name) = params["name"].as_str() else {
                 return invalid("name must be a string");
             };
-            let arguments = params
+            let mut arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
@@ -233,7 +233,7 @@ pub(crate) fn dispatch(
             let Target::Builtin(tool) = target else {
                 unreachable!()
             };
-            if let Err(message) = tool.validate(&arguments) {
+            if let Err(message) = tool.bind(&mut arguments) {
                 return Dispatch::Reply(success(id, tool_result(Err(message), None)));
             }
             if tool.access == Access::UserPresetView {

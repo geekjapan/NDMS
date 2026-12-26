@@ -2,21 +2,22 @@
 // ABI signatures follow Nota's public nota_engine.h.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{
-    collections::HashSet,
-    fs::File,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashSet, fs::File, path::Path, sync::Arc};
 
-use ndms_media::{Audio, WavReader};
+use ndms_media::{DiskAudio, WavReader};
 
 use crate::{
     NotaEngine, NotaResult, access, change,
     state::{Engine, SampleStorage},
 };
 
-const DEFAULT_THRESHOLD: i64 = 16 * 1024 * 1024;
+pub(crate) mod overview;
+
+pub(crate) fn decoded_bytes(frames: usize, channels: u16) -> u64 {
+    frames as u64 * u64::from(channels) * size_of::<f32>() as u64
+}
+
+pub(crate) const DEFAULT_THRESHOLD: i64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default)]
 #[repr(i32)]
@@ -42,6 +43,13 @@ impl Default for SampleLoading {
 }
 
 impl SampleLoading {
+    pub(crate) fn streams(&self, frames: usize, channels: u16) -> bool {
+        matches!(self.policy, Policy::Disk)
+            || (matches!(self.policy, Policy::Auto)
+                && self.threshold > 0
+                && decoded_bytes(frames, channels) > self.threshold as u64)
+    }
+
     pub(crate) fn read(
         &self,
         path: &Path,
@@ -51,25 +59,20 @@ impl SampleLoading {
         if !resident_only
             && (matches!(self.policy, Policy::Disk)
                 || matches!(self.policy, Policy::Auto) && self.threshold > 0)
+            && let Ok(reader) =
+                WavReader::open(file.try_clone().map_err(|_| NotaResult::InvalidArg)?)
         {
-            let descriptor = file.try_clone().map_err(|_| NotaResult::InvalidArg)?;
-            let reader = WavReader::open(descriptor).map_err(|_| NotaResult::InvalidArg)?;
             let frames = reader.len();
             let channels = reader.channels();
-            let bytes = frames as u64 * u64::from(channels) * size_of::<f32>() as u64;
-            if matches!(self.policy, Policy::Disk) || bytes > self.threshold as u64 {
-                let sample_rate = reader.sample_rate();
-                return Ok((
-                    SampleStorage::Disk {
-                        reader: Mutex::new(reader),
-                        frames,
-                        sample_rate,
-                    },
-                    channels,
-                ));
+            if self.streams(frames, channels) {
+                let source = Arc::new(DiskAudio::new(reader));
+                let overview =
+                    overview::Overview::read(&source).map_err(|_| NotaResult::InvalidArg)?;
+                return Ok((SampleStorage::Disk(source, Arc::new(overview)), channels));
             }
         }
-        let (audio, channels) = Audio::read_wav_file(&file).map_err(|_| NotaResult::InvalidArg)?;
+        let (audio, channels) =
+            ndms_import::decode_file(file).map_err(|_| NotaResult::InvalidArg)?;
         Ok((SampleStorage::Memory(Arc::new(audio)), channels))
     }
 
@@ -212,6 +215,43 @@ pub unsafe extern "C" fn nota_engine_streaming_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndms_media::Audio;
+
+    #[test]
+    fn compressed_sample_loads_and_saves_by_content_when_streaming_is_requested() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("音声.sample");
+        let mut encoder =
+            ndms_export::StreamingEncoder::open_flac(&path, 48_000, 16, false).unwrap();
+        let frames = [[0.25, -0.25]; 16_385];
+        encoder.write(&frames).unwrap();
+        encoder.finish().unwrap();
+
+        let mut engine = Engine::new();
+        engine.sample_loading.set_policy(2).unwrap();
+        let track = engine.add_track().unwrap();
+        assert_eq!(engine.add_audio(track, &path, 0.0), Some(0));
+        let asset = engine
+            .sample_by_path(&path.canonicalize().unwrap())
+            .unwrap();
+        assert_eq!(asset.frame_count(), frames.len());
+        assert_eq!(
+            asset.pcm(16_384..16_385).unwrap().as_ref(),
+            &frames[16_384..]
+        );
+
+        let destination = folder.path().join("normalized.nota");
+        ndms_storage::save_as(engine.document(), &destination).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let saved = ndms_project::ProjectDocument::open(&destination).unwrap();
+        let reference = saved.arrangement_sample_references().next().unwrap();
+        assert!(reference.starts_with("samples/") && reference.ends_with(".wav"));
+        let sample = saved.resolve_sample(reference).unwrap();
+        let (audio, channels) = Audio::read_with_channels(&sample).unwrap();
+        assert_eq!(channels, 2);
+        assert_eq!(audio.sample_rate, 48_000);
+        assert_eq!(audio.frames.as_slice(), &frames);
+    }
 
     #[test]
     fn cache_preserves_sample_storage_and_reads_streamed_pcm() {
@@ -229,10 +269,12 @@ mod tests {
         let track = engine.add_track().unwrap();
         engine.sample_loading.threshold = 2047;
         assert_eq!(engine.add_audio(track, &sample, 0.0), Some(0));
-        assert_eq!(sample_usage(&engine), (0, 1));
         let path = sample.canonicalize().unwrap();
         let asset = engine.sample_by_path(&path).unwrap();
         assert!(asset.is_streaming());
+        let overview_bytes = asset.resident_bytes() as u64;
+        assert!(overview_bytes > 0 && overview_bytes < 1024);
+        assert_eq!(sample_usage(&engine), (overview_bytes, 1));
         assert_eq!(asset.pcm(253..256).unwrap().as_ref(), &[[0.5, -0.5]; 3]);
         assert_eq!(
             engine.edit_manifest(|manifest| {
@@ -253,10 +295,32 @@ mod tests {
         engine.sample_loading.set_policy(1).unwrap();
         assert_eq!(engine.add_audio(track, &sample, 1.0), Some(1));
         assert_eq!(engine.add_audio(track, &second, 2.0), Some(2));
-        assert_eq!(sample_usage(&engine), (2048, 1));
+        assert_eq!(sample_usage(&engine), (2048 + overview_bytes, 1));
         engine.reset();
         assert_eq!(sample_usage(&engine), (0, 0));
         assert_eq!(engine.sample_loading.policy as i32, 1);
         assert_eq!(engine.sample_loading.threshold, 2047);
+    }
+
+    #[test]
+    fn newly_prepared_stream_uses_the_open_capability_after_unlink() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("source.wav");
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, -0.5]; 8192],
+        }
+        .write_wav(&path)
+        .unwrap();
+        let mut engine = Engine::new();
+        engine.sample_loading.set_policy(2).unwrap();
+        let track = engine.add_track().unwrap();
+        assert_eq!(engine.add_audio(track, &path, 0.0), Some(0));
+        std::fs::remove_file(path).unwrap();
+        engine.set_playing(true);
+        let mut frames = [[0.0; 2]; 512];
+        engine.render(&mut frames, None, None).unwrap();
+        assert!(frames[511][0] > 0.2);
+        assert!(frames[511][1] < -0.2);
     }
 }

@@ -4,8 +4,12 @@ use super::Twin;
 use super::parameters::{Global, PartParam, SideParam, part_index, side_index};
 
 enum Control {
+    Enabled,
+    Latch(bool),
+    Pattern,
+    Rate,
     Pad(usize),
-    Morph(usize),
+    Part(usize, PartParam),
     Side {
         part: usize,
         side: usize,
@@ -16,13 +20,27 @@ enum Control {
 fn control(index: usize) -> Option<Control> {
     use SideParam::*;
 
+    if index == Global::GSeqOn as usize {
+        return Some(Control::Enabled);
+    }
+    if index == Global::GSeqLatch as usize || index == Global::GArpHold as usize {
+        return Some(Control::Latch(index == Global::GArpHold as usize));
+    }
+    if index == Global::GSeqPattern as usize {
+        return Some(Control::Pattern);
+    }
+    if index == Global::GSeqRate as usize {
+        return Some(Control::Rate);
+    }
     let pad = index.wrapping_sub(Global::GPadX as usize);
     if pad < 3 {
         return Some(Control::Pad(pad));
     }
     for part in 0..2 {
-        if index == part_index(part) + PartParam::Morph as usize {
-            return Some(Control::Morph(part));
+        for parameter in [PartParam::Morph, PartParam::Pan] {
+            if index == part_index(part) + parameter as usize {
+                return Some(Control::Part(part, parameter));
+            }
         }
         for side in 0..2 {
             let offset = index.wrapping_sub(side_index(part, side));
@@ -47,9 +65,13 @@ pub fn twin_automation_parameter_supported(index: usize) -> bool {
 impl Twin {
     pub(super) fn apply_automation(&mut self, index: usize, value: f32) {
         match control(index) {
+            Some(Control::Enabled) => self.sequence.set_enabled(value >= 0.5),
+            Some(Control::Latch(arp)) => self.sequence.set_latch(arp, value >= 0.5),
+            Some(Control::Pattern) => self.sequence.select_pattern(value),
+            Some(Control::Rate) => self.sequence.set_rate(value),
             Some(Control::Pad(pad)) => self.pad[pad] = value,
-            Some(Control::Morph(part)) => {
-                self.parts[part].patch.fixed[PartParam::Morph as usize] = value
+            Some(Control::Part(part, parameter)) => {
+                self.parts[part].patch.fixed[parameter as usize] = value
             }
             Some(Control::Side { part, side, offset }) => {
                 self.parts[part].patch.sides[side][offset] = value

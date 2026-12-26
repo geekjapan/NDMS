@@ -2,11 +2,12 @@
 
 use std::{
     fs::{self, File, Metadata},
+    io::{self, Seek},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
-use ndms_media::Audio;
+use ndms_media::{Audio, DiskAudio, WavReader};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -22,6 +23,87 @@ pub struct PreparedAudio {
     info: Arc<OnceLock<PreparedAudioInfo>>,
     backing: Arc<Metadata>,
     _directory: Arc<tempfile::TempDir>,
+}
+
+/// Private staged WAV with no retained decoded PCM.
+#[derive(Debug, Clone)]
+pub struct StreamedAudio {
+    root: SearchRoot,
+    path: PathBuf,
+    source: Arc<DiskAudio>,
+    _directory: Arc<tempfile::TempDir>,
+}
+
+impl StreamedAudio {
+    pub fn stage_wav(mut file: File) -> Result<Self, ProjectError> {
+        let directory =
+            tempfile::tempdir().map_err(|error| ProjectError::io(&std::env::temp_dir(), error))?;
+        let root = SearchRoot::new(directory.path())?;
+        let path = root.path().join("import.wav");
+        file.rewind()
+            .map_err(|error| ProjectError::io(&path, error))?;
+        let mut staged = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| ProjectError::io(&path, error))?;
+        io::copy(&mut file, &mut staged).map_err(|error| ProjectError::io(&path, error))?;
+        let source = open_disk(&path)?;
+        Ok(Self {
+            root,
+            path,
+            source,
+            _directory: Arc::new(directory),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn source(&self) -> &Arc<DiskAudio> {
+        &self.source
+    }
+
+    pub fn decode(&self) -> Result<PreparedAudio, ProjectError> {
+        let count = self.source.frames;
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(count).map_err(|_| {
+            ProjectError::InvalidManifest("audio import exceeds the resident frame limit".into())
+        })?;
+        frames.resize(count, [0.0; 2]);
+        let read = self
+            .source
+            .read_frames(0, &mut frames)
+            .map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
+        if read != count {
+            return Err(ProjectError::InvalidManifest(
+                "incomplete WAV import".into(),
+            ));
+        }
+        let audio = Arc::new(Audio {
+            sample_rate: self.source.sample_rate,
+            frames,
+        });
+        let backing = fs::symlink_metadata(&self.path)
+            .map_err(|error| ProjectError::io(&self.path, error))?;
+        Ok(PreparedAudio {
+            root: self.root.clone(),
+            path: self.path.clone(),
+            audio,
+            channels: self.source.channels,
+            info: Arc::new(OnceLock::new()),
+            backing: Arc::new(backing),
+            _directory: Arc::clone(&self._directory),
+        })
+    }
+}
+
+fn open_disk(path: &Path) -> Result<Arc<DiskAudio>, ProjectError> {
+    let file = File::open(path).map_err(|error| ProjectError::io(path, error))?;
+    let reader =
+        WavReader::open(file).map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
+    Ok(Arc::new(DiskAudio::new(reader)))
 }
 
 /// Content metadata with the PCM fingerprint used by v39 bundle sample names.
@@ -80,6 +162,18 @@ impl PreparedAudio {
             info: Arc::new(OnceLock::new()),
             backing: Arc::new(backing),
             _directory: Arc::new(directory),
+        })
+    }
+
+    pub fn streamed(&self) -> Result<StreamedAudio, ProjectError> {
+        self.check_backing()?;
+        let source = open_disk(&self.path)?;
+        self.check_backing()?;
+        Ok(StreamedAudio {
+            root: self.root.clone(),
+            path: self.path.clone(),
+            source,
+            _directory: Arc::clone(&self._directory),
         })
     }
 
@@ -160,9 +254,30 @@ impl ProjectDocument {
                 root: asset.root.clone(),
                 path: asset.path.clone(),
                 decoded: None,
+                disk: None,
+                _staged_disk: None,
             });
             self.prepared_audio.insert(asset.path.clone(), asset);
         }
+    }
+
+    /// Grant a private staged WAV and retain its directory for portable saves.
+    pub fn with_staged_streamed_audio(&self, asset: StreamedAudio) -> Self {
+        let mut document = self.clone();
+        if !document
+            .sample_files
+            .iter()
+            .any(|entry| entry.path == asset.path)
+        {
+            document.sample_files.push(super::SampleFile {
+                root: asset.root.clone(),
+                path: asset.path.clone(),
+                decoded: None,
+                disk: Some(Arc::clone(&asset.source)),
+                _staged_disk: Some(asset),
+            });
+        }
+        document
     }
 
     /// Append one validated audio clip while trusting the worker-created asset capability.

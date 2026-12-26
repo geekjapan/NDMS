@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Raw device wire format adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeSet;
-
 use ndms_instruments::REGISTRATIONS;
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
@@ -16,6 +14,8 @@ use serde_json::{Value, json};
 use super::{index, items, session_error, track_at, twin};
 
 mod actions;
+mod raw;
+mod text;
 pub use actions::{DeviceActionReadback, DeviceActionRequest, DeviceActionTarget};
 
 const AUDIO_NAMES: [&str; 31] = [
@@ -101,7 +101,19 @@ struct RackRef {
     #[serde(deserialize_with = "deserialize_kind")]
     kind: DeviceKind,
     #[serde(default)]
-    slot: usize,
+    slot: i32,
+}
+
+impl RackRef {
+    fn slot(self) -> Result<usize, String> {
+        let slot =
+            usize::try_from(self.slot).map_err(|_| "device.rack.slot must be nonnegative")?;
+        Ok(if self.kind == DeviceKind::Instrument {
+            0
+        } else {
+            slot
+        })
+    }
 }
 
 fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceKind, D::Error> {
@@ -114,14 +126,6 @@ fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Device
             "expected audio, midi or instrument",
         )),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawEdit {
-    index: Option<usize>,
-    id: Option<String>,
-    value: f64,
 }
 
 struct Resolved<'a> {
@@ -214,12 +218,19 @@ impl Resolved<'_> {
 
     fn parameters(&self, document: &ProjectDocument) -> Result<Vec<Value>, String> {
         let kind = self.address.chain;
-        if kind != DeviceKind::Instrument {
+        if kind == DeviceKind::Audio {
             return raw_parameters(kind, self.kind, |index, default| {
                 self.node["params"]
                     .get(index)
                     .and_then(Value::as_f64)
                     .unwrap_or(f64::from(default))
+            });
+        }
+        if kind == DeviceKind::Midi {
+            let values = ndms_midi_effects::parameter_values(self.node)
+                .map_err(|_| "MIDI effect parameter state could not be read")?;
+            return raw_parameters(kind, self.kind, |index, default| {
+                f64::from(values.get(index).copied().unwrap_or(default))
             });
         }
         if self.kind == 1 {
@@ -228,12 +239,9 @@ impl Resolved<'_> {
                     "This sampler uses state that may override its inline parameters".into(),
                 );
             }
-            return raw_parameters(kind, self.kind, |index, default| {
-                self.node["sampler"]["params"]
-                    .get(index)
-                    .and_then(Value::as_f64)
-                    .unwrap_or(f64::from(default))
-            });
+            let values = ndms_instruments::sampler_parameter_values(&self.node["sampler"])
+                .map_err(|_| "Sampler parameter state could not be read")?;
+            return instrument_raw(self.kind, &values);
         }
         let values = ndms_instruments::read_parameter_values(document, self.node)
             .map_err(|_| "Instrument parameter state could not be read")?;
@@ -255,9 +263,19 @@ impl Resolved<'_> {
         values.map(Some).map_err(session_error)
     }
 
-    fn state(&self, raw: bool, live: bool, document: &ProjectDocument) -> Result<Value, String> {
+    fn state(
+        &self,
+        raw: bool,
+        live: bool,
+        text_ids: &[i32],
+        document: &ProjectDocument,
+    ) -> Result<Value, String> {
         let parameters = raw.then(|| self.parameters(document)).transpose()?;
-        Ok(state(self.identity(), parameters, live))
+        let mut view = state(self.identity(), parameters, live);
+        if self.address.chain == DeviceKind::Audio {
+            text::read(&mut view, self.node, document, text_ids);
+        }
+        Ok(view)
     }
 }
 
@@ -360,11 +378,11 @@ fn rack_child(rack: &RackState, address: RackRef) -> Result<&Child, String> {
         .chains
         .get(address.chain)
         .ok_or("Unknown device.rack.chain")?;
+    let slot = address.slot()?;
     let child = match address.kind {
-        DeviceKind::Audio => chain.effects.get(address.slot),
-        DeviceKind::Midi => chain.midi.get(address.slot),
-        DeviceKind::Instrument if address.slot == 0 => Some(&chain.instrument),
-        DeviceKind::Instrument => None,
+        DeviceKind::Audio => chain.effects.get(slot),
+        DeviceKind::Midi => chain.midi.get(slot),
+        DeviceKind::Instrument => Some(&chain.instrument),
     }
     .filter(|child| child.kind >= 0)
     .ok_or("Unknown device.rack slot")?;
@@ -664,11 +682,14 @@ pub(super) fn query(
             Ok(result)
         }
         "get_device_state" => {
-            if !items(&args["text"]).is_empty() {
-                return Err("Device text is unavailable".into());
-            }
             let raw = args["raw"] == true;
             let resolved = resolve(from_args(args, session)?, session)?;
+            let text_ids = text::parse(&args["text"])?;
+            if !text_ids.is_empty()
+                && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
+            {
+                return Err("text: text ids exist only on top-level built-in audio effects".into());
+            }
             if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
                 if resolved.kind == 18 {
                     let track = resolved.address.track;
@@ -716,7 +737,7 @@ pub(super) fn query(
                     transport.playing,
                 ));
             }
-            resolved.state(raw, transport.playing, session.document())
+            resolved.state(raw, transport.playing, &text_ids, session.document())
         }
         _ => Err("Unsupported device query".into()),
     }
@@ -759,44 +780,30 @@ pub(super) fn edit(
         } else {
             target.parameters(session.document())?
         };
-        if items(&args["raw"]).is_empty() {
-            return Err("Supply at least one raw parameter edit".into());
-        }
-        let mut indices = BTreeSet::new();
-        let commands = items(&args["raw"])
-            .iter()
-            .map(|item| {
-                let item: RawEdit = serde_json::from_value(item.clone())
-                    .map_err(|_| "Each raw edit needs an index or id and a numeric value")?;
-                let index = match (item.index, item.id) {
-                    (Some(index), None) => index,
-                    (None, Some(id)) => parameters
-                        .iter()
-                        .position(|parameter| parameter["id"] == *id)
-                        .ok_or("Unknown stable parameter id")?,
-                    _ => return Err("Supply exactly one raw parameter index or id"),
-                };
-                if !indices.insert(index) {
-                    return Err("Raw parameter index appears more than once");
-                }
-                Ok(if let Some(address) = target.address.rack {
-                    Command::SetRackDeviceParameter {
-                        rack: target.id,
-                        chain: address.chain,
-                        kind: address.kind,
-                        slot: address.slot,
-                        index,
-                        value: item.value,
-                    }
-                } else {
-                    Command::SetDeviceParameter {
-                        device: target.id,
-                        index,
-                        value: item.value,
-                    }
-                })
+        let slot = target
+            .address
+            .rack
+            .map(RackRef::slot)
+            .transpose()?
+            .unwrap_or_default();
+        let commands = raw::parse(&args["raw"], &parameters)?
+            .into_iter()
+            .map(|(index, value)| match target.address.rack {
+                Some(address) => Command::SetRackDeviceParameter {
+                    rack: target.id,
+                    chain: address.chain,
+                    kind: address.kind,
+                    slot,
+                    index,
+                    value,
+                },
+                None => Command::SetDeviceParameter {
+                    device: target.id,
+                    index,
+                    value,
+                },
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Vec<_>>();
         let track = session
             .track_index(target.address.track)
             .ok_or("Unknown device.track")?;
@@ -821,7 +828,7 @@ pub(super) fn edit(
             &chain[target.address.index as usize]
         };
         let staged = Resolved { node, ..target };
-        let state = staged.state(true, transport.playing, document)?;
+        let state = staged.state(true, transport.playing, &[], document)?;
         session.commit_preview(preview).map_err(session_error)?;
         return Ok(state);
     }

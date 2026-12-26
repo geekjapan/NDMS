@@ -6,6 +6,7 @@ mod fx;
 mod parallel;
 mod params;
 mod table;
+pub use table::aurora_table_hash;
 pub(crate) use table::split_parameter_state;
 
 use std::f64::consts::{PI, TAU};
@@ -20,7 +21,7 @@ use crate::dsp::{
     note_frequency, phase_wrap, pitch_ratio, rate, sin_phase_fast, steps, velocity, voice_slot,
     wheel,
 };
-use crate::{InstrumentError, Registration, VoiceEngine};
+use crate::{InstrumentError, Registration, SynthScope, VoiceEngine};
 
 use self::fx::Effects;
 use self::params::{MACRO_BASE, MATRIX_BASE, PARAMETERS, Param, Param::*, Params};
@@ -106,6 +107,7 @@ impl Filter {
 #[derive(Clone, Copy, Default)]
 struct Voice {
     key: Key,
+    sequence: u64,
     frequency: f64,
     octave_offset: f64,
     random: f64,
@@ -208,16 +210,21 @@ struct Lfo {
 }
 
 impl Lfo {
-    fn new(salt: u64, hz: f64, beats: f64, shape: usize, depth: f32) -> Self {
+    fn new(params: &Params, index: usize) -> Self {
+        let [rate, sync, shape, depth] = [
+            [Lfo1Rate, Lfo1Sync, Lfo1Shape, Lfo1Depth],
+            [Lfo2Rate, Lfo2Sync, Lfo2Shape, Lfo2Depth],
+        ][index];
+        let salt = index as u64 + 1;
         Self {
             phase: 0.0,
             cycle: 0,
             hold: hold_value(0, salt),
             salt,
-            hz,
-            beats,
-            shape,
-            depth,
+            hz: exp_map(params[rate], 0.05, 20.0),
+            beats: SYNC_BEATS[steps(params[sync], 7.0)],
+            shape: steps(params[shape], 3.0),
+            depth: params[depth],
         }
     }
 
@@ -242,8 +249,13 @@ impl Lfo {
             self.cycle = self.cycle.saturating_add(cycles as i64);
             self.hold = hold_value(self.cycle, self.salt);
         }
-        let phase = self.phase;
+        let value = self.value();
         self.phase += increment;
+        value
+    }
+
+    fn value(&self) -> f64 {
+        let phase = self.phase;
         let y = match self.shape {
             1 => {
                 if phase < 0.5 {
@@ -264,6 +276,30 @@ impl Lfo {
         };
         y * f64::from(self.depth)
     }
+}
+
+pub(super) fn lfo_preview(
+    state: Option<&[u8]>,
+    address: [usize; 3],
+    output: &mut [f32],
+) -> Result<usize, InstrumentError> {
+    let [0, 0, index @ 0..=1] = address else {
+        return Ok(0);
+    };
+    let (params, _) = split_parameter_state(state.unwrap_or_default())?;
+    let mut lfo = Lfo::new(&Params::decode(params)?, index);
+    let cycles = if lfo.beats > 0.0 {
+        4.0 / lfo.beats
+    } else {
+        2.0 * lfo.hz
+    };
+    let cycles = cycles.clamp(0.5, 16.0);
+    let intervals = output.len().saturating_sub(1).max(1) as f64;
+    for (index, sample) in output.iter_mut().enumerate() {
+        lfo.anchor(cycles * index as f64 / intervals);
+        *sample = lfo.value() as f32;
+    }
+    Ok(output.len())
 }
 
 fn hold_value(cycle: i64, salt: u64) -> f32 {
@@ -313,6 +349,9 @@ pub(crate) struct Aurora {
     patch: Patch,
     tables: &'static [f32],
     voices: [Voice; VOICES],
+    note_sequence: u64,
+    table_serials: [u32; 2],
+    custom_sources: u8,
     held: Held<32>,
     sustain: crate::dsp::Sustain,
     effects: Effects,
@@ -333,7 +372,12 @@ impl Aurora {
         sample_rate: u32,
     ) -> Result<Self, InstrumentError> {
         let sample_rate = f64::from(sample_rate);
-        let (bytes, [table1, table2]) = table::load(doc, instrument, state.unwrap_or_default())?;
+        let (bytes, slots) = table::load(doc, instrument, state.unwrap_or_default())?;
+        let table_serials = std::array::from_fn(|index| {
+            slots[index].serial(&instrument["auroraTableSerials"][index])
+        });
+        let custom_sources = u8::from(slots[0].active) | (u8::from(slots[1].active) << 1);
+        let [table1, table2] = slots.map(table::Slot::selected);
         let p = Params::decode(bytes)?;
         let mut macros = [0.0; 12];
         for &[value, destination, amount] in p.0[MACRO_BASE..Bend as usize].as_chunks::<3>().0 {
@@ -392,15 +436,6 @@ impl Aurora {
             env: (f64::from(p[env]) - 0.5) * 2.0,
             lfo: (f64::from(p[lfo]) - 0.5) * 2.0,
             key: f64::from(p[key]),
-        };
-        let lfo = |salt, hz, beats, shape, depth| {
-            Lfo::new(
-                salt,
-                exp_map(p[hz], 0.05, 20.0),
-                SYNC_BEATS[steps(p[beats], 7.0)],
-                steps(p[shape], 3.0),
-                p[depth],
-            )
         };
         let patch = Patch {
             sample_rate,
@@ -470,13 +505,13 @@ impl Aurora {
             patch,
             tables: builtins(),
             voices: [Voice::default(); VOICES],
+            note_sequence: 0,
+            table_serials,
+            custom_sources,
             held: Held::default(),
             sustain: crate::dsp::Sustain::default(),
             effects: Effects::new(&p, macros[10], sample_rate),
-            lfo: [
-                lfo(1, Lfo1Rate, Lfo1Sync, Lfo1Shape, Lfo1Depth),
-                lfo(2, Lfo2Rate, Lfo2Sync, Lfo2Shape, Lfo2Depth),
-            ],
+            lfo: [Lfo::new(&p, 0), Lfo::new(&p, 1)],
             transport: Transport::default(),
             global: [0.0; 3],
             mod_wheel: p[ModWheel],
@@ -505,6 +540,8 @@ impl Aurora {
             self.sustain.forget(voice.key);
         }
         voice.retune(key);
+        self.note_sequence = self.note_sequence.saturating_add(1);
+        voice.sequence = self.note_sequence;
         voice.velocity = velocity(value);
         voice.expression = Expression::new(self.global);
         voice.random = random(&mut self.rng) * 2.0 - 1.0;
@@ -656,24 +693,11 @@ impl Patch {
         }
     }
 
-    fn voice_sample(
-        &self,
-        voice: &mut Voice,
-        lfo: [f64; 2],
-        global: [f32; 3],
-        mod_wheel: f32,
-        tables: &[f32],
-    ) -> [f32; 2] {
-        let [amp, aux] = &mut voice.envelope;
-        amp.tick(&self.envelope[0]);
-        if amp.stage == Stage::Off {
-            return [0.0; 2];
-        }
-        aux.tick(&self.envelope[1]);
+    fn modulation_bus(&self, voice: &Voice, lfo: [f64; 2], mod_wheel: f32) -> [f64; 7] {
         let mut bus = self.macro_bus;
         let sources = [
-            f64::from(amp.level),
-            f64::from(aux.level),
+            f64::from(voice.envelope[0].level),
+            f64::from(voice.envelope[1].level),
             lfo[0],
             lfo[1],
             f64::from(voice.velocity),
@@ -684,10 +708,33 @@ impl Patch {
         for &(from, to, amount) in &self.matrix {
             bus[to] += sources[from] * amount;
         }
+        bus
+    }
+
+    fn positions(&self, modulation: f64, slide: f32) -> [f32; 2] {
+        self.oscillator.each_ref().map(|oscillator| {
+            (oscillator.position + modulation as f32 + slide * 0.5).clamp(0.0, 1.0)
+        })
+    }
+
+    fn voice_sample(
+        &self,
+        voice: &mut Voice,
+        lfo: [f64; 2],
+        global: [f32; 3],
+        mod_wheel: f32,
+        tables: &[f32],
+    ) -> [f32; 2] {
+        voice.envelope[0].tick(&self.envelope[0]);
+        if voice.envelope[0].stage == Stage::Off {
+            return [0.0; 2];
+        }
+        voice.envelope[1].tick(&self.envelope[1]);
+        let bus = self.modulation_bus(voice, lfo, mod_wheel);
+        let [amp, aux] = &voice.envelope;
 
         voice.expression.tick(global, self.expression_coefficient);
         let pressure = voice.expression.pressure();
-        let position = voice.expression.slide() * 0.5;
         let base = voice.frequency
             * (1.0 / self.sample_rate)
             * (bus[0] * 2.0).exp2()
@@ -697,12 +744,11 @@ impl Patch {
             base * self.oscillator[0].ratio,
             base * self.oscillator[1].ratio * (bus[1] * 2.0).exp2(),
         ];
-        let position =
-            |i: usize| (self.oscillator[i].position + bus[2] as f32 + position).clamp(0.0, 1.0);
+        let positions = self.positions(bus[2], voice.expression.slide());
         let mut oscillators = [[0.0; 2]; 2];
         for i in 0..2 {
             oscillators[i] =
-                self.oscillator[i].tick(&mut voice.phase[i], inc[i], position(i), self, tables);
+                self.oscillator[i].tick(&mut voice.phase[i], inc[i], positions[i], self, tables);
         }
         let mut sub = 0.0;
         if self.sub_level > 1e-5 {
@@ -753,6 +799,47 @@ impl Patch {
 }
 
 impl VoiceEngine for Aurora {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        if index == Bend as usize {
+            self.patch.bend =
+                pitch_ratio((f64::from(value) - 0.5) * 2.0 * f64::from(self.patch.bend_range));
+        } else if index == Cutoff as usize {
+            self.patch.filter[0].cutoff = exp_map(value, 20.0, 18_000.0).log2().exp2();
+        }
+    }
+
+    fn synth_scope(&self) -> Option<SynthScope> {
+        let [serial1, serial2] = self.table_serials.map(|serial| (serial & 0xFF_FFFF) as f32);
+        let mut values = [
+            -1.0,
+            -1.0,
+            serial1,
+            serial2,
+            0.0,
+            f32::from(self.custom_sources),
+            4.0,
+            0.0,
+            4.0,
+            0.0,
+        ];
+        let newest = self
+            .voices
+            .iter()
+            .filter(|voice| voice.envelope[0].stage != Stage::Off)
+            .inspect(|_| values[4] += 1.0)
+            .max_by_key(|voice| voice.sequence);
+        if let Some(voice) = newest {
+            let lfo = self.lfo.map(|mut lfo| lfo.tick(0.0));
+            let bus = self.patch.modulation_bus(voice, lfo, self.mod_wheel);
+            values[..2].copy_from_slice(&self.patch.positions(bus[2], voice.expression.slide()));
+            for (index, envelope) in voice.envelope.iter().enumerate() {
+                values[6 + 2 * index] = envelope.stage as u8 as f32;
+                values[7 + 2 * index] = envelope.stage_progress(self.patch.envelope[index].sustain);
+            }
+        }
+        Some(SynthScope::Aurora(values))
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(
             self.voices

@@ -87,11 +87,12 @@ impl Biquad {
 
 pub(super) struct Effects {
     sample_rate: f64,
+    pub(super) peaks: [f32; 2],
     dc: [f32; 2],
     dc_pole: f32,
     preamp: Option<(f32, f32, [Biquad; 2])>,
     cabinet: [[Biquad; 4]; 2],
-    trem_phase: f64,
+    pub(super) trem_phase: f64,
     trem_increment: f64,
     trem_sync: Option<f64>,
     trem_depth: f32,
@@ -112,6 +113,10 @@ pub(super) struct Effects {
 }
 
 impl Effects {
+    pub(super) fn set_trem_depth(&mut self, depth: f32) {
+        self.trem_depth = depth;
+    }
+
     pub(super) fn new(p: &Params, sr: f64) -> Self {
         let cab = match steps(p.cab, 3.0) {
             1 => [
@@ -155,6 +160,7 @@ impl Effects {
         let pan = p.pan * FRAC_PI_2;
         Self {
             sample_rate: sr,
+            peaks: [0.0; 2],
             dc: [0.0; 2],
             dc_pole: 1.0 - (TAU64 * 12.0 / sr).min(1.0) as f32,
             preamp,
@@ -195,6 +201,7 @@ impl Effects {
             filter.state = [0.0; 2];
         }
         self.trem_phase = 0.0;
+        self.peaks = [0.0; 2];
         self.phaser_phase = 0.0;
         self.phaser_memory.fill([0.0; 5]);
         self.chorus.fill([0.0; 2]);
@@ -242,8 +249,7 @@ impl Effects {
             let [trem, phaser, chorus, volume] = self.smooth;
             let mut stereo = [signal; 2];
             if trem > 1e-4 {
-                let modulation =
-                    tanh_precise(2.2 * (self.trem_phase as f32 * TAU).sin()) * trem_normalizer;
+                let modulation = tremolo_shape(self.trem_phase, trem_normalizer);
                 stereo[0] *= 1.0 - trem * (1.0 + modulation) * 0.5;
                 let right = if self.trem_stereo {
                     -modulation
@@ -300,9 +306,16 @@ impl Effects {
             if stereo.iter().all(|value| value.is_finite()) {
                 out[0] += stereo[0];
                 out[1] += stereo[1];
+                for (peak, sample) in self.peaks.iter_mut().zip(stereo) {
+                    *peak = (*peak * 0.9997).max(sample.abs());
+                }
             } else {
                 self.reset();
             }
         }
     }
+}
+
+pub(super) fn tremolo_shape(phase: f64, inverse_tanh: f32) -> f32 {
+    tanh_precise(2.2 * (phase as f32 * TAU).sin()) * inverse_tanh
 }

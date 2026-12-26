@@ -223,3 +223,44 @@ fn staged_state_resolution_rejects_a_replacement_symlink() {
         Err(ProjectError::UnsafeReference(_))
     ));
 }
+
+#[test]
+fn replacing_a_shared_plugin_state_preserves_the_duplicate_and_undo_snapshot() {
+    let (staged, reference) = ProjectDocument::new().with_plugin_state(b"shared").unwrap();
+    let mut manifest = staged.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type": 1, "instrument": {"kind": 18, "state": reference}},
+        {"type": 1, "instrument": {"kind": 18, "state": reference}}
+    ]);
+    let snapshot = staged.with_manifest(manifest).unwrap();
+    let updated = snapshot
+        .with_replaced_plugin_state(Some(&reference), b"first", |manifest, next| {
+            manifest["tracks"][0]["instrument"]["state"] = json!(next);
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read(updated.resolve_bundle_file(&reference).unwrap()).unwrap(),
+        b"shared"
+    );
+    let detached = updated
+        .with_replaced_plugin_state(Some(&reference), b"second", |manifest, next| {
+            manifest["tracks"][1]["instrument"]["state"] = json!(next);
+        })
+        .unwrap();
+    assert!(detached.staged_plugin_state(&reference).is_none());
+    let first = detached.manifest()["tracks"][0]["instrument"]["state"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        fs::read(detached.resolve_bundle_file(first).unwrap()).unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        detached.staged_plugin_bytes(first),
+        Some(b"first".as_slice())
+    );
+    assert_eq!(
+        fs::read(snapshot.resolve_bundle_file(&reference).unwrap()).unwrap(),
+        b"shared"
+    );
+}

@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Scalar scope layouts follow Nota's Consort and Pentad at ea4778c2.
+// Scope layouts follow Nota's instruments at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering::Relaxed},
+    atomic::{
+        AtomicU32,
+        Ordering::{Relaxed, SeqCst},
+        fence,
+    },
 };
 
 use ndms_effects::{CpuReadback, CpuTimer, DeviceTelemetryPolicy, Frame};
 
 use crate::VoiceEngine;
 
+const SCALAR_SCOPE_VALUES: usize = 9;
+const TWIN_SCOPE_VALUES: usize = 38;
+pub(crate) const RHYTHM_SCOPE_VALUES: usize = 21;
+pub(crate) const AURORA_SCOPE_VALUES: usize = 10;
+pub(crate) const MOSAIC_SCOPE_VALUES: usize = 138;
+const MOSAIC_PEAK: usize = 6;
+
 pub(crate) enum SynthScope {
+    Mosaic,
+    Twin([f32; TWIN_SCOPE_VALUES]),
     Consort {
         mode: u32,
         oversampling: usize,
@@ -23,67 +36,168 @@ pub(crate) enum SynthScope {
         oversampling: usize,
         rate: f64,
     },
+    Rhythm([f32; RHYTHM_SCOPE_VALUES]),
+    Aurora([f32; AURORA_SCOPE_VALUES]),
+    Keys([f32; SCALAR_SCOPE_VALUES]),
+    Flux([f32; SCALAR_SCOPE_VALUES]),
 }
 
 impl SynthScope {
-    fn publish(&self, state: &ScopeState, active: f32, [left, right]: Frame) {
-        let [mode, mix_peak, oversampling, rate] = match *self {
+    fn publish(
+        &self,
+        state: &ScopeState,
+        device: &dyn VoiceEngine,
+        active: f32,
+        [left, right]: Frame,
+    ) {
+        let synth;
+        let samples: &[f32] = match self {
+            Self::Twin(values) => {
+                let peak = left.max(right);
+                for (i, (slot, value)) in state.values.iter().zip(values).enumerate() {
+                    let v = if i == 23 {
+                        if peak > 1e-9 {
+                            20.0 * peak.log10()
+                        } else {
+                            -180.0
+                        }
+                    } else {
+                        *value
+                    };
+                    slot.store(v.to_bits(), Relaxed);
+                }
+                return;
+            }
+            Self::Mosaic => {
+                if let Some(snapshot) = &state.mosaic {
+                    let mut values = [0.0; MOSAIC_SCOPE_VALUES];
+                    device.mosaic_scope(&mut values);
+                    snapshot.publish(&values, left.max(right));
+                }
+                return;
+            }
             Self::Consort {
                 mode,
                 oversampling,
                 rate,
-            } => [mode as f32, 0.0, oversampling as f32, rate as f32],
+            } => {
+                synth = [
+                    *mode as f32,
+                    active,
+                    left,
+                    right,
+                    0.0,
+                    *oversampling as f32,
+                    *rate as f32,
+                    0.0,
+                ];
+                &synth[..7]
+            }
             Self::Pentad {
                 polyphony,
                 mix_peak,
                 oversampling,
                 rate,
-            } => [polyphony as f32, mix_peak, oversampling as f32, rate as f32],
+            } => {
+                synth = [
+                    *polyphony as f32,
+                    active,
+                    left,
+                    right,
+                    *mix_peak,
+                    0.0,
+                    *oversampling as f32,
+                    *rate as f32,
+                ];
+                &synth
+            }
+            Self::Keys(values) | Self::Flux(values) => values,
+            Self::Rhythm(values) => values,
+            Self::Aurora(values) => values,
         };
-        for (slot, value) in [mode, active, left, right, mix_peak, oversampling, rate]
-            .into_iter()
-            .enumerate()
-        {
-            state.values[slot].store(value.to_bits(), Relaxed);
+        for (slot, value) in state.values.iter().zip(samples) {
+            slot.store(value.to_bits(), Relaxed);
         }
     }
 }
 
-struct ScopeState {
-    cpu: CpuReadback,
-    has_mix_peak: bool,
-    values: [AtomicU32; 7],
+struct MosaicScope {
+    revision: AtomicU32,
+    peak: AtomicU32,
+    values: [AtomicU32; MOSAIC_SCOPE_VALUES],
 }
 
-/// Shared readback for a native synth's scalar scope header.
+impl MosaicScope {
+    fn new() -> Self {
+        Self {
+            revision: AtomicU32::new(0),
+            peak: AtomicU32::new(0),
+            values: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+
+    fn publish(&self, values: &[f32; MOSAIC_SCOPE_VALUES], peak: f32) {
+        self.revision.fetch_add(1, SeqCst);
+        for (slot, value) in self.values.iter().zip(values) {
+            slot.store(value.to_bits(), Relaxed);
+        }
+        self.peak.fetch_max(peak.to_bits(), Relaxed);
+        self.revision.fetch_add(1, SeqCst);
+    }
+
+    fn read(&self, output: &mut [f32]) -> usize {
+        let count = output.len().min(self.values.len());
+        for _ in 0..3 {
+            let before = self.revision.load(SeqCst);
+            if before & 1 != 0 {
+                continue;
+            }
+            for (slot, value) in output[..count].iter_mut().zip(&self.values) {
+                *slot = f32::from_bits(value.load(Relaxed));
+            }
+            fence(SeqCst);
+            if self.revision.load(Relaxed) == before {
+                if let Some(peak) = output.get_mut(MOSAIC_PEAK) {
+                    *peak = f32::from_bits(self.peak.swap(0, Relaxed));
+                }
+                return count;
+            }
+        }
+        0
+    }
+}
+
+struct ScopeState {
+    cpu: Option<(usize, CpuReadback)>,
+    length: usize,
+    values: [AtomicU32; TWIN_SCOPE_VALUES],
+    mosaic: Option<Box<MosaicScope>>,
+}
+
+/// Shared readback for a native synth's scope.
 #[derive(Clone)]
 pub struct InstrumentScope(Arc<ScopeState>);
 
 impl InstrumentScope {
     pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
-        self.0.cpu.bind(policy);
+        if let Some((_, cpu)) = &self.0.cpu {
+            cpu.bind(policy);
+        }
     }
 
     pub fn read(&self, output: &mut [f32]) -> usize {
-        let cpu_index = 4 + usize::from(self.0.has_mix_peak);
-        let count = output.len().min(cpu_index + 3);
-        for (out, value) in output[..count.min(cpu_index)]
-            .iter_mut()
-            .zip(&self.0.values)
-        {
+        if let Some(mosaic) = &self.0.mosaic {
+            return mosaic.read(output);
+        }
+        let count = output.len().min(self.0.length);
+        for (out, value) in output[..count].iter_mut().zip(&self.0.values) {
             *out = f32::from_bits(value.load(Relaxed));
         }
-        if let Some(cpu) = output.get_mut(cpu_index) {
-            self.0.cpu.observe();
-            *cpu = self.0.cpu.read();
-        }
-        if count > cpu_index + 1 {
-            for (out, value) in output[cpu_index + 1..count]
-                .iter_mut()
-                .zip(&self.0.values[5..])
-            {
-                *out = f32::from_bits(value.load(Relaxed));
-            }
+        if let Some((index, cpu)) = &self.0.cpu
+            && *index < count
+        {
+            cpu.observe();
+            output[*index] = cpu.read();
         }
         count
     }
@@ -91,24 +205,30 @@ impl InstrumentScope {
 
 pub(crate) struct ScopeTiming {
     readback: InstrumentScope,
-    timer: CpuTimer,
+    timer: Option<CpuTimer>,
 }
 
 impl ScopeTiming {
-    pub(crate) fn new(scope: SynthScope) -> Self {
-        let (rate, has_mix_peak) = match scope {
-            SynthScope::Consort { rate, .. } => (rate, false),
-            SynthScope::Pentad { rate, .. } => (rate, true),
+    pub(crate) fn new(scope: SynthScope, device: &dyn VoiceEngine) -> Self {
+        let (length, cpu) = match scope {
+            SynthScope::Consort { rate, .. } => (7, Some((4, rate))),
+            SynthScope::Pentad { rate, .. } => (8, Some((5, rate))),
+            SynthScope::Keys(_) | SynthScope::Flux(_) => (SCALAR_SCOPE_VALUES, None),
+            SynthScope::Rhythm(_) => (RHYTHM_SCOPE_VALUES, None),
+            SynthScope::Aurora(_) => (AURORA_SCOPE_VALUES, None),
+            SynthScope::Mosaic => (MOSAIC_SCOPE_VALUES, None),
+            SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
         };
         let readback = InstrumentScope(Arc::new(ScopeState {
-            cpu: CpuReadback::default(),
-            has_mix_peak,
-            values: Default::default(),
+            cpu: cpu.map(|(index, _)| (index, CpuReadback::default())),
+            length,
+            values: std::array::from_fn(|_| AtomicU32::new(0)),
+            mosaic: matches!(scope, SynthScope::Mosaic).then(|| Box::new(MosaicScope::new())),
         }));
-        scope.publish(&readback.0, 0.0, [0.0; 2]);
+        scope.publish(&readback.0, device, 0.0, [0.0; 2]);
         Self {
             readback,
-            timer: CpuTimer::new(rate),
+            timer: cpu.map(|(_, rate)| CpuTimer::new(rate)),
         }
     }
 
@@ -117,24 +237,43 @@ impl ScopeTiming {
     }
 
     pub(crate) fn begin(&mut self, frames: usize) {
-        self.timer.begin(&self.readback.0.cpu, frames);
+        if let (Some(timer), Some((_, cpu))) = (&mut self.timer, &self.readback.0.cpu) {
+            timer.begin(cpu, frames);
+        }
     }
 
     pub(crate) fn finish(&self, device: &dyn VoiceEngine, output: &[Frame]) {
-        self.timer.finish(&self.readback.0.cpu);
+        if let (Some(timer), Some((_, cpu))) = (&self.timer, &self.readback.0.cpu) {
+            timer.finish(cpu);
+        }
         if let Some(scope) = device.synth_scope() {
-            let peaks = output.iter().fold([0.0_f32; 2], |[left, right], frame| {
-                [left.max(frame[0].abs()), right.max(frame[1].abs())]
-            });
-            let active = device.active_voices().unwrap_or_default() as f32;
-            scope.publish(&self.readback.0, active, peaks);
+            let active = if self.timer.is_some() {
+                device.active_voices().unwrap_or_default() as f32
+            } else {
+                0.0
+            };
+            let peaks = if self.timer.is_some()
+                || matches!(scope, SynthScope::Mosaic | SynthScope::Twin(_))
+            {
+                output.iter().fold([0.0_f32; 2], |[left, right], frame| {
+                    [left.max(frame[0].abs()), right.max(frame[1].abs())]
+                })
+            } else {
+                [0.0; 2]
+            };
+            scope.publish(&self.readback.0, device, active, peaks);
         }
     }
 
     pub(crate) fn reset(&mut self, device: &dyn VoiceEngine) {
-        self.timer.reset(&self.readback.0.cpu);
+        if let (Some(timer), Some((_, cpu))) = (&mut self.timer, &self.readback.0.cpu) {
+            timer.reset(cpu);
+        }
         if let Some(scope) = device.synth_scope() {
-            scope.publish(&self.readback.0, 0.0, [0.0; 2]);
+            if let Some(mosaic) = &self.readback.0.mosaic {
+                mosaic.peak.store(0, Relaxed);
+            }
+            scope.publish(&self.readback.0, device, 0.0, [0.0; 2]);
         }
     }
 }

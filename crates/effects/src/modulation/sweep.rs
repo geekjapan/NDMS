@@ -263,6 +263,9 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
         );
         let in_silent = silent(frames);
         if let Some(meter) = &mut self.meter {
+            if let Some(cycle) = lfo.anchor_cycle {
+                meter.cycle = cycle;
+            }
             meter.rate_hz = if sync >= 0.5 && lfo.spb > 0.0 {
                 self.sr / (lfo.spb * div)
             } else {
@@ -562,6 +565,10 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
         }
         self.sleep = Sleep::default();
         true
+    }
+
+    fn is_idle(&self) -> bool {
+        self.sleep.idle
     }
 
     fn tail_frames(&self) -> u64 {

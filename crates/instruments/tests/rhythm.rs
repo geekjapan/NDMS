@@ -96,6 +96,37 @@ fn all_eight_pads_match_isolated_native_hits() {
 }
 
 #[test]
+fn glue_meter_holds_peak_until_the_next_audio_block() {
+    let mut state = STATE.to_vec();
+    let parameters = REGISTRATIONS
+        .iter()
+        .find(|r| r.kind == 12)
+        .unwrap()
+        .parameters;
+    let glue = parameters.iter().position(|p| p.id == "glue").unwrap();
+    state[4 + glue * 4..][..4].copy_from_slice(&1.0f32.to_le_bytes());
+    let mut rhythm = new(Some(&state), Value::Null, 48000).unwrap();
+    let scope = rhythm.observe_synth_scope().unwrap();
+    let mut values = [0.0; 21];
+    rhythm.begin_part_block();
+    rhythm.process(&mut [[0.0; 2]; 2048], &[note(0, 36)]);
+    assert_eq!(scope.read(&mut values), 21);
+    let peak = values[4];
+    assert!(peak > 0.1);
+    let mut tail = vec![[0.0; 2]; 48000];
+    rhythm.process(&mut tail, &[]);
+    scope.read(&mut values);
+    assert!(values[4] >= peak);
+    rhythm.begin_part_block();
+    rhythm.process(&mut tail[..128], &[]);
+    scope.read(&mut values);
+    assert!(values[4] < peak);
+    rhythm.reset();
+    scope.read(&mut values);
+    assert_eq!(values[4], 0.0);
+}
+
+#[test]
 fn legacy_headers_recover_the_same_parameters_and_steps() {
     let registration = REGISTRATIONS.iter().find(|r| r.kind == 12).unwrap();
     assert_eq!(registration.parameters.len(), 95);

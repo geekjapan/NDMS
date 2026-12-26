@@ -162,7 +162,7 @@ fn duplicate_copies_keys_and_arp_routes_and_preserves_existing_cv_identity() {
 }
 
 #[test]
-fn remap_is_reversible_and_deleting_a_chain_disconnects_incoming_links() {
+fn remap_is_reversible_and_deleting_a_chain_marks_incoming_keys_missing() {
     let mut manifest = editable_manifest();
     let original = manifest.clone();
     let owner = LinkOwner::Track(0);
@@ -179,11 +179,13 @@ fn remap_is_reversible_and_deleting_a_chain_disconnects_incoming_links() {
     assert!(rack_bus["midiEffects"][0]["ccDestChain"].is_null());
     assert_eq!(rack_bus["automation"], json!([]));
     let external = &manifest["tracks"][1];
-    assert_eq!(external["devices"][0]["sidechainSource"], -1);
-    assert_eq!(external["devices"][0]["sidechainPart"], -1);
-    assert_eq!(external["nestedSidechains"], json!([]));
+    assert_eq!(external["devices"][0]["sidechainSource"], 0);
+    assert_eq!(external["devices"][0]["sidechainPart"], -2);
+    assert_eq!(external["nestedSidechains"][0]["source"], 0);
+    assert_eq!(external["nestedSidechains"][0]["part"], -2);
     assert_eq!(external["cvLinks"], json!([]));
-    assert_eq!(manifest["master"]["nestedSidechains"], json!([]));
+    assert_eq!(manifest["master"]["nestedSidechains"][0]["source"], 0);
+    assert_eq!(manifest["master"]["nestedSidechains"][0]["part"], -2);
 }
 
 #[test]

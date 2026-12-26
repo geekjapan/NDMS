@@ -11,11 +11,11 @@ use std::{
     },
 };
 
-use ndms_media::Audio;
+use ndms_media::{Audio, DiskAudio};
 use serde_json::Value;
 
 use crate::{
-    ClipError, ClipTempo, finite, interpolate, invalid, list,
+    ClipError, ClipTempo, finite, interpolate, interpolate_from, invalid, list,
     retained::RetainedWarpSource,
     sample_value, setting,
     stretch::{self, Mode},
@@ -68,12 +68,50 @@ struct Anchor {
     source_frame: f64,
 }
 
+#[derive(Clone)]
+pub(crate) enum WarpSource {
+    Memory(Arc<Audio>),
+    Disk(Arc<DiskAudio>),
+}
+
+impl WarpSource {
+    pub(crate) fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Memory(audio) => audio.sample_rate,
+            Self::Disk(audio) => audio.sample_rate,
+        }
+    }
+
+    pub(crate) fn frames(&self) -> usize {
+        match self {
+            Self::Memory(audio) => audio.frames.len(),
+            Self::Disk(audio) => audio.frames,
+        }
+    }
+
+    fn same_pcm(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Disk(a), Self::Disk(b)) => Arc::ptr_eq(a, b),
+            (Self::Memory(a), Self::Memory(b)) => {
+                a.sample_rate == b.sample_rate
+                    && (Arc::ptr_eq(a, b)
+                        || (a.frames.len() == b.frames.len()
+                            && a.frames
+                                .iter()
+                                .zip(&b.frames)
+                                .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Control-side DSP request for a single warp cache.
 #[derive(Clone)]
 pub struct WarpRequest {
     plan: WarpPlan,
     source_region: Range<f64>,
-    audio: Arc<Audio>,
+    audio: WarpSource,
     channels: u16,
     rate: u32,
     pitch: f32,
@@ -92,8 +130,8 @@ impl WarpRequest {
             && self.rate == other.rate
             && self.pitch == other.pitch
             && self.mode == other.mode
-            && self.audio.sample_rate == other.audio.sample_rate
-            && self.audio.frames.len() == other.audio.frames.len()
+            && self.audio.sample_rate() == other.audio.sample_rate()
+            && self.audio.frames() == other.audio.frames()
             && self.plan.cache_frames == other.plan.cache_frames
             && self.plan.anchors == other.plan.anchors
             && match (&self.plan.clock, &other.plan.clock) {
@@ -114,18 +152,7 @@ impl WarpRequest {
     }
 
     pub fn same_source_pcm(&self, other: &Self) -> bool {
-        self.channels == other.channels
-            && self.audio.sample_rate == other.audio.sample_rate
-            && (Arc::ptr_eq(&self.audio, &other.audio)
-                || (self.audio.frames.len() == other.audio.frames.len()
-                    && self
-                        .audio
-                        .frames
-                        .iter()
-                        .zip(&other.audio.frames)
-                        .all(|(a, b)| {
-                            a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits()
-                        })))
+        self.channels == other.channels && self.audio.same_pcm(&other.audio)
     }
 
     pub fn same_source_region(&self, other: &Self) -> bool {
@@ -155,7 +182,9 @@ impl WarpRequest {
     }
 
     pub fn requires_direct_repitch(&self) -> bool {
-        self.mode.is_none() && self.frames() > stretch::MAX_CACHE_FRAMES as u64
+        matches!(self.audio, WarpSource::Memory(_))
+            && self.mode.is_none()
+            && self.frames() > stretch::MAX_CACHE_FRAMES as u64
     }
 
     pub fn start(self) -> Result<WarpWork, ClipError> {
@@ -185,6 +214,7 @@ impl WarpRequest {
             request: self,
             stretch,
             repitch,
+            disk_input: DiskInput::default(),
         })
     }
 }
@@ -194,6 +224,42 @@ pub struct WarpWork {
     request: WarpRequest,
     stretch: Option<stretch::Work>,
     repitch: Vec<[f32; 2]>,
+    disk_input: DiskInput,
+}
+
+#[derive(Default)]
+struct DiskInput {
+    first: usize,
+    frames: Vec<[f32; 2]>,
+}
+
+impl DiskInput {
+    fn interpolate(&mut self, audio: &DiskAudio, source: f64) -> Result<[f32; 2], ClipError> {
+        let index = source.floor() as i64;
+        // Read the interpolation successor even if it crosses an input window.
+        let frame = index.max(0) as usize;
+        if frame < audio.frames
+            && (frame < self.first
+                || (frame + 1).min(audio.frames - 1) >= self.first + self.frames.len())
+        {
+            self.first = frame / crate::PAGE_FRAMES * crate::PAGE_FRAMES;
+            let count = (audio.frames - self.first).min(crate::PAGE_FRAMES + 1);
+            self.frames.resize(count, [0.0; 2]);
+            let read = audio
+                .read_frames(self.first, &mut self.frames)
+                .map_err(|error| invalid(format!("cannot read RePitch input: {error}")))?;
+            if read != count {
+                return Err(invalid("truncated RePitch input"));
+            }
+        }
+        Ok(interpolate_from(source, i64::MAX, |frame| {
+            (frame as usize)
+                .checked_sub(self.first)
+                .and_then(|offset| self.frames.get(offset))
+                .copied()
+                .unwrap_or([0.0; 2])
+        }))
+    }
 }
 
 impl WarpWork {
@@ -217,7 +283,13 @@ impl WarpWork {
                 .saturating_add(budget)
                 .min(plan.cache_frames as usize);
             for index in self.repitch.len()..end {
-                self.repitch.push(plan.repitch(audio, index as u64));
+                let sample = match audio {
+                    WarpSource::Memory(audio) => plan.repitch(audio, index as u64),
+                    WarpSource::Disk(audio) => self
+                        .disk_input
+                        .interpolate(audio, plan.repitch_source(index as u64, audio.frames))?,
+                };
+                self.repitch.push(sample);
             }
         }
         Ok(())
@@ -312,7 +384,7 @@ impl WarpPlayback {
         ),
         sample_rate: u32,
         source_region: Range<f64>,
-        source: (&Arc<Audio>, u16),
+        source: (WarpSource, u16),
         reversed: bool,
         deferred: Option<&mut dyn FnMut(WarpRequest) -> Result<Option<WarpCache>, ClipError>>,
     ) -> Result<(Self, Range<u64>, f64), ClipError> {
@@ -329,7 +401,7 @@ impl WarpPlayback {
         };
         let pitch = sample_value(clip, "pitchSemitones", 0.0)?;
 
-        let markers = markers(clip, source_region.clone(), audio.frames.len())?;
+        let markers = markers(clip, source_region.clone(), audio.frames())?;
         let total = markers.last().unwrap().position;
         let trim_end = finite(clip, "warpPlayEnd", 0.0)?;
         let trim_start = finite(clip, "warpPlayStart", 0.0)?;
@@ -432,32 +504,47 @@ impl WarpPlayback {
             clock,
             anchors: markers,
         };
-        let cache = if let Some(deferred) = deferred {
-            deferred(WarpRequest {
-                plan: plan.clone(),
-                source_region,
-                audio: Arc::clone(audio),
-                channels,
-                rate: sample_rate,
-                pitch,
-                mode,
-                shares_source_window: source_window.is_some(),
-            })?
-        } else {
-            None
+        let request = WarpRequest {
+            plan: plan.clone(),
+            source_region,
+            audio,
+            channels,
+            rate: sample_rate,
+            pitch,
+            mode,
+            shares_source_window: source_window.is_some(),
         };
-        let warp = match (cache, mode) {
-            (Some(cache), _) => Self::Deferred {
+        let cache = match deferred {
+            Some(deferred) => deferred(request.clone())?,
+            None => None,
+        };
+        let start_frame = plan.start_frame;
+        let warp = match (cache, mode, &request.audio) {
+            (Some(cache), _, _) => Self::Deferred {
                 cache,
-                start_frame: plan.start_frame,
+                start_frame,
                 reversed,
             },
-            (None, Some(mode)) => Self::Cached {
-                samples: stretch::render(audio, channels, sample_rate, pitch, mode, &plan)?,
-                start_frame: plan.start_frame,
+            (None, Some(mode), source) => Self::Cached {
+                samples: stretch::render(source, channels, sample_rate, pitch, mode, &plan)?,
+                start_frame,
                 reverse: plan.cache_reversed(),
             },
-            (None, None) => Self::RePitch(plan),
+            (None, None, WarpSource::Memory(_)) => Self::RePitch(plan),
+            (None, None, WarpSource::Disk(_)) => {
+                let mut work = request.start()?;
+                work.step(usize::MAX)?;
+                let cache = WarpCache::new(None, None);
+                cache.install(
+                    work.finish()
+                        .ok_or_else(|| invalid("missing RePitch output"))?,
+                );
+                Self::Deferred {
+                    cache,
+                    start_frame,
+                    reversed,
+                }
+            }
         };
         let length_beats = samples_per_beat.map_or(length_beats, |spb| (end - start) / spb);
         Ok((warp, start as u64..end as u64, length_beats))
@@ -471,7 +558,12 @@ impl WarpPlayback {
         }
     }
 
-    pub(crate) fn sample(&self, audio: &Audio, frame: u64, pcm: Option<&WarpPcm>) -> [f32; 2] {
+    pub(crate) fn sample(
+        &self,
+        audio: Option<&Audio>,
+        frame: u64,
+        pcm: Option<&WarpPcm>,
+    ) -> [f32; 2] {
         if let Self::Deferred {
             start_frame,
             reversed,
@@ -501,7 +593,7 @@ impl WarpPlayback {
 
     pub(crate) fn loop_sample(
         &self,
-        audio: &Audio,
+        audio: Option<&Audio>,
         mut progress: f64,
         pcm: Option<&WarpPcm>,
     ) -> Option<[f32; 2]> {
@@ -559,9 +651,9 @@ impl WarpPlayback {
         }
     }
 
-    fn cache_sample(&self, audio: &Audio, index: u64) -> [f32; 2] {
+    fn cache_sample(&self, audio: Option<&Audio>, index: u64) -> [f32; 2] {
         match self {
-            Self::RePitch(plan) => plan.repitch(audio, index),
+            Self::RePitch(plan) => plan.repitch(audio.expect("resident RePitch source"), index),
             Self::Cached { samples, .. } => samples[index as usize],
             Self::Deferred { .. } => unreachable!(),
         }
@@ -570,13 +662,16 @@ impl WarpPlayback {
 
 impl WarpPlan {
     fn repitch(&self, audio: &Audio, index: u64) -> [f32; 2] {
-        let source = self.stream_source_at(index as f64, audio.frames.len());
-        let source = if self.reverse_source() {
-            audio.frames.len() as f64 - 1.0 - source
+        interpolate(audio, self.repitch_source(index, audio.frames.len()))
+    }
+
+    fn repitch_source(&self, index: u64, frames: usize) -> f64 {
+        let source = self.stream_source_at(index as f64, frames);
+        if self.reverse_source() {
+            frames as f64 - 1.0 - source
         } else {
             source
-        };
-        interpolate(audio, source)
+        }
     }
 
     pub(crate) fn cache_reversed(&self) -> bool {

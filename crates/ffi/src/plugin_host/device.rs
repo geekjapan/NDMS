@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::borrow::Cow;
 use std::ffi::c_char;
 use std::fs::File;
 use std::io::Read;
@@ -125,6 +126,16 @@ fn read_blob(
     (bytes.len() <= limit).then_some(bytes)
 }
 
+fn twin_blob<'a>(document: &'a ProjectDocument, row: &Value) -> Option<Cow<'a, [u8]>> {
+    if let Some(bytes) = row["state"]
+        .as_str()
+        .and_then(|reference| document.staged_plugin_bytes(reference))
+    {
+        return Some(Cow::Borrowed(bytes));
+    }
+    read_blob(document, row, "state", BLOB_MAX).map(Cow::Owned)
+}
+
 fn strip_previews(state: &mut RackState) {
     fn clear(child: &mut Child) {
         child.preview.clear();
@@ -156,6 +167,13 @@ fn state_bytes(
             strip_previews(&mut parsed);
             return parsed.encode().ok();
         }
+    }
+    if matches!(target, Target::Instrument(_)) && target.kind(device) == Some(18) {
+        return ndms_instruments::twin_authoring::TwinProgram::read(
+            (!raw.is_empty()).then_some(raw.as_slice()),
+        )
+        .and_then(|program| program.capture_state())
+        .ok();
     }
     if raw.is_empty()
         && let Some(registration) = target.registration(device)
@@ -269,6 +287,14 @@ fn put_blob(
     bytes: &[u8],
     serial: Option<i32>,
 ) -> Result<ProjectDocument, NotaResult> {
+    if field == "state"
+        && !bytes.is_empty()
+        && let Target::Instrument(index) = target
+        && let Some(row) = target.read(document.manifest())
+        && target.kind(row) == Some(18)
+    {
+        return crate::track_instrument::twin::replace_state(document, index, bytes);
+    }
     let (document, reference) = if bytes.is_empty() {
         (document.clone(), None)
     } else {
@@ -363,9 +389,37 @@ pub unsafe extern "C" fn nota_plugin_set_state(
                 return Ok((document.clone(), ()));
             }
             let bytes = unsafe { std::slice::from_raw_parts(data, size) };
+            if let Target::Instrument(track) = target
+                && target.kind(device) == Some(5)
+            {
+                let edited = crate::instruments::aurora::apply_state(document, track, bytes)
+                    .map_err(|_| NotaResult::Unknown)?;
+                return Ok((edited, ()));
+            }
+            if matches!(target, Target::Instrument(_)) && target.kind(device) == Some(18) {
+                let Some(bytes) = ndms_instruments::twin_authoring::TwinProgram::from_instrument(
+                    document, device,
+                )
+                .and_then(|program| program.restored_state(bytes))
+                .map_err(|_| NotaResult::Unknown)?
+                else {
+                    return Ok((document.clone(), ()));
+                };
+                return Ok((put_blob(document, target, "state", &bytes, None)?, ()));
+            }
             validate_state(document, target, device, bytes, rate)?;
             Ok((put_blob(document, target, "state", bytes, None)?, ()))
-        })
+        })?;
+        if size > 0
+            && let Target::Instrument(index) = target
+            && target
+                .read(engine.document().manifest())
+                .and_then(|device| target.kind(device))
+                == Some(12)
+        {
+            engine.mark_rhythm_edit(index);
+        }
+        Ok(())
     })
 }
 
@@ -863,7 +917,7 @@ fn parameter_value(
         return crate::instruments::rhythm::read_param(document, index_track, track, index);
     }
     if registration.kind == 18 {
-        let bytes = read_blob(document, device, "state", BLOB_MAX)?;
+        let bytes = twin_blob(document, device)?;
         return Some(parameter::twin_value(&bytes, index).unwrap_or(parameter.default));
     }
     if matches!(registration.kind, 1 | 10)
@@ -884,6 +938,16 @@ pub extern "C" fn nota_plugin_param_get(
     device: i32,
     param: i32,
 ) -> f32 {
+    if device < 0
+        && let Some(value) = access(engine, None, None, |engine| {
+            engine.cached_renderer()?.instrument_automation_value(
+                engine.track_index(track)?,
+                usize::try_from(param).ok()?,
+            )
+        })
+    {
+        return value;
+    }
     with_parameter(
         engine,
         track,
@@ -905,30 +969,57 @@ pub extern "C" fn nota_plugin_param_set(
     value: f32,
 ) -> NotaResult {
     change(engine, |engine| {
-        let target = Target::new(engine, track, device).ok_or(NotaResult::InvalidArg)?;
-        let index = usize::try_from(param).map_err(|_| NotaResult::InvalidArg)?;
-        if !value.is_finite() {
-            return Err(NotaResult::InvalidArg);
-        }
-        let value = value.clamp(0.0, 1.0);
-        #[cfg(unix)]
-        if let Some(host) = runtime::attached(engine, track, device) {
-            let info = host
-                .info()
-                .parameters
-                .get(index)
-                .ok_or(NotaResult::InvalidArg)?;
-            let id = info.id;
-            let native = info.min + (info.max - info.min) * value;
-            host.set_parameter(id, native)
-                .map_err(|_| NotaResult::Unknown)?;
-            engine.hosted.invalidate();
-            return Ok(());
-        }
-        engine.edit_document(false, |document| {
-            Ok((put_parameter(document, target, track, index, value)?, ()))
-        })
+        set_parameter(engine, track, device, param, value)
     })
+}
+
+pub(crate) fn set_parameter(
+    engine: &mut Engine,
+    track: i32,
+    device: i32,
+    param: i32,
+    value: f32,
+) -> Result<(), NotaResult> {
+    let target = Target::new(engine, track, device).ok_or(NotaResult::InvalidArg)?;
+    let index = usize::try_from(param).map_err(|_| NotaResult::InvalidArg)?;
+    if !value.is_finite() {
+        return Err(NotaResult::InvalidArg);
+    }
+    let value = value.clamp(0.0, 1.0);
+    #[cfg(unix)]
+    if let Some(host) = runtime::attached(engine, track, device) {
+        let info = host
+            .info()
+            .parameters
+            .get(index)
+            .ok_or(NotaResult::InvalidArg)?;
+        let id = info.id;
+        let native = info.min + (info.max - info.min) * value;
+        host.set_parameter(id, native)
+            .map_err(|_| NotaResult::Unknown)?;
+        engine.hosted.invalidate();
+        return Ok(());
+    }
+    let document = put_parameter(engine.document(), target, track, index, value)?;
+    if std::ptr::eq(document.manifest(), engine.document().manifest()) {
+        return Ok(());
+    }
+    if let Target::Instrument(track) = target
+        && let Some(device) = target.read(engine.document().manifest())
+        && device["bypassed"].as_bool() != Some(true)
+        && let Some(registration) = target.registration(device)
+        && ndms_instruments::supports_live_parameter(registration.kind, index)
+    {
+        return engine.edit_instrument_parameter(
+            document,
+            ndms_engine::InstrumentParameterEdit {
+                track,
+                index,
+                value,
+            },
+        );
+    }
+    engine.edit_document(false, |_| Ok((document, ())))
 }
 
 pub(crate) fn instrument_parameter(
@@ -954,6 +1045,63 @@ pub(crate) fn instrument_parameter_index(
 ) -> Option<i32> {
     let target = Target::Instrument(track_index);
     let row = target.read(document.manifest())?;
+    builtin_parameter_index(target, row, id)
+}
+
+pub(crate) fn instrument_parameter_id(
+    document: &ProjectDocument,
+    track_index: usize,
+    parameter: usize,
+) -> Option<&'static str> {
+    let target = Target::Instrument(track_index);
+    let row = target.read(document.manifest())?;
+    if target
+        .kind(row)
+        .and_then(|kind| target.rack(kind))
+        .is_some()
+    {
+        return [
+            "macro1", "macro2", "macro3", "macro4", "macro5", "macro6", "macro7", "macro8",
+        ]
+        .get(parameter)
+        .copied();
+    }
+    Some(target.registration(row)?.parameters.get(parameter)?.id)
+}
+
+pub(crate) fn automation_parameter_index(
+    engine: &mut Engine,
+    track: i32,
+    slot: i32,
+    id: &str,
+) -> Option<i32> {
+    if id.is_empty() {
+        return None;
+    }
+    let target = Target::new(engine, track, slot)?;
+    let row = target.read(engine.document().manifest())?;
+    let kind = target.kind(row)?;
+    if kind < 0 {
+        #[cfg(unix)]
+        if let Some(host) = runtime::attached(engine, track, slot) {
+            let parameter = id.parse::<u32>().ok().and_then(|id| {
+                host.info()
+                    .parameters
+                    .iter()
+                    .position(|param| param.id == id)
+            });
+            return Some(parameter.map_or(-1, |index| index as i32));
+        }
+        return Some(-1);
+    }
+    if target.rack(kind).is_some() || target.registration(row).is_some() {
+        // The stable ID is retained even when the current device cannot resolve it.
+        return Some(builtin_parameter_index(target, row, id).unwrap_or(-1));
+    }
+    None
+}
+
+fn builtin_parameter_index(target: Target, row: &Value, id: &str) -> Option<i32> {
     if target
         .kind(row)
         .and_then(|kind| target.rack(kind))
@@ -996,6 +1144,27 @@ fn put_parameter(
     let device = target
         .read(document.manifest())
         .ok_or(NotaResult::InvalidArg)?;
+    if matches!(target, Target::Instrument(_))
+        && let Some(registration) = target.registration(device)
+        && registration.kind == 18
+    {
+        let parameter = registration
+            .parameters
+            .get(index)
+            .ok_or(NotaResult::InvalidArg)?;
+        let before = twin_blob(document, device).ok_or(NotaResult::Unknown)?;
+        if parameter::twin_value(&before, index).unwrap_or(parameter.default) == value {
+            return Ok(document.clone());
+        }
+        let bytes = ndms_instruments::with_parameter_value(
+            registration.kind,
+            (!before.is_empty()).then_some(before.as_ref()),
+            index,
+            value,
+        )
+        .map_err(|_| NotaResult::InvalidArg)?;
+        return put_blob(document, target, "state", &bytes, None);
+    }
     if parameter_value(document, target, device, track, index) == Some(value) {
         return Ok(document.clone());
     }

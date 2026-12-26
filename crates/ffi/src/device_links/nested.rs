@@ -48,17 +48,18 @@ fn matches_sidechain(value: &Value, host: i32, chain: i32, slot: i32) -> bool {
 
 fn read_key(engine: &Engine, track: i32, host: i32, chain: i32, slot: i32) -> Option<Key> {
     let node = bus(engine.document().manifest(), owner(engine, track)?);
-    sidechain_kind(engine, track, host, chain, slot)?;
+    let kind = sidechain_kind(engine, track, host, chain, slot)?;
     let mut key = if chain == -1 {
         key_fields(flat_child(node, slot)?, false)
     } else {
-        key_fields(
-            list(node, "nestedSidechains")
-                .iter()
-                .find(|row| matches_sidechain(row, host, chain, slot))
-                .unwrap_or(&Value::Null),
-            true,
-        )
+        let row = list(node, "nestedSidechains")
+            .iter()
+            .find(|row| matches_sidechain(row, host, chain, slot));
+        let mut key = key_fields(row.unwrap_or(&Value::Null), true);
+        if row.is_none() && slot >= 0 {
+            key.pre = i32::from(ndms_effects::builtin_default_sidechain_tap_pre(kind));
+        }
+        key
     };
     key.source = usize::try_from(key.source)
         .ok()

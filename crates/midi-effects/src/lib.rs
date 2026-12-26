@@ -439,8 +439,18 @@ impl MidiChain {
     /// Include the slowest authored rate on an automated Arp.
     pub fn tail_frames_with_arp_rate(
         &self,
+        max_note_beats: f64,
+        minimum_rate: Option<f32>,
+    ) -> Option<u64> {
+        self.tail_frames_with_arp_bounds(max_note_beats, minimum_rate, None)
+    }
+
+    /// Include the slowest rate and longest gate reached by an Arp's lanes.
+    pub fn tail_frames_with_arp_bounds(
+        &self,
         mut max_note_beats: f64,
         minimum_rate: Option<f32>,
+        maximum_gate: Option<f32>,
     ) -> Option<u64> {
         if !max_note_beats.is_finite() || max_note_beats < 0.0 {
             return None;
@@ -456,9 +466,10 @@ impl MidiChain {
             let extra = match device.settings.kind {
                 MidiEffectKind::Arpeggiator => {
                     let mut adjusted = [0.0; 127];
-                    let arp = if let Some(rate) = minimum_rate {
+                    let arp = if minimum_rate.is_some() || maximum_gate.is_some() {
                         adjusted.copy_from_slice(p);
-                        adjusted[0] = rate.min(p[0]);
+                        adjusted[0] = minimum_rate.map_or(p[0], |rate| rate.min(p[0]));
+                        adjusted[3] = maximum_gate.map_or(p[3], |gate| gate.max(p[3]));
                         &adjusted[..]
                     } else {
                         p

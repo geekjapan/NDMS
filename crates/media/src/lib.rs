@@ -4,7 +4,7 @@ mod resample;
 mod wav;
 
 use std::{fmt, io};
-pub use wav::WavReader;
+pub use wav::{DiskAudio, WavReader};
 
 /// Audio frames in left/right order. A decoded mono sample fills both channels.
 #[derive(Clone, Debug)]

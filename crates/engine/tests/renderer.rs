@@ -558,6 +558,33 @@ fn slot_queue_seek_and_cancel_have_exact_transition_frames() {
 }
 
 #[test]
+fn rolling_seek_keeps_session_launches_and_playing_slot_phase() {
+    let doc = midi_session_project(false);
+    let mut manifest = doc.manifest().clone();
+    manifest["session"]["scenes"][0] = json!({"index": 0});
+    let doc = doc.with_manifest(manifest).unwrap();
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    renderer.seek(12_000);
+    assert_eq!(
+        renderer.queue_scene_with_arrangement(0, false).unwrap(),
+        24_000
+    );
+
+    renderer.seek_while_playing(30_000, |_| panic!("queued scene stopped on seek"));
+    assert_eq!(renderer.pending_scene_frame(), Some(48_000));
+    renderer.seek_while_playing(0, |_| panic!("queued scene stopped on seek"));
+    assert_eq!(renderer.pending_scene_frame(), Some(0));
+    renderer.process(&mut [[0.0; 2]; 128]);
+
+    assert_eq!(renderer.active_slot(0), Some(0));
+    let phase = renderer.active_slot_position(0).unwrap();
+    renderer.seek_while_playing(20_000, |_| panic!("active slot stopped on seek"));
+    assert_eq!(renderer.active_slot(0), Some(0));
+    assert!((renderer.active_slot_position(0).unwrap() - phase).abs() < 1e-9);
+    assert!(!renderer.arrangement_active());
+}
+
+#[test]
 fn arrangement_loop_restarts_crossing_notes_without_partition_drift() {
     use ndms_engine::SceneError;
     let doc = midi_session_project(true);
@@ -1104,4 +1131,42 @@ fn slot_capture_survives_follow_in_the_same_render_callback() {
     let capture = superseded.capture.unwrap();
     assert!((capture.phase() - 0.01).abs() < 1e-9);
     assert_eq!(capture.gain(), 0.5);
+}
+
+#[test]
+fn keys_distortion_lane_changes_rendered_notes_after_the_step() {
+    let fixture = |automation: Value| {
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "tracks":[{"type":1, "instrument":{"kind":16}, "automation":automation,
+                    "midiClips":[{"startBeat":0, "lengthBeats":1, "notes":[
+                        {"pitch":57,"start":0,"length":0.3,"velocity":0.9}
+                    ]}]}]
+            }))
+            .unwrap()
+    };
+    let step = 1024.0 / 24_000.0;
+    let baseline = fixture(json!([]));
+    let automated = fixture(json!([{
+        "target":3,"deviceIndex":-1,"pluginParamId":"dist",
+        "points":[{"beat":0.0,"value":0.4},{"beat":step,"value":0.4},{"beat":step,"value":0.9}]
+    }]));
+    let render = |doc, block| {
+        Renderer::prepare(doc, RATE)
+            .unwrap()
+            .render(4096, block)
+            .unwrap()
+            .frames
+    };
+    let baseline = render(&baseline, 128);
+    let first = render(&automated, 73);
+    assert_pcm(&first[..1024], &baseline[..1024]);
+    assert!(
+        first[1024..]
+            .iter()
+            .zip(&baseline[1024..])
+            .any(|(a, b)| (a[0] - b[0]).abs() > 0.01)
+    );
+    assert_pcm(&first, &render(&automated, 512));
 }

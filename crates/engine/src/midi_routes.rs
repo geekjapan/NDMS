@@ -2,7 +2,7 @@
 // One-hop MIDI fan-in semantics adapted from Nota's RenderMidiAndSynth.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 
 use crate::RenderError;
 
@@ -54,7 +54,7 @@ impl MidiRoutes {
             .iter()
             .map(|input| {
                 (!input.is_empty())
-                    .then(|| NoteOwners::new(wire_capacity))
+                    .then(|| NoteOwners::new(wire_capacity, input.len()))
                     .transpose()
             })
             .collect::<Result<_, _>>()?;
@@ -74,12 +74,25 @@ impl MidiRoutes {
         &mut self.own
     }
 
+    pub(super) fn is_receiver(&self, track: usize) -> bool {
+        !self.inputs[track].is_empty()
+    }
+
+    pub(super) fn has_inputs(&self) -> bool {
+        self.inputs.iter().any(|inputs| !inputs.is_empty())
+    }
+
     pub(super) fn participates(&self, track: usize) -> bool {
         self.own[track].is_some()
     }
 
+    pub(super) fn continue_notes_from(&mut self, previous: &mut Self, track: usize) {
+        std::mem::swap(&mut self.notes[track], &mut previous.notes[track]);
+    }
+
     pub(super) fn reset(&mut self, preserve_live: bool) {
         for owner in self.notes.iter_mut().flatten() {
+            owner.pedals.clear();
             owner
                 .held
                 .retain(|note| preserve_live && note.raw_id & LIVE_NOTE_ID != 0);
@@ -138,17 +151,20 @@ struct RoutedNote {
     role: u16,
     channel: u8,
     held: bool,
+    expression: [Option<f32>; 3],
 }
 
 struct NoteOwners {
     held: Vec<RoutedNote>,
+    pedals: Vec<(usize, u8)>,
     next: u64,
 }
 
 impl NoteOwners {
-    fn new(capacity: usize) -> Result<Self, RenderError> {
+    fn new(capacity: usize, sources: usize) -> Result<Self, RenderError> {
         Ok(Self {
             held: allocated(capacity)?,
+            pedals: allocated(sources * 3)?,
             next: 1,
         })
     }
@@ -170,6 +186,7 @@ impl NoteOwners {
                     channel: event.channel,
                     role: event.role,
                     held: true,
+                    expression: [None; 3],
                 };
                 event.kind = MidiEventKind::NoteOn {
                     note_id: voice_id,
@@ -188,7 +205,7 @@ impl NoteOwners {
                 pitch,
                 velocity,
             } => {
-                if let Some(note) = self.held.iter_mut().find(|note| {
+                if let Some(index) = self.held.iter().position(|note| {
                     note.held
                         && note.source == source
                         && note.raw_id == note_id
@@ -196,10 +213,34 @@ impl NoteOwners {
                         && note.channel == event.channel
                         && note.role == event.role
                 }) {
-                    note.held = false;
-                    self.release(pitch, event, velocity, merged)
+                    let was_current = self.current(pitch) == Some(index);
+                    self.held[index].held = false;
+                    self.release(pitch, event, velocity, was_current, merged)
                 } else {
                     true
+                }
+            }
+            MidiEventKind::ControlChange {
+                controller: controller @ (64 | 66 | 67),
+                value,
+            } => {
+                let owner = (source, controller);
+                let prior = self.pedals.iter().position(|held| *held == owner);
+                if value >= 64 {
+                    if prior.is_some() {
+                        return true;
+                    }
+                    let already_held = self.pedals.iter().any(|&(_, cc)| cc == controller);
+                    if !push_bounded(&mut self.pedals, owner) {
+                        return false;
+                    }
+                    already_held || push_bounded(merged, event)
+                } else {
+                    if let Some(index) = prior {
+                        self.pedals.swap_remove(index);
+                    }
+                    self.pedals.iter().any(|&(_, cc)| cc == controller)
+                        || push_bounded(merged, event)
                 }
             }
             MidiEventKind::AllNotesOff => {
@@ -210,10 +251,33 @@ impl NoteOwners {
                         pitches[note.pitch as usize] = true;
                     }
                 }
-                pitches
-                    .into_iter()
-                    .enumerate()
-                    .all(|(pitch, release)| !release || self.release(pitch as u8, event, 0, merged))
+                for controller in [64, 66, 67] {
+                    let Some(index) = self
+                        .pedals
+                        .iter()
+                        .position(|owner| *owner == (source, controller))
+                    else {
+                        continue;
+                    };
+                    self.pedals.swap_remove(index);
+                    if !self.pedals.iter().any(|&(_, cc)| cc == controller)
+                        && !push_bounded(
+                            merged,
+                            MidiEvent {
+                                kind: MidiEventKind::ControlChange {
+                                    controller,
+                                    value: 0,
+                                },
+                                ..event
+                            },
+                        )
+                    {
+                        return false;
+                    }
+                }
+                pitches.into_iter().enumerate().all(|(pitch, release)| {
+                    !release || self.release(pitch as u8, event, 0, true, merged)
+                })
             }
             MidiEventKind::Expression {
                 note_id,
@@ -221,25 +285,40 @@ impl NoteOwners {
                 dimension,
                 value,
             } => {
-                if let Some(note) = self.held.iter().rfind(|note| {
-                    note.held
-                        && note.source == source
-                        && note.raw_id == note_id
-                        && note.pitch == pitch
-                }) {
+                let owns_note =
+                    |note: &RoutedNote| note.held && note.source == source && note.pitch == pitch;
+                let index = self
+                    .held
+                    .iter()
+                    .rposition(|note| owns_note(note) && note.raw_id == note_id)
+                    .or_else(|| {
+                        (note_id & LIVE_NOTE_ID != 0)
+                            .then(|| self.held.iter().rposition(owns_note))
+                            .flatten()
+                    });
+                if let Some(index) = index {
+                    let note = &mut self.held[index];
+                    note.expression[dimension as usize] = Some(value);
                     event.kind = MidiEventKind::Expression {
                         note_id: note.voice_id,
                         pitch,
                         dimension,
                         value,
                     };
-                    push_bounded(merged, event)
-                } else {
-                    true
+                    if self.current(pitch) == Some(index) {
+                        return push_bounded(merged, event);
+                    }
                 }
+                true
             }
             _ => push_bounded(merged, event),
         }
+    }
+
+    fn current(&self, pitch: u8) -> Option<usize> {
+        self.held
+            .iter()
+            .rposition(|note| note.held && note.pitch == pitch)
     }
 
     fn release(
@@ -247,14 +326,38 @@ impl NoteOwners {
         pitch: u8,
         event: MidiEvent,
         velocity: u8,
+        restore: bool,
         merged: &mut Vec<MidiEvent>,
     ) -> bool {
-        if self
-            .held
-            .iter()
-            .any(|note| note.held && note.pitch == pitch)
-        {
-            return true;
+        if let Some(index) = self.current(pitch) {
+            let note = &self.held[index];
+            return !restore
+                || [
+                    ExpressionDimension::Pitch,
+                    ExpressionDimension::Pressure,
+                    ExpressionDimension::Timbre,
+                ]
+                .into_iter()
+                .zip(note.expression)
+                .all(|(dimension, value)| {
+                    value.is_none_or(|value| {
+                        push_bounded(
+                            merged,
+                            MidiEvent {
+                                track: note.source,
+                                channel: note.channel,
+                                role: note.role,
+                                kind: MidiEventKind::Expression {
+                                    note_id: note.voice_id,
+                                    pitch,
+                                    dimension,
+                                    value,
+                                },
+                                ..event
+                            },
+                        )
+                    })
+                });
         }
 
         // Each onset reaches the instrument. When the pitch's last owner lifts,
@@ -281,5 +384,105 @@ impl NoteOwners {
             false
         });
         complete
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routed_switch_stays_down_until_the_last_source_releases() {
+        let mut owners = NoteOwners::new(4, 2).unwrap();
+        let mut merged = Vec::with_capacity(4);
+        for (source, value) in [(0, 127), (1, 127), (0, 0), (1, 0)] {
+            assert!(owners.apply(
+                source,
+                MidiEvent {
+                    frame_offset: 0,
+                    track: source,
+                    role: 0,
+                    channel: 0,
+                    kind: MidiEventKind::ControlChange {
+                        controller: 64,
+                        value
+                    },
+                },
+                &mut merged
+            ));
+        }
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0].kind,
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value: 127
+            }
+        );
+        assert_eq!(
+            merged[1].kind,
+            MidiEventKind::ControlChange {
+                controller: 64,
+                value: 0
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_current_source_expresses_a_shared_pitch() {
+        let mut owners = NoteOwners::new(8, 2).unwrap();
+        let mut out = Vec::with_capacity(8);
+        let on = MidiEventKind::NoteOn {
+            note_id: 1,
+            pitch: 60,
+            velocity: 100,
+        };
+        let bend = |value| MidiEventKind::Expression {
+            note_id: 1,
+            pitch: 60,
+            dimension: ExpressionDimension::Pitch,
+            value,
+        };
+        let mut push = |source, kind| {
+            out.clear();
+            assert!(owners.apply(
+                source,
+                MidiEvent {
+                    track: source,
+                    channel: 0,
+                    role: 0,
+                    frame_offset: 0,
+                    kind,
+                },
+                &mut out
+            ));
+            out.first().map(|event| event.kind)
+        };
+        push(0, on);
+        push(1, on);
+        assert_eq!(push(0, bend(-7.0)), None);
+        assert!(matches!(
+            push(1, bend(7.0)),
+            Some(MidiEventKind::Expression {
+                note_id: 2,
+                value: 7.0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            push(
+                1,
+                MidiEventKind::NoteOff {
+                    note_id: 1,
+                    pitch: 60,
+                    velocity: 0
+                }
+            ),
+            Some(MidiEventKind::Expression {
+                note_id: 1,
+                value: -7.0,
+                ..
+            })
+        ));
     }
 }

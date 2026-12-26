@@ -151,7 +151,11 @@ pub(crate) fn add_audio_effect(
             .iter()
             .map(|parameter| parameter.default)
             .collect();
-        rows.push(json!({"builtinKind":kind,"params":defaults,"bypassed":false}));
+        let mut row = json!({"builtinKind":kind,"params":defaults,"bypassed":false});
+        if ndms_effects::builtin_default_sidechain_tap_pre(kind) {
+            row["sidechainTapPre"] = json!(true);
+        }
+        rows.push(row);
         Ok(index)
     })
 }
@@ -684,8 +688,7 @@ fn set_instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), Nota
         return engine.edit_document(true, |doc| {
             let (doc, reference) = stage_rack(doc, &rack)?;
             let mut manifest = doc.manifest().clone();
-            let track = node.get_mut(&mut manifest);
-            replace_instrument(track, json!({"kind":kind,"state":reference}));
+            replace_instrument(&mut manifest, node, json!({"kind":kind,"state":reference}));
             Ok((
                 doc.with_manifest(manifest)
                     .map_err(|_| NotaResult::InvalidArg)?,
@@ -701,18 +704,49 @@ fn set_instrument(engine: &mut Engine, track: i32, kind: i32) -> Result<(), Nota
         return Err(NotaResult::Unknown);
     }
     structural_manifest(engine, |manifest| {
-        let node = node.get_mut(manifest);
         let instrument = match kind {
             1 => json!({"kind":1,"sampler":{"sample":"","rootNote":60,"loop":false,"params":[]}}),
             20 => crate::custom::empty_row(ndms_custom::Kind::Instrument),
             _ => json!({"kind":kind}),
         };
-        replace_instrument(node, instrument);
+        replace_instrument(manifest, node, instrument);
         Ok(())
     })
 }
 
-fn replace_instrument(track: &mut Value, instrument: Value) {
+fn replace_instrument(manifest: &mut Value, node: Node, instrument: Value) {
+    if let Node::Track(source) = node {
+        let retire = |bus: &mut Value| {
+            let mark = |row: &mut Value, from, part| {
+                if row[from].as_u64() == Some(source as u64) && row[part].as_u64().is_some() {
+                    row[part] = json!(-2);
+                }
+            };
+            if let Some(instrument) = bus.get_mut("instrument") {
+                mark(instrument, "sidechainSource", "sidechainPart");
+            }
+            if let Some(effects) = bus.get_mut("devices").and_then(Value::as_array_mut) {
+                for effect in effects {
+                    mark(effect, "sidechainSource", "sidechainPart");
+                }
+            }
+            if let Some(routes) = bus
+                .get_mut("nestedSidechains")
+                .and_then(Value::as_array_mut)
+            {
+                for route in routes {
+                    mark(route, "source", "part");
+                }
+            }
+        };
+        if let Some(tracks) = manifest["tracks"].as_array_mut() {
+            tracks.iter_mut().for_each(retire);
+        }
+        if let Some(master) = manifest.get_mut("master") {
+            retire(master);
+        }
+    }
+    let track = node.get_mut(manifest);
     track["instrument"] = instrument;
     if let Some(lanes) = track.get_mut("automation").and_then(Value::as_array_mut) {
         lanes.retain(|lane| {

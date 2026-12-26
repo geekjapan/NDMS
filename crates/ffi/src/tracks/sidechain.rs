@@ -2,17 +2,15 @@
 // Sidechain address and settings contract follows Nota EngineRouting.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::collections::HashSet;
 use std::ptr;
 
-use super::{tracks, validate_routes};
+use super::validate_routes;
 use crate::{
     NotaEngine, NotaResult, access,
+    device_links::{SIDECHAIN_CAPACITY, sidechain_routes},
     state::{Engine, MASTER_TRACK_ID},
 };
 use serde_json::{Value, json};
-
-const CAPACITY: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Destination {
@@ -22,6 +20,7 @@ struct Destination {
     kind: i32,
     slot: i32,
     builtin: i32,
+    midi_key: bool,
 }
 
 impl Destination {
@@ -40,22 +39,35 @@ impl Destination {
         };
         let layout = engine.document().manifest();
         let row = owner.map_or(&layout["master"], |index| &layout["tracks"][index]);
-        let builtin = match chain {
+        let (builtin, midi_key) = match chain {
             -1 if kind == 0 && slot == -1 && owner.is_some() && row["type"].as_i64() == Some(1) => {
-                row["instrument"]["kind"].as_i64().unwrap_or(0)
+                (row["instrument"]["kind"].as_i64().unwrap_or(0), false)
             }
             -1 if kind == 1 && slot >= 0 => {
                 let device = row["devices"].get(slot as usize)?;
-                device["builtinKind"].as_i64().unwrap_or(0)
+                let builtin = device["builtinKind"].as_i64().unwrap_or(0);
+                let midi_key = ndms_effects::builtin_midi_key_mode(builtin as u32, |index| {
+                    device["params"][index].as_f64().map(|value| value as f32)
+                })
+                .is_some();
+                (builtin, midi_key)
             }
             0.. => {
                 let state = crate::rack::read_rack(engine, id, rack).ok()?;
                 let chain = state.chains.get(chain as usize)?;
-                i64::from(match kind {
-                    0 if slot == -1 => chain.instrument.kind,
-                    1 if slot >= 0 => chain.effects.get(slot as usize)?.kind,
+                match kind {
+                    0 if slot == -1 => (i64::from(chain.instrument.kind), false),
+                    1 if slot >= 0 => {
+                        let leaf = chain.effects.get(slot as usize)?;
+                        let midi_key =
+                            ndms_effects::builtin_midi_key_mode(leaf.kind as u32, |index| {
+                                leaf.params.get(index).copied()
+                            })
+                            .is_some();
+                        (i64::from(leaf.kind), midi_key)
+                    }
                     _ => return None,
-                })
+                }
             }
             _ => return None,
         };
@@ -69,6 +81,7 @@ impl Destination {
             kind,
             slot,
             builtin: i32::try_from(builtin).ok()?,
+            midi_key,
         })
     }
 
@@ -79,7 +92,7 @@ impl Destination {
         if self.builtin < 0 {
             return 0;
         }
-        if ndms_effects::builtin_accepts_midi_key(self.builtin as u32) {
+        if self.midi_key {
             return 2;
         }
         i32::from(ndms_effects::builtin_accepts_sidechain(self.builtin as u32).unwrap_or(false))
@@ -130,7 +143,12 @@ impl Destination {
             pre: i32::from(
                 node[field("sidechainTapPre", "tapPre")]
                     .as_bool()
-                    .unwrap_or(false),
+                    .unwrap_or_else(|| {
+                        nested
+                            && node.is_null()
+                            && self.kind == 1
+                            && ndms_effects::builtin_default_sidechain_tap_pre(self.builtin)
+                    }),
             ),
             gain: node[field("sidechainGain", "gainDb")]
                 .as_f64()
@@ -276,7 +294,7 @@ pub extern "C" fn nota_routing_set_sidechain(
         let mut full = false;
         let result = engine.edit_manifest(|manifest| {
             destination.write(manifest, source_index, settings)?;
-            if !fits(manifest) {
+            if sidechain_routes(manifest).len() > SIDECHAIN_CAPACITY {
                 full = true;
                 return Err(NotaResult::InvalidArg);
             }
@@ -290,41 +308,6 @@ pub extern "C" fn nota_routing_set_sidechain(
             -1
         }
     })
-}
-
-fn fits(manifest: &Value) -> bool {
-    let mut used = HashSet::new();
-    for bus in tracks(manifest)
-        .iter()
-        .chain(std::iter::once(&manifest["master"]))
-    {
-        for fx in bus["devices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(std::iter::once(&bus["instrument"]))
-        {
-            if let Some(source) = fx["sidechainSource"].as_u64() {
-                used.insert((source, fx["sidechainPart"].as_i64().unwrap_or(-1)));
-            }
-        }
-        for route in bus["nestedSidechains"].as_array().into_iter().flatten() {
-            let part = route["part"].as_i64().unwrap_or(-1);
-            if let Some(source) = route["source"].as_u64()
-                && part >= -1
-            {
-                used.insert((source, part));
-            }
-        }
-        if bus["monitor"].as_bool() == Some(true)
-            && let Some(source) = bus["recordInput"]
-                .as_u64()
-                .and_then(|encoded| encoded.checked_sub(2))
-        {
-            used.insert((source, -1));
-        }
-    }
-    used.len() <= CAPACITY
 }
 
 /// # Safety

@@ -11,6 +11,7 @@ mod sampler_state;
 mod sidechain;
 mod sounding;
 mod sources;
+pub(crate) mod twin;
 
 use std::{
     ffi::{CStr, c_char},
@@ -181,6 +182,28 @@ pub unsafe extern "C" fn nota_track_instrument_set_state_undoable(
             if !REGISTRATIONS.iter().any(|device| device.kind == kind) {
                 return Err(BAD);
             }
+            if kind == 5 {
+                return engine.edit_document(true, |document| {
+                    let edited = crate::instruments::aurora::apply_state(document, index, bytes)?;
+                    Ok((edited, ()))
+                });
+            }
+            let restored;
+            let bytes = if kind == 18 {
+                let Some(state) = ndms_instruments::twin_authoring::TwinProgram::from_instrument(
+                    engine.document(),
+                    instrument,
+                )
+                .and_then(|program| program.restored_state(bytes))
+                .map_err(|_| BAD)?
+                else {
+                    return Ok(());
+                };
+                restored = state;
+                restored.as_slice()
+            } else {
+                bytes
+            };
             let mut validation = instrument.clone();
             validation["bypassed"] = json!(false);
             Instrument::prepare_with_state(
@@ -191,6 +214,9 @@ pub unsafe extern "C" fn nota_track_instrument_set_state_undoable(
             )
             .map_err(|_| BAD)?;
             engine.edit_document(true, |document| {
+                if kind == 18 {
+                    return Ok((twin::replace_state(document, index, bytes)?, ()));
+                }
                 let (staged, reference) = document.with_plugin_state(bytes).map_err(|_| BAD)?;
                 let mut manifest = staged.manifest().clone();
                 manifest["tracks"][index]["instrument"]["state"] = json!(reference);

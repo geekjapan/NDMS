@@ -3598,6 +3598,8 @@ mod external_midi;
 #[path = "loopback/presets.rs"]
 mod library_presets;
 
+#[path = "loopback/device_contract.rs"]
+mod device_contract;
 #[path = "loopback/device_ops.rs"]
 mod device_ops;
 

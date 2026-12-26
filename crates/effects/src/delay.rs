@@ -448,6 +448,10 @@ impl Processor for Delay {
         self.spb = 0.0;
     }
 
+    fn is_idle(&self) -> bool {
+        self.params[11] < 0.5 && self.sleep.idle
+    }
+
     fn tail_frames(&self) -> u64 {
         if self.params[11] >= 0.5 {
             return u64::MAX;

@@ -59,6 +59,7 @@ struct Launch {
 #[derive(Clone, Copy)]
 struct SceneBoundary {
     launch: Launch,
+    quantum: f64,
     apply_clock: bool,
 }
 
@@ -72,6 +73,7 @@ enum LaunchOrigin {
 #[derive(Clone, Copy)]
 struct TrackLaunch {
     timing: Launch,
+    quantum: f64,
     origin: LaunchOrigin,
     committed: bool,
     slot: Option<usize>,
@@ -585,6 +587,7 @@ impl MidiPlayer {
             track,
             TrackLaunch {
                 timing: Launch { scene, beat },
+                quantum,
                 origin: LaunchOrigin::Slot,
                 committed: false,
                 slot: Some(slot),
@@ -703,6 +706,7 @@ impl MidiPlayer {
             track,
             TrackLaunch {
                 timing: Launch { scene, beat },
+                quantum,
                 origin,
                 committed: false,
                 slot: None,
@@ -813,6 +817,7 @@ impl MidiPlayer {
                     scene,
                     beat: self.launch_beat(beat, quant),
                 },
+                quantum: quant,
                 origin: LaunchOrigin::Scene,
                 committed: false,
                 slot,
@@ -826,6 +831,7 @@ impl MidiPlayer {
                 scene,
                 beat: scene_beat,
             },
+            quantum: force_global.unwrap_or(self.quant),
             apply_clock: true,
         });
         Ok(self.clock().frame(first, 0.0).max(self.position))
@@ -932,9 +938,57 @@ impl MidiPlayer {
 
     /// Wrap the Arrangement clock without resetting clip-local phase or held Session voices.
     pub fn wrap_session(&mut self, landing: u64) {
+        let (beat, _) = self.move_session_clock(landing, false);
+        for request in self.launches.iter_mut().flatten() {
+            request.timing.beat = beat;
+        }
+        if let Some(request) = &mut self.pending_scene {
+            request.beat = beat;
+        }
+        if let Some(boundary) = &mut self.pending_scene_clock {
+            boundary.launch.beat = beat;
+        }
+    }
+
+    /// Move the Arrangement playhead while preserving Session clip phase and launch requests.
+    pub fn seek_session(&mut self, frame: u64) {
+        let (beat, delta) = self.move_session_clock(frame, true);
+        for (launch, repeat) in self.launches.iter_mut().zip(&mut self.repeats) {
+            if let Some(launch) = launch {
+                let boundary = quantize(beat, launch.quantum);
+                if let Some(repeat) = repeat {
+                    repeat.beat += boundary - (launch.timing.beat + delta);
+                }
+                launch.timing.beat = boundary;
+            }
+        }
+        if let Some(request) = self.pending_scene {
+            let boundary = self
+                .pending_scene_clock
+                .map_or(self.quant, |row| row.quantum);
+            let next = self
+                .first_scene_track_beat(request.scene)
+                .unwrap_or_else(|| quantize(beat, boundary));
+            self.pending_scene = Some(Launch {
+                beat: next,
+                ..request
+            });
+        }
+        if let Some(boundary) = &mut self.pending_scene_clock {
+            boundary.launch.beat = quantize(beat, boundary.quantum);
+        }
+    }
+
+    fn move_session_clock(&mut self, frame: u64, preserve_scene_tempo: bool) -> (f64, f64) {
         let before = self.beat();
-        self.set_arrangement_position(landing);
+        let tempo = self.scene_bpm;
+        self.set_arrangement_position(frame);
         let beat = self.beat();
+        if preserve_scene_tempo && tempo.is_some() {
+            self.scene_bpm = tempo;
+            self.anchor_frame = frame;
+            self.anchor_beat = beat;
+        }
         let delta = beat - before;
         for source in &mut self.sources {
             if let Source::Slot {
@@ -952,19 +1006,11 @@ impl MidiPlayer {
         for repeat in self.repeats.iter_mut().flatten() {
             repeat.beat += delta;
         }
-        for request in self.launches.iter_mut().flatten() {
-            request.timing.beat = beat;
-        }
-        if let Some(request) = &mut self.pending_scene {
-            request.beat = beat;
-        }
-        if let Some(boundary) = &mut self.pending_scene_clock {
-            boundary.launch.beat = beat;
-        }
         if let Some(follow) = &mut self.scene_follow {
             follow.beat += delta;
         }
         self.session_seam = true;
+        (beat, delta)
     }
 
     pub fn has_articulation_holds(&self) -> bool {

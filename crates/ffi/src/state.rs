@@ -2,21 +2,22 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::CString,
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicI64, Ordering},
     },
 };
 
 use ndms_engine::{
-    EffectId, NodeId, PanLaw, Renderer, ScopeObserver, StreamingPolicy, ValueObserver,
+    EffectId, InstrumentParameterEdit, ModulatorObservers, NodeId, PanLaw, Renderer, ScopeObserver,
+    ScopeSample, StreamingPolicy, ValueObserver,
 };
 use ndms_instruments::{MosaicSourceKey, MosaicZoneAsset};
-use ndms_media::{Audio, WavReader};
+use ndms_media::{Audio, DiskAudio};
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
@@ -52,6 +53,7 @@ pub(crate) fn allocate_sample_id() -> Result<i64, NotaResult> {
 struct Track {
     id: i32,
     structural_revision: u64,
+    rhythm_revision: u32,
     mute_before_solo: bool,
     orphaned_main_output: Option<i32>,
     orphaned_midi_sources: Vec<(usize, i32)>,
@@ -66,30 +68,36 @@ pub(crate) struct SampleAsset {
 
 pub(crate) enum SampleStorage {
     Memory(Arc<Audio>),
-    Disk {
-        reader: Mutex<WavReader>,
-        frames: usize,
-        sample_rate: u32,
-    },
+    Disk(
+        Arc<DiskAudio>,
+        Arc<crate::sample_loading::overview::Overview>,
+    ),
 }
 
 impl SampleAsset {
     pub(crate) fn frame_count(&self) -> usize {
         match &self.storage {
             SampleStorage::Memory(audio) => audio.frames.len(),
-            SampleStorage::Disk { frames, .. } => *frames,
+            SampleStorage::Disk(audio, _) => audio.frames,
         }
     }
 
     pub(crate) fn sample_rate(&self) -> u32 {
         match &self.storage {
             SampleStorage::Memory(audio) => audio.sample_rate,
-            SampleStorage::Disk { sample_rate, .. } => *sample_rate,
+            SampleStorage::Disk(audio, _) => audio.sample_rate,
         }
     }
 
     pub(crate) fn is_streaming(&self) -> bool {
-        matches!(&self.storage, SampleStorage::Disk { .. })
+        matches!(&self.storage, SampleStorage::Disk(..))
+    }
+
+    pub(crate) fn overview(&self) -> Option<&crate::sample_loading::overview::Overview> {
+        match &self.storage {
+            SampleStorage::Memory(_) => None,
+            SampleStorage::Disk(_, overview) => Some(overview),
+        }
     }
 
     pub(crate) fn resident_bytes(&self) -> usize {
@@ -98,7 +106,7 @@ impl SampleAsset {
                 .frames
                 .capacity()
                 .saturating_mul(size_of::<[f32; 2]>()),
-            SampleStorage::Disk { .. } => 0,
+            SampleStorage::Disk(_, overview) => overview.resident_bytes(),
         }
     }
 
@@ -111,7 +119,7 @@ impl SampleAsset {
         }
         match &self.storage {
             SampleStorage::Memory(audio) => Ok(Cow::Borrowed(&audio.frames[range])),
-            SampleStorage::Disk { .. } => {
+            SampleStorage::Disk(..) => {
                 let mut frames = Vec::new();
                 frames
                     .try_reserve_exact(range.len())
@@ -138,9 +146,7 @@ impl SampleAsset {
                 }
                 Ok(length)
             }
-            SampleStorage::Disk { reader, .. } => reader
-                .lock()
-                .map_err(|_| NotaResult::Unknown)?
+            SampleStorage::Disk(audio, _) => audio
                 .read_frames(start, out)
                 .map_err(|_| NotaResult::Unknown),
         }
@@ -178,15 +184,13 @@ enum RendererHandoff {
 enum SoundEdit {
     Clips,
     Instrument(usize),
+    InstrumentParameter(InstrumentParameterEdit),
 }
 
-impl SoundEdit {
-    fn instrument(self) -> Option<usize> {
-        match self {
-            Self::Clips => None,
-            Self::Instrument(track) => Some(track),
-        }
-    }
+enum PendingEdit<'a> {
+    ModulatorAdded,
+    Sample(&'a SampleAsset),
+    InstrumentParameter(InstrumentParameterEdit),
 }
 
 struct RackCheckpoint {
@@ -215,8 +219,10 @@ pub(crate) struct Engine {
     section_names: Vec<Option<CString>>,
     tempo: TempoMap,
     renderer: Option<Renderer>,
+    continued_scope_history: Option<(u64, Vec<ModulatorObservers>)>,
     gate_renderer: Option<RendererHandoff>,
     simulated_hybrid_revision: Option<u64>,
+    simulated_device: bool,
     insert_continuation: Option<(Renderer, EffectId, ndms_engine::InsertContinuation)>,
     rate: u32,
     position: ClockPosition,
@@ -233,6 +239,7 @@ pub(crate) struct Engine {
     pub(crate) sample_loading: crate::sample_loading::SampleLoading,
     pub(crate) warp_build: crate::warp_auto::build::WarpBuild,
     pub(crate) audition_cache: crate::audition::AuditionCache,
+    pub(crate) twin_editors: HashMap<u64, crate::track_instrument::twin::Editor>,
     pub(crate) mosaic_status: crate::track_instrument::mosaic::MosaicStatusCache,
     pub(crate) runtime: crate::runtime::Runtime,
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
@@ -278,8 +285,10 @@ impl Engine {
             section_names: Vec::new(),
             tempo,
             renderer: None,
+            continued_scope_history: None,
             gate_renderer: None,
             simulated_hybrid_revision: None,
+            simulated_device: false,
             insert_continuation: None,
             rate: DEFAULT_RATE,
             position: ClockPosition::default(),
@@ -296,6 +305,7 @@ impl Engine {
             sample_loading: crate::sample_loading::SampleLoading::default(),
             warp_build: Default::default(),
             audition_cache: Default::default(),
+            twin_editors: HashMap::new(),
             mosaic_status: crate::track_instrument::mosaic::MosaicStatusCache::default(),
             runtime: crate::runtime::Runtime::default(),
             #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
@@ -503,6 +513,65 @@ impl Engine {
         Ok(clip)
     }
 
+    pub(crate) fn add_streamed_import(
+        &mut self,
+        id: i32,
+        staged: ndms_project::StreamedAudio,
+        overview: Arc<crate::sample_loading::overview::Overview>,
+        beat: f64,
+    ) -> Result<i32, NotaResult> {
+        if self.runtime.has_output() {
+            return Err(NotaResult::AlreadyRunning);
+        }
+        let track = self.track_index(id).ok_or(NotaResult::InvalidArg)?;
+        let position = self.tempo.sample_at(beat, self.rate);
+        if !position.is_finite() || position.abs() > (1_u64 << 53) as f64 {
+            return Err(NotaResult::InvalidArg);
+        }
+        let path = staged.path().to_path_buf();
+        let allocated = !self.samples.contains_key(&path);
+        let asset = if let Some(asset) = self.samples.get(&path) {
+            Arc::clone(asset)
+        } else {
+            self.samples
+                .try_reserve(1)
+                .map_err(|_| NotaResult::Unknown)?;
+            Arc::new(SampleAsset {
+                id: allocate_sample_id()?,
+                path: path.clone(),
+                storage: SampleStorage::Disk(Arc::clone(staged.source()), overview),
+                channels: staged.source().channels,
+            })
+        };
+        let granted = self.document.with_staged_streamed_audio(staged);
+        let mut manifest = granted.manifest().clone();
+        let row = &mut manifest["tracks"][track];
+        if row["type"].as_i64() != Some(0) {
+            return Err(NotaResult::InvalidArg);
+        }
+        let clips = &mut row["audioClips"];
+        if clips.is_null() {
+            *clips = json!([]);
+        }
+        let clips = clips.as_array_mut().ok_or(NotaResult::InvalidArg)?;
+        let index = i32::try_from(clips.len()).map_err(|_| NotaResult::InvalidArg)?;
+        clips.push(json!({"sample": path, "startBeat": beat, "active": true}));
+        let document = granted
+            .with_manifest(manifest)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        let ids = self.ordered_track_ids();
+        self.commit_authoring_edit(
+            true,
+            document,
+            &ids,
+            Arc::clone(&self.cv_identities),
+            Some(PendingEdit::Sample(&asset)),
+            None,
+        )?;
+        self.commit_sample(PendingSample { asset, allocated });
+        Ok(index)
+    }
+
     pub(crate) fn edit_with_sample<T>(
         &mut self,
         path: &Path,
@@ -550,7 +619,7 @@ impl Engine {
             document,
             &ids,
             Arc::clone(&self.cv_identities),
-            Some(&pending.asset),
+            Some(PendingEdit::Sample(&pending.asset)),
             None,
         )?;
         self.commit_sample(pending);
@@ -660,7 +729,9 @@ impl Engine {
             SampleStorage::Memory(audio) => {
                 document.with_resident_sample_file(root, path, Arc::clone(audio), sample.channels)
             }
-            SampleStorage::Disk { .. } => document.with_sample_file(root, path),
+            SampleStorage::Disk(audio, _) => {
+                document.with_streamed_sample_file(root, path, Arc::clone(audio))
+            }
         }
         .map_err(|_| NotaResult::InvalidArg)
     }
@@ -778,29 +849,56 @@ impl Engine {
             .into_iter()
             .flatten()
         {
-            for clip in track["audioClips"].as_array().into_iter().flatten() {
+            let clips = track["audioClips"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|clip| (clip, false))
+                .chain(
+                    track["sessionSlots"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|slot| (&slot["audio"], true)),
+                );
+            for (clip, session) in clips {
                 if let Some(path) = streamed_path(clip) {
-                    let warped = clip["warpEnabled"].as_bool().unwrap_or(false)
-                        || clip["warpEnabled"]
-                            .as_i64()
-                            .is_some_and(|enabled| enabled != 0);
                     streamed_clips += 1;
-                    if warped
-                        || !clip["loop"].is_null()
+                    let warped = warped(clip);
+                    if (warped && !ndms_engine::warp_preparation::has_warp_geometry(clip))
                         || streamed_clips > ndms_engine::MAX_STREAMED_CLIPS
                     {
                         return Err(NotaResult::InvalidArg);
                     }
+                    if !warped && !clip["loop"].is_null() {
+                        use ndms_engine::warp_preparation::{Clip, ClipTempo};
+                        let asset = pending
+                            .filter(|asset| asset.path == path)
+                            .or_else(|| self.sample_by_path(&path))
+                            .ok_or(NotaResult::InvalidArg)?;
+                        let SampleStorage::Disk(source, _) = &asset.storage else {
+                            return Err(NotaResult::InvalidArg);
+                        };
+                        let tempo = TempoMap::from_manifest(document.manifest())
+                            .map_err(|_| NotaResult::InvalidArg)?;
+                        let clock =
+                            ClipTempo::prepare(&tempo).map_err(|_| NotaResult::InvalidArg)?;
+                        let slot_clip = session.then(|| {
+                            let mut metadata = clip.clone();
+                            metadata["startBeat"] = json!(0.0);
+                            metadata
+                        });
+                        Clip::validate_streamed_loop(
+                            slot_clip.as_ref().unwrap_or(clip),
+                            Arc::clone(source),
+                            self.rate,
+                            &clock,
+                            clip["active"].as_bool().unwrap_or(true),
+                        )
+                        .map_err(|_| NotaResult::InvalidArg)?;
+                    }
                     overrides.insert(path, StreamingPolicy::Disk);
                 }
-            }
-            if track["sessionSlots"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|slot| streamed_path(&slot["audio"]).is_some())
-            {
-                return Err(NotaResult::InvalidArg);
             }
         }
         Ok(overrides)
@@ -852,7 +950,21 @@ impl Engine {
             .unwrap_or(1)
             .max(last.checked_add(1).ok_or(NotaResult::Unknown)?);
         let next = id.checked_add(1).ok_or(NotaResult::Unknown)?;
-        self.edit_manifest(|manifest| edit(manifest, id))?;
+        let mut manifest = self.document.manifest().clone();
+        edit(&mut manifest, id)?;
+        let document = self
+            .document
+            .with_manifest(manifest)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        let ids = self.ordered_track_ids();
+        self.commit_authoring_edit(
+            true,
+            document,
+            &ids,
+            Arc::clone(&self.cv_identities),
+            Some(PendingEdit::ModulatorAdded),
+            None,
+        )?;
         Arc::make_mut(&mut self.next_modulator_ids).insert(track, next);
         Ok(id)
     }
@@ -1016,6 +1128,15 @@ impl Engine {
         self.tracks.iter().position(|track| track.id == id)
     }
 
+    pub(crate) fn rhythm_revision(&self, index: usize) -> u32 {
+        self.tracks[index].rhythm_revision
+    }
+
+    pub(crate) fn mark_rhythm_edit(&mut self, index: usize) {
+        let revision = &mut self.tracks[index].rhythm_revision;
+        *revision = revision.wrapping_add(1) & 0x00ff_ffff;
+    }
+
     pub(crate) fn orphaned_midi_sources(&self, track: i32) -> &[(usize, i32)] {
         self.track_index(track)
             .map_or(&[], |index| &self.tracks[index].orphaned_midi_sources)
@@ -1040,21 +1161,31 @@ impl Engine {
     }
 
     pub(crate) fn playback_document(&self) -> Result<ProjectDocument, NotaResult> {
-        let mut document = self
-            .automation_playback_projection()?
-            .unwrap_or_else(|| self.document.clone());
-        let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        let ids = self.ordered_track_ids();
+        let mut document = self.project_recording_view(&self.document, &ids)?;
         self.rack_grains
             .project(&mut document, &self.routing_identities, &ids);
         Ok(document)
     }
 
-    fn automation_playback_projection(&self) -> Result<Option<ProjectDocument>, NotaResult> {
-        let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
-        self.automation_write.projected(&self.document, &ids)
+    fn project_recording_view(
+        &self,
+        document: &ProjectDocument,
+        ids: &[i32],
+    ) -> Result<ProjectDocument, NotaResult> {
+        let document =
+            crate::recording::playback_without_linear_preview(&self.recording, document, ids)?
+                .unwrap_or_else(|| document.clone());
+        Ok(self
+            .automation_write
+            .projected(&document, ids)?
+            .unwrap_or(document))
     }
 
-    pub(crate) fn refresh_automation_view(&mut self) -> Result<(), NotaResult> {
+    pub(crate) fn refresh_automation_view(&mut self, keep_sound: bool) -> Result<(), NotaResult> {
+        if keep_sound && self.gate_renderer.is_some() {
+            self.ensure_renderer()?;
+        }
         let document = self.playback_document()?;
         let tempo_change = self.playback_tempo_change(&document)?;
         let overrides = self.streaming_overrides(&document, None)?;
@@ -1076,7 +1207,15 @@ impl Engine {
             },
         )?;
         self.apply_playback_tempo(tempo_change);
+        let previous = if keep_sound {
+            self.renderer.take()
+        } else {
+            None
+        };
         self.invalidate_renderer();
+        if let Some(previous) = previous {
+            self.gate_renderer = Some(RendererHandoff::Sound(previous, SoundEdit::Clips));
+        }
         self.meters.clear();
         Ok(())
     }
@@ -1148,12 +1287,25 @@ impl Engine {
 
     pub(crate) fn edit_recording_midi_preview<T>(
         &mut self,
+        audible: bool,
         edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
     ) -> Result<T, NotaResult> {
-        self.recording.applying_midi_preview = true;
-        let result = self.edit_live_manifest(edit);
-        self.recording.applying_midi_preview = false;
-        result
+        if audible {
+            self.recording.applying_midi_preview = true;
+            let result = self.edit_live_manifest(edit);
+            self.recording.applying_midi_preview = false;
+            return result;
+        }
+        // The recorded notes already sounded through monitoring in a linear take.
+        let mut manifest = self.document.manifest().clone();
+        let result = edit(&mut manifest)?;
+        let document = self
+            .document
+            .with_manifest(manifest)
+            .map_err(|_| NotaResult::InvalidArg)?;
+        self.revision = self.revision.checked_add(1).ok_or(NotaResult::Unknown)?;
+        self.document = document;
+        Ok(result)
     }
 
     pub(crate) fn update_manifest<T>(
@@ -1192,6 +1344,22 @@ impl Engine {
             None,
         )?;
         Ok(result)
+    }
+
+    pub(crate) fn edit_instrument_parameter(
+        &mut self,
+        document: ProjectDocument,
+        edit: InstrumentParameterEdit,
+    ) -> Result<(), NotaResult> {
+        let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        self.commit_document_layout(
+            document,
+            &ids,
+            Arc::clone(&self.cv_identities),
+            Arc::clone(&self.routing_identities),
+            Arc::clone(&self.rack_grains),
+            Some(PendingEdit::InstrumentParameter(edit)),
+        )
     }
 
     pub(crate) fn edit_document_with_routing<T>(
@@ -1266,7 +1434,7 @@ impl Engine {
         document: ProjectDocument,
         ids: &[i32],
         previous_cv: Arc<CvIdentities>,
-        pending_sample: Option<&SampleAsset>,
+        pending: Option<PendingEdit<'_>>,
         routing: Option<Arc<RoutingIdentities>>,
     ) -> Result<(), NotaResult> {
         let new = &document.manifest()["tracks"];
@@ -1288,7 +1456,7 @@ impl Engine {
             previous_cv,
             routing.unwrap_or_else(|| Arc::clone(&self.routing_identities)),
             Arc::clone(&self.rack_grains),
-            pending_sample,
+            pending,
         )?;
         if checkpoint {
             for index in changed {
@@ -1451,6 +1619,7 @@ impl Engine {
 
     pub(crate) fn invalidate_renderer(&mut self) {
         self.renderer = None;
+        self.continued_scope_history = None;
         self.gate_renderer = None;
         self.insert_continuation = None;
     }
@@ -1481,13 +1650,7 @@ impl Engine {
         continuation: ndms_engine::InsertContinuation,
         edit: impl FnOnce(&mut Self) -> Result<T, NotaResult>,
     ) -> Result<T, NotaResult> {
-        if self.runtime.has_output()
-            || (!self.playing
-                && matches!(
-                    continuation,
-                    ndms_engine::InsertContinuation::Parameter { .. }
-                ))
-        {
+        if self.runtime.has_output() {
             return edit(self);
         }
         if self.insert_continuation.is_some() {
@@ -1998,7 +2161,7 @@ impl Engine {
         previous_cv: Arc<CvIdentities>,
         previous_routing: Arc<RoutingIdentities>,
         previous_grains: Arc<crate::rack::grain::Bindings>,
-        pending_sample: Option<&SampleAsset>,
+        pending: Option<PendingEdit<'_>>,
     ) -> Result<(), NotaResult> {
         if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..))) {
             self.ensure_renderer()?;
@@ -2014,7 +2177,47 @@ impl Engine {
             .iter()
             .copied()
             .eq(self.tracks.iter().map(|track| track.id));
-        let sound_edit = same_tracks.then(|| sound_edit(old, new)).flatten();
+        let preserve_scope_history =
+            same_tracks && matches!(pending, Some(PendingEdit::ModulatorAdded));
+        let (sound_edit, pending_sample) = match pending {
+            Some(PendingEdit::InstrumentParameter(edit)) => {
+                let track = ids[edit.track];
+                let identity = self.routing_identities.query(track, -1, -1, 0, -1);
+                let continued = same_tracks
+                    && identity.is_some()
+                    && identity == routing.query(track, -1, -1, 0, -1);
+                (
+                    continued.then_some(SoundEdit::InstrumentParameter(edit)),
+                    None,
+                )
+            }
+            Some(PendingEdit::Sample(sample)) => (
+                same_tracks.then(|| sound_edit(old, new)).flatten(),
+                Some(sample),
+            ),
+            Some(PendingEdit::ModulatorAdded) | None => {
+                (same_tracks.then(|| sound_edit(old, new)).flatten(), None)
+            }
+        };
+        let route_replays = if self.playing && same_tracks {
+            old["tracks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .zip(new["tracks"].as_array().into_iter().flatten())
+                .enumerate()
+                .filter(|(_, (old, new))| {
+                    crate::track_io::midi_source_indices(old)
+                        .ne(crate::track_io::midi_source_indices(new))
+                })
+                .flat_map(|(receiver, (_, new))| {
+                    std::iter::once(receiver).chain(crate::track_io::midi_source_indices(new))
+                })
+                .filter_map(|index| ids.get(index).copied())
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
         let session_gates = same_tracks
             && only_session_compatible_track_fields_changed(
                 old,
@@ -2031,10 +2234,7 @@ impl Engine {
         if tempo_changed {
             TempoMap::from_manifest(new).map_err(|_| NotaResult::InvalidArg)?;
         }
-        let mut playback = self
-            .automation_write
-            .projected(&document, ids)?
-            .unwrap_or_else(|| document.clone());
+        let mut playback = self.project_recording_view(&document, ids)?;
         grains.project(&mut playback, &routing, ids);
         let playback = &playback;
         // A rolling BPM drag follows the same samples. A stopped seek remains
@@ -2071,30 +2271,60 @@ impl Engine {
             &self.warp_build,
             activity,
             ids,
-            if tempo_change.is_some() && !keep_sample_time {
+            if preserve_scope_history {
+                GraphClock::ModulatorAdded
+            } else if tempo_change.is_some() && !keep_sample_time {
                 GraphClock::Beat
             } else if let Some(edit) = sound_edit {
-                GraphClock::Sound(edit.instrument())
+                match edit {
+                    SoundEdit::Clips => GraphClock::Sound(None),
+                    SoundEdit::Instrument(track) => GraphClock::Sound(Some(track)),
+                    SoundEdit::InstrumentParameter(edit) => GraphClock::InstrumentParameter(edit),
+                }
             } else if session_gates {
                 GraphClock::SessionGates
             } else {
                 GraphClock::Frame
             },
         )?;
+        if same_tracks && self.live_midi.has_active_notes() {
+            for (index, &id) in ids.iter().enumerate() {
+                let bypassed =
+                    |manifest: &Value| manifest["tracks"][index]["instrument"]["bypassed"] == true;
+                if bypassed(old) != bypassed(new) {
+                    self.live_midi.crossed_bypass(id);
+                }
+            }
+        }
+        let scopes = if preserve_scope_history {
+            self.renderer
+                .as_ref()
+                .map(|renderer| {
+                    let mut observers = renderer.modulator_observers();
+                    observers.retain(|observer| observer.scope.is_some());
+                    observers
+                })
+                .or_else(|| {
+                    let (revision, scopes) = self.continued_scope_history.take()?;
+                    (revision == self.revision).then_some(scopes)
+                })
+        } else {
+            None
+        };
         self.apply_playback_tempo(tempo_change);
+        crate::recording::routed::reconcile(self, document.manifest(), ids);
         self.document = document;
         self.cv_identities = Arc::new(cv);
         self.routing_identities = Arc::new(routing);
         self.rack_grains = Arc::new(grains);
         self.next_cv_id = next_cv;
         self.revision = revision;
-        if let Some(sound_edit) = sound_edit {
-            if let SoundEdit::Instrument(track) = sound_edit
-                && self.document.manifest()["tracks"][track]["instrument"]["bypassed"].as_bool()
-                    == Some(true)
-            {
-                self.live_midi.release_track(ids[track]);
+        for track in route_replays {
+            if let Some(identity) = self.routing_identities.query(track, -1, -1, 0, -1) {
+                self.live_midi.mark_route_replay(track, identity);
             }
+        }
+        if let Some(sound_edit) = sound_edit {
             if let Some(renderer) = self.renderer.take() {
                 self.gate_renderer = Some(RendererHandoff::Sound(renderer, sound_edit));
             }
@@ -2105,6 +2335,9 @@ impl Engine {
         } else {
             self.invalidate_renderer();
         }
+        self.continued_scope_history = scopes
+            .filter(|scopes| !scopes.is_empty())
+            .map(|scopes| (revision, scopes));
         self.meters.clear();
         if sections_changed {
             self.section_names.clear();
@@ -2143,12 +2376,18 @@ impl Engine {
         }
     }
 
+    fn has_pending_sound_edit(&self) -> bool {
+        self.insert_continuation.is_some()
+            || matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..)))
+    }
+
     pub(crate) fn stop_transport(&mut self) {
-        if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..))) {
+        if self.has_pending_sound_edit() {
             let _ = self.ensure_renderer();
         }
         self.set_playing_at(false, Some(self.transport_anchor()));
         self.live_midi.stop_playback_notes();
+        crate::recording::routed::clear_presses(&mut self.recording, false);
         self.rewind_at_render = true;
     }
 
@@ -2217,7 +2456,7 @@ impl Engine {
         }
         let result = if before == bpm {
             if held.is_some_and(|previous| previous != bpm) {
-                self.refresh_automation_view()
+                self.refresh_automation_view(false)
             } else {
                 Ok(())
             }
@@ -2291,6 +2530,7 @@ impl Engine {
         let beat = beat.max(0.0);
         let position = ClockPosition::at_beat(&self.tempo, beat, self.rate)?;
         crate::recording::seek_audio(self, beat)?;
+        crate::recording::routed::clear_presses(&mut self.recording, true);
         self.move_playhead(position);
         self.stop_anchor = self.position;
         self.pending_seek = true;
@@ -2300,8 +2540,13 @@ impl Engine {
     }
 
     fn move_playhead(&mut self, position: ClockPosition) {
+        self.continued_scope_history = None;
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.seek(position.frame());
+            if self.playing {
+                renderer.seek_while_playing(position.frame(), |_| {});
+            } else {
+                renderer.seek(position.frame());
+            }
         }
         self.position = position;
         self.gate_renderer = None;
@@ -2411,23 +2656,46 @@ impl Engine {
                 &mut provider,
             )
             .map_err(|_| NotaResult::InvalidArg)?;
+            renderer.bind_sleep_inhibition(Arc::clone(&self.runtime.sleep_inhibited));
             renderer.seek(self.frame());
             renderer.capture_offline_midi_boundaries();
+            let mut retained_tracks = Vec::new();
+            if !self.runtime.has_output() {
+                renderer
+                    .reserve_routed_capture(65_536)
+                    .map_err(|_| NotaResult::Unknown)?;
+            }
             if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..)))
                 && let Some(RendererHandoff::Sound(mut previous, edit)) = self.gate_renderer.take()
             {
-                renderer.continue_sound_from(&mut previous, edit.instrument());
+                match edit {
+                    SoundEdit::Clips => renderer.continue_sound_from(&mut previous, None, |_| {}),
+                    SoundEdit::Instrument(track) => {
+                        renderer
+                            .observe_instruments()
+                            .map_err(|_| NotaResult::Unknown)?;
+                        renderer.continue_sound_from(&mut previous, Some(track), |track| {
+                            retained_tracks.push(track)
+                        });
+                    }
+                    SoundEdit::InstrumentParameter(edit) => {
+                        renderer
+                            .observe_instruments()
+                            .map_err(|_| NotaResult::Unknown)?;
+                        if renderer.continue_instrument_parameter_from(&mut previous, edit) {
+                            retained_tracks.push(edit.track);
+                        }
+                    }
+                }
             }
-            let retained_tracks = self.insert_continuation.take().map_or_else(
-                Vec::new,
-                |(mut previous, id, change)| {
-                    renderer.continue_insert_from(&mut previous, id, change)
-                },
-            );
+            if let Some((mut previous, id, change)) = self.insert_continuation.take() {
+                retained_tracks.extend(renderer.continue_insert_from(&mut previous, id, change));
+            }
             renderer.enable_midi_effect_observation();
             renderer
                 .observe_instruments()
                 .map_err(|_| NotaResult::Unknown)?;
+            crate::track_instrument::twin::replay_motion_arms(self, &renderer);
             renderer.enable_device_telemetry(self.runtime.device_telemetry_policy());
             renderer
                 .observe_stereo(None)
@@ -2455,6 +2723,15 @@ impl Engine {
                 .restore_notes(self, &mut renderer, &retained_tracks, self.playing);
             self.live_midi.clear_route_replays();
             provider.commit();
+            if let Some((revision, scopes)) = self.continued_scope_history.take()
+                && revision == self.revision
+            {
+                for observer in scopes {
+                    if let Some(scope) = observer.scope {
+                        renderer.bind_scope_history(observer.node, observer.id, scope);
+                    }
+                }
+            }
             self.renderer = Some(renderer);
         }
         Ok(())
@@ -2591,6 +2868,33 @@ impl Engine {
         }
     }
 
+    pub(crate) fn read_modulator_scope(
+        &self,
+        node: NodeId,
+        id: i32,
+        out: &mut [ScopeSample],
+    ) -> usize {
+        if self.runtime.running() {
+            return self
+                .runtime
+                .scope_observer(node, id)
+                .map_or(0, |scope| scope.read(out));
+        }
+        if let Some(renderer) = &self.renderer {
+            return renderer.read_modulator_scope(node, id, out);
+        }
+        self.continued_scope_history
+            .as_ref()
+            .filter(|(revision, _)| *revision == self.revision)
+            .and_then(|(_, scopes)| {
+                scopes
+                    .iter()
+                    .find(|scope| scope.node == node && scope.id == id)
+            })
+            .and_then(|observer| observer.scope.as_ref())
+            .map_or(0, |scope| scope.read(out))
+    }
+
     pub(crate) fn realtime_modulator_observer(
         &self,
         track: i32,
@@ -2644,6 +2948,25 @@ impl Engine {
         }
     }
 
+    pub(crate) fn render_device(
+        &mut self,
+        out: &mut [[f32; 2]],
+        cue: Option<&mut [[f32; 2]]>,
+    ) -> Result<(f64, usize), NotaResult> {
+        if self.pending_seek && self.playing {
+            self.ensure_renderer()?;
+            self.renderer
+                .as_ref()
+                .expect("prepared renderer")
+                .preload_streaming_at(self.frame())
+                .map_err(|_| NotaResult::Unknown)?;
+        }
+        self.simulated_device = true;
+        let result = self.render(out, cue, None);
+        self.simulated_device = false;
+        result
+    }
+
     pub(crate) fn render(
         &mut self,
         out: &mut [[f32; 2]],
@@ -2656,10 +2979,11 @@ impl Engine {
         if !out.is_empty() {
             self.pending_seek = false;
             if self.rewind_at_render {
-                if matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..))) {
+                if self.has_pending_sound_edit() {
                     self.ensure_renderer()?;
                 }
                 self.position = self.stop_anchor;
+                self.continued_scope_history = None;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.stop_with_session_changes(self.position.frame(), |_| {});
                 }
@@ -2720,8 +3044,7 @@ impl Engine {
         if !out.is_empty() {
             self.meters.clear();
         }
-        let handoff = self.insert_continuation.is_some()
-            || matches!(&self.gate_renderer, Some(RendererHandoff::Sound(..)));
+        let handoff = self.has_pending_sound_edit();
         if handoff || (!out.is_empty() && self.renderer.is_none()) {
             let manifest = self.document.manifest();
             let has_points = |row: &Value| row.as_array().is_some_and(|points| !points.is_empty());
@@ -2748,6 +3071,12 @@ impl Engine {
             if !out.is_empty() && renderer.has_mixer_automation() {
                 crate::track_reads::invalidate();
             }
+            let mut events = renderer.take_routed_capture();
+            let _ = crate::recording::routed::capture(self, &mut events, false, None);
+            self.renderer
+                .as_mut()
+                .expect("prepared renderer")
+                .recycle_routed_capture(events);
         } else {
             out.fill([0.0; 2]);
             if let Some(cue) = cue {
@@ -2760,7 +3089,9 @@ impl Engine {
         &mut self,
         out: &mut [[f32; 2]],
         cue: Option<&mut [[f32; 2]]>,
+        loop_record_replace: bool,
     ) -> Result<(), NotaResult> {
+        let first_frame = self.frame();
         let mut monitor = crate::recording::monitor::Block::prepare(self, out.len())?;
         if !self.playing && monitor.is_none() {
             self.render_stopped_preview(out, cue);
@@ -2821,7 +3152,7 @@ impl Engine {
                 .map_err(|_| NotaResult::Unknown)?;
         } else {
             self.meters.render(
-                (renderer, &mut self.render_workers),
+                (renderer, &mut self.render_workers, self.simulated_device),
                 out,
                 cue,
                 |change| session_changes.push(change),
@@ -2845,10 +3176,29 @@ impl Engine {
         if record_clock {
             crate::recording::observe_session_clock(&mut self.recording, renderer)?;
         }
+        let mut events = renderer.take_routed_capture();
         for change in &session_changes {
             crate::recording::session_transition(self, change);
         }
-        recorded
+        let routed = events.enabled();
+        let replace = (self.playing && routed && recorded.is_ok()).then_some(loop_record_replace);
+        let captured = crate::recording::routed::capture(self, &mut events, self.playing, replace);
+        self.renderer
+            .as_mut()
+            .expect("prepared renderer")
+            .recycle_routed_capture(events);
+        captured.and(recorded)?;
+        if self.playing && !routed {
+            crate::recording::advance_arrangement(
+                self,
+                crate::recording::ArrangementAdvance::Rendered {
+                    first_frame,
+                    frames: out.len(),
+                },
+                loop_record_replace,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -2879,7 +3229,8 @@ fn sound_edit(before: &Value, after: &Value) -> Option<SoundEdit> {
         let (left, right) = (&left["instrument"], &right["instrument"]);
         if left != right {
             if matches!(edit, Some(SoundEdit::Instrument(_)))
-                || !equal_except(left, right, &["bypassed"])
+                || !(equal_except(left, right, &["bypassed"])
+                    || left["kind"] == 12 && equal_except(left, right, &["voiceSamples"]))
             {
                 return None;
             }

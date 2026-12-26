@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{ffi::c_char, fs, path::Path};
+use std::{ffi::c_char, fs, io::ErrorKind, path::Path};
 
 use ndms_instruments::{Instrument, REGISTRATIONS};
-use ndms_project::ProjectDocument;
+use ndms_project::{ProjectDocument, ProjectError};
 
 use super::{INVALID, copy_output, instrument_at, put_state, state, text};
 use crate::{NotaEngine, NotaResult, access};
@@ -65,21 +65,6 @@ fn rewrite_assets(
     program: &str,
 ) -> Result<(ProjectDocument, String), NotaResult> {
     let mut document = document.clone();
-    let uses_samples_alias = program.lines().any(|line| {
-        let mut parts = line.split_ascii_whitespace();
-        parts.next() == Some("file")
-            && parts
-                .next()
-                .is_some_and(|part| part.starts_with("samples:"))
-    });
-    if uses_samples_alias && let Some(root) = crate::track_instrument::named_sample_root("samples")
-    {
-        let mut roots: Vec<_> = document.asset_roots().map(Path::to_path_buf).collect();
-        if !roots.contains(&root) {
-            roots.push(root);
-            document = document.with_asset_roots(&roots).map_err(|_| INVALID)?;
-        }
-    }
     let mut resolved = String::with_capacity(program.len());
     for chunk in program.split_inclusive('\n') {
         let mut parts = chunk.split_ascii_whitespace();
@@ -89,15 +74,56 @@ fn rewrite_assets(
         }
         let token = parts.next().ok_or(INVALID)?;
         let reference = unescape(token)?;
-        let path = Path::new(&reference);
-        if !path.is_absolute() || document.resolve_sample(&reference).is_ok() {
-            resolved.push_str(chunk);
-            continue;
-        }
-        let full = fs::canonicalize(path).map_err(|_| INVALID)?;
-        document = document
-            .with_sample_file(full.parent().ok_or(INVALID)?, &full)
-            .map_err(|_| INVALID)?;
+        let named = reference
+            .split_once(':')
+            .filter(|(name, _)| matches!(*name, "samples" | "data"));
+        let full = if let Some((name, relative)) = named {
+            let Some(root) = crate::track_instrument::named_sample_root(name) else {
+                resolved.push_str(chunk);
+                continue;
+            };
+            let path = Path::new(relative);
+            if !path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                || relative.is_empty()
+                || relative.contains(['\\', '\0'])
+            {
+                return Err(INVALID);
+            }
+            let lookup = ProjectDocument::new()
+                .with_asset_roots(std::slice::from_ref(&root))
+                .map_err(|_| INVALID)?;
+            match lookup.resolve_sample(relative) {
+                Ok(full) => {
+                    document = document
+                        .with_sample_file(&root, &full)
+                        .map_err(|_| INVALID)?;
+                    full
+                }
+                Err(ProjectError::MissingSample(_)) => root.join(path),
+                Err(_) => return Err(INVALID),
+            }
+        } else {
+            let path = Path::new(&reference);
+            if !path.is_absolute() || document.resolve_sample(&reference).is_ok() {
+                resolved.push_str(chunk);
+                continue;
+            }
+            match fs::canonicalize(path) {
+                Ok(full) => {
+                    document = document
+                        .with_sample_file(full.parent().ok_or(INVALID)?, &full)
+                        .map_err(|_| INVALID)?;
+                    full
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    resolved.push_str(chunk);
+                    continue;
+                }
+                Err(_) => return Err(INVALID),
+            }
+        };
         let token_start = token.as_ptr().addr() - chunk.as_ptr().addr();
         resolved.push_str(&chunk[..token_start]);
         for byte in full.to_str().ok_or(INVALID)?.bytes() {

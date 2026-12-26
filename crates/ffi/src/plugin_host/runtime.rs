@@ -1112,6 +1112,10 @@ pub extern "C" fn nota_plugin_set_sleep_mode(
         } else {
             engine.hosted.sleep.insert(id, true);
         }
+        engine.runtime.sleep_inhibited.store(
+            !engine.hosted.sleep.is_empty(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         engine.hosted.invalidate();
         Ok(())
     })

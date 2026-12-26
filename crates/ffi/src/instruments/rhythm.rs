@@ -409,15 +409,25 @@ fn read_device<T: Copy>(
     })
 }
 
+pub(crate) fn read_params(
+    document: &ProjectDocument,
+    track_index: usize,
+    track_id: i32,
+) -> Option<Vec<f32>> {
+    Some(
+        RhythmState::read(document, track_index, track_id)
+            .ok()?
+            .params,
+    )
+}
+
 pub(crate) fn read_param(
     document: &ProjectDocument,
     track_index: usize,
     track_id: i32,
     parameter: usize,
 ) -> Option<f32> {
-    RhythmState::read(document, track_index, track_id)
-        .ok()?
-        .params
+    read_params(document, track_index, track_id)?
         .get(parameter)
         .copied()
 }
@@ -464,22 +474,106 @@ fn mutate<T: Copy>(
         let Some(index) = engine.track_index(id) else {
             return fallback;
         };
-        let rate = engine.sample_rate();
-        engine
-            .edit_document(checkpoint, |doc| {
-                let mut state = RhythmState::read(doc, index, id)?;
-                let value = edit(&mut state, rate)?;
-                let ids = state
-                    .devices
-                    .each_ref()
-                    .map(|list| list.iter().map(|effect| effect.id).collect::<Vec<_>>());
-                let doc = put_state(doc, index, &state.encode(), |instrument: &mut Value| {
-                    instrument["rhythmDeviceIds"] = json!(ids);
-                })?;
-                Ok((doc, value))
-            })
-            .unwrap_or(fallback)
+        edit_state(engine, index, id, checkpoint, edit).unwrap_or(fallback)
     })
+}
+
+fn edit_state<T>(
+    engine: &mut crate::state::Engine,
+    index: usize,
+    id: i32,
+    checkpoint: bool,
+    edit: impl FnOnce(&mut RhythmState, u32) -> Result<T, NotaResult>,
+) -> Result<T, NotaResult> {
+    let rate = engine.sample_rate();
+    engine.edit_document(checkpoint, |doc| {
+        let mut state = RhythmState::read(doc, index, id)?;
+        let value = edit(&mut state, rate)?;
+        let ids = state
+            .devices
+            .each_ref()
+            .map(|list| list.iter().map(|effect| effect.id).collect::<Vec<_>>());
+        let doc = put_state(doc, index, &state.encode(), |instrument: &mut Value| {
+            instrument["rhythmDeviceIds"] = json!(ids);
+        })?;
+        Ok((doc, value))
+    })
+}
+
+pub(crate) fn pattern_action(
+    engine: &mut crate::state::Engine,
+    track: i32,
+    track_index: usize,
+    action: i32,
+    index: i32,
+    value: f32,
+) {
+    if action == 3 {
+        if (0..4).contains(&index) {
+            let _ = crate::plugin_host::device::set_parameter(
+                engine,
+                track,
+                -1,
+                BANK as i32,
+                index as f32 / 3.0,
+            );
+        }
+    } else {
+        let _ = edit_state(engine, track_index, track, false, |state, _| {
+            state.edit_pattern(action, index, value)
+        });
+    }
+}
+
+impl RhythmState {
+    fn edit_pattern(&mut self, action: i32, index: i32, value: f32) -> Result<(), NotaResult> {
+        const BANK_BYTES: usize = STEP_BYTES / 4;
+        const VOICE_BYTES: usize = BANK_BYTES / VOICES;
+        let bank = (self.params[BANK] * 3.0).round() as usize;
+        let start = |b: usize| 4 + b * BANK_BYTES;
+        let clear = |steps: &mut [u8]| {
+            for step in steps.chunks_exact_mut(3) {
+                step[0] = 0;
+                step[2] = 0;
+            }
+        };
+        match action {
+            0..=2 if (0..(VOICES * 16) as i32).contains(&index) => {
+                let step = &mut self.pattern[start(bank) + index as usize * 3..][..3];
+                match action {
+                    0 => {
+                        step[0] = u8::from(step[0] == 0);
+                        if step[0] != 0 && step[1] == 0 {
+                            step[1] = 180;
+                        }
+                    }
+                    1 => step[1] = (value.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    _ => step[2] = u8::from(step[2] == 0),
+                }
+            }
+            4 => {
+                let bank = if (0..4).contains(&index) {
+                    index as usize
+                } else {
+                    bank
+                };
+                clear(&mut self.pattern[start(bank)..start(bank + 1)]);
+            }
+            5 if (0..VOICES as i32).contains(&index) => self.pattern[1] = index as u8,
+            7 if (0..16).contains(&index) => {
+                let src = index as usize / 4;
+                let dst = index as usize % 4;
+                self.pattern
+                    .copy_within(start(src)..start(src + 1), start(dst));
+            }
+            9 if (0..VOICES as i32).contains(&index) => {
+                let offset = start(bank) + index as usize * VOICE_BYTES;
+                clear(&mut self.pattern[offset..offset + VOICE_BYTES]);
+            }
+            _ => return Err(INVALID),
+        }
+        Ok(())
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1417,6 +1511,25 @@ pub unsafe extern "C" fn nota_rhythm_voice_device_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rhythm_actions_copy_and_clear_only_the_requested_cells() {
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"] = json!([{"type": 1, "instrument":{"kind":12}}]);
+        let mut state = RhythmState::read(&doc.with_manifest(manifest).unwrap(), 0, 7).unwrap();
+        state.params[BANK] = 1.0 / 3.0;
+        state.edit_pattern(0, 127, 0.0).unwrap();
+        state.edit_pattern(2, 127, 0.0).unwrap();
+        state.edit_pattern(7, 6, 0.0).unwrap();
+        state.edit_pattern(1, 127, 0.5).unwrap();
+        state.edit_pattern(9, 7, 0.0).unwrap();
+        let last = |bank: usize| 4 + (bank + 1) * STEP_BYTES / 4 - 3;
+        assert_eq!(&state.pattern[last(1)..][..3], &[0, 128, 0]);
+        assert_eq!(&state.pattern[last(2)..][..3], &[1, 180, 1]);
+        assert!(state.edit_pattern(0, 128, 0.0).is_err());
+        assert!(state.edit_pattern(7, -1, 0.0).is_err());
+    }
 
     #[test]
     fn bank_edits_preserve_patterns_and_voice_effect_state() {

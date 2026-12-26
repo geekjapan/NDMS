@@ -260,6 +260,8 @@ pub(crate) struct Flux {
     amp: Adsr,
     space_amount: f32,
     react: React,
+    react_vector: [f32; 2],
+    key_connected: bool,
     listen: f32,
     target: usize,
     glide: f64,
@@ -324,6 +326,8 @@ impl Flux {
             },
             space_amount: space as f32,
             react: React::default(),
+            react_vector: [x as f32, y as f32],
+            key_connected: false,
             listen: listen as f32,
             target: steps(target as f32, 3.0),
             glide: glide(glide_value as f32, sample_rate),
@@ -402,7 +406,10 @@ impl Flux {
             + self.motion
                 * 0.14
                 * f64::from(sin_phase_fast((self.motion_phase * 0.5 + 1.2 / TAU) as f32));
-        let world = World::blend(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        let x = x.clamp(0.0, 1.0);
+        let y = y.clamp(0.0, 1.0);
+        self.react_vector = [x as f32, y as f32];
+        let world = World::blend(x, y);
         let filter_react = if self.target == 0 { react * 0.45 } else { 0.0 };
         let cutoff = (world.cutoff * 0.55
             + (self.cutoff - 0.5) * 0.9
@@ -449,6 +456,20 @@ impl VoiceEngine for Flux {
     // Nota keeps Flux's Motion, drift and RNG clocks running through silence.
     fn needs_stopped_idle_render(&self) -> bool {
         true
+    }
+
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        Some(crate::SynthScope::Flux([
+            self.react.fast,
+            self.react.transient,
+            self.react.tilt,
+            self.react.amount,
+            self.react_vector[0],
+            self.react_vector[1],
+            self.active_voices().unwrap_or_default() as f32,
+            self.react.onsets as f32,
+            f32::from(self.key_connected),
+        ]))
     }
 
     fn active_voices(&self) -> Option<usize> {
@@ -508,6 +529,7 @@ impl VoiceEngine for Flux {
         let inverse_rate = 1.0 / self.sample_rate;
         let hiss = (self.age * 0.0025) as f32;
         let connected = key.is_some();
+        self.key_connected = connected;
         let key = key.unwrap_or_default();
         for (index, frame) in output.iter_mut().enumerate() {
             if self.control_offset == 0 {
@@ -609,6 +631,8 @@ impl VoiceEngine for Flux {
         self.control_offset = 0;
         self.quiet_frames = 0;
         self.react = React::default();
+        self.react_vector = self.vector.map(|value| value as f32);
+        self.key_connected = false;
     }
 
     fn tail_frames(&self) -> u64 {

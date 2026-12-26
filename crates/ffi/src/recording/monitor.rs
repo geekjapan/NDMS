@@ -2,10 +2,13 @@
 // Synthetic monitor capture based on Nota's EngineRecordingInputs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+mod resample;
+
 use std::{collections::VecDeque, slice};
 
 use serde_json::Value;
 
+use self::resample::Resampler;
 use crate::{NotaEngine, NotaResult, access, state::Engine, track_io};
 
 type Frame = [f32; 2];
@@ -17,8 +20,8 @@ pub(crate) struct Monitor {
     enabled: bool,
     sample_rate: f64,
     block: usize,
-    phase: f64,
-    primed: bool,
+    direct_primed: bool,
+    resampler: Option<Resampler>,
     queue: VecDeque<Frame>,
 }
 
@@ -35,8 +38,7 @@ impl Monitor {
             0.0
         };
         if rate != self.sample_rate {
-            self.phase = 0.0;
-            self.primed = false;
+            self.reset_reader();
             self.sample_rate = rate;
         }
         if block > 0 {
@@ -48,10 +50,13 @@ impl Monitor {
         self.enabled = true;
         let frames = &frames[frames.len().saturating_sub(CAPACITY)..];
         let remove = (self.queue.len() + frames.len()).saturating_sub(CAPACITY);
-        self.queue.drain(..remove);
         self.queue
-            .try_reserve(frames.len())
+            .try_reserve(frames.len() - remove)
             .map_err(|_| NotaResult::Unknown)?;
+        self.queue.drain(..remove);
+        if let Some(resampler) = &mut self.resampler {
+            resampler.discard_front(remove);
+        }
         self.queue.extend(
             frames
                 .iter()
@@ -60,47 +65,42 @@ impl Monitor {
         Ok(())
     }
 
+    fn reset_reader(&mut self) {
+        if let Some(resampler) = self.resampler.take() {
+            self.queue
+                .drain(..resampler.history().min(self.queue.len()));
+        }
+        self.direct_primed = false;
+    }
+
     fn read(&mut self, rate: u32, output: &mut [Frame]) {
-        if output.is_empty() {
+        if rate == 0 || output.is_empty() {
             return;
         }
-        let ratio = if self.sample_rate > 0.0 {
-            self.sample_rate / f64::from(rate)
+        let output_rate = f64::from(rate);
+        let ratio = (self.sample_rate > 0.0 && (self.sample_rate - output_rate).abs() > 0.5)
+            .then(|| (self.sample_rate / output_rate).max(f64::MIN_POSITIVE));
+        if self.resampler.as_ref().map(Resampler::ratio) != ratio {
+            self.reset_reader();
+            self.resampler = ratio.map(Resampler::new);
+        }
+        let block = self.block.clamp(64, 4096);
+        if let Some(resampler) = &mut self.resampler {
+            resampler.read(&mut self.queue, output, output_rate, block);
         } else {
-            1.0
-        };
-        let cushion = self.block.clamp(64, 4096);
-        let needed = (self.phase + (output.len() - 1) as f64 * ratio).ceil() as usize;
-        let keep = needed.saturating_add(1 + cushion);
-        if self.queue.len() > keep.saturating_add(cushion + 256) {
-            self.queue.drain(..self.queue.len() - keep);
-        }
-        if !self.primed && self.queue.len() < keep {
-            return;
-        }
-        self.primed = true;
-        let mut cursor = self.phase;
-        for target in output {
-            let index = cursor as usize;
-            let mix = cursor.fract() as f32;
-            let Some(&first) = self.queue.get(index) else {
-                self.primed = false;
-                break;
-            };
-            if mix == 0.0 {
-                *target = first;
-            } else if let Some(&second) = self.queue.get(index + 1) {
-                *target = std::array::from_fn(|channel| {
-                    first[channel] + (second[channel] - first[channel]) * mix
-                });
-            } else {
-                self.primed = false;
-                break;
+            let keep = output.len().saturating_add(block);
+            if self.queue.len() > keep.saturating_add(block + 256) {
+                self.queue.drain(..self.queue.len() - keep);
             }
-            cursor += ratio;
+            if !self.direct_primed && self.queue.len() < keep {
+                return;
+            }
+            let count = self.queue.len().min(output.len());
+            for (target, source) in output.iter_mut().zip(self.queue.drain(..count)) {
+                *target = source;
+            }
+            self.direct_primed = count == output.len();
         }
-        self.queue.drain(..(cursor as usize).min(self.queue.len()));
-        self.phase = if self.primed { cursor.fract() } else { 0.0 };
     }
 }
 

@@ -15,9 +15,11 @@ const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct StagedState {
+    _file: Arc<tempfile::TempPath>,
     _directory: Arc<tempfile::TempDir>,
     path: PathBuf,
     size: u64,
+    pub(crate) bytes: Option<Arc<[u8]>>,
 }
 
 impl StagedState {
@@ -32,33 +34,48 @@ impl StagedState {
         Ok(format!("plugin-states/{}.bin", &hash[..32]))
     }
 
-    pub(crate) fn new(bytes: &[u8]) -> Result<Self, ProjectError> {
-        let directory = tempfile::Builder::new()
+    pub(crate) fn directory() -> Result<Arc<tempfile::TempDir>, ProjectError> {
+        tempfile::Builder::new()
             .prefix("ndms-plugin-state-")
             .tempdir()
-            .map_err(|source| ProjectError::io(&std::env::temp_dir(), source))?;
-        let root = directory
+            .map(Arc::new)
+            .map_err(|source| ProjectError::io(&std::env::temp_dir(), source))
+    }
+
+    pub(crate) fn new(bytes: &[u8]) -> Result<Self, ProjectError> {
+        Self::new_in(bytes, Self::directory()?)
+    }
+
+    pub(crate) fn new_in(
+        bytes: &[u8],
+        directory: Arc<tempfile::TempDir>,
+    ) -> Result<Self, ProjectError> {
+        let mut file = tempfile::NamedTempFile::new_in(directory.path())
+            .map_err(|source| ProjectError::io(directory.path(), source))?;
+        let path = file
             .path()
             .canonicalize()
-            .map_err(|source| ProjectError::io(directory.path(), source))?;
-        let path = root.join("state.bin");
-        let mut file = File::create_new(&path).map_err(|source| ProjectError::io(&path, source))?;
+            .map_err(|source| ProjectError::io(file.path(), source))?;
         file.write_all(bytes)
             .map_err(|source| ProjectError::io(&path, source))?;
         #[cfg(unix)]
         {
             let mut permissions = file
+                .as_file()
                 .metadata()
                 .map_err(|source| ProjectError::io(&path, source))?
                 .permissions();
             permissions.set_readonly(true);
-            file.set_permissions(permissions)
+            file.as_file()
+                .set_permissions(permissions)
                 .map_err(|source| ProjectError::io(&path, source))?;
         }
         Ok(Self {
-            _directory: Arc::new(directory),
+            _file: Arc::new(file.into_temp_path()),
+            _directory: directory,
             path,
             size: bytes.len() as u64,
+            bytes: None,
         })
     }
 

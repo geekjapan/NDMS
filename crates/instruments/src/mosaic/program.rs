@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ndms_media::Audio;
-use ndms_project::ProjectDocument;
+use ndms_project::{ProjectDocument, ProjectError};
 use serde_json::Value;
 
 use crate::InstrumentError;
@@ -91,7 +91,8 @@ pub struct MosaicZoneAsset {
 
 #[derive(Clone, Debug, Default)]
 pub struct MosaicReadback {
-    files: Arc<[MosaicZoneAsset]>,
+    files: Arc<[Option<MosaicZoneAsset>]>,
+    pub missing: usize,
     zones: Arc<[usize]>,
     pub disk_bytes: u64,
     pub pcm_bytes: u64,
@@ -107,11 +108,11 @@ impl MosaicReadback {
     }
 
     pub fn zone(&self, index: usize) -> Option<&MosaicZoneAsset> {
-        self.files.get(*self.zones.get(index)?)
+        self.files.get(*self.zones.get(index)?)?.as_ref()
     }
 
-    pub(super) fn sample(&self, file: usize) -> &Arc<Audio> {
-        &self.files[file].audio
+    pub(super) fn sample(&self, file: usize) -> Option<&Audio> {
+        Some(self.files[file].as_ref()?.audio.as_ref())
     }
 }
 
@@ -316,6 +317,10 @@ impl Program {
             } else {
                 reference.strip_prefix("samples:").unwrap_or(&reference)
             };
+            if reference.starts_with("data:") {
+                files.push(None);
+                continue;
+            }
             let staged = (index < 0)
                 .then(|| doc.prepared_audio(Path::new(reference)))
                 .flatten();
@@ -327,7 +332,21 @@ impl Program {
                     None,
                 )
             } else {
-                let path = doc.resolve_sample(reference)?;
+                let absolute = Path::new(reference);
+                let path = match doc.resolve_sample(reference) {
+                    Ok(path) => path,
+                    Err(ProjectError::MissingSample(_) | ProjectError::UnsafeReference(_))
+                        if absolute.is_absolute()
+                            && !reference.contains(['\\', '\0'])
+                            && !absolute
+                                .components()
+                                .any(|part| part == std::path::Component::ParentDir) =>
+                    {
+                        files.push(None);
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 let metadata = std::fs::metadata(&path)?;
                 (path, metadata.len(), metadata.modified().ok())
             };
@@ -369,13 +388,13 @@ impl Program {
                     empty.insert((sample, channels)).clone()
                 }
             };
-            files.push(MosaicZoneAsset {
+            files.push(Some(MosaicZoneAsset {
                 key,
                 audio,
                 channels,
-            });
+            }));
         }
-        let disk_bytes = files.iter().fold(0_u64, |total, file| {
+        let disk_bytes = files.iter().flatten().fold(0_u64, |total, file| {
             let file_bytes = if file.key.font_sample < 0 {
                 file.key.disk_bytes
             } else {
@@ -383,10 +402,11 @@ impl Program {
             };
             total.saturating_add(file_bytes)
         });
-        let pcm_bytes = files.iter().fold(0_u64, |total, file| {
+        let pcm_bytes = files.iter().flatten().fold(0_u64, |total, file| {
             total.saturating_add(file.audio.frames.len() as u64 * u64::from(file.channels) * 4)
         });
         program.readback = MosaicReadback {
+            missing: files.iter().filter(|file| file.is_none()).count(),
             files: files.into(),
             zones: program.zones.iter().map(|zone| zone.file).collect(),
             disk_bytes,

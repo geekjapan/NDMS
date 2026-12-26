@@ -409,6 +409,12 @@ pub extern "C" fn nota_rackdev_chain_instrument_action(
     value: f32,
 ) {
     access(e, (), (), |engine| {
+        if id != 14
+            && value.is_finite()
+            && crate::track_instrument::twin::action(engine, track, host, chain, id, index, value)
+        {
+            return;
+        }
         if let Some(sender) = chain_readback(engine, track, host, chain)
             .and_then(|(rack, chain)| rack.instrument_actions(chain))
         {

@@ -259,6 +259,25 @@ PROJECT_SUITES = {
         "AuroraTableTests.Run",
         "DeviceXlTests.Run",
     ),
+    "project_custom_compilers": (
+        "CustomDeviceTests.Compiler",
+        "CustomMidiDeviceTests.Compiler",
+        "CustomInstrumentTests.Compiler",
+        "CustomInstrumentTests.NotInRacks",
+    ),
+    "project_scope": (
+        "ScopeViewTests.History",
+        "ScopeViewTests.Settings",
+    ),
+    "project_milestone_0602": (
+        "Milestone0602Tests.EditorKeys",
+        "Milestone0602Tests.ChainCompressorKey",
+        "Milestone0602Tests.MidiSplitCarries",
+        "Milestone0602Tests.MonolithRepeats",
+        "Milestone0602Tests.NoHangingNotes",
+        "Milestone0602Tests.AudioSplitRebases",
+        "Milestone0602Tests.ManyWarpMarkers",
+    ),
     "project_midi_inputs": (
         "MidiControllerTests.Run",
         "OnScreenControllerTests.Run",

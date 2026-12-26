@@ -29,7 +29,9 @@ fn javascript_draft_is_scoped_and_returns_only_the_staged_item_uuid() {
     assert_eq!(definition["inputSchema"]["required"], json!(["source"]));
     assert_eq!(
         definition["inputSchema"]["properties"],
-        json!({"source":{"type":"string"},"id":{"type":"string"},"request":{"type":"string"}})
+        json!({"source":{"type":"string"},
+            "id":{"type":["string","null"],"default":null},
+            "request":{"type":["string","null"],"default":null}})
     );
     for args in [
         json!({"patch": SOURCE}),
@@ -54,7 +56,7 @@ fn javascript_draft_is_scoped_and_returns_only_the_staged_item_uuid() {
     let before = session.stamp();
     thread::scope(|scope| {
         let caller = scope.spawn(|| {
-            assert_eq!(result(&client.tool(name, json!({"source":SOURCE}), None)), ID);
+            assert_eq!(result(&client.tool(name, json!({"source":SOURCE,"id":null,"request":null}), None)), ID);
             let rejection = client.tool(
                 name,
                 json!({"id":ID.to_ascii_uppercase(),"source":"export invalid","request":"Synthetic"}),

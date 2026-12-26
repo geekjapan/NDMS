@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ndms_midi::MidiEventKind;
 use serde_json::{Value, json};
 
-use crate::{NotaResult, state::Engine};
+use crate::{NotaResult, live_midi::HeldPedals, state::Engine};
 
 #[derive(Clone, Copy)]
 pub(super) struct Captured {
@@ -22,15 +22,98 @@ pub(crate) fn record_control(
     channel: u8,
     event: MidiEventKind,
 ) -> Result<(), NotaResult> {
-    let (controller, value) = match event {
-        MidiEventKind::ControlChange { controller, value } if controller < 120 => {
+    let Some((controller, value)) = normalized(event) else {
+        return Ok(());
+    };
+    if crate::automation::write::has_controller_lane(engine, track, controller) {
+        return crate::automation::write::move_controller(engine, track, controller, value as f32);
+    }
+    if uses_routed_capture(engine, track) {
+        return Ok(());
+    }
+    let beat = crate::transport::record_position(engine).max(0.0);
+    let channel = if HeldPedals::includes(event) {
+        0
+    } else {
+        channel
+    };
+    capture(engine, track, channel, controller, value, beat)
+}
+
+fn uses_routed_capture(engine: &Engine, track: i32) -> bool {
+    !engine.runtime.has_output()
+        && engine.track_index(track).is_some_and(|index| {
+            crate::track_io::midi_source_indices(&engine.document().manifest()["tracks"][index])
+                .next()
+                .is_some()
+        })
+}
+
+fn normalized(event: MidiEventKind) -> Option<(u8, f64)> {
+    Some(match event {
+        MidiEventKind::ControlChange { controller, value }
+        | MidiEventKind::AddressedPedal { controller, value }
+            if controller < 120 && !matches!(controller, 6 | 38 | 96..=101) =>
+        {
             (controller, f64::from(value) / 127.0)
         }
         MidiEventKind::PitchBend { value } => (128, (f64::from(value) - 8192.0) / 8192.0),
         MidiEventKind::ChannelPressure { value } => (129, f64::from(value) / 127.0),
-        _ => return Ok(()),
+        _ => return None,
+    })
+}
+
+pub(crate) fn record_routed_control(
+    engine: &mut Engine,
+    track: i32,
+    channel: u8,
+    event: MidiEventKind,
+    beat: f64,
+) -> Result<(), NotaResult> {
+    let Some((controller, value)) = normalized(event) else {
+        return Ok(());
     };
-    let beat = engine.position();
+    if crate::automation::write::has_controller_lane(engine, track, controller) {
+        return Ok(());
+    }
+    capture(engine, track, channel, controller, value, beat)
+}
+
+pub(super) fn seed_held_pedals(
+    engine: &Engine,
+    lane: &mut super::MidiLane,
+    pass: usize,
+    beat: f64,
+) {
+    if uses_routed_capture(engine, lane.track) {
+        return;
+    }
+    lane.controllers.extend(
+        engine
+            .live_midi
+            .held_pedals
+            .for_track(lane.track)
+            .filter(|controller| {
+                !crate::automation::write::has_controller_lane(engine, lane.track, *controller)
+            })
+            .map(|controller| Captured {
+                pass,
+                beat: beat.max(0.0),
+                channel: 0,
+                controller,
+                value: 1.0,
+            }),
+    );
+}
+
+fn capture(
+    engine: &mut Engine,
+    track: i32,
+    channel: u8,
+    controller: u8,
+    value: f64,
+    beat: f64,
+) -> Result<(), NotaResult> {
     let frame = engine.frame();
     let Some(take) = &mut engine.recording.take else {
         return Ok(());
@@ -38,7 +121,7 @@ pub(crate) fn record_control(
     if take
         .slots
         .iter()
-        .any(|slot| slot.track == track && frame < slot.start_frame)
+        .any(|slot| slot.track == track && (slot.awaiting_count_in || frame < slot.start_frame))
     {
         return Ok(());
     }

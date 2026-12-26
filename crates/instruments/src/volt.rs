@@ -632,6 +632,12 @@ impl Volt {
 }
 
 impl VoiceEngine for Volt {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        if index == P::Fil1Freq as usize {
+            self.filters[0].cutoff = 20.0 * 900.0_f64.powf(f64::from(value));
+        }
+    }
+
     fn active_voices(&self) -> Option<usize> {
         Some(
             self.voices

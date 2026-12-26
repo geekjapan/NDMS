@@ -88,6 +88,7 @@ enum GraphPosition {
     Beat,
     Session,
     Sound(Option<usize>),
+    InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
 
 impl Graph {
@@ -488,6 +489,16 @@ impl Control {
         instrument: Option<usize>,
     ) -> Result<(), PublishError> {
         self.publish_graph(stamp, renderer, GraphPosition::Sound(instrument))
+    }
+
+    /// Publish a prepared graph for a control change that retains the current leaf.
+    pub fn publish_instrument_parameter(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        edit: ndms_engine::InstrumentParameterEdit,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::InstrumentParameter(edit))
     }
 
     fn publish_graph(
@@ -1017,19 +1028,31 @@ impl AudioEndpoint {
                     frame: outgoing_position,
                 },
             );
-            let continued_sound =
-                if same_generation && let GraphPosition::Sound(instrument) = graph.position {
-                    Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                        || {
-                            graph.renderer.seek(position);
+            let continued_sound = if same_generation {
+                match graph.position {
+                    GraphPosition::Sound(instrument) => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            graph.renderer.seek_for_graph_install(position);
+                            graph.renderer.continue_sound_from(
+                                &mut current.renderer,
+                                instrument,
+                                |_| {},
+                            );
+                        }),
+                    )),
+                    GraphPosition::InstrumentParameter(edit) => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            graph.renderer.seek_for_graph_install(position);
                             graph
                                 .renderer
-                                .continue_sound_from(&mut current.renderer, instrument);
-                        },
-                    )))
-                } else {
-                    None
-                };
+                                .continue_instrument_parameter_from(&mut current.renderer, edit);
+                        }),
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
             match continued_sound {
                 Some(Err(payload)) => {
@@ -1037,7 +1060,13 @@ impl AudioEndpoint {
                     return;
                 }
                 None if !continued_session
-                    && !self.run_renderer(|renderer, _, _| renderer.seek(position)) =>
+                    && !self.run_renderer(|renderer, _, _| {
+                        if same_generation {
+                            renderer.seek_for_graph_install(position);
+                        } else {
+                            renderer.seek(position);
+                        }
+                    }) =>
                 {
                     return;
                 }

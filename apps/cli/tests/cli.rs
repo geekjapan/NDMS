@@ -437,12 +437,20 @@ fn streamed_wav_matches_memory_for_mix_range_and_normalized_stems() {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    success(
-        cli("render")
-            .arg(&bundle)
-            .arg(dir.path().join("warped-memory")),
-    );
-    let missing = dir.path().join("warped-disk");
+    let memory = dir.path().join("warped-memory");
+    let disk = dir.path().join("warped-disk");
+    let expected = success(cli("render").arg(&bundle).arg(&memory));
+    let actual = success(cli("render").arg(&bundle).arg(&disk).arg("--stream-wav"));
+    assert_eq!(expected["frames"], actual["frames"]);
+    assert!(fs::read(&memory).unwrap() == fs::read(&disk).unwrap());
+
+    manifest["tracks"][0]["audioClips"][0]["warpBeats"] = json!(0.0);
+    fs::write(
+        bundle.join("project.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let missing = dir.path().join("missing-warp-geometry");
     let result = cli("render")
         .arg(&bundle)
         .arg(&missing)

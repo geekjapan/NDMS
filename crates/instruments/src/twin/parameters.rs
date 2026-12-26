@@ -447,7 +447,7 @@ pub(super) fn layout(bytes: &[u8]) -> Result<StateLayout, InstrumentError> {
             .and_then(|length| start.checked_add(length))
             .filter(|&end| end <= bytes.len())
             .ok_or(InstrumentError::Invalid("Twin pattern state"))?;
-        Some(start..end)
+        (start != end).then_some(start..end)
     };
     Ok(StateLayout {
         params: 8..end,
@@ -455,20 +455,28 @@ pub(super) fn layout(bytes: &[u8]) -> Result<StateLayout, InstrumentError> {
     })
 }
 
-pub(super) fn read_state(state: Option<&[u8]>) -> Result<(Values, Patterns), InstrumentError> {
-    let mut values = PARAMETERS.map(|parameter| parameter.default);
-    let Some(bytes) = state else {
-        return Ok((values, Patterns::read(None, false)?));
-    };
-    let layout = layout(bytes)?;
-    let legacy = layout.count() == LEGACY_COUNT;
-    for (index, slot) in bytes[layout.params].chunks_exact(4).take(COUNT).enumerate() {
+pub(super) fn default_values() -> Values {
+    PARAMETERS.map(|parameter| parameter.default)
+}
+
+pub(super) fn apply_parameters(values: &mut Values, bytes: &[u8], legacy: bool) {
+    for (index, slot) in bytes.chunks_exact(4).take(COUNT).enumerate() {
         let value = f32::from_le_bytes(slot.try_into().unwrap());
         if value.is_finite() {
             let target = if legacy { from_legacy(index) } else { index };
             values[target] = value.clamp(0.0, 1.0);
         }
     }
+}
+
+pub(super) fn read_state(state: Option<&[u8]>) -> Result<(Values, Patterns), InstrumentError> {
+    let mut values = default_values();
+    let Some(bytes) = state else {
+        return Ok((values, Patterns::default()));
+    };
+    let layout = layout(bytes)?;
+    let legacy = layout.count() == LEGACY_COUNT;
+    apply_parameters(&mut values, &bytes[layout.params], legacy);
     let patterns = Patterns::read(layout.patterns.map(|range| &bytes[range]), legacy)?;
     Ok((values, patterns))
 }

@@ -83,6 +83,10 @@ pub(crate) fn parse(
         let shift = number(track, "midiOffsetMs", 0.0, -2_000.0, 2_000.0)?;
         let art_map = read_articulations(&track["articulationMap"])?;
         let controllers = read_track_controllers(track)?;
+        let suppressed = array(track, "automation")?;
+        let suppressed = suppressed.iter().filter(|lane| {
+            lane["target"].as_u64() == Some(7) && lane["suppressRead"].as_bool() == Some(true)
+        });
         let mut arrangements = Vec::new();
         for midi in array(track, "midiClips")? {
             arrangements.push(read_clip(midi, shift, &art_map, false, &mut id)?);
@@ -162,6 +166,9 @@ pub(crate) fn parse(
                 !controllers
                     .iter()
                     .any(|lane| lane.number == clip_controller.number)
+                    && !suppressed.clone().any(|lane| {
+                        lane["paramIndex"].as_u64() == Some(u64::from(clip_controller.number))
+                    })
             });
         }
         let channels = arrangements
@@ -494,7 +501,9 @@ fn read_track_controllers(track: &Value) -> Result<Vec<Controller>, MidiError> {
         if controller == 130 {
             return Err(MidiError::Field("automation.paramIndex"));
         }
-        if matches!(controller, 6 | 38 | 96..=101 | 120..=127) {
+        if matches!(controller, 6 | 38 | 96..=101 | 120..=127)
+            || lane["suppressRead"].as_bool() == Some(true)
+        {
             continue;
         }
         let channel = (integer(lane, "channel", 0, 16)? as u8).saturating_sub(1);

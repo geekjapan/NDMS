@@ -2,11 +2,39 @@
 
 use std::sync::{Arc, OnceLock};
 
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use crate::ProjectDocument;
 
-type Grid = OnceLock<Arc<[MidiNoteGeometry]>>;
+#[derive(Clone, Debug, Default)]
+struct Grid {
+    geometry: OnceLock<Arc<[MidiNoteGeometry]>>,
+    performance: OnceLock<Arc<[NotePerformance]>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NotePerformance {
+    pitch: Option<i64>,
+    velocity: Option<f64>,
+}
+
+impl NotePerformance {
+    fn new(note: &Value) -> Self {
+        Self {
+            pitch: note["pitch"].as_i64(),
+            velocity: read_beat(&note["velocity"]),
+        }
+    }
+
+    fn with_timing(self, start: Option<f64>, length: Option<f64>) -> MidiNoteValues {
+        MidiNoteValues {
+            pitch: self.pitch,
+            start,
+            length,
+            velocity: self.velocity,
+        }
+    }
+}
 
 // Scan compact note rows without repeating key comparisons. Wide extension
 // rows use indexed lookup so the work does not grow with every extra field.
@@ -16,12 +44,7 @@ pub(crate) const MAX_LINEAR_NOTE_FIELDS: usize = 8;
 pub(crate) struct MidiGeometry(OnceLock<Vec<Vec<Grid>>>);
 
 impl MidiGeometry {
-    fn get<'a>(
-        &'a self,
-        manifest: &Value,
-        track: usize,
-        clip: usize,
-    ) -> Option<&'a [MidiNoteGeometry]> {
+    fn grid(&self, manifest: &Value, track: usize, clip: usize) -> Option<&Grid> {
         let index = self.0.get_or_init(|| {
             manifest["tracks"]
                 .as_array()
@@ -32,22 +55,16 @@ impl MidiGeometry {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .map(|_| Grid::new())
+                        .map(|_| Grid::default())
                         .collect()
                 })
                 .collect()
         });
-        let notes = manifest["tracks"][track]["midiClips"][clip]["notes"].as_array()?;
-        Some(
-            index
-                .get(track)?
-                .get(clip)?
-                .get_or_init(|| notes.iter().map(MidiNoteGeometry::new).collect()),
-        )
+        index.get(track)?.get(clip)
     }
 
     pub(crate) fn cached(&self, track: usize, clip: usize) -> Option<&[MidiNoteGeometry]> {
-        Some(self.0.get()?.get(track)?.get(clip)?.get()?)
+        Some(self.0.get()?.get(track)?.get(clip)?.geometry.get()?)
     }
 
     pub(crate) fn cached_mut(
@@ -55,8 +72,8 @@ impl MidiGeometry {
         track: usize,
         clip: usize,
     ) -> Option<&mut [MidiNoteGeometry]> {
-        let grid = self.0.get_mut()?.get_mut(track)?.get_mut(clip)?.get_mut()?;
-        Some(Arc::make_mut(grid))
+        let grid = self.0.get_mut()?.get_mut(track)?.get_mut(clip)?;
+        Some(Arc::make_mut(grid.geometry.get_mut()?))
     }
 }
 
@@ -88,28 +105,62 @@ impl MidiNoteGeometry {
     /// An absent start defaults to zero, while a malformed coordinate remains absent.
     #[inline]
     pub fn start_and_length(note: &Value) -> (Option<f64>, Option<f64>) {
-        let Some(note) = note.as_object() else {
-            return (Some(0.), None);
-        };
-        let (start, length) = if note.len() <= MAX_LINEAR_NOTE_FIELDS {
-            let mut start = None;
-            let mut length = None;
-            for (key, value) in note {
-                match key.as_str() {
-                    "length" => length = Some(value),
-                    "start" => start = Some(value),
-                    _ => {}
-                }
-                if start.is_some() && length.is_some() {
-                    break;
-                }
-            }
-            (start, length)
-        } else {
-            (note.get("start"), note.get("length"))
-        };
+        let (start, length) = timing_fields(note);
         (Self::start(start), length.and_then(read_beat))
     }
+}
+
+/// Decode a batch of raw note spans, reusing the exact length of adjacent equal notes.
+#[derive(Default)]
+pub struct NoteSpanReader<'a> {
+    length: Option<(&'a Number, f64)>,
+}
+
+impl<'a> NoteSpanReader<'a> {
+    #[inline]
+    pub fn read(&mut self, note: &'a Value) -> (Option<f64>, Option<f64>) {
+        let (start, length) = timing_fields(note);
+        let length = length.and_then(Value::as_number).and_then(|raw| {
+            if let Some((previous, decoded)) = self.length
+                && previous == raw
+            {
+                return Some(decoded);
+            }
+            let decoded = read_number(raw)?;
+            self.length = Some((raw, decoded));
+            Some(decoded)
+        });
+        (MidiNoteGeometry::start(start), length)
+    }
+}
+
+#[inline]
+fn timing_fields(note: &Value) -> (Option<&Value>, Option<&Value>) {
+    let Some(note) = note.as_object() else {
+        return (None, None);
+    };
+    if note.len() <= MAX_LINEAR_NOTE_FIELDS {
+        let mut start = None;
+        let mut length = None;
+        for (key, value) in note {
+            match key.as_str() {
+                "length" => length = Some(value),
+                "start" => start = Some(value),
+                _ => {}
+            }
+            if start.is_some() && length.is_some() {
+                break;
+            }
+        }
+        (start, length)
+    } else {
+        (note.get("start"), note.get("length"))
+    }
+}
+
+#[inline]
+fn read_number(number: &Number) -> Option<f64> {
+    short_decimal(number.as_str().as_bytes()).or_else(|| number.as_f64())
 }
 
 #[inline]
@@ -117,7 +168,7 @@ fn read_beat(value: &Value) -> Option<f64> {
     let Value::Number(number) = value else {
         return None;
     };
-    short_decimal(number.as_str().as_bytes()).or_else(|| number.as_f64())
+    read_number(number)
 }
 
 #[inline]
@@ -152,10 +203,52 @@ fn short_decimal(bytes: &[u8]) -> Option<f64> {
     Some(if negative { -value } else { value })
 }
 
+/// Read-only numeric fields used by arrangement note editors and exports.
+#[derive(Clone, Copy, Debug)]
+pub struct MidiNoteValues {
+    pub pitch: Option<i64>,
+    pub start: Option<f64>,
+    pub length: Option<f64>,
+    pub velocity: Option<f64>,
+}
+
+impl MidiNoteValues {
+    /// Decode a raw row. Missing starts default to zero; malformed fields remain absent.
+    pub fn from_manifest_note(note: &Value) -> Self {
+        let (start, length) = MidiNoteGeometry::start_and_length(note);
+        NotePerformance::new(note).with_timing(start, length)
+    }
+}
+
 impl ProjectDocument {
     /// Get the borrowed note geometry of a stable arrangement clip.
     pub fn arrangement_midi_notes(&self, track: usize, clip: usize) -> Option<&[MidiNoteGeometry]> {
-        self.midi_geometry.get(self.manifest(), track, clip)
+        let notes = self.manifest["tracks"][track]["midiClips"][clip]["notes"].as_array()?;
+        let grid = self.midi_geometry.grid(self.manifest(), track, clip)?;
+        Some(
+            grid.geometry
+                .get_or_init(|| notes.iter().map(MidiNoteGeometry::new).collect()),
+        )
+    }
+
+    /// Read the cached numeric fields in the same order as the raw arrangement clip.
+    pub fn arrangement_midi_note_values(
+        &self,
+        track: usize,
+        clip: usize,
+    ) -> Option<impl ExactSizeIterator<Item = MidiNoteValues> + '_> {
+        let notes = self.manifest["tracks"][track]["midiClips"][clip]["notes"].as_array()?;
+        let geometry = self.arrangement_midi_notes(track, clip)?;
+        let grid = self.midi_geometry.grid(self.manifest(), track, clip)?;
+        let performance = grid
+            .performance
+            .get_or_init(|| notes.iter().map(NotePerformance::new).collect());
+        Some(
+            geometry
+                .iter()
+                .zip(performance.iter())
+                .map(|(row, performance)| performance.with_timing(row.start, row.length)),
+        )
     }
 
     /// Reuse geometry previously requested by a typed reader without decoding a clip.
