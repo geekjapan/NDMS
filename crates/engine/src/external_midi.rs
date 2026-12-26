@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_midi::MidiEvent;
+pub use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, PedalRoutes};
 
 use crate::{Renderer, TrackSource, rack::TrackInstrument};
 

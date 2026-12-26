@@ -12,7 +12,10 @@ mod external_midi;
 mod hosted;
 mod instrument;
 mod instrument_automation;
-pub use external_midi::ExternalMidiOutput;
+pub use external_midi::{
+    ExpressionDimension, ExternalMidiOutput, MidiEvent as ExternalMidiEvent, MidiEventKind,
+    PedalRoutes,
+};
 mod live_midi;
 pub use live_midi::{
     ControllerReceipts, InstrumentReadback, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent,

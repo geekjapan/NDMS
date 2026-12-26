@@ -332,7 +332,14 @@ pub struct MidiOutput {
 
 impl MidiOutput {
     pub fn open(id: i32) -> Result<Self, IoError> {
-        Self::connect(id, Direction::Output.endpoint(id)?)
+        let mut matches = Direction::Output
+            .endpoints()
+            .filter(|endpoint| endpoint_matches(*endpoint, id));
+        let endpoint = matches.next().ok_or(IoError::MidiPortUnavailable(id))?;
+        if matches.next().is_some() {
+            return Err(IoError::MidiPortUnavailable(id));
+        }
+        Self::connect(id, endpoint)
     }
 
     fn connect(id: i32, endpoint: MIDIEndpointRef) -> Result<Self, IoError> {

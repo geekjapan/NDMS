@@ -96,6 +96,8 @@ pub(crate) enum Access {
     Meters,
     AudioInputs,
     MidiRoutes,
+    MidiOutputRead,
+    MidiOutputEdit,
     MidiInputEdit,
     MidiRoleEdit,
     MidiRoleDelete,
@@ -106,6 +108,8 @@ pub(crate) enum Access {
     HostDestroy,
     DownloadCatalog,
     ProjectHistory,
+    UserPresetView,
+    UserPresetChange,
     AppearanceView,
     SampleInstrumentInfo,
     Transport,
@@ -202,7 +206,7 @@ impl Tool {
             "name": self.name, "description": self.description,
             "inputSchema": {"type": "object", "properties": fields.collect::<serde_json::Map<_, _>>(),
                 "required": required, "additionalProperties": false},
-            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::MidiRoutes | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog | Access::AppearanceView | Access::SampleInstrumentInfo | Access::ProjectHistory),
+            "annotations": {"readOnlyHint": matches!(self.access, Access::Read | Access::Reference | Access::Samples | Access::Models | Access::SessionView | Access::DspSource | Access::Meters | Access::AudioInputs | Access::MidiRoutes | Access::MidiOutputRead | Access::Diagnostics | Access::CpuLoad | Access::DownloadCatalog | Access::AppearanceView | Access::SampleInstrumentInfo | Access::ProjectHistory | Access::UserPresetView),
                 "destructiveHint": matches!(self.access, Access::Destroy | Access::HostDestroy | Access::MidiRoleDelete)}
         })
     }
@@ -276,9 +280,28 @@ static TOOLS: &[Tool] = &[
     tool!("set_session_slot_length", ["session"], Change, "Set the loop length of a Session MIDI slot.", "trackId":"integer","scene":"integer","lengthBeats":"number"),
     tool!("session_slot_to_arrangement", ["session"], Change, "Copy a Session slot to an arrangement beat on its own track. Returns the new clip index.", "trackId":"integer","scene":"integer","startBeat":"number"),
     tool!("arrangement_clip_to_session", ["session"], Change, "Copy an authored arrangement clip to an empty Session slot without opening an input path.", "trackId":"integer","clipIndex":"integer","scene":"integer"),
+    tool!(
+        "list_factory_presets",
+        ["library"],
+        Read,
+        "List shipped presets for supported built-in devices."
+    ),
+    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?"),
+    tool!("apply_factory_preset_in_place", ["library"], Change, "Apply a factory preset to a matching existing device. Use deviceIndex -1 for the track instrument.", "id":"string","trackId":"integer","deviceIndex":"integer"),
+    tool!("read_preset_state", ["library"], Read, "Read the preset id, name and whether sound parameters changed. Use deviceIndex -1 for the instrument and midiEffect true for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","midiEffect":"boolean?"),
+    tool!(
+        "list_user_presets",
+        ["library"],
+        UserPresetView,
+        "List owner-approved Browser presets. Use the returned opaque path value with apply_user_preset."
+    ),
+    tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track and effects append to targetTrackId. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
+    tool!("save_preset", ["library"], HostDestroy, "Ask the desktop owner to save a built-in device as a new Browser preset. Use deviceIndex -1 for the instrument or -1000 minus index for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","displayName":"string"),
     tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?", "bpmMax":"number?", "key":"string?", "text":"string?", "limit":"integer?"),
     tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
     tool!("find_similar_samples", ["library"], Samples, "Rank approved samples with indexed timbre against a returned sample reference.", "path":"string", "count":"integer?"),
+    tool!("convert_audio_to_midi", ["ai"], HostChange, "With owner approval, transcribe a project audio clip up to 30 seconds into a new Volt track with Basic Pitch. Use harmony (default) or melody.", "trackId":"integer","clipIndex":"integer","mode":"string?"),
+    tool!("separate_stems", ["ai"], HostChange, "With owner approval, split a project audio clip up to 30 seconds into drums, bass, other and vocals with HTDemucs, then switch off the source clip in one edit.", "trackId":"integer","clipIndex":"integer"),
     tool!(
         "list_ai_models",
         ["ai"],
@@ -297,6 +320,13 @@ static TOOLS: &[Tool] = &[
     tool!("switch_version", ["project"], HostDestroy, "Ask the owner to open the selected version in a fresh bundle. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?"),
     tool!("annotate_version", ["project"], HostChange, "Ask the owner to name, note or star a saved version. Empty text clears a field.", "versionId":"string","label":"string?","note":"string?","starred":"boolean?"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
+    tool!(
+        "retry_take",
+        ["core"],
+        HostChange,
+        "Request owner approval to restart the current Arrangement take or record the same Session slot at the next launch quantum. Returns none, arrangement, session, or failed."
+    ),
+    tool!("set_loop_record_mode", ["core"], HostChange, "Request owner approval to set the app's MIDI loop recording mode. False overdubs. True replaces earlier recorded passes on the next pass with a new note.", "replace":"boolean"),
     tool!("set_loop", ["core"], Change, "Set the arrangement loop region and enabled state.", "enabled":"boolean","startBeat":"number","endBeat":"number"),
     tool!("set_master_volume", ["mixer"], Change, "Set the master linear fader gain from 0 to 1.", "volume":"number"),
     tool!("set_master_pan", ["mixer"], Change, "Set the master pan between -1 and 1.", "pan":"number"),
@@ -454,14 +484,23 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("get_track_midi_input", ["mixer"], MidiRoutes, "Read an instrument track's saved MIDI input channels and any owner-shared input handle.", "trackId":"integer"),
     tool!("set_track_midi_input", ["mixer"], MidiInputEdit, "Set a stopped instrument track's MIDI input to All inputs or the selected input handle. Channel 0 means all channels. An empty inputs list means All inputs.", "trackId":"integer", "uid":"string?", "channel":"integer?", "inputs":"midi_inputs?"),
-    tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved external routes and internal MIDI sources. External output connections are unavailable on this desktop.", "source":"string?", "destination":"string?"),
-    tool!("get_external_midi", ["arrangement"], MidiRoutes, "Read an External MIDI track's saved role and channel. Desktop output and telemetry are unavailable.", "trackId":"integer"),
+    tool!("get_midi_routes", ["arrangement"], MidiRoutes, "Read saved external routes and internal MIDI sources, with availability of the owner-selected output.", "source":"string?", "destination":"string?"),
+    tool!("get_external_midi", ["arrangement"], MidiRoutes, "Read an External MIDI track's saved destination, channel and availability.", "trackId":"integer"),
     tool!(
         "list_midi_output_roles",
         ["arrangement"],
         MidiRoutes,
         "Read saved output roles, configured or unbound status, and tracks using them."
     ),
+    tool!(
+        "list_midi_outputs",
+        ["arrangement"],
+        MidiOutputRead,
+        "List the owner-selected MIDI output's scoped uid and display name."
+    ),
+    tool!("rebind_midi_output_role", ["arrangement"], MidiOutputEdit, "Rebind an output role to the owner-selected port while stopped. Preview returns the follower track names without editing.", "role":"string", "outputUid":"string", "preview":"boolean?"),
+    tool!("set_external_midi", ["arrangement"], MidiOutputEdit, "Set an External MIDI track's destination to the owner-selected port and its channel to 1–16 or keep for MPE.", "trackId":"integer", "outputUid":"string", "channel":"string?"),
+    tool!("set_external_midi_role", ["arrangement"], MidiOutputEdit, "Set an External MIDI track to follow an output role and keep its channel.", "trackId":"integer", "role":"string"),
     tool!("create_midi_output_role", ["arrangement"], MidiRoleEdit, "Create an unbound project MIDI output role.", "name":"string", "outputUid":"string?"),
     tool!("rename_midi_output_role", ["arrangement"], MidiRoleEdit, "Rename a saved MIDI output role by its published handle or name.", "role":"string","name":"string"),
     tool!("delete_midi_output_role", ["arrangement"], MidiRoleDelete, "Delete an unused MIDI output role by its published handle or name.", "role":"string"),
@@ -749,6 +788,7 @@ pub(crate) fn query(
     args: &Value,
     session: &ProjectSession,
     state: TransportView,
+    loop_record_replace: bool,
 ) -> Result<Value, String> {
     let manifest = session.document().manifest();
     let prerecorded = &manifest["transport"];
@@ -758,6 +798,8 @@ pub(crate) fn query(
             .map_err(|_| "Project tempo map is invalid".to_string())
     };
     match name {
+        "list_factory_presets" => Ok(crate::presets::factory_listing()),
+        "read_preset_state" => crate::presets::read(args, session),
         "get_project_key" => Ok(json!(session.document().project_key().map(|key| key.short()))),
         "get_rhythm" => rhythm::query(args, session, state),
         "get_rhythm_macros" | "get_rhythm_voice_fx" => rhythm::effects::query(name, args, session),
@@ -767,7 +809,7 @@ pub(crate) fn query(
             "loopEnabled": prerecorded["loopOn"].as_bool().unwrap_or(false),
             "loopStart": number(&prerecorded["loopStart"], 0.),
             "loopEnd": number(&prerecorded["loopEnd"], 4.),
-            "loopRecordReplace": prerecorded["loopRecordReplace"].as_bool().unwrap_or(false)
+            "loopRecordReplace": loop_record_replace
         })),
         "get_overview" => {
             let tracks = items(&manifest["tracks"]).iter().enumerate().map(|(index, track)| {
@@ -916,6 +958,9 @@ pub(crate) fn edit(
             };
             apply(session, &[Command::SetSampleRoot { track, kind, root }])?;
             Ok(json!(true))
+        }
+        "apply_factory_preset" | "apply_factory_preset_in_place" => {
+            crate::presets::apply_factory(name, args, session, expected)
         }
         "undo" | "redo" => {
             let result = if name == "undo" {

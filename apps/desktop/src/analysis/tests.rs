@@ -7,7 +7,7 @@ use ndms_media::Audio;
 
 use super::jobs::{self, Operation, Output};
 
-fn tone(path: &Path, frequency: f64, length: f64) -> Audio {
+pub(super) fn tone(path: &Path, frequency: f64, length: f64) -> Audio {
     let sample_rate = 44_100;
     let frames = (0..(length * f64::from(sample_rate)) as usize)
         .map(|index| {
@@ -385,14 +385,25 @@ fn mcp_request(
     method: &str,
     params: serde_json::Value,
 ) -> serde_json::Value {
+    mcp_request_at(
+        server.local_addr(),
+        method,
+        params,
+        std::time::Duration::from_secs(5),
+    )
+}
+
+pub(super) fn mcp_request_at(
+    address: std::net::SocketAddr,
+    method: &str,
+    params: serde_json::Value,
+    deadline: std::time::Duration,
+) -> serde_json::Value {
     use std::{
         io::{Read, Write},
         net::TcpStream,
-        time::Duration,
     };
 
-    let address = server.local_addr();
-    let deadline = Duration::from_secs(5);
     let mut stream = TcpStream::connect_timeout(&address, deadline).unwrap();
     stream.set_read_timeout(Some(deadline)).unwrap();
     stream.set_write_timeout(Some(deadline)).unwrap();

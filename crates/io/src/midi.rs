@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod external;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use external::ExternalMidiSink;
+
 use crate::IoError;
 use serde::Serialize;
 

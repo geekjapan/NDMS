@@ -546,7 +546,7 @@ fn audio_clip_length(
     };
     check_region(offset, frames, geometry.frames)?;
     if integer(clip, "warpEnabled", 0)? != 0 {
-        return warped_length(clip, geometry.frames);
+        return warped_audio_length(clip, Some(geometry.frames));
     }
     let frames = if frames == 0 {
         geometry.frames as f64 - offset
@@ -563,7 +563,8 @@ fn audio_clip_length(
     Ok(seconds * bpm / 60.)
 }
 
-fn warped_length(clip: &Value, frames: u64) -> Result<f64, SessionError> {
+/// Resolve the saved warp marker span and trim window in beats.
+pub fn warped_audio_length(clip: &Value, source_frames: Option<u64>) -> Result<f64, SessionError> {
     if !(0..=5).contains(&integer(clip, "warpMode", 0)?) {
         return Err(SessionError::MalformedField("warpMode"));
     }
@@ -584,7 +585,7 @@ fn warped_length(clip: &Value, frames: u64) -> Result<f64, SessionError> {
         let (last_frame, last_beat) = anchors[anchors.len() - 1];
         if first_frame < 0.
             || first_beat < 0.
-            || last_frame > frames as f64
+            || source_frames.is_some_and(|frames| last_frame > frames as f64)
             || !anchors
                 .windows(2)
                 .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1)

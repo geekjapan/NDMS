@@ -461,3 +461,71 @@ fn paste_remaps_a_copied_audio_take_after_the_source_track_was_deleted() {
     assert!(track["audioClips"].is_null());
     assert_eq!(track["takes"], json!([take]));
 }
+
+#[test]
+fn separated_take_stems_can_be_copied_without_changing_the_source_comp() {
+    use ndms_project::PreparedAudio;
+    use ndms_session::AudioAnalysisReceipt;
+    use std::sync::Arc;
+
+    let audio = Arc::new(Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 128],
+    });
+    let sample = PreparedAudio::stage(audio.clone(), 2).unwrap();
+    let doc = ProjectDocument::new()
+        .with_prepared_audio_asset(sample.clone())
+        .unwrap();
+    let path = sample.path();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type": 0,
+         "takes": [{"id": 7, "group": 1, "sample": path},
+                   {"id": 9, "group": 1, "sample": path}],
+         "audioClips": [
+            {"sample": path, "startBeat": 4, "takeId": 7, "lengthFrames": 64, "active": true, "joinedEdges": 2},
+            {"sample": path, "startBeat": 4.0026666667, "takeId": 9, "lengthFrames": 64, "active": true, "joinedEdges": 1}
+         ]},
+        {"type": 0, "name": "Paste destination"}
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let initial = session.document().manifest().clone();
+    let source = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let work = session
+        .prepare_audio_clip_analysis(session.stamp(), source, 0)
+        .unwrap();
+    let stems = std::array::from_fn(|_| PreparedAudio::stage(audio.clone(), 2).unwrap());
+    let result = work.prepare_stems(stems, 0.0).unwrap();
+    let AudioAnalysisReceipt::Stems { tracks, .. } = result.receipt() else {
+        unreachable!()
+    };
+    result.commit(&mut session).unwrap();
+
+    let comp = &session.document().manifest()["tracks"][0];
+    assert_eq!(comp["takes"], initial["tracks"][0]["takes"]);
+    assert_eq!(comp["audioClips"][0]["takeId"], 7);
+    assert_eq!(comp["audioClips"][0]["active"], false);
+    assert_eq!(comp["audioClips"][1], initial["tracks"][0]["audioClips"][1]);
+    let clip = session.clip_id(tracks[0], ClipKind::Audio, 0).unwrap();
+    let clipboard = session.copy_clip(clip).unwrap();
+    let stem = &session.document().manifest()["tracks"][2]["audioClips"][0];
+    assert!(stem["takeId"].is_null());
+    apply(
+        &mut session,
+        &[Command::PasteClip {
+            track: destination,
+            start_beat: 8.0,
+            clip: clipboard,
+        }],
+    );
+    let destination_index = session.track_index(destination).unwrap();
+    let pasted = &session.document().manifest()["tracks"][destination_index];
+    assert_eq!(pasted["audioClips"][0]["startBeat"], 8.0);
+    assert!(pasted["audioClips"][0]["takeId"].is_null());
+    assert!(pasted["takes"].is_null());
+
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &initial);
+}

@@ -92,13 +92,20 @@ fn publish(
         server.set_midi_route_view(Some(ndms_mcp::MidiRouteView {
             generation: stamp.generation,
             selected_input: None,
+            selected_output: Some(ndms_mcp::SelectedMidiOutput {
+                project_uid: "24".into(),
+                handle: 25,
+            }),
+            allow_output_edit: true,
             allow_input_edit: true,
             allow_role_edit: true,
             allow_role_delete: true,
         }));
     }
-    if server.has_toolset("session") {
+    if server.has_toolset("core") || server.has_toolset("session") {
         server.set_recorder_requests_enabled(true);
+    }
+    if server.has_toolset("session") {
         server.set_session_runtime(Some(SessionRuntimeView {
             stamp,
             position_beats: 0.,
@@ -199,16 +206,18 @@ fn publish(
     }
     if cfg!(feature = "local-models") && server.has_toolset("ai") {
         match server.set_model_inventory(Some(ApprovedModelInventory {
-            runtime: AssetStatus::Missing,
-            basic_pitch: AssetStatus::Missing,
-            ht_demucs: AssetStatus::Missing,
+            runtime: AssetStatus::Verified,
+            basic_pitch: AssetStatus::Verified,
+            ht_demucs: AssetStatus::Verified,
         })) {
-            Ok(()) => {}
+            Ok(()) => server.set_analysis_requests(Some(session.stamp())),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(error.into()),
         }
     }
     server.set_export_requests_enabled(true);
+    server.set_user_presets(Some(&[]));
+    server.set_preset_save_enabled(true);
     server.set_download_catalog(Some(DownloadCatalog::new(
         vec![DownloadEntry {
             source: DownloadSource::Skills,

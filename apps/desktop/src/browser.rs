@@ -103,6 +103,53 @@ impl BrowserState {
         }
     }
 
+    pub(crate) fn mcp_preset_store_available(&self) -> bool {
+        self.settings_error.is_none() && self.state_root.is_some()
+    }
+
+    pub(crate) fn mcp_user_presets(&self) -> Vec<ndms_mcp::UserPreset> {
+        self.preferences
+            .presets
+            .iter()
+            .filter_map(presets::Preset::mcp_publication)
+            .take(ndms_mcp::USER_PRESET_LIMIT)
+            .collect()
+    }
+
+    pub(crate) fn mcp_save_preset(
+        &mut self,
+        session: &ProjectSession,
+        save: &ndms_mcp::PresetSave,
+    ) -> Result<bool, ndms_mcp::HostRequestError> {
+        use ndms_mcp::HostRequestError;
+        let path = self
+            .settings_path()
+            .filter(|_| self.mcp_preset_store_available())
+            .ok_or(HostRequestError::Unavailable)?;
+        let name = library::normalize(&save.display_name);
+        if self
+            .preferences
+            .presets
+            .iter()
+            .any(|preset| library::normalize(preset.name()) == name)
+        {
+            return Err(HostRequestError::Denied);
+        }
+        let Some(preset) = presets::Preset::mcp_capture(session, save) else {
+            return Ok(false);
+        };
+        if self.mcp_user_presets().len() == ndms_mcp::USER_PRESET_LIMIT {
+            return Err(HostRequestError::PresetLibraryFull);
+        }
+        self.preferences.presets.push(preset);
+        if self.preferences.save(&path).is_err() {
+            self.preferences.presets.pop();
+            return Err(HostRequestError::Failed);
+        }
+        self.dirty = false;
+        Ok(true)
+    }
+
     pub(crate) fn request_import(&mut self) {
         self.requests.push(Request::ChooseFile);
     }
@@ -933,6 +980,118 @@ mod tests {
     use ndms_project::ProjectDocument;
     use ndms_session::{Command, TrackKind};
     use std::time::Instant;
+
+    #[test]
+    fn mcp_preset_store_saves_supported_devices_without_replacing_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut browser = BrowserState::default();
+        browser.configure(Some(temp.path().to_owned()));
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Synthetic".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let stamp = session.stamp();
+        let request = ndms_mcp::PresetSave {
+            track,
+            kind: ndms_session::DeviceKind::Audio,
+            index: 0,
+            display_name: "Synthetic preset".into(),
+        };
+        assert_eq!(browser.mcp_save_preset(&session, &request), Ok(false));
+        assert!(!browser.settings_path().unwrap().exists());
+        session
+            .apply(
+                stamp,
+                &[Command::InsertDevice {
+                    track,
+                    kind: request.kind,
+                    builtin_kind: 4,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(browser.mcp_save_preset(&session, &request), Ok(true));
+        let before = std::fs::read(browser.settings_path().unwrap()).unwrap();
+        let mut reread = BrowserState::default();
+        reread.configure(Some(temp.path().to_owned()));
+        assert_eq!(reread.mcp_user_presets(), browser.mcp_user_presets());
+        assert_eq!(reread.mcp_user_presets().len(), 1);
+        let duplicate = ndms_mcp::PresetSave {
+            display_name: "SYNTHETIC PRESET".into(),
+            ..request
+        };
+        assert_eq!(
+            reread.mcp_save_preset(&session, &duplicate),
+            Err(ndms_mcp::HostRequestError::Denied)
+        );
+        assert_eq!(
+            std::fs::read(browser.settings_path().unwrap()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn mcp_preset_store_only_saves_into_publishable_capacity() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut browser = BrowserState::default();
+        browser.configure(Some(temp.path().to_owned()));
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 9 }],
+            )
+            .unwrap();
+        let mut request = ndms_mcp::PresetSave {
+            track: session.track_id(0).unwrap(),
+            kind: ndms_session::DeviceKind::Instrument,
+            index: 0,
+            display_name: "./Local only".into(),
+        };
+        browser.preferences.presets.push(
+            serde_json::from_value(serde_json::json!({
+                "name": request.display_name, "family": "Instrument", "kind": 9, "params": [],
+            }))
+            .unwrap(),
+        );
+        for index in 1..ndms_mcp::USER_PRESET_LIMIT {
+            request.display_name = format!("Synthetic {index}");
+            browser
+                .preferences
+                .presets
+                .push(presets::Preset::mcp_capture(&session, &request).unwrap());
+        }
+        request.display_name = "Last publishable preset".into();
+        assert_eq!(browser.mcp_save_preset(&session, &request), Ok(true));
+        let published = browser.mcp_user_presets();
+        assert_eq!(published.len(), ndms_mcp::USER_PRESET_LIMIT);
+        assert_eq!(
+            published.last(),
+            presets::Preset::mcp_capture(&session, &request)
+                .unwrap()
+                .mcp_publication()
+                .as_ref()
+        );
+        let path = browser.settings_path().unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        request.display_name = "Over capacity".into();
+        assert_eq!(
+            browser.mcp_save_preset(&session, &request),
+            Err(ndms_mcp::HostRequestError::PresetLibraryFull)
+        );
+        assert_eq!(
+            browser.preferences.presets.len(),
+            ndms_mcp::USER_PRESET_LIMIT + 1
+        );
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
 
     #[test]
     fn installed_packs_are_scanned_and_withdrawn_without_becoming_user_folders() {

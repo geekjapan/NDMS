@@ -46,11 +46,6 @@ impl RecordingState {
         });
     }
 
-    pub(crate) fn has_slot_recording(&self) -> bool {
-        self.active_slot.is_some()
-            || matches!(self.phase, Phase::Authorizing(_, _, Intent::Slot { .. }))
-    }
-
     fn slot_track(&self) -> Option<TrackId> {
         if let Phase::Authorizing(_, _, Intent::Slot { track, .. }) = self.phase {
             return Some(track);
@@ -73,6 +68,25 @@ impl Desktop {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return;
         };
+        match action {
+            RecorderAction::RetryTake => {
+                self.retry_take(Some(request));
+                ctx.request_repaint();
+                return;
+            }
+            RecorderAction::SetLoopRecordMode { replace } => {
+                let result = self.recording.set_loop_record_mode(replace);
+                if result.is_ok()
+                    && let Some(server) = self.mcp.server.as_mut()
+                {
+                    server.set_loop_record_mode_view(replace);
+                }
+                request.finish(result.map(|()| HostOutcome::RecorderDone), stamp);
+                ctx.request_repaint();
+                return;
+            }
+            _ => (),
+        }
         if matches!(
             action,
             RecorderAction::Stop | RecorderAction::StopSlot { .. }

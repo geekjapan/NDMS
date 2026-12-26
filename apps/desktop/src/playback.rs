@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod external_midi;
 mod mcp;
 mod recording;
 mod remote;
@@ -120,6 +121,7 @@ struct HostedWorker;
 pub struct Playback {
     typing: typing::Typing,
     output: Option<Output>,
+    external_midi: external_midi::Output,
     streaming: StreamingPolicy,
     disk_observer: Option<StreamingObserver>,
     lookahead: Option<HybridCounters>,
@@ -569,6 +571,14 @@ impl Playback {
         &self.settings
     }
 
+    pub(crate) fn allow_external_midi(&mut self, permission: Option<(u64, i32)>) {
+        self.external_midi.allow(permission);
+    }
+
+    pub(crate) fn external_midi_failed(&self) -> bool {
+        self.external_midi.failed()
+    }
+
     pub fn connect(
         &mut self,
         ctx: &Context,
@@ -587,7 +597,12 @@ impl Playback {
     ) -> Result<(), String> {
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        if plan.is_active() || plan.has_custom() || plan.streams_wav() || plan.lookahead.is_some() {
+        if self.external_midi.enabled()
+            || plan.is_active()
+            || plan.has_custom()
+            || plan.streams_wav()
+            || plan.lookahead.is_some()
+        {
             let negotiation = Output::negotiate(&settings).map_err(|error| error.to_string())?;
             let config = negotiation.config();
             let previous = if self
@@ -668,10 +683,11 @@ impl Playback {
         if end_beat > 0.0 && self.beat >= end_beat {
             self.beat = 0.0;
         }
-        if self
-            .output
-            .as_ref()
-            .is_none_or(|output| output.status().needs_reconnect)
+        if self.external_midi.graph_dirty
+            || self
+                .output
+                .as_ref()
+                .is_none_or(|output| output.status().needs_reconnect)
         {
             self.connect_at(ctx, session, self.settings.clone(), Some(self.beat))?;
             if self.preparing {
@@ -692,12 +708,14 @@ impl Playback {
         };
         let frame = tempo.beat_to_frame(beat, output.sample_rate());
         output.control().seek(frame);
+        self.external_midi.playing(true);
         output.control().play();
         self.error = None;
         self.playing = true;
     }
 
     pub fn pause(&mut self, tempo: &TempoMap) {
+        self.external_midi.playing(false);
         if let Some(output) = &mut self.output {
             let snapshot = output.control().snapshot();
             if snapshot.playing {
@@ -712,6 +730,7 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
+        self.external_midi.playing(false);
         if self
             .pending
             .as_ref()
@@ -744,6 +763,7 @@ impl Playback {
     }
 
     fn disconnect_output(&mut self) {
+        self.external_midi = Default::default();
         self.output = None;
         self.playing = false;
         self.peak = [0.0; 2];
@@ -770,6 +790,7 @@ impl Playback {
         session: &ProjectSession,
         keep_session: bool,
     ) {
+        self.external_midi.playing(false);
         self.custom_permissions.refresh(session);
         self.hosted_permissions
             .retain(|permission| resolve_consent(session, permission).is_some());
@@ -865,7 +886,14 @@ impl Playback {
                 return;
             }
         };
-        let PreparedGraph { renderer, workers } = graph;
+        let PreparedGraph {
+            mut renderer,
+            workers,
+        } = graph;
+        if let Err(error) = self.external_midi.attach(session, &mut renderer) {
+            self.setup_failed(format!("External MIDI output could not start: {error}"));
+            return;
+        }
         let hybrid_observer = observer.map(|observer| (target, observer));
         let duration = renderer.duration_frames();
         let disk_observer =
@@ -882,6 +910,7 @@ impl Playback {
                     };
                     match result {
                         Ok(()) => {
+                            self.external_midi.playing(self.playing);
                             self.hosted_workers = workers;
                             self.render_extent = Some((target, duration));
                             self.disk_observer = disk_observer;
@@ -944,6 +973,10 @@ impl Playback {
         tempo: &TempoMap,
         end_beat: f64,
     ) {
+        if self.external_midi.graph_dirty && self.output.is_some() && self.pending.is_none() {
+            self.external_midi.graph_dirty = false;
+            self.update_graph(ctx, session);
+        }
         self.poll_graph(session, tempo);
 
         let Some(output) = &mut self.output else {
@@ -979,6 +1012,7 @@ impl Playback {
             } else {
                 "A hosted plug-in stopped responding. Playback stopped.".into()
             });
+            self.external_midi.playing(false);
             self.playing = false;
             self.peak = [0.0; 2];
             return;
@@ -989,6 +1023,7 @@ impl Playback {
                 if self.playing {
                     output.control().stop();
                 }
+                self.external_midi.playing(false);
                 self.playing = false;
                 self.peak = [0.0; 2];
                 self.error =
@@ -1025,6 +1060,7 @@ impl Playback {
                     },
                 ));
             }
+            self.external_midi.playing(false);
             self.playing = false;
             self.peak = [0.0; 2];
         } else if self.playing {
@@ -1147,7 +1183,11 @@ impl Playback {
             .ok_or("Start playback to launch a Session clip.")?
             .control();
         let current = control.snapshot();
-        if current.stamp != expected || current.faulted || current.closed || current.render_faulted
+        if self.external_midi.graph_dirty
+            || current.stamp != expected
+            || current.faulted
+            || current.closed
+            || current.render_faulted
         {
             return Err("Wait for a current audio graph before sending Session actions.".into());
         }
@@ -1175,6 +1215,7 @@ impl Playback {
                 StudioPlayback::LaunchScene(_) | StudioPlayback::LaunchSlot { .. }
             )
         {
+            self.external_midi.playing(true);
             control.play();
             self.playing = true;
         }

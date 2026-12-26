@@ -3573,3 +3573,16 @@ fn project_key_is_a_library_tool_with_stamped_edits_and_undo() {
             .is_none()
     );
 }
+
+#[path = "loopback/take_controls.rs"]
+mod take_controls;
+
+#[cfg(feature = "local-models")]
+#[path = "loopback/audio_analysis.rs"]
+mod audio_analysis;
+
+#[path = "loopback/external_midi.rs"]
+mod external_midi;
+
+#[path = "loopback/presets.rs"]
+mod library_presets;

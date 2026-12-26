@@ -4,7 +4,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use ndms_session::{
-    Command, MidiInputPort, MidiInputRouting, MidiOutputRoleEdit, ProjectSession, Stamp, TrackId,
+    Command, ExternalMidiDestination, MidiInputPort, MidiInputRouting, MidiOutputRoleEdit,
+    ProjectSession, Stamp, TrackId, external_midi_role, external_midi_route,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +14,8 @@ use serde_json::{Value, json};
 pub struct MidiRouteView {
     pub generation: u64,
     pub selected_input: Option<SelectedMidiInput>,
+    pub selected_output: Option<SelectedMidiOutput>,
+    pub allow_output_edit: bool,
     pub allow_input_edit: bool,
     pub allow_role_edit: bool,
     pub allow_role_delete: bool,
@@ -31,6 +34,21 @@ impl SelectedMidiInput {
         format!("midi-input-{}", self.handle)
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct SelectedMidiOutput {
+    /// Stable host identifier kept inside the project and host.
+    pub project_uid: String,
+    pub handle: u64,
+}
+
+impl SelectedMidiOutput {
+    fn handle(&self) -> String {
+        format!("midi-output-{}", self.handle)
+    }
+}
+
+const OUTPUT_NAME: &str = "Selected MIDI output";
 
 fn view_is_current(view: &MidiRouteView, session: &ProjectSession) -> bool {
     view.generation == session.stamp().generation
@@ -144,36 +162,38 @@ fn channel_name(external: &Value) -> String {
     }
 }
 
-fn role_index(manifest: &Value, external: &Value) -> Option<usize> {
-    let id = external["roleId"].as_str().filter(|id| !id.is_empty())?;
-    rows(&manifest["midiOutputRoles"]).iter().position(|role| {
-        role["id"]
-            .as_str()
-            .is_some_and(|key| key.eq_ignore_ascii_case(id))
-    })
+fn visible_output<'a>(
+    view: &'a MidiRouteView,
+    destination: &Value,
+) -> Option<&'a SelectedMidiOutput> {
+    view.selected_output
+        .as_ref()
+        .filter(|port| destination["outputUid"].as_str() == Some(&port.project_uid))
 }
 
-fn has_configured_uid(external: &Value) -> bool {
-    external["outputUid"]
+fn bound_output_status(
+    view: &MidiRouteView,
+    destination: &Value,
+    empty: &'static str,
+) -> &'static str {
+    if visible_output(view, destination).is_some() {
+        "available"
+    } else if destination["outputUid"]
         .as_str()
         .is_some_and(|uid| !uid.is_empty())
-}
-
-fn external_status(manifest: &Value, external: &Value) -> &'static str {
-    if let Some(index) = role_index(manifest, external) {
-        if has_configured_uid(&manifest["midiOutputRoles"][index]) {
-            "missing"
-        } else {
-            "unbound"
-        }
-    } else if has_configured_uid(external)
-        || external["roleId"]
-            .as_str()
-            .is_some_and(|role| !role.is_empty())
     {
         "missing"
     } else {
-        "none"
+        empty
+    }
+}
+
+fn external_status(view: &MidiRouteView, manifest: &Value, external: &Value) -> &'static str {
+    if external["roleId"].as_str().is_some_and(|id| !id.is_empty()) {
+        external_midi_role(manifest, external)
+            .map_or("missing", |role| bound_output_status(view, role, "unbound"))
+    } else {
+        bound_output_status(view, external, "none")
     }
 }
 
@@ -183,40 +203,50 @@ fn role_handle(generation: u64, id: &str) -> String {
     format!("midi-output-role-{:016x}", scope.finish())
 }
 
-fn external_view(manifest: &Value, track: &Value) -> Result<Value, String> {
+fn external_view(view: &MidiRouteView, manifest: &Value, track: &Value) -> Result<Value, String> {
     if track["instrument"]["kind"] != 19 {
         return Err("Track is not an External MIDI track".into());
     }
-    let external = &track["instrument"]["externalMidi"];
-    let role = role_index(manifest, external)
-        .map(|i| label(&manifest["midiOutputRoles"][i]["name"], "Output role"));
-    Ok(
-        json!({"outputUid":null,"outputName":null,"role":role,"channel":channel_name(external),
-        "availability":external_status(manifest, external),"dropped":null}),
-    )
+    let settings = &track["instrument"]["externalMidi"];
+    let role = external_midi_role(manifest, settings);
+    let port =
+        external_midi_route(manifest, settings).and_then(|route| visible_output(view, route));
+    Ok(json!({
+        "outputUid":port.filter(|_| role.is_none()).map(SelectedMidiOutput::handle),
+        "outputName":port.map(|_| OUTPUT_NAME),
+        "role":role.map(|role| label(&role["name"], "Output role")),
+        "channel":channel_name(settings),
+        "availability":external_status(view, manifest, settings),
+        "dropped":null,
+    }))
 }
 
-fn output_roles(manifest: &Value, generation: u64) -> Value {
+fn followers(manifest: &Value, role: &Value) -> Vec<String> {
+    rows(&manifest["tracks"])
+        .iter()
+        .filter(|track| {
+            track["type"] == 1
+                && track["instrument"]["kind"] == 19
+                && external_midi_role(manifest, &track["instrument"]["externalMidi"])
+                    .is_some_and(|target| std::ptr::eq(target, role))
+        })
+        .map(|track| label(&track["name"], "Instrument track"))
+        .collect()
+}
+
+fn output_roles(manifest: &Value, view: &MidiRouteView) -> Value {
     json!(
         rows(&manifest["midiOutputRoles"])
             .iter()
-            .enumerate()
-            .map(|(index, role)| {
-                let followers = rows(&manifest["tracks"])
-                    .iter()
-                    .filter(|track| {
-                        track["type"] == 1
-                            && track["instrument"]["kind"] == 19
-                            && role_index(manifest, &track["instrument"]["externalMidi"])
-                                == Some(index)
-                    })
-                    .map(|track| label(&track["name"], "Instrument track"))
-                    .collect::<Vec<_>>();
-                let handle = role["id"].as_str().map(|id| role_handle(generation, id));
+            .map(|role| {
+                let handle = role["id"]
+                    .as_str()
+                    .map(|id| role_handle(view.generation, id));
+                let port = visible_output(view, role);
                 json!({"id":handle,"name":label(&role["name"],"Output role"),
-            "outputUid":null,"outputName":null,
-            "availability":if has_configured_uid(role) { "missing" } else { "unbound" },
-            "usedBy":followers})
+            "outputUid":port.map(SelectedMidiOutput::handle),"outputName":port.map(|_| OUTPUT_NAME),
+            "availability":bound_output_status(view, role, "unbound"),
+            "usedBy":followers(manifest, role)})
             })
             .collect::<Vec<_>>()
     )
@@ -275,14 +305,21 @@ fn routes(session: &ProjectSession, view: &MidiRouteView, args: &Value) -> Value
             continue;
         }
         let external = &track["instrument"]["externalMidi"];
+        let port =
+            external_midi_route(manifest, external).and_then(|route| visible_output(view, route));
         let destination = if track["instrument"]["kind"] == 19 {
-            let role = role_index(manifest, external);
-            let availability = external_status(manifest, external);
-            (availability != "none").then(|| json!({
-                "key":role.and_then(|index| manifest["midiOutputRoles"][index]["id"].as_str())
-                    .map(|id| format!("role:{}", role_handle(view.generation, id))), "name":role.map(|i| label(&manifest["midiOutputRoles"][i]["name"], "Output role")),
-                "detail":channel_name(external), "availability":availability,
-            }))
+            let role = external_midi_role(manifest, external);
+            let availability = external_status(view, manifest, external);
+            (availability != "none").then(|| {
+                json!({
+                    "key":role.and_then(|role| role["id"].as_str())
+                        .map(|id| format!("role:{}", role_handle(view.generation, id)))
+                        .or_else(|| port.map(SelectedMidiOutput::handle)),
+                    "name":role.map(|role| label(&role["name"], "Output role"))
+                        .or_else(|| port.map(|_| OUTPUT_NAME.to_owned())),
+                    "detail":channel_name(external), "availability":availability,
+                })
+            })
         } else {
             None
         };
@@ -290,6 +327,7 @@ fn routes(session: &ProjectSession, view: &MidiRouteView, args: &Value) -> Value
             && !destination
                 .as_ref()
                 .is_some_and(|value| value["key"] == filter)
+            && !(destination.is_some() && port.is_some_and(|port| port.handle() == filter))
         {
             continue;
         }
@@ -331,11 +369,18 @@ pub(crate) fn query(
             });
             Ok(result)
         }
-        "get_external_midi" => {
-            external_view(manifest, &manifest["tracks"][track_index(session, args)?.1])
-        }
+        "get_external_midi" => external_view(
+            view,
+            manifest,
+            &manifest["tracks"][track_index(session, args)?.1],
+        ),
         "get_midi_routes" => Ok(routes(session, view, args)),
-        "list_midi_output_roles" => Ok(output_roles(manifest, view.generation)),
+        "list_midi_output_roles" => Ok(output_roles(manifest, view)),
+        "list_midi_outputs" => view
+            .selected_output
+            .as_ref()
+            .map(|port| json!([{"uid":port.handle(),"name":OUTPUT_NAME}]))
+            .ok_or_else(|| "MIDI output sharing is disabled".into()),
         _ => Err("Unknown MIDI routing tool".into()),
     }
 }
@@ -436,7 +481,7 @@ pub(crate) fn edit_role(
     if tool == "create_midi_output_role" {
         if !args["outputUid"].is_null() {
             return Err(
-                "Only unbound roles can be created without a desktop output adapter".into(),
+                "Create the role unbound, then rebind it to the owner-selected MIDI output".into(),
             );
         }
         let id = session
@@ -445,6 +490,29 @@ pub(crate) fn edit_role(
         return Ok(json!(role_handle(view.generation, &id)));
     }
     let manifest = session.document().manifest();
+    let id = find_role(manifest, view, args)?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let edit = match tool {
+        "rename_midi_output_role" => MidiOutputRoleEdit::Rename {
+            id,
+            name: args["name"].as_str().ok_or("Invalid role name")?.into(),
+        },
+        "delete_midi_output_role" => MidiOutputRoleEdit::Delete { id },
+        _ => return Err("Unknown MIDI output role tool".into()),
+    };
+    session
+        .apply(stamp, &[Command::EditMidiOutputRole { edit }])
+        .map_err(role_error)?;
+    Ok(Value::Null)
+}
+
+fn find_role<'a>(
+    manifest: &'a Value,
+    view: &MidiRouteView,
+    args: &Value,
+) -> Result<&'a Value, String> {
     let key = args["role"]
         .as_str()
         .filter(|key| !key.is_empty() && key.len() <= 160)
@@ -461,24 +529,93 @@ pub(crate) fn edit_role(
                     .as_str()
                     .is_some_and(|name| name.to_lowercase() == folded)
             };
-            matched.then_some(id)
+            matched.then_some(role)
         });
-    let id = matches.next().ok_or("Unknown MIDI output role")?.to_owned();
+    let role = matches.next().ok_or("Unknown MIDI output role")?;
     if matches.next().is_some() {
         return Err("Ambiguous MIDI output role".into());
     }
-    let edit = match tool {
-        "rename_midi_output_role" => MidiOutputRoleEdit::Rename {
-            id,
-            name: args["name"].as_str().ok_or("Invalid role name")?.into(),
-        },
-        "delete_midi_output_role" => MidiOutputRoleEdit::Delete { id },
-        _ => return Err("Unknown MIDI output role tool".into()),
+    Ok(role)
+}
+
+pub(crate) fn edit_output(
+    tool: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    view: Option<&MidiRouteView>,
+) -> Result<Value, String> {
+    let view = view
+        .filter(|view| view.allow_output_edit && view_is_current(view, session))
+        .ok_or("MIDI output editing is disabled")?;
+    let selected = view
+        .selected_output
+        .as_ref()
+        .ok_or("MIDI output sharing is disabled")?;
+    let port = || -> Result<String, String> {
+        if args["outputUid"]
+            .as_str()
+            .is_some_and(|handle| selected.handle() == handle)
+        {
+            Ok(selected.project_uid.clone())
+        } else {
+            Err("Unknown or unapproved MIDI output".into())
+        }
+    };
+    let manifest = session.document().manifest();
+    let mut response = Value::Null;
+    let command = match tool {
+        "rebind_midi_output_role" => {
+            let role = find_role(manifest, view, args)?;
+            let uid = port()?;
+            response = json!(followers(manifest, role));
+            if args["preview"] == true {
+                return Ok(response);
+            }
+            Command::EditMidiOutputRole {
+                edit: MidiOutputRoleEdit::Rebind {
+                    id: role["id"].as_str().unwrap().into(),
+                    uid,
+                    name: OUTPUT_NAME.into(),
+                },
+            }
+        }
+        "set_external_midi" => {
+            let raw = args["channel"].as_str().unwrap_or("1").trim();
+            let channel = if raw.eq_ignore_ascii_case("keep") {
+                0
+            } else {
+                raw.parse::<u8>()
+                    .ok()
+                    .filter(|channel| (1..=16).contains(channel))
+                    .ok_or("MIDI channel must be 1 through 16 or keep")?
+            };
+            Command::SetExternalMidi {
+                track: track_index(session, args)?.0,
+                destination: ExternalMidiDestination::Port {
+                    uid: port()?,
+                    name: OUTPUT_NAME.into(),
+                    channel,
+                },
+            }
+        }
+        "set_external_midi_role" => {
+            let role = find_role(manifest, view, args)?;
+            if bound_output_status(view, role, "unbound") == "missing" {
+                return Err("MIDI output role is bound to an unapproved port".into());
+            }
+            Command::SetExternalMidi {
+                track: track_index(session, args)?.0,
+                destination: ExternalMidiDestination::Role {
+                    id: role["id"].as_str().unwrap().into(),
+                },
+            }
+        }
+        _ => return Err("Unknown MIDI output tool".into()),
     };
     session
-        .apply(stamp, &[Command::EditMidiOutputRole { edit }])
+        .apply(session.stamp(), &[command])
         .map_err(role_error)?;
-    Ok(Value::Null)
+    Ok(response)
 }
 
 fn role_error(error: ndms_session::SessionError) -> String {

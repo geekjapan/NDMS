@@ -102,6 +102,14 @@ pub(crate) fn dispatch(
             Access::Meters => catalogs.meters.is_some(),
             Access::AudioInputs => catalogs.audio_inputs.is_some(),
             Access::MidiRoutes => catalogs.midi_routes.is_some(),
+            Access::MidiOutputRead => catalogs
+                .midi_routes
+                .as_ref()
+                .is_some_and(|view| view.selected_output.is_some()),
+            Access::MidiOutputEdit => catalogs
+                .midi_routes
+                .as_ref()
+                .is_some_and(|view| view.selected_output.is_some() && view.allow_output_edit),
             Access::MidiInputEdit => catalogs
                 .midi_routes
                 .as_ref()
@@ -124,7 +132,9 @@ pub(crate) fn dispatch(
             | Access::DownloadCatalog
             | Access::AppearanceView
             | Access::SampleInstrumentInfo
-            | Access::ProjectHistory => catalogs.host.enabled(tool.name),
+            | Access::ProjectHistory
+            | Access::UserPresetView
+            | Access::UserPresetChange => catalogs.host.enabled(tool.name),
             _ => true,
         })
     };
@@ -211,6 +221,15 @@ pub(crate) fn dispatch(
             };
             if let Err(message) = tool.validate(&arguments) {
                 return Dispatch::Reply(success(id, tool_result(Err(message), None)));
+            }
+            if tool.access == Access::UserPresetView {
+                let result = catalogs
+                    .host
+                    .user_presets
+                    .as_ref()
+                    .map(|presets| presets.listing())
+                    .ok_or_else(|| "User presets are not shared".into());
+                return Dispatch::Reply(tool_response(id, result, None));
             }
             if tool.access == Access::AppearanceView {
                 let result = if tool.name == "get_theme" {
@@ -317,7 +336,22 @@ impl Call {
             unreachable!("user tools dispatch through the owner approval")
         };
         let result = match tool.access {
-            Access::Read => tools::query(tool.name, &self.arguments, session, *transport),
+            Access::Read => tools::query(
+                tool.name,
+                &self.arguments,
+                session,
+                *transport,
+                published.loop_record_replace,
+            ),
+            Access::UserPresetChange if self.expected.or(observed) != Some(session.stamp()) => {
+                Err("Stale project generation or revision. Read get_overview and retry.".into())
+            }
+            Access::UserPresetChange => published
+                .host
+                .user_presets
+                .as_ref()
+                .map(|presets| presets.apply(&self.arguments, session, session.stamp()))
+                .ok_or_else(|| "User presets are not shared".into()),
             Access::MonitorControl if !published.monitor_control => {
                 Err("Input monitoring control is disabled".into())
             }
@@ -337,22 +371,36 @@ impl Call {
                     None => Err("Project owner has not published a revision yet.".into()),
                 }
             }
-            Access::MidiRoutes => tools::midi_routes::query(
+            Access::MidiRoutes | Access::MidiOutputRead => tools::midi_routes::query(
                 tool.name,
                 &self.arguments,
                 session,
                 published.midi_routes.as_deref(),
             ),
-            Access::MidiInputEdit | Access::MidiRoleEdit | Access::MidiRoleDelete
-                if transport.playing =>
+            Access::MidiInputEdit
+            | Access::MidiRoleEdit
+            | Access::MidiRoleDelete
+            | Access::MidiOutputEdit
+                if transport.playing
+                    && !(tool.name == "rebind_midi_output_role"
+                        && self.arguments["preview"] == true) =>
             {
                 Err("Stop playback before editing MIDI routing".into())
             }
-            Access::MidiInputEdit | Access::MidiRoleEdit | Access::MidiRoleDelete
+            Access::MidiInputEdit
+            | Access::MidiRoleEdit
+            | Access::MidiRoleDelete
+            | Access::MidiOutputEdit
                 if self.expected.or(observed) != Some(session.stamp()) =>
             {
                 Err("Stale project generation or revision. Read get_overview and retry.".into())
             }
+            Access::MidiOutputEdit => tools::midi_routes::edit_output(
+                tool.name,
+                &self.arguments,
+                session,
+                published.midi_routes.as_deref(),
+            ),
             Access::MidiInputEdit => tools::midi_routes::edit(
                 &self.arguments,
                 session,
@@ -401,6 +449,7 @@ impl Call {
             | Access::HostDestroy
             | Access::DownloadCatalog
             | Access::AppearanceView
+            | Access::UserPresetView
             | Access::Reference
             | Access::Samples
             | Access::Models => {

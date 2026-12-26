@@ -3,7 +3,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::egui;
-use ndms_mcp::{McpServer, MidiRouteView, SelectedMidiInput};
+use ndms_io::MidiPortInfo;
+use ndms_mcp::{McpServer, MidiRouteView, SelectedMidiInput, SelectedMidiOutput};
 
 use crate::record::midi_source_uid;
 
@@ -16,6 +17,94 @@ pub(super) struct Grants {
     editing_roles: bool,
     deleting_roles: bool,
     selection: Option<(u64, i32, u64)>,
+    output: OutputGrant,
+}
+
+#[derive(Default)]
+struct OutputGrant {
+    playing: bool,
+    generation: Option<u64>,
+    ports: Vec<MidiPortInfo>,
+    // The handle changes with the selection and never contains the native port id.
+    selected: Option<(i32, u64)>,
+    edit: bool,
+    send: bool,
+    error: Option<String>,
+}
+
+impl OutputGrant {
+    fn select(&mut self, id: Option<i32>) {
+        if id != self.selected.map(|(id, _)| id) {
+            self.selected = id.map(|id| (id, NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)));
+            self.edit = false;
+            self.send = false;
+        }
+    }
+
+    fn refresh(&mut self, ports: Vec<MidiPortInfo>) {
+        let eligible = |id| id != 0 && ports.iter().filter(|port| port.id == id).count() == 1;
+        if self.selected.is_some_and(|(id, _)| !eligible(id)) {
+            self.select(None);
+        }
+        self.ports = ports
+            .iter()
+            .filter(|port| eligible(port.id))
+            .cloned()
+            .collect();
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Refresh MIDI outputs").clicked() {
+            match ndms_io::inventory() {
+                Ok(devices) => {
+                    self.refresh(devices.outputs);
+                    self.error = devices
+                        .error
+                        .map(|_| "Could not refresh MIDI devices.".into());
+                }
+                Err(_) => {
+                    self.refresh(Vec::new());
+                    self.error = Some("Could not refresh MIDI devices.".into());
+                }
+            }
+        }
+        if let Some(error) = &self.error {
+            ui.label(error);
+        }
+        let current = self.selected.map(|(id, _)| id);
+        let mut selected = current;
+        egui::ComboBox::from_id_salt("mcp-external-midi-port")
+            .selected_text(
+                self.ports
+                    .iter()
+                    .find(|port| Some(port.id) == current)
+                    .map_or("No MIDI output shared", |port| port.name.as_str()),
+            )
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, None, "No MIDI output shared");
+                for port in &self.ports {
+                    ui.selectable_value(
+                        &mut selected,
+                        Some(port.id),
+                        format!("{} ({})", port.name, port.id),
+                    );
+                }
+            });
+        self.select(selected);
+        if self.selected.is_some() {
+            ui.checkbox(
+                &mut self.edit,
+                "Allow MCP to edit routes to this MIDI output",
+            );
+            ui.add_enabled(
+                !self.playing || self.send,
+                egui::Checkbox::new(
+                    &mut self.send,
+                    "Enable MIDI output during playback for this project",
+                ),
+            );
+        }
+    }
 }
 
 impl Grants {
@@ -35,6 +124,7 @@ impl Grants {
                 &mut self.editing_roles,
                 "Allow MIDI output role edits while stopped",
             );
+            self.output.show(ui);
             if self.editing_roles {
                 ui.checkbox(
                     &mut self.deleting_roles,
@@ -48,7 +138,37 @@ impl Grants {
             self.editing = false;
             self.editing_roles = false;
             self.deleting_roles = false;
+            self.output.select(None);
         }
+    }
+
+    pub fn output_permission(
+        &mut self,
+        generation: u64,
+        arrangement: bool,
+        playing: bool,
+        failed: bool,
+    ) -> Option<(u64, i32)> {
+        if self
+            .output
+            .generation
+            .is_some_and(|prior| prior != generation)
+            || !self.sharing
+            || !arrangement
+            || failed
+        {
+            self.output.select(None);
+        }
+        if failed {
+            self.output.error =
+                Some("MIDI output disconnected. Refresh and select it again.".into());
+        }
+        self.output.generation = Some(generation);
+        self.output.playing = playing;
+        self.output
+            .selected
+            .filter(|_| self.output.send)
+            .map(|(id, _)| (generation, id))
     }
 
     pub fn view(
@@ -83,6 +203,11 @@ impl Grants {
         Some(MidiRouteView {
             generation,
             selected_input,
+            selected_output: self.output.selected.map(|(id, handle)| SelectedMidiOutput {
+                project_uid: id.to_string(),
+                handle,
+            }),
+            allow_output_edit: self.output.edit && idle,
             allow_input_edit: self.editing && idle,
             allow_role_edit: self.editing_roles && idle,
             allow_role_delete: self.deleting_roles && idle,
@@ -93,6 +218,69 @@ impl Grants {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_external_midi_owner_selection_is_unique_scoped_and_revocable() {
+        let mut grants = Grants {
+            sharing: true,
+            ..Default::default()
+        };
+        let fixture = |id| MidiPortInfo {
+            id,
+            name: "Synthetic output".into(),
+        };
+        assert_eq!(grants.output_permission(1, true, false, false), None);
+        grants
+            .output
+            .refresh(vec![fixture(10), fixture(10), fixture(20)]);
+        assert_eq!(
+            grants
+                .output
+                .ports
+                .iter()
+                .map(|port| port.id)
+                .collect::<Vec<_>>(),
+            [20]
+        );
+        grants.output.select(Some(20));
+        let original = grants
+            .view(1, None, true)
+            .unwrap()
+            .selected_output
+            .unwrap()
+            .handle;
+        assert_eq!(grants.output_permission(1, true, false, false), None);
+        grants.output.send = true;
+        assert_eq!(
+            grants.output_permission(1, true, false, false),
+            Some((1, 20))
+        );
+        assert_eq!(grants.output_permission(2, true, false, false), None);
+        assert!(
+            grants
+                .view(2, None, true)
+                .unwrap()
+                .selected_output
+                .is_none()
+        );
+        grants.output.select(Some(20));
+        let replacement = grants
+            .view(2, None, true)
+            .unwrap()
+            .selected_output
+            .unwrap()
+            .handle;
+        assert_ne!(original, replacement);
+        grants.output.send = true;
+        assert_eq!(grants.output_permission(2, true, true, true), None);
+        assert!(
+            grants
+                .view(2, None, true)
+                .unwrap()
+                .selected_output
+                .is_none()
+        );
+    }
 
     #[test]
     fn mcp_midi_input_handles_change_on_selection_project_switch_and_revocation() {

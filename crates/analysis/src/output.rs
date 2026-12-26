@@ -86,39 +86,9 @@ pub fn save_stems(
     if frames == 0 || rate == 0 {
         return Err(OutputError::Invalid);
     }
-    let expected = (frames as f64 * (44_100.0 / f64::from(rate))).round_ties_even() as usize;
     for stem in Stem::ALL {
-        cancellation.check()?;
-        let audio = stems.get(stem);
-        if expected == 0 || expected != audio.frames.len() || audio.sample_rate != 44_100 {
-            return Err(OutputError::Invalid);
-        }
         let path = root.join(format!("{}.wav", stem.name()));
-        // Match the original PCM24 intermediate before Nota stores imported samples as float.
-        let mut converted = dsp::convert(
-            audio,
-            rate,
-            |frame| frame,
-            &mut Job {
-                cancellation,
-                progress: &mut |_| {},
-            },
-        )?;
-        converted
-            .try_reserve(frames.saturating_sub(converted.len()))
-            .map_err(|_| AnalysisError::TooLarge)?;
-        converted.resize(frames, [0.0; 2]);
-        for block in converted.chunks_mut(8192) {
-            cancellation.check()?;
-            for sample in block.as_flattened_mut() {
-                *sample = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round_ties_even() / 8_388_608.0;
-            }
-        }
-        Audio {
-            sample_rate: rate,
-            frames: converted,
-        }
-        .write_wav(&path)?;
+        fit_stem(stems, stem, cancellation)?.write_wav(&path)?;
         document = document.with_sample_file(&root, &path)?;
         tracks.push(json!({
             "type": 0, "name": stem.name(), "volume": 1.0,
@@ -132,4 +102,47 @@ pub fn save_stems(
     let document = document.with_manifest(manifest)?;
     cancellation.check()?;
     Ok(ndms_storage::save_as(&document, destination)?)
+}
+
+/// Convert a model stem back to the exact source-region frame count.
+pub fn fit_stem(
+    stems: &Stems,
+    stem: Stem,
+    cancellation: &Cancellation,
+) -> Result<Audio, OutputError> {
+    cancellation.check()?;
+    let frames = stems.source_frames;
+    let rate = stems.source_sample_rate;
+    if frames == 0 || rate == 0 {
+        return Err(OutputError::Invalid);
+    }
+    let expected = (frames as f64 * (44_100.0 / f64::from(rate))).round_ties_even() as usize;
+    let audio = stems.get(stem);
+    if expected == 0 || expected != audio.frames.len() || audio.sample_rate != 44_100 {
+        return Err(OutputError::Invalid);
+    }
+    // Match the original PCM24 intermediate before Nota stores imported samples as float.
+    let mut converted = dsp::convert(
+        audio,
+        rate,
+        |frame| frame,
+        &mut Job {
+            cancellation,
+            progress: &mut |_| {},
+        },
+    )?;
+    converted
+        .try_reserve(frames.saturating_sub(converted.len()))
+        .map_err(|_| AnalysisError::TooLarge)?;
+    converted.resize(frames, [0.0; 2]);
+    for block in converted.chunks_mut(8192) {
+        cancellation.check()?;
+        for sample in block.as_flattened_mut() {
+            *sample = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round_ties_even() / 8_388_608.0;
+        }
+    }
+    Ok(Audio {
+        sample_rate: rate,
+        frames: converted,
+    })
 }

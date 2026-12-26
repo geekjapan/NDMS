@@ -262,6 +262,8 @@ impl SessionInput {
 }
 
 pub struct Recorder {
+    midi_passes: Option<crate::passes::Passes>,
+    loop_modes: Producer<Event>,
     directory: PathBuf,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<Result<(), RecordingError>>>,
@@ -275,6 +277,27 @@ impl Recorder {
 
     pub fn stats(&self) -> CaptureStats {
         self.shared.stats()
+    }
+
+    /// Queue a mode for the first pass boundary after the capture clock position.
+    pub fn set_loop_record_mode(
+        &mut self,
+        position: u64,
+        replace: bool,
+    ) -> Result<(), RecordingError> {
+        let Some(passes) = self.midi_passes else {
+            return Ok(());
+        };
+        let frame = if position < self.shared.begin {
+            self.shared.begin
+        } else {
+            passes
+                .capture_start(passes.pass_at(position).saturating_add(1))
+                .ok_or(RecordingError::TakeSize)?
+        };
+        self.loop_modes
+            .push(Event::LoopMode { frame, replace })
+            .map_err(|_| RecordingError::Worker)
     }
 
     pub fn writer_failed(&self) -> bool {
@@ -363,6 +386,11 @@ pub fn open(
             enabled: config.session_slots,
         },
     };
+    let midi_passes = config
+        .loop_frames
+        .filter(|_| !config.midi.is_empty())
+        .map(|_| config.midi_passes());
+    let (loop_modes, mut mode_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
     let worker = thread::Builder::new()
         .name("ndms-recording".into())
@@ -370,8 +398,10 @@ pub fn open(
             let result = (|| {
                 loop {
                     let stopped = writer_state.active.load(Ordering::Acquire) == STOPPED;
-                    let wrote =
-                        spool.drain(&mut consumers, &mut midi_consumer, &mut slot_consumer)?;
+                    let wrote = spool.drain(
+                        &mut consumers,
+                        [&mut midi_consumer, &mut slot_consumer, &mut mode_consumer],
+                    )?;
                     if stopped {
                         if !wrote {
                             return spool.finish();
@@ -391,6 +421,8 @@ pub fn open(
             source,
         })?;
     let recorder = Recorder {
+        midi_passes,
+        loop_modes,
         directory,
         shared,
         worker: Some(worker),

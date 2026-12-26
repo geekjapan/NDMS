@@ -274,7 +274,7 @@ impl Key {
 }
 
 /// Inventory obtained by the app from explicit local asset verification.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ApprovedModelInventory {
     pub runtime: AssetStatus,
     pub basic_pitch: AssetStatus,
@@ -284,8 +284,8 @@ pub struct ApprovedModelInventory {
 #[derive(Clone, Default)]
 pub(crate) struct LocalCatalogs {
     pub host: crate::host_request::HostPublications,
+    pub loop_record_replace: bool,
     pub samples: Option<Arc<ApprovedSampleCatalog>>,
-    pub models: Option<ApprovedModelInventory>,
     pub session: Option<Arc<crate::SessionRuntimeView>>,
     pub dsp_sources: Arc<[crate::ApprovedDeviceSource]>,
     pub meters: Option<Arc<crate::MeterView>>,
@@ -297,12 +297,13 @@ pub(crate) struct LocalCatalogs {
 
 impl LocalCatalogs {
     pub fn models_visible(&self) -> bool {
-        ONNX_ENABLED && self.models.is_some() && runtime_pin().is_some()
+        ONNX_ENABLED && self.host.models.is_some() && runtime_pin().is_some()
     }
 
     pub fn query(&self, name: &str, args: &Value) -> Result<Value, String> {
         if name == "list_ai_models" {
             let inventory = self
+                .host
                 .models
                 .filter(|_| self.models_visible())
                 .ok_or("No approved local model inventory")?;

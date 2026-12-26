@@ -152,12 +152,21 @@ pub(super) fn run_with_samples(
         return find_similar(&source, &audio, candidates, retain_audio, job);
     };
     let folder = folder.ok_or(AnalysisError::Asset(AssetStatus::Missing))?;
+    run_model(model, &audio, folder, job)
+}
+
+pub(super) fn run_model(
+    model: Model,
+    audio: &Audio,
+    folder: &Path,
+    job: &mut Job<'_>,
+) -> Result<Output, AnalysisError> {
     let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
     let runtime = OnnxRuntime::load_pinned(&pinned_file(folder, runtime)?, job)?;
     let mut session = runtime.open_pinned(model, &pinned_file(folder, model.pin())?, 1, job)?;
     match model {
-        Model::BasicPitch => transcribe(&audio, &mut session, job).map(Output::Midi),
-        Model::HtDemucs => separate(&audio, &mut session, job).map(Output::Stems),
+        Model::BasicPitch => transcribe(audio, &mut session, job).map(Output::Midi),
+        Model::HtDemucs => separate(audio, &mut session, job).map(Output::Stems),
     }
 }
 

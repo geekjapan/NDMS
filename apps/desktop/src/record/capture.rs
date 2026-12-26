@@ -28,7 +28,8 @@ use ndms_io::{
 };
 use ndms_realtime::{GraphStamp, SessionEvent, SessionEventKind};
 use ndms_recording::{
-    AudioRoute, CaptureStats, MidiMode, MidiRoute, Recorder, RecordingConfig, Source,
+    AudioRoute, CaptureStats, MidiMode, MidiRoute, ProjectLoop, Recorder, RecordingConfig,
+    RecordingError, Source,
 };
 use ndms_session::{ProjectSession, SessionTakePlan};
 use ndms_transport::TempoMap;
@@ -121,6 +122,7 @@ struct Range {
     punch_in: Option<u64>,
     punch_out: Option<u64>,
     loop_frames: Option<u64>,
+    project_loop: Option<ProjectLoop>,
 }
 
 fn range(
@@ -128,8 +130,36 @@ fn range(
     rate: u32,
     beat: f64,
     settings: &Settings,
+    transport: &Value,
 ) -> Result<Range, &'static str> {
     let start = tempo.beat_to_frame(beat, rate);
+    if !settings.loop_enabled && !settings.punch_enabled && transport["loopOn"] == true {
+        let begin = transport["loopStart"].as_f64().unwrap_or(0.0);
+        let end = transport["loopEnd"].as_f64().unwrap_or(4.0);
+        if end > begin && beat < end {
+            let loop_start = tempo.beat_to_frame(begin, rate);
+            let loop_end = tempo.beat_to_frame(end, rate);
+            let step = loop_end.saturating_sub(loop_start);
+            if step == 0 {
+                return Err("Loop length must cover at least one sample.");
+            }
+            // Nota loop punch maps audio into the loop before its first write. MIDI follows the playhead.
+            let local = begin + (beat - begin).rem_euclid(end - begin);
+            let offset = tempo.beat_to_frame(local, rate).saturating_sub(loop_start) % step;
+            if start < loop_end {
+                return Ok(Range {
+                    start,
+                    punch_in: None,
+                    punch_out: None,
+                    loop_frames: Some(step),
+                    project_loop: Some(ProjectLoop {
+                        start_frame: loop_start,
+                        audio_first_frame: loop_start + offset,
+                    }),
+                });
+            }
+        }
+    }
     let (punch_in, punch_out) = if settings.punch_enabled {
         let first = tempo.beat_to_frame(beat + settings.punch_in, rate);
         let last = tempo.beat_to_frame(beat + settings.punch_out, rate);
@@ -161,6 +191,7 @@ fn range(
         punch_in,
         punch_out,
         loop_frames,
+        project_loop: None,
     })
 }
 
@@ -199,6 +230,7 @@ pub(super) struct Capture {
     midi: Option<midi::Source>,
     rate: u32,
     span: Range,
+    arrangement_beat: Option<f64>,
     delay: u64,
     now: u64,
     stop: Option<(u64, Instant)>,
@@ -362,9 +394,16 @@ impl Capture {
                 punch_in: Some(plan.start_frame),
                 punch_out: plan.stop_frame,
                 loop_frames: None,
+                project_loop: None,
             }
         } else {
-            range(&tempo, rate, beat, settings)?
+            range(
+                &tempo,
+                rate,
+                beat,
+                settings,
+                &session.document().manifest()["transport"],
+            )?
         };
         let delay = if device.is_some() {
             u64::from(settings.delay_in) + u64::from(settings.delay_out)
@@ -403,6 +442,7 @@ impl Capture {
             punch_in: span.punch_in,
             punch_out: span.punch_out,
             loop_frames: span.loop_frames,
+            project_loop: span.project_loop,
             audio_queue_frames: 16_384,
             event_queue_capacity: 8_192,
             audio,
@@ -452,6 +492,7 @@ impl Capture {
                 rate,
                 now: span.start,
                 span,
+                arrangement_beat: slot.is_none().then_some(beat),
                 delay,
                 stop: None,
                 report: CaptureReport {
@@ -481,6 +522,7 @@ impl Capture {
             punch_in: None,
             punch_out: None,
             loop_frames: None,
+            project_loop: None,
         };
         let (stream, recorder) = open(
             root,
@@ -491,6 +533,7 @@ impl Capture {
                 punch_in: None,
                 punch_out: None,
                 loop_frames: None,
+                project_loop: None,
                 audio_queue_frames: 0,
                 event_queue_capacity: 8_192,
                 audio: Vec::new(),
@@ -506,6 +549,7 @@ impl Capture {
             midi: None,
             rate,
             span,
+            arrangement_beat: None,
             delay: 0,
             now: frame,
             stop: None,
@@ -658,7 +702,7 @@ impl Capture {
         self.span.punch_in.is_some_and(|frame| self.now < frame)
     }
 
-    pub(super) fn request_stop(&mut self) {
+    fn current_frame(&self) -> u64 {
         let frame = self
             .input
             .as_ref()
@@ -672,6 +716,20 @@ impl Capture {
         } else {
             frame
         };
+        frame
+    }
+
+    pub(super) fn arrangement_beat(&self) -> Option<f64> {
+        self.arrangement_beat
+    }
+
+    pub(super) fn set_loop_record_mode(&mut self, replace: bool) -> Result<(), RecordingError> {
+        self.recorder
+            .set_loop_record_mode(self.current_frame(), replace)
+    }
+
+    pub(super) fn request_stop(&mut self) {
+        let frame = self.current_frame();
         let frame = self
             .span
             .punch_out
@@ -833,13 +891,127 @@ mod tests {
             loop_beats: 4.0,
             ..Settings::default()
         };
-        let frames = range(&tempo, 48_000, 8.0, &settings).unwrap();
+        let frames = range(&tempo, 48_000, 8.0, &settings, &Value::Null).unwrap();
         assert_eq!(frames.start, 192_000);
         assert_eq!(frames.punch_in, Some(216_000));
         assert_eq!(frames.punch_out, Some(408_000));
         assert_eq!(frames.loop_frames, Some(96_000));
         settings.punch_out = 1.0;
-        assert!(range(&tempo, 48_000, 8.0, &settings).is_err());
+        assert!(range(&tempo, 48_000, 8.0, &settings, &Value::Null).is_err());
+    }
+
+    #[test]
+    fn arrangement_capture_clock_uses_the_project_loop() {
+        let tempo = TempoMap::constant(120.0).unwrap();
+        let settings = Settings::default();
+        let transport = json!({"loopOn": true, "loopStart": 4.0, "loopEnd": 8.0});
+        for (cue, expected_start) in [(2.0, 48_000), (6.0, 144_000)] {
+            let frames = range(&tempo, 48_000, cue, &settings, &transport).unwrap();
+            assert_eq!(frames.start, expected_start);
+            assert_eq!(frames.loop_frames, Some(96_000));
+            let region = frames.project_loop.unwrap();
+            assert_eq!(region.start_frame, 96_000);
+            assert_eq!(region.audio_first_frame, 144_000);
+        }
+        let frames = range(&tempo, 48_000, 9.0, &settings, &transport).unwrap();
+        assert_eq!(frames.start, 216_000);
+        assert!(frames.project_loop.is_none());
+        assert_eq!(frames.loop_frames, None);
+    }
+
+    #[test]
+    fn arrangement_retry_retains_the_prior_take_if_restart_fails() {
+        use eframe::egui::Context;
+        use ndms_midi::{MidiEvent, MidiEventKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.nota");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(
+            path.join("project.json"),
+            br#"{"formatVersion":39,"transport":{"bpm":120},"tracks":[{"type":1,"armed":false}]}"#,
+        )
+        .unwrap();
+        let ctx = Context::default();
+        let mut app =
+            crate::Desktop::initialize(&ctx, vec![], Some(path), None, Default::default());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let origin = Origin {
+            stamp,
+            document: session.document().clone(),
+        };
+        let (mut stream, recorder) = open(
+            root.path(),
+            RecordingConfig {
+                generation: stamp.generation,
+                sample_rate: 48_000,
+                start_frame: 24_000,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+                audio: vec![],
+                midi: vec![MidiRoute {
+                    track: 0,
+                    mode: MidiMode::Overdub,
+                }],
+                session_slots: false,
+                audio_queue_frames: 0,
+                event_queue_capacity: 8,
+            },
+        )
+        .unwrap();
+        let note = MidiEvent {
+            track: 0,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: MidiEventKind::NoteOn {
+                note_id: 1,
+                pitch: 61,
+                velocity: 100,
+            },
+        };
+        assert_eq!(stream.midi.push(stamp.generation, 24_200, &[note]), 1);
+        let journal = recorder.directory().to_owned();
+        app.recording.phase = super::super::Phase::Capturing(Box::new(Capture {
+            origin,
+            recorder,
+            input: None,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            midi: None,
+            rate: 48_000,
+            span: Range {
+                start: 24_000,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+            },
+            arrangement_beat: Some(1.0),
+            delay: 0,
+            now: 25_000,
+            stop: None,
+            report: CaptureReport::default(),
+            session: None,
+            monitoring: false,
+        }));
+        app.recording.recovery_root = Some(root.path().to_owned());
+        app.retry_take(None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.recording.capturing() && Instant::now() < deadline {
+            app.recording_tick(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let super::super::Phase::Review(review) = &app.recording.phase else {
+            panic!("failed restart must leave the old take available for review");
+        };
+        assert_eq!(review.recording.directory(), journal);
+        assert_eq!(review.recording.takes().len(), 1);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        assert!(journal.join("stop.json").is_file());
     }
 
     #[test]

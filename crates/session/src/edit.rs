@@ -405,6 +405,10 @@ impl<'a> Candidate<'a> {
             EditMidiOutputRole { edit } => {
                 crate::midi_output_role::apply(&mut self.manifest, edit)?
             }
+            SetExternalMidi { track, destination } => {
+                let index = self.track_index(*track)?;
+                crate::midi_output_role::assign(&mut self.manifest, index, destination)?;
+            }
             SetTrackOutput { .. }
             | SetTrackGroup { .. }
             | SetTrackMidiSources { .. }
@@ -424,6 +428,7 @@ impl<'a> Candidate<'a> {
             | MoveDevice { .. }
             | MoveDeviceToTrack { .. }
             | RemoveDevice { .. }
+            | ApplyDevicePreset { .. }
             | SetDeviceParameter { .. }
             | SetDeviceBypass { .. }
             | SetDeviceSidechain { .. }

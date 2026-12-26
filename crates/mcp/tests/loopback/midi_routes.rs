@@ -4,7 +4,7 @@ use super::*;
 use ndms_mcp::{MidiRouteView, SelectedMidiInput};
 use ndms_session::MidiInputRouting;
 
-fn stopped<R: Send>(
+pub(super) fn stopped<R: Send>(
     server: &mut McpServer,
     session: &mut ProjectSession,
     scenario: impl FnOnce(Client) -> R + Send,
@@ -21,7 +21,7 @@ fn stopped<R: Send>(
     })
 }
 
-fn tool_names(client: Client) -> Vec<String> {
+pub(super) fn tool_names(client: Client) -> Vec<String> {
     client.request("tools/list", json!({}))["result"]["tools"]
         .as_array()
         .unwrap()
@@ -30,7 +30,7 @@ fn tool_names(client: Client) -> Vec<String> {
         .collect()
 }
 
-fn throws(reply: &Value) -> bool {
+pub(super) fn throws(reply: &Value) -> bool {
     reply["error"].is_object() || reply["result"]["isError"] == true
 }
 
@@ -63,6 +63,8 @@ fn mcp_midi_routes_require_scope_and_refuse_stale_devices_or_running_transport()
     )));
 
     let mut view = MidiRouteView {
+        selected_output: None,
+        allow_output_edit: false,
         generation: session.stamp().generation,
         selected_input: Some(SelectedMidiInput {
             project_uid: "raw-private-hardware".into(),
@@ -179,6 +181,8 @@ fn mcp_output_roles_are_undoable_and_never_delete_a_followed_role() {
         McpServer::start_with_toolsets(0, Toolsets::parse("arrangement").unwrap()).unwrap();
     let client = Client(server.local_addr());
     let mut view = MidiRouteView {
+        selected_output: None,
+        allow_output_edit: false,
         generation: session.stamp().generation,
         selected_input: None,
         allow_input_edit: false,

@@ -21,6 +21,7 @@ fn main() {
         punch_in: None,
         punch_out: None,
         loop_frames: None,
+        project_loop: None,
         audio: latency
             .iter()
             .enumerate()

@@ -8,6 +8,7 @@ use crate::edit::{Candidate, list, object, set_bool, validate_number};
 use crate::identity::DevicePosition;
 use crate::{Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError};
 
+pub mod preset;
 pub(crate) mod rhythm;
 mod transfer;
 
@@ -86,6 +87,9 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     .device_chain_mut(position.kind)
                     .remove(position.index);
             }
+        }
+        ApplyDevicePreset { target, patch, tag } => {
+            preset::apply(edit, *target, patch, tag.as_ref())?;
         }
         SetDeviceParameter {
             device,
@@ -325,7 +329,7 @@ fn insert(
                 "instrument position must be zero",
             ));
         }
-        if !matches!(builtin_kind, 3 | 4 | 20)
+        if !matches!(builtin_kind, 3 | 4 | 19 | 20)
             && !ndms_instruments::REGISTRATIONS
                 .iter()
                 .any(|entry| entry.kind == builtin_kind)

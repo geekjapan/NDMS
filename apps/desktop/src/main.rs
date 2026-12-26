@@ -373,6 +373,12 @@ impl Desktop {
             settings::Preferences::load(creation.storage),
         );
         app.midi_monitor = midi_monitor::Monitor::load(creation.storage);
+        if let Some(replace) = creation
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "loop_record_replace"))
+        {
+            let _ = app.recording.set_loop_record_mode(replace);
+        }
         theme::apply(&creation.egui_ctx, app.settings.current.classic);
         #[cfg(target_os = "macos")]
         let app = Self {
@@ -918,6 +924,15 @@ impl Desktop {
             self.mcp.error = Some(error.to_string());
             return;
         }
+        if let Some(workspace) = &mut self.workspace
+            && self.analysis.tick_mcp_analysis(
+                ctx,
+                &mut workspace.session,
+                self.recording.busy() || self.export.is_some(),
+            )
+        {
+            self.revision_changed(ctx);
+        }
         let can_play = self.play_ready();
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
@@ -974,9 +989,7 @@ impl Desktop {
             for request in host_requests {
                 self.route_mcp_request(ctx, request);
             }
-        } else if self.modal.is_none()
-            && self.recording.has_slot_recording()
-            && self.after_export.is_none()
+        } else if self.modal.is_none() && self.recording.capturing() && self.after_export.is_none()
         {
             #[cfg(target_os = "macos")]
             self.mcp.scripts.cancel_run();
@@ -1721,6 +1734,11 @@ impl eframe::App for Desktop {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "recent", &self.recent);
         eframe::set_value(storage, "preferences", &self.settings.current);
+        eframe::set_value(
+            storage,
+            "loop_record_replace",
+            &self.recording.loop_record_replace(),
+        );
         self.midi_monitor.save(storage);
     }
 

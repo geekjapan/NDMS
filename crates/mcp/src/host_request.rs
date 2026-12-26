@@ -81,6 +81,8 @@ pub enum SessionAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecorderAction {
     CaptureScene { at: usize },
+    RetryTake,
+    SetLoopRecordMode { replace: bool },
     RecordSlot { track: TrackId, scene: usize },
     RecordScene { scene: usize },
     StopSlot { track: TrackId },
@@ -92,6 +94,8 @@ impl RecorderAction {
         matches!(
             name,
             "capture_scene"
+                | "retry_take"
+                | "set_loop_record_mode"
                 | "record_session_slot"
                 | "record_session_scene"
                 | "stop_session_record_slot"
@@ -105,6 +109,12 @@ impl RecorderAction {
         Ok(match name {
             "capture_scene" => Self::CaptureScene {
                 at: crate::tools::index(args, "at")?,
+            },
+            "retry_take" => Self::RetryTake,
+            "set_loop_record_mode" => Self::SetLoopRecordMode {
+                replace: args["replace"]
+                    .as_bool()
+                    .ok_or("replace must be a boolean")?,
             },
             "record_session_slot" => Self::RecordSlot {
                 track: track()?,
@@ -287,6 +297,7 @@ pub struct DownloadResult {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostAction {
+    Analysis(crate::AnalysisAction),
     Session(SessionAction),
     Recorder(RecorderAction),
     Export(ExportRequest),
@@ -295,6 +306,16 @@ pub enum HostAction {
     ProjectHistory(crate::ProjectHistoryAction),
     Appearance(crate::AppearanceAction),
     Theme(crate::ThemeAction),
+    SavePreset(crate::PresetSave),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TakeRetryResult {
+    None,
+    Arrangement,
+    Session,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -303,6 +324,7 @@ pub enum HostOutcome {
     SessionCancelled(bool),
     RecorderDone,
     RecorderTrack(Option<TrackId>),
+    TakeRetried(TakeRetryResult),
     ExportedMaster { receipt: String },
     ExportedStems { count: u32 },
     Downloads(Vec<DownloadResult>),
@@ -315,6 +337,8 @@ pub enum HostRequestError {
     Unavailable,
     UnsavedChanges,
     StaleHistory,
+    NoAnalysisNotes,
+    PresetLibraryFull,
     Failed,
 }
 
@@ -328,6 +352,8 @@ impl HostRequestError {
             Self::StaleHistory => {
                 "Project history changed after publication. Refresh history and retry."
             }
+            Self::NoAnalysisNotes => "No notes were found in that audio clip",
+            Self::PresetLibraryFull => "The shared Browser preset library is full",
             Self::Failed => "The project owner could not complete the request",
         }
     }
@@ -337,13 +363,18 @@ impl HostRequestError {
 pub(crate) struct HostPublications {
     pub version: u64,
     pub session: BTreeSet<SessionActionKind>,
+    pub analysis_generation: Option<u64>,
+    pub models: Option<crate::ApprovedModelInventory>,
     pub recorder: bool,
+    pub take_controls: bool,
     pub export: bool,
     pub appearance_changes: bool,
     pub appearance_view: Option<crate::AppearanceView>,
     pub theme_templates: Option<Arc<crate::ThemeTemplates>>,
     pub theme_preview: Option<String>,
     pub theme_save: bool,
+    pub preset_save: bool,
+    pub user_presets: Option<Arc<crate::presets::UserPresets>>,
     pub sample_generation: Option<u64>,
     pub sample_info: bool,
     pub sample_loads: std::collections::BTreeMap<String, String>,
@@ -359,6 +390,20 @@ impl HostPublications {
     pub(crate) fn enabled(&self, name: &str) -> bool {
         if let Some(kind) = SessionActionKind::from_tool(name) {
             return self.session.contains(&kind);
+        }
+        if matches!(name, "retry_take" | "set_loop_record_mode") {
+            return self.take_controls;
+        }
+        if let Some(kind) = crate::AnalysisKind::tool(name) {
+            return self.analysis_generation.is_some()
+                && self.models.is_some_and(|models| {
+                    use crate::AssetStatus::Verified;
+                    models.runtime == Verified
+                        && match kind {
+                            crate::AnalysisKind::Stems => models.ht_demucs,
+                            _ => models.basic_pitch,
+                        } == Verified
+                });
         }
         if RecorderAction::tool(name) {
             return self.recorder;
@@ -380,6 +425,8 @@ impl HostPublications {
             "get_theme" => self.appearance_view.is_some() && self.theme_templates.is_some(),
             "try_on_theme" | "revert_try_on" => self.appearance_changes,
             "save_theme" => self.theme_save,
+            "save_preset" => self.preset_save,
+            "list_user_presets" | "apply_user_preset" => self.user_presets.is_some(),
             "install_downloads" => self.download_install && self.catalog.is_some(),
             "remove_downloads" => self.download_remove && self.catalog.is_some(),
             "list_downloads" => self.catalog.is_some(),
@@ -474,6 +521,9 @@ pub(crate) fn parse(
         )
         .map(HostAction::Session);
     }
+    if let Some(kind) = crate::AnalysisKind::tool(name) {
+        return crate::AnalysisAction::parse(kind, args).map(HostAction::Analysis);
+    }
     if RecorderAction::tool(name) {
         return RecorderAction::parse(name, args).map(HostAction::Recorder);
     }
@@ -482,6 +532,9 @@ pub(crate) fn parse(
     }
     if matches!(name, "set_look" | "apply_theme") {
         return crate::AppearanceAction::parse(name, args).map(HostAction::Appearance);
+    }
+    if name == "save_preset" {
+        return crate::PresetSave::parse(args).map(HostAction::SavePreset);
     }
     if crate::sample_load::load_tool(name) {
         return crate::sample_load::parse(name, args, &published.sample_loads)
@@ -661,10 +714,14 @@ fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, St
             HostAction::Recorder(
                 RecorderAction::RecordSlot { .. }
                 | RecorderAction::StopSlot { .. }
-                | RecorderAction::Stop,
+                | RecorderAction::Stop
+                | RecorderAction::SetLoopRecordMode { .. },
             ),
             HostOutcome::RecorderDone,
         ) => Ok(Value::Null),
+        (HostAction::Recorder(RecorderAction::RetryTake), HostOutcome::TakeRetried(result)) => {
+            Ok(json!({ "result": result }))
+        }
         (HostAction::Session(_), HostOutcome::SessionDone) => Ok(Value::Null),
         (
             HostAction::Export(ExportRequest {

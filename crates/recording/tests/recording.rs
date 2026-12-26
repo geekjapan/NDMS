@@ -54,6 +54,7 @@ fn config() -> RecordingConfig {
         punch_in: None,
         punch_out: None,
         loop_frames: None,
+        project_loop: None,
         audio: vec![AudioRoute {
             track: 0,
             channels: 2,
@@ -852,4 +853,339 @@ fn process_exit_before_finish_recovers_the_flushed_pcm() {
     assert_eq!(&samples[..3], &[[0.125; 2]; 3]);
     assert_eq!(&samples[3..9], &[[0.; 2]; 6]);
     assert_eq!(&samples[9..], &[[0.75; 2]; 2]);
+}
+
+#[test]
+fn loop_record_mode_applies_on_next_pass_and_survives_recovery() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = session(&[TrackKind::Instrument, TrackKind::Instrument]);
+    let mut manifest = base.document().manifest().clone();
+    manifest["tracks"][0]["midiClips"] = json!([{
+        "startBeat": 0, "lengthBeats": 1, "notes": [{"pitch": 36, "start": 0, "length": 0.01}]
+    }]);
+    let source = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    let mut plan = config();
+    plan.audio.clear();
+    plan.loop_frames = Some(1024);
+    for track in 0..2 {
+        plan.midi.push(MidiRoute {
+            track,
+            mode: MidiMode::Overdub,
+        });
+    }
+    let (mut stream, mut recorder) = open(scratch.path(), plan).unwrap();
+    recorder.set_loop_record_mode(1200, true).unwrap();
+    recorder.set_loop_record_mode(3200, false).unwrap();
+
+    let notes = [
+        (0, 256, 48),
+        (0, 1400, 49),
+        (1, 1500, 50),
+        (1, 2300, 51),
+        (0, 4400, 52),
+    ];
+    let events = notes
+        .into_iter()
+        .flat_map(|(track, frame, pitch)| {
+            [
+                midi(frame, track, on(1, pitch)),
+                midi(frame + 100, track, off(1, pitch)),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(stream.midi.push(7, 0, &events), events.len());
+    let journal = recorder.directory().to_owned();
+    let assert_saved = |recording: ndms_recording::Recording, name: &str, pitches: &[&[u64]]| {
+        let destination = scratch.path().join(name);
+        recording
+            .commit(&source, source.stamp(), &destination)
+            .unwrap();
+        let saved = ProjectDocument::open(&destination).unwrap();
+        for (track, expected) in pitches.iter().enumerate() {
+            let notes = saved.manifest()["tracks"][track]["midiClips"][0]["notes"]
+                .as_array()
+                .unwrap();
+            let observed: Vec<_> = notes
+                .iter()
+                .map(|note| note["pitch"].as_u64().unwrap())
+                .collect();
+            assert_eq!(observed, *expected);
+        }
+    };
+
+    let recording = recorder.finish(5120).unwrap();
+    assert_saved(recording, "complete.nota", &[&[36, 52], &[51]]);
+    let mut recording = recover(&journal).unwrap();
+    assert!(recording.discard_latest_take());
+    // A silent replace pass does not clear the last played pass.
+    assert_saved(recording, "silent-pass.nota", &[&[36], &[51]]);
+    let mut recording = recover(&journal).unwrap();
+    for _ in 0..3 {
+        assert!(recording.discard_latest_take());
+    }
+    // The pass on which Replace was requested still overdubs.
+    assert_saved(recording, "before-boundary.nota", &[&[36, 48, 49], &[50]]);
+}
+
+fn project_loop_recording(cue: u64) -> RecordingConfig {
+    let mut plan = config();
+    plan.sample_rate = 100;
+    plan.start_frame = cue;
+    plan.loop_frames = Some(200);
+    plan.project_loop = Some(ndms_recording::ProjectLoop {
+        start_frame: 200,
+        audio_first_frame: 300,
+    });
+    plan.midi.push(MidiRoute {
+        track: 1,
+        mode: MidiMode::Overdub,
+    });
+    plan
+}
+
+fn saved_audio(document: &ProjectDocument, clip: &serde_json::Value) -> Vec<[f32; 2]> {
+    let sample = document
+        .resolve_sample(clip["sample"].as_str().unwrap())
+        .unwrap();
+    let asset = Audio::read(&sample).unwrap();
+    let start = clip["sourceOffsetFrames"].as_u64().unwrap() as usize;
+    let end = start + clip["lengthFrames"].as_u64().unwrap() as usize;
+    asset.frames[start..end].to_vec()
+}
+
+#[test]
+fn project_loop_short_takes_trim_audio_to_the_mapped_window_and_midi_follows_the_playhead() {
+    let scratch = tempfile::tempdir().unwrap();
+    for (cue, expected_beat) in [(100, 2.0), (300, 6.0)] {
+        let (mut stream, recorder) = open(scratch.path(), project_loop_recording(cue)).unwrap();
+        let frames = (0..60).map(|f| [f as f32 / 100., 0.]).collect::<Vec<_>>();
+        assert_eq!(stream.audio[0].push(7, cue, &frames), frames.len());
+        assert_eq!(
+            stream
+                .midi
+                .push(7, cue, &[midi(20, 1, on(1, 60)), midi(30, 1, off(1, 60))]),
+            2
+        );
+        let journal = recorder.directory().to_owned();
+        let recording = recorder.finish(cue + 60).unwrap();
+        assert_eq!(recording.takes()[0].audio[0].missing_frames, 0);
+        assert_eq!(
+            Audio::read(&recording.takes()[0].audio[0].path)
+                .unwrap()
+                .frames,
+            frames
+        );
+
+        let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+        for (index, recording) in [recording, recover(&journal).unwrap()]
+            .into_iter()
+            .enumerate()
+        {
+            let saved = recording
+                .commit(
+                    &source,
+                    source.stamp(),
+                    &scratch.path().join(format!("cue-{cue}-{index}.nota")),
+                )
+                .unwrap();
+            let audio = &saved.manifest()["tracks"][0]["audioClips"][0];
+            assert_eq!(
+                (audio["startBeat"].as_f64(), audio["lengthFrames"].as_u64()),
+                (Some(6.0), Some(60))
+            );
+            assert_eq!(saved_audio(&saved, audio), frames);
+            let midi = &saved.manifest()["tracks"][1]["midiClips"][0];
+            assert_eq!(midi["startBeat"], expected_beat);
+            assert!((midi["notes"][0]["start"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn project_loop_comps_partial_passes_and_defers_midi_replace_until_transport_wrap() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let mut original = base.document().manifest().clone();
+    original["uid"] = json!("65f2f8fe-b114-4069-a834-6cf700a5a143");
+    let mut source = ProjectSession::new(base.document().with_manifest(original.clone()).unwrap());
+    let (mut stream, mut recorder) = open(scratch.path(), project_loop_recording(100)).unwrap();
+    recorder.set_loop_record_mode(150, true).unwrap();
+    let frames = [[0.25; 2]; 100]
+        .into_iter()
+        .chain([[0.5; 2]; 200])
+        .chain([[0.75; 2]; 50])
+        .collect::<Vec<_>>();
+    assert_eq!(stream.audio[0].push(7, 100, &frames), 350);
+    let events = [
+        midi(25, 1, on(1, 60)),
+        midi(35, 1, off(1, 60)),
+        midi(150, 1, on(2, 61)),
+        midi(160, 1, off(2, 61)),
+        midi(325, 1, on(3, 62)),
+        midi(335, 1, off(3, 62)),
+    ];
+    assert_eq!(stream.midi.push(7, 100, &events), 6);
+    let journal = recorder.directory().to_owned();
+    let recording = recorder.finish(450).unwrap();
+    let windows = recording
+        .takes()
+        .iter()
+        .map(|take| {
+            (
+                take.start_frame,
+                take.frame_count,
+                take.audio[0].missing_frames,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(windows, [(300, 100, 0), (200, 200, 0), (200, 50, 0)]);
+
+    let stamp = source.stamp();
+    let saved = recording
+        .commit(&source, stamp, &scratch.path().join("comp.nota"))
+        .unwrap();
+    let track = &saved.manifest()["tracks"][0];
+    let takes = track["takes"].as_array().unwrap();
+    assert_eq!(takes.len(), 3);
+    assert_eq!(takes[0]["originBeat"], 6.0);
+    assert_eq!(takes[0]["lengthFrames"], 100);
+    let clips = track["audioClips"].as_array().unwrap();
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0]["startBeat"], 4.0);
+    assert_eq!(clips[0]["takeId"], takes[2]["id"]);
+    assert_eq!(saved_audio(&saved, &clips[0]), [[0.75; 2]; 50]);
+    assert_eq!(clips[1]["startBeat"], 5.0);
+    assert_eq!(clips[1]["takeId"], takes[1]["id"]);
+    assert_eq!(saved_audio(&saved, &clips[1]), [[0.5; 2]; 150]);
+    assert_eq!(
+        (&clips[0]["joinedEdges"], &clips[1]["joinedEdges"]),
+        (&json!(2), &json!(1))
+    );
+    let midi = &saved.manifest()["tracks"][1]["midiClips"][0];
+    assert_eq!(midi["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(midi["notes"][0]["pitch"], 62);
+    assert_eq!(
+        midi["startBeat"].as_f64().unwrap() + midi["notes"][0]["start"].as_f64().unwrap(),
+        4.5
+    );
+    let mut stopped_on_seam = recover(&journal).unwrap();
+    assert!(stopped_on_seam.discard_latest_take());
+    let recovered = stopped_on_seam
+        .commit(
+            &source,
+            source.stamp(),
+            &scratch.path().join("before-wrap.nota"),
+        )
+        .unwrap();
+    let notes = recovered.manifest()["tracks"][1]["midiClips"][0]["notes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|note| note["pitch"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [60, 61]
+    );
+    let committed = source.commit_recorded_bundle(stamp, saved).unwrap();
+    source.undo(committed).unwrap();
+    assert_eq!(source.document().manifest(), &original);
+}
+
+#[test]
+fn interrupted_project_loop_recovery_leaves_unrecorded_space_between_partial_passes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(scratch.path(), project_loop_recording(300)).unwrap();
+    let journal = recorder.directory().to_owned();
+    let samples = [[0.25; 2]; 100]
+        .into_iter()
+        .chain([[0.75; 2]; 50])
+        .collect::<Vec<_>>();
+    assert_eq!(stream.audio[0].push(7, 300, &samples), 150);
+    drop(recorder);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let recovered = loop {
+        match recover(&journal) {
+            Err(RecordingError::Io { path, .. })
+                if path == journal.join("lock") && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            result => break result.unwrap(),
+        }
+    };
+    assert!(recovered.interrupted());
+    assert!(!journal.join("stop.json").exists());
+    let spans = recovered
+        .takes()
+        .iter()
+        .map(|take| {
+            (
+                take.start_frame,
+                take.frame_count,
+                take.audio[0].missing_frames,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(spans, [(300, 100, 0), (200, 50, 0)]);
+    let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let document = recovered
+        .commit(
+            &source,
+            source.stamp(),
+            &scratch.path().join("interrupted.nota"),
+        )
+        .unwrap();
+    let clips = document.manifest()["tracks"][0]["audioClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0]["startBeat"], 4.0);
+    assert_eq!(clips[1]["startBeat"], 6.0);
+    assert!(clips.iter().all(|clip| clip["joinedEdges"].is_null()));
+    assert_eq!(saved_audio(&document, &clips[0]), [[0.75; 2]; 50]);
+    assert_eq!(saved_audio(&document, &clips[1]), [[0.25; 2]; 100]);
+}
+
+#[test]
+fn project_loop_rebases_wrapped_midi_without_moving_authored_notes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let mut manifest = base.document().manifest().clone();
+    manifest["tracks"][1]["midiClips"] = json!([{
+        "startBeat": 5.5, "lengthBeats": 2.5, "notes": [
+            {"pitch": 36, "start": 0.25, "length": 0.25, "velocity": 0.75}
+        ]
+    }]);
+    let source = ProjectSession::new(base.document().with_manifest(manifest).unwrap());
+    let mut plan = project_loop_recording(300);
+    plan.audio.clear();
+    let (mut input, recorder) = open(scratch.path(), plan).unwrap();
+    let events = [midi(25, 1, on(1, 60)), midi(125, 1, off(1, 60))];
+    assert_eq!(input.midi.push(7, 300, &events), 2);
+    let recording = recorder.finish(450).unwrap();
+    let saved = recording
+        .commit(&source, source.stamp(), &scratch.path().join("seam.nota"))
+        .unwrap();
+    let clips = saved.manifest()["tracks"][1]["midiClips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips.len(), 1);
+    let start = clips[0]["startBeat"].as_f64().unwrap();
+    let notes = clips[0]["notes"].as_array().unwrap();
+    let positions = notes
+        .iter()
+        .map(|note| {
+            (
+                note["pitch"].as_u64().unwrap(),
+                start + note["start"].as_f64().unwrap(),
+                note["length"].as_f64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        positions,
+        [(36, 5.75, 0.25), (60, 6.5, 1.5), (60, 4.0, 0.5)]
+    );
 }

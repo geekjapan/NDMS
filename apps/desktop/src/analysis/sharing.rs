@@ -36,6 +36,7 @@ impl Grant {
 #[derive(Default)]
 pub(super) struct Sharing {
     models: Grant,
+    pub(super) analysis_requests: bool,
     samples: Grant,
     sample_metadata: bool,
     sample_requests: bool,
@@ -114,6 +115,10 @@ impl AnalysisPanel {
             ui.horizontal_wrapped(|ui| {
                 if self.sharing.models == Grant::Published {
                     ui.label("Model status shared");
+                    ui.checkbox(
+                        &mut self.sharing.analysis_requests,
+                        "Review requests to analyze project audio clips",
+                    );
                     if ui.button("Revoke model status").clicked() {
                         self.revoke_model_sharing();
                     }
@@ -124,6 +129,14 @@ impl AnalysisPanel {
                     }
                 } else {
                     ui.label("Verify a local runtime and model in Audio analysis.");
+                }
+            });
+        }
+        if self.mcp_analysis_running() {
+            ui.horizontal(|ui| {
+                ui.label("Running approved audio analysis");
+                if ui.button("Cancel analysis").clicked() {
+                    self.cancel_mcp_analysis();
                 }
             });
         }
@@ -190,6 +203,7 @@ impl AnalysisPanel {
 
     /// Forget grants once their local MCP server has been stopped.
     pub(crate) fn clear_mcp(&mut self) {
+        self.clear_analysis_requests();
         self.sharing = Sharing::default();
     }
 
@@ -204,6 +218,24 @@ impl AnalysisPanel {
             self.sharing.samples = Grant::Off;
         }
         Ok(())
+    }
+
+    pub(crate) fn sync_analysis_requests(
+        &self,
+        server: &mut McpServer,
+        stamp: ndms_session::Stamp,
+    ) {
+        let allowed = self.sharing.models == Grant::Published && self.sharing.analysis_requests;
+        server.set_analysis_requests(allowed.then_some(stamp));
+    }
+
+    pub(super) fn mcp_analysis_allowed(&self, model: Model) -> bool {
+        self.sharing.models == Grant::Published
+            && self.sharing.analysis_requests
+            && self
+                .assets
+                .as_ref()
+                .is_some_and(|assets| assets.ready(model))
     }
 
     pub(crate) fn sync_sample_loads(
@@ -233,6 +265,8 @@ impl AnalysisPanel {
 
     pub(super) fn revoke_model_sharing(&mut self) {
         self.sharing.models.withdraw();
+        self.sharing.analysis_requests = false;
+        self.cancel_mcp_analysis();
         self.sharing.error = None;
     }
 

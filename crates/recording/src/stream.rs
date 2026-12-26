@@ -17,8 +17,7 @@ pub(crate) fn audio_dir(directory: &Path) -> PathBuf {
 pub(crate) struct AudioWriter {
     path: PathBuf,
     rate: u32,
-    begin: u64,
-    step: u64,
+    passes: crate::passes::Passes,
     width: u64,
     lane: usize,
     stream: Option<Part>,
@@ -37,8 +36,7 @@ impl AudioWriter {
         Self {
             path: path.to_owned(),
             rate: config.sample_rate,
-            begin: config.begin(),
-            step: config.loop_frames.unwrap_or(u64::MAX),
+            passes: config.audio_passes(),
             width: u64::from(config.audio[lane].channels) * 4,
             lane,
             stream: None,
@@ -46,12 +44,12 @@ impl AudioWriter {
     }
 
     pub fn write(&mut self, frame: AudioFrame) -> Result<(), RecordingError> {
-        let offset = frame
-            .frame
-            .checked_sub(self.begin)
+        let pass = self.passes.pass_at(frame.frame);
+        let position = self
+            .passes
+            .capture_start(pass)
+            .and_then(|start| frame.frame.checked_sub(start))
             .ok_or(RecordingError::Data("audio journal frame"))?;
-        let pass = offset / self.step;
-        let position = offset % self.step;
         if pass >= MAX_TAKES as u64 || position >= max_frames(self.width) {
             return Err(RecordingError::TakeSize);
         }
@@ -123,6 +121,7 @@ impl AudioWriter {
 
 pub(crate) fn observed_end(path: &Path, config: &RecordingConfig) -> Result<u64, RecordingError> {
     let mut end = config.begin();
+    let passes = config.audio_passes();
     for entry in at(path, fs::read_dir(path))? {
         let entry = at(path, entry)?;
         let name = entry.file_name();
@@ -138,17 +137,12 @@ pub(crate) fn observed_end(path: &Path, config: &RecordingConfig) -> Result<u64,
         let width = u64::from(route.channels) * 4;
         let count = wave_frame_count(at(&file, fs::symlink_metadata(&file))?, width)?;
         if count > max_frames(width)
-            || config
-                .loop_frames
-                .is_some_and(|step| step < count || pass > u64::MAX / step)
+            || count > passes.capacity(pass)
             || config.loop_frames.is_none() && pass != 0
         {
             return Err(RecordingError::TakeSize);
         }
-        let pass_start = config
-            .begin()
-            .checked_add(pass * config.loop_frames.unwrap_or(0))
-            .ok_or(RecordingError::TakeSize)?;
+        let pass_start = passes.capture_start(pass).ok_or(RecordingError::TakeSize)?;
         end = end.max(
             pass_start
                 .checked_add(count)

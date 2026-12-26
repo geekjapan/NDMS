@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod assets;
+mod audio_analysis;
+pub use audio_analysis::{AudioAnalysisEdit, AudioAnalysisReceipt, AudioClipAnalysis};
 mod clip_edit;
 mod clipboard;
 mod command;
@@ -12,7 +14,9 @@ mod identity;
 mod midi_input;
 pub use midi_input::{MidiInputPort, MidiInputRouting};
 mod midi_output_role;
-pub use midi_output_role::MidiOutputRoleEdit;
+pub use midi_output_role::{
+    ExternalMidiDestination, MidiOutputRoleEdit, external_midi_role, external_midi_route,
+};
 mod note_journal;
 mod prepared_sample;
 pub use prepared_sample::{PreparedSampleInfo, PreparedSampleTarget};
@@ -28,6 +32,7 @@ mod section_edit;
 pub use section_edit::slice_session_audio;
 mod session_scenes;
 mod session_slots;
+pub use session_slots::warped_audio_length;
 mod studio;
 mod track_authoring;
 pub mod twin;
@@ -38,6 +43,7 @@ pub use command::{
     AutomationPoint, AutomationTarget, ClipKind, ClipLoop, ClipWarp, Command, DeviceKind,
     ExpressionDimension, RecordInput, SessionNote, TrackKind, TrackOutput, WarpMarker,
 };
+pub use device::preset;
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
     RhythmState, RhythmStep,

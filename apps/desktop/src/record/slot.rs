@@ -158,6 +158,7 @@ impl Desktop {
             }
             capture.request_stop();
         }
+        self.cancel_retry();
     }
 
     pub(super) fn finish_slot_recording(

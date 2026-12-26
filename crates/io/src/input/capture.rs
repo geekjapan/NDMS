@@ -273,6 +273,7 @@ mod tests {
             punch_in: None,
             punch_out: None,
             loop_frames: None,
+            project_loop: None,
             audio: vec![
                 AudioRoute {
                     track: 0,
@@ -391,6 +392,7 @@ mod tests {
             punch_in: None,
             punch_out: None,
             loop_frames: None,
+            project_loop: None,
             audio: vec![AudioRoute {
                 track: 0,
                 channels: 1,

@@ -24,6 +24,10 @@ pub(crate) struct AudioFrame {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
+    LoopMode {
+        frame: u64,
+        replace: bool,
+    },
     Midi {
         frame: u64,
         event: MidiEvent,
@@ -48,13 +52,19 @@ pub(crate) fn valid_slot_capture(scene: Option<usize>, capture: Option<SlotCaptu
 impl Event {
     pub(crate) fn frame(self) -> u64 {
         match self {
-            Self::Midi { frame, .. } | Self::Slot { frame, .. } => frame,
+            Self::Midi { frame, .. } | Self::Slot { frame, .. } | Self::LoopMode { frame, .. } => {
+                frame
+            }
         }
     }
 }
 
 #[derive(Deserialize, Serialize)]
 enum WireEvent {
+    LoopMode {
+        frame: u64,
+        replace: bool,
+    },
     Midi {
         frame: u64,
         track: usize,
@@ -96,6 +106,7 @@ impl TryFrom<Event> for WireEvent {
 
     fn try_from(value: Event) -> Result<Self, Self::Error> {
         Ok(match value {
+            Event::LoopMode { frame, replace } => Self::LoopMode { frame, replace },
             Event::Midi { frame, event } => {
                 use MidiEventKind::*;
                 let kind = match event.kind {
@@ -168,6 +179,7 @@ impl TryFrom<WireEvent> for Event {
 
     fn try_from(value: WireEvent) -> Result<Self, Self::Error> {
         match value {
+            WireEvent::LoopMode { frame, replace } => Ok(Self::LoopMode { frame, replace }),
             WireEvent::Midi {
                 frame,
                 track,
@@ -380,8 +392,7 @@ impl Spool {
     pub fn drain(
         &mut self,
         audio: &mut [Consumer<AudioFrame>],
-        midi: &mut Consumer<Event>,
-        slots: &mut Consumer<Event>,
+        event_queues: [&mut Consumer<Event>; 3],
     ) -> Result<bool, RecordingError> {
         let mut wrote = false;
         for (queue, writer) in audio.iter_mut().zip(&mut self.audio) {
@@ -397,7 +408,7 @@ impl Spool {
         }
         let path = self.directory.join("events.jsonl");
         let mut events_written = false;
-        for queue in [midi, slots] {
+        for queue in event_queues {
             for _ in 0..queue.slots() {
                 let event = queue.pop().map_err(|_| RecordingError::Worker)?;
                 serde_json::to_writer(&mut self.events, &WireEvent::try_from(event)?).map_err(
@@ -482,7 +493,8 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut observed = events
-        .last()
+        .iter()
+        .rfind(|event| !matches!(event, Event::LoopMode { .. }))
         .map_or(begin, |event| event.frame().saturating_add(1));
     if partial {
         if streaming {
@@ -499,6 +511,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             && !events.iter().any(|event| match event {
                 Event::Midi { frame, .. } => *frame >= begin,
                 Event::Slot { scene, .. } => scene.is_some(),
+                Event::LoopMode { .. } => false,
             })
     {
         return Ok(Recording {
@@ -513,10 +526,12 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         });
     }
 
-    let span = end - begin;
-    let step = config.loop_frames.unwrap_or(span);
-    let count = span.div_ceil(step);
-    let largest_take = span.min(step);
+    let passes = config.capture_passes();
+    let count = passes.pass_at(end - 1) + 1;
+    let largest_take = (end - begin).min(passes.capacity(0)).max(
+        end.saturating_sub(passes.capture_start(1).unwrap_or(end))
+            .min(passes.capacity(1)),
+    );
     if count > MAX_TAKES as u64
         || config
             .audio
@@ -535,8 +550,10 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
 
     let mut takes = Vec::with_capacity(count as usize);
     for index in 0..count {
-        let capture_start = begin + index * step;
-        let frame_count = (end - capture_start).min(step);
+        let capture_start = passes
+            .capture_start(index)
+            .ok_or(RecordingError::TakeSize)?;
+        let frame_count = (end - capture_start).min(passes.capacity(index));
         let range = capture_start..capture_start + frame_count;
         let mut takes_audio = Vec::with_capacity(config.audio.len());
         for (route_index, route) in config.audio.iter().enumerate() {
@@ -559,7 +576,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             });
         }
         takes.push(Take {
-            start_frame: begin,
+            start_frame: passes.arrangement_start(index),
             frame_count,
             audio: takes_audio,
             capture_start,

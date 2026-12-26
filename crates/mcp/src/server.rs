@@ -146,6 +146,30 @@ impl McpServer {
             .replace(tools)
     }
 
+    /// Publish only the owner's approved snapshot. No client path is resolved on disk.
+    pub fn set_user_presets(&mut self, entries: Option<&[crate::UserPreset]>) {
+        let entries = entries.filter(|_| self.toolsets.includes("library"));
+        let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        let published = &mut catalogs.host.user_presets;
+        match entries {
+            None => *published = None,
+            Some(entries) if !published.as_ref().is_some_and(|view| view.matches(entries)) => {
+                *published = Some(Arc::new(crate::presets::UserPresets::new(entries)));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Permit owner review for writes to the desktop Browser preset store.
+    pub fn set_preset_save_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && self.toolsets.includes("library");
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| std::mem::replace(&mut host.preset_save, enabled) != enabled);
+    }
+
     /// Publish an owner-approved metadata snapshot. This never scans or opens a sample path.
     pub fn set_sample_catalog(&mut self, catalog: Option<ApprovedSampleCatalog>) -> io::Result<()> {
         if catalog.is_some() && !self.toolsets.includes("library") {
@@ -311,8 +335,33 @@ impl McpServer {
                 "Local model tools are unavailable",
             ));
         }
-        self.catalogs.lock().expect("MCP catalog lock").models = inventory;
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| {
+                std::mem::replace(&mut host.models, inventory) != inventory
+                    && host.analysis_generation.is_some()
+            });
         Ok(())
+    }
+
+    /// Allow reviewed use of verified models on audio clips in this project generation.
+    pub fn set_analysis_requests(&mut self, stamp: Option<Stamp>) {
+        let generation = stamp
+            .filter(|_| {
+                self.toolsets.includes("ai")
+                    && ndms_analysis::ONNX_ENABLED
+                    && ndms_analysis::runtime_pin().is_some()
+            })
+            .map(|stamp| stamp.generation);
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .update(|host| {
+                std::mem::replace(&mut host.analysis_generation, generation) != generation
+            });
     }
 
     /// Publish live Session state from the owner thread, or revoke discovery with None.
@@ -415,18 +464,28 @@ impl McpServer {
             });
     }
 
-    /// Offer the dedicated owner confirmation for Session recording operations.
+    /// Offer owner confirmation for take controls and selected Session recording tools.
     pub fn set_recorder_requests_enabled(&mut self, enabled: bool) {
+        let take_controls = enabled && self.toolsets.includes("core");
         let enabled = enabled && self.toolsets.includes("session");
         self.catalogs
             .lock()
             .expect("MCP catalog lock")
             .host
             .update(|gates| {
-                let changed = gates.recorder != enabled;
+                let changed = gates.recorder != enabled || gates.take_controls != take_controls;
                 gates.recorder = enabled;
+                gates.take_controls = take_controls;
                 changed
             });
+    }
+
+    /// Publish the host's current MIDI loop recording preference.
+    pub fn set_loop_record_mode_view(&mut self, replace: bool) {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .loop_record_replace = replace;
     }
 
     /// Enable requests that require the owner to confirm and choose an export destination.
@@ -570,6 +629,12 @@ impl McpServer {
             .expect("MCP catalog lock")
             .host
             .update(|host| {
+                let analysis_changed = host
+                    .analysis_generation
+                    .is_some_and(|generation| generation != before.generation);
+                if analysis_changed {
+                    host.analysis_generation = None;
+                }
                 let history_changed = host
                     .project_history
                     .as_ref()
@@ -581,7 +646,7 @@ impl McpServer {
                     .sample_generation
                     .is_none_or(|generation| generation == before.generation)
                 {
-                    return history_changed;
+                    return history_changed || analysis_changed;
                 }
                 host.sample_generation = None;
                 host.sample_info = false;
@@ -598,7 +663,10 @@ impl McpServer {
                 if recording && !allowed_during_session_recording(&pending.call.target) {
                     let _ = pending.reply.send(protocol::tool_response(
                         pending.call.id,
-                        Err("Only reads and Session recording stops are available during an active take".into()),
+                        Err(
+                            "Only reads and recording controls are available during an active take"
+                                .into(),
+                        ),
                         Some(session.stamp()),
                     ));
                     continue;
@@ -725,7 +793,10 @@ fn allowed_during_session_recording(target: &Target) -> bool {
         Target::Host {
             action:
                 HostAction::Recorder(
-                    crate::RecorderAction::Stop | crate::RecorderAction::StopSlot { .. },
+                    crate::RecorderAction::Stop
+                    | crate::RecorderAction::StopSlot { .. }
+                    | crate::RecorderAction::RetryTake
+                    | crate::RecorderAction::SetLoopRecordMode { .. },
                 ),
             ..
         } => true,
@@ -744,7 +815,7 @@ fn valid_recorder_action(session: &ProjectSession, action: crate::RecorderAction
         RecordScene { scene: target } => scene(target),
         CaptureScene { at } => tools::launcher::can_insert_scene(session.document().manifest(), at),
         StopSlot { track } => session.track_index(track).is_some(),
-        Stop => true,
+        Stop | RetryTake | SetLoopRecordMode { .. } => true,
     }
 }
 
@@ -968,6 +1039,8 @@ async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Va
                     | HostAction::ProjectHistory(_)
                     | HostAction::Appearance(_)
                     | HostAction::Theme(_)
+                    | HostAction::Analysis(_)
+                    | HostAction::SavePreset(_)
             ),
         )),
         _ => None,

@@ -13,9 +13,9 @@ use ndms_export::{ExportOptions, export_mix, export_stems};
 use ndms_mcp::{
     AppearanceLook, AppearanceView, ApprovedSample, ApprovedSampleCatalog, DownloadCatalog,
     DownloadEntry, DownloadSource, ExportDepth, ExportFormat, ExportKind, ExportRequest,
-    HostAction, HostOutcome, HostRequestError, McpServer, SessionAction, SessionActionKind,
-    SessionRuntimeView, SessionSlotState, SessionSlotView, ThemeAction, ThemeReceipt,
-    TransportView,
+    HostAction, HostOutcome, HostRequestError, McpServer, RecorderAction, SessionAction,
+    SessionActionKind, SessionRuntimeView, SessionSlotState, SessionSlotView, TakeRetryResult,
+    ThemeAction, ThemeReceipt, TransportView,
 };
 use ndms_media::Audio;
 use ndms_project::{PreparedAudio, ProjectDocument};
@@ -60,6 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SessionActionKind::BackToArrangement,
     ]);
     server.set_export_requests_enabled(true);
+    server.set_recorder_requests_enabled(true);
+    let mut loop_record_replace = false;
+    server.set_user_presets(Some(&[]));
+    server.set_preset_save_enabled(true);
     let samples = [
         ("sample-allowed", "Sample 1"),
         ("sample-ungranted", "Sample 2"),
@@ -149,6 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             position_beats: renderer.session_beat(),
             active_slots,
         }))?;
+        server.set_loop_record_mode_view(loop_record_replace);
         server.poll_with_host_requests(
             &mut session,
             TransportView {
@@ -160,6 +165,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 invocation.finish(Err("No approved script".into()), session.stamp())
             },
             |session, request| {
+                if let HostAction::Recorder(action) = request.action() {
+                    let result = match action {
+                        RecorderAction::RetryTake => {
+                            Ok(HostOutcome::TakeRetried(TakeRetryResult::None))
+                        }
+                        RecorderAction::SetLoopRecordMode { replace } => {
+                            loop_record_replace = *replace;
+                            Ok(HostOutcome::RecorderDone)
+                        }
+                        _ => Err(HostRequestError::Unavailable),
+                    };
+                    request.finish(result, session.stamp());
+                    return;
+                }
                 if let HostAction::SampleLoad(action) = request.action() {
                     if action.root == 61 {
                         request.finish(Err(HostRequestError::Denied), session.stamp());
@@ -214,7 +233,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | HostAction::ProjectHistory(_)
                     | HostAction::SampleLoad(_)
                     | HostAction::Appearance(_)
-                    | HostAction::Theme(_) => Err(HostRequestError::Denied),
+                    | HostAction::Theme(_)
+                    | HostAction::Analysis(_)
+                    | HostAction::SavePreset(_) => Err(HostRequestError::Denied),
                 };
                 request.finish(outcome, session.stamp());
             },

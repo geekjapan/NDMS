@@ -494,6 +494,10 @@ pub enum Command {
     EditMidiOutputRole {
         edit: crate::MidiOutputRoleEdit,
     },
+    SetExternalMidi {
+        track: TrackId,
+        destination: crate::ExternalMidiDestination,
+    },
     SetTrackMidiInput {
         track: TrackId,
         input: crate::MidiInputRouting,
@@ -543,6 +547,11 @@ pub enum Command {
     },
     RemoveDevice {
         device: DeviceId,
+    },
+    ApplyDevicePreset {
+        target: crate::preset::PresetTarget,
+        patch: crate::preset::PresetPatch,
+        tag: Option<(String, String)>,
     },
     SetDeviceParameter {
         device: DeviceId,

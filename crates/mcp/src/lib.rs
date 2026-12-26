@@ -3,8 +3,11 @@
 //! Opt-in local MCP transport. The owner thread keeps the live project and runs queued edits.
 
 mod appearance;
+mod audio_analysis;
 mod host_request;
 mod local_catalog;
+mod presets;
+pub use presets::{PresetSave, USER_PRESET_LIMIT, UserPreset};
 mod project_history;
 mod protocol;
 mod sample_load;
@@ -17,11 +20,12 @@ mod user_tool;
 pub use appearance::{
     AppearanceAction, AppearanceLook, AppearanceView, ThemeAction, ThemeReceipt, ThemeTemplates,
 };
+pub use audio_analysis::{AnalysisAction, AnalysisKind};
 pub use host_request::{
     DownloadCatalog, DownloadEntry, DownloadOperation, DownloadRequest, DownloadResult,
     DownloadSource, DownloadStatus, ExportDepth, ExportFormat, ExportKind, ExportRequest,
     HostAction, HostOutcome, HostRequest, HostRequestError, RecorderAction, SessionAction,
-    SessionActionKind,
+    SessionActionKind, TakeRetryResult,
 };
 pub use local_catalog::{
     ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
@@ -33,7 +37,7 @@ pub use project_history::{
 pub use sample_load::{PreparedSampleLoad, SampleDestination, SampleLoadRequest, SampleLoadWork};
 pub use server::McpServer;
 pub use theme_validation::{ThemeDraft, theme_template};
-pub use tools::midi_routes::{MidiRouteView, SelectedMidiInput};
+pub use tools::midi_routes::{MidiRouteView, SelectedMidiInput, SelectedMidiOutput};
 pub use tools::{
     ApprovedDeviceSource, CustomDeviceStatus, SessionRuntimeView, SessionSlotState,
     SessionSlotView, Toolsets,

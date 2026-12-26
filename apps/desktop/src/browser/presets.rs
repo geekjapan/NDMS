@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{self, Ui};
-use ndms_project::ProjectDocument;
+use ndms_session::preset::{self, PresetPatch, PresetTarget};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +44,40 @@ pub(super) struct Preset {
 }
 
 impl Preset {
+    pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
+        ndms_mcp::UserPreset::new(
+            self.name.clone(),
+            self.family.kind(),
+            i32::try_from(self.kind).ok()?,
+            &self.params,
+        )
+    }
+
+    pub(super) fn mcp_capture(
+        session: &ProjectSession,
+        save: &ndms_mcp::PresetSave,
+    ) -> Option<Self> {
+        let (kind, values) =
+            ndms_session::preset::capture(session, save.track, save.kind, save.index).ok()?;
+        let family = match save.kind {
+            DeviceKind::Audio => Family::Audio,
+            DeviceKind::Midi => Family::Midi,
+            DeviceKind::Instrument => Family::Instrument,
+        };
+        let preset = Self {
+            name: save.display_name.clone(),
+            family,
+            kind: i64::from(kind),
+            params: values.into_iter().map(f64::from).collect(),
+        };
+        preset.mcp_publication()?;
+        Some(preset)
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(super) fn audition_kind(&self) -> Option<(DeviceKind, i32)> {
         if matches!(self.family, Family::Midi | Family::Instrument) {
             Some((self.family.kind(), i32::try_from(self.kind).ok()?))
@@ -65,49 +99,60 @@ impl Preset {
     }
 }
 
-enum Parameters<'a> {
-    Inline(&'a [Value]),
-    Native(&'a Value, usize),
-}
-
 struct Device<'a> {
     id: DeviceId,
+    track: TrackId,
+    index: usize,
     name: &'a str,
     family: Family,
-    kind: i64,
-    params: Parameters<'a>,
+    kind: i32,
+    shared_count: Option<usize>,
+    inline: Option<&'a [Value]>,
 }
 
 impl Device<'_> {
-    fn capture(&self, document: &ProjectDocument, name: String) -> Result<Preset, String> {
-        let params = match self.params {
-            Parameters::Inline(params) => params
+    fn capture(&self, session: &ProjectSession, name: String) -> Result<Preset, String> {
+        let params = if self.shared_count.is_some() {
+            preset::capture(session, self.track, self.family.kind(), self.index)
+                .map_err(|error| error.to_string())?
+                .1
+                .into_iter()
+                .map(f64::from)
+                .collect()
+        } else {
+            self.inline
+                .ok_or("The selected device is no longer available.")?
                 .iter()
                 .map(Value::as_f64)
                 .collect::<Option<Vec<_>>>()
-                .ok_or("Invalid device parameters".to_owned())?,
-            Parameters::Native(instrument, _) => {
-                ndms_instruments::read_parameter_values(document, instrument)
-                    .map_err(|error| error.to_string())?
-                    .into_iter()
-                    .map(f64::from)
-                    .collect()
-            }
+                .ok_or("Invalid device parameters")?
         };
         Ok(Preset {
             name,
             family: self.family,
-            kind: self.kind,
+            kind: i64::from(self.kind),
             params,
         })
     }
 
-    fn accepts(&self, preset: &Preset) -> bool {
-        let count = match self.params {
-            Parameters::Inline(params) => params.len(),
-            Parameters::Native(_, count) => count,
-        };
-        self.family == preset.family && self.kind == preset.kind && count == preset.params.len()
+    fn commands(&self, preset: &Preset) -> Option<Vec<Command>> {
+        if self.family != preset.family || i64::from(self.kind) != preset.kind {
+            return None;
+        }
+        if self.shared_count == Some(preset.params.len()) {
+            let patch = PresetPatch::from_values(self.family.kind(), self.kind, &preset.params)?;
+            return Some(vec![Command::ApplyDevicePreset {
+                target: PresetTarget::InPlace {
+                    track: self.track,
+                    index: self.index,
+                },
+                patch,
+                tag: None,
+            }]);
+        }
+        self.inline
+            .filter(|params| params.len() == preset.params.len())?;
+        Some(preset.parameter_commands(self.id))
     }
 }
 
@@ -222,16 +267,16 @@ impl PresetState {
         if let Some(index) = self.active
             && let Some(preset) = presets.get(index)
         {
-            let compatible = target.filter(|device| device.accepts(preset));
+            let commands = target.and_then(|device| device.commands(preset));
             let remove = ui
                 .horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(compatible.is_some(), theme::primary_button("Apply preset"))
+                        .add_enabled(commands.is_some(), theme::primary_button("Apply preset"))
                         .on_disabled_hover_text("Select a matching device")
                         .clicked()
-                        && let Some(device) = compatible
+                        && let Some(commands) = commands
                     {
-                        self.apply = Some((session.stamp(), preset.parameter_commands(device.id)));
+                        self.apply = Some((session.stamp(), commands));
                     }
                     if preset.audition_kind().is_some()
                         && ui
@@ -275,7 +320,7 @@ impl PresetState {
                 .find(|current| current.id == device)
                 .ok_or("The selected device is no longer available.")?;
             self.active = Some(presets.len());
-            presets.push(device.capture(session.document(), name)?);
+            presets.push(device.capture(session, name)?);
             self.name.clear();
             saved = true;
         }
@@ -301,7 +346,11 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
     ] {
         if let Some(items) = value[field].as_array() {
             for (index, item) in items.iter().enumerate() {
-                let Some(kind) = item[kind_key].as_i64().filter(|kind| *kind >= 0) else {
+                let Some(kind) = item[kind_key]
+                    .as_i64()
+                    .and_then(|kind| i32::try_from(kind).ok())
+                    .filter(|kind| *kind >= 0)
+                else {
                     continue;
                 };
                 if !item["pluginId"].is_null() {
@@ -341,18 +390,22 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
         ) {
             devices.push(device);
         }
-    } else if let Some(kind) = kind.and_then(|kind| i32::try_from(kind).ok())
+    } else if let Ok((kind, count)) =
+        preset::capture_target(session, track, DeviceKind::Instrument, 0)
         && let Some(registration) = ndms_instruments::REGISTRATIONS
             .iter()
-            .find(|entry| entry.kind == kind && ["synth", "volt", "bass"].contains(&entry.slug))
+            .find(|entry| entry.kind == kind)
         && let Some(id) = session.device_id(track, DeviceKind::Instrument, 0)
     {
         devices.push(Device {
             id,
+            track,
+            index: 0,
             name: registration.slug,
             family: Family::Instrument,
-            kind: i64::from(kind),
-            params: Parameters::Native(instrument, registration.parameters.len()),
+            kind,
+            shared_count: Some(count),
+            inline: None,
         });
     }
     devices
@@ -363,27 +416,170 @@ fn device<'a>(
     track: TrackId,
     index: usize,
     family: Family,
-    kind: i64,
+    kind: i32,
     name: &'a str,
     params: &'a Value,
 ) -> Option<Device<'a>> {
     let id = session.device_id(track, family.kind(), index)?;
-    let params = params
+    let inline = params
         .as_array()
-        .filter(|params| !params.is_empty() && params.iter().all(Value::is_number))?;
+        .filter(|params| !params.is_empty() && params.iter().all(Value::is_number))
+        .map(Vec::as_slice);
+    let shared_count = preset::capture_target(session, track, family.kind(), index)
+        .ok()
+        .map(|(_, count)| count);
+    if inline.is_none() && shared_count.is_none() {
+        return None;
+    }
     Some(Device {
         id,
+        track,
+        index,
         name,
         family,
         kind,
-        params: Parameters::Inline(params),
+        shared_count,
+        inline,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndms_project::ProjectDocument;
     use ndms_session::TrackKind;
+
+    #[test]
+    fn mcp_preset_store_operator_capture_applies_in_the_browser() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 9 }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let change = |session: &mut ProjectSession, value| {
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::SetDeviceParameter {
+                        device,
+                        index: 1,
+                        value,
+                    }],
+                )
+                .unwrap();
+        };
+        change(&mut session, 0.25);
+        let saved = Preset::mcp_capture(
+            &session,
+            &ndms_mcp::PresetSave {
+                track,
+                kind: DeviceKind::Instrument,
+                index: 0,
+                display_name: "Synthetic Operator".into(),
+            },
+        )
+        .unwrap();
+        change(&mut session, 0.75);
+        let commands = devices(&session, track)
+            .into_iter()
+            .next()
+            .unwrap()
+            .commands(&saved)
+            .unwrap();
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            preset::capture(&session, track, DeviceKind::Instrument, 0)
+                .unwrap()
+                .1[1],
+            0.25
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(
+            preset::capture(&session, track, DeviceKind::Instrument, 0)
+                .unwrap()
+                .1[1],
+            0.75
+        );
+    }
+
+    #[test]
+    fn mcp_preset_store_browser_apply_preserves_editor_controls() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Audio".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 0,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let params = ndms_effects::builtin_parameters(0).unwrap();
+        let view = params
+            .iter()
+            .position(|control| {
+                control.flags & ndms_effects::ParameterInfo::EDITOR_VIEW != 0
+                    && control.default != control.maximum
+            })
+            .unwrap();
+        let save = Preset::mcp_capture(
+            &session,
+            &ndms_mcp::PresetSave {
+                track,
+                kind: DeviceKind::Audio,
+                index: 0,
+                display_name: "Synthetic effect".into(),
+            },
+        )
+        .unwrap();
+        let sound = 0;
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::SetDeviceParameter {
+                        device,
+                        index: sound,
+                        value: f64::from(params[sound].maximum),
+                    },
+                    Command::SetDeviceParameter {
+                        device,
+                        index: view,
+                        value: f64::from(params[view].maximum),
+                    },
+                ],
+            )
+            .unwrap();
+        let commands = devices(&session, track)
+            .into_iter()
+            .next()
+            .unwrap()
+            .commands(&save)
+            .unwrap();
+        session.apply(session.stamp(), &commands).unwrap();
+        let values = preset::capture(&session, track, DeviceKind::Audio, 0)
+            .unwrap()
+            .1;
+        assert_eq!(values[sound], params[sound].default);
+        assert_eq!(values[view], params[view].maximum);
+    }
 
     #[test]
     fn preset_changes_matching_device_in_one_undo_step() {

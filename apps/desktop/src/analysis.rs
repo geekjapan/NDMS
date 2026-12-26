@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod jobs;
+mod mcp;
 mod sharing;
 
 use std::{
@@ -37,6 +38,7 @@ pub(crate) struct AnalysisPanel {
     latest_samples: Option<Arc<[SampleProfile]>>,
     retain_sample_audio: bool,
     sharing: Sharing,
+    mcp: mcp::Review,
 }
 
 type Dialog = Pin<Box<dyn Future<Output = Option<Selection>>>>;
@@ -68,6 +70,7 @@ impl Task {
 enum Completed {
     Assets(Assets),
     Analysis(Output),
+    McpAnalysis(Result<Box<ndms_session::AudioAnalysisEdit>, ndms_mcp::HostRequestError>),
     InvalidModelAssets(AnalysisError),
     Saved(PathBuf),
 }
@@ -483,6 +486,7 @@ impl AnalysisPanel {
                 Err("The audio analysis worker stopped.".into())
             }
         };
+        let cancelled = worker.cancellation.is_cancelled();
         self.worker = None;
         match result {
             Ok(Completed::Assets(assets)) => self.assets = Some(assets),
@@ -493,12 +497,26 @@ impl AnalysisPanel {
                 self.output = Some(Arc::new(output));
                 self.saved = None;
             }
+            Ok(Completed::McpAnalysis(result)) => {
+                if self.mcp_analysis_running() {
+                    self.mcp.completed = Some(if cancelled {
+                        Err(ndms_mcp::HostRequestError::Disconnected)
+                    } else {
+                        result.map(|edit| *edit)
+                    });
+                }
+            }
             Ok(Completed::InvalidModelAssets(error)) => {
                 self.invalidate_model_sharing();
                 self.error = Some(error.to_string());
             }
             Ok(Completed::Saved(path)) => self.saved = Some(path),
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                if self.mcp_analysis_running() {
+                    self.mcp.completed = Some(Err(ndms_mcp::HostRequestError::Failed));
+                }
+                self.error = Some(error);
+            }
         }
     }
 }

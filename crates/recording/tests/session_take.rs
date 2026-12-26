@@ -37,6 +37,7 @@ fn configuration(plan: &SessionTakePlan) -> RecordingConfig {
         punch_in: Some(plan.start_frame),
         punch_out: plan.stop_frame,
         loop_frames: None,
+        project_loop: None,
         audio: Vec::new(),
         midi: Vec::new(),
         session_slots: false,

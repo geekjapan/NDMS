@@ -13,7 +13,7 @@ use eframe::egui::Context;
 use ndms_engine::{Renderer, StreamingPolicy};
 use ndms_media::{Audio, WavReader};
 use ndms_project::ProjectDocument;
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{ProjectSession, TrackId, warped_audio_length};
 use ndms_transport::{MeterMap, TempoMap};
 use serde_json::Value;
 
@@ -100,11 +100,18 @@ impl Song {
                     let reference = clip["sample"].as_str().unwrap_or_default();
                     let source_start = number(&clip["sourceOffsetFrames"], 0.0).max(0.0) as usize;
                     let requested_frames = clip["lengthFrames"].as_u64().unwrap_or(0);
-                    let warp_beats = number(&clip["warpBeats"], 0.0);
-                    let end = if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 && warp_beats > 0.0
-                    {
-                        start + warp_beats
-                    } else if let Some(Ok(wave)) = assets.waveforms.get(reference) {
+                    let wave = assets
+                        .waveforms
+                        .get(reference)
+                        .and_then(|wave| wave.as_ref().ok());
+                    let warp_length = (clip["warpEnabled"].as_i64().unwrap_or(0) != 0)
+                        .then(|| {
+                            warped_audio_length(clip, wave.map(|wave| wave.frames as u64)).ok()
+                        })
+                        .flatten();
+                    let end = if let Some(length) = warp_length {
+                        start + length
+                    } else if let Some(wave) = wave {
                         let available = wave.frames.saturating_sub(source_start);
                         let frames = if requested_frames == 0 {
                             available

@@ -3,6 +3,7 @@
 
 mod capture;
 mod controllers;
+mod passes;
 mod performance;
 mod project;
 mod spool;
@@ -13,6 +14,7 @@ pub use capture::{
     monitor_pair, open,
 };
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
+pub use passes::ProjectLoop;
 pub use performance::{EXPRESSION_FIELDS, SessionSpan, repetitions, unroll_midi};
 pub use project::select_saved_audio_take;
 pub use spool::{AudioTake, Recording, Take, recover};
@@ -71,8 +73,10 @@ pub struct RecordingConfig {
     pub start_frame: u64,
     pub punch_in: Option<u64>,
     pub punch_out: Option<u64>,
-    /// When set, nonzero frame length of each pass. Callback timestamps stay monotonic.
+    /// Nonzero frame length of a complete loop pass. Callback timestamps stay monotonic.
     pub loop_frames: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_loop: Option<ProjectLoop>,
     pub audio: Vec<AudioRoute>,
     pub midi: Vec<MidiRoute>,
     pub session_slots: bool,
@@ -98,6 +102,16 @@ impl RecordingConfig {
             || self.begin() < self.start_frame
             || self.punch_out.is_some_and(|end| end <= self.begin())
             || self.loop_frames == Some(0)
+            || self.project_loop.is_some_and(|region| {
+                self.session_slots
+                    || self.punch_in.is_some()
+                    || self.punch_out.is_some()
+                    || region.audio_first_frame < region.start_frame
+                    || self
+                        .loop_frames
+                        .and_then(|step| region.start_frame.checked_add(step))
+                        .is_none_or(|end| self.begin() >= end || region.audio_first_frame >= end)
+            })
             || self.audio.len() + self.midi.len() > 256
             || self
                 .audio

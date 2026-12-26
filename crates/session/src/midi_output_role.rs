@@ -9,9 +9,100 @@ use crate::{Command, ProjectSession, SessionError, Stamp, edit::object, identity
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MidiOutputRoleEdit {
-    Create { id: String, name: String },
-    Rename { id: String, name: String },
-    Delete { id: String },
+    Create {
+        id: String,
+        name: String,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Delete {
+        id: String,
+    },
+    Rebind {
+        id: String,
+        uid: String,
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "target", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExternalMidiDestination {
+    Port {
+        uid: String,
+        name: String,
+        channel: u8,
+    },
+    Role {
+        id: String,
+    },
+}
+
+pub fn external_midi_role<'a>(manifest: &'a Value, settings: &Value) -> Option<&'a Value> {
+    let id = settings["roleId"].as_str().filter(|id| !id.is_empty())?;
+    let mut matches = rows(manifest)
+        .ok()?
+        .iter()
+        .filter(|role| matches_id(role, id));
+    let role = matches.next()?;
+    matches.next().is_none().then_some(role)
+}
+
+pub fn external_midi_route<'a>(manifest: &'a Value, settings: &'a Value) -> Option<&'a Value> {
+    if settings["roleId"].as_str().is_some_and(|id| !id.is_empty()) {
+        external_midi_role(manifest, settings)
+    } else {
+        Some(settings)
+    }
+}
+
+pub(crate) fn assign(
+    manifest: &mut Value,
+    track: usize,
+    destination: &ExternalMidiDestination,
+) -> Result<(), SessionError> {
+    let node = &manifest["tracks"][track];
+    if node["type"] != 1 || node["instrument"]["kind"] != 19 {
+        return Err(SessionError::InvalidEdit(
+            "Track is not an External MIDI track",
+        ));
+    }
+    let settings = &node["instrument"]["externalMidi"];
+    let (uid, name, role_id, channel) = match destination {
+        ExternalMidiDestination::Port { uid, name, channel } => {
+            if *channel > 16 || uid.is_empty() {
+                return Err(SessionError::InvalidEdit(
+                    "Invalid External MIDI destination",
+                ));
+            }
+            (uid.as_str(), name.as_str(), "", u64::from(*channel))
+        }
+        ExternalMidiDestination::Role { id } => {
+            let role = external_midi_role(manifest, &json!({"roleId":id})).ok_or(
+                SessionError::InvalidEdit("Unknown or ambiguous MIDI output role"),
+            )?;
+            (
+                role["outputUid"].as_str().unwrap_or(""),
+                role["outputName"].as_str().unwrap_or(""),
+                id.as_str(),
+                settings["channel"]
+                    .as_u64()
+                    .filter(|channel| *channel <= 16)
+                    .unwrap_or(1),
+            )
+        }
+    };
+    let mut updated = settings.as_object().cloned().unwrap_or_default();
+    updated.extend([
+        ("outputUid".into(), json!(uid)),
+        ("outputName".into(), json!(name)),
+        ("roleId".into(), json!(role_id)),
+        ("channel".into(), json!(channel)),
+    ]);
+    manifest["tracks"][track]["instrument"]["externalMidi"] = Value::Object(updated);
+    Ok(())
 }
 
 impl ProjectSession {
@@ -124,6 +215,23 @@ pub(crate) fn apply(manifest: &mut Value, edit: &MidiOutputRoleEdit) -> Result<(
             let name = name.trim();
             validate_name(&roles, name, Some(index))?;
             object(&mut roles[index], "MIDI output role")?.insert("name".into(), json!(name));
+        }
+        MidiOutputRoleEdit::Rebind { id, uid, name } => {
+            let index = index(id.as_str())?;
+            let role = object(&mut roles[index], "MIDI output role")?;
+            role.insert("outputUid".into(), json!(uid));
+            role.insert("outputName".into(), json!(name));
+            for track in manifest["tracks"].as_array_mut().into_iter().flatten() {
+                let instrument = &mut track["instrument"];
+                if instrument["kind"] == 19
+                    && instrument["externalMidi"]["roleId"]
+                        .as_str()
+                        .is_some_and(|role| role.eq_ignore_ascii_case(id))
+                {
+                    instrument["externalMidi"]["outputUid"] = json!(uid);
+                    instrument["externalMidi"]["outputName"] = json!(name);
+                }
+            }
         }
         MidiOutputRoleEdit::Delete { id } => {
             let index = index(id.as_str())?;

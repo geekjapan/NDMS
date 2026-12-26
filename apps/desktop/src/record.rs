@@ -2,6 +2,7 @@
 
 mod capture;
 mod mcp;
+mod retry;
 pub(crate) use capture::midi_source_uid;
 mod slot;
 
@@ -31,6 +32,7 @@ pub(crate) struct RecordingState {
     slot_landing: Option<slot::Landing>,
     mcp_authorization: Option<mcp::Authorization>,
     mcp_active: bool,
+    retry: Option<retry::Retry>,
 }
 
 #[derive(Default)]
@@ -78,6 +80,7 @@ pub(crate) enum RecordingAction {
     Refresh,
     Start,
     Stop,
+    RetryTake,
     SelectTake(usize),
     DiscardLatest,
     Save,
@@ -219,6 +222,7 @@ impl Desktop {
                 ctx.request_repaint();
             }
             RecordingAction::Stop => {
+                self.cancel_retry();
                 if matches!(self.recording.phase, Phase::Authorizing(..)) {
                     self.finish_mcp_authorization(Err(ndms_mcp::HostRequestError::Denied));
                     self.recording.phase = Phase::Idle;
@@ -237,6 +241,9 @@ impl Desktop {
                 if let Phase::Capturing(capture) = &mut self.recording.phase {
                     capture.request_stop();
                 }
+            }
+            RecordingAction::RetryTake => {
+                self.retry_take(None);
             }
             RecordingAction::SelectTake(index) => {
                 if let Phase::Review(review) = &mut self.recording.phase {
@@ -311,12 +318,12 @@ impl Desktop {
 
     fn start_intent(&mut self, expected: Stamp, intent: Intent) -> Result<(), String> {
         match intent {
-            Intent::Existing => self.start_recording(expected),
+            Intent::Existing => self.start_recording(expected, self.playback.beat),
             Intent::Slot { track, scene } => self.start_slot_recording(expected, track, scene),
         }
     }
 
-    fn start_recording(&mut self, expected: Stamp) -> Result<(), String> {
+    fn start_recording(&mut self, expected: Stamp, beat: f64) -> Result<(), String> {
         let workspace = self
             .workspace
             .as_ref()
@@ -364,7 +371,7 @@ impl Desktop {
                 &root,
                 origin,
                 &workspace.session,
-                self.playback.beat,
+                beat,
                 &self.recording.settings,
                 monitor_rate,
             )?;
@@ -456,6 +463,11 @@ impl Desktop {
             Phase::Finishing(receiver, journal) => match receiver.try_recv() {
                 Ok(finished) => {
                     self.recording.open = true;
+                    if let Some(retry) = self.recording.retry.take() {
+                        let journal = journal.clone();
+                        self.finish_retry(retry, finished, &journal);
+                        return;
+                    }
                     if let Some(active) = self.recording.active_slot.take() {
                         self.recording.mcp_active = false;
                         let journal = journal.clone();
@@ -482,6 +494,9 @@ impl Desktop {
                     };
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(retry) = self.recording.retry.take() {
+                        retry.finish_failed();
+                    }
                     self.recording.active_slot = None;
                     self.recording.mcp_active = false;
                     self.recording.message = Some(format!(
@@ -629,6 +644,13 @@ impl RecordingState {
                     .clicked()
                 {
                     actions.push(Action::Recording(RecordingAction::Stop));
+                }
+                if (self.active_slot.is_some() || capture.arrangement_beat().is_some())
+                    && ui
+                        .add_enabled(!capture.stopping(), quiet_button("Retry take"))
+                        .clicked()
+                {
+                    actions.push(Action::Recording(RecordingAction::RetryTake));
                 }
             }
             Phase::Finishing(..) => {

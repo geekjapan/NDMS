@@ -48,7 +48,7 @@ const AUDIO_NAMES: [&str; 31] = [
     "Nota Fusion",
     "Nota Shifter",
 ];
-const INSTRUMENT_NAMES: [&str; 19] = [
+const INSTRUMENT_NAMES: [&str; 20] = [
     "Nota Synth",
     "Nota Sampler",
     "Nota Physical",
@@ -68,6 +68,7 @@ const INSTRUMENT_NAMES: [&str; 19] = [
     "Nota Keys",
     "Nota Mosaic",
     "Nota Twin",
+    "External MIDI",
 ];
 const MIDI_NAMES: [&str; 7] = [
     "Nota Arp",
@@ -139,7 +140,7 @@ pub(super) fn name_for(kind: DeviceKind, code: i32) -> Option<&'static str> {
     match kind {
         DeviceKind::Audio => AUDIO_NAMES.get(usize::try_from(code).ok()?).copied(),
         DeviceKind::Midi => MIDI_NAMES.get(usize::try_from(code).ok()?).copied(),
-        DeviceKind::Instrument if matches!(code, 3 | 4) => {
+        DeviceKind::Instrument if matches!(code, 3 | 4 | 19) => {
             INSTRUMENT_NAMES.get(code as usize).copied()
         }
         DeviceKind::Instrument => REGISTRATIONS

@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Preset semantics adapted from Nota DAW PresetService.cs and PresetEdit.cs.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
+
+use ndms_effects::ParameterInfo;
+use ndms_midi_effects::MidiEffectKind;
+use ndms_project::ProjectDocument;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::edit::{Candidate, object};
+use crate::identity::DevicePosition;
+use crate::{DeviceKind, ProjectSession, SessionError, TrackId, TrackKind};
+
+use super::{
+    code, defaults, get, get_mut, insert, node, read_native_state, set_native_state, set_parameter,
+};
+
+const TAG: &str = "preset";
+const UNSUPPORTED: SessionError = SessionError::InvalidEdit("device preset is unavailable");
+const VIEW_FLAGS: u32 = ParameterInfo::EDITOR_VIEW | ParameterInfo::NO_PRESET;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetTarget {
+    NewTrack,
+    Append(TrackId),
+    InPlace { track: TrackId, index: usize },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PresetPatch {
+    pub kind: DeviceKind,
+    pub builtin_kind: i32,
+    pub values: Vec<Option<f32>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PresetTag {
+    id: String,
+    name: String,
+    loaded: Vec<f32>,
+}
+
+#[derive(Default, Serialize)]
+pub struct PresetState {
+    pub id: String,
+    pub name: String,
+    pub modified: bool,
+}
+
+struct Control {
+    name: std::borrow::Cow<'static, str>,
+    minimum: f32,
+    maximum: f32,
+    default: f32,
+    editable: bool,
+    compare: bool,
+}
+
+impl Control {
+    fn selectable(&self, value: f32) -> bool {
+        self.editable && (self.minimum..=self.maximum).contains(&value)
+    }
+}
+
+fn controls(kind: DeviceKind, builtin: i32) -> Option<Vec<Control>> {
+    let controls = match kind {
+        DeviceKind::Audio => {
+            let builtin = u32::try_from(builtin).ok()?;
+            if !ndms_effects::builtin_is_supported(builtin) {
+                return None;
+            }
+            ndms_effects::builtin_parameters(builtin)?
+                .iter()
+                .map(|control| Control {
+                    name: control.name.into(),
+                    minimum: control.minimum,
+                    maximum: control.maximum,
+                    default: control.default,
+                    editable: control.flags & VIEW_FLAGS == 0,
+                    compare: control.flags & (VIEW_FLAGS | ParameterInfo::DISPLAY_STATE) == 0,
+                })
+                .collect()
+        }
+        DeviceKind::Midi => {
+            let effect = *MidiEffectKind::ALL.get(usize::try_from(builtin).ok()?)?;
+            (0..effect.param_count())
+                .filter_map(|index| effect.param(index))
+                .map(|control| {
+                    let editable = !matches!(control.name.as_ref(), "View" | "Learn");
+                    Control {
+                        name: control.name,
+                        minimum: control.min,
+                        maximum: control.max,
+                        default: control.default,
+                        editable,
+                        compare: editable,
+                    }
+                })
+                .collect()
+        }
+        DeviceKind::Instrument => {
+            if builtin != 1 && ndms_instruments::parameter_values(builtin, None).is_err() {
+                return None;
+            }
+            ndms_instruments::REGISTRATIONS
+                .iter()
+                .find(|entry| entry.kind == builtin)?
+                .parameters
+                .iter()
+                .map(|control| {
+                    let editable = control.id != "view";
+                    Control {
+                        name: control.id.into(),
+                        minimum: 0.,
+                        maximum: 1.,
+                        default: control.default,
+                        editable,
+                        compare: editable,
+                    }
+                })
+                .collect()
+        }
+    };
+    Some(controls)
+}
+
+impl PresetPatch {
+    pub fn from_values(kind: DeviceKind, builtin_kind: i32, values: &[f64]) -> Option<Self> {
+        let controls = controls(kind, builtin_kind)?;
+        if values.len() != controls.len() || !controls.iter().any(|control| control.editable) {
+            return None;
+        }
+        let values = controls
+            .iter()
+            .zip(values)
+            .map(|(control, &value)| {
+                let value = value as f32;
+                if control.editable {
+                    control.selectable(value).then_some(Some(value))
+                } else {
+                    Some(None)
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            kind,
+            builtin_kind,
+            values,
+        })
+    }
+
+    pub fn factory(
+        kind: DeviceKind,
+        builtin_kind: i32,
+        named: &std::collections::BTreeMap<String, f32>,
+        reset: bool,
+    ) -> Option<Self> {
+        let controls = controls(kind, builtin_kind)?;
+        if controls.is_empty() {
+            return None;
+        }
+        let mut values = Vec::with_capacity(controls.len());
+        let mut matched = false;
+        for control in &controls {
+            let name = control.name.as_ref();
+            let lookup = if kind == DeviceKind::Audio
+                && builtin_kind == 22
+                && name == "Graph"
+                && !named.contains_key("Graph")
+            {
+                named.get("View")
+            } else {
+                named.get(name)
+            };
+            let lookup = lookup.or_else(|| {
+                if kind != DeviceKind::Instrument
+                    || builtin_kind != 1
+                    || ["fattack", "fdecay", "fsustain", "frelease"]
+                        .iter()
+                        .any(|key| named.contains_key(*key))
+                {
+                    return None;
+                }
+                name.strip_prefix('f')
+                    .filter(|key| matches!(*key, "attack" | "decay" | "sustain" | "release"))
+                    .and_then(|key| named.get(key))
+            });
+            matched |= lookup.is_some();
+            let preserve_region = kind == DeviceKind::Instrument
+                && builtin_kind == 1
+                && matches!(name, "start" | "end" | "loopstart" | "loopend");
+            let value = if !control.editable {
+                None
+            } else if let Some(value) = lookup {
+                // Nota clamps preset values at the device setter.
+                Some(value.clamp(control.minimum, control.maximum))
+            } else if kind == DeviceKind::Audio && builtin_kind == 16 && name == "Range" {
+                Some(0.)
+            } else if reset && !preserve_region {
+                Some(control.default)
+            } else {
+                None
+            };
+            values.push(value);
+        }
+        (matched || named.is_empty()).then_some(Self {
+            kind,
+            builtin_kind,
+            values,
+        })
+    }
+}
+
+fn current_values(
+    document: &ProjectDocument,
+    node: &Value,
+    kind: DeviceKind,
+    builtin: i32,
+) -> Result<Vec<f32>, SessionError> {
+    match kind {
+        DeviceKind::Instrument if builtin == 1 && node["state"].is_null() => Ok(
+            ndms_instruments::sampler_parameter_values(&node["sampler"])?,
+        ),
+        DeviceKind::Instrument => Ok(ndms_instruments::read_parameter_values(document, node)?),
+        DeviceKind::Midi => Ok(ndms_midi_effects::parameter_values(node)?),
+        DeviceKind::Audio => {
+            let mut values = defaults(kind, builtin).ok_or(UNSUPPORTED)?;
+            let stored = node["params"].as_array();
+            if builtin == 16 && stored.is_none_or(|values| values.len() <= 10) && values.len() > 10
+            {
+                values[10] = 0.;
+            }
+            if let Some(stored) = stored {
+                for (slot, value) in values.iter_mut().zip(stored) {
+                    *slot = value
+                        .as_f64()
+                        .ok_or(SessionError::MalformedField("params"))?
+                        as f32;
+                }
+            }
+            Ok(values)
+        }
+    }
+}
+
+fn read_node(
+    session: &ProjectSession,
+    track: TrackId,
+    kind: DeviceKind,
+    index: usize,
+) -> Option<&Value> {
+    session.device_id(track, kind, index)?;
+    let pos = DevicePosition {
+        track: session.track_index(track)?,
+        kind,
+        index,
+    };
+    Some(node(session.document().manifest(), pos))
+}
+
+fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
+    let builtin = code(device, kind)?;
+    // These device kinds can carry authored state that a controls-only preset cannot recall.
+    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 6..=9 | 11 | 13..=16))
+        || (kind == DeviceKind::Audio && (builtin == 15 || !device["state"].is_null()))
+    {
+        return Err(UNSUPPORTED);
+    }
+    let controls = controls(kind, builtin).ok_or(UNSUPPORTED)?;
+    if !controls.iter().any(|control| control.editable) {
+        return Err(UNSUPPORTED);
+    }
+    Ok((builtin, controls.len()))
+}
+
+/// Describe the controls-only preset target without reading its parameter state.
+pub fn capture_target(
+    session: &ProjectSession,
+    track: TrackId,
+    kind: DeviceKind,
+    index: usize,
+) -> Result<(i32, usize), SessionError> {
+    capture_controls(
+        read_node(session, track, kind, index).ok_or(UNSUPPORTED)?,
+        kind,
+    )
+}
+
+pub fn capture(
+    session: &ProjectSession,
+    track: TrackId,
+    kind: DeviceKind,
+    index: usize,
+) -> Result<(i32, Vec<f32>), SessionError> {
+    let device = read_node(session, track, kind, index).ok_or(UNSUPPORTED)?;
+    let (builtin, _) = capture_controls(device, kind)?;
+    Ok((
+        builtin,
+        current_values(session.document(), device, kind, builtin)?,
+    ))
+}
+
+pub fn state(
+    session: &ProjectSession,
+    track: TrackId,
+    kind: DeviceKind,
+    index: usize,
+) -> PresetState {
+    let tagged = (|| {
+        let device = read_node(session, track, kind, index)?;
+        let tag = PresetTag::deserialize(&device[TAG]).ok()?;
+        let builtin = code(device, kind).ok()?;
+        let controls = controls(kind, builtin)?;
+        let values = current_values(session.document(), device, kind, builtin).ok()?;
+        let modified =
+            tag.loaded
+                .iter()
+                .zip(values)
+                .zip(controls)
+                .any(|((base, value), control)| {
+                    control.compare
+                        && (base - value).abs()
+                            > (control.maximum - control.minimum).max(1e-6) * 1e-4
+                });
+        Some(PresetState {
+            id: tag.id,
+            name: tag.name,
+            modified,
+        })
+    })();
+    tagged.unwrap_or_default()
+}
+
+pub(super) fn apply(
+    edit: &mut Candidate<'_>,
+    target: PresetTarget,
+    patch: &PresetPatch,
+    tag: Option<&(String, String)>,
+) -> Result<(), SessionError> {
+    let kind = patch.kind;
+    let builtin = patch.builtin_kind;
+    let controls = controls(kind, builtin).ok_or(UNSUPPORTED)?;
+    if controls.len() != patch.values.len()
+        || controls
+            .iter()
+            .zip(&patch.values)
+            .any(|(control, value)| value.is_some_and(|value| !control.selectable(value)))
+    {
+        return Err(SessionError::InvalidEdit("invalid preset parameters"));
+    }
+    let (track, index) = match target {
+        PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
+            let name = ndms_instruments::REGISTRATIONS
+                .iter()
+                .find(|entry| entry.kind == builtin)
+                .ok_or(UNSUPPORTED)?
+                .slug;
+            edit.create_track(TrackKind::Instrument, name)?;
+            let track = edit.ids.0.len() - 1;
+            insert(edit, track, kind, builtin, 0)?;
+            (track, 0)
+        }
+        PresetTarget::Append(track) if kind != DeviceKind::Instrument => {
+            let track = edit.track_index(track)?;
+            let index = edit.ids.0[track].devices(kind).len();
+            insert(edit, track, kind, builtin, index)?;
+            (track, index)
+        }
+        PresetTarget::InPlace { track, index } => {
+            let track = edit.track_index(track)?;
+            if index >= edit.ids.0[track].devices(kind).len() {
+                return Err(SessionError::InvalidEdit("device not found"));
+            }
+            (track, index)
+        }
+        _ => {
+            return Err(SessionError::InvalidEdit(
+                "preset target has the wrong device family",
+            ));
+        }
+    };
+    let pos = DevicePosition { track, kind, index };
+    if code(get(edit, pos), kind)? != builtin {
+        return Err(SessionError::InvalidEdit(
+            "preset needs a matching built-in device",
+        ));
+    }
+    if kind == DeviceKind::Instrument && builtin != 1 {
+        let original = read_native_state(edit, pos)?;
+        let current = ndms_instruments::parameter_values(builtin, original.as_deref())?;
+        let mut edited = None;
+        for (index, (&before, &value)) in current.iter().zip(&patch.values).enumerate() {
+            if let Some(value) = value.filter(|&value| before != value) {
+                edited = Some(ndms_instruments::with_parameter_value(
+                    builtin,
+                    edited.as_deref().or(original.as_deref()),
+                    index,
+                    value,
+                )?);
+            }
+        }
+        if let Some(edited) = edited {
+            set_native_state(edit, pos, &edited)?;
+        }
+    } else {
+        for (index, value) in patch.values.iter().enumerate() {
+            if let Some(value) = value {
+                set_parameter(edit, pos, index, f64::from(*value))?;
+            }
+        }
+    }
+    if let Some((id, name)) = tag {
+        let loaded = current_values(&edit.document, get(edit, pos), kind, builtin)?;
+        object(get_mut(edit, pos)?, "device")?.insert(
+            TAG.into(),
+            json!(PresetTag {
+                id: id.clone(),
+                name: name.clone(),
+                loaded
+            }),
+        );
+    }
+    Ok(())
+}
