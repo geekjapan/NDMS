@@ -2,9 +2,9 @@
 
 [ロードマップ](../roadmap.md) の各工程について、試した範囲と残る条件を記録する。合成データだけを使った。比較先は [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7)。特記のない実測は macOS arm64、Apple M4 Pro、Rust 1.95.0 の Release ビルドで行った。
 
-[304da31](https://github.com/geekjapan/NDMS/commit/304da31) でワークスペースの整形検査と Clippy（警告をエラー扱い）が通過。通常実行で 960 件合格、40 件未実行。固定版の音声、解析モデル、自作 VST、標準 AU、プロセス内のテスト用 MIDI と無音出力を用意し、Release で追加試験も有効にすると 1,007 件が合格し、失敗・除外とも 0 件。ビルド構成によってテスト数が異なる。
+[c8eb6b9](https://github.com/geekjapan/NDMS/commit/c8eb6b932271d284537d9648f6e0e457fb256505) でワークスペースの整形、警告をエラー扱いにした Clippy、Release ビルドが通過した。Clippy は通常構成に加え、デスクトップと MCP の `local-models` 構成でも実行した。通常のテストは 1,205 件合格、失敗 0 件、条件付きの 44 件は未実施。
 
-単体テストと元版との動作比較は個別に判定する。追加した元版の 34 メソッドでは 521 項目中 320 項目が通過し、41 項目が失敗、160 項目に未到達。内訳と手順は[元版クライアントの検証](#元版クライアントの検証)を参照。
+[元版クライアントの検証](#元版クライアントの検証)では、固定版の C# テスト 220 メソッド、計 4,071 項目を両方のエンジンで確認した。時間制限を超えた 2 項目は再測定の結果と併記した。GUI を開く試験や実機での入出力は含めていない。
 
 ## 工程ごとの到達点
 
@@ -22,25 +22,25 @@
 | [P08](https://github.com/geekjapan/NDMS/issues/9) | [8559845](https://github.com/geekjapan/NDMS/commit/8559845) | Mac で Gain を変更し、別名保存、WAV 出力、終了キャンセルを確認。 | 日本語 IME の変換途中と読み上げ。 |
 | [P09](https://github.com/geekjapan/NDMS/issues/10) | [d985552](https://github.com/geekjapan/NDMS/commit/d985552) | 定周期再生の 4 区間、計 90 万ブロックで PCM 一致。Mach の時間制約ポリシーで期限超過なし。 | 通常スケジューリングで発生した超過と実出力の切り分け。 |
 | [P10](https://github.com/geekjapan/NDMS/issues/11) | [2f157c7](https://github.com/geekjapan/NDMS/commit/2f157c7) | CoreAudio の無音出力と専用の CoreMIDI 接続で検証。 | 外部機器の往復、抜き差し、音出し。 |
-| [P11](https://github.com/geekjapan/NDMS/issues/12) | [1c64643](https://github.com/geekjapan/NDMS/commit/1c64643) | 32 トラック、4 リターンの定周期比較は期限超過 0、PCM 一致。 | 追加の配線・サイドチェイン試験で未達あり。 |
-| [P12](https://github.com/geekjapan/NDMS/issues/13) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | テンポレーン、Session の録音後フォロー、カウントインを元版の C# テストで確認。 | 0709b5a の定周期比較で Rust に期限超過 2 回。 |
+| [P11](https://github.com/geekjapan/NDMS/issues/12) | [c8eb6b9](https://github.com/geekjapan/NDMS/commit/c8eb6b932271d284537d9648f6e0e457fb256505) | 元版の配線試験 10 メソッド、129 項目が一致。サイドチェインを含む。 | 最新の配線と補償を使った定周期再生。 |
+| [P12](https://github.com/geekjapan/NDMS/issues/13) | [c8eb6b9](https://github.com/geekjapan/NDMS/commit/c8eb6b932271d284537d9648f6e0e457fb256505) | 楽器のバイパス中も、送り先でノートを鳴らして解放する。Session の録音、停止、ループを照合。 | 0709b5a の定周期試験で Rust に期限超過 2 回。再計測が必要。 |
 | [P13](https://github.com/geekjapan/NDMS/issues/14) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | MIDI 効果のパラメーターとラックマクロをオートメーションで駆動。発音位置とコールバックの割当を検査。 | 対象外のパラメーターと定周期試験の再測定。 |
-| [P14](https://github.com/geekjapan/NDMS/issues/15) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | 録り直し、録音後の Undo、複数入力とテイク長を合成入力で照合。 | 校正済みの物理ループバック、長時間の実機録音。 |
-| [P15](https://github.com/geekjapan/NDMS/issues/16) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | Warp 無効時の実時間、フリーズ後の保存、取込済み音声の保持を照合。 | 長尺素材と実機でのストリーミング負荷。 |
+| [P14](https://github.com/geekjapan/NDMS/issues/15) | [c8eb6b9](https://github.com/geekjapan/NDMS/commit/c8eb6b932271d284537d9648f6e0e457fb256505) | 元版の録音試験 15 メソッド、268 項目を照合。合成入力でテイク長、録り直しと Undo を検査。 | 校正済みの物理ループバック、長時間の実機録音。 |
+| [P15](https://github.com/geekjapan/NDMS/issues/16) | [c8eb6b9](https://github.com/geekjapan/NDMS/commit/c8eb6b932271d284537d9648f6e0e457fb256505) | ディスク読込とメモリ読込でワープとループを検査。Unicode 名の音声取込を元版と照合。 | 長尺素材と実機でのストリーミング負荷。 |
 | [P16](https://github.com/geekjapan/NDMS/issues/17) | [2f157c7](https://github.com/geekjapan/NDMS/commit/2f157c7) | ミックス、範囲、ステム、正規化、ディザー、圧縮形式の再取込を検査。 | 全形式の長時間比較。 |
-| [P17](https://github.com/geekjapan/NDMS/issues/18) | [e3a6b25](https://github.com/geekjapan/NDMS/commit/e3a6b25) | 音源変更、Twin パターン編集と変換、キーボード演奏。固定プリセットを合成 MIDI で比較。 | 全プリセットと連続演奏での計測。 |
+| [P17](https://github.com/geekjapan/NDMS/issues/18) | [36fc70f](https://github.com/geekjapan/NDMS/commit/36fc70fa82d42a188471e34c2fc2332f36aad4bf) | [ドラム 400 パッドと Mosaic 192 音](https://github.com/geekjapan/NDMS/issues/18#issuecomment-8100270941)の PCM が指定の量子化で一致。 | 全プリセットの連続演奏と実画面の比較。 |
 | [P18](https://github.com/geekjapan/NDMS/issues/19) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | 固定版の信号、状態復元、反応と自動化を Release 追加試験で検査。 | Fusion の残る波形差と長時間比較。 |
-| [P19](https://github.com/geekjapan/NDMS/issues/20) | [e3a6b25](https://github.com/geekjapan/NDMS/commit/e3a6b25) | 4 種のラックを編集。デスクトップでチェーンへ Utility を追加し、ゲイン変更を取り消した。 | 入れ子の直接編集、子機器の制御と音の照合。 |
-| [P20](https://github.com/geekjapan/NDMS/issues/21) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | 標準 AU と自作 VST2・VST3 の分離ホスト。Linux と Windows 用のワーカーを統合。 | 実製品、独立した編集窓、各 OS の復帰動作。 |
+| [P19](https://github.com/geekjapan/NDMS/issues/20) | [c8eb6b9](https://github.com/geekjapan/NDMS/commit/c8eb6b932271d284537d9648f6e0e457fb256505) | 元版のラック試験 19 メソッド、186 項目が一致。 | 入れ子の直接編集、子機器の制御と音の照合。 |
+| [P20](https://github.com/geekjapan/NDMS/issues/21) | [c5db3a6](https://github.com/geekjapan/NDMS/commit/c5db3a60e01db38fd07a0c0d2b74794e04dfd586) | 自作の VST3 を Linux arm64 と Wine x64 の分離ホストで処理。承認時と拒否時の PCM を検査。 | 実製品、独立した編集窓、各 OS の復帰動作。 |
 | [P21](https://github.com/geekjapan/NDMS/issues/22) | [2f157c7](https://github.com/geekjapan/NDMS/commit/2f157c7) | 1 万ノートの描画 p95 1.729 ms、確定 3.410 ms。 | 実画面の全操作と元版の交互測定。 |
 | [P22](https://github.com/geekjapan/NDMS/issues/23) | [2f157c7](https://github.com/geekjapan/NDMS/commit/2f157c7) | 64 トラック × 8 シーンの更新 p95 0.380 ms、表示切替 1.731 ms。 | 接続中の Session と配線変更。 |
-| [P23](https://github.com/geekjapan/NDMS/issues/24) | [2f157c7](https://github.com/geekjapan/NDMS/commit/2f157c7) | 設定とカタログの導入失敗、再試行、更新、組み込みへの復帰を検査。 | 実配布元、全翻訳と試聴の性能。 |
-| [P24](https://github.com/geekjapan/NDMS/issues/25) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | 承認済みの合成入力で元版 339 名中 236 名を列挙。SDK 1.27.0 と TCP 35 テストを実行。 | 未公開 103 名。公開済みの全引数と実動作の照合。 |
+| [P23](https://github.com/geekjapan/NDMS/issues/24) | [36fc70f](https://github.com/geekjapan/NDMS/commit/36fc70fa82d42a188471e34c2fc2332f36aad4bf) | 組み込みプリセット 1,406 件とサンプラーの編集・保存を検査。 | 実配布元、全翻訳と試聴の性能。 |
+| [P24](https://github.com/geekjapan/NDMS/issues/25) | [36fc70f](https://github.com/geekjapan/NDMS/commit/36fc70fa82d42a188471e34c2fc2332f36aad4bf) | [MCP の公開範囲](#mcp-の公開範囲)で全 339 名を確認。TCP 82 件と Python SDK 1.27.0 の 3 件を実行。 | スキーマの差と全ツールの編集・取消結果の照合。 |
 | [P25](https://github.com/geekjapan/NDMS/issues/26) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | スクリプトの承認と一括 Undo。Mac と Linux で隔離できない場合の実行拒否を確認。 | Windows の隔離とスクリプト API 全件。 |
 | [P26](https://github.com/geekjapan/NDMS/issues/27) | [baf8fe6](https://github.com/geekjapan/NDMS/commit/baf8fe6) | ローカルのペアリングと失効、リモートのノート、ペダル、トランスポートを検査。 | 実スマートフォンの往復と応答時間。 |
 | [P27](https://github.com/geekjapan/NDMS/issues/28) | [e3a6b25](https://github.com/geekjapan/NDMS/commit/e3a6b25) | 手引き検索、採譜と分離を検査。ローカル MLX モデルで Ask と Act を CLI から実行。 | 実モデルを使う GUI 全操作と性能。 |
-| [P28](https://github.com/geekjapan/NDMS/issues/29) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | [Linux](linux.md) と [Windows](windows.md) の手順を掲載。クロスビルド・エミュレーションを区別した。 | Windows ネイティブ、各 OS の物理入出力と切断復旧。 |
-| [P29](https://github.com/geekjapan/NDMS/issues/30) | [304da31](https://github.com/geekjapan/NDMS/commit/304da31) | Mac arm64 で C と元版 .NET から各 1,264 関数を実行。レイアウト 53 件一致。C# 43 メソッドで 1,073 件合格。 | 追加の動作試験で未達あり。独自 5 公開名、他の OS と CPU、相対性能も要確認。 |
+| [P28](https://github.com/geekjapan/NDMS/issues/29) | [c5db3a6](https://github.com/geekjapan/NDMS/commit/c5db3a60e01db38fd07a0c0d2b74794e04dfd586) | [Linux](linux.md) と [Windows](windows.md) の手順を掲載。Wine 上の途中実行で 1 件失敗し、再実行は 10 件合格。 | Windows ネイティブ、各 OS の物理入出力と切断復旧。 |
+| [P29](https://github.com/geekjapan/NDMS/issues/30) | [c8eb6b9](https://github.com/geekjapan/NDMS/commit/c8eb6b932271d284537d9648f6e0e457fb256505) | Mac arm64 で固定版の 1,264 関数の宣言と 53 構造体を照合。C# の比較は計 4,071 項目。 | 実行時に片側のみ 3 件、未実施 8 件。独自 5 公開名、他の OS と CPU、相対性能。 |
 | [P30](https://github.com/geekjapan/NDMS/issues/31) | [e3a6b25](https://github.com/geekjapan/NDMS/commit/e3a6b25) | Mac x64 の実行ファイルとライブラリをビルドし、Rosetta で基準 PCM を照合。別途 DMG と AppImage をローカル検査。 | 6 構成の実機、署名、配布経路と切り戻し。 |
 
 ## 編集、保存、復元
@@ -115,23 +115,20 @@ P09、P11、P12 は各 90 万ブロックの PCM が一致した。両版で別�
 
 ## 元版クライアントの検証
 
-[304da31](https://github.com/geekjapan/NDMS/commit/304da31) の macOS arm64 用ライブラリを使用した。固定版のヘッダーから呼ぶ C クライアントと、変更していない `Nota.Engine.dll` の双方で全 1,264 関数を呼び出し、53 構造体のサイズ・整列・オフセットを照合した。[独自の認可拡張 5 件](../../tools/abi/README.md)の証跡を加えた検査は PASS。公開名の完全一致だけを求める既定の検査は、この 5 件を余分な公開名として FAIL にする。
+[c8eb6b9](https://github.com/geekjapan/NDMS/commit/c8eb6b932271d284537d9648f6e0e457fb256505) の macOS arm64 用ライブラリを検査した。固定版の C 宣言 1,264 件と元の `Nota.Engine.dll` のインポート 1,264 件に欠落はなく、53 構造体のサイズ、整列、オフセットが一致した。実際に C と .NET の両方から確認できたのは 1,253 件。片側の実行だけを確認したものが 3 件、未実施が 8 件ある。編集窓を開く 3 グループはこの実行では除外した。
 
-[元版 C# テスト](../../tools/abi/upstream_managed/README.md)を 1 メソッド 1 プロセスで実行し、指定したライブラリのロードを照合した。固定版は下表の全項目に合格。Rust の結果を分野ごとに示す。
+バイナリが公開する 1,269 関数のうち、[NDMS の認可拡張 5 件](../../tools/abi/README.md)は個別に確認した。固定版と公開名が完全に一致するかの判定は失敗となる。拡張を区別した場合も、実行を確認できなかった項目が残るため総合判定は `complete: false`、終了コードは 1 である。
 
-| 分野 | メソッド数 | 合格 | 失敗 | 未到達 |
-|---|---:|---:|---:|---:|
-| 保存 | 3 | 48 | 0 | 0 |
-| 履歴 | 14 | 124 | 0 | 0 |
-| テンポ | 11 | 633 | 0 | 0 |
-| 録音 | 15 | 268 | 0 | 0 |
-| 配線 | 10 | 27 | 13 | 89 |
-| デバイス編集 | 2 | 27 | 4 | 71 |
-| ラック | 19 | 165 | 21 | 0 |
-| クリップ編集 | 3 | 101 | 3 | 0 |
+[元版 C# テストの手順](../../tools/abi/upstream_managed/README.md)に従い、1 メソッド 1 プロセスで起動し、指定したライブラリの読込を確認した。次の表は同じ Rust ライブラリで比較した結果。最後の行は再実行分を示す。
 
-前半の 43 メソッドは 1,073 項目が合格した。この実行では MCP、画面、機器を含む 11 の対象を未実施として記録した。後半は検証用ドライバーの追加モードで同じライブラリを測定。9 メソッドが途中終了した。処理スレッド数の変更拒否、ラック内部の配線、マスターの変調、機器の複製、エンベロープ編集の差がある。全互換の判定は未達。
+| 実行モード | 分野 | メソッド数 | 固定版の合格数 | Rust の合格数 |
+|---|---|---:|---:|---:|
+| 既定 | 保存、履歴、テンポ、録音 | 43 | 1,073 | 1,073 |
+| `--extra` | 配線、機器編集、ラック、クリップ編集 | 34 | 521 | 521 |
+| `--full-project` | 元のテストプロジェクトから選んだ楽器、MIDI、Session、MCP などの追加試験 | 143 | 2,477 | 2,477 |
+
+初回の追加試験では両側とも 2,476 項目に合格し、異なる 1 項目が時間制限を超えた。固定版の MIDI コントローラー試験で最長 16,216 µs（上限 5,333 µs）、Rust の Twin プリセット適用で最長 62.9 ms（上限 50 ms）だった。対象を含む 4 メソッド、184 項目を個別に再実行し、両側で全項目が通った。さらに `--full-project` の全 143 メソッドを再実行し、上表の結果を得た。時間制限は変えていない。負荷が高い状況での再現性は引き続き調べる。
 
 ## MCP の公開範囲
 
-[一覧の比較手順](../../tools/reference/mcp/README.md)で固定版 339 名のうち 236 名を承認済みの試験環境で確認。ツールセットと安全性の注釈の不一致は 0 件。未公開は 103 名。Python MCP SDK 1.27.0 で、合成データの読込・編集とホストへの要求を検査した。全 236 名の入出力について同じ結果が出るかは未検証。
+[36fc70f](https://github.com/geekjapan/NDMS/commit/36fc70fa82d42a188471e34c2fc2332f36aad4bf) の承認済み合成プロジェクトで[一覧の比較手順](../../tools/reference/mcp/README.md)を実行した。固定版の静的ツール名 339 件が揃い、ツールセットと注釈の差は 0 件だった。[TCP と SDK からの試験](https://github.com/geekjapan/NDMS/issues/25#issuecomment-8100271445)には合成データを使った。全件の引数、実行結果、Undo が同じかは個別に照合する必要がある。
