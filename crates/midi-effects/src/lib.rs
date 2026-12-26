@@ -48,6 +48,7 @@ struct Note {
     velocity: f32,
     duration: f32,
     on: bool,
+    replayed: bool,
 }
 
 impl Note {
@@ -55,6 +56,7 @@ impl Note {
         event: MidiEvent,
         duration: &impl Fn(u64) -> Option<f64>,
         origin: u32,
+        replayed: bool,
     ) -> Option<Self> {
         let (on, id, pitch, velocity) = match event.kind {
             MidiEventKind::NoteOn {
@@ -86,6 +88,7 @@ impl Note {
                 0.0
             },
             on,
+            replayed,
         })
     }
 
@@ -686,7 +689,7 @@ impl MidiChain {
             frames,
             input,
             note_limit,
-            note_duration,
+            (note_duration, |_| false),
             emit,
             |_| {},
         );
@@ -700,7 +703,7 @@ impl MidiChain {
         frames: u32,
         input: &[MidiEvent],
         note_limit: usize,
-        note_duration: impl Fn(u64) -> Option<f64>,
+        (note_duration, is_replay): (impl Fn(u64) -> Option<f64>, impl Fn(MidiEvent) -> bool),
         mut emit: impl FnMut(MidiEvent),
         mut pulse: impl FnMut(usize),
     ) -> bool {
@@ -732,7 +735,7 @@ impl MidiChain {
                     end - origin,
                     &input[start..index],
                     limit,
-                    &note_duration,
+                    (&note_duration, &is_replay),
                     &mut emit,
                     &mut pulse,
                 );
@@ -751,7 +754,7 @@ impl MidiChain {
             frames - origin,
             &input[start..],
             limit,
-            &note_duration,
+            (&note_duration, &is_replay),
             &mut emit,
             &mut pulse,
         );
@@ -780,7 +783,7 @@ impl MidiChain {
         frames: u32,
         input: &[MidiEvent],
         limit: usize,
-        note_duration: &impl Fn(u64) -> Option<f64>,
+        (note_duration, is_replay): (&impl Fn(u64) -> Option<f64>, &impl Fn(MidiEvent) -> bool),
         emit: &mut impl FnMut(MidiEvent),
         pulse: &mut impl FnMut(usize),
     ) -> usize {
@@ -802,7 +805,7 @@ impl MidiChain {
             .filter(|e| (origin..origin + frames).contains(&e.frame_offset));
         let notes = input
             .clone()
-            .filter_map(|e| Note::input(e, note_duration, origin));
+            .filter_map(|e| Note::input(e, note_duration, origin, is_replay(e)));
         if let Some(held) = &mut self.held {
             held[0].update(notes.clone());
         }

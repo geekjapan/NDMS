@@ -1507,6 +1507,142 @@ fn same_generation_gate_publication_keeps_session_phase_without_callback_heap_wo
 }
 
 #[test]
+fn session_publication_keeps_overlapping_notes_on_an_unchanged_external_route() {
+    use ndms_engine::{ExternalMidiEvent, ExternalMidiOutput, MidiEventKind};
+    use std::sync::Arc;
+
+    struct MidiSink(rtrb::Producer<Option<ExternalMidiEvent>>, Arc<()>);
+
+    impl ExternalMidiOutput for MidiSink {
+        fn submit(&mut self, events: &[ExternalMidiEvent], _: u32) {
+            for &event in events {
+                if matches!(
+                    event.kind,
+                    MidiEventKind::NoteOn { .. } | MidiEventKind::NoteOff { .. }
+                ) {
+                    self.0.push(Some(event)).unwrap();
+                }
+            }
+        }
+
+        fn route_identity(&self) -> Option<*const ()> {
+            Some(Arc::as_ptr(&self.1))
+        }
+
+        fn flush(&mut self) {
+            self.0.push(None).unwrap();
+        }
+    }
+
+    let route = Arc::new(());
+    let prepare = |unrelated, sink| {
+        let source = |length| {
+            json!({
+                "type":1, "instrument":{"kind":0},
+                "sessionSlots":[{"scene":0,"lengthBeats":1,
+                    "notes":[{"pitch":60,"length":length,"velocity":0.8}]}]
+            })
+        };
+        let mut chord = source(0.02);
+        chord["midiEffects"] = json!([{"kind":1,"params":[4,7,11,0,0,0,3]}]);
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "sceneCount":1, "session":{"launchQuant":0},
+                "transport":{"bpm":120},
+                "tracks":[source(0.01),chord,
+                    {"type":1,"instrument":{"kind":19},"midiFromTracks":[0,1]},
+                    unrelated]
+            }))
+            .unwrap();
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        assert!(renderer.connect_external_midi(2, Box::new(MidiSink(sink, Arc::clone(&route)))));
+        renderer
+    };
+    for routing_edit in [false, true] {
+        let (sender, mut old_events) = rtrb::RingBuffer::new(16);
+        let (mut control, mut audio) = connect(prepare(json!({"type":0}), sender), FIRST);
+        let mut frames = [[0.0; 2]; 256];
+        control.play();
+        control.queue_slot(FIRST, 0, 0).unwrap();
+        control.queue_slot(FIRST, 1, 0).unwrap();
+        assert_eq!(
+            memory_operations(|| audio.process(&mut frames[..120])),
+            (0, 0)
+        );
+        let presses = [
+            old_events.pop().unwrap().unwrap(),
+            old_events.pop().unwrap().unwrap(),
+        ];
+        assert!(old_events.is_empty());
+        for (track, event) in presses.iter().enumerate() {
+            assert_eq!(event.track, track);
+            assert!(matches!(
+                event.kind,
+                MidiEventKind::NoteOn {
+                    pitch: 60,
+                    velocity: 1..,
+                    ..
+                }
+            ));
+        }
+
+        let (sender, mut new_events) = rtrb::RingBuffer::new(16);
+        if routing_edit {
+            control
+                .publish_routing_edit(
+                    revision(1),
+                    prepare(json!({"type":0,"mainOutput":-1}), sender),
+                )
+                .unwrap();
+        } else {
+            control
+                .publish_session_gates(revision(1), prepare(json!({"type":0,"mute":true}), sender))
+                .unwrap();
+        }
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        assert!(old_events.is_empty());
+        let mut presses = presses.to_vec();
+        for pitch in [64, 67] {
+            let on = new_events.pop().unwrap().unwrap();
+            assert_eq!(on.track, 1);
+            assert!(
+                matches!(on.kind, MidiEventKind::NoteOn { pitch: key, velocity: 1.., .. } if key == pitch)
+            );
+            presses.push(on);
+        }
+        assert!(
+            new_events.is_empty(),
+            "no release before the last source ends"
+        );
+
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        let on = new_events.pop().unwrap().unwrap();
+        assert_eq!(on.track, 1);
+        assert!(matches!(
+            on.kind,
+            MidiEventKind::NoteOn {
+                pitch: 71,
+                velocity: 1..,
+                ..
+            }
+        ));
+        presses.push(on);
+        for press in presses {
+            let off = new_events.pop().unwrap().unwrap();
+            let MidiEventKind::NoteOn { note_id, pitch, .. } = press.kind else {
+                unreachable!();
+            };
+            assert_eq!(off.track, press.track);
+            assert!(
+                matches!(off.kind, MidiEventKind::NoteOff { note_id: id, pitch: key, .. } if id == note_id && key == pitch)
+            );
+        }
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        assert!(new_events.is_empty());
+    }
+}
+
+#[test]
 fn scene_snapshot_tags_only_active_slots_at_one_boundary_without_allocating() {
     let tracks = (0..2)
         .map(|track| {

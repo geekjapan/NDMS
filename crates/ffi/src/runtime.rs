@@ -28,6 +28,7 @@ pub(crate) enum GraphClock {
     ModulatorAdded,
     Beat,
     SessionGates,
+    Routing,
     Sound(Option<usize>),
     InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
@@ -259,6 +260,11 @@ impl Runtime {
         let external =
             self.external_midi
                 .prepare(graph.document.manifest(), graph.track_ids, &mut renderer);
+        let synthetic = self.external_midi.synthetic.prepare(
+            graph.document.manifest(),
+            graph.track_ids.iter().copied(),
+            &mut renderer,
+        );
         renderer
             .preload_streaming_at(frame)
             .map_err(|_| NotaResult::Unknown)?;
@@ -291,6 +297,7 @@ impl Runtime {
             }
         };
         self.external_midi.commit(external);
+        self.external_midi.synthetic.commit(synthetic);
         if playing {
             output.control().play();
         }
@@ -324,6 +331,7 @@ impl Runtime {
             drop(output);
         }
         self.external_midi.stop();
+        self.external_midi.synthetic.pump();
         self.synthetic_preview = None;
         self.preview.detach();
         position
@@ -646,6 +654,11 @@ impl Runtime {
         let external =
             self.external_midi
                 .prepare(graph.document.manifest(), graph.track_ids, &mut renderer);
+        let synthetic = self.external_midi.synthetic.prepare(
+            graph.document.manifest(),
+            graph.track_ids.iter().copied(),
+            &mut renderer,
+        );
         let outgoing = output.snapshot();
         let preload = if matches!(clock, GraphClock::Beat) {
             renderer.arrangement_frame_at(outgoing.session_beat)
@@ -678,6 +691,7 @@ impl Runtime {
             GraphClock::Frame | GraphClock::ModulatorAdded => control.publish(stamp, renderer),
             GraphClock::Beat => control.publish_preserving_beat(stamp, renderer),
             GraphClock::SessionGates => control.publish_session_gates(stamp, renderer),
+            GraphClock::Routing => control.publish_routing_edit(stamp, renderer),
             GraphClock::Sound(instrument) => {
                 control.publish_sound_edit(stamp, renderer, instrument)
             }
@@ -706,6 +720,7 @@ impl Runtime {
             }
         }
         self.external_midi.commit(external);
+        self.external_midi.synthetic.commit(synthetic);
         provider.commit();
         self.revision = stamp.revision;
         if self.readback.hybrid.is_some() || readback.hybrid.is_some() {

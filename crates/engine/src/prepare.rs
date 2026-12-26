@@ -447,6 +447,7 @@ pub(crate) fn renderer(
     }
     let (streams, streaming_observer) = audio_by_path.start()?;
     let renderer = Renderer {
+        external_midi_clock: None,
         sample_rate,
         position: 0,
         preview_frame: None,

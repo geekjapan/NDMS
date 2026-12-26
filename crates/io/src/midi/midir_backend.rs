@@ -304,15 +304,20 @@ impl MidiOutput {
         })
     }
 
+    /// Probe the connected destination using the existing discovery handle.
+    pub fn is_present(&self) -> bool {
+        self.probe.ports().iter().any(|port| {
+            port.id() == self.native_id
+                && self.probe.port_name(port).ok().as_ref() == Some(&self.name)
+        })
+    }
+
     pub fn send(&mut self, event: MidiEvent) -> Result<(), IoError> {
         if event.host_time > midi_host_time() {
             return Err(IoError::MidiScheduledOutputUnsupported);
         }
         let (bytes, count) = decode(event)?;
-        if !self.probe.ports().iter().any(|port| {
-            port.id() == self.native_id
-                && self.probe.port_name(port).ok().as_ref() == Some(&self.name)
-        }) {
+        if !self.is_present() {
             return Err(IoError::MidiPortUnavailable(self.id));
         }
         self.connection

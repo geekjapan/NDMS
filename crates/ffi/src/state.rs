@@ -2283,6 +2283,8 @@ impl Engine {
                 }
             } else if session_gates {
                 GraphClock::SessionGates
+            } else if same_tracks && only_audio_routing_fields_changed(old, new) {
+                GraphClock::Routing
             } else {
                 GraphClock::Frame
             },
@@ -2386,6 +2388,10 @@ impl Engine {
             let _ = self.ensure_renderer();
         }
         self.set_playing_at(false, Some(self.transport_anchor()));
+        if !self.runtime.has_output() {
+            self.runtime.external_midi.synthetic.flush();
+            self.runtime.external_midi.synthetic.pump();
+        }
         self.live_midi.stop_playback_notes();
         crate::recording::routed::clear_presses(&mut self.recording, false);
         self.rewind_at_render = true;
@@ -2731,6 +2737,13 @@ impl Engine {
                     }
                 }
             }
+            let synthetic = (!self.runtime.has_output()).then(|| {
+                self.runtime.external_midi.synthetic.prepare(
+                    document.manifest(),
+                    self.tracks.iter().map(|track| track.id),
+                    &mut renderer,
+                )
+            });
             self.live_midi
                 .restore_pedals(self, &mut renderer, &retained_tracks);
             self.live_midi
@@ -2745,6 +2758,9 @@ impl Engine {
                         renderer.bind_scope_history(observer.node, observer.id, scope);
                     }
                 }
+            }
+            if let Some(synthetic) = synthetic {
+                self.runtime.external_midi.synthetic.commit(synthetic);
             }
             self.renderer = Some(renderer);
         }
@@ -3030,6 +3046,7 @@ impl Engine {
                         .is_some_and(|rows| !rows.is_empty())
             };
             if self.live_midi.has_active_notes()
+                || self.runtime.external_midi.synthetic.has_routes()
                 || has_modulation(&manifest["master"])
                 || manifest["tracks"]
                     .as_array()
@@ -3038,7 +3055,9 @@ impl Engine {
                 self.ensure_renderer()?;
             }
         }
-        crate::transport::render(self, out, cue)
+        let result = crate::transport::render(self, out, cue);
+        self.runtime.external_midi.synthetic.pump();
+        result
     }
 
     #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
@@ -3222,17 +3241,32 @@ impl Engine {
     }
 }
 
-fn sound_edit(before: &Value, after: &Value) -> Option<SoundEdit> {
-    let equal_except = |left: &Value, right: &Value, excluded: &[&str]| {
-        let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
-            return false;
-        };
-        left.iter()
-            .filter(|(key, _)| !excluded.contains(&key.as_str()))
-            .eq(right
-                .iter()
-                .filter(|(key, _)| !excluded.contains(&key.as_str())))
+fn equal_except(left: &Value, right: &Value, excluded: &[&str]) -> bool {
+    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
+        return false;
     };
+    left.iter()
+        .filter(|(key, _)| !excluded.contains(&key.as_str()))
+        .eq(right
+            .iter()
+            .filter(|(key, _)| !excluded.contains(&key.as_str())))
+}
+
+fn only_audio_routing_fields_changed(before: &Value, after: &Value) -> bool {
+    if before == after || !equal_except(before, after, &["tracks"]) {
+        return false;
+    }
+    let (Some(before), Some(after)) = (before["tracks"].as_array(), after["tracks"].as_array())
+    else {
+        return false;
+    };
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(old, new)| {
+            equal_except(old, new, &["mainOutput", "groupId", "sends", "sendPre"])
+        })
+}
+
+fn sound_edit(before: &Value, after: &Value) -> Option<SoundEdit> {
     if !equal_except(before, after, &["tracks"]) {
         return None;
     }
@@ -3311,6 +3345,10 @@ fn only_session_compatible_track_fields_changed(
                 | "solo"
                 | "muteBeforeSolo"
                 | "armed"
+                | "midiInputs"
+                | "midiInputUid"
+                | "midiInputChannel"
+                | "midiInputAllChannels"
                 | "articulationMap"
                 | "abiArticulationMapJson"
                 | "sessionSlots"
@@ -3328,6 +3366,23 @@ fn only_session_compatible_track_fields_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_route_publication_requires_unchanged_midi_and_transport() {
+        let before = json!({
+            "transport": {"bpm":120},
+            "tracks": [{"mainOutput":-1,"midiFromTracks":[1]}, {"type":1}]
+        });
+        let mut after = before.clone();
+        after["tracks"][0]["mainOutput"] = json!(1);
+        assert!(only_audio_routing_fields_changed(&before, &after));
+
+        after["tracks"][0]["midiFromTracks"] = json!([]);
+        assert!(!only_audio_routing_fields_changed(&before, &after));
+        after["tracks"][0]["midiFromTracks"] = json!([1]);
+        after["transport"]["bpm"] = json!(90);
+        assert!(!only_audio_routing_fields_changed(&before, &after));
+    }
 
     #[test]
     fn resident_clips_keep_imported_audio_after_the_source_is_unlinked() {

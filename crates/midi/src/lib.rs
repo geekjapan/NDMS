@@ -175,30 +175,37 @@ struct Scheduled {
     articulation: articulation::Event,
 }
 
+impl MidiEventKind {
+    /// Order simultaneous MIDI edges without changing the ordering within a source.
+    pub fn order_priority(self) -> u8 {
+        match self {
+            MidiEventKind::AllNotesOff => 0,
+            MidiEventKind::NoteOff { .. }
+            | MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { .. }) => 1,
+            MidiEventKind::ControlChange {
+                controller: 64..=69,
+                value: 0,
+            } => 2,
+            MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
+            MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
+            MidiEventKind::ControlChange { .. }
+            | MidiEventKind::AddressedPedal { .. }
+            | MidiEventKind::ProgramChange { .. }
+            | MidiEventKind::PitchBend { .. }
+            | MidiEventKind::ChannelPressure { .. }
+            | MidiEventKind::PolyPressure { .. } => 4,
+            MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => 5,
+            MidiEventKind::NoteOn { .. } => 6,
+            MidiEventKind::Expression { .. } => 7,
+        }
+    }
+}
+
 impl Scheduled {
     fn key(self) -> (u64, u8, usize) {
         let priority = match (self.articulation, self.event.kind) {
             (articulation::Event::Trigger { .. } | articulation::Event::Action { .. }, _) => 3,
-            (_, event) => match event {
-                MidiEventKind::AllNotesOff => 0,
-                MidiEventKind::NoteOff { .. }
-                | MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { .. }) => 1,
-                MidiEventKind::ControlChange {
-                    controller: 64..=69,
-                    value: 0,
-                } => 2,
-                MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
-                MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
-                MidiEventKind::ControlChange { .. }
-                | MidiEventKind::AddressedPedal { .. }
-                | MidiEventKind::ProgramChange { .. }
-                | MidiEventKind::PitchBend { .. }
-                | MidiEventKind::ChannelPressure { .. }
-                | MidiEventKind::PolyPressure { .. } => 4,
-                MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => 5,
-                MidiEventKind::NoteOn { .. } => 6,
-                MidiEventKind::Expression { .. } => 7,
-            },
+            (_, event) => event.order_priority(),
         };
         (self.frame, priority, self.order)
     }

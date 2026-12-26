@@ -6,10 +6,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char};
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::external_midi::synthetic::OutputLog;
 use crate::{NotaEngine, NotaResult, access, change, guarded};
 
 use super::mpe::{self, Mpe, Performance};
@@ -19,7 +20,6 @@ use super::utf8;
 const SOURCES: usize = 16;
 const EVENT_CAP: usize = 1024;
 const SYSEX_CAP: usize = 16;
-const LOOPBACK_BYTES: usize = 64 * 1024;
 const WIRE_CAP: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -82,26 +82,7 @@ struct TestPort {
     uid: CString,
     removed: bool,
     parser: Parser,
-    sent: VecDeque<u8>,
-    output: VecDeque<Vec<u8>>,
-    output_bytes: usize,
-}
-
-impl TestPort {
-    fn send(&mut self, bytes: &[u8]) {
-        let keep = bytes.len().saturating_sub(LOOPBACK_BYTES);
-        self.sent.extend(&bytes[keep..]);
-        self.sent
-            .drain(..self.sent.len().saturating_sub(LOOPBACK_BYTES));
-        while self.output.len() >= LOOPBACK_BYTES || self.output_bytes + bytes.len() > WIRE_CAP {
-            let Some(old) = self.output.pop_front() else {
-                break;
-            };
-            self.output_bytes -= old.len();
-        }
-        self.output.push_back(bytes.to_vec());
-        self.output_bytes += bytes.len();
-    }
+    output: Arc<Mutex<OutputLog>>,
 }
 
 #[derive(Clone)]
@@ -318,6 +299,9 @@ impl MidiState {
             .into_iter()
             .find(|row| row.source == source)
             .and_then(|row| row.uid.into_string().ok());
+        if uid.as_ref().is_some_and(|uid| self.disabled.contains(uid)) {
+            return (uid, VecDeque::new());
+        }
         // Run the same claims, learn and MPE decoder without consuming any
         // other pending hardware or synthetic port messages.
         let pending = std::mem::take(&mut self.instrument);
@@ -357,9 +341,7 @@ impl MidiState {
             uid,
             removed: false,
             parser: Default::default(),
-            sent: VecDeque::new(),
-            output: VecDeque::new(),
-            output_bytes: 0,
+            output: Arc::default(),
         });
         if notify {
             GENERATION.fetch_add(1, Relaxed);
@@ -403,7 +385,7 @@ impl MidiState {
             .collect()
     }
 
-    fn send(&mut self, uid: &str, bytes: &[u8]) -> Result<(), NotaResult> {
+    fn send(&mut self, uid: &str, bytes: &[u8], due: u64) -> Result<(), NotaResult> {
         let mut messages = Vec::new();
         output_messages(bytes, |message| messages.push(message)).ok_or(NotaResult::InvalidArg)?;
         if uid.starts_with("test:") {
@@ -415,7 +397,10 @@ impl MidiState {
             if messages.iter().any(|message| identity_request(message)) {
                 self.identity[port.source as usize] = Some(Instant::now() + Duration::from_secs(2));
             }
-            port.send(bytes);
+            port.output
+                .lock()
+                .map_err(|_| NotaResult::Unknown)?
+                .send(due, bytes);
             return Ok(());
         }
         self.send_native(uid, &messages)
@@ -699,6 +684,16 @@ pub unsafe extern "C" fn nota_midi_set_input_enabled(
             engine.audio.midi.disabled.remove(uid);
         } else {
             engine.audio.midi.disabled.insert(uid.to_owned());
+            if let Some(source) = engine
+                .audio
+                .midi
+                .ports
+                .iter()
+                .find(|port| port.uid.as_bytes() == uid.as_bytes() && !port.removed)
+                .map(|port| port.source)
+            {
+                release_test_input(engine, source)?;
+            }
         }
         Ok(())
     })
@@ -1023,7 +1018,9 @@ pub unsafe extern "C" fn nota_midi_send(
     change(handle, |engine| {
         let uid = unsafe { utf8(uid)? };
         let bytes = unsafe { wire(bytes, len)? };
-        engine.audio.midi.send(uid, bytes)
+        let outputs = &mut engine.runtime.external_midi.synthetic;
+        outputs.pump();
+        engine.audio.midi.send(uid, bytes, outputs.now())
     })
 }
 
@@ -1038,7 +1035,18 @@ pub unsafe extern "C" fn nota_midi_test_port_add(
         let Ok(name) = (unsafe { utf8(name) }) else {
             return -1;
         };
-        engine.audio.midi.add_test_port(name, true)
+        let midi = &mut engine.audio.midi;
+        let source = midi.add_test_port(name, true);
+        if let Some(port) = midi.ports.iter().find(|port| port.source == source)
+            && let Ok(uid) = port.uid.to_str()
+        {
+            engine
+                .runtime
+                .external_midi
+                .synthetic
+                .add(uid, Arc::clone(&port.output));
+        }
+        source
     })
 }
 
@@ -1061,6 +1069,9 @@ pub unsafe extern "C" fn nota_midi_test_inject(
             .ok_or(NotaResult::InvalidArg)?
             .uid
             .clone();
+        if midi.disabled.contains(uid.to_str().unwrap_or_default()) {
+            return Ok(());
+        }
         let pending = std::mem::take(&mut midi.instrument);
         let fed = midi.input_feed(source, bytes);
         let messages = std::mem::replace(&mut midi.instrument, pending);
@@ -1093,12 +1104,25 @@ pub unsafe extern "C" fn nota_midi_test_take_sent(
         else {
             return 0;
         };
-        let count = (cap as usize).min(port.sent.len());
-        for (index, byte) in port.sent.drain(..count).enumerate() {
+        engine.runtime.external_midi.synthetic.pump();
+        let Ok(mut output) = port.output.lock() else {
+            return 0;
+        };
+        let count = (cap as usize).min(output.sent.len());
+        for (index, byte) in output.sent.drain(..count).enumerate() {
             unsafe { out.add(index).write(byte) };
         }
         count as i32
     })
+}
+
+fn release_test_input(engine: &mut crate::state::Engine, source: i32) -> Result<(), NotaResult> {
+    for index in 0..engine.track_count() as usize {
+        if let Some(track) = engine.track_info(index).filter(|info| info.r#type == 1) {
+            crate::live_midi::release_filtered_input(engine, track.id, Some(source))?;
+        }
+    }
+    Ok(())
 }
 
 /// # Safety
@@ -1110,12 +1134,24 @@ pub unsafe extern "C" fn nota_midi_test_port_remove(
 ) -> NotaResult {
     change(handle, |engine| {
         let name = unsafe { utf8(name)? };
-        engine
+        let source = engine
             .audio
             .midi
-            .remove_test_port(name)
-            .then_some(())
-            .ok_or(NotaResult::InvalidArg)
+            .ports
+            .iter()
+            .find(|port| port.name.as_bytes() == name.as_bytes() && !port.removed)
+            .map(|port| port.source)
+            .ok_or(NotaResult::InvalidArg)?;
+        release_test_input(engine, source)?;
+        if !engine.audio.midi.remove_test_port(name) {
+            return Err(NotaResult::InvalidArg);
+        }
+        engine
+            .runtime
+            .external_midi
+            .synthetic
+            .remove(&format!("test:{name}"));
+        Ok(())
     })
 }
 
@@ -1156,10 +1192,14 @@ pub unsafe extern "C" fn nota_midi_test_output_read(
         else {
             return 0;
         };
+        engine.runtime.external_midi.synthetic.pump();
+        let Ok(mut output) = port.output.lock() else {
+            return 0;
+        };
         let mut used = 0;
         let mut copied = 0;
         while copied < max_messages as usize {
-            let Some(message) = port.output.front() else {
+            let Some((timestamp, message)) = output.messages.front() else {
                 break;
             };
             if used + message.len() > capacity as usize {
@@ -1169,13 +1209,14 @@ pub unsafe extern "C" fn nota_midi_test_output_read(
                 ptr::copy_nonoverlapping(message.as_ptr(), bytes.add(used), message.len());
                 lengths.add(copied).write(message.len() as i32);
                 if !due.is_null() {
-                    due.add(copied).write(0);
+                    due.add(copied).write(*timestamp);
                 }
             }
-            used += message.len();
-            port.output_bytes -= message.len();
+            let len = message.len();
+            used += len;
+            output.bytes -= len;
             copied += 1;
-            port.output.pop_front();
+            output.messages.pop_front();
         }
         copied as i32
     })
@@ -1237,10 +1278,17 @@ pub extern "C" fn nota_midi_surface_selftest() -> i32 {
             return 6;
         }
         let request = [0xf0, 0x7e, 0x7f, 0x06, 0x01, 0xf7];
-        if midi.send("test:synthetic", &request).is_err()
+        if midi.send("test:synthetic", &request, 0).is_err()
             || !midi.input_feed(source, &[0xf0, 0x7e, 0xf7])
             || midi.sysex.pop_front() != Some((source, vec![0xf0, 0x7e, 0xf7]))
-            || midi.ports[0].sent.iter().copied().ne(request)
+            || midi.ports[0]
+                .output
+                .lock()
+                .unwrap()
+                .sent
+                .iter()
+                .copied()
+                .ne(request)
         {
             return 7;
         }

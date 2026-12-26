@@ -9,14 +9,24 @@ use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
-type NoteAddress = (i32, u8, u8, i32);
+pub(crate) type NoteAddress = (i32, u8, u8, i32);
 
-#[derive(Default)]
-struct Key {
+#[derive(Clone, Default)]
+pub(crate) struct Key {
     velocity: u8,
     crossed_bypass: bool,
     expression: [Option<f32>; 3],
+    input: Option<InputOwner>,
 }
+
+#[derive(Clone)]
+struct InputOwner {
+    port: i32,
+    uid: Option<String>,
+    voice: NoteAddress,
+}
+
+pub(crate) type ActiveKeys = BTreeMap<NoteAddress, Key>;
 
 const EXPRESSION_DIMENSIONS: [ExpressionDimension; 3] = [
     ExpressionDimension::Pitch,
@@ -28,7 +38,7 @@ const EXPRESSION_DIMENSIONS: [ExpressionDimension; 3] = [
 pub(crate) struct LiveMidi {
     audition: Option<i32>,
     held: [u64; 2],
-    active_notes: BTreeMap<NoteAddress, Key>,
+    pub(crate) active_notes: ActiveKeys,
     pub(crate) held_pedals: HeldPedals,
     disarmed: BTreeSet<i32>,
     route_replays: std::collections::BTreeMap<i32, u64>,
@@ -94,7 +104,11 @@ impl HeldPedals {
     }
 }
 
-pub(crate) fn release_filtered_pedals(engine: &mut Engine, track: i32) -> Result<(), NotaResult> {
+pub(crate) fn release_filtered_input(
+    engine: &mut Engine,
+    track: i32,
+    unplugged: Option<i32>,
+) -> Result<(), NotaResult> {
     let Some(index) = engine.track_index(track) else {
         return Ok(());
     };
@@ -103,11 +117,22 @@ pub(crate) fn release_filtered_pedals(engine: &mut Engine, track: i32) -> Result
     let mut after = before.clone();
     after.0.retain(|&(id, _, source, channel), uid| {
         id != track
-            || source == -2
-            || if source == -1 {
-                takes_keyboard_input(row)
-            } else {
-                crate::audio::test_midi::matches(row, 1 << channel, source, uid.as_deref(), channel)
+            || match unplugged {
+                Some(port) => source != port,
+                None => {
+                    source == -2
+                        || if source == -1 {
+                            takes_keyboard_input(row)
+                        } else {
+                            crate::audio::test_midi::matches(
+                                row,
+                                1 << channel,
+                                source,
+                                uid.as_deref(),
+                                channel,
+                            )
+                        }
+                }
             }
     });
     let changes: Vec<_> = before
@@ -124,15 +149,131 @@ pub(crate) fn release_filtered_pedals(engine: &mut Engine, track: i32) -> Result
             },
         })
         .collect();
-    if !changes.is_empty() {
-        let events: Vec<_> = changes.iter().copied().map(LiveMidiEvent::new).collect();
+    let mut keys = engine.live_midi.active_notes.clone();
+    let mut removed = Vec::new();
+    for (&address, key) in &engine.live_midi.active_notes {
+        let (id, channel, pitch, source) = address;
+        if id != track {
+            continue;
+        }
+        let rejected = match &key.input {
+            Some(input) => match unplugged {
+                Some(port) => input.port == port,
+                None => !crate::audio::test_midi::matches(
+                    row,
+                    1 << channel,
+                    input.port,
+                    input.uid.as_deref(),
+                    channel,
+                ),
+            },
+            None => false,
+        };
+        if rejected {
+            removed.push((address, pitch, source));
+        }
+    }
+    let mut events: Vec<_> = changes.iter().copied().map(LiveMidiEvent::new).collect();
+    for &(address, pitch, _) in &removed {
+        if let Some(voice) = release_owner(&mut keys, address) {
+            events.push(LiveMidiEvent::new(MidiEvent {
+                frame_offset: 0,
+                track: index,
+                role: 0,
+                channel: voice.1,
+                kind: MidiEventKind::NoteOff {
+                    note_id: note_id(voice),
+                    pitch,
+                    velocity: 0,
+                },
+            }));
+        }
+    }
+    if !events.is_empty() {
         engine.route_live_midi(&events)?;
     }
     engine.live_midi.held_pedals = after;
+    engine.live_midi.active_notes = keys;
+    for (address, pitch, source) in removed {
+        engine.live_midi.excluded_rack_replays.remove(&address);
+        crate::recording::record_midi(engine, track, pitch, 0.0, false, source);
+    }
     for event in changes {
         crate::recording::record_control(engine, track, event.channel, event.kind)?;
     }
     Ok(())
+}
+
+fn release_owner(keys: &mut ActiveKeys, address: NoteAddress) -> Option<NoteAddress> {
+    let removed = keys.remove(&address)?;
+    let Some(input) = removed.input else {
+        return Some(address);
+    };
+    (!keys.values().any(|key| {
+        key.input
+            .as_ref()
+            .is_some_and(|owner| owner.voice == input.voice)
+    }))
+    .then_some(input.voice)
+}
+
+pub(crate) fn route_input_note(
+    keys: &mut ActiveKeys,
+    address: NoteAddress,
+    port: i32,
+    uid: Option<&str>,
+    kind: MidiEventKind,
+) -> Option<(u8, MidiEventKind)> {
+    let (track, channel, pitch, _) = address;
+    match kind {
+        MidiEventKind::NoteOn { velocity, .. } => {
+            let prior = keys
+                .range((track, 0, 0, i32::MIN)..=(track, 15, 127, i32::MAX))
+                .filter(|(address, _)| address.2 == pitch)
+                .find_map(|(_, key)| key.input.as_ref().map(|input| input.voice));
+            keys.insert(
+                address,
+                Key {
+                    velocity,
+                    input: Some(InputOwner {
+                        port,
+                        uid: uid.map(str::to_owned),
+                        voice: prior.unwrap_or(address),
+                    }),
+                    ..Default::default()
+                },
+            );
+            prior.is_none().then_some((channel, kind))
+        }
+        MidiEventKind::NoteOff { velocity, .. } => {
+            let voice = release_owner(keys, address)?;
+            Some((
+                voice.1,
+                MidiEventKind::NoteOff {
+                    note_id: note_id(voice),
+                    pitch,
+                    velocity,
+                },
+            ))
+        }
+        MidiEventKind::Expression {
+            dimension, value, ..
+        } => {
+            let key = keys.get_mut(&address)?;
+            key.expression[dimension as usize] = Some(value);
+            let voice = key.input.as_ref()?.voice;
+            Some((
+                voice.1,
+                MidiEventKind::Expression {
+                    note_id: note_id(voice),
+                    pitch,
+                    dimension,
+                    value,
+                },
+            ))
+        }
+        _ => unreachable!("not a note event"),
+    }
 }
 
 impl LiveMidi {
@@ -256,7 +397,10 @@ impl LiveMidi {
         retained_tracks: &[usize],
         route_only: bool,
     ) {
-        for (address @ &(id, channel, pitch, source), key) in &self.active_notes {
+        let mut restored_input = BTreeSet::new();
+        for (address @ &(id, _, pitch, source), key) in &self.active_notes {
+            let voice = key.input.as_ref().map_or(*address, |input| input.voice);
+            let channel = voice.1;
             if key.crossed_bypass {
                 continue;
             }
@@ -272,8 +416,11 @@ impl LiveMidi {
                 .track_index(id)
                 .filter(|track| !retained_tracks.contains(track))
             {
+                if key.input.is_some() && !restored_input.insert(voice) {
+                    continue;
+                }
                 let kind = MidiEventKind::NoteOn {
-                    note_id: note_id(*address),
+                    note_id: note_id(voice),
                     pitch,
                     velocity: key.velocity,
                 };
@@ -302,7 +449,7 @@ impl LiveMidi {
                         renderer.resume_live_note_excluding(
                             LiveMidiEvent::new(MidiEvent {
                                 kind: MidiEventKind::Expression {
-                                    note_id: note_id(*address),
+                                    note_id: note_id(voice),
                                     pitch,
                                     dimension,
                                     value,
@@ -346,6 +493,7 @@ pub(crate) fn flush_disarms(engine: &mut Engine) -> Result<(), NotaResult> {
                 .live_midi
                 .active_notes
                 .range((track, 0, 0, i32::MIN)..=(track, 15, 127, i32::MAX));
+            let mut voices = BTreeSet::new();
             let release: Vec<_> = pedals
                 .map(|controller| {
                     wire(
@@ -356,15 +504,18 @@ pub(crate) fn flush_disarms(engine: &mut Engine) -> Result<(), NotaResult> {
                         },
                     )
                 })
-                .chain(notes.map(|(address @ &(_, channel, pitch, _), _)| {
-                    wire(
-                        channel,
-                        MidiEventKind::NoteOff {
-                            note_id: note_id(*address),
-                            pitch,
-                            velocity: 0,
-                        },
-                    )
+                .chain(notes.filter_map(|(&address, key)| {
+                    let voice = key.input.as_ref().map_or(address, |input| input.voice);
+                    voices.insert(voice).then(|| {
+                        wire(
+                            voice.1,
+                            MidiEventKind::NoteOff {
+                                note_id: note_id(voice),
+                                pitch: voice.2,
+                                velocity: 0,
+                            },
+                        )
+                    })
                 }))
                 .collect();
             if !release.is_empty() {

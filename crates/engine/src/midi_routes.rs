@@ -82,12 +82,31 @@ impl MidiRoutes {
         self.inputs.iter().any(|inputs| !inputs.is_empty())
     }
 
+    pub(super) fn feeds(&self, source: usize, accepts: impl Fn(usize) -> bool) -> bool {
+        self.inputs
+            .iter()
+            .enumerate()
+            .any(|(track, inputs)| inputs.contains(&source) && accepts(track))
+    }
+
     pub(super) fn participates(&self, track: usize) -> bool {
         self.own[track].is_some()
     }
 
     pub(super) fn continue_notes_from(&mut self, previous: &mut Self, track: usize) {
-        std::mem::swap(&mut self.notes[track], &mut previous.notes[track]);
+        if self.inputs[track] != previous.inputs[track] {
+            return;
+        }
+        let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[track]) else {
+            return;
+        };
+        // Retain the larger allocation, even when the prepared wire has grown.
+        if next.held.capacity() > old.held.capacity() {
+            next.held.clear();
+            next.held.append(&mut old.held);
+            std::mem::swap(&mut next.held, &mut old.held);
+        }
+        std::mem::swap(next, old);
     }
 
     pub(super) fn reset(&mut self, preserve_live: bool) {
@@ -102,18 +121,26 @@ impl MidiRoutes {
     pub(super) fn gather(
         &mut self,
         track: usize,
-        replayed: &[LiveMidiEvent],
+        live: &[LiveMidiEvent],
+        suppress_note_replays: bool,
+        external: bool,
     ) -> Option<&mut Vec<MidiEvent>> {
         self.merged.clear();
         let inputs = &self.inputs[track];
         if inputs.is_empty() {
-            self.merged.extend_from_slice(self.own[track].as_ref()?);
+            self.merged.extend(
+                self.own[track]
+                    .as_ref()?
+                    .iter()
+                    .copied()
+                    .filter(|&event| !suppress_note_replays || !is_replayed_note(event, live)),
+            );
             return Some(&mut self.merged);
         }
-
         // Read only each source's own post-FX wire. The audio mixer can traverse
         // a different order and reciprocal MIDI sends need no topological sort.
         let owners = self.notes[track].as_mut()?;
+        owners.external = external;
         let mut cursors = [0; MAX_MIDI_SOURCES + 1];
         loop {
             let next = inputs
@@ -124,16 +151,23 @@ impl MidiRoutes {
                     let event = *self.own[source].as_ref()?.get(cursor)?;
                     Some((wire, event))
                 })
-                .min_by_key(|(_, event)| (event.frame_offset, priority(*event, replayed)));
+                .min_by_key(|(_, event)| (event.frame_offset, priority(*event, live)));
             let Some((wire, event)) = next else {
                 return Some(&mut self.merged);
             };
             cursors[wire] += 1;
+            if suppress_note_replays && is_replayed_note(event, live) {
+                continue;
+            }
             if !owners.apply(inputs[wire], event, &mut self.merged) {
                 return None;
             }
         }
     }
+}
+
+pub(super) fn is_replayed_note(event: MidiEvent, pending: &[LiveMidiEvent]) -> bool {
+    pending.iter().any(|queued| queued.replays_note(event))
 }
 
 fn priority(event: MidiEvent, replayed: &[LiveMidiEvent]) -> u8 {
@@ -167,6 +201,7 @@ struct NoteOwners {
     held: Vec<RoutedNote>,
     pedals: Vec<(usize, u8)>,
     next: u64,
+    external: bool,
 }
 
 impl NoteOwners {
@@ -175,6 +210,7 @@ impl NoteOwners {
             held: allocated(capacity)?,
             pedals: allocated(sources * 3)?,
             next: 1,
+            external: false,
         })
     }
 
@@ -185,7 +221,11 @@ impl NoteOwners {
                 pitch,
                 velocity,
             } if velocity > 0 => {
-                let voice_id = self.next | (note_id & LIVE_NOTE_ID);
+                let voice_id = if self.external {
+                    note_id
+                } else {
+                    self.next | (note_id & LIVE_NOTE_ID)
+                };
                 self.next = (self.next + 1) & (LIVE_NOTE_ID - 1);
                 let note = RoutedNote {
                     source,
@@ -225,6 +265,26 @@ impl NoteOwners {
                     let was_current = self.current(pitch) == Some(index);
                     self.held[index].held = false;
                     self.release(pitch, event, velocity, was_current, merged)
+                } else if self.external && note_id & LIVE_NOTE_ID != 0 {
+                    // Replay-derived Note Offs can close an already heard delayed chord
+                    // voice even though the replacement processor never re-emitted it.
+                    if self.current(pitch).is_some() {
+                        push_bounded(
+                            &mut self.held,
+                            RoutedNote {
+                                source,
+                                raw_id: note_id,
+                                voice_id: note_id,
+                                pitch,
+                                role: event.role,
+                                channel: event.channel,
+                                held: false,
+                                expression: [None; 3],
+                            },
+                        )
+                    } else {
+                        push_bounded(merged, event)
+                    }
                 } else {
                     true
                 }
@@ -237,18 +297,18 @@ impl NoteOwners {
                 let prior = self.pedals.iter().position(|held| *held == owner);
                 if value >= 64 {
                     if prior.is_some() {
-                        return true;
+                        return !self.external || push_bounded(merged, event);
                     }
                     let already_held = self.pedals.iter().any(|&(_, cc)| cc == controller);
                     if !push_bounded(&mut self.pedals, owner) {
                         return false;
                     }
-                    already_held || push_bounded(merged, event)
+                    (!self.external && already_held) || push_bounded(merged, event)
                 } else {
                     if let Some(index) = prior {
                         self.pedals.swap_remove(index);
                     }
-                    self.pedals.iter().any(|&(_, cc)| cc == controller)
+                    (!self.external && self.pedals.iter().any(|&(_, cc)| cc == controller))
                         || push_bounded(merged, event)
                 }
             }
@@ -269,7 +329,7 @@ impl NoteOwners {
                         continue;
                     };
                     self.pedals.swap_remove(index);
-                    if !self.pedals.iter().any(|&(_, cc)| cc == controller)
+                    if (self.external || !self.pedals.iter().any(|&(_, cc)| cc == controller))
                         && !push_bounded(
                             merged,
                             MidiEvent {

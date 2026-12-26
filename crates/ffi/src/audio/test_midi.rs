@@ -73,6 +73,7 @@ pub(super) fn dispatch(
     }
     let mut events = Vec::new();
     let mut captures = Vec::new();
+    let mut keys = engine.live_midi.active_notes.clone();
     let mut pedals = messages
         .iter()
         .any(|&(_, _, event)| {
@@ -156,6 +157,23 @@ pub(super) fn dispatch(
                 continue;
             }
             captures.push((info.id, source, channel, kind));
+            let (channel, kind) = match kind {
+                MidiEventKind::NoteOn { pitch, .. }
+                | MidiEventKind::NoteOff { pitch, .. }
+                | MidiEventKind::Expression { pitch, .. } => {
+                    let Some(wire) = crate::live_midi::route_input_note(
+                        &mut keys,
+                        (info.id, channel, pitch, source),
+                        port,
+                        uid,
+                        kind,
+                    ) else {
+                        continue;
+                    };
+                    wire
+                }
+                _ => (channel, kind),
+            };
             events.push(LiveMidiEvent::new(MidiEvent {
                 frame_offset: 0,
                 track,
@@ -171,6 +189,7 @@ pub(super) fn dispatch(
     if let Some(pedals) = pedals {
         engine.live_midi.held_pedals = pedals;
     }
+    engine.live_midi.active_notes = keys;
     for (track, source, channel, event) in captures {
         match event {
             MidiEventKind::NoteOn {
@@ -180,9 +199,6 @@ pub(super) fn dispatch(
                 pitch, velocity, ..
             } => {
                 let down = matches!(event, MidiEventKind::NoteOn { .. }) && velocity > 0;
-                engine
-                    .live_midi
-                    .remember_key((track, channel, pitch, source), down, velocity);
                 crate::recording::record_midi(
                     engine,
                     track,
@@ -198,11 +214,6 @@ pub(super) fn dispatch(
                 value,
                 ..
             } => {
-                engine.live_midi.remember_expression(
-                    (track, channel, pitch, source),
-                    dimension,
-                    value,
-                );
                 crate::recording::record_expression(
                     engine, track, source, pitch, dimension, value,
                 )?;

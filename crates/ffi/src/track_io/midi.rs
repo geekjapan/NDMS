@@ -108,7 +108,7 @@ fn write_inputs(
             );
         }
     })?;
-    crate::live_midi::release_filtered_pedals(engine, id)
+    crate::live_midi::release_filtered_input(engine, id, None)
 }
 
 #[unsafe(no_mangle)]

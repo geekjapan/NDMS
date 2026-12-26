@@ -1103,16 +1103,14 @@ impl AudioEndpoint {
                             if !continued_session {
                                 graph.renderer.seek_for_graph_install(position);
                             }
-                            match graph.position {
-                                GraphPosition::Session => {
-                                    graph.renderer.continue_gate_audio(&mut current.renderer);
-                                }
-                                GraphPosition::Routing if continued_session => {
-                                    graph
-                                        .renderer
-                                        .continue_routing_voices(&mut current.renderer);
-                                }
-                                _ => {}
+                            if matches!(graph.position, GraphPosition::Session) {
+                                graph.renderer.continue_gate_audio(&mut current.renderer);
+                            }
+                            if continued_session {
+                                graph.renderer.continue_session_wires(
+                                    &mut current.renderer,
+                                    matches!(graph.position, GraphPosition::Routing),
+                                );
                             }
                         })),
                     ),

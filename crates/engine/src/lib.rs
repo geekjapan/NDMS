@@ -16,8 +16,8 @@ mod hosted;
 mod instrument;
 mod instrument_automation;
 pub use external_midi::{
-    ExpressionDimension, ExternalMidiOutput, MidiEvent as ExternalMidiEvent, MidiEventKind,
-    PedalRoutes,
+    ExpressionDimension, ExternalMidiClock, ExternalMidiLive, ExternalMidiOutput,
+    MidiEvent as ExternalMidiEvent, MidiEventKind, PedalRoutes,
 };
 mod live_midi;
 pub use instrument::{RoutedMidiCapture, RoutedMidiEvent};
@@ -211,6 +211,7 @@ pub struct Renderer {
     preview_frame: Option<u64>,
     bypass_fade_track: Option<usize>,
     duration: u64,
+    external_midi_clock: Option<(Arc<ExternalMidiClock>, bool)>,
     tracks: Vec<TrackSource>,
     hybrid: Option<parallel::HybridLease>,
     mixer: Mixer,
@@ -771,7 +772,11 @@ impl Renderer {
                 }
             }
         } else {
-            self.reset_instrument_sources();
+            for track in &mut self.tracks {
+                if let TrackSource::Instrument(source) = track {
+                    source.reset_at_loop_boundary();
+                }
+            }
             if let Some(midi) = &mut self.midi {
                 midi.wrap_arrangement(start, self.position);
             }
@@ -798,6 +803,9 @@ impl Renderer {
     ) {
         let start = self.position;
         self.position = start.saturating_add(output.len() as u64);
+        if let Some((clock, realtime)) = &self.external_midi_clock {
+            clock.begin_span(start, output.len(), self.sample_rate, *realtime);
+        }
         if let Some(midi) = &mut self.midi {
             midi.live.begin_block(start, preview);
         }
@@ -998,6 +1006,9 @@ impl Renderer {
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);
             }
+        }
+        if let Some((clock, true)) = &self.external_midi_clock {
+            clock.finish_realtime_span();
         }
     }
 
@@ -2021,6 +2032,7 @@ pub(crate) struct InstrumentKeys<'a> {
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
     pub stopped: bool,
     pub rack_replays: &'a [LiveMidiEvent],
+    pub external_replays: &'a [LiveMidiEvent],
     pub direct: Option<&'a [Frame]>,
     rack: ndms_mixer::RackKeyBlock<'a>,
     target: usize,
@@ -2124,6 +2136,7 @@ fn keyed_source<'a>(
             prepared: None,
             stopped: false,
             rack_replays: &[],
+            external_replays: &[],
             direct,
             rack,
             target,

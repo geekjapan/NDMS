@@ -91,6 +91,14 @@ impl TrackInstrument {
         ))
     }
 
+    pub(crate) fn preserve_live_midi_edges(&self) -> bool {
+        matches!(self, Self::ExternalMidi(Some(output)) if output.preserve_live_edges())
+    }
+
+    pub(crate) fn suppress_midi_note_replays(&self) -> bool {
+        matches!(self, Self::ExternalMidi(Some(output)) if output.suppress_note_replays())
+    }
+
     pub(crate) fn is_native(&self) -> bool {
         match self {
             Self::Leaf(_) => true,
@@ -319,7 +327,15 @@ impl TrackInstrument {
         match self {
             Self::ExternalMidi(destination) => {
                 if let Some(destination) = destination {
-                    destination.submit(events, rate);
+                    destination.submit_at(
+                        events,
+                        rate,
+                        start,
+                        crate::ExternalMidiLive {
+                            pending: keys.rack_replays,
+                            replayed_notes: keys.external_replays,
+                        },
+                    );
                 }
                 frames.fill([0.0; 2]);
             }
@@ -787,7 +803,7 @@ impl TrackMidi {
             Option<crate::routing_activity::ActivityBlock<'_>>,
             Sampling,
         ),
-        input: &mut [MidiEvent],
+        (input, replays): (&mut [MidiEvent], &[crate::LiveMidiEvent]),
         (output, intermediate): (&mut Vec<MidiEvent>, &mut Vec<MidiEvent>),
     ) -> bool {
         for (index, stage) in self.stages.iter_mut().enumerate() {
@@ -833,7 +849,10 @@ impl TrackMidi {
                     (frame, beat, clock.bpm(beat)),
                     (span, track, activity),
                     (piece, note_limit),
-                    |note| timeline.arrangement_note_length_beats(note),
+                    (
+                        |note| timeline.arrangement_note_length_beats(note),
+                        |event| replays.iter().any(|queued| queued.replays_note(event)),
+                    ),
                     |mut event| {
                         event.frame_offset += offset;
                         if matches!(
@@ -897,7 +916,7 @@ impl MidiStage {
             Option<crate::routing_activity::ActivityBlock<'_>>,
         ),
         (input, note_limit): (&[MidiEvent], usize),
-        duration: impl Fn(u64) -> Option<f64>,
+        (duration, is_replay): (impl Fn(u64) -> Option<f64>, impl Fn(MidiEvent) -> bool),
         emit: impl FnMut(MidiEvent),
     ) -> bool {
         match self {
@@ -906,7 +925,7 @@ impl MidiStage {
                 frames,
                 input,
                 note_limit,
-                duration,
+                (duration, is_replay),
                 emit,
                 |slot| {
                     if let Some(activity) = activity {

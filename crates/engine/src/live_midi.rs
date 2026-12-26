@@ -33,8 +33,29 @@ impl LiveMidiEvent {
         }
     }
 
-    pub(super) fn replays(self, event: MidiEvent) -> bool {
+    pub fn replays(self, event: MidiEvent) -> bool {
         self.replayed && self.event == event
+    }
+
+    /// A MIDI effect may change the pitch, velocity or due frame of the same live press.
+    pub fn replays_note(self, event: MidiEvent) -> bool {
+        self.replayed && matches!(event.kind, MidiEventKind::NoteOn { .. }) && self.same_note(event)
+    }
+
+    fn same_note(self, event: MidiEvent) -> bool {
+        let MidiEventKind::NoteOn { note_id, .. } = self.event.kind else {
+            return false;
+        };
+        self.event.track == event.track
+            && self.event.channel == event.channel
+            && self.event.role == event.role
+            && matches!(event.kind, MidiEventKind::NoteOn { note_id: candidate, .. }
+                | MidiEventKind::NoteOff { note_id: candidate, .. } if candidate == note_id)
+    }
+
+    /// Return true when the queued event was sent on an explicit MIDI channel.
+    pub fn addresses(self, event: MidiEvent) -> bool {
+        self.addressed_controller && self.event == event
     }
 
     pub(crate) fn excludes_rack_event(self, chain: usize, event: &MidiEvent) -> bool {
@@ -302,6 +323,7 @@ struct InstrumentObserver {
 
 pub(crate) struct LiveMidi {
     pending: Vec<LiveMidiEvent>,
+    pub(crate) replayed_notes: Vec<LiveMidiEvent>,
     receipts: Arc<ControllerReceipts>,
     instruments: Option<InstrumentObserver>,
     block_start: u64,
@@ -322,8 +344,13 @@ impl LiveMidi {
         values.resize_with(tracks, || {
             std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits()))
         });
+        let mut replayed_notes = Vec::new();
+        replayed_notes
+            .try_reserve_exact(LIVE_MIDI_CAPACITY)
+            .map_err(RenderError::MidiAllocation)?;
         Ok(Self {
             pending,
+            replayed_notes,
             receipts: Arc::new(ControllerReceipts { values }),
             instruments: None,
             block_start: 0,
@@ -367,6 +394,8 @@ impl LiveMidi {
     }
 
     pub(crate) fn discard_track_presses(&mut self, track: usize) {
+        self.replayed_notes
+            .retain(|queued| queued.event.track != track);
         self.pending.retain(|queued| {
             queued.event.track != track
                 || !matches!(
@@ -389,6 +418,7 @@ impl LiveMidi {
 
     pub(crate) fn reset(&mut self, release: bool) {
         self.pending.clear();
+        self.replayed_notes.clear();
         self.engaged = false;
         if let Some(observer) = &mut self.instruments {
             for (track, readback) in observer.state.iter_mut().zip(&observer.shared.tracks) {
@@ -602,13 +632,38 @@ impl Renderer {
         }) {
             return Err(LiveMidiError::Destination);
         }
-        let live = &mut self.midi.as_mut().ok_or(LiveMidiError::Destination)?.live;
-        if events.len() > LIVE_MIDI_CAPACITY - live.pending.len() {
+        let midi = self.midi.as_mut().ok_or(LiveMidiError::Destination)?;
+        if events.len() > LIVE_MIDI_CAPACITY - midi.live.pending.len() {
             return Err(LiveMidiError::Full);
         }
         for item in events {
-            if let MidiEventKind::NoteOff { note_id, .. } = item.event.kind {
-                live.pending.retain(|queued| {
+            if matches!(
+                item.event.kind,
+                MidiEventKind::NoteOn { .. } | MidiEventKind::NoteOff { .. }
+            ) {
+                midi.live
+                    .replayed_notes
+                    .retain(|queued| !queued.same_note(item.event));
+                if matches!(item.event.kind, MidiEventKind::NoteOn { velocity: 1.., .. }) {
+                    if item.replayed && midi.live.replayed_notes.len() < LIVE_MIDI_CAPACITY {
+                        midi.live.replayed_notes.push(*item);
+                    } else if !item.replayed {
+                        midi.live
+                            .pending
+                            .retain(|queued| !queued.replays_note(item.event));
+                    }
+                }
+            }
+            let source = item.event.track;
+            let preserves_edges = |track| {
+                matches!(self.tracks.get(track), Some(TrackSource::Instrument(source))
+                    if source.instrument.preserve_live_midi_edges())
+            };
+            if let MidiEventKind::NoteOff { note_id, .. } = item.event.kind
+                && !preserves_edges(source)
+                && !midi.feeds(source, preserves_edges)
+            {
+                midi.live.pending.retain(|queued| {
                     // A replay stands in for a press already owned by the old renderer.
                     queued.replayed
                         || queued.event.track != item.event.track
@@ -619,7 +674,7 @@ impl Renderer {
             if item.excluded_rack_chains == 0
                 && matches!(item.event.kind, MidiEventKind::NoteOn { .. })
             {
-                live.pending.retain(|queued| {
+                midi.live.pending.retain(|queued| {
                     queued.excluded_rack_chains == 0
                         || queued.event.track != item.event.track
                         || queued.event.channel != item.event.channel
@@ -627,9 +682,9 @@ impl Renderer {
                             (MidiEventKind::NoteOn { note_id: old, .. }, MidiEventKind::NoteOn { note_id: new, .. }) if old == new)
                 });
             }
-            live.pending.push(*item);
+            midi.live.pending.push(*item);
         }
-        live.engaged = true;
+        midi.live.engaged = true;
         Ok(())
     }
 

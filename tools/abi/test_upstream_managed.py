@@ -24,6 +24,25 @@ class ProjectMethodsTest(unittest.TestCase):
         self.assertNotIn("GlobalRoutingTests.Run", project)
         self.assertFalse(any(case.startswith("Program.") for case in project))
 
+    def test_synthetic_output_keeps_inventory_queries_out_of_the_allowlist(self):
+        output = PROJECT_SUITES["project_midi_outputs"]
+        self.assertIn("MidiRoutingTests.ArpSessionClipToChannel5", output)
+        self.assertIn("MidiRoutingTests.OutputRoleRebind", output)
+        self.assertIn("MidiFanInTests.Session", output)
+        self.assertIn("ExternalMidiReleaseTests.Run", output)
+
+        selected = {case for cases in PROJECT_SUITES.values() for case in cases}
+        for method in (
+            "MidiRoutingTests.Run",
+            "MidiRoutingTests.RoutesOverview",
+            "MidiRoutingTests.MultipleSourceOverview",
+            "MidiFanInTests.Run",
+            "RemoteTests.Run",
+        ):
+            with self.subTest(method=method):
+                self.assertNotIn(method, selected)
+                self.assertIn(method, PROJECT_NOT_RUN)
+
 
 class AssertionStatusTest(unittest.TestCase):
     def test_skip_reports_are_not_assertions_about_skipped_data(self):

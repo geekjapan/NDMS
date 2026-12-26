@@ -88,23 +88,9 @@ impl Chord {
             .min(2.0) as usize;
         let strum = f64::from(p[6].clamp(0.0, 200.0)) * 0.001 * block.sample_rate;
 
-        let mut index = 0;
-        while index < self.pending.len() {
-            if self.pending[index].at < block.end() {
-                let Pending { at, note, chord } = self.pending.swap_remove(index);
-                out.push(Note {
-                    offset: block.frame_offset(at),
-                    ..note
-                });
-                if chord == self.generation {
-                    self.sounded += 1;
-                }
-            } else {
-                index += 1;
-            }
-        }
-
         for note in input {
+            // A key-up at the same frame as a pending strum edge cancels that edge.
+            self.emit_pending_before(block, block.clock + u64::from(note.offset), out);
             let held = self
                 .held
                 .iter()
@@ -224,6 +210,25 @@ impl Chord {
                 self.held.push(held);
             }
         }
+        self.emit_pending_before(block, block.end(), out);
+    }
+
+    fn emit_pending_before(&mut self, block: Block, end: u64, out: &mut Output<'_>) {
+        let mut index = 0;
+        while index < self.pending.len() {
+            if self.pending[index].at < end {
+                let Pending { at, note, chord } = self.pending.swap_remove(index);
+                out.push(Note {
+                    offset: block.frame_offset(at),
+                    ..note
+                });
+                if chord == self.generation {
+                    self.sounded += 1;
+                }
+            } else {
+                index += 1;
+            }
+        }
     }
 
     fn release(&mut self, index: usize, note: Note, out: &mut Output<'_>) {
@@ -243,7 +248,11 @@ impl Chord {
                 .iter()
                 .position(|pending| key.key(pending.note))
             {
-                self.pending.swap_remove(pending);
+                // A rebuilt chord may be waiting to re-create a voice that already
+                // reached the output on the previous graph.
+                if self.pending.swap_remove(pending).note.replayed {
+                    out.push(voice.note.off(note.offset, note.velocity));
+                }
             } else {
                 out.push(voice.note.off(note.offset, note.velocity));
             }

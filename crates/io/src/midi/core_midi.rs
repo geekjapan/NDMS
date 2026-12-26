@@ -356,8 +356,13 @@ impl MidiOutput {
         })
     }
 
+    /// Probe the connected destination without opening another MIDI port.
+    pub fn is_present(&self) -> bool {
+        endpoint_matches(self.endpoint, self.id)
+    }
+
     pub fn send(&mut self, event: MidiEvent) -> Result<(), IoError> {
-        if !endpoint_matches(self.endpoint, self.id) {
+        if !self.is_present() {
             return Err(IoError::MidiPortUnavailable(self.id));
         }
         let mut list = MIDIEventList {

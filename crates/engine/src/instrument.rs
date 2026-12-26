@@ -212,6 +212,16 @@ impl PlayedInstrument {
         self.instrument.reset();
     }
 
+    pub(crate) fn reset_at_loop_boundary(&mut self) {
+        if let TrackInstrument::ExternalMidi(Some(output)) = &mut self.instrument {
+            self.bypass_fade = None;
+            self.chain.reset();
+            output.flush_at_loop_boundary();
+        } else {
+            self.reset();
+        }
+    }
+
     fn render_automated(
         &mut self,
         clock: AutomationClock<'_>,
@@ -495,6 +505,12 @@ impl MidiRender {
 
     pub(crate) fn has_routed_inputs(&self) -> bool {
         self.routes.as_ref().is_some_and(MidiRoutes::has_inputs)
+    }
+
+    pub(crate) fn feeds(&self, source: usize, accepts: impl Fn(usize) -> bool) -> bool {
+        self.routes
+            .as_ref()
+            .is_some_and(|routes| routes.feeds(source, accepts))
     }
 
     pub(crate) fn has_routes(&self) -> bool {
@@ -1064,7 +1080,7 @@ impl MidiRender {
                 AutomationClock::Song { tempo, rate },
                 start,
                 (frames as u32, track, activity, sampling),
-                &mut self.input,
+                (&mut self.input, &self.live.replayed_notes),
                 (&mut self.output, &mut self.intermediate),
             )
             .then_some(&mut self.output)
@@ -1152,7 +1168,15 @@ impl MidiRender {
                 let routes = self.routes.as_mut()?;
                 let capture_controllers =
                     self.routed_capture.enabled() && routes.is_receiver(track);
-                let events = routes.gather(track, self.live.pending_at(start))?;
+                let events = routes.gather(
+                    track,
+                    self.live.pending_at(start),
+                    instrument.instrument.suppress_midi_note_replays(),
+                    matches!(
+                        instrument.instrument,
+                        TrackInstrument::ExternalMidi(Some(_))
+                    ),
+                )?;
                 if capture_controllers {
                     for &event in events.iter().filter(|event| {
                         matches!(
@@ -1186,16 +1210,23 @@ impl MidiRender {
                     start,
                     (frames.len(), activity),
                 )?;
-                if use_input {
+                let events = if use_input {
                     &mut self.input
                 } else {
                     &mut self.output
+                };
+                if instrument.instrument.suppress_midi_note_replays() {
+                    events.retain(|&event| {
+                        !midi_routes::is_replayed_note(event, self.live.pending_at(start))
+                    });
                 }
+                events
             }
         };
         crate::midi_effects::update_cc(cc, instrument);
         let keys = InstrumentKeys {
             rack_replays: self.live.pending_at(start),
+            external_replays: &self.live.replayed_notes,
             stopped: self.live.preview,
             ..keys
         };

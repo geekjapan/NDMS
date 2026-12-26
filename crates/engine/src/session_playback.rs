@@ -344,9 +344,11 @@ impl Renderer {
         }
     }
 
-    /// Keep native voices after rebinding a Session. Track order, instruments and MIDI
-    /// configuration must be unchanged. The new audio routing and inserts stay in place.
-    pub fn continue_routing_voices(&mut self, previous: &mut Self) {
+    /// Keep MIDI processors and routed ownership after rebinding a Session. Track order,
+    /// instruments and MIDI routing must match. A routing edit also keeps native voices.
+    pub fn continue_session_wires(&mut self, previous: &mut Self, keep_native_voices: bool) {
+        use crate::rack::TrackInstrument;
+
         if self.sample_rate != previous.sample_rate
             || self.position != previous.position
             || self.tracks.len() != previous.tracks.len()
@@ -354,15 +356,29 @@ impl Renderer {
             return;
         }
         for (track, (next, old)) in self.tracks.iter_mut().zip(&mut previous.tracks).enumerate() {
-            if let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
-                && next.chain.is_native()
-                && old.chain.is_native()
-                && next.instrument.continue_unchanged(&mut old.instrument)
-            {
+            let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old) else {
+                continue;
+            };
+            let same_external_route = match (&next.instrument, &old.instrument) {
+                (
+                    TrackInstrument::ExternalMidi(Some(next)),
+                    TrackInstrument::ExternalMidi(Some(old)),
+                ) => next
+                    .route_identity()
+                    .is_some_and(|route| old.route_identity() == Some(route)),
+                _ => false,
+            };
+            let native_chain = next.chain.is_native() && old.chain.is_native();
+            if native_chain {
                 next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-                if let (Some(next), Some(old)) = (&mut self.midi, &mut previous.midi) {
-                    next.continue_track_notes(old, track);
-                }
+            }
+            if (same_external_route
+                || keep_native_voices
+                    && native_chain
+                    && next.instrument.continue_unchanged(&mut old.instrument))
+                && let (Some(next), Some(old)) = (&mut self.midi, &mut previous.midi)
+            {
+                next.continue_track_notes(old, track);
             }
         }
     }

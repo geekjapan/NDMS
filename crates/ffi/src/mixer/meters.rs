@@ -126,6 +126,14 @@ impl Meters {
             || (simulated_device && renderer.has_streamed_audio())
         {
             renderer.process_device_observed(main, cue.as_deref_mut(), emit_meter, emit_session)
+        } else if simulated_device {
+            workers.process_simulated_device_observed(
+                renderer,
+                main,
+                cue.as_deref_mut(),
+                emit_meter,
+                emit_session,
+            )
         } else {
             workers.process_offline_observed(
                 renderer,
